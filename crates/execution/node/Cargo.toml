@@ -78,6 +78,7 @@ serde.workspace = true
 humantime.workspace = true
 
 # test-utils dependencies
+reth-tasks = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 alloy-genesis = { workspace = true, optional = true }
 reth-e2e-test-utils = { workspace = true, optional = true }
@@ -149,6 +150,7 @@ test-utils = [
 	"reth-provider/test-utils",
 	"reth-revm/test-utils",
 	"reth-stages-types/test-utils",
+	"reth-tasks",
 	"reth-transaction-pool/test-utils",
 	"reth-trie-common/test-utils",
 	"reth-trie-db/test-utils",
