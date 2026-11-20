@@ -33,6 +33,7 @@ keccak-cache-global = [
 	"base-execution-cli/keccak-cache-global",
 	"base-reth-cli/keccak-cache-global",
 ]
+shadow-indexer = [ "base-execution-cli/shadow-indexer" ]
 jemalloc = [ "base-execution-cli/jemalloc", "reth-cli-util/jemalloc" ]
 jemalloc-prof = [
 	"base-execution-cli/jemalloc-symbols",
