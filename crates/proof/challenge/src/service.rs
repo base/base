@@ -152,6 +152,7 @@ impl ChallengerService {
                     lookback: config.bond_discovery_lookback_games,
                     discovery_interval: config.bond_discovery_interval,
                     metrics_enabled: config.metrics.enabled,
+                    anchor_state_registry: config.anchor_state_registry_addr,
                 },
                 Arc::clone(&factory_client),
                 Arc::clone(&l2_client) as Arc<dyn L2Provider>,

@@ -237,6 +237,8 @@ pub struct MockAggregateVerifier {
     pub game_info_reads: Mutex<Vec<Address>>,
     /// Addresses passed to `parent_address`, used by tests that assert read counts.
     pub parent_address_reads: Mutex<Vec<Address>>,
+    /// Addresses passed to `resolved_at` and `game_over`, used by tests that assert reads.
+    pub resolution_reads: Mutex<Vec<Address>>,
     /// Addresses passed to `status`, used by tests that assert cached reads.
     pub status_reads: Mutex<Vec<Address>>,
     /// Addresses passed to `delayed_weth`, used by tests that assert cached reads.
@@ -260,6 +262,7 @@ impl MockAggregateVerifier {
             games: Mutex::new(games),
             game_info_reads: Mutex::new(Vec::new()),
             parent_address_reads: Mutex::new(Vec::new()),
+            resolution_reads: Mutex::new(Vec::new()),
             status_reads: Mutex::new(Vec::new()),
             delayed_weth_reads: Mutex::new(Vec::new()),
             intermediate_block_interval_reads: Mutex::new(Vec::new()),
@@ -425,10 +428,12 @@ impl AggregateVerifierClient for MockAggregateVerifier {
     }
 
     async fn game_over(&self, game_address: Address) -> Result<bool, ContractError> {
+        self.resolution_reads.lock().unwrap().push(game_address);
         self.get(game_address, |s| s.game_over)
     }
 
     async fn resolved_at(&self, game_address: Address) -> Result<u64, ContractError> {
+        self.resolution_reads.lock().unwrap().push(game_address);
         self.get(game_address, |s| s.resolved_at)
     }
 

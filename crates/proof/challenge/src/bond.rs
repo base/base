@@ -38,6 +38,8 @@ pub struct BondManagerConfig {
     pub discovery_interval: Duration,
     /// Whether finality metrics are recorded.
     pub metrics_enabled: bool,
+    /// `AnchorStateRegistry` address, used as the parent of the first game after the anchor.
+    pub anchor_state_registry: Address,
 }
 
 impl BondAction {
@@ -62,6 +64,7 @@ pub struct BondManager<C: Clock> {
     lookback: u64,
     discovery_interval: Duration,
     metrics_enabled: bool,
+    anchor_state_registry: Address,
 }
 
 impl<C: Clock> std::fmt::Debug for BondManager<C> {
@@ -91,6 +94,7 @@ impl<C: Clock> BondManager<C> {
             lookback: config.lookback,
             discovery_interval: config.discovery_interval,
             metrics_enabled: config.metrics_enabled,
+            anchor_state_registry: config.anchor_state_registry,
         }
     }
 
@@ -172,8 +176,8 @@ impl<C: Clock> BondManager<C> {
     /// `resolve()` requires the parent game to be resolved, so an unresolved parent with another
     /// bond recipient would otherwise keep every descendant unresolved. Ancestors are only
     /// resolved here; their bonds are never unlocked or claimed. Each ancestor is read at most
-    /// once per scan: walks stop at the anchor (zero parent), at a resolved ancestor, or at an
-    /// ancestor already visited by an earlier walk.
+    /// once per scan: walks stop at the anchor (a zero or `AnchorStateRegistry` parent), at a
+    /// resolved ancestor, or at an ancestor already visited by an earlier walk.
     async fn with_ancestor_resolves(
         &self,
         actions: Vec<BondAction>,
@@ -207,7 +211,11 @@ impl<C: Clock> BondManager<C> {
                         break false;
                     }
                 };
-                if parent.is_zero() || settled.contains(&parent) {
+                // The first game after the anchor has the `AnchorStateRegistry` as its parent.
+                if parent.is_zero()
+                    || parent == self.anchor_state_registry
+                    || settled.contains(&parent)
+                {
                     break true;
                 }
                 if blocked.contains(&parent) || chain.contains(&parent) {
@@ -627,6 +635,10 @@ mod tests {
         Address::repeat_byte(0xCC)
     }
 
+    fn registry_addr() -> Address {
+        Address::repeat_byte(0xAA)
+    }
+
     fn fixed_clock(wall_unix: u64) -> FixedClock {
         FixedClock { monotonic: Duration::from_secs(wall_unix), wall_unix }
     }
@@ -677,6 +689,7 @@ mod tests {
                 lookback: 1000,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
                 metrics_enabled,
+                anchor_state_registry: registry_addr(),
             },
             factory,
             Arc::new(l2_provider),
@@ -846,6 +859,7 @@ mod tests {
                 lookback: 1000,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
                 metrics_enabled: true,
+                anchor_state_registry: registry_addr(),
             },
             factory,
             Arc::new(l2_provider),
@@ -1065,5 +1079,66 @@ mod tests {
         let mut parent_reads = verifier.parent_address_reads.lock().unwrap().clone();
         parent_reads.sort();
         assert_eq!(parent_reads, vec![first_child, second_child, parent, grandparent]);
+    }
+
+    #[tokio::test]
+    async fn scan_resolves_unowned_first_game_whose_parent_is_the_anchor_registry() {
+        let claim_addr = claim_addr();
+        let other = Address::repeat_byte(0xDD);
+        let parent = addr(7);
+        let child = addr(0);
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (parent, child_game(registry_addr(), game_state(other, Address::ZERO, 0, false))),
+            (child, child_game(parent, game_state(other, claim_addr, 0, false))),
+        ])));
+        let (submitter, tx_manager) = bond_submitter(vec![
+            Ok(receipt_with_status(true, B256::ZERO)),
+            Ok(receipt_with_status(true, B256::ZERO)),
+        ]);
+        let mut mgr = manager(
+            claim_addr,
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        assert_eq!(recorded_targets(&tx_manager), vec![parent, child]);
+        assert!(!verifier.resolution_reads.lock().unwrap().contains(&registry_addr()));
+    }
+
+    #[tokio::test]
+    async fn scan_failed_ancestor_read_blocks_only_its_chain() {
+        let claim_addr = claim_addr();
+        let other = Address::repeat_byte(0xDD);
+        let unreadable_parent = addr(8);
+        let parent = addr(7);
+        let blocked_child = addr(0);
+        let child = addr(1);
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (parent, child_game(registry_addr(), game_state(other, Address::ZERO, 0, false))),
+            (blocked_child, child_game(unreadable_parent, game_state(other, claim_addr, 0, false))),
+            (child, child_game(parent, game_state(other, claim_addr, 0, false))),
+        ])));
+        let (submitter, tx_manager) =
+            bond_submitter((0..3).map(|_| Ok(receipt_with_status(true, B256::ZERO))).collect());
+        let mut mgr = manager_with_games(
+            claim_addr,
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+            vec![factory_game(0, 0), factory_game(1, 0)],
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        let targets = recorded_targets(&tx_manager);
+        assert_eq!(targets.len(), 3);
+        assert!(targets.contains(&blocked_child));
+        assert!(!targets.contains(&unreadable_parent));
+        let parent_position = targets.iter().position(|&target| target == parent).unwrap();
+        let child_position = targets.iter().position(|&target| target == child).unwrap();
+        assert!(parent_position < child_position);
     }
 }
