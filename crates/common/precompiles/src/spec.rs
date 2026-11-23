@@ -1,7 +1,7 @@
 use base_common_genesis::{BaseFeature, BaseUpgrade};
 use base_precompile_storage::StorageFeatures;
 
-// The two-profile storage API requires these distinct behaviors to activate together. If a
+// The Cobalt storage profile requires these distinct behaviors to activate together. If a
 // future upgrade separates them, extend StorageFeatures before changing either registry entry.
 const _: () = assert!(
     BaseFeature::DynamicStorageTailCleanup.activation_upgrade() as u8
@@ -16,7 +16,9 @@ pub struct UpgradeGatedStorageFeatures;
 impl UpgradeGatedStorageFeatures {
     /// Returns the persistent-storage features active at `upgrade`.
     pub const fn from_upgrade(upgrade: BaseUpgrade) -> StorageFeatures {
-        if upgrade.is_feature_enabled(BaseFeature::DynamicStorageTailCleanup) {
+        if upgrade.is_feature_enabled(BaseFeature::CheckGasBeforePrecompileRead) {
+            StorageFeatures::Everest
+        } else if upgrade.is_feature_enabled(BaseFeature::DynamicStorageTailCleanup) {
             StorageFeatures::Cobalt
         } else {
             StorageFeatures::Legacy
@@ -44,14 +46,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn storage_features_activate_at_cobalt() {
-        assert_eq!(
-            UpgradeGatedStorageFeatures::from_upgrade(BaseUpgrade::Beryl),
-            StorageFeatures::Legacy,
-        );
-        assert_eq!(
-            UpgradeGatedStorageFeatures::from_upgrade(BaseUpgrade::Cobalt),
-            StorageFeatures::Cobalt,
-        );
+    fn storage_features_across_upgrades() {
+        for &upgrade in BaseUpgrade::VARIANTS {
+            let features = UpgradeGatedStorageFeatures::from_upgrade(upgrade);
+            assert_eq!(
+                features.read_admission_enabled(),
+                upgrade >= BaseUpgrade::Everest,
+                "{upgrade:?}"
+            );
+            assert_eq!(
+                features.dynamic_storage_tail_cleanup_enabled(),
+                upgrade >= BaseUpgrade::Cobalt,
+                "{upgrade:?}"
+            );
+            assert_eq!(
+                features.selector_only_abi_decode_errors_enabled(),
+                upgrade >= BaseUpgrade::Cobalt,
+                "{upgrade:?}"
+            );
+        }
     }
 }

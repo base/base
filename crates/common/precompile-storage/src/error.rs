@@ -63,8 +63,8 @@ pub enum BasePrecompileError {
     Fatal(String),
 }
 
-impl From<JournalLoadError<revm::context::ErasedError>> for BasePrecompileError {
-    fn from(value: JournalLoadError<revm::context::ErasedError>) -> Self {
+impl<E: core::fmt::Display> From<JournalLoadError<E>> for BasePrecompileError {
+    fn from(value: JournalLoadError<E>) -> Self {
         match value {
             JournalLoadError::DBError(e) => Self::Fatal(e.to_string()),
             JournalLoadError::ColdLoadSkipped => Self::OutOfGas,
