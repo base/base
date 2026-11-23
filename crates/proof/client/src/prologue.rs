@@ -21,6 +21,7 @@ pub struct Prologue<P, H> {
     oracle_client: P,
     hint_writer: H,
     evm_factory: BaseEvmFactory,
+    oracle_cache_size: usize,
 }
 
 impl<P, H> Prologue<P, H>
@@ -31,9 +32,32 @@ where
         + FromRecoveredTx<base_common_consensus::BaseTxEnvelope>
         + BaseTxEnv,
 {
-    /// Creates a new prologue.
+    /// Default number of preimages kept by the oracle cache.
+    ///
+    /// Each block re-opens its state from the parent state root, so the trie nodes, code and
+    /// headers shared by consecutive blocks are fetched again for every block. When a cache miss
+    /// costs a round trip to a preimage server, as in host witness capture, the cache should hold
+    /// the preimages of several blocks. Most entries are trie nodes (at most 532 bytes) and headers
+    /// (about 600 bytes), so `1 << 16` entries take under 50 MB including cache bookkeeping;
+    /// contract code entries are larger. The cache only holds copies of preimages the proof reads,
+    /// so it never grows past the size of the witness.
+    pub const DEFAULT_ORACLE_CACHE_SIZE: usize = 1 << 16;
+
+    /// Creates a new prologue whose oracle cache holds
+    /// [`DEFAULT_ORACLE_CACHE_SIZE`](Self::DEFAULT_ORACLE_CACHE_SIZE) preimages.
     pub const fn new(oracle_client: P, hint_writer: H, evm_factory: BaseEvmFactory) -> Self {
-        Self { oracle_client, hint_writer, evm_factory }
+        Self {
+            oracle_client,
+            hint_writer,
+            evm_factory,
+            oracle_cache_size: Self::DEFAULT_ORACLE_CACHE_SIZE,
+        }
+    }
+
+    /// Sets the number of preimages kept by the oracle cache. Must be greater than zero.
+    pub const fn with_oracle_cache_size(mut self, oracle_cache_size: usize) -> Self {
+        self.oracle_cache_size = oracle_cache_size;
+        self
     }
 
     /// Loads boot information and initializes the derivation pipeline.
@@ -44,10 +68,8 @@ where
     pub async fn load(
         self,
     ) -> Result<FaultProofDriver<P, H, BaseEvmFactory>, FaultProofProgramError> {
-        const ORACLE_LRU_SIZE: usize = 1024;
-
         let oracle = Arc::new(CachingOracle::new(
-            ORACLE_LRU_SIZE,
+            self.oracle_cache_size,
             self.oracle_client.clone(),
             self.hint_writer.clone(),
         ));
