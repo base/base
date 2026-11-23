@@ -349,9 +349,12 @@ where
 
 #[cfg(test)]
 mod tests {
+    use alloc::{collections::BTreeMap, string::String};
+
     use alloy_consensus::Sealable;
-    use alloy_primitives::{U256, b256};
-    use base_proof_mpt::NoopTrieHinter;
+    use alloy_primitives::{Bytes, U256, b256};
+    use alloy_trie::{HashBuilder, KECCAK_EMPTY, proof::ProofRetainer};
+    use base_proof_mpt::{NoopTrieHinter, TrieProvider};
     use revm::database::{AccountStatus, BundleAccount, states::StorageSlot as RvmStorageSlot};
 
     use super::*;
@@ -569,5 +572,135 @@ mod tests {
                 .unwrap();
             assert_eq!(root, EMPTY_ROOT_HASH, "fresh {status:?} account must not appear in trie");
         }
+    }
+
+    /// Serves trie node preimages from memory. Hand-rolled because it must decode nodes from a
+    /// preimage map built at runtime, which `mockall` expectations cannot express concisely.
+    #[derive(Debug, Default)]
+    struct PreimageProvider {
+        preimages: BTreeMap<B256, Bytes>,
+    }
+
+    impl PreimageProvider {
+        /// Adds every node of the trie holding `leaves` and returns the trie's root.
+        fn add_trie(&mut self, leaves: &BTreeMap<B256, Vec<u8>>) -> B256 {
+            let targets = leaves.keys().map(Nibbles::unpack).collect();
+            let mut hb = HashBuilder::default().with_proof_retainer(ProofRetainer::new(targets));
+            for (key, value) in leaves {
+                hb.add_leaf(Nibbles::unpack(key), value);
+            }
+            let root = hb.root();
+            for node in hb.take_proof_nodes().into_inner().into_values() {
+                self.preimages.insert(keccak256(&node), node);
+            }
+            root
+        }
+    }
+
+    impl TrieProvider for PreimageProvider {
+        type Error = String;
+
+        fn trie_node_by_hash(&self, key: B256) -> Result<TrieNode, Self::Error> {
+            let preimage =
+                self.preimages.get(&key).ok_or_else(|| "missing preimage".to_string())?;
+            TrieNode::decode(&mut preimage.as_ref()).map_err(|e| e.to_string())
+        }
+    }
+
+    impl TrieDBProvider for PreimageProvider {
+        fn bytecode_by_hash(&self, _code_hash: B256) -> Result<Bytes, String> {
+            Ok(Bytes::default())
+        }
+
+        fn header_by_hash(&self, _hash: B256) -> Result<Header, String> {
+            Ok(Header::default())
+        }
+    }
+
+    fn storage_leaves(slots: &BTreeMap<U256, U256>) -> BTreeMap<B256, Vec<u8>> {
+        slots
+            .iter()
+            .map(|(slot, value)| (keccak256(slot.to_be_bytes::<32>()), alloy_rlp::encode(value)))
+            .collect()
+    }
+
+    /// Computes the state root of `accounts` from scratch, adding its nodes to `provider`.
+    fn build_state(
+        accounts: &BTreeMap<Address, (u64, BTreeMap<U256, U256>)>,
+        provider: &mut PreimageProvider,
+    ) -> B256 {
+        let mut leaves = BTreeMap::new();
+        for (address, (balance, slots)) in accounts {
+            let account = TrieAccount {
+                nonce: 1,
+                balance: U256::from(*balance),
+                storage_root: provider.add_trie(&storage_leaves(slots)),
+                code_hash: KECCAK_EMPTY,
+            };
+            leaves.insert(keccak256(address), alloy_rlp::encode(account));
+        }
+        provider.add_trie(&leaves)
+    }
+
+    // Reading every account and slot before sealing must not change the state root: it must equal
+    // the root of the post-state built from scratch.
+    #[test]
+    fn test_state_root_after_reads_matches_post_state_from_scratch() {
+        let mut accounts = (1..=40u8)
+            .map(|i| {
+                let slots = (0..12u64).map(|s| (U256::from(s), U256::from(s * 1000 + 1))).collect();
+                (Address::repeat_byte(i), (u64::from(i) * 10, slots))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut provider = PreimageProvider::default();
+        let parent_root = build_state(&accounts, &mut provider);
+        let parent = Header { state_root: parent_root, ..Default::default() }.seal_slow();
+        let mut db = TrieDB::new(parent, provider, NoopTrieHinter);
+
+        for (address, (_, slots)) in &accounts {
+            db.basic(*address).unwrap().unwrap();
+            for slot in slots.keys() {
+                db.storage(*address, *slot).unwrap();
+            }
+        }
+        assert_eq!(db.state_root(&BundleState::default()).unwrap(), parent_root);
+
+        // Balance-only change (storage read only), one slot updated, one slot cleared, and one
+        // account destroyed.
+        let info = |balance: u64| AccountInfo {
+            balance: U256::from(balance),
+            nonce: 1,
+            code_hash: KECCAK_EMPTY,
+            ..Default::default()
+        };
+        let mut state = revm::primitives::HashMap::default();
+        state.insert(
+            Address::repeat_byte(3),
+            BundleAccount::new(
+                Some(info(30)),
+                Some(info(31)),
+                Default::default(),
+                AccountStatus::Changed,
+            ),
+        );
+        let mut storage = revm::primitives::HashMap::default();
+        storage.insert(U256::from(4), RvmStorageSlot::new_changed(U256::from(4001), U256::from(7)));
+        storage.insert(U256::from(5), RvmStorageSlot::new_changed(U256::from(5001), U256::ZERO));
+        state.insert(
+            Address::repeat_byte(9),
+            BundleAccount::new(Some(info(90)), Some(info(90)), storage, AccountStatus::Changed),
+        );
+        state.insert(
+            Address::repeat_byte(20),
+            BundleAccount::new(Some(info(200)), None, Default::default(), AccountStatus::Destroyed),
+        );
+        let root = db.state_root(&BundleState { state, ..Default::default() }).unwrap();
+
+        accounts.get_mut(&Address::repeat_byte(3)).unwrap().0 = 31;
+        let slots = &mut accounts.get_mut(&Address::repeat_byte(9)).unwrap().1;
+        slots.insert(U256::from(4), U256::from(7));
+        slots.remove(&U256::from(5));
+        accounts.remove(&Address::repeat_byte(20));
+        assert_eq!(root, build_state(&accounts, &mut PreimageProvider::default()));
     }
 }

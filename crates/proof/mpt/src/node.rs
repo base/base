@@ -2,6 +2,7 @@
 //! Patricia Trie.
 
 use alloc::{boxed::Box, string::ToString, vec, vec::Vec};
+use core::mem;
 
 use alloy_primitives::{B256, Bytes, keccak256};
 use alloy_rlp::{Buf, Decodable, EMPTY_STRING_CODE, Encodable, Header, length_of_length};
@@ -43,7 +44,8 @@ const NIBBLE_WIDTH: usize = 4;
 ///
 /// The [`TrieNode`] has several variants:
 /// - [`TrieNode::Empty`] represents an empty node.
-/// - [`TrieNode::Blinded`] represents a node that has been blinded by a commitment.
+/// - [`TrieNode::Blinded`] represents a node that has been blinded by a commitment. Once opened, it
+///   also holds the decoded node, so an unmodified subtree keeps its known commitment.
 /// - [`TrieNode::Leaf`] represents a 2-item node with the encoding `rlp([encoded_path, value])`.
 /// - [`TrieNode::Extension`] represents a 2-item pointer node with the encoding `rlp([encoded_path,
 ///   key])`.
@@ -51,8 +53,11 @@ const NIBBLE_WIDTH: usize = 4;
 ///   `rlp([ v0, ..., v15, value ])`.
 ///
 /// In the Ethereum Merkle Patricia Trie, nodes longer than an encoded 32 byte string (33 total
-/// bytes) are blinded with [keccak256] hashes. When a node is "opened", it is replaced with the
-/// [`TrieNode`] that is decoded from to the preimage of the hash.
+/// bytes) are blinded with [keccak256] hashes. When a node is "opened", the [`TrieNode`] decoded
+/// from the preimage of the hash is kept alongside the hash. Reads leave the hash in place, so
+/// sealing an unmodified subtree reuses it instead of re-encoding and re-hashing the subtree. The
+/// first insert or delete that reaches an opened node replaces it with its decoded node, which
+/// drops the hash of every node on the modified path.
 ///
 /// The [`alloy_rlp::Encodable`] and [`alloy_rlp::Decodable`] traits are implemented for
 /// [`TrieNode`], allowing for RLP encoding and decoding of the types for storage and retrieval. The
@@ -72,6 +77,11 @@ pub enum TrieNode {
     Blinded {
         /// The commitment that blinds the node.
         commitment: B256,
+        /// The node decoded from the commitment's preimage, once opened. It must only be read:
+        /// [`TrieNode::insert`] and [`TrieNode::delete`] replace the blinded node with it before
+        /// modifying it, so `commitment` always commits to this node.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        opened: Option<Box<Self>>,
     },
     /// A leaf node is a 2-item node with the encoding `rlp([encoded_path, value])`
     Leaf {
@@ -104,14 +114,14 @@ impl TrieNode {
     /// ## Returns
     /// - `Self` - The new blinded [`TrieNode`].
     pub const fn new_blinded(commitment: B256) -> Self {
-        Self::Blinded { commitment }
+        Self::Blinded { commitment, opened: None }
     }
 
     /// Blinds the [`TrieNode`].. Alternatively, if the [`TrieNode`] is a [`TrieNode::Blinded`] node
     /// already, its commitment is returned directly.
     pub fn blind(&self) -> B256 {
         match self {
-            Self::Blinded { commitment } => *commitment,
+            Self::Blinded { commitment, .. } => *commitment,
             Self::Empty => EMPTY_ROOT_HASH,
             _ => {
                 let mut rlp_buf = Vec::with_capacity(self.length());
@@ -121,18 +131,39 @@ impl TrieNode {
         }
     }
 
-    /// Unblinds the [`TrieNode`] if it is a [`TrieNode::Blinded`] node.
+    /// Opens the [`TrieNode`] if it is a [`TrieNode::Blinded`] node that has not been opened yet.
+    ///
+    /// A fetched node that is encoded in at least 32 bytes is kept in `opened`, next to its
+    /// commitment. Any other fetched node replaces `self`, as its parent would not refer to it
+    /// by hash.
     pub fn unblind<F: TrieProvider>(&mut self, fetcher: &F) -> TrieNodeResult<()> {
-        if let Self::Blinded { commitment } = self {
+        if let Self::Blinded { commitment, opened: opened @ None } = self {
             if *commitment == EMPTY_ROOT_HASH {
                 // If the commitment is the empty root hash, the node is empty, and we don't need to
                 // reach out to the fetcher.
                 *self = Self::Empty;
             } else {
-                *self = fetcher
+                let node = fetcher
                     .trie_node_by_hash(*commitment)
                     .map_err(|e| TrieNodeError::Provider(e.to_string()))?;
+                if matches!(node, Self::Leaf { .. } | Self::Extension { .. } | Self::Branch { .. })
+                    && node.length() >= B256::ZERO.len()
+                {
+                    *opened = Some(Box::new(node));
+                } else {
+                    *self = node;
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// Opens `self` if it is blinded and replaces it with its decoded node, dropping the
+    /// commitment. Called before `self` is modified.
+    fn reveal<F: TrieProvider>(&mut self, fetcher: &F) -> TrieNodeResult<()> {
+        self.unblind(fetcher)?;
+        if let Self::Blinded { opened: Some(node), .. } = self {
+            *self = mem::replace(node.as_mut(), Self::Empty);
         }
         Ok(())
     }
@@ -154,7 +185,7 @@ impl TrieNode {
         &'a mut self,
         path: &Nibbles,
         fetcher: &F,
-    ) -> TrieNodeResult<Option<&'a mut Bytes>> {
+    ) -> TrieNodeResult<Option<&'a Bytes>> {
         match self {
             Self::Branch { stack } => {
                 let branch_nibble = path.get(0).ok_or(TrieNodeError::PathTooShort)? as usize;
@@ -163,7 +194,7 @@ impl TrieNode {
                     .map(|node| node.open(&path.slice(BRANCH_NODE_NIBBLES..), fetcher))
                     .unwrap_or(Ok(None))
             }
-            Self::Leaf { prefix, value } => Ok((path == prefix).then_some(value)),
+            Self::Leaf { prefix, value } => Ok((path == prefix).then_some(&*value)),
             Self::Extension { prefix, node } => {
                 if path.slice(..prefix.len()) == *prefix {
                     // Follow extension branch
@@ -173,7 +204,8 @@ impl TrieNode {
                     Ok(None)
                 }
             }
-            Self::Blinded { .. } => {
+            Self::Blinded { opened: Some(node), .. } => node.open(path, fetcher),
+            Self::Blinded { opened: None, .. } => {
                 self.unblind(fetcher)?;
                 self.open(path, fetcher)
             }
@@ -298,7 +330,7 @@ impl TrieNode {
             Self::Blinded { .. } => {
                 // If a blinded node is approached, reveal the node and continue the insertion
                 // recursion.
-                self.unblind(fetcher)?;
+                self.reveal(fetcher)?;
                 self.insert(path, value, fetcher)
             }
         }
@@ -346,7 +378,7 @@ impl TrieNode {
                 self.collapse_if_possible(fetcher)
             }
             Self::Blinded { .. } => {
-                self.unblind(fetcher)?;
+                self.reveal(fetcher)?;
                 self.delete(path, fetcher)
             }
         }
@@ -419,7 +451,7 @@ impl TrieNode {
                             };
                         }
                         Self::Blinded { .. } => {
-                            non_empty_node.unblind(fetcher)?;
+                            non_empty_node.reveal(fetcher)?;
                             self.collapse_if_possible(fetcher)?;
                         }
                         _ => {}
@@ -472,7 +504,7 @@ impl TrieNode {
     pub(crate) fn payload_length(&self) -> usize {
         match self {
             Self::Empty => 0,
-            Self::Blinded { commitment } => commitment.len(),
+            Self::Blinded { commitment, .. } => commitment.len(),
             Self::Leaf { prefix, value } => {
                 let mut encoded_key_len = prefix.len() / 2 + 1;
                 if encoded_key_len != 1 {
@@ -517,7 +549,7 @@ impl Encodable for TrieNode {
         let payload_length = self.payload_length();
         match self {
             Self::Empty => out.put_u8(EMPTY_STRING_CODE),
-            Self::Blinded { commitment } => commitment.encode(out),
+            Self::Blinded { commitment, .. } => commitment.encode(out),
             Self::Leaf { prefix, value } => {
                 // Encode the leaf node's header and key-value pair.
                 Header { list: true, payload_length }.encode(out);
@@ -555,7 +587,7 @@ impl Encodable for TrieNode {
     fn length(&self) -> usize {
         match self {
             Self::Empty => 1,
-            Self::Blinded { commitment } => commitment.length(),
+            Self::Blinded { commitment, .. } => commitment.length(),
             Self::Leaf { .. } | Self::Extension { .. } | Self::Branch { .. } => {
                 let payload_length = self.payload_length();
                 Header { list: true, payload_length }.length() + payload_length
@@ -606,12 +638,12 @@ impl Decodable for TrieNode {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{collections::BTreeMap, vec, vec::Vec};
+    use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
 
     use alloy_primitives::{b256, bytes, hex, keccak256};
     use alloy_rlp::{Decodable, EMPTY_STRING_CODE, Encodable};
-    use alloy_trie::{HashBuilder, Nibbles};
-    use rand::prelude::IteratorRandom;
+    use alloy_trie::{HashBuilder, Nibbles, proof::ProofRetainer};
+    use rand::{Rng, SeedableRng, prelude::IteratorRandom, rngs::StdRng};
 
     use super::*;
     use crate::{
@@ -789,6 +821,319 @@ mod tests {
         };
 
         assert_eq!(node, expected);
+    }
+
+    /// A trie operation applied to both the [`TrieNode`] under test and the reference key set.
+    #[derive(Debug, Clone)]
+    enum Op {
+        Get(B256),
+        Upsert(B256, Bytes),
+        Delete(B256),
+    }
+
+    /// Computes the root of `entries` from scratch.
+    fn reference_root(entries: &BTreeMap<B256, Bytes>) -> B256 {
+        let mut hb = HashBuilder::default();
+        for (key, value) in entries {
+            hb.add_leaf(Nibbles::unpack(key), value);
+        }
+        hb.root()
+    }
+
+    /// Builds the trie for `entries`, returning its root and the preimage of every node.
+    fn trie_with_preimages(entries: &BTreeMap<B256, Bytes>) -> (B256, BTreeMap<B256, Bytes>) {
+        let targets = entries.keys().map(Nibbles::unpack).collect::<Vec<_>>();
+        let mut hb = HashBuilder::default().with_proof_retainer(ProofRetainer::new(targets));
+        for (key, value) in entries {
+            hb.add_leaf(Nibbles::unpack(key), value);
+        }
+        let root = hb.root();
+        let preimages = hb
+            .take_proof_nodes()
+            .into_inner()
+            .into_values()
+            .map(|node| (keccak256(&node), node))
+            .collect();
+        (root, preimages)
+    }
+
+    /// Maps a commitment to an opaque label that is not the hash of any node encoding.
+    fn label(commitment: B256) -> B256 {
+        keccak256([commitment.as_slice(), b"label"].concat())
+    }
+
+    fn relabel(node: TrieNode) -> TrieNode {
+        match node {
+            TrieNode::Blinded { commitment, .. } => TrieNode::new_blinded(label(commitment)),
+            TrieNode::Extension { prefix, node } => {
+                TrieNode::Extension { prefix, node: Box::new(relabel(*node)) }
+            }
+            TrieNode::Branch { stack } => {
+                TrieNode::Branch { stack: stack.into_iter().map(relabel).collect() }
+            }
+            other => other,
+        }
+    }
+
+    /// Rewrites a trie so that every node is stored under, and referenced by, an opaque label
+    /// instead of its hash. Sealing such a trie returns a label only for nodes whose known
+    /// commitment is reused; re-deriving a node's commitment from its encoding yields a value
+    /// that is not a label.
+    fn labelled_preimages(preimages: &BTreeMap<B256, Bytes>) -> BTreeMap<B256, Bytes> {
+        preimages
+            .iter()
+            .map(|(hash, rlp)| {
+                let node = relabel(TrieNode::decode(&mut rlp.as_ref()).unwrap());
+                let mut buf = Vec::new();
+                node.encode(&mut buf);
+                (label(*hash), buf.into())
+            })
+            .collect()
+    }
+
+    /// Applies `op` to `trie` and `model`, checking reads against the model.
+    fn apply_op(
+        trie: &mut TrieNode,
+        model: &mut BTreeMap<B256, Bytes>,
+        op: &Op,
+        fetcher: &TrieNodeProvider,
+    ) {
+        match op {
+            Op::Get(key) => {
+                let value = trie.open(&Nibbles::unpack(key), fetcher).unwrap().cloned();
+                assert_eq!(value.as_ref(), model.get(key), "read of {key}");
+            }
+            Op::Upsert(key, value) => {
+                trie.insert(&Nibbles::unpack(key), value.clone(), fetcher).unwrap();
+                model.insert(*key, value.clone());
+            }
+            Op::Delete(key) => {
+                trie.delete(&Nibbles::unpack(key), fetcher).unwrap();
+                model.remove(key);
+            }
+        }
+    }
+
+    /// Opens a trie holding `initial` from its root commitment, applies `ops`, and checks after
+    /// every operation that the root equals the root of the resulting key set built from scratch.
+    fn assert_ops_match_reference(initial: &BTreeMap<B256, Bytes>, ops: &[Op]) {
+        let (root, preimages) = trie_with_preimages(initial);
+        let fetcher = TrieNodeProvider::new(preimages);
+        let mut trie = TrieNode::new_blinded(root);
+        let mut model = initial.clone();
+        for (i, op) in ops.iter().enumerate() {
+            apply_op(&mut trie, &mut model, op, &fetcher);
+            assert_eq!(trie.blind(), reference_root(&model), "root after op {i}: {op:?}");
+        }
+    }
+
+    /// A 32-byte key starting with `prefix`.
+    fn key(prefix: &[u8]) -> B256 {
+        let mut key = B256::repeat_byte(0x5a);
+        key[..prefix.len()].copy_from_slice(prefix);
+        key
+    }
+
+    /// A value long enough that its leaf is referenced by hash.
+    fn long_value(byte: u8) -> Bytes {
+        vec![byte; 64].into()
+    }
+
+    /// Random key; clustered keys share leading nibbles, producing extension nodes.
+    fn random_key(rng: &mut StdRng, clustered: bool) -> B256 {
+        let mut key: [u8; 32] = rng.random();
+        if clustered {
+            for byte in &mut key[..3] {
+                *byte = [0x00, 0x01, 0x10, 0x11][rng.random_range(0..4)];
+            }
+        }
+        key.into()
+    }
+
+    /// Random value: account-like values are long, storage-like values are 1 to 33 bytes so
+    /// that some leaves are inlined in their parent.
+    fn random_value(rng: &mut StdRng, account_like: bool) -> Bytes {
+        let len = if account_like { rng.random_range(70..110) } else { rng.random_range(1..=33) };
+        (0..len).map(|_| rng.random::<u8>()).collect::<Vec<_>>().into()
+    }
+
+    fn random_entries(rng: &mut StdRng, count: usize, account_like: bool) -> BTreeMap<B256, Bytes> {
+        (0..count)
+            .map(|_| (random_key(rng, !account_like), random_value(rng, account_like)))
+            .collect()
+    }
+
+    /// Random mix of reads, inserts, updates and deletes over a seeded trie.
+    fn random_ops(
+        rng: &mut StdRng,
+        initial: &BTreeMap<B256, Bytes>,
+        count: usize,
+        account_like: bool,
+    ) -> Vec<Op> {
+        let mut keys = initial.keys().copied().collect::<Vec<_>>();
+        let mut ops = Vec::with_capacity(count);
+        for _ in 0..count {
+            let roll = rng.random_range(0..100);
+            let existing = (!keys.is_empty()).then(|| rng.random_range(0..keys.len()));
+            let op = match (roll, existing) {
+                (0..40, Some(i)) => Op::Get(keys[i]),
+                (40..60, Some(i)) => Op::Upsert(keys[i], random_value(rng, account_like)),
+                (60..80, Some(i)) => Op::Delete(keys.swap_remove(i)),
+                (80..90, _) => Op::Get(random_key(rng, !account_like)),
+                _ => {
+                    let key = random_key(rng, !account_like);
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                    Op::Upsert(key, random_value(rng, account_like))
+                }
+            };
+            ops.push(op);
+        }
+        ops
+    }
+
+    #[test]
+    fn test_random_ops_root_matches_reference() {
+        for seed in 0..64 {
+            for (account_like, size) in [(true, 300), (false, 24), (false, 3)] {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let initial = random_entries(&mut rng, size, account_like);
+                let ops = random_ops(&mut rng, &initial, 120, account_like);
+                assert_ops_match_reference(&initial, &ops);
+            }
+        }
+    }
+
+    #[test]
+    fn test_ops_on_empty_trie_match_reference() {
+        let k = key(&[0x12]);
+        assert_ops_match_reference(
+            &BTreeMap::new(),
+            &[
+                Op::Get(k),
+                Op::Upsert(k, long_value(1)),
+                Op::Get(k),
+                Op::Delete(k),
+                Op::Get(k),
+                Op::Upsert(k, bytes!("01")),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_ops_on_single_leaf_match_reference() {
+        let (k, other) = (key(&[0x12]), key(&[0x13]));
+        for value in [long_value(1), bytes!("01")] {
+            assert_ops_match_reference(
+                &BTreeMap::from([(k, value)]),
+                &[
+                    Op::Get(k),
+                    Op::Get(other),
+                    Op::Upsert(k, long_value(2)),
+                    Op::Get(k),
+                    Op::Upsert(other, long_value(3)),
+                    Op::Delete(k),
+                    Op::Get(other),
+                    Op::Delete(other),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn test_read_then_update_same_leaf_matches_reference() {
+        let keys = [key(&[0x11]), key(&[0x12]), key(&[0x21]), key(&[0x22, 0x33])];
+        let initial = keys.iter().map(|k| (*k, long_value(k[0]))).collect();
+        assert_ops_match_reference(
+            &initial,
+            &[Op::Get(keys[0]), Op::Upsert(keys[0], long_value(9)), Op::Get(keys[0])],
+        );
+    }
+
+    #[test]
+    fn test_update_sibling_of_read_path_matches_reference() {
+        let keys = [key(&[0x11]), key(&[0x12]), key(&[0x21]), key(&[0x22, 0x33])];
+        let initial = keys.iter().map(|k| (*k, long_value(k[0]))).collect();
+        assert_ops_match_reference(
+            &initial,
+            &[
+                Op::Get(keys[0]),
+                Op::Get(keys[2]),
+                Op::Upsert(keys[1], long_value(9)),
+                Op::Upsert(key(&[0x13]), long_value(8)),
+                Op::Get(keys[0]),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_delete_moving_read_sibling_up_matches_reference() {
+        // Each case reads a subtree, then deletes its only sibling so the read subtree is merged
+        // into its parent: a leaf, an extension over a branch, and a branch.
+        let other = key(&[0x90]);
+        let cases = [
+            vec![key(&[0x11]), key(&[0x12])],
+            vec![key(&[0x11, 0x11, 0x10]), key(&[0x11, 0x11, 0x20]), key(&[0x12])],
+            vec![key(&[0x11, 0x10]), key(&[0x11, 0x20]), key(&[0x12])],
+        ];
+        for keys in cases {
+            let mut initial: BTreeMap<_, _> = keys.iter().map(|k| (*k, long_value(k[1]))).collect();
+            initial.insert(other, long_value(0x90));
+            let deleted = *keys.last().unwrap();
+            let mut ops = keys[..keys.len() - 1].iter().map(|k| Op::Get(*k)).collect::<Vec<_>>();
+            ops.extend([Op::Delete(deleted), Op::Get(keys[0]), Op::Delete(other)]);
+            ops.extend(keys[..keys.len() - 1].iter().map(|k| Op::Get(*k)));
+            assert_ops_match_reference(&initial, &ops);
+        }
+    }
+
+    #[test]
+    fn test_seal_read_only_trie_reuses_opened_commitments() {
+        for (account_like, size) in [(true, 256), (false, 64)] {
+            let mut rng = StdRng::seed_from_u64(7);
+            let entries = random_entries(&mut rng, size, account_like);
+            let (root, preimages) = trie_with_preimages(&entries);
+            let fetcher = TrieNodeProvider::new(labelled_preimages(&preimages));
+
+            let mut trie = TrieNode::new_blinded(label(root));
+            for (key, value) in entries.iter().step_by(2) {
+                assert_eq!(
+                    trie.open(&Nibbles::unpack(key), &fetcher).unwrap().cloned(),
+                    Some(value.clone())
+                );
+            }
+            trie.open(&Nibbles::unpack(random_key(&mut rng, !account_like)), &fetcher).unwrap();
+
+            assert_eq!(trie.blind(), label(root));
+        }
+    }
+
+    #[test]
+    fn test_seal_after_one_update_rehashes_only_its_path() {
+        for (account_like, size) in [(true, 256), (false, 64)] {
+            let mut rng = StdRng::seed_from_u64(11);
+            let entries = random_entries(&mut rng, size, account_like);
+            let (root, preimages) = trie_with_preimages(&entries);
+            let fetcher = TrieNodeProvider::new(labelled_preimages(&preimages));
+            let (updated_key, _) = entries.iter().nth(size / 3).unwrap();
+            let updated_path = Nibbles::unpack(updated_key);
+            let new_value = random_value(&mut rng, account_like);
+
+            // Only the updated path is opened.
+            let mut update_only = TrieNode::new_blinded(label(root));
+            update_only.insert(&updated_path, new_value.clone(), &fetcher).unwrap();
+
+            // Every other leaf is read before the same update.
+            let mut read_then_update = TrieNode::new_blinded(label(root));
+            for key in entries.keys() {
+                read_then_update.open(&Nibbles::unpack(key), &fetcher).unwrap();
+            }
+            read_then_update.insert(&updated_path, new_value, &fetcher).unwrap();
+
+            assert_ne!(update_only.blind(), label(root));
+            assert_eq!(read_then_update.blind(), update_only.blind());
+        }
     }
 
     proptest::proptest! {
