@@ -358,6 +358,10 @@ pub trait AggregateVerifierClient: Send + Sync {
     /// Queries game details from a game proxy address.
     async fn game_info(&self, game_address: Address) -> Result<GameInfo, ContractError>;
 
+    /// Returns the parent game's proxy address (`Address::ZERO` when the game starts from the
+    /// anchor state).
+    async fn parent_address(&self, game_address: Address) -> Result<Address, ContractError>;
+
     /// Returns the game type ID of a game proxy.
     async fn game_type(&self, game_address: Address) -> Result<u32, ContractError>;
 
@@ -602,6 +606,13 @@ impl AggregateVerifierClient for AggregateVerifierContractClient {
             .map_err(|_| ContractError::validation("l2SequenceNumber overflows u64"))?;
 
         Ok(GameInfo { root_claim, l2_block_number, parent_address })
+    }
+
+    async fn parent_address(&self, game_address: Address) -> Result<Address, ContractError> {
+        let contract =
+            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
+
+        contract_call!(contract.parentAddress().call(), "parentAddress failed")
     }
 
     async fn game_type(&self, game_address: Address) -> Result<u32, ContractError> {

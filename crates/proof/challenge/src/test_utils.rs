@@ -235,6 +235,8 @@ pub struct MockAggregateVerifier {
     pub games: Mutex<HashMap<Address, MockGameState>>,
     /// Addresses passed to `game_info`, used by tests that assert cached reads.
     pub game_info_reads: Mutex<Vec<Address>>,
+    /// Addresses passed to `parent_address`, used by tests that assert read counts.
+    pub parent_address_reads: Mutex<Vec<Address>>,
     /// Addresses passed to `status`, used by tests that assert cached reads.
     pub status_reads: Mutex<Vec<Address>>,
     /// Addresses passed to `delayed_weth`, used by tests that assert cached reads.
@@ -257,6 +259,7 @@ impl MockAggregateVerifier {
         Self {
             games: Mutex::new(games),
             game_info_reads: Mutex::new(Vec::new()),
+            parent_address_reads: Mutex::new(Vec::new()),
             status_reads: Mutex::new(Vec::new()),
             delayed_weth_reads: Mutex::new(Vec::new()),
             intermediate_block_interval_reads: Mutex::new(Vec::new()),
@@ -339,6 +342,11 @@ impl AggregateVerifierClient for MockAggregateVerifier {
     async fn game_info(&self, game_address: Address) -> Result<GameInfo, ContractError> {
         self.game_info_reads.lock().unwrap().push(game_address);
         self.get(game_address, |s| s.game_info)
+    }
+
+    async fn parent_address(&self, game_address: Address) -> Result<Address, ContractError> {
+        self.parent_address_reads.lock().unwrap().push(game_address);
+        self.get(game_address, |s| s.game_info.parent_address)
     }
 
     async fn game_type(&self, _game_address: Address) -> Result<u32, ContractError> {
