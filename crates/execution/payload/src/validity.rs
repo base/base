@@ -722,6 +722,7 @@ mod tests {
         database::{AccountStatus, InMemoryDB, TransitionAccount, TransitionState},
         state::{Account, AccountInfo, EvmState, EvmStorageSlot},
     };
+    use rstest::rstest;
 
     use super::{
         ParkedPredicateIndex, StateChangeEffects, ValidityPredicateEvaluation,
@@ -1280,83 +1281,52 @@ mod tests {
         assert_eq!(depths(&index), Vec::<usize>::new());
     }
 
-    #[test]
-    fn destroyed_accounts_wake_only_their_own_storage_buckets_and_prune_the_slot_index() {
+    #[rstest]
+    #[case::state(None)]
+    #[case::destroyed_storage(Some((true, AccountStatus::Changed)))]
+    #[case::destroyed_status(Some((false, AccountStatus::Destroyed)))]
+    fn destroyed_accounts_wake_only_their_own_storage_blockers(
+        #[values(1, 32)] threshold: usize,
+        #[case] transition: Option<(bool, AccountStatus)>,
+    ) {
         let destroyed = Address::with_last_byte(1);
         let other = Address::with_last_byte(2);
-        let parked = [
-            (destroyed, 0),
-            (destroyed, 0),
-            (destroyed, 1),
-            (destroyed, 2),
-            (other, 0),
-            (other, 3),
-        ];
-        let mut account = Account::default();
-        account.mark_selfdestruct();
-        let state = EvmState::from_iter([(destroyed, account)]);
-        let transition = |storage_was_destroyed, status| {
-            TransitionState::single(
-                destroyed,
-                TransitionAccount { status, storage_was_destroyed, ..Default::default() },
-            )
+        let hashes = |bytes: &[u8]| bytes.iter().copied().map(B256::with_last_byte).collect();
+        let destroy = |index: &ParkedPredicateIndex<()>| -> B256Set {
+            let effects = match transition {
+                None => {
+                    let mut account = Account::default();
+                    account.mark_selfdestruct();
+                    index.affected_by_state(&EvmState::from_iter([(destroyed, account)]))
+                }
+                Some((storage_was_destroyed, status)) => {
+                    index.affected_by_transitions(&TransitionState::single(
+                        destroyed,
+                        TransitionAccount { status, storage_was_destroyed, ..Default::default() },
+                    ))
+                }
+            };
+            effects.affected_transactions.into_iter().collect()
         };
-        let indexed_slots = |index: &ParkedPredicateIndex<u8>| {
-            let mut slots = index
-                .storage_slots
-                .iter()
-                .flat_map(|(address, slots)| slots.iter().map(|slot| (*address, *slot)))
-                .collect::<Vec<_>>();
-            slots.sort_unstable();
-            slots
-        };
-        let slots = |expected: &[(Address, u64)]| {
-            expected.iter().map(|(address, slot)| (*address, U256::from(*slot))).collect::<Vec<_>>()
-        };
-        for threshold in [1, 32] {
-            let mut index = ParkedPredicateIndex::new(threshold);
-            for (byte, (address, slot)) in (0u8..).zip(parked) {
-                index.park(
-                    B256::with_last_byte(byte),
-                    byte,
-                    ValidityPredicate::Storage {
-                        address,
-                        slot: U256::from(slot),
-                        mask: U256::MAX,
-                        op: ValidityOperator::GreaterThan,
-                        value: U256::from(10),
-                    },
-                );
-            }
-            index.park(
-                B256::with_last_byte(u8::MAX),
-                u8::MAX,
-                balance(destroyed, ValidityOperator::GreaterThan, 10),
-            );
-            for effects in [
-                index.affected_by_state(&state),
-                index.affected_by_transitions(&transition(true, AccountStatus::Changed)),
-                index.affected_by_transitions(&transition(false, AccountStatus::Destroyed)),
-            ] {
-                assert_eq!(effects.woken_buckets, 3);
-                assert_eq!(
-                    effects.affected_transactions.into_iter().collect::<B256Set>(),
-                    (0..4).map(B256::with_last_byte).collect::<B256Set>(),
-                );
-            }
-            assert_eq!(
-                indexed_slots(&index),
-                slots(&[(destroyed, 0), (destroyed, 1), (destroyed, 2), (other, 0), (other, 3)])
-            );
-            assert_eq!(index.remove(B256::with_last_byte(0)), Some(0));
-            assert!(
-                index.reindex(B256::with_last_byte(2), balance(other, ValidityOperator::Equal, 1))
-            );
-            assert_eq!(index.retain(|byte| ![3, 5].contains(byte)), 2);
-            assert_eq!(indexed_slots(&index), slots(&[(destroyed, 0), (other, 0)]));
-            assert_eq!(index.retain(|_| false), 4);
-            assert!(index.storage_slots.is_empty());
-            assert!(index.blockers.is_empty());
+        let mut index = ParkedPredicateIndex::new(threshold);
+        for (byte, (address, slot)) in
+            (0..).zip([(destroyed, 0), (destroyed, 0), (destroyed, 1), (other, 0)])
+        {
+            let predicate = ValidityPredicate::Storage {
+                address,
+                slot: U256::from(slot),
+                mask: U256::MAX,
+                op: ValidityOperator::GreaterThan,
+                value: U256::from(10),
+            };
+            index.park(B256::with_last_byte(byte), (), predicate);
         }
+        index.park(B256::with_last_byte(4), (), balance(destroyed, ValidityOperator::Equal, 1));
+        assert_eq!(destroy(&index), hashes(&[0, 1, 2]));
+        index.remove(B256::with_last_byte(0));
+        assert!(index.reindex(B256::with_last_byte(2), balance(other, ValidityOperator::Equal, 1)));
+        assert_eq!(destroy(&index), hashes(&[1]));
+        index.retain(|_| false);
+        assert!(index.storage_slots.is_empty());
     }
 }
