@@ -81,21 +81,24 @@ const MAX_FALLBACK_RESOLVES_PER_SCAN: usize = 16;
 
 /// What an ancestor walk learned about the chain below a game, as of that game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChainState {
+pub enum ChainState {
     /// Every ancestor is resolved or queued, so the game can be queued.
     Ready,
     /// The scan's resolve cap was reached; the rest of the chain waits for a later scan.
     Deferred,
-    /// A read failed or the read budget ran out, so the chain state is unknown for this scan.
+    /// A read failed or the read budget ran out before any stalled ancestor was confirmed, so
+    /// the chain state is unknown for this scan.
     Waiting,
-    /// The newest unresolved ancestor that is not game-over blocks the chain. Holds the game
-    /// directly below it, the only game whose resolve can succeed, when that ancestor is
-    /// blacklisted or retired.
+    /// An unresolved ancestor that is not game-over blocks the chain. Holds the game directly
+    /// below it, the only game whose resolve can succeed, when that ancestor is blacklisted or
+    /// retired. Once confirmed, a later read failure or exhausted read budget keeps this state.
     Stalled(Address),
 }
 
 /// Per-scan state shared by every ancestor walk of one discovery scan.
-struct AncestorScan {
+#[derive(Debug)]
+pub struct AncestorScan {
+    /// RPC reads the scan may still make.
     reads_left: usize,
     /// Games walked in this scan, mapped to the state of their chain.
     visited: HashMap<Address, ChainState>,
@@ -110,7 +113,8 @@ struct AncestorScan {
 }
 
 impl AncestorScan {
-    fn take_read(&mut self) -> Option<()> {
+    /// Spends one read from the scan's budget, or returns `None` when none is left.
+    pub fn take_read(&mut self) -> Option<()> {
         self.reads_left = self.reads_left.checked_sub(1)?;
         Some(())
     }
@@ -272,12 +276,14 @@ impl<C: Clock> BondManager<C> {
     /// budget runs out, or [`MAX_RESOLVES_PER_SCAN`] is reached; the rest of the chain waits for
     /// later scans. An owned game is queued once its whole chain is queued or resolved.
     ///
-    /// Past a stalled ancestor the walk keeps reading newer ancestors: a resolved one clears the
-    /// stall, and queuing continues from it. A chain that stays stalled gets one fallback resolve
-    /// for the game directly below its newest stalled ancestor, which succeeds when that ancestor
-    /// is blacklisted or retired and otherwise fails gas estimation. Fallbacks are deduplicated,
-    /// capped by [`MAX_FALLBACK_RESOLVES_PER_SCAN`], sent after the capped resolves and not
-    /// counted against them. A chain whose state is unknown gets none and waits for a later scan.
+    /// Past a stalled ancestor the walk keeps reading the `resolvedAt` of newer ancestors: a
+    /// resolved one clears the stall, and queuing continues from it. A chain that stays stalled
+    /// gets one fallback resolve for the game directly below its stalled ancestor, which
+    /// succeeds when that ancestor is blacklisted or retired and otherwise fails gas estimation.
+    /// The stall is kept when the read budget runs out or a read fails later in the walk.
+    /// Fallbacks are deduplicated, capped by [`MAX_FALLBACK_RESOLVES_PER_SCAN`], sent after the
+    /// capped resolves and not counted against them. A chain whose state is unknown because no
+    /// stalled ancestor was confirmed gets none and waits for a later scan.
     async fn with_ancestor_resolves(
         &mut self,
         actions: Vec<BondAction>,
@@ -389,7 +395,8 @@ impl<C: Clock> BondManager<C> {
     /// Returns the chain state after `ancestor`, whose child on the walked chain is `child`.
     ///
     /// A resolved ancestor clears any stall. An unresolved game-over one is queued while the
-    /// chain is ready; below a stalled ancestor it is only read, to find the newest stalled one.
+    /// chain is ready; below a stalled ancestor only its resolution is read, which costs one read
+    /// per ancestor, and a read that fails or exceeds the budget keeps the stall.
     async fn advance_ancestor(
         &mut self,
         ancestor: Address,
@@ -401,12 +408,19 @@ impl<C: Clock> BondManager<C> {
         if matches!(state, ChainState::Deferred | ChainState::Waiting) {
             return state;
         }
+        let stalled = matches!(state, ChainState::Stalled(_));
         match self.is_resolved(ancestor, scan, verifier_client).await {
             Some(true) => return ChainState::Ready,
             Some(false) => {}
+            // A confirmed stall point is kept when the rest of the walk cannot be read.
+            None if stalled => return state,
             None => return ChainState::Waiting,
         }
-        if state == ChainState::Ready && scan.resolves.len() >= MAX_RESOLVES_PER_SCAN {
+        // Below a stalled ancestor only a resolved ancestor matters, so skip the `gameOver` read.
+        if stalled {
+            return state;
+        }
+        if scan.resolves.len() >= MAX_RESOLVES_PER_SCAN {
             return ChainState::Deferred;
         }
         if scan.take_read().is_none() {
@@ -1496,8 +1510,8 @@ mod tests {
     #[tokio::test]
     async fn scan_continues_past_stalled_ancestor_when_newer_ancestor_resolves_between_scans() {
         let (verifier, [_, a1, a2]) = stalled_root_chain();
-        // `a2` is not over in the first scan, so it is the newest stalled ancestor and only the
-        // owned game directly below it can be sent then.
+        // `a2` is not over in the first scan either, but below the stalled `a0` only resolution
+        // is read, so the fallback targets the game directly below `a0`.
         verifier.games.lock().unwrap().get_mut(&a2).unwrap().game_over = false;
         let (submitter, tx_manager) = bond_submitter(many_receipts(8));
         let mut mgr = manager(
@@ -1508,7 +1522,7 @@ mod tests {
         );
 
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
-        assert_eq!(recorded_targets(&tx_manager), vec![addr(0)]);
+        assert_eq!(recorded_targets(&tx_manager), vec![a1]);
 
         {
             let mut games = verifier.games.lock().unwrap();
@@ -1578,6 +1592,38 @@ mod tests {
         let targets = recorded_targets(&tx_manager);
         assert!(!targets.is_empty() && targets.len() < depth, "{}", targets.len());
         assert_eq!(targets, ancestors[..targets.len()]);
+    }
+
+    #[tokio::test]
+    async fn scan_sends_fallback_for_long_chain_with_cached_links_and_stalled_oldest_ancestor() {
+        let depth = 100;
+        let (verifier, ancestors) = backlog(depth);
+        verifier.games.lock().unwrap().get_mut(&ancestors[0]).unwrap().game_over = false;
+        let (submitter, tx_manager) = bond_submitter(many_receipts(4 * MAX_RESOLVES_PER_SCAN));
+        let mut mgr = manager(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+        mgr.parent_links.insert(addr(0), ancestors[depth - 1]);
+        mgr.parent_links.insert(ancestors[0], registry_addr());
+        for pair in ancestors.windows(2) {
+            mgr.parent_links.insert(pair[1], pair[0]);
+        }
+
+        let before = ancestor_read_count(&verifier);
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        assert!(ancestor_read_count(&verifier) - before <= MAX_ANCESTOR_READS_PER_SCAN);
+        // The game directly below the stalled ancestor is the only one that can resolve.
+        assert_eq!(recorded_targets(&tx_manager), vec![ancestors[1]]);
+
+        verifier.games.lock().unwrap().get_mut(&ancestors[1]).unwrap().resolved_at = 1;
+        mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        assert_eq!(recorded_targets(&tx_manager)[1..], ancestors[2..2 + MAX_RESOLVES_PER_SCAN]);
     }
 
     /// Builds an unowned ancestor chain of `depth` games below an owned tip at `addr(0)`.

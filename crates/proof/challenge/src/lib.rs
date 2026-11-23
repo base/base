@@ -55,7 +55,7 @@ pub use validator::{
 };
 
 mod bond;
-pub use bond::{BondManager, BondManagerConfig};
+pub use bond::{AncestorScan, BondManager, BondManagerConfig, ChainState};
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
