@@ -25,6 +25,14 @@ enum BondAction {
 
 const FINALITY_METRIC_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Maximum number of `resolve()` transactions submitted by one discovery scan.
+///
+/// Each resolve is sent sequentially and awaits its receipt, so an uncapped backlog of finished
+/// games would hold the driver step for many confirmations. Ancestors are queued first, so the
+/// cap takes the oldest games and later scans pick up the remainder. Unlock and withdraw actions
+/// are not counted.
+const MAX_RESOLVES_PER_SCAN: usize = 16;
+
 /// Configuration for bond discovery and claiming.
 #[derive(Debug)]
 pub struct BondManagerConfig {
@@ -171,7 +179,8 @@ impl<C: Clock> BondManager<C> {
     }
 
     /// Returns `actions` with resolves first, each preceded by resolves for its unresolved,
-    /// game-over ancestors in ancestor-first order.
+    /// game-over ancestors in ancestor-first order. At most [`MAX_RESOLVES_PER_SCAN`] resolves are
+    /// returned, oldest ancestors first; later scans pick up the remainder.
     ///
     /// `resolve()` requires the parent game to be resolved, so an unresolved parent with another
     /// bond recipient would otherwise keep every descendant unresolved. Ancestors are only
@@ -192,6 +201,9 @@ impl<C: Clock> BondManager<C> {
         let mut blocked = HashSet::new();
 
         for action in resolves {
+            if ordered.len() >= MAX_RESOLVES_PER_SCAN {
+                break;
+            }
             let game_address = action.game_address();
             if settled.contains(&game_address) {
                 continue;
@@ -243,6 +255,7 @@ impl<C: Clock> BondManager<C> {
             }
         }
 
+        ordered.truncate(MAX_RESOLVES_PER_SCAN);
         ordered.extend(others);
         ordered
     }
@@ -958,6 +971,52 @@ mod tests {
         let mut state = state;
         state.game_info.parent_address = parent;
         state
+    }
+
+    #[tokio::test]
+    async fn scan_caps_resolves_and_continues_oldest_first_on_next_scan() {
+        let claim_addr = claim_addr();
+        let other = Address::repeat_byte(0xDD);
+        let tip = addr(0);
+        let ancestor = |depth: usize| Address::repeat_byte(0x20 + depth as u8);
+        let depth = MAX_RESOLVES_PER_SCAN + 3;
+        let mut games = HashMap::new();
+        for d in 1..=depth {
+            let parent = if d == depth { registry_addr() } else { ancestor(d + 1) };
+            games.insert(
+                ancestor(d),
+                child_game(parent, game_state(other, Address::ZERO, 0, false)),
+            );
+        }
+        games.insert(tip, child_game(ancestor(1), game_state(other, claim_addr, 0, false)));
+        let verifier = Arc::new(MockAggregateVerifier::new(games));
+        let (submitter, tx_manager) = bond_submitter(
+            (0..=depth).map(|_| Ok(receipt_with_status(true, B256::ZERO))).collect(),
+        );
+        let mut mgr = manager(
+            claim_addr,
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        // Oldest ancestors first: `depth`, `depth - 1`, ...
+        let oldest_first: Vec<Address> = (1..=depth).rev().map(ancestor).collect();
+        let first_scan = recorded_targets(&tx_manager);
+        assert_eq!(first_scan, oldest_first[..MAX_RESOLVES_PER_SCAN]);
+
+        for target in &first_scan {
+            verifier.games.lock().unwrap().get_mut(target).unwrap().resolved_at = 1;
+        }
+        mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        let mut expected = oldest_first[MAX_RESOLVES_PER_SCAN..].to_vec();
+        expected.push(tip);
+        assert_eq!(recorded_targets(&tx_manager)[MAX_RESOLVES_PER_SCAN..], expected);
     }
 
     fn recorded_targets(tx_manager: &MockTxManager) -> Vec<Address> {

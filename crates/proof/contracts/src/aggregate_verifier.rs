@@ -358,8 +358,8 @@ pub trait AggregateVerifierClient: Send + Sync {
     /// Queries game details from a game proxy address.
     async fn game_info(&self, game_address: Address) -> Result<GameInfo, ContractError>;
 
-    /// Returns the parent game's proxy address (`Address::ZERO` when the game starts from the
-    /// anchor state).
+    /// Returns the parent game's proxy address (the `AnchorStateRegistry` address when the game
+    /// starts from the anchor state).
     async fn parent_address(&self, game_address: Address) -> Result<Address, ContractError>;
 
     /// Returns the game type ID of a game proxy.
