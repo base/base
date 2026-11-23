@@ -121,7 +121,7 @@ pub struct BondManager<C: Clock> {
     /// Parent links read in earlier scans. A game's parent never changes. Holds only games last
     /// seen unresolved.
     ancestor_parents: HashMap<Address, Address>,
-    /// Games known to be resolved, which end every ancestor walk.
+    /// Games known to be resolved, blacklisted, or retired, which end every ancestor walk.
     resolved_ancestors: HashSet<Address>,
 }
 
@@ -236,7 +236,8 @@ impl<C: Clock> BondManager<C> {
     ///
     /// `resolve()` requires the parent game to be resolved, so an unresolved parent with another
     /// bond recipient would otherwise keep every descendant unresolved. Ancestors are only
-    /// resolved here; their bonds are never unlocked or claimed. A game is left out of the
+    /// resolved here; their bonds are never unlocked or claimed. A blacklisted or retired
+    /// ancestor counts as resolved, since `resolve()` does not wait for it. A game is left out of the
     /// result while an ancestor is not game-over, a read fails, or the scan's hop budget
     /// ([`MAX_ANCESTOR_HOPS_PER_SCAN`]) ran out before its chain was fully known; it is retried
     /// by later scans, which reuse the parent links and resolved games learned so far.
@@ -271,19 +272,24 @@ impl<C: Clock> BondManager<C> {
                 continue;
             }
 
-            // A resolve needs its parent resolved, so the first unresolved ancestor confirms
-            // that every nearer one is unresolved too.
+            // Oldest first. A resolve needs its parent resolved, so the first unresolved
+            // ancestor confirms that every nearer one is unresolved too, until a settled
+            // ancestor: a nearer game may have resolved without waiting for it.
+            let ancestors: Vec<Address> = chain.iter().rev().copied().collect();
             let mut confirmed_unresolved = false;
             let mut ready = true;
-            for (position, ancestor) in chain.iter().rev().copied().enumerate() {
+            let mut position = 0;
+            while position < ancestors.len() {
                 if ordered.len() >= MAX_RESOLVES_PER_SCAN {
                     break;
                 }
+                let ancestor = ancestors[position];
                 if !confirmed_unresolved && !scan.read_unresolved.contains(&ancestor) {
                     match verifier_client.resolved_at(ancestor).await {
                         Ok(0) => {}
                         Ok(_) => {
                             self.remember_resolved(ancestor);
+                            position += 1;
                             continue;
                         }
                         Err(e) => {
@@ -294,15 +300,27 @@ impl<C: Clock> BondManager<C> {
                 }
                 confirmed_unresolved = true;
                 if ready && !Self::ancestor_is_over(ancestor, verifier_client).await {
+                    // Descendants of a settled ancestor do not wait for it, so look for the
+                    // nearest one from this game on before giving up.
+                    if let Some(offset) =
+                        self.settled_ancestor_offset(&ancestors[position..], verifier_client).await
+                    {
+                        position += offset;
+                        self.remember_resolved(ancestors[position]);
+                        position += 1;
+                        confirmed_unresolved = false;
+                        continue;
+                    }
                     ready = false;
                 }
                 if !ready {
                     scan.blocked.insert(game_address);
-                    scan.blocked.extend(chain.iter().rev().skip(position).copied());
+                    scan.blocked.extend(ancestors[position..].iter().copied());
                     break;
                 }
                 scan.queued.insert(ancestor);
                 ordered.push(BondAction::Resolve(ancestor));
+                position += 1;
             }
 
             if ready && ordered.len() < MAX_RESOLVES_PER_SCAN {
@@ -393,6 +411,27 @@ impl<C: Clock> BondManager<C> {
                 None
             }
         }
+    }
+
+    /// Returns the offset in `ancestors` (oldest first) of the nearest ancestor that is
+    /// blacklisted or retired in the `AnchorStateRegistry`. Both are permanent, and
+    /// `AggregateVerifier.resolve()` treats such a parent as lost without waiting for it to
+    /// resolve.
+    async fn settled_ancestor_offset(
+        &self,
+        ancestors: &[Address],
+        verifier_client: &dyn AggregateVerifierClient,
+    ) -> Option<usize> {
+        for (offset, ancestor) in ancestors.iter().enumerate().rev() {
+            match verifier_client.anchor_preflight(self.anchor_state_registry, *ancestor).await {
+                Ok(preflight) if preflight.permanently_ineligible() => return Some(offset),
+                Ok(_) => {}
+                Err(e) => {
+                    debug!(game = %ancestor, error = %e, "failed to read ancestor anchor eligibility");
+                }
+            }
+        }
+        None
     }
 
     async fn ancestor_is_over(
@@ -1210,6 +1249,138 @@ mod tests {
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
 
         assert!(recorded_targets(&tx_manager).is_empty());
+    }
+
+    #[tokio::test]
+    async fn scan_resolves_owned_game_below_blacklisted_parent_that_is_never_over() {
+        let claim_addr = claim_addr();
+        let other = Address::repeat_byte(0xDD);
+        let parent = addr(7);
+        let child = addr(0);
+        let mut parent_state = game_state(other, Address::ZERO, 0, false);
+        parent_state.game_over = false;
+        parent_state.anchor_state_registry = registry_addr();
+        parent_state.blacklisted = true;
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (parent, parent_state),
+            (child, child_game(parent, game_state(other, claim_addr, 0, false))),
+        ])));
+        let (submitter, tx_manager) =
+            bond_submitter(vec![Ok(receipt_with_status(true, B256::ZERO))]);
+        let mut mgr = manager(
+            claim_addr,
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        assert_eq!(recorded_targets(&tx_manager), vec![child]);
+    }
+
+    #[tokio::test]
+    async fn scan_resolves_owned_game_below_retired_parent_that_is_never_over() {
+        let claim_addr = claim_addr();
+        let other = Address::repeat_byte(0xDD);
+        let parent = addr(7);
+        let child = addr(0);
+        let mut parent_state = game_state(other, Address::ZERO, 0, false);
+        parent_state.game_over = false;
+        parent_state.anchor_state_registry = registry_addr();
+        parent_state.retired = true;
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (parent, parent_state),
+            (child, child_game(parent, game_state(other, claim_addr, 0, false))),
+        ])));
+        let (submitter, tx_manager) =
+            bond_submitter(vec![Ok(receipt_with_status(true, B256::ZERO))]);
+        let mut mgr = manager(
+            claim_addr,
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        assert_eq!(recorded_targets(&tx_manager), vec![child]);
+    }
+
+    #[tokio::test]
+    async fn scan_does_not_queue_resolved_game_below_blacklisted_ancestor() {
+        let claim_addr = claim_addr();
+        let other = Address::repeat_byte(0xDD);
+        let grandparent = addr(8);
+        let parent = addr(7);
+        let child = addr(0);
+        let mut grandparent_state = game_state(other, Address::ZERO, 0, false);
+        grandparent_state.game_over = false;
+        grandparent_state.anchor_state_registry = registry_addr();
+        let mut parent_state = child_game(grandparent, game_state(other, Address::ZERO, 0, false));
+        parent_state.game_over = false;
+        parent_state.anchor_state_registry = registry_addr();
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (grandparent, grandparent_state),
+            (parent, parent_state),
+            (child, child_game(parent, game_state(other, claim_addr, 0, false))),
+        ])));
+        let (submitter, tx_manager) =
+            bond_submitter(vec![Ok(receipt_with_status(true, B256::ZERO))]);
+        let mut mgr = manager(
+            claim_addr,
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+
+        // Neither ancestor is over, so the owned game waits and the links are cached.
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert!(recorded_targets(&tx_manager).is_empty());
+
+        // The older ancestor is blacklisted, which lets the nearer one resolve on its own.
+        {
+            let mut games = verifier.games.lock().unwrap();
+            games.get_mut(&grandparent).unwrap().blacklisted = true;
+            games.get_mut(&parent).unwrap().resolved_at = 1;
+        }
+        mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        assert_eq!(recorded_targets(&tx_manager), vec![child]);
+    }
+
+    #[tokio::test]
+    async fn scan_resolves_owned_game_below_blacklisted_ancestor_behind_unfinished_one() {
+        let claim_addr = claim_addr();
+        let other = Address::repeat_byte(0xDD);
+        let grandparent = addr(8);
+        let parent = addr(7);
+        let child = addr(0);
+        let mut grandparent_state = game_state(other, Address::ZERO, 0, false);
+        grandparent_state.game_over = false;
+        grandparent_state.anchor_state_registry = registry_addr();
+        let mut parent_state = child_game(grandparent, game_state(other, Address::ZERO, 0, false));
+        parent_state.game_over = false;
+        parent_state.anchor_state_registry = registry_addr();
+        parent_state.blacklisted = true;
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (grandparent, grandparent_state),
+            (parent, parent_state),
+            (child, child_game(parent, game_state(other, claim_addr, 0, false))),
+        ])));
+        let (submitter, tx_manager) =
+            bond_submitter(vec![Ok(receipt_with_status(true, B256::ZERO))]);
+        let mut mgr = manager(
+            claim_addr,
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        assert_eq!(recorded_targets(&tx_manager), vec![child]);
     }
 
     #[tokio::test]
