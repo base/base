@@ -226,7 +226,7 @@ features! {
         /// Bill transactions for their full gas limit rather than only the gas they use.
         GasLimitBilling,
         /// Admit native precompile reads against their gas budget before loading cold data.
-        PrecompileReadAdmission,
+        CheckGasBeforePrecompileRead,
     },
 }
 

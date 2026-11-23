@@ -701,7 +701,7 @@ mod tests {
                 | BaseFeature::Eip8430
                 | BaseFeature::NativeNonceManager
                 | BaseFeature::GasLimitBilling
-                | BaseFeature::PrecompileReadAdmission => BaseUpgrade::Everest,
+                | BaseFeature::CheckGasBeforePrecompileRead => BaseUpgrade::Everest,
             };
             assert_eq!(feature.activation_upgrade(), upgrade, "{feature:?}");
             let mut cfg = RollupConfig::default();

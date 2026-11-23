@@ -16,7 +16,7 @@ pub struct UpgradeGatedStorageFeatures;
 impl UpgradeGatedStorageFeatures {
     /// Returns the persistent-storage features active at `upgrade`.
     pub const fn from_upgrade(upgrade: BaseUpgrade) -> StorageFeatures {
-        if upgrade.is_feature_enabled(BaseFeature::PrecompileReadAdmission) {
+        if upgrade.is_feature_enabled(BaseFeature::CheckGasBeforePrecompileRead) {
             StorageFeatures::Everest
         } else if upgrade.is_feature_enabled(BaseFeature::DynamicStorageTailCleanup) {
             StorageFeatures::Cobalt
