@@ -112,12 +112,19 @@ pub struct MockDisputeGameFactory {
     pub games: Mutex<Vec<GameAtIndex>>,
     /// Games keyed by `(game_type, root_claim, extra_data)` for UUID lookups.
     pub uuid_games: Mutex<HashMap<(u32, B256, Bytes), Address>>,
+    /// Number of times `game_at_index` yields to the runtime before answering, per index, so
+    /// tests can make concurrent lookups complete out of index order.
+    pub index_yields: Mutex<HashMap<u64, usize>>,
 }
 
 impl MockDisputeGameFactory {
     /// Creates a new mock from an initial set of games.
     pub fn new(games: Vec<GameAtIndex>) -> Self {
-        Self { games: Mutex::new(games), uuid_games: Mutex::new(HashMap::new()) }
+        Self {
+            games: Mutex::new(games),
+            uuid_games: Mutex::new(HashMap::new()),
+            index_yields: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Appends a single game to the factory.
@@ -144,6 +151,10 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
     }
 
     async fn game_at_index(&self, index: u64) -> Result<GameAtIndex, ContractError> {
+        let yields = self.index_yields.lock().unwrap().get(&index).copied().unwrap_or_default();
+        for _ in 0..yields {
+            tokio::task::yield_now().await;
+        }
         self.games
             .lock()
             .unwrap()

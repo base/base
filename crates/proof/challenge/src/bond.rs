@@ -200,17 +200,25 @@ impl<C: Clock> BondManager<C> {
             .is_none_or(|last_scan| now.saturating_sub(last_scan) >= self.discovery_interval)
     }
 
+    /// Returns the bond actions for the games in `range`, in factory index order.
+    ///
+    /// Ancestor walks start in this order, so the oldest game of a chain is walked first and
+    /// later walks stop at its already-visited descendants instead of each walking the chain.
     async fn bond_actions(
         &self,
         range: std::ops::Range<u64>,
         verifier_client: &dyn AggregateVerifierClient,
     ) -> Vec<BondAction> {
-        stream::iter(range)
-            .map(|i| self.evaluate_game_for_bonds(i, verifier_client))
+        let mut actions: Vec<(u64, BondAction)> = stream::iter(range)
+            .map(|i| async move {
+                self.evaluate_game_for_bonds(i, verifier_client).await.map(|action| (i, action))
+            })
             .buffer_unordered(GameScanner::SCAN_CONCURRENCY)
             .filter_map(std::future::ready)
             .collect()
-            .await
+            .await;
+        actions.sort_unstable_by_key(|(index, _)| *index);
+        actions.into_iter().map(|(_, action)| action).collect()
     }
 
     /// Returns `actions` with resolves first, each preceded by resolves for its unresolved
@@ -755,6 +763,16 @@ mod tests {
         games: Vec<base_proof_contracts::GameAtIndex>,
     ) -> BondManager<FixedClock> {
         let factory = Arc::new(MockDisputeGameFactory::new(games));
+        manager_with_factory(claim_addr, rpc_url, clock, metrics_enabled, factory)
+    }
+
+    fn manager_with_factory(
+        claim_addr: Address,
+        rpc_url: url::Url,
+        clock: FixedClock,
+        metrics_enabled: bool,
+        factory: Arc<MockDisputeGameFactory>,
+    ) -> BondManager<FixedClock> {
         let mut l2_provider = MockL2Provider::default();
         let (header, account) = build_test_header_and_account(100, B256::ZERO);
         l2_provider.insert_block(100, header, account);
@@ -1459,5 +1477,93 @@ mod tests {
         let mut expected = ancestors[MAX_RESOLVES_PER_SCAN..].to_vec();
         expected.push(addr(0));
         assert_eq!(recorded_targets(&tx_manager)[MAX_RESOLVES_PER_SCAN..], expected);
+    }
+
+    #[tokio::test]
+    async fn scan_clears_long_owned_chain_on_unowned_game_oldest_first() {
+        // An unowned game at factory index 0 with a chain of owned games on top of it, each the
+        // parent of the next, all unresolved and game-over.
+        let chain_len = 300;
+        let game = |index: u64| addr(1_000 + index);
+        let claim_addr = claim_addr();
+        let other = Address::repeat_byte(0xDD);
+        let unowned = game(0);
+        let mut games = HashMap::from([(
+            unowned,
+            child_game(registry_addr(), game_state(other, Address::ZERO, 0, false)),
+        )]);
+        for index in 1..=chain_len {
+            games.insert(
+                game(index),
+                child_game(game(index - 1), game_state(other, claim_addr, 0, false)),
+            );
+        }
+        let verifier = Arc::new(MockAggregateVerifier::new(games));
+        let (submitter, tx_manager) = bond_submitter(many_receipts(40 * chain_len as usize));
+        let factory = Arc::new(MockDisputeGameFactory::new(
+            (0..=chain_len)
+                .map(|index| base_proof_contracts::GameAtIndex {
+                    proxy: game(index),
+                    ..factory_game(index, 0)
+                })
+                .collect(),
+        ));
+        // Lookups complete out of index order: `game(13)` first, then its ancestors, which frees
+        // enough of the 32 concurrent slots for `game(44)` to start and complete next; the rest
+        // stay slow. Walking from `game(13)` and then from `game(44)` needs more than the read
+        // budget, so walking in completion order marks `game(14)..=game(44)` blocked although
+        // their chain is ready.
+        factory.index_yields.lock().unwrap().extend((1..=chain_len).map(|index| {
+            let yields = match index {
+                13 | 44 => 0,
+                1..=12 => 50,
+                _ => 1_000,
+            };
+            (index, yields)
+        }));
+        let mut mgr = manager_with_factory(
+            claim_addr,
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+            factory,
+        );
+        let oldest_first: Vec<Address> = (0..=chain_len).map(game).collect();
+
+        let mut resolved_count = 0;
+        let mut seen = 0;
+        while resolved_count < oldest_first.len() {
+            let unresolved_owned = oldest_first[resolved_count.max(1)..].len();
+            let reads_before = read_count(&verifier);
+            mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+            // Bond evaluation reads `resolved_at` of every owned game and `gameOver` of the
+            // unresolved ones; everything else is the ancestor walk.
+            let evaluation_reads = oldest_first.len() - 1 + unresolved_owned;
+            let ancestor_reads = read_count(&verifier) - reads_before - evaluation_reads;
+            assert!(
+                ancestor_reads <= MAX_ANCESTOR_READS_PER_SCAN,
+                "scan read {ancestor_reads} times"
+            );
+
+            // `resolve()` succeeds only when the parent is the registry or already resolved.
+            let targets = recorded_targets(&tx_manager);
+            let mut newly_resolved = Vec::new();
+            let mut games = verifier.games.lock().unwrap();
+            for target in &targets[seen..] {
+                let parent = games[target].game_info.parent_address;
+                if parent == registry_addr() || games[&parent].resolved_at != 0 {
+                    games.get_mut(target).unwrap().resolved_at = 1;
+                    newly_resolved.push(*target);
+                }
+            }
+            let expected_end = (resolved_count + MAX_RESOLVES_PER_SCAN).min(oldest_first.len());
+            let expected = &oldest_first[resolved_count..expected_end];
+            assert_eq!(newly_resolved, expected, "scan after {resolved_count} resolved");
+            // The capped resolves come first; every later target is a fallback that fails.
+            assert_eq!(targets[seen..seen + expected.len()], *expected);
+            resolved_count = expected_end;
+            seen = targets.len();
+            mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
+        }
     }
 }
