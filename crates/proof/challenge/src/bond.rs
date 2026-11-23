@@ -39,10 +39,9 @@ const MAX_RESOLVES_PER_SCAN: usize = 16;
 
 /// Maximum number of RPC reads one discovery scan makes while walking ancestors.
 ///
-/// Counts every `parentAddress`, `resolvedAt`, and `gameOver` read of a walk. A walk that runs
-/// out of reads is treated as blocked for the scan. Parent links stay cached, so a later scan
-/// spends two reads per cached ancestor instead of three and reaches further; a chain of more
-/// than half this many unresolved ancestors is never fully walked.
+/// Counts every `parentAddress`, `resolvedAt`, and `gameOver` read of the walks. A walk that
+/// runs out of reads stops for the scan. Parent links and resolved games stay cached, so a later
+/// scan skips what earlier scans learned and a chain of any length is cleared across scans.
 const MAX_ANCESTOR_READS_PER_SCAN: usize = 128;
 
 /// Maximum number of cached parent links.
@@ -50,6 +49,12 @@ const MAX_ANCESTOR_READS_PER_SCAN: usize = 128;
 /// A game's parent never changes, so cached links never go stale. When the cache is full it is
 /// cleared, which only costs the reads to learn the links again.
 const MAX_CACHED_PARENT_LINKS: usize = 65_536;
+
+/// Maximum number of cached resolved games.
+///
+/// A resolved game stays resolved, so cached entries never go stale. When the cache is full it is
+/// cleared, which only costs the reads to learn the games again.
+const MAX_CACHED_RESOLVED_GAMES: usize = 65_536;
 
 /// Configuration for bond discovery and claiming.
 #[derive(Debug)]
@@ -71,8 +76,13 @@ pub struct BondManagerConfig {
 /// Per-scan state shared by every ancestor walk of one discovery scan.
 struct AncestorScan {
     reads_left: usize,
-    /// Games walked in this scan, mapped to whether their chain can resolve in this scan.
+    /// Games walked in this scan, mapped to whether their chain is not blocked: queued, or
+    /// deferred by the resolve cap.
     visited: HashMap<Address, bool>,
+    /// Ancestors read as unresolved in this scan.
+    unresolved: HashSet<Address>,
+    /// Resolves queued in this scan, oldest first.
+    resolves: Vec<BondAction>,
 }
 
 impl AncestorScan {
@@ -107,6 +117,8 @@ pub struct BondManager<C: Clock> {
     anchor_state_registry: Address,
     /// Parent links read in earlier scans, bounded by [`MAX_CACHED_PARENT_LINKS`].
     parent_links: HashMap<Address, Address>,
+    /// Games read as resolved in earlier scans, bounded by [`MAX_CACHED_RESOLVED_GAMES`].
+    resolved_games: HashSet<Address>,
 }
 
 impl<C: Clock> std::fmt::Debug for BondManager<C> {
@@ -138,6 +150,7 @@ impl<C: Clock> BondManager<C> {
             metrics_enabled: config.metrics_enabled,
             anchor_state_registry: config.anchor_state_registry,
             parent_links: HashMap::new(),
+            resolved_games: HashSet::new(),
         }
     }
 
@@ -227,11 +240,16 @@ impl<C: Clock> BondManager<C> {
     /// `resolve()` reverts while the parent game is unresolved, unless the parent is blacklisted
     /// or retired, so an unresolved parent with another bond recipient would otherwise keep every
     /// descendant unresolved. Ancestors are only resolved here; their bonds are never unlocked or
-    /// claimed. A game whose chain is ready (every unresolved ancestor is game-over) gets its
-    /// ancestors' resolves and its own, up to [`MAX_RESOLVES_PER_SCAN`]. A game whose chain is
-    /// blocked (an ancestor is not game-over, a read fails, or the scan's read budget ran out) only
-    /// gets its own resolve, sent after the capped ones and not counted; it succeeds when the
-    /// blocking parent is blacklisted or retired and otherwise fails gas estimation.
+    /// claimed.
+    ///
+    /// Each walk first follows parent links toward the root, which only costs reads for links not
+    /// cached yet, then reads ancestor state from the oldest end. Every game-over ancestor is
+    /// queued until the first one that is not over, a read fails, the scan's read budget runs out,
+    /// or [`MAX_RESOLVES_PER_SCAN`] is reached; the rest of the chain waits for later scans. An
+    /// owned game is queued once its whole chain is queued or resolved. An owned game whose chain
+    /// is blocked (an ancestor is not game-over, a read fails, or the budget ran out) only gets
+    /// its own resolve, sent after the capped ones and not counted; it succeeds when the blocking
+    /// parent is blacklisted or retired and otherwise fails gas estimation.
     async fn with_ancestor_resolves(
         &mut self,
         actions: Vec<BondAction>,
@@ -239,73 +257,145 @@ impl<C: Clock> BondManager<C> {
     ) -> Vec<BondAction> {
         let (resolves, others): (Vec<_>, Vec<_>) =
             actions.into_iter().partition(|action| matches!(action, BondAction::Resolve(_)));
-        let mut ordered = Vec::with_capacity(resolves.len() + others.len());
         let mut fallbacks = Vec::new();
-        let mut scan =
-            AncestorScan { reads_left: MAX_ANCESTOR_READS_PER_SCAN, visited: HashMap::new() };
+        let mut scan = AncestorScan {
+            reads_left: MAX_ANCESTOR_READS_PER_SCAN,
+            visited: HashMap::new(),
+            unresolved: HashSet::new(),
+            resolves: Vec::new(),
+        };
 
         for action in resolves {
             let game_address = action.game_address();
-            let ancestors = match scan.visited.get(&game_address) {
+            let blocked = match scan.visited.get(&game_address) {
                 // Already queued, or deferred by the cap, as another game's ancestor.
                 Some(true) => continue,
-                Some(false) => None,
-                None => self.unresolved_ancestors(game_address, &mut scan, verifier_client).await,
+                Some(false) => true,
+                None => self.queue_chain(game_address, &mut scan, verifier_client).await,
             };
-            let Some(ancestors) = ancestors else {
+            if blocked {
                 fallbacks.push(action);
-                continue;
-            };
-            let room = MAX_RESOLVES_PER_SCAN.saturating_sub(ordered.len());
-            ordered.extend(
-                ancestors.into_iter().rev().map(BondAction::Resolve).chain([action]).take(room),
-            );
+            }
         }
 
+        let mut ordered = scan.resolves;
         ordered.extend(fallbacks);
         ordered.extend(others);
         ordered
     }
 
-    /// Returns the unresolved ancestors of `game_address`, nearest first, when the chain is
-    /// ready: the walk reached the root, a resolved game, or a game found ready earlier in this
-    /// scan, and every ancestor on the way is game-over. Returns `None` when the chain is
-    /// blocked. Records the outcome for every walked game in `scan`.
-    async fn unresolved_ancestors(
+    /// Queues the resolves of `game_address` and its unresolved ancestors, oldest first, as far
+    /// as this scan can. Returns whether the chain is blocked, so the game needs a fallback
+    /// resolve. A chain stopped by [`MAX_RESOLVES_PER_SCAN`] is not blocked; its rest waits for
+    /// a later scan. Records the outcome for every walked game in `scan`.
+    async fn queue_chain(
         &mut self,
         game_address: Address,
         scan: &mut AncestorScan,
         verifier_client: &dyn AggregateVerifierClient,
-    ) -> Option<Vec<Address>> {
+    ) -> bool {
+        let (mut chain, reached) = self.walk_links(game_address, scan, verifier_client).await;
+        let mut blocked = !reached;
+        if reached {
+            for ancestor in &chain {
+                if let Some(ancestor_blocked) =
+                    self.queue_ancestor(*ancestor, scan, verifier_client).await
+                {
+                    blocked = ancestor_blocked;
+                    break;
+                }
+            }
+            if !blocked && scan.resolves.len() < MAX_RESOLVES_PER_SCAN {
+                scan.resolves.push(BondAction::Resolve(game_address));
+                scan.visited.insert(game_address, true);
+            }
+        }
+        chain.push(game_address);
+        for game in chain {
+            scan.visited.entry(game).or_insert(!blocked);
+        }
+        blocked
+    }
+
+    /// Follows parent links from `game_address` toward the root and returns the ancestors passed,
+    /// oldest first, and whether the walk reached a game whose state needs no further walking:
+    /// the root, a resolved game, or a game handled earlier in this scan. A walk that is not
+    /// reached stopped at a blocked game, a failed read, or the end of the read budget.
+    ///
+    /// A cached link costs nothing. An uncached link costs a read, plus a read of the new
+    /// ancestor's resolution so the walk ends at the first resolved ancestor.
+    async fn walk_links(
+        &mut self,
+        game_address: Address,
+        scan: &mut AncestorScan,
+        verifier_client: &dyn AggregateVerifierClient,
+    ) -> (Vec<Address>, bool) {
         let mut chain = Vec::new();
         let mut game = game_address;
-        let ready = loop {
+        let reached = loop {
+            let cached = self.parent_links.contains_key(&game);
             let Some(parent) = self.parent_link(game, scan, verifier_client).await else {
                 break false;
             };
             // The first game after the anchor has the `AnchorStateRegistry` as its parent.
-            if parent.is_zero() || parent == self.anchor_state_registry {
+            if parent.is_zero()
+                || parent == self.anchor_state_registry
+                || self.resolved_games.contains(&parent)
+            {
                 break true;
             }
-            if let Some(ready) = scan.visited.get(&parent) {
-                break *ready;
+            if let Some(handled) = scan.visited.get(&parent) {
+                break *handled;
             }
-            match Self::ancestor_resolved(parent, scan, verifier_client).await {
-                Some(true) => {
-                    scan.visited.insert(parent, true);
-                    break true;
-                }
-                Some(false) => chain.push(parent),
-                None => {
-                    scan.visited.insert(parent, false);
-                    break false;
+            if !cached {
+                match self.is_resolved(parent, scan, verifier_client).await {
+                    Some(true) => break true,
+                    Some(false) => {}
+                    None => break false,
                 }
             }
+            chain.push(parent);
             game = parent;
         };
-        scan.visited.insert(game_address, ready);
-        scan.visited.extend(chain.iter().map(|ancestor| (*ancestor, ready)));
-        ready.then_some(chain)
+        chain.reverse();
+        (chain, reached)
+    }
+
+    /// Queues the resolve of `ancestor` when it is unresolved and game-over. Returns `None` when
+    /// the walk can continue to the next ancestor, or whether the walk stops blocked (`true`) or
+    /// at [`MAX_RESOLVES_PER_SCAN`] (`false`).
+    async fn queue_ancestor(
+        &mut self,
+        ancestor: Address,
+        scan: &mut AncestorScan,
+        verifier_client: &dyn AggregateVerifierClient,
+    ) -> Option<bool> {
+        match self.is_resolved(ancestor, scan, verifier_client).await {
+            Some(true) => return None,
+            Some(false) => {}
+            None => return Some(true),
+        }
+        if scan.resolves.len() >= MAX_RESOLVES_PER_SCAN {
+            return Some(false);
+        }
+        if scan.take_read().is_none() {
+            return Some(true);
+        }
+        match verifier_client.game_over(ancestor).await {
+            Ok(true) => {
+                scan.resolves.push(BondAction::Resolve(ancestor));
+                scan.visited.insert(ancestor, true);
+                None
+            }
+            Ok(false) => {
+                debug!(game = %ancestor, "ancestor game not over, deferring descendant resolve");
+                Some(true)
+            }
+            Err(e) => {
+                debug!(game = %ancestor, error = %e, "failed to read ancestor gameOver");
+                Some(true)
+            }
+        }
     }
 
     async fn parent_link(
@@ -331,36 +421,39 @@ impl<C: Clock> BondManager<C> {
         Some(parent)
     }
 
-    /// Returns whether `ancestor` is resolved, or `None` when it is unresolved and not
-    /// game-over, a read fails, or the scan's read budget ran out.
-    async fn ancestor_resolved(
-        ancestor: Address,
+    /// Returns whether `game_address` is resolved, or `None` when a read fails or the scan's read
+    /// budget ran out. A resolved game stays in the cache; an unresolved one is remembered for
+    /// this scan only.
+    async fn is_resolved(
+        &mut self,
+        game_address: Address,
         scan: &mut AncestorScan,
         verifier_client: &dyn AggregateVerifierClient,
     ) -> Option<bool> {
-        scan.take_read()?;
-        let resolved_at = verifier_client
-            .resolved_at(ancestor)
-            .await
-            .inspect_err(
-                |e| debug!(game = %ancestor, error = %e, "failed to read ancestor resolution"),
-            )
-            .ok()?;
-        if resolved_at != 0 {
+        if self.resolved_games.contains(&game_address) {
             return Some(true);
         }
-        scan.take_read()?;
-        match verifier_client.game_over(ancestor).await {
-            Ok(true) => Some(false),
-            Ok(false) => {
-                debug!(game = %ancestor, "ancestor game not over, deferring descendant resolve");
-                None
-            }
-            Err(e) => {
-                debug!(game = %ancestor, error = %e, "failed to read ancestor gameOver");
-                None
-            }
+        if scan.unresolved.contains(&game_address) {
+            return Some(false);
         }
+        scan.take_read()?;
+        let resolved_at = verifier_client
+            .resolved_at(game_address)
+            .await
+            .inspect_err(
+                |e| debug!(game = %game_address, error = %e, "failed to read ancestor resolution"),
+            )
+            .ok()?;
+        if resolved_at == 0 {
+            scan.unresolved.insert(game_address);
+            return Some(false);
+        }
+        if self.resolved_games.len() >= MAX_CACHED_RESOLVED_GAMES {
+            debug!("resolved game cache full, clearing it");
+            self.resolved_games.clear();
+        }
+        self.resolved_games.insert(game_address);
+        Some(true)
     }
 
     async fn evaluate_game_for_bonds(
@@ -1379,8 +1472,8 @@ mod tests {
 
     #[tokio::test]
     async fn scan_bounds_ancestor_reads_and_resumes_next_scan() {
-        // Too deep to walk in one scan while parent links are uncached (three reads per
-        // ancestor), shallow enough once they are cached (two reads per ancestor).
+        // Walking the links of every ancestor and then reading its state does not fit in one
+        // scan's read budget.
         let depth = MAX_ANCESTOR_READS_PER_SCAN / 2 - 4;
         let (verifier, ancestors) = backlog(depth);
         let (submitter, tx_manager) = bond_submitter(many_receipts(4 * depth));
@@ -1397,14 +1490,103 @@ mod tests {
         for reads in &reads_per_scan {
             assert!(*reads <= MAX_ANCESTOR_READS_PER_SCAN, "scan read {reads} times");
         }
-        // The first scan cannot reach the root, so it only sends the owned game's own resolve.
-        assert_eq!(targets[0], addr(0));
+        // The first scan reaches the root but runs out of reads before the owned game's chain is
+        // fully queued, so it sends a prefix of the ancestors, oldest first, and then the owned
+        // game's own resolve.
+        let first_scan_ancestors = targets.iter().position(|target| *target == addr(0)).unwrap();
+        assert!((1..depth).contains(&first_scan_ancestors));
+        assert_eq!(targets[..first_scan_ancestors], ancestors[..first_scan_ancestors]);
         let resolved: Vec<Address> =
-            targets[1..].iter().copied().filter(|target| *target != addr(0)).collect();
+            targets.iter().copied().filter(|target| *target != addr(0)).collect();
         assert_eq!(resolved, ancestors);
         assert_eq!(targets.last(), Some(&addr(0)));
         // Each parent link is read once; later scans reuse what earlier scans learned.
         assert_eq!(verifier.parent_address_reads.lock().unwrap().len(), depth + 1);
+    }
+
+    #[tokio::test]
+    async fn scan_clears_unowned_chain_longer_than_read_budget_oldest_first() {
+        let depth = 200;
+        assert!(depth > MAX_ANCESTOR_READS_PER_SCAN);
+        let (verifier, ancestors) = backlog(depth);
+        let (submitter, tx_manager) = bond_submitter(many_receipts(40 * depth));
+        let mut mgr = manager(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+        let mut oldest_first = ancestors;
+        oldest_first.push(addr(0));
+
+        let mut resolved_count = 0;
+        let mut seen = 0;
+        let mut idle_scans = 0;
+        for _ in 0..40 {
+            if resolved_count == oldest_first.len() {
+                break;
+            }
+            let before = ancestor_read_count(&verifier);
+            mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+            let reads = ancestor_read_count(&verifier) - before;
+            assert!(reads <= MAX_ANCESTOR_READS_PER_SCAN, "scan read {reads} times");
+
+            let targets = recorded_targets(&tx_manager);
+            let newly_resolved = resolve_like_contract(&verifier, &targets[seen..]);
+            seen = targets.len();
+            let expected_end = (resolved_count + MAX_RESOLVES_PER_SCAN).min(oldest_first.len());
+            if newly_resolved.is_empty() && resolved_count == 0 {
+                // Parent links are still being learned toward the root.
+                idle_scans += 1;
+            } else {
+                assert_eq!(newly_resolved, oldest_first[resolved_count..expected_end]);
+                resolved_count = expected_end;
+            }
+            mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
+        }
+
+        assert_eq!(resolved_count, oldest_first.len());
+        assert!(idle_scans <= depth.div_ceil(MAX_ANCESTOR_READS_PER_SCAN / 2), "{idle_scans}");
+        // Each parent link is read once; later scans reuse what earlier scans learned.
+        assert_eq!(verifier.parent_address_reads.lock().unwrap().len(), depth + 1);
+    }
+
+    #[tokio::test]
+    async fn scan_resolves_prefix_older_than_not_over_ancestor_and_falls_back() {
+        let (verifier, ancestors) = backlog(10);
+        verifier.games.lock().unwrap().get_mut(&ancestors[5]).unwrap().game_over = false;
+        let (submitter, tx_manager) = bond_submitter(many_receipts(20));
+        let mut mgr = manager(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        let mut expected = ancestors[..5].to_vec();
+        expected.push(addr(0));
+        assert_eq!(recorded_targets(&tx_manager), expected);
+    }
+
+    /// Applies the resolves `targets` as `AggregateVerifier.resolve()` does: a game resolves
+    /// only when its parent is the `AnchorStateRegistry` or already resolved. Returns the games
+    /// that resolved, in submission order.
+    fn resolve_like_contract(
+        verifier: &MockAggregateVerifier,
+        targets: &[Address],
+    ) -> Vec<Address> {
+        let mut resolved = Vec::new();
+        let mut games = verifier.games.lock().unwrap();
+        for target in targets {
+            let parent = games[target].game_info.parent_address;
+            if parent == registry_addr() || games[&parent].resolved_at != 0 {
+                games.get_mut(target).unwrap().resolved_at = 1;
+                resolved.push(*target);
+            }
+        }
+        resolved
     }
 
     /// Ancestor reads counted by [`MAX_ANCESTOR_READS_PER_SCAN`], excluding the owned tip's own
