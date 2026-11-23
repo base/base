@@ -69,10 +69,6 @@ pub struct MockGameState {
     pub anchor_state_registry: Address,
     /// Whether the game is finalized in the `AnchorStateRegistry`.
     pub is_finalized: bool,
-    /// Whether the game is blacklisted in the `AnchorStateRegistry`.
-    pub blacklisted: bool,
-    /// Whether the game is retired in the `AnchorStateRegistry`.
-    pub retired: bool,
     /// Current anchor root returned by the `AnchorStateRegistry`.
     pub anchor_root: AnchorRoot,
 }
@@ -100,8 +96,6 @@ impl Default for MockGameState {
             delayed_weth: Address::ZERO,
             anchor_state_registry: Address::ZERO,
             is_finalized: true,
-            blacklisted: false,
-            retired: false,
             anchor_root: AnchorRoot { root: B256::ZERO, l2_block_number: 0 },
         }
     }
@@ -510,8 +504,8 @@ impl AggregateVerifierClient for MockAggregateVerifier {
             )));
         }
         Ok(AnchorPreflight {
-            blacklisted: state.blacklisted,
-            retired: state.retired,
+            blacklisted: false,
+            retired: false,
             respected: true,
             paused: false,
             anchor_root: state.anchor_root,
