@@ -3,7 +3,7 @@
 
 use alloc::{string::ToString, vec::Vec};
 
-use alloy_consensus::{EMPTY_ROOT_HASH, Header, Sealed};
+use alloy_consensus::{EMPTY_ROOT_HASH, Header, Sealable, Sealed};
 use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_rlp::{Decodable, Encodable};
 use alloy_trie::{Nibbles, TrieAccount};
@@ -43,6 +43,10 @@ where
     storage_roots: HashMap<Address, TrieNode>,
     /// The parent block hash of the current block.
     parent_block_header: Sealed<Header>,
+    /// Ancestors of the parent block header fetched by [`Database::block_hash`], ordered from the
+    /// parent's parent backwards. Bounded by [`BLOCK_HASH_HISTORY`] and cleared whenever the
+    /// parent block header changes.
+    ancestors: Vec<Sealed<Header>>,
     /// The [`TrieDBProvider`]
     pub fetcher: F,
     /// The [`TrieHinter`]
@@ -60,6 +64,7 @@ where
             root_node: TrieNode::new_blinded(parent_block_header.state_root),
             storage_roots: Default::default(),
             parent_block_header,
+            ancestors: Vec::new(),
             fetcher,
             hinter,
         }
@@ -82,6 +87,7 @@ where
     /// - `parent_block_header`: The parent block header of the current block.
     pub fn set_parent_block_header(&mut self, parent_block_header: Sealed<Header>) {
         self.parent_block_header = parent_block_header;
+        self.ancestors.clear();
     }
 
     /// Applies a [`BundleState`] changeset to the [`TrieNode`] and recomputes the state root hash.
@@ -325,33 +331,63 @@ where
     }
 
     fn block_hash(&mut self, block_number: u64) -> Result<B256, Self::Error> {
-        // Copy the current header
-        let mut header = self.parent_block_header.inner().clone();
+        let parent_number = self.parent_block_header.number;
 
         // Check if the block number is in range. If not, we can fail early.
-        if block_number > header.number
-            || header.number.saturating_sub(block_number) > BLOCK_HASH_HISTORY
-        {
+        if block_number > parent_number || parent_number - block_number > BLOCK_HASH_HISTORY {
             return Ok(B256::default());
         }
-
-        // Walk back the block headers to the desired block number.
-        while header.number > block_number {
-            header = self
-                .fetcher
-                .header_by_hash(header.parent_hash)
-                .map_err(|e| TrieDBError::Provider(e.to_string()))?;
+        if block_number == parent_number {
+            return Ok(self.parent_block_header.inner().hash_slow());
         }
 
-        Ok(header.hash_slow())
+        // Resolves the hash from a header on the walk: either the header itself is the target,
+        // or it is the target's child and commits to the target's hash as its parent hash.
+        let resolve = |header: &Sealed<Header>| {
+            if header.number <= block_number {
+                Some(header.hash())
+            } else if header.number == block_number + 1 {
+                Some(header.parent_hash)
+            } else {
+                None
+            }
+        };
+
+        // Reuse the ancestors walked by earlier lookups before fetching any new ones.
+        if let Some(hash) =
+            core::iter::once(&self.parent_block_header).chain(&self.ancestors).find_map(resolve)
+        {
+            return Ok(hash);
+        }
+
+        // Continue the walk from the deepest known ancestor, remembering each fetched header.
+        let mut parent_hash =
+            self.ancestors.last().unwrap_or(&self.parent_block_header).parent_hash;
+        loop {
+            let header = self
+                .fetcher
+                .header_by_hash(parent_hash)
+                .map_err(|e| TrieDBError::Provider(e.to_string()))?
+                .seal_slow();
+            let resolved = resolve(&header);
+            parent_hash = header.parent_hash;
+            if self.ancestors.len() < BLOCK_HASH_HISTORY as usize {
+                self.ancestors.push(header);
+            }
+            if let Some(hash) = resolved {
+                return Ok(hash);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use alloy_consensus::Sealable;
-    use alloy_primitives::{U256, b256};
-    use base_proof_mpt::NoopTrieHinter;
+    use alloc::string::String;
+    use core::cell::Cell;
+
+    use alloy_primitives::{Bytes, U256, b256};
+    use base_proof_mpt::{NoopTrieHinter, TrieProvider};
     use revm::database::{AccountStatus, BundleAccount, states::StorageSlot as RvmStorageSlot};
 
     use super::*;
@@ -396,6 +432,115 @@ mod tests {
             block_hash,
             b256!("78dec18c6d7da925bbe773c315653cdc70f6444ed6c1de9ac30bdb36cff74c3b")
         );
+    }
+
+    /// Serves headers from an in-memory chain and counts `header_by_hash` calls.
+    #[derive(Debug, Default)]
+    struct CountingHeaderProvider {
+        headers: HashMap<B256, Header>,
+        header_fetches: Cell<usize>,
+        fail_fetches: Cell<bool>,
+    }
+
+    impl TrieProvider for CountingHeaderProvider {
+        type Error = String;
+
+        fn trie_node_by_hash(&self, _key: B256) -> Result<TrieNode, Self::Error> {
+            Ok(TrieNode::Empty)
+        }
+    }
+
+    impl TrieDBProvider for CountingHeaderProvider {
+        fn bytecode_by_hash(&self, _code_hash: B256) -> Result<Bytes, Self::Error> {
+            Ok(Bytes::default())
+        }
+
+        fn header_by_hash(&self, hash: B256) -> Result<Header, Self::Error> {
+            self.header_fetches.set(self.header_fetches.get() + 1);
+            if self.fail_fetches.get() {
+                return Err("header unavailable".to_string());
+            }
+            self.headers.get(&hash).cloned().ok_or_else(|| "unknown header".to_string())
+        }
+    }
+
+    /// Builds a linked chain of headers numbered `0..=tip`, tagged with `salt` so that chains
+    /// built with different salts have different hashes. Returns the headers indexed by number.
+    fn build_chain(tip: u64, salt: u64) -> Vec<Sealed<Header>> {
+        let mut chain: Vec<Sealed<Header>> = Vec::new();
+        for number in 0..=tip {
+            let parent_hash = chain.last().map(|parent| parent.hash()).unwrap_or_default();
+            chain.push(
+                Header { number, parent_hash, timestamp: salt, ..Default::default() }.seal_slow(),
+            );
+        }
+        chain
+    }
+
+    fn chain_db(chain: &[Sealed<Header>]) -> TrieDB<CountingHeaderProvider, NoopTrieHinter> {
+        let provider = CountingHeaderProvider {
+            headers: chain.iter().map(|h| (h.hash(), h.inner().clone())).collect(),
+            ..Default::default()
+        };
+        TrieDB::new(chain.last().unwrap().clone(), provider, NoopTrieHinter)
+    }
+
+    #[test]
+    fn test_block_hash_fetches_each_ancestor_at_most_once() {
+        let tip = BLOCK_HASH_HISTORY + 44;
+        let chain = build_chain(tip, 0);
+        let depths: Vec<u64> = (1..=BLOCK_HASH_HISTORY).collect();
+        let descending = depths.clone();
+        let ascending: Vec<u64> = depths.iter().rev().copied().collect();
+        // 97 is coprime with 256, so this visits every depth exactly once in a scrambled order.
+        let scrambled: Vec<u64> =
+            (0..BLOCK_HASH_HISTORY).map(|i| (i * 97) % BLOCK_HASH_HISTORY + 1).collect();
+
+        for order in [descending, ascending, scrambled] {
+            let mut db = chain_db(&chain);
+            for depth in order {
+                let number = tip - depth;
+                assert_eq!(db.block_hash(number).unwrap(), chain[number as usize].hash());
+            }
+            assert!(
+                db.fetcher.header_fetches.get() < BLOCK_HASH_HISTORY as usize,
+                "header fetches: {}",
+                db.fetcher.header_fetches.get()
+            );
+        }
+    }
+
+    #[test]
+    fn test_block_hash_follows_new_parent_header() {
+        let tip = 40;
+        let first = build_chain(tip, 1);
+        let second = build_chain(tip, 2);
+        let mut db = chain_db(&first);
+        db.fetcher.headers.extend(second.iter().map(|h| (h.hash(), h.inner().clone())));
+        for number in 0..tip {
+            assert_eq!(db.block_hash(number).unwrap(), first[number as usize].hash());
+        }
+
+        db.set_parent_block_header(second.last().unwrap().clone());
+        for number in 0..=tip {
+            assert_eq!(db.block_hash(number).unwrap(), second[number as usize].hash());
+        }
+    }
+
+    #[test]
+    fn test_block_hash_fetch_error_is_returned_and_retried() {
+        let tip = 20;
+        let chain = build_chain(tip, 3);
+        let mut db = chain_db(&chain);
+        assert_eq!(db.block_hash(tip - 3).unwrap(), chain[tip as usize - 3].hash());
+
+        db.fetcher.fail_fetches.set(true);
+        assert!(matches!(db.block_hash(5), Err(TrieDBError::Provider(_))));
+
+        db.fetcher.fail_fetches.set(false);
+        for number in 0..tip {
+            assert_eq!(db.block_hash(number).unwrap(), chain[number as usize].hash());
+        }
     }
 
     fn bundle_with_account(address: Address, account: BundleAccount) -> BundleState {
