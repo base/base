@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use alloy_primitives::{
     Address, TxHash, U256,
-    map::{B256Map, B256Set, HashMap, U256Map},
+    map::{AddressMap, B256Map, B256Set, HashMap, U256Map, U256Set},
 };
 use base_execution_txpool::{
     PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate,
@@ -109,6 +109,7 @@ impl ValidityPredicateEvaluation {
 #[derive(Debug)]
 pub struct ParkedPredicateIndex<T> {
     blockers: HashMap<ValidityPredicateKey, PredicateBucket>,
+    storage_slots: AddressMap<U256Set>,
     transactions: B256Map<ParkedTransaction<T>>,
     ordered_threshold: usize,
 }
@@ -156,6 +157,7 @@ impl<T> ParkedPredicateIndex<T> {
     pub fn new(ordered_threshold: usize) -> Self {
         Self {
             blockers: HashMap::default(),
+            storage_slots: AddressMap::default(),
             transactions: B256Map::default(),
             ordered_threshold: ordered_threshold.max(1),
         }
@@ -320,6 +322,9 @@ impl<T> ParkedPredicateIndex<T> {
         let entry = self.transactions.get(&hash).expect("inserted transaction must exist");
         let blocker = entry.blocker;
         let predicate = &entry.predicate;
+        if let ValidityPredicateKey::Storage(address, slot) = blocker {
+            self.storage_slots.entry(address).or_default().insert(slot);
+        }
         let bucket = self
             .blockers
             .entry(blocker)
@@ -345,8 +350,17 @@ impl<T> ParkedPredicateIndex<T> {
     ) {
         let Some(bucket) = self.blockers.get_mut(&blocker) else { return };
         bucket.remove(hash, predicate);
-        if bucket.is_empty() {
-            self.blockers.remove(&blocker);
+        if !bucket.is_empty() {
+            return;
+        }
+        self.blockers.remove(&blocker);
+        if let ValidityPredicateKey::Storage(address, slot) = blocker
+            && let Some(slots) = self.storage_slots.get_mut(&address)
+        {
+            slots.remove(&slot);
+            if slots.is_empty() {
+                self.storage_slots.remove(&address);
+            }
         }
     }
 
@@ -374,12 +388,13 @@ impl<T> ParkedPredicateIndex<T> {
             );
         }
         if change.storage_destroyed {
-            for (key, bucket) in &self.blockers {
-                if matches!(key, ValidityPredicateKey::Storage(key_address, _) if *key_address == address)
-                {
-                    bucket.extend_all(&mut effects.affected_transactions);
-                    effects.woken_buckets += 1;
-                }
+            for bucket in
+                self.storage_slots.get(&address).into_iter().flatten().filter_map(|slot| {
+                    self.blockers.get(&ValidityPredicateKey::Storage(address, *slot))
+                })
+            {
+                bucket.extend_all(&mut effects.affected_transactions);
+                effects.woken_buckets += 1;
             }
         } else {
             for (slot, old, new) in changed_slots {
@@ -704,7 +719,7 @@ mod tests {
         PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate,
     };
     use revm::{
-        database::InMemoryDB,
+        database::{AccountStatus, InMemoryDB, TransitionAccount, TransitionState},
         state::{Account, AccountInfo, EvmState, EvmStorageSlot},
     };
 
@@ -1266,17 +1281,82 @@ mod tests {
     }
 
     #[test]
-    fn selfdestruct_conservatively_wakes_ordered_storage_buckets() {
-        let address = Address::with_last_byte(1);
-        let hash = B256::with_last_byte(1);
-        let mut index = ParkedPredicateIndex::new(1);
-        index.park(hash, (), storage(address, U256::MAX, ValidityOperator::GreaterThan, 10));
+    fn destroyed_accounts_wake_only_their_own_storage_buckets_and_prune_the_slot_index() {
+        let destroyed = Address::with_last_byte(1);
+        let other = Address::with_last_byte(2);
+        let parked = [
+            (destroyed, 0),
+            (destroyed, 0),
+            (destroyed, 1),
+            (destroyed, 2),
+            (other, 0),
+            (other, 3),
+        ];
         let mut account = Account::default();
         account.mark_selfdestruct();
-        let effects = index.affected_by_state(&EvmState::from_iter([(address, account)]));
-        assert_eq!(
-            effects,
-            StateChangeEffects { affected_transactions: vec![hash], woken_buckets: 1 }
-        );
+        let state = EvmState::from_iter([(destroyed, account)]);
+        let transition = |storage_was_destroyed, status| {
+            TransitionState::single(
+                destroyed,
+                TransitionAccount { status, storage_was_destroyed, ..Default::default() },
+            )
+        };
+        let indexed_slots = |index: &ParkedPredicateIndex<u8>| {
+            let mut slots = index
+                .storage_slots
+                .iter()
+                .flat_map(|(address, slots)| slots.iter().map(|slot| (*address, *slot)))
+                .collect::<Vec<_>>();
+            slots.sort_unstable();
+            slots
+        };
+        let slots = |expected: &[(Address, u64)]| {
+            expected.iter().map(|(address, slot)| (*address, U256::from(*slot))).collect::<Vec<_>>()
+        };
+        for threshold in [1, 32] {
+            let mut index = ParkedPredicateIndex::new(threshold);
+            for (byte, (address, slot)) in (0u8..).zip(parked) {
+                index.park(
+                    B256::with_last_byte(byte),
+                    byte,
+                    ValidityPredicate::Storage {
+                        address,
+                        slot: U256::from(slot),
+                        mask: U256::MAX,
+                        op: ValidityOperator::GreaterThan,
+                        value: U256::from(10),
+                    },
+                );
+            }
+            index.park(
+                B256::with_last_byte(u8::MAX),
+                u8::MAX,
+                balance(destroyed, ValidityOperator::GreaterThan, 10),
+            );
+            for effects in [
+                index.affected_by_state(&state),
+                index.affected_by_transitions(&transition(true, AccountStatus::Changed)),
+                index.affected_by_transitions(&transition(false, AccountStatus::Destroyed)),
+            ] {
+                assert_eq!(effects.woken_buckets, 3);
+                assert_eq!(
+                    effects.affected_transactions.into_iter().collect::<B256Set>(),
+                    (0..4).map(B256::with_last_byte).collect::<B256Set>(),
+                );
+            }
+            assert_eq!(
+                indexed_slots(&index),
+                slots(&[(destroyed, 0), (destroyed, 1), (destroyed, 2), (other, 0), (other, 3)])
+            );
+            assert_eq!(index.remove(B256::with_last_byte(0)), Some(0));
+            assert!(
+                index.reindex(B256::with_last_byte(2), balance(other, ValidityOperator::Equal, 1))
+            );
+            assert_eq!(index.retain(|byte| ![3, 5].contains(byte)), 2);
+            assert_eq!(indexed_slots(&index), slots(&[(destroyed, 0), (other, 0)]));
+            assert_eq!(index.retain(|_| false), 4);
+            assert!(index.storage_slots.is_empty());
+            assert!(index.blockers.is_empty());
+        }
     }
 }
