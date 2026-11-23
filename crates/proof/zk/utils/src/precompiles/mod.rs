@@ -183,17 +183,23 @@ where
 mod tests {
     use alloc::vec::Vec;
 
-    use alloy_evm::precompiles::PrecompilesMap;
+    use alloy_evm::{EvmEnv, EvmFactory, precompiles::PrecompilesMap};
     use alloy_primitives::{B256, Bytes, U256};
-    use base_common_evm::{BaseContext, BaseUpgrade, DefaultBase as _};
+    use alloy_sol_types::SolCall;
+    use base_common_evm::{BaseContext, BaseEvmFactory, BaseUpgrade, DefaultBase as _};
     use base_common_precompiles::{
-        ActivationRegistryStorage, B20FactoryStorage, B20Variant, PolicyRegistryStorage,
+        ActivationFeature, ActivationRegistryStorage, B20FactoryStorage, B20Variant,
+        CALLDATA_WORD_GAS, IActivationRegistry, IB20, IB20Factory, INonceManager, IPolicyRegistry,
+        ITransactionContext, NonceManagerStorage, PolicyRegistryStorage, TxContextStorage,
     };
     use revm::{
         Context,
-        database::EmptyDB,
-        handler::PrecompileProvider,
+        context::CfgEnv,
+        context_interface::cfg::GasParams,
+        database::{EmptyDB, InMemoryDB},
+        handler::{EvmTr, PrecompileProvider},
         interpreter::{CallInput, CallScheme, CallValue, InstructionResult},
+        state::{AccountInfo, Bytecode},
     };
     use revm_precompile::secp256r1;
 
@@ -457,6 +463,97 @@ mod tests {
                     "ZKVM install state diverged for {address:?} at {upgrade:?}",
                 );
             }
+        }
+    }
+
+    #[test]
+    fn native_calls_match_on_execution_and_proof_factories_across_everest() {
+        let admin = Address::repeat_byte(0x11);
+        let salt = B256::repeat_byte(0x22);
+        let (asset, _) = B20Variant::Asset.compute_address(admin, salt);
+        let (stablecoin, _) = B20Variant::Stablecoin.compute_address(admin, salt);
+        let mut db = InMemoryDB::default();
+        for token in [asset, stablecoin] {
+            db.insert_account_info(
+                token,
+                AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from_static(&[0xef]))),
+            );
+        }
+        let feature = ActivationFeature::B20Asset.id();
+        let nonce =
+            |key| INonceManager::getNonceCall { account: admin, nonceKey: key }.abi_encode();
+        let calls = [
+            (asset, IB20::totalSupplyCall {}.abi_encode(), InstructionResult::Return),
+            (stablecoin, IB20::totalSupplyCall {}.abi_encode(), InstructionResult::Return),
+            (
+                B20FactoryStorage::ADDRESS,
+                IB20Factory::isB20InitializedCall { token: asset }.abi_encode(),
+                InstructionResult::Return,
+            ),
+            (
+                PolicyRegistryStorage::ADDRESS,
+                IPolicyRegistry::policyExistsCall { policyId: 8 }.abi_encode(),
+                InstructionResult::Return,
+            ),
+            (
+                TxContextStorage::ADDRESS,
+                ITransactionContext::getTransactionSenderCall {}.abi_encode(),
+                InstructionResult::Return,
+            ),
+            (NonceManagerStorage::ADDRESS, nonce(U256::ONE), InstructionResult::Return),
+            (NonceManagerStorage::ADDRESS, nonce(U256::ZERO), InstructionResult::Revert),
+            (
+                ActivationRegistryStorage::ADDRESS,
+                IActivationRegistry::activateCall { feature }.abi_encode(),
+                InstructionResult::Return,
+            ),
+        ];
+        for upgrade in [BaseUpgrade::Denim, BaseUpgrade::Everest] {
+            let env =
+                EvmEnv::new(CfgEnv::new_with_spec(BaseSpecId::new(upgrade)), Default::default());
+            let mut execution =
+                BaseEvmFactory::new(Some(admin)).create_evm(db.clone(), env.clone());
+            let mut proof = ZkvmBaseEvmFactory::new_with_activation_admin_address(Some(admin))
+                .create_evm(db.clone(), env);
+            let (execution_ctx, _, execution_map, _) = execution.all_mut();
+            let (proof_ctx, _, proof_map, _) = proof.all_mut();
+            if upgrade == BaseUpgrade::Everest {
+                // One affordable warm read, on a token absent from both fixture databases.
+                let (unloaded, _) = B20Variant::Asset.compute_address(admin, B256::ZERO);
+                let data = IB20Factory::isB20InitializedCall { token: unloaded }.abi_encode();
+                let gas = CALLDATA_WORD_GAS * (data.len() as u64).div_ceil(32)
+                    + GasParams::default().warm_storage_read_cost();
+                let mut call = create_call_inputs(B20FactoryStorage::ADDRESS, data.into(), gas);
+                call.target_address = B20FactoryStorage::ADDRESS;
+                let execution_result = execution_map.run(execution_ctx, &call).unwrap().unwrap();
+                let proof_result = proof_map.run(proof_ctx, &call).unwrap().unwrap();
+                assert_eq!(execution_result.result, InstructionResult::PrecompileOOG);
+                assert_eq!(execution_result, proof_result);
+                assert!(
+                    !execution_ctx.journaled_state.database.cache.accounts.contains_key(&unloaded)
+                );
+                assert!(!proof_ctx.journaled_state.database.cache.accounts.contains_key(&unloaded));
+            }
+            for (address, data, expected) in &calls {
+                let mut call =
+                    create_call_inputs(*address, Bytes::copy_from_slice(data), 1_000_000);
+                call.target_address = *address;
+                call.caller = admin;
+                let result = execution_map
+                    .run(execution_ctx, &call)
+                    .unwrap()
+                    .expect("installed execution precompile");
+                let proof_result =
+                    proof_map.run(proof_ctx, &call).unwrap().expect("installed proof precompile");
+                assert_eq!(result.result, *expected, "{address} at {upgrade:?}");
+                assert_eq!(
+                    result, proof_result,
+                    "status, output or gas at {address} on {upgrade:?}"
+                );
+                assert_eq!(execution_ctx.journaled_state.state, proof_ctx.journaled_state.state);
+                assert_eq!(execution_ctx.journaled_state.logs, proof_ctx.journaled_state.logs);
+            }
+            assert!(!execution_ctx.journaled_state.logs.is_empty(), "activation must emit a log");
         }
     }
 
