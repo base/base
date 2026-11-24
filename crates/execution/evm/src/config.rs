@@ -67,7 +67,9 @@ impl<H: alloy_consensus::BlockHeader> reth_rpc_eth_api::helpers::pending_block::
             suggested_fee_recipient: parent.beneficiary(),
             prev_randao: B256::random(),
             gas_limit: parent.gas_limit(),
-            parent_beacon_block_root: parent.parent_beacon_block_root(),
+            parent_beacon_block_root: parent.parent_beacon_block_root().map(|root| {
+                block_overrides.and_then(|overrides| overrides.beacon_root).unwrap_or(root)
+            }),
             extra_data: parent.extra_data().clone(),
         }
     }
@@ -283,6 +285,57 @@ mod tests {
     };
 
     use super::BaseEvmConfig;
+
+    /// The explicit beacon root must reach the pending execution attributes.
+    #[cfg(feature = "rpc")]
+    #[test]
+    fn pending_beacon_root_override() {
+        let parent = reth_primitives_traits::SealedHeader::seal_slow(Header {
+            parent_beacon_block_root: Some(alloy_primitives::B256::repeat_byte(0xaa)),
+            ..Default::default()
+        });
+        let overrides = alloy_rpc_types_eth::BlockOverrides {
+            beacon_root: Some(alloy_primitives::B256::repeat_byte(0x11)),
+            ..Default::default()
+        };
+        let attributes = <super::BaseNextBlockEnvAttributes as reth_rpc_eth_api::helpers::pending_block::BuildPendingEnv<Header>>::build_pending_env(&parent, Some(&overrides));
+        assert_eq!(
+            attributes.parent_beacon_block_root,
+            Some(alloy_primitives::B256::repeat_byte(0x11)),
+            "the override must replace the parent root"
+        );
+    }
+
+    /// Preservation guard: intentionally passes both before and after the override fix.
+    #[cfg(feature = "rpc")]
+    #[test]
+    fn pending_beacon_root_preservation() {
+        for (root, overrides, expected) in [
+            (
+                Some(alloy_primitives::B256::repeat_byte(0xaa)),
+                None,
+                Some(alloy_primitives::B256::repeat_byte(0xaa)),
+            ),
+            (
+                None,
+                Some(alloy_rpc_types_eth::BlockOverrides {
+                    beacon_root: Some(alloy_primitives::B256::repeat_byte(0x11)),
+                    ..Default::default()
+                }),
+                None,
+            ),
+        ] {
+            let parent = reth_primitives_traits::SealedHeader::seal_slow(Header {
+                parent_beacon_block_root: root,
+                ..Default::default()
+            });
+            let attributes = <super::BaseNextBlockEnvAttributes as reth_rpc_eth_api::helpers::pending_block::BuildPendingEnv<Header>>::build_pending_env(&parent, overrides.as_ref());
+            assert_eq!(
+                attributes.parent_beacon_block_root, expected,
+                "no override preserves the parent; pre-Ecotone cannot acquire a root"
+            );
+        }
+    }
 
     fn test_evm_config() -> BaseEvmConfig {
         BaseEvmConfig::base(Arc::new(BaseChainSpec::mainnet()))

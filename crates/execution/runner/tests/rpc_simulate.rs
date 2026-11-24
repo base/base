@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use alloy_eips::eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE};
 use base_execution_chainspec::BaseChainSpec;
 use base_node_runner::test_utils::TestHarness;
 use base_test_utils::{Account, build_test_genesis};
@@ -94,6 +95,57 @@ async fn simulation_preserves_same_second_denim_timestamps_and_overrides() -> ey
         assert_eq!(
             blocks[index]["calls"][0]["returnData"],
             json!(format!("0x{timestamp:064x}{base_fee:064x}"))
+        );
+    }
+    Ok(())
+}
+
+/// Each chained block must expose its literal override in the header and EIP-4788 state.
+#[tokio::test]
+async fn simulation_honors_chained_beacon_root_overrides() -> eyre::Result<()> {
+    let mut genesis = build_test_genesis();
+    genesis.alloc.insert(
+        BEACON_ROOTS_ADDRESS,
+        alloy_genesis::GenesisAccount::default().with_code(Some(BEACON_ROOTS_CODE.clone())),
+    );
+    let harness = TestHarness::builder()
+        .with_chain_spec(Arc::new(BaseChainSpec::from_genesis(genesis)))
+        .build()
+        .await?;
+    let client = harness.rpc_client()?;
+    let response: Value = client.request("eth_simulateV1", json!([{
+        "blockStateCalls": [
+            { "blockOverrides": { "time": "0x3", "beaconRoot": "0x1111111111111111111111111111111111111111111111111111111111111111" },
+              "calls": [{ "to": BEACON_ROOTS_ADDRESS, "data": "0x0000000000000000000000000000000000000000000000000000000000000003", "gas": "0x186a0" }] },
+            { "blockOverrides": { "time": "0x5", "beaconRoot": "0x2222222222222222222222222222222222222222222222222222222222222222" },
+              "calls": [{ "to": BEACON_ROOTS_ADDRESS, "data": "0x0000000000000000000000000000000000000000000000000000000000000005", "gas": "0x186a0" }] }
+        ]
+    }, "latest"])).await?;
+    let blocks = response.as_array().expect("simulation returns blocks");
+    assert_eq!(blocks.len(), 2, "exactly two chained blocks must execute");
+    for (index, expected) in [
+        "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "0x2222222222222222222222222222222222222222222222222222222222222222",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            blocks[index]["parentBeaconBlockRoot"], expected,
+            "block {index} header must contain its override"
+        );
+        assert_eq!(
+            blocks[index]["calls"].as_array().unwrap().len(),
+            1,
+            "block {index} must execute one read"
+        );
+        assert_eq!(
+            blocks[index]["calls"][0]["status"], "0x1",
+            "block {index} beacon roots read must succeed"
+        );
+        assert_eq!(
+            blocks[index]["calls"][0]["returnData"], expected,
+            "block {index} EIP-4788 read must return its override"
         );
     }
     Ok(())
