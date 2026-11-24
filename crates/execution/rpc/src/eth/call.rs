@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use alloy_consensus::BlockHeader;
+use alloy_eips::eip2930::{AccessList, AccessListItem, AccessListResult};
 use alloy_evm::{
     env::BlockEnvironment,
     overrides::{OverrideBlockHashes, apply_block_overrides, apply_state_overrides},
@@ -9,21 +10,23 @@ use alloy_primitives::{B256, U256};
 use alloy_rpc_types_eth::{
     BlockId, BlockOverrides,
     simulate::{SimBlock, SimulatePayload, SimulatedBlock},
-    state::EvmOverrides,
+    state::{EvmOverrides, StateOverride},
 };
 use base_common_chains::{BaseFeature, Upgrades};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::{BaseNextBlockEnvAttributes, BasePendingForecast};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_errors::RethError;
-use reth_evm::{ConfigureEvm, Evm, HaltReasonFor, execute::BlockBuilder};
+use reth_evm::{
+    ConfigureEvm, Evm, EvmEnvFor, HaltReasonFor, TransactionEnvMut, execute::BlockBuilder,
+};
 use reth_primitives_traits::SealedHeader;
 use reth_revm::{database::StateProviderDatabase, db::State};
 use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
     EthApiTypes, FromEvmError, RpcBlock, RpcConvert,
     helpers::{
-        Call, EthCall, LoadBlock, LoadState, SpawnBlocking, estimate::EstimateCall,
+        Call, EthCall, LoadBlock, LoadState, SpawnBlocking, Trace, estimate::EstimateCall,
         pending_block::LoadPendingBlock,
     },
 };
@@ -38,7 +41,7 @@ use revm::{
     context::Block,
     context_interface::{Cfg, result::ResultAndState},
 };
-use revm_inspectors::transfer::TransferInspector;
+use revm_inspectors::{access_list::AccessListInspector, transfer::TransferInspector};
 
 use crate::{BaseEthApi, BaseEthApiError, eth::RpcNodeCore};
 
@@ -264,6 +267,74 @@ where
             Ok(blocks)
         })
         .await
+    }
+
+    /// Mirrors Reth's two-pass implementation, adding native storage to the emitted list.
+    fn create_access_list_with(
+        &self,
+        evm_env: EvmEnvFor<Self::Evm>,
+        at: BlockId,
+        request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
+        state_override: Option<StateOverride>,
+    ) -> impl Future<Output = Result<AccessListResult, Self::Error>> + Send
+    where
+        Self: Trace,
+    {
+        self.spawn_with_state_at_block(at, |this, mut db| {
+            let initial = request.as_ref().access_list.clone().unwrap_or_default();
+            let (evm_env, mut tx_env) = this.prepare_call_env(
+                evm_env,
+                request,
+                &mut db,
+                EvmOverrides::state(state_override),
+            )?;
+
+            let mut evm = this.evm_config().evm_with_env_and_inspector(
+                &mut db,
+                evm_env,
+                AccessListInspector::new(initial),
+            );
+
+            let result = evm.transact(tx_env.clone())?;
+            let mut touched = core::mem::take(evm.inspector_mut()).into_touched_slots();
+            // Native storage loads bypass the opcode inspector. The first-pass journal retains
+            // loaded slots even when the frame reverts, unlike a diff of changed storage.
+            for (address, account) in &result.state {
+                if !account.storage.is_empty() && evm.precompiles().get(address).is_some() {
+                    touched
+                        .entry(*address)
+                        .or_default()
+                        .extend(account.storage.keys().copied().map(B256::from));
+                }
+            }
+            let mut access_list = AccessList(
+                touched
+                    .into_iter()
+                    .map(|(address, keys)| AccessListItem {
+                        address,
+                        storage_keys: keys.into_iter().collect(),
+                    })
+                    .collect(),
+            );
+            access_list.sort();
+            let gas_used = result.result.tx_gas_used();
+            tx_env.set_access_list(access_list.clone());
+            if let Err(err) = Self::Error::ensure_success(result.result) {
+                return Ok(AccessListResult {
+                    access_list,
+                    gas_used: U256::from(gas_used),
+                    error: Some(err.to_string()),
+                });
+            }
+
+            // transact again to get the exact gas used
+            evm.disable_inspector();
+            let result = evm.transact(tx_env)?;
+            let gas_used = result.result.tx_gas_used();
+            let error = Self::Error::ensure_success(result.result).err().map(|e| e.to_string());
+
+            Ok(AccessListResult { access_list, gas_used: U256::from(gas_used), error })
+        })
     }
 }
 
