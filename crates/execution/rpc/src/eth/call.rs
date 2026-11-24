@@ -5,6 +5,7 @@ use alloy_eips::eip2930::{AccessList, AccessListItem, AccessListResult};
 use alloy_evm::{
     env::BlockEnvironment,
     overrides::{OverrideBlockHashes, apply_block_overrides, apply_state_overrides},
+    precompiles::PrecompilesMap,
 };
 use alloy_primitives::{B256, U256};
 use alloy_rpc_types_eth::{
@@ -40,6 +41,7 @@ use reth_tasks::CancelOnDrop;
 use revm::{
     context::Block,
     context_interface::{Cfg, result::ResultAndState},
+    state::EvmState,
 };
 use revm_inspectors::{access_list::AccessListInspector, transfer::TransferInspector};
 
@@ -296,27 +298,9 @@ where
             );
 
             let result = evm.transact(tx_env.clone())?;
-            let mut touched = core::mem::take(evm.inspector_mut()).into_touched_slots();
-            // Native storage loads bypass the opcode inspector. The first-pass journal retains
-            // loaded slots even when the frame reverts, unlike a diff of changed storage.
-            for (address, account) in &result.state {
-                if !account.storage.is_empty() && evm.precompiles().get(address).is_some() {
-                    touched
-                        .entry(*address)
-                        .or_default()
-                        .extend(account.storage.keys().copied().map(B256::from));
-                }
-            }
-            let mut access_list = AccessList(
-                touched
-                    .into_iter()
-                    .map(|(address, keys)| AccessListItem {
-                        address,
-                        storage_keys: keys.into_iter().collect(),
-                    })
-                    .collect(),
-            );
-            access_list.sort();
+            let inspector = core::mem::take(evm.inspector_mut());
+            let access_list =
+                build_access_list_with_native_storage(inspector, &result.state, evm.precompiles());
             let gas_used = result.result.tx_gas_used();
             tx_env.set_access_list(access_list.clone());
             if let Err(err) = Self::Error::ensure_success(result.result) {
@@ -327,7 +311,7 @@ where
                 });
             }
 
-            // transact again to get the exact gas used
+            // Replay with the list we return so gas reflects its warmed slots.
             evm.disable_inspector();
             let result = evm.transact(tx_env)?;
             let gas_used = result.result.tx_gas_used();
@@ -336,6 +320,36 @@ where
             Ok(AccessListResult { access_list, gas_used: U256::from(gas_used), error })
         })
     }
+}
+
+/// Combine opcode-inspected accesses with storage loaded at native precompile addresses.
+fn build_access_list_with_native_storage(
+    inspector: AccessListInspector,
+    state: &EvmState,
+    precompiles: &PrecompilesMap,
+) -> AccessList {
+    let mut touched = inspector.into_touched_slots();
+    // Native storage loads bypass the opcode inspector. The first-pass journal retains
+    // loaded slots even when the frame reverts, unlike a diff of changed storage.
+    for (address, account) in state {
+        if !account.storage.is_empty() && precompiles.get(address).is_some() {
+            touched
+                .entry(*address)
+                .or_default()
+                .extend(account.storage.keys().copied().map(B256::from));
+        }
+    }
+    let mut access_list = AccessList(
+        touched
+            .into_iter()
+            .map(|(address, keys)| AccessListItem {
+                address,
+                storage_keys: keys.into_iter().collect(),
+            })
+            .collect(),
+    );
+    access_list.sort();
+    access_list
 }
 
 impl<N, Rpc> EstimateCall for BaseEthApi<N, Rpc>
