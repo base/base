@@ -509,11 +509,14 @@ fn apply_base_precompile_overrides(
     precompiles: &mut PrecompilesMap,
 ) -> Result<(), EthApiError> {
     for (source, account_override) in state_overrides {
-        let Some(dest) = account_override.move_precompile_to else { continue };
-        if dest != *source
-            && !precompiles.addresses().any(|address| address == source)
-            && precompiles.get(source).is_some()
-        {
+        let Some(destination) = account_override.move_precompile_to else { continue };
+        if destination == *source {
+            continue; // Let reth report self-move errors.
+        }
+
+        let source_is_installed = precompiles.addresses().any(|installed| installed == source);
+        let source_is_lookup_only = !source_is_installed && precompiles.get(source).is_some();
+        if source_is_lookup_only {
             return Err(EthApiError::InvalidParams(format!(
                 "movePrecompileToAddress is not supported for dynamic precompile {source}"
             )));
