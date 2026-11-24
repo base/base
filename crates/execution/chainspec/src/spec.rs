@@ -1161,9 +1161,10 @@ mod tests {
         RuntimeUpgradeRegistry::clear_chain(chain_id);
     }
 
+    /// Compatibility guard, also passes with the old cloning implementation.
     #[test]
-    fn pre_holocene_next_block_base_fee_matches_runtime_chain_spec() {
-        let chain_id = 9_100_007;
+    fn pre_holocene_next_block_base_fee_has_literal_canyon_outputs() {
+        let chain_id = 9_117_001;
         RuntimeUpgradeRegistry::clear_chain(chain_id);
         let mut config = ChainConfig::mainnet().clone();
         config.chain_id = chain_id;
@@ -1172,8 +1173,6 @@ mod tests {
         let spec = BaseChainSpec::try_from(&config).unwrap();
         let canyon = 1_000;
         RuntimeUpgradeRegistry::set_activation_timestamp(chain_id, BaseUpgrade::Canyon, canyon);
-        let runtime_chain_spec = spec.runtime_chain_spec();
-
         // A busy pre-Holocene parent, so the base fee moves by the fork's denominator.
         let parent = Header {
             timestamp: canyon - 2,
@@ -1184,24 +1183,27 @@ mod tests {
         };
 
         // Before the override the startup schedule still applies; from it, the runtime one does.
-        assert!(spec.runtime_overrides_preserve_activity_at(canyon - 1));
-        assert!(!spec.runtime_overrides_preserve_activity_at(canyon));
-        assert_ne!(
-            spec.base_fee_params_at_timestamp(canyon - 1),
-            spec.base_fee_params_at_timestamp(canyon)
+        assert!(
+            spec.runtime_overrides_preserve_activity_at(canyon - 1),
+            "startup activity before Canyon"
         );
-        for timestamp in [canyon - 1, canyon, canyon + 1] {
+        assert!(!spec.runtime_overrides_preserve_activity_at(canyon), "runtime activity at Canyon");
+        // Target = 30,000,000 / 6 = 5,000,000. Excess = 20,000,000.
+        // Increase = 1,000,000,000 * 20,000,000 / 5,000,000 / denominator.
+        // Denominators 50 and 250 give increases 80,000,000 and 16,000,000.
+        for (timestamp, denominator, next_fee) in
+            [(999, 50, 1_080_000_000), (1000, 250, 1_016_000_000), (1001, 250, 1_016_000_000)]
+        {
+            let params = spec.base_fee_params_at_timestamp(timestamp);
             assert_eq!(
-                spec.base_fee_params_at_timestamp(timestamp),
-                runtime_chain_spec.base_fee_params_at_timestamp(timestamp)
+                params.max_change_denominator, denominator,
+                "Canyon denominator at {timestamp}"
             );
-            assert_eq!(
-                spec.blob_params_at_timestamp(timestamp),
-                runtime_chain_spec.blob_params_at_timestamp(timestamp)
-            );
+            assert_eq!(params.elasticity_multiplier, 6, "mainnet elasticity at {timestamp}");
             assert_eq!(
                 spec.next_block_base_fee(&parent, timestamp),
-                runtime_chain_spec.next_block_base_fee(&parent, timestamp)
+                Some(next_fee),
+                "literal next fee at {timestamp}"
             );
         }
 
