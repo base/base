@@ -5764,7 +5764,6 @@ dependencies = [
 name = "base-protocol"
 version = "1.6.0"
 dependencies = [
- "alloc-no-stdlib",
  "alloy-consensus 2.5.0",
  "alloy-eips 2.5.0",
  "alloy-primitives",
