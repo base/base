@@ -91,7 +91,7 @@ base_metrics::define_metrics! {
     invalid_dual_proposal_detected_total: counter,
 
     #[describe("Total number of resolve transaction outcomes")]
-    #[label(name = "status", default = ["success", "reverted", "error", "already_resolved", "fallback_rejected"])]
+    #[label(name = "status", default = ["success", "reverted", "error", "already_resolved", "fallback_rejected", "deferred"])]
     resolve_tx_outcome_total: counter,
 
     #[describe("Total number of claimCredit transactions submitted")]
@@ -158,6 +158,10 @@ impl ChallengerMetrics {
     /// `ParentGameNotResolved()`, so no transaction was sent. It is expected while the stalled
     /// ancestor of the game is neither blacklisted nor retired.
     pub const STATUS_FALLBACK_REJECTED: &str = "fallback_rejected";
+
+    /// Label value when a queued resolve was not sent because the resolve queued for its parent
+    /// in the same scan failed or left the parent unresolved. A later scan retries it.
+    pub const STATUS_DEFERRED: &str = "deferred";
 
     /// Label value when an anchor update was skipped (game not eligible).
     pub const STATUS_SKIPPED: &str = "skipped";

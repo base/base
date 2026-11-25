@@ -222,7 +222,8 @@ impl AncestorResolver {
     }
 
     /// Returns `actions` with resolves first, each preceded by resolves for its unresolved
-    /// ancestors, oldest first.
+    /// ancestors, oldest first, and the dependency of each queued resolve on the resolve queued
+    /// for its parent in this scan.
     ///
     /// `resolve()` reverts while the parent game is unresolved, unless the parent is blacklisted
     /// or retired, so an unresolved parent with another bond recipient would otherwise keep every
@@ -271,13 +272,17 @@ impl AncestorResolver {
     /// own, and waits for a later scan. Each failed read is counted in
     /// `bond_evaluation_errors_total{error_type="ancestor_read"}`; running out of budget is not an
     /// error.
+    ///
+    /// The dependencies map a queued game to its parent, when that parent's resolve is queued
+    /// earlier in the same scan. A descendant's `resolve()` reverts unless that parent resolved,
+    /// so the caller sends it only after confirming the parent's resolution.
     pub async fn with_ancestor_resolves(
         &mut self,
         actions: Vec<BondAction>,
         mut owned: HashSet<Address>,
         now: Duration,
         verifier_client: &dyn AggregateVerifierClient,
-    ) -> Vec<BondAction> {
+    ) -> (Vec<BondAction>, HashMap<Address, Address>) {
         let (resolves, others): (Vec<_>, Vec<_>) =
             actions.into_iter().partition(|action| matches!(action, BondAction::Resolve(_)));
         owned.extend(resolves.iter().map(|action| action.game_address()));
@@ -318,11 +323,19 @@ impl AncestorResolver {
         }
 
         let mut ordered = std::mem::take(&mut scan.resolves);
+        let queued: HashSet<Address> = ordered.iter().map(|action| action.game_address()).collect();
+        let dependencies = queued
+            .iter()
+            .filter_map(|game| {
+                let parent = self.parent_links.get(game)?;
+                queued.contains(parent).then_some((*game, *parent))
+            })
+            .collect();
         ordered.extend(
             self.admit_fallbacks(&scan.fallbacks).map(|target| scan.fallback_action(target)),
         );
         ordered.extend(others);
-        ordered
+        (ordered, dependencies)
     }
 
     /// Returns up to [`Self::MAX_FALLBACK_RESOLVES_PER_SCAN`] of `candidates`, starting at the

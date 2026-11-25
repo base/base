@@ -876,6 +876,9 @@ pub struct MockTxManager {
     pub responses: Arc<Mutex<VecDeque<SendResponse>>>,
     /// Transaction candidates submitted through [`send`](TxManager::send).
     pub calls: Arc<Mutex<Vec<TxCandidate>>>,
+    /// Verifier whose games resolve when a successful transaction is sent to them, as a
+    /// `resolve()` transaction does onchain. Unset, sent transactions change no game state.
+    pub resolving: Option<Arc<MockAggregateVerifier>>,
 }
 
 impl MockTxManager {
@@ -889,7 +892,15 @@ impl MockTxManager {
         Self {
             responses: Arc::new(Mutex::new(VecDeque::from(responses))),
             calls: Arc::new(Mutex::new(Vec::new())),
+            resolving: None,
         }
+    }
+
+    /// Makes every successful transaction sent to a game of `verifier` resolve that game.
+    #[must_use]
+    pub fn resolving(mut self, verifier: Arc<MockAggregateVerifier>) -> Self {
+        self.resolving = Some(verifier);
+        self
     }
 
     /// Returns the recorded transaction candidates.
@@ -900,8 +911,21 @@ impl MockTxManager {
 
 impl TxManager for MockTxManager {
     async fn send(&self, candidate: TxCandidate) -> SendResponse {
+        let target = candidate.to;
         self.calls.lock().unwrap().push(candidate);
-        self.responses.lock().unwrap().pop_front().expect("MockTxManager has no more responses")
+        let response = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("MockTxManager has no more responses");
+        if let (Some(verifier), Some(target), Ok(receipt)) = (&self.resolving, target, &response)
+            && receipt.inner.status()
+            && let Some(game) = verifier.games.lock().unwrap().get_mut(&target)
+        {
+            game.resolved_at = 1;
+        }
+        response
     }
 
     async fn send_async(&self, _candidate: TxCandidate) -> SendHandle {

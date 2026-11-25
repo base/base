@@ -163,16 +163,33 @@ impl<C: Clock> BondManager<C> {
         let (actions, owned_unresolved) =
             self.bond_actions(start_index..game_count, verifier_client).await;
         let claimable_count = actions.len();
-        let actions = self
+        let (actions, dependencies) = self
             .ancestors
             .with_ancestor_resolves(actions, owned_unresolved, now, verifier_client)
             .await;
         let action_count = actions.len();
+        let awaited: HashSet<Address> = dependencies.values().copied().collect();
+        // Queued games whose resolution was not confirmed, so their descendants are not sent.
+        let mut unresolved = HashSet::new();
         let mut finality_metric_records = Vec::new();
 
         for action in actions {
-            if let Some(record) = self.process_action(action, verifier_client, submitter).await {
+            let game_address = action.game_address();
+            if dependencies.get(&game_address).is_some_and(|parent| unresolved.contains(parent)) {
+                debug!("skipping resolve, queued ancestor did not resolve");
+                ChallengerMetrics::resolve_tx_outcome_total(ChallengerMetrics::STATUS_DEFERRED)
+                    .increment(1);
+                unresolved.insert(game_address);
+                continue;
+            }
+            let (sent, record) = self.process_action(action, verifier_client, submitter).await;
+            if let Some(record) = record {
                 finality_metric_records.push(record);
+            }
+            if awaited.contains(&game_address)
+                && !(sent && Self::confirm_resolved(game_address, verifier_client).await)
+            {
+                unresolved.insert(game_address);
             }
         }
 
@@ -331,12 +348,35 @@ impl<C: Clock> BondManager<C> {
         (Some(action), None)
     }
 
+    /// Returns whether `game_address` is resolved onchain. A failed read counts as unresolved.
+    ///
+    /// A resolve transaction can succeed without resolving the game, for example when a nullified
+    /// proof makes `resolve()` return before it sets `resolvedAt`.
+    async fn confirm_resolved(
+        game_address: Address,
+        verifier_client: &dyn AggregateVerifierClient,
+    ) -> bool {
+        match verifier_client.resolved_at(game_address).await {
+            Ok(resolved_at) => resolved_at != 0,
+            Err(e) => {
+                debug!(game = %game_address, error = %e, "failed to read resolution after resolve");
+                ChallengerMetrics::bond_evaluation_errors_total(
+                    ChallengerMetrics::EVAL_ERROR_BOND_READ,
+                )
+                .increment(1);
+                false
+            }
+        }
+    }
+
+    /// Sends `action`. Returns whether its transaction was confirmed, and the finality sample to
+    /// record when it resolved an owned game.
     async fn process_action<T: TxManager>(
         &mut self,
         action: BondAction,
         verifier_client: &dyn AggregateVerifierClient,
         submitter: &ChallengeSubmitter<T>,
-    ) -> Option<(Address, u64)> {
+    ) -> (bool, Option<(Address, u64)>) {
         let game_address = action.game_address();
         let result = match action {
             BondAction::Resolve(game_address) => self
@@ -362,7 +402,7 @@ impl<C: Clock> BondManager<C> {
                             ChallengerMetrics::STATUS_FALLBACK_REJECTED,
                         )
                         .increment(1);
-                        return None;
+                        return (false, None);
                     }
                     Err(e) => {
                         ChallengerMetrics::resolve_tx_outcome_total(
@@ -386,14 +426,16 @@ impl<C: Clock> BondManager<C> {
         };
 
         match result {
-            Ok(Some(confirmed_at)) if self.metrics_enabled => Some((game_address, confirmed_at)),
-            Ok(_) => None,
+            Ok(Some(confirmed_at)) if self.metrics_enabled => {
+                (true, Some((game_address, confirmed_at)))
+            }
+            Ok(_) => (true, None),
             Err(e) => {
                 warn!(game = %game_address, error = %e, "failed to advance bond claim");
                 if matches!(action, BondAction::Resolve(_) | BondAction::ResolveAncestor(_)) {
                     self.ancestors.forget_resolved_ancestors(game_address);
                 }
-                None
+                (false, None)
             }
         }
     }
@@ -689,6 +731,16 @@ mod tests {
         (ChallengeSubmitter::new(tx_manager.clone()), tx_manager)
     }
 
+    /// Like [`bond_submitter`], but a successful transaction sent to a game of `verifier`
+    /// resolves it, as `resolve()` does onchain.
+    fn resolving_submitter(
+        verifier: &Arc<MockAggregateVerifier>,
+        responses: Vec<base_tx_manager::SendResponse>,
+    ) -> (ChallengeSubmitter<MockTxManager>, MockTxManager) {
+        let tx_manager = MockTxManager::with_responses(responses).resolving(Arc::clone(verifier));
+        (ChallengeSubmitter::new(tx_manager.clone()), tx_manager)
+    }
+
     fn rpc_id(request: &str) -> &str {
         let Some((_, tail)) = request.split_once("\"id\"") else {
             return "0";
@@ -850,10 +902,13 @@ mod tests {
             Arc::new(l2_provider),
             fixed_clock(2_000_000_000),
         );
-        let (submitter, tx_manager) = bond_submitter(vec![
-            Ok(receipt_with_status(true, B256::ZERO)),
-            Ok(receipt_with_status(true, B256::ZERO)),
-        ]);
+        let (submitter, tx_manager) = resolving_submitter(
+            &verifier,
+            vec![
+                Ok(receipt_with_status(true, B256::ZERO)),
+                Ok(receipt_with_status(true, B256::ZERO)),
+            ],
+        );
 
         let scan =
             tokio::spawn(async move { mgr.discover_claimable_games(&*verifier, &submitter).await });
@@ -908,7 +963,7 @@ mod tests {
         let verifier = verifier(state);
         let (rpc_url, handle) =
             delayed_weth_rpc(vec![u256(60), format!("{}{}", u256(1), u256(100))]);
-        let (submitter, tx_manager) = bond_submitter(vec![]);
+        let (submitter, tx_manager) = resolving_submitter(&verifier, vec![]);
         let mut mgr = manager(claim_addr, rpc_url, fixed_clock(150), false);
 
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
@@ -926,7 +981,7 @@ mod tests {
         let (rpc_url, handle) =
             delayed_weth_rpc(vec![u256(60), format!("{}{}", u256(1), u256(100))]);
         let (submitter, tx_manager) =
-            bond_submitter(vec![Ok(receipt_with_status(true, B256::ZERO))]);
+            resolving_submitter(&verifier, vec![Ok(receipt_with_status(true, B256::ZERO))]);
         let mut mgr = manager(claim_addr, rpc_url, fixed_clock(160), false);
 
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
@@ -962,7 +1017,8 @@ mod tests {
         }
         games.insert(tip, child_game(ancestor(1), game_state(other, claim_addr, 0, false)));
         let verifier = Arc::new(MockAggregateVerifier::new(games));
-        let (submitter, tx_manager) = bond_submitter(
+        let (submitter, tx_manager) = resolving_submitter(
+            &verifier,
             (0..=depth).map(|_| Ok(receipt_with_status(true, B256::ZERO))).collect(),
         );
         let mut mgr = manager(
@@ -1008,10 +1064,13 @@ mod tests {
             (parent, game_state(other, Address::ZERO, 0, false)),
             (child, child_game(parent, game_state(other, claim_addr, 0, false))),
         ])));
-        let (submitter, tx_manager) = bond_submitter(vec![
-            Ok(receipt_with_status(true, B256::ZERO)),
-            Ok(receipt_with_status(true, B256::ZERO)),
-        ]);
+        let (submitter, tx_manager) = resolving_submitter(
+            &verifier,
+            vec![
+                Ok(receipt_with_status(true, B256::ZERO)),
+                Ok(receipt_with_status(true, B256::ZERO)),
+            ],
+        );
         let mut mgr = manager(
             claim_addr,
             "http://localhost:8545".parse().unwrap(),
@@ -1022,6 +1081,54 @@ mod tests {
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
 
         assert_eq!(recorded_targets(&tx_manager), vec![parent, child]);
+    }
+
+    #[tokio::test]
+    async fn scan_skips_descendant_when_queued_ancestor_send_fails() {
+        let other = Address::repeat_byte(0xDD);
+        let (parent, child) = (addr(7), addr(0));
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (parent, game_state(other, Address::ZERO, 0, false)),
+            (child, child_game(parent, game_state(other, claim_addr(), 0, false))),
+        ])));
+        // The mock has no response for a second transaction, so one sent anyway panics.
+        let (submitter, tx_manager) =
+            resolving_submitter(&verifier, vec![Ok(receipt_with_status(false, B256::ZERO))]);
+        let mut mgr = manager(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        assert_eq!(recorded_targets(&tx_manager), vec![parent]);
+    }
+
+    #[tokio::test]
+    async fn scan_skips_descendant_when_queued_ancestor_send_succeeds_without_resolving() {
+        // `resolve()` can succeed without setting `resolvedAt`, for example when a nullified
+        // proof makes `_updateProofCount` return early. A submitter that does not apply the
+        // transaction leaves `resolvedAt` at zero in the same way.
+        let other = Address::repeat_byte(0xDD);
+        let (parent, child) = (addr(7), addr(0));
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (parent, game_state(other, Address::ZERO, 0, false)),
+            (child, child_game(parent, game_state(other, claim_addr(), 0, false))),
+        ])));
+        let (submitter, tx_manager) =
+            bond_submitter(vec![Ok(receipt_with_status(true, B256::ZERO))]);
+        let mut mgr = manager(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        assert_eq!(recorded_targets(&tx_manager), vec![parent]);
     }
 
     #[cfg(feature = "metrics")]
@@ -1035,7 +1142,7 @@ mod tests {
             (parent, game_state(other, Address::ZERO, 0, false)),
             (child, child_game(parent, game_state(other, claim_addr, 0, false))),
         ])));
-        let (submitter, tx_manager) = bond_submitter(many_receipts(2));
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(2));
         let mut mgr = manager(
             claim_addr,
             "http://localhost:8545".parse().unwrap(),
@@ -1092,7 +1199,7 @@ mod tests {
             (owned_ancestor, ancestor_state),
             (owned_tip, child_game(owned_ancestor, game_state(other, claim_addr(), 0, false))),
         ])));
-        let (submitter, tx_manager) = bond_submitter(many_receipts(2));
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(2));
         let mut mgr = manager_with_games(
             claim_addr(),
             "http://localhost:8545".parse().unwrap(),
@@ -1207,8 +1314,10 @@ mod tests {
             (second_child, child_game(parent, game_state(other, claim_addr, 0, false))),
             (unrelated, game_state(other, Address::ZERO, 0, false)),
         ])));
-        let (submitter, tx_manager) =
-            bond_submitter((0..4).map(|_| Ok(receipt_with_status(true, B256::ZERO))).collect());
+        let (submitter, tx_manager) = resolving_submitter(
+            &verifier,
+            (0..4).map(|_| Ok(receipt_with_status(true, B256::ZERO))).collect(),
+        );
         let mut mgr = manager_with_games(
             claim_addr,
             "http://localhost:8545".parse().unwrap(),
@@ -1227,10 +1336,11 @@ mod tests {
         let mut parent_reads = verifier.parent_address_reads.lock().unwrap().clone();
         parent_reads.sort();
         assert_eq!(parent_reads, vec![first_child, second_child, parent, grandparent]);
-        // One `resolved_at` and one `gameOver` read per shared ancestor.
+        // One `resolved_at` and one `gameOver` read per shared ancestor, and one `resolved_at`
+        // read confirming its resolve before the descendants are sent.
         let resolution_reads = verifier.resolution_reads.lock().unwrap();
         for ancestor in [parent, grandparent] {
-            assert_eq!(resolution_reads.iter().filter(|read| **read == ancestor).count(), 2);
+            assert_eq!(resolution_reads.iter().filter(|read| **read == ancestor).count(), 3);
         }
     }
 
@@ -1244,10 +1354,13 @@ mod tests {
             (parent, child_game(registry_addr(), game_state(other, Address::ZERO, 0, false))),
             (child, child_game(parent, game_state(other, claim_addr, 0, false))),
         ])));
-        let (submitter, tx_manager) = bond_submitter(vec![
-            Ok(receipt_with_status(true, B256::ZERO)),
-            Ok(receipt_with_status(true, B256::ZERO)),
-        ]);
+        let (submitter, tx_manager) = resolving_submitter(
+            &verifier,
+            vec![
+                Ok(receipt_with_status(true, B256::ZERO)),
+                Ok(receipt_with_status(true, B256::ZERO)),
+            ],
+        );
         let mut mgr = manager(
             claim_addr,
             "http://localhost:8545".parse().unwrap(),
@@ -1275,8 +1388,10 @@ mod tests {
             (blocked_child, child_game(unreadable_parent, game_state(other, claim_addr, 0, false))),
             (child, child_game(parent, game_state(other, claim_addr, 0, false))),
         ])));
-        let (submitter, tx_manager) =
-            bond_submitter((0..3).map(|_| Ok(receipt_with_status(true, B256::ZERO))).collect());
+        let (submitter, tx_manager) = resolving_submitter(
+            &verifier,
+            (0..3).map(|_| Ok(receipt_with_status(true, B256::ZERO))).collect(),
+        );
         let mut mgr = manager_with_games(
             claim_addr,
             "http://localhost:8545".parse().unwrap(),
@@ -1315,7 +1430,8 @@ mod tests {
             child_game(*ancestors.last().unwrap(), game_state(other, claim_addr, 0, false)),
         );
         let verifier = Arc::new(MockAggregateVerifier::new(games));
-        let (submitter, tx_manager) = bond_submitter(many_receipts(2 * blocked_count + 8));
+        let (submitter, tx_manager) =
+            resolving_submitter(&verifier, many_receipts(2 * blocked_count + 8));
         let mut mgr = manager_with_games(
             claim_addr,
             "http://localhost:8545".parse().unwrap(),
@@ -1351,12 +1467,15 @@ mod tests {
             (parent, child_game(registry_addr(), game_state(other, Address::ZERO, 1, false))),
             (child, child_game(parent, game_state(other, claim_addr, 0, false))),
         ])));
-        let (submitter, tx_manager) = bond_submitter(vec![
-            Ok(receipt_with_status(true, B256::ZERO)),
-            Ok(receipt_with_status(false, B256::ZERO)),
-            Ok(receipt_with_status(true, B256::ZERO)),
-            Ok(receipt_with_status(true, B256::ZERO)),
-        ]);
+        let (submitter, tx_manager) = resolving_submitter(
+            &verifier,
+            vec![
+                Ok(receipt_with_status(true, B256::ZERO)),
+                Ok(receipt_with_status(false, B256::ZERO)),
+                Ok(receipt_with_status(true, B256::ZERO)),
+                Ok(receipt_with_status(true, B256::ZERO)),
+            ],
+        );
         let mut mgr = manager(
             claim_addr,
             "http://localhost:8545".parse().unwrap(),
@@ -1367,7 +1486,10 @@ mod tests {
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
         assert_eq!(recorded_targets(&tx_manager), vec![child]);
 
-        verifier.games.lock().unwrap().get_mut(&parent).unwrap().resolved_at = 0;
+        // An L1 reorg undoes both resolutions.
+        for game in [parent, child] {
+            verifier.games.lock().unwrap().get_mut(&game).unwrap().resolved_at = 0;
+        }
         mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
         assert_eq!(recorded_targets(&tx_manager), vec![child, child]);
@@ -1387,7 +1509,7 @@ mod tests {
             (parent, child_game(registry_addr(), game_state(other, Address::ZERO, 1, false))),
             (child, child_game(parent, game_state(other, claim_addr, 0, false))),
         ])));
-        let (submitter, tx_manager) = bond_submitter(many_receipts(4));
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(4));
         let mut mgr = manager(
             claim_addr,
             "http://localhost:8545".parse().unwrap(),
@@ -1396,12 +1518,16 @@ mod tests {
         );
 
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
-        verifier.games.lock().unwrap().get_mut(&parent).unwrap().resolved_at = 0;
+        // An L1 reorg undoes both resolutions.
+        for game in [parent, child] {
+            verifier.games.lock().unwrap().get_mut(&game).unwrap().resolved_at = 0;
+        }
         mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
         // Within the TTL the cached resolution is trusted.
         assert_eq!(recorded_targets(&tx_manager), vec![child, child]);
 
+        verifier.games.lock().unwrap().get_mut(&child).unwrap().resolved_at = 0;
         mgr.clock.monotonic += AncestorResolver::RESOLVED_GAME_TTL;
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
         assert_eq!(recorded_targets(&tx_manager)[2..], [parent, child]);
@@ -1464,7 +1590,7 @@ mod tests {
     #[tokio::test]
     async fn scan_resolves_unowned_game_below_stalled_ancestor_first() {
         let (verifier, [_, a1, _]) = stalled_root_chain();
-        let (submitter, tx_manager) = bond_submitter(many_receipts(8));
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(8));
         let mut mgr = manager(
             claim_addr(),
             "http://localhost:8545".parse().unwrap(),
@@ -1490,7 +1616,7 @@ mod tests {
         // `a2` is not over in the first scan either, but below the stalled `a0` only resolution
         // is read, so the fallback targets the game directly below `a0`.
         verifier.games.lock().unwrap().get_mut(&a2).unwrap().game_over = false;
-        let (submitter, tx_manager) = bond_submitter(many_receipts(8));
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(8));
         let mut mgr = manager(
             claim_addr(),
             "http://localhost:8545".parse().unwrap(),
@@ -1647,7 +1773,7 @@ mod tests {
     #[test]
     fn scan_counts_claimable_games_not_queued_ancestor_resolves() {
         let (verifier, ancestors) = backlog(2);
-        let (submitter, tx_manager) = bond_submitter(many_receipts(3));
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(3));
         let mut mgr = manager(
             claim_addr(),
             "http://localhost:8545".parse().unwrap(),
@@ -1786,6 +1912,22 @@ mod tests {
 
     #[cfg(feature = "metrics")]
     #[test]
+    fn scan_counts_descendant_of_failed_ancestor_resolve_as_deferred() {
+        let other = Address::repeat_byte(0xDD);
+        let parent = addr(7);
+        let verifier = MockAggregateVerifier::new(HashMap::from([
+            (parent, game_state(other, Address::ZERO, 0, false)),
+            (addr(0), child_game(parent, game_state(other, claim_addr(), 0, false))),
+        ]));
+
+        let (snapshotter, sent) = scan_counting_resolve_outcomes(&verifier);
+
+        assert_eq!(sent, vec![parent]);
+        assert_eq!(resolve_outcomes(&snapshotter, "deferred"), 1);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
     fn scan_counts_failed_resolve_of_ready_game_as_error() {
         let other = Address::repeat_byte(0xDD);
         let parent = addr(7);
@@ -1805,8 +1947,10 @@ mod tests {
         let depth = 100;
         let (verifier, ancestors) = backlog(depth);
         verifier.games.lock().unwrap().get_mut(&ancestors[0]).unwrap().game_over = false;
-        let (submitter, tx_manager) =
-            bond_submitter(many_receipts(4 * AncestorResolver::MAX_RESOLVES_PER_SCAN));
+        let (submitter, tx_manager) = resolving_submitter(
+            &verifier,
+            many_receipts(4 * AncestorResolver::MAX_RESOLVES_PER_SCAN),
+        );
         let mut mgr = manager(
             claim_addr(),
             "http://localhost:8545".parse().unwrap(),
@@ -1956,7 +2100,7 @@ mod tests {
                 child_game(ready_parent, game_state(other, claim_addr(), 0, false)),
             );
         }
-        let (submitter, tx_manager) = bond_submitter(many_receipts(100));
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(100));
         let mut mgr = manager_with_games(
             claim_addr(),
             "http://localhost:8545".parse().unwrap(),
@@ -2015,7 +2159,7 @@ mod tests {
                 child_game(ready_parent, game_state(other, claim_addr(), 0, false)),
             );
         }
-        let (submitter, tx_manager) = bond_submitter(many_receipts(100));
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(100));
         let mut mgr = manager_with_games(
             claim_addr(),
             "http://localhost:8545".parse().unwrap(),
@@ -2075,7 +2219,7 @@ mod tests {
     async fn scan_clears_long_backlog_oldest_first_over_successive_scans() {
         let depth = 2 * AncestorResolver::MAX_RESOLVES_PER_SCAN + 3;
         let (verifier, ancestors) = backlog(depth);
-        let (submitter, tx_manager) = bond_submitter(many_receipts(depth + 1));
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(depth + 1));
         let mut mgr = manager(
             claim_addr(),
             "http://localhost:8545".parse().unwrap(),
@@ -2100,7 +2244,7 @@ mod tests {
         // scan's read budget.
         let depth = AncestorResolver::MAX_ANCESTOR_READS_PER_SCAN / 2 - 4;
         let (verifier, ancestors) = backlog(depth);
-        let (submitter, tx_manager) = bond_submitter(many_receipts(4 * depth));
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(4 * depth));
         let mut mgr = manager(
             claim_addr(),
             "http://localhost:8545".parse().unwrap(),
@@ -2133,7 +2277,7 @@ mod tests {
         let depth = 200;
         assert!(depth > AncestorResolver::MAX_ANCESTOR_READS_PER_SCAN);
         let (verifier, ancestors) = backlog(depth);
-        let (submitter, tx_manager) = bond_submitter(many_receipts(40 * depth));
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(40 * depth));
         let mut mgr = manager(
             claim_addr(),
             "http://localhost:8545".parse().unwrap(),
@@ -2186,7 +2330,7 @@ mod tests {
     async fn scan_resolves_prefix_older_than_not_over_ancestor_and_falls_back() {
         let (verifier, ancestors) = backlog(10);
         verifier.games.lock().unwrap().get_mut(&ancestors[5]).unwrap().game_over = false;
-        let (submitter, tx_manager) = bond_submitter(many_receipts(20));
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(20));
         let mut mgr = manager(
             claim_addr(),
             "http://localhost:8545".parse().unwrap(),
@@ -2230,7 +2374,7 @@ mod tests {
     async fn scan_resolves_unfinished_ancestor_whose_parent_lost() {
         let (verifier, [parent, child, owned]) =
             resolved_parent_unfinished_child(base_proof_contracts::GameStatus::ChallengerWins);
-        let (submitter, tx_manager) = bond_submitter(many_receipts(3));
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(3));
         let mut mgr = manager(
             claim_addr(),
             "http://localhost:8545".parse().unwrap(),
@@ -2252,7 +2396,7 @@ mod tests {
         // succeed as `CHALLENGER_WINS`, so the simulation accepts it.
         let (verifier, [parent, child, owned]) =
             resolved_parent_unfinished_child(base_proof_contracts::GameStatus::DefenderWins);
-        let (submitter, tx_manager) = bond_submitter(many_receipts(3));
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(3));
         let mut mgr = manager(
             claim_addr(),
             "http://localhost:8545".parse().unwrap(),
@@ -2334,8 +2478,11 @@ mod tests {
         for _ in 0..20 {
             let before = ancestor_read_count(verifier);
             mgr.discover_claimable_games(verifier, submitter).await.unwrap();
-            reads_per_scan.push(ancestor_read_count(verifier) - before);
             let targets = recorded_targets(tx_manager);
+            // Each send but the last of a chain is followed by a `resolved_at` read confirming
+            // it, which the ancestor read budget does not count.
+            let confirmations = (targets.len() - seen).saturating_sub(1);
+            reads_per_scan.push(ancestor_read_count(verifier) - before - confirmations);
             let mut games = verifier.games.lock().unwrap();
             for target in &targets[seen..] {
                 let parent = games[target].game_info.parent_address;
@@ -2356,7 +2503,7 @@ mod tests {
     async fn scan_with_fresh_manager_continues_partially_cleared_backlog() {
         let depth = AncestorResolver::MAX_RESOLVES_PER_SCAN + 4;
         let (verifier, ancestors) = backlog(depth);
-        let (submitter, tx_manager) = bond_submitter(many_receipts(depth + 1));
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(depth + 1));
         let mut first = manager(
             claim_addr(),
             "http://localhost:8545".parse().unwrap(),
@@ -2406,7 +2553,8 @@ mod tests {
             );
         }
         let verifier = Arc::new(MockAggregateVerifier::new(games));
-        let (submitter, tx_manager) = bond_submitter(many_receipts(40 * chain_len as usize));
+        let (submitter, tx_manager) =
+            resolving_submitter(&verifier, many_receipts(40 * chain_len as usize));
         let factory = Arc::new(MockDisputeGameFactory::new(
             (0..=chain_len)
                 .map(|index| base_proof_contracts::GameAtIndex {
@@ -2446,7 +2594,13 @@ mod tests {
             // Bond evaluation reads `resolved_at` of every owned game and `gameOver` of the
             // unresolved ones; everything else is the ancestor walk.
             let evaluation_reads = oldest_first.len() - 1 + unresolved_owned;
-            let ancestor_reads = read_count(&verifier) - reads_before - evaluation_reads;
+            // Each resolve but the last is followed by a `resolved_at` read confirming it, which
+            // the ancestor read budget does not count.
+            let confirmations = (recorded_targets(&tx_manager).len() - seen)
+                .min(AncestorResolver::MAX_RESOLVES_PER_SCAN)
+                .saturating_sub(1);
+            let ancestor_reads =
+                read_count(&verifier) - reads_before - evaluation_reads - confirmations;
             assert!(
                 ancestor_reads <= AncestorResolver::MAX_ANCESTOR_READS_PER_SCAN,
                 "scan read {ancestor_reads} times"
