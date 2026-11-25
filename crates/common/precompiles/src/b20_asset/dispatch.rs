@@ -474,6 +474,8 @@ impl<S: AssetAccounting, A: PolicyAccounting> B20AssetToken<S, A> {
     where
         O: PrecompileCallObserver,
     {
+        PrecompileCallRecorder::<O>::deduct_internal_calldata_gas(ctx, &announce.internal_calls)?;
+
         let count = announce.internal_calls.len();
         let bytes: usize = announce.internal_calls.iter().map(|call| call.len()).sum();
         observer.record_internal_calls(
@@ -487,13 +489,10 @@ impl<S: AssetAccounting, A: PolicyAccounting> B20AssetToken<S, A> {
         let DecodedAnnounce { id, description, uri, internal_calls } = announce;
         logic.begin_announce(self, caller, id.clone(), description, uri, privileged)?;
 
-        // Each internal call is dispatched via `route`, a direct Rust function call. Unlike the
-        // base-std Solidity reference which routes each `internalCalls` entry through a DELEGATECALL
-        // (~100 gas opcode overhead + memory expansion), the native precompile replaces the entire
-        // EVM execution path so per-opcode call overhead does not apply. The cheaper batched cost is
-        // intentional: the native precompile pays for the storage work of each sub-call (the same
-        // SLOAD/SSTORE operations as the Solidity reference) but not for EVM call-frame overhead
-        // that exists only in the interpreter.
+        // Each internal call is dispatched via `route`, a direct Rust function call, so it pays no
+        // EVM call-frame overhead: the base-std Solidity reference routes each entry through a
+        // DELEGATECALL, which the native precompile does not execute. It does decode the entry like
+        // a top-level call, which is why `deduct_internal_calldata_gas` charges every entry above.
         for call_bytes in internal_calls {
             if call_bytes.len() < 4 {
                 return Err(BasePrecompileError::revert(IB20Asset::InternalCallMalformed {
@@ -625,10 +624,11 @@ mod tests {
 
     use crate::{
         ActivationAdminConfig, ActivationFeature, ActivationRegistryStorage, AssetAccounting,
-        AssetV1, AssetVersion, B20AssetStorage, B20AssetToken, B20TokenRole, FakePolicyAccounting,
-        IB20, IB20Asset, InMemoryTokenAccounting, NoopPrecompileCallObserver, PolicyVersion,
-        PrecompileCallMetric, PrecompileCallObserver, PrecompileCallOutcome, PrecompileCallStatus,
-        PrecompileErrorKind, Token, TokenAccounting,
+        AssetV1, AssetVersion, B20AssetStorage, B20AssetToken, B20TokenRole, CALLDATA_WORD_GAS,
+        FakePolicyAccounting, IB20, IB20Asset, InMemoryTokenAccounting, NoopPrecompileCallObserver,
+        PolicyVersion, PrecompileCallMetric, PrecompileCallObserver, PrecompileCallOutcome,
+        PrecompileCallStatus, PrecompileErrorKind, Token, TokenAccounting,
+        UpgradeGatedStorageFeatures,
     };
 
     type TestAssetToken = B20AssetToken<InMemoryTokenAccounting, FakePolicyAccounting>;
@@ -1297,5 +1297,84 @@ mod tests {
             uri: String::new(),
         });
         assert_eq!("precompile-b20-asset-announce", call.as_label());
+    }
+
+    /// Calldata gas the dispatcher charges for `bytes`.
+    fn calldata_gas(bytes: &[u8]) -> u64 {
+        (bytes.len() as u64).div_ceil(32) * CALLDATA_WORD_GAS
+    }
+
+    /// An `extraMetadata` read whose key is `key_len` bytes long.
+    fn extra_metadata_calldata(key_len: usize) -> Vec<u8> {
+        IB20Asset::extraMetadataCall { key: "k".repeat(key_len) }.abi_encode()
+    }
+
+    /// Dispatches `calldata` as an operator at `upgrade` and returns the gas it was charged.
+    fn announce_gas(upgrade: BaseUpgrade, calldata: &[u8]) -> u64 {
+        let mut token = make_token();
+        token.accounting_mut().roles.insert((AssetV1::OPERATOR_ROLE, ALICE), true);
+        let mut storage = HashMapStorageProvider::new_with_storage_features(
+            1,
+            UpgradeGatedStorageFeatures::from_upgrade(upgrade),
+        );
+        activate_b20_asset(&mut storage);
+        storage.set_caller(ALICE);
+        let before = storage.gas_deducted();
+        let output = StorageCtx::enter(&mut storage, |ctx| token.dispatch(ctx, calldata, upgrade))
+            .expect("dispatch should not fatally error");
+        assert!(output.is_success(), "announce must succeed at {upgrade:?}");
+        storage.gas_deducted() - before
+    }
+
+    /// Before Everest a shared payload is paid for once, however many entries reference it.
+    #[test]
+    fn announce_internal_call_gas_is_unchanged_before_everest() {
+        let references = 8;
+        let small = aliased_announce_calldata(references, &extra_metadata_calldata(1));
+        let large = aliased_announce_calldata(references, &extra_metadata_calldata(1_000));
+
+        for upgrade in [BaseUpgrade::Beryl, BaseUpgrade::Cobalt, BaseUpgrade::Denim] {
+            assert_eq!(
+                announce_gas(upgrade, &large) - announce_gas(upgrade, &small),
+                calldata_gas(&large) - calldata_gas(&small),
+                "{upgrade:?}"
+            );
+        }
+    }
+
+    /// From Everest every internal call pays calldata gas, so each reference to a shared payload
+    /// pays for that payload again.
+    #[test]
+    fn everest_announce_charges_calldata_gas_for_each_internal_call() {
+        let references = 8;
+        let internal_call = extra_metadata_calldata(1_000);
+        let calldata = aliased_announce_calldata(references, &internal_call);
+
+        assert_eq!(
+            announce_gas(BaseUpgrade::Everest, &calldata)
+                - announce_gas(BaseUpgrade::Denim, &calldata),
+            references as u64 * calldata_gas(&internal_call),
+        );
+    }
+
+    /// Aliasing saves only the outer calldata it leaves out: both encodings pay for every call.
+    #[test]
+    fn everest_announce_aliasing_earns_no_discount() {
+        let references = 8;
+        let internal_call = extra_metadata_calldata(1_000);
+        let aliased = aliased_announce_calldata(references, &internal_call);
+        let separate = IB20Asset::announceCall {
+            internalCalls: alloc::vec![Bytes::from(internal_call); references],
+            id: String::from("aliased-id"),
+            description: String::from("desc"),
+            uri: String::new(),
+        }
+        .abi_encode();
+
+        assert_eq!(
+            announce_gas(BaseUpgrade::Everest, &separate)
+                - announce_gas(BaseUpgrade::Everest, &aliased),
+            calldata_gas(&separate) - calldata_gas(&aliased),
+        );
     }
 }

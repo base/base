@@ -623,6 +623,20 @@ where
         ctx.deduct_gas(Self::calldata_gas_cost(calldata))
     }
 
+    /// Deducts calldata gas for every internal call a batch entry point is about to route.
+    ///
+    /// A routed call is decoded like a top-level call, so from Everest it pays the same per-word
+    /// cost. Charging the whole batch before any call runs bounds the routing work by gas even
+    /// when ABI offsets alias one payload many times. Earlier upgrades charge nothing here.
+    pub fn deduct_internal_calldata_gas(ctx: StorageCtx<'_>, calls: &[&[u8]]) -> Result<()> {
+        if !ctx.storage_features().internal_call_calldata_gas_enabled() {
+            return Ok(());
+        }
+        let gas =
+            calls.iter().fold(0u64, |gas, call| gas.saturating_add(Self::calldata_gas_cost(call)));
+        ctx.deduct_gas(gas)
+    }
+
     /// Records a Base precompile error before it is converted to a [`PrecompileResult`].
     pub fn record_base_error(&mut self, error: &BasePrecompileError) {
         self.error = Some(PrecompileErrorKind::from_base_error(error));

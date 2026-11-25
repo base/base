@@ -146,6 +146,8 @@ impl<'a> B20FactoryStorage<'a> {
     where
         O: PrecompileCallObserver,
     {
+        PrecompileCallRecorder::<O>::deduct_internal_calldata_gas(ctx, &request.init_calls)?;
+
         let logic = version.implementation();
         let caller = ctx.caller();
         let variant = B20Variant::from_abi(request.variant)
@@ -238,8 +240,9 @@ mod tests {
     use crate::{
         ActivationAdminConfig, ActivationFeature, ActivationRegistryStorage, AssetAccounting,
         B20AssetStorage, B20AssetToken, B20FactoryStorage, B20StablecoinStorage, B20Variant,
-        FactoryVersion, IB20, IB20Factory, NoopPrecompileCallObserver, PolicyRegistryStorage,
-        PolicyVersion,
+        CALLDATA_WORD_GAS, FactoryVersion, IB20, IB20Asset, IB20Factory,
+        NoopPrecompileCallObserver, PolicyRegistryStorage, PolicyVersion,
+        UpgradeGatedStorageFeatures,
     };
 
     const ACTIVATION_ADMIN: Address = address!("0xcb00000000000000000000000000000000000000");
@@ -1330,5 +1333,130 @@ mod tests {
         );
         assert_eq!(owned_msg.len(), error.len(), "SolCall and FactoryAbi diagnostics must match");
         assert_eq!(revert_len, 4 + error.len(), "Beryl revert is selector || error string");
+    }
+
+    /// Calldata gas the dispatcher charges for `bytes`.
+    fn calldata_gas(bytes: &[u8]) -> u64 {
+        (bytes.len() as u64).div_ceil(32) * CALLDATA_WORD_GAS
+    }
+
+    fn stablecoin_params() -> Bytes {
+        IB20Factory::B20StablecoinCreateParams {
+            version: B20Variant::Stablecoin.supported_version(),
+            name: "Stablecoin Token".to_string(),
+            symbol: "USD".to_string(),
+            initialAdmin: Address::repeat_byte(0xAB),
+            currency: "USD".to_string(),
+        }
+        .abi_encode()
+        .into()
+    }
+
+    fn asset_params() -> Bytes {
+        token_params("Metered Token", "MTR").abi_encode().into()
+    }
+
+    /// Dispatches a `createB20` whose `references` init calls all alias `init_call`, at `upgrade`,
+    /// and returns the gas it was charged.
+    fn aliased_create_b20_gas(
+        upgrade: BaseUpgrade,
+        variant: IB20Factory::B20Variant,
+        params: Bytes,
+        references: usize,
+        init_call: &[u8],
+    ) -> u64 {
+        let calldata = aliased_create_b20_calldata(
+            references,
+            init_call,
+            params,
+            B256::repeat_byte(0x60),
+            variant,
+        );
+        let mut storage = HashMapStorageProvider::new_with_storage_features(
+            1,
+            UpgradeGatedStorageFeatures::from_upgrade(upgrade),
+        );
+        activate_precompiles(&mut storage);
+        storage.set_caller(Address::repeat_byte(0xCA));
+        let before = storage.gas_deducted();
+        let output = StorageCtx::enter(&mut storage, |ctx| {
+            B20FactoryStorage::new(ctx).dispatch(ctx, &calldata, upgrade)
+        })
+        .expect("dispatch should not fatally error");
+        assert!(!output.is_revert(), "createB20 must succeed at {upgrade:?}: {:?}", output.bytes);
+        storage.gas_deducted() - before - calldata_gas(&calldata)
+    }
+
+    /// Before Everest, extra references to a shared init call cost the same whatever its size.
+    #[test]
+    fn create_b20_init_call_gas_is_unchanged_before_everest() {
+        let small = IB20Asset::extraMetadataCall { key: "k".to_string() }.abi_encode();
+        let large = IB20Asset::extraMetadataCall { key: "k".repeat(1_000) }.abi_encode();
+
+        for upgrade in [BaseUpgrade::Beryl, BaseUpgrade::Cobalt, BaseUpgrade::Denim] {
+            let gas = |init_call: &[u8]| {
+                aliased_create_b20_gas(
+                    upgrade,
+                    IB20Factory::B20Variant::ASSET,
+                    asset_params(),
+                    8,
+                    init_call,
+                )
+            };
+            assert_eq!(gas(&large), gas(&small), "{upgrade:?}");
+        }
+    }
+
+    /// From Everest each init call pays calldata gas on both token variants, so every extra
+    /// reference to a shared init call pays for that call again.
+    #[test]
+    fn everest_create_b20_charges_calldata_gas_for_each_init_call() {
+        let init_call =
+            IB20::mintCall { to: Address::repeat_byte(0xBB), amount: U256::ONE }.abi_encode();
+        let variants = [
+            (IB20Factory::B20Variant::ASSET, asset_params()),
+            (IB20Factory::B20Variant::STABLECOIN, stablecoin_params()),
+        ];
+
+        for (variant, params) in variants {
+            let extra_reference_gas = |upgrade| {
+                aliased_create_b20_gas(upgrade, variant, params.clone(), 9, &init_call)
+                    - aliased_create_b20_gas(upgrade, variant, params.clone(), 1, &init_call)
+            };
+            assert_eq!(
+                extra_reference_gas(BaseUpgrade::Everest) - extra_reference_gas(BaseUpgrade::Denim),
+                8 * calldata_gas(&init_call),
+            );
+        }
+    }
+
+    /// An `announce` init call pays as an init call, and its internal calls pay again inside it.
+    #[test]
+    fn everest_create_b20_nested_announce_charges_both_levels() {
+        let internal_call = IB20Asset::extraMetadataCall { key: "k".repeat(1_000) }.abi_encode();
+        let announce = |internal_calls: usize| {
+            IB20Asset::announceCall {
+                internalCalls: alloc::vec![Bytes::from(internal_call.clone()); internal_calls],
+                id: "launch".to_string(),
+                description: String::new(),
+                uri: String::new(),
+            }
+            .abi_encode()
+        };
+        let gas = |upgrade, internal_calls| {
+            aliased_create_b20_gas(
+                upgrade,
+                IB20Factory::B20Variant::ASSET,
+                asset_params(),
+                1,
+                &announce(internal_calls),
+            )
+        };
+
+        let everest_only = |internal_calls| {
+            gas(BaseUpgrade::Everest, internal_calls) - gas(BaseUpgrade::Denim, internal_calls)
+        };
+        assert_eq!(everest_only(0), calldata_gas(&announce(0)));
+        assert_eq!(everest_only(4), calldata_gas(&announce(4)) + 4 * calldata_gas(&internal_call),);
     }
 }
