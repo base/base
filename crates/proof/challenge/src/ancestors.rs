@@ -36,6 +36,8 @@ pub struct AncestorScan {
     now: Duration,
     /// RPC reads the scan may still make.
     reads_left: usize,
+    /// RPC reads the current walk may still make, within `reads_left`.
+    walk_reads_left: usize,
     /// Games walked in this scan, mapped to the state of their chain.
     visited: HashMap<Address, ChainState>,
     /// Ancestors read as not game-over in this scan.
@@ -49,9 +51,12 @@ pub struct AncestorScan {
 }
 
 impl AncestorScan {
-    /// Spends one read from the scan's budget, or returns `None` when none is left.
+    /// Spends one read from the scan's and the current walk's budget, or returns `None` when
+    /// either has none left.
     pub fn take_read(&mut self) -> Option<()> {
-        self.reads_left = self.reads_left.checked_sub(1)?;
+        let reads_left = self.reads_left.checked_sub(1)?;
+        self.walk_reads_left = self.walk_reads_left.checked_sub(1)?;
+        self.reads_left = reads_left;
         Some(())
     }
 }
@@ -86,6 +91,14 @@ impl AncestorResolver {
     /// runs out of reads stops for the scan. Parent links and resolved games stay cached, so a later
     /// scan skips what earlier scans learned and a chain of any length is cleared across scans.
     pub const MAX_ANCESTOR_READS_PER_SCAN: usize = 128;
+
+    /// Maximum number of RPC reads one ancestor walk makes when later walks of the same scan follow.
+    ///
+    /// Keeps one long chain from spending the whole [`Self::MAX_ANCESTOR_READS_PER_SCAN`] budget,
+    /// so later chains still get reads in the same scan. The last walk of a scan may use whatever
+    /// budget remains. A walk that reaches this cap stops for the scan as if the scan budget ran
+    /// out; its cached parent links let it go further in the next scan.
+    pub const MAX_READS_PER_WALK: usize = 32;
 
     /// Maximum number of cached parent links.
     ///
@@ -163,8 +176,9 @@ impl AncestorResolver {
     /// Each walk first follows parent links toward the root, which only costs reads for links not
     /// cached yet, then reads ancestor state from the oldest end. Every game-over ancestor is
     /// queued until a stalled one (unresolved and not game-over), a read fails, the scan's read
-    /// budget runs out, or [`Self::MAX_RESOLVES_PER_SCAN`] is reached; the rest of the chain waits for
-    /// later scans. An owned game is queued once its whole chain is queued or resolved.
+    /// budget or the walk's [`Self::MAX_READS_PER_WALK`] cap runs out, or
+    /// [`Self::MAX_RESOLVES_PER_SCAN`] is reached; the rest of the chain waits for later scans. An
+    /// owned game is queued once its whole chain is queued or resolved.
     ///
     /// Past a stalled ancestor the walk keeps reading the `resolvedAt` of newer ancestors: a
     /// resolved one clears the stall, and queuing continues from it. A chain that stays stalled
@@ -188,6 +202,7 @@ impl AncestorResolver {
         let mut scan = AncestorScan {
             now,
             reads_left: Self::MAX_ANCESTOR_READS_PER_SCAN,
+            walk_reads_left: Self::MAX_ANCESTOR_READS_PER_SCAN,
             visited: HashMap::new(),
             stalled: HashSet::new(),
             unresolved: HashSet::new(),
@@ -195,11 +210,19 @@ impl AncestorResolver {
             fallbacks: Vec::new(),
         };
 
-        for action in resolves {
+        let resolve_count = resolves.len();
+        for (index, action) in resolves.into_iter().enumerate() {
             let game_address = action.game_address();
             let state = match scan.visited.get(&game_address) {
                 Some(state) => *state,
-                None => self.queue_chain(game_address, &mut scan, verifier_client).await,
+                None => {
+                    scan.walk_reads_left = if index + 1 < resolve_count {
+                        Self::MAX_READS_PER_WALK
+                    } else {
+                        Self::MAX_ANCESTOR_READS_PER_SCAN
+                    };
+                    self.queue_chain(game_address, &mut scan, verifier_client).await
+                }
             };
             if let ChainState::Stalled(target) = state
                 && scan.fallbacks.len() < Self::MAX_FALLBACK_RESOLVES_PER_SCAN

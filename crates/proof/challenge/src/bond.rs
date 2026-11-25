@@ -1508,6 +1508,54 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn scan_reserves_ancestor_reads_for_later_chains() {
+        // `addr(0)` tops a long unowned chain whose oldest game is not over; `addr(1)` tops a
+        // short ready chain that needs uncached reads.
+        let depth = 100;
+        let (verifier, ancestors) = backlog(depth);
+        let ready_parent = addr(7);
+        let ready_tip = addr(1);
+        {
+            let other = Address::repeat_byte(0xDD);
+            let mut games = verifier.games.lock().unwrap();
+            games.get_mut(&ancestors[0]).unwrap().game_over = false;
+            games.insert(
+                ready_parent,
+                child_game(registry_addr(), game_state(other, Address::ZERO, 0, false)),
+            );
+            games.insert(
+                ready_tip,
+                child_game(ready_parent, game_state(other, claim_addr(), 0, false)),
+            );
+        }
+        let (submitter, tx_manager) = bond_submitter(many_receipts(100));
+        let mut mgr = manager_with_games(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+            vec![factory_game(0, 0), factory_game(1, 0)],
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(recorded_targets(&tx_manager), vec![ready_parent, ready_tip]);
+
+        // The long chain keeps advancing across scans until its fallback is sent.
+        let mut scans = 1;
+        while !recorded_targets(&tx_manager).contains(&ancestors[1]) {
+            assert!(scans < 20, "long chain made no progress");
+            let before = ancestor_read_count(&verifier);
+            mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
+            mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+            assert!(
+                ancestor_read_count(&verifier) - before
+                    <= AncestorResolver::MAX_ANCESTOR_READS_PER_SCAN + 2
+            );
+            scans += 1;
+        }
+    }
+
     /// Builds an unowned ancestor chain of `depth` games below an owned tip at `addr(0)`.
     ///
     /// `ancestors[0]` is the oldest game (its parent is the `AnchorStateRegistry`) and the last
