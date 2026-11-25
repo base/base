@@ -342,17 +342,11 @@ where
             return Ok(self.parent_block_header.inner().hash_slow());
         }
 
-        // Resolves the hash from a header on the walk: either the header itself is the target,
-        // or it is the target's child and commits to the target's hash as its parent hash.
-        let resolve = |header: &Sealed<Header>| {
-            if header.number <= block_number {
-                Some(header.hash())
-            } else if header.number == block_number + 1 {
-                Some(header.parent_hash)
-            } else {
-                None
-            }
-        };
+        // Resolves the hash from a header on the walk once the walk has reached the target. The
+        // target's hash is never taken from its child's parent hash: the target header itself is
+        // always fetched, so the witness carries the same preimages older proof programs read.
+        let resolve =
+            |header: &Sealed<Header>| (header.number <= block_number).then(|| header.hash());
 
         // Reuse the ancestors walked by earlier lookups before fetching any new ones.
         if let Some(hash) =
@@ -384,7 +378,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use alloc::{collections::BTreeMap, format, string::String};
+    use alloc::{
+        collections::{BTreeMap, BTreeSet},
+        format,
+        string::String,
+    };
     use core::cell::{Cell, RefCell};
 
     use alloy_primitives::{Bytes, U256, b256};
@@ -435,11 +433,12 @@ mod tests {
         );
     }
 
-    /// Serves headers from an in-memory chain and counts `header_by_hash` calls.
+    /// Serves headers from an in-memory chain and records the hash of every `header_by_hash` call.
     #[derive(Debug, Default)]
     struct CountingHeaderProvider {
         headers: HashMap<B256, Header>,
         header_fetches: Cell<usize>,
+        fetched_hashes: RefCell<Vec<B256>>,
         fail_fetches: Cell<bool>,
     }
 
@@ -458,6 +457,7 @@ mod tests {
 
         fn header_by_hash(&self, hash: B256) -> Result<Header, Self::Error> {
             self.header_fetches.set(self.header_fetches.get() + 1);
+            self.fetched_hashes.borrow_mut().push(hash);
             if self.fail_fetches.get() {
                 return Err("header unavailable".to_string());
             }
@@ -503,12 +503,38 @@ mod tests {
                 let number = tip - depth;
                 assert_eq!(db.block_hash(number).unwrap(), chain[number as usize].hash());
             }
+            // Each of the 256 ancestors in range is fetched at most once, whatever the order.
             assert!(
-                db.fetcher.header_fetches.get() < BLOCK_HASH_HISTORY as usize,
+                db.fetcher.header_fetches.get() <= BLOCK_HASH_HISTORY as usize,
                 "header fetches: {}",
                 db.fetcher.header_fetches.get()
             );
         }
+    }
+
+    #[test]
+    fn test_block_hash_fetches_target_header() {
+        let tip = BLOCK_HASH_HISTORY + 44;
+        let chain = build_chain(tip, 4);
+
+        // A lookup of block n must read header n itself, so the witness carries the same
+        // preimages that older proof programs read when they replay it.
+        let mut db = chain_db(&chain);
+        let target = tip - 1;
+        assert_eq!(db.block_hash(target).unwrap(), chain[target as usize].hash());
+        assert_eq!(*db.fetcher.fetched_hashes.borrow(), [chain[target as usize].hash()]);
+
+        // A full sweep of the history reads exactly the 256 ancestor headers.
+        let mut db = chain_db(&chain);
+        for number in tip - BLOCK_HASH_HISTORY..tip {
+            assert_eq!(db.block_hash(number).unwrap(), chain[number as usize].hash());
+        }
+        let fetched: BTreeSet<B256> = db.fetcher.fetched_hashes.borrow().iter().copied().collect();
+        let expected: BTreeSet<B256> = chain[(tip - BLOCK_HASH_HISTORY) as usize..tip as usize]
+            .iter()
+            .map(|h| h.hash())
+            .collect();
+        assert_eq!(fetched, expected);
     }
 
     #[test]
