@@ -1605,6 +1605,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_resolves_owned_game_when_direct_parent_resolves_beyond_the_walk_read_cap() {
+        // `addr(0)` sits on a cached chain longer than one capped walk can read, whose oldest
+        // game is not over. `addr(1)` follows, so the first walk is capped.
+        let depth = 100;
+        let (verifier, ancestors) = backlog(depth);
+        let other = Address::repeat_byte(0xDD);
+        {
+            let mut games = verifier.games.lock().unwrap();
+            games.get_mut(&ancestors[0]).unwrap().game_over = false;
+            games.insert(
+                addr(1),
+                child_game(registry_addr(), game_state(other, claim_addr(), 0, false)),
+            );
+        }
+        let (submitter, tx_manager) = bond_submitter(many_receipts(100));
+        let mut mgr = manager_with_games(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+            vec![factory_game(0, 0), factory_game(1, 0)],
+        );
+        mgr.ancestors.record_parent_link(addr(0), ancestors[depth - 1]);
+        mgr.ancestors.record_parent_link(ancestors[0], registry_addr());
+        for pair in ancestors.windows(2) {
+            mgr.ancestors.record_parent_link(pair[1], pair[0]);
+        }
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(recorded_targets(&tx_manager), vec![addr(1), ancestors[1]]);
+
+        // The direct parent resolves on its own, beyond the reads one walk may spend.
+        verifier.games.lock().unwrap().get_mut(&ancestors[depth - 1]).unwrap().resolved_at = 1;
+        mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        assert!(recorded_targets(&tx_manager)[2..].contains(&addr(0)));
+    }
+
+    #[tokio::test]
     async fn scan_reserves_ancestor_reads_for_later_chains() {
         // `addr(0)` tops a long unowned chain whose oldest game is not over; `addr(1)` tops a
         // short ready chain that needs uncached reads.
