@@ -338,9 +338,6 @@ where
         if block_number > parent_number || parent_number - block_number > BLOCK_HASH_HISTORY {
             return Ok(B256::default());
         }
-        if block_number == parent_number {
-            return Ok(self.parent_block_header.inner().hash_slow());
-        }
 
         // Resolves the hash from a header on the walk once the walk has reached the target. The
         // target's hash is never taken from its child's parent hash: the target header itself is
