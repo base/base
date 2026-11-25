@@ -44,6 +44,8 @@ pub struct AncestorScan {
     stalled: HashSet<Address>,
     /// Ancestors read as unresolved in this scan.
     unresolved: HashSet<Address>,
+    /// Games the scan resolves as owned games, which are the games of the scan's resolve actions.
+    owned: HashSet<Address>,
     /// Resolves queued in this scan, oldest first.
     resolves: Vec<BondAction>,
     /// Games directly below a stalled ancestor, in walk order, each listed once.
@@ -60,6 +62,16 @@ impl AncestorScan {
         self.walk_reads_left = self.walk_reads_left.checked_sub(1)?;
         self.reads_left = reads_left;
         Some(())
+    }
+
+    /// Returns the resolve action for `game`: [`BondAction::Resolve`] for an owned game and
+    /// [`BondAction::ResolveAncestor`] for any other.
+    pub fn resolve_action(&self, game: Address) -> BondAction {
+        if self.owned.contains(&game) {
+            BondAction::Resolve(game)
+        } else {
+            BondAction::ResolveAncestor(game)
+        }
     }
 }
 
@@ -178,8 +190,9 @@ impl AncestorResolver {
     ///
     /// `resolve()` reverts while the parent game is unresolved, unless the parent is blacklisted
     /// or retired, so an unresolved parent with another bond recipient would otherwise keep every
-    /// descendant unresolved. Ancestors are only resolved here; their bonds are never unlocked or
-    /// claimed.
+    /// descendant unresolved. Ancestors that are not owned are queued as
+    /// [`BondAction::ResolveAncestor`]: they are only resolved here, and their bonds are never
+    /// unlocked or claimed.
     ///
     /// `now` is the scan's monotonic time; cached resolutions older than
     /// [`Self::RESOLVED_GAME_TTL`] are read again.
@@ -216,6 +229,7 @@ impl AncestorResolver {
             reads_left: Self::MAX_ANCESTOR_READS_PER_SCAN,
             walk_reads_left: Self::MAX_ANCESTOR_READS_PER_SCAN,
             visited: HashMap::new(),
+            owned: resolves.iter().map(|action| action.game_address()).collect(),
             stalled: HashSet::new(),
             unresolved: HashSet::new(),
             resolves: Vec::new(),
@@ -244,8 +258,10 @@ impl AncestorResolver {
             }
         }
 
-        let mut ordered = scan.resolves;
-        ordered.extend(self.admit_fallbacks(&scan.fallbacks).map(BondAction::Resolve));
+        let mut ordered = std::mem::take(&mut scan.resolves);
+        ordered.extend(
+            self.admit_fallbacks(&scan.fallbacks).map(|target| scan.resolve_action(target)),
+        );
         ordered.extend(others);
         ordered
     }
@@ -376,7 +392,7 @@ impl AncestorResolver {
         match verifier_client.game_over(ancestor).await {
             Ok(true) => {
                 if state == ChainState::Ready {
-                    scan.resolves.push(BondAction::Resolve(ancestor));
+                    scan.resolves.push(scan.resolve_action(ancestor));
                 }
                 state
             }

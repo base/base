@@ -23,6 +23,10 @@ use crate::{
 pub enum BondAction {
     /// Resolve the game.
     Resolve(Address),
+    /// Resolve a game the challenger does not claim, sent only so an owned descendant can
+    /// resolve. Its bond is never unlocked or claimed, and its resolution is not a finality
+    /// sample.
+    ResolveAncestor(Address),
     /// Unlock the game's bond.
     Unlock(Address),
     /// Withdraw the game's bond once the delayed WETH timestamp has passed.
@@ -58,6 +62,7 @@ impl BondAction {
     pub const fn game_address(self) -> Address {
         match self {
             Self::Resolve(game_address)
+            | Self::ResolveAncestor(game_address)
             | Self::Unlock(game_address)
             | Self::WithdrawIfReady { game_address, .. } => game_address,
         }
@@ -315,6 +320,11 @@ impl<C: Clock> BondManager<C> {
                 .await
                 .map(Some)
                 .map_err(|e| eyre::eyre!(e)),
+            BondAction::ResolveAncestor(game_address) => self
+                .try_resolve(game_address, submitter)
+                .await
+                .map(|_| None)
+                .map_err(|e| eyre::eyre!(e)),
             BondAction::Unlock(game_address) => {
                 Self::send_claim_credit(game_address, "unlock", submitter)
                     .await
@@ -332,7 +342,7 @@ impl<C: Clock> BondManager<C> {
             Ok(_) => None,
             Err(e) => {
                 warn!(game = %game_address, error = %e, "failed to advance bond claim");
-                if matches!(action, BondAction::Resolve(_)) {
+                if matches!(action, BondAction::Resolve(_) | BondAction::ResolveAncestor(_)) {
                     self.ancestors.forget_resolved_ancestors(game_address);
                 }
                 None
@@ -964,6 +974,56 @@ mod tests {
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
 
         assert_eq!(recorded_targets(&tx_manager), vec![parent, child]);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn scan_records_finality_time_only_for_owned_games_when_resolving_ancestors() {
+        let claim_addr = claim_addr();
+        let other = Address::repeat_byte(0xDD);
+        let parent = addr(7);
+        let child = addr(0);
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (parent, game_state(other, Address::ZERO, 0, false)),
+            (child, child_game(parent, game_state(other, claim_addr, 0, false))),
+        ])));
+        let (submitter, tx_manager) = bond_submitter(many_receipts(2));
+        let mut mgr = manager(
+            claim_addr,
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            true,
+        );
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+
+        metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime must build")
+                .block_on(async {
+                    mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+                });
+        });
+
+        assert_eq!(recorded_targets(&tx_manager), vec![parent, child]);
+        let samples: Vec<usize> = snapshotter
+            .snapshot()
+            .into_vec()
+            .iter()
+            .filter(|(key, _, _, _)| {
+                key.kind() == MetricKind::Histogram
+                    && key.key().name() == "base_challenger.game_finality_time_seconds"
+            })
+            .map(|(_, _, _, value)| match value {
+                DebugValue::Histogram(samples) => samples.len(),
+                other => panic!("unexpected metric value {other:?}"),
+            })
+            .collect();
+        assert_eq!(samples, vec![1]);
+        assert_eq!(verifier.game_info_read_count(child), 1);
+        assert_eq!(verifier.game_info_read_count(parent), 0);
     }
 
     #[tokio::test]
