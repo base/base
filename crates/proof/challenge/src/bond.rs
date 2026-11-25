@@ -2139,6 +2139,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_delays_later_chain_behind_spaced_owned_games_only_while_links_are_learned() {
+        // Four owned games sit on one long uncached chain whose oldest game is not over, each
+        // more than a walk's cap of ancestors below the next, so every walk reads a fresh
+        // segment. A ready chain needing uncached reads follows them in factory order.
+        let spacing = AncestorResolver::MAX_READS_PER_WALK + 8;
+        let owned_count = 4u64;
+        let depth = spacing * owned_count as usize + 1;
+        let (verifier, ancestors) = backlog(depth);
+        let ready_parent = addr(7);
+        let ready_tip = addr(owned_count);
+        let other = Address::repeat_byte(0xDD);
+        {
+            let mut games = verifier.games.lock().unwrap();
+            games.get_mut(&ancestors[0]).unwrap().game_over = false;
+            for index in 1..owned_count {
+                games.insert(
+                    addr(index),
+                    child_game(
+                        ancestors[depth - 1 - spacing * index as usize],
+                        game_state(other, claim_addr(), 0, false),
+                    ),
+                );
+            }
+            games.insert(
+                ready_parent,
+                child_game(registry_addr(), game_state(other, Address::ZERO, 0, false)),
+            );
+            games.insert(
+                ready_tip,
+                child_game(ready_parent, game_state(other, claim_addr(), 0, false)),
+            );
+        }
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(100));
+        let mut mgr = manager_with_games(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+            (0..=owned_count).map(|index| factory_game(index, 0)).collect(),
+        );
+
+        let unowned: HashSet<Address> =
+            ancestors.iter().copied().chain(std::iter::once(ready_parent)).collect();
+        let chain_reads = |verifier: &MockAggregateVerifier| {
+            verifier
+                .parent_address_reads
+                .lock()
+                .unwrap()
+                .iter()
+                .chain(verifier.resolution_reads.lock().unwrap().iter())
+                .filter(|read| unowned.contains(*read))
+                .count()
+        };
+
+        // While the long chain's parent links are uncached, its walks can spend the whole budget
+        // before the ready chain's walk. Links stay cached, so once they are learned the long
+        // chain costs few reads and the ready chain resolves: within one scan per half budget
+        // of uncached links.
+        let bound = depth.div_ceil(AncestorResolver::MAX_ANCESTOR_READS_PER_SCAN / 2);
+        let mut scans = 0;
+        while !recorded_targets(&tx_manager).contains(&ready_tip) {
+            assert!(scans < bound, "ready chain waited {scans} scans");
+            let before = chain_reads(&verifier);
+            mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+            let reads = chain_reads(&verifier) - before;
+            assert!(
+                reads <= AncestorResolver::MAX_ANCESTOR_READS_PER_SCAN,
+                "scan {scans} made {reads} ancestor reads"
+            );
+            mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
+            scans += 1;
+        }
+    }
+
+    #[tokio::test]
     async fn scan_reserves_ancestor_reads_for_later_chains() {
         // `addr(0)` tops a long unowned chain whose oldest game is not over; `addr(1)` tops a
         // short ready chain that needs uncached reads.
