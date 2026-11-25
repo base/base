@@ -1925,6 +1925,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_spends_few_reads_on_later_owned_games_of_one_stalled_chain() {
+        // Five owned games sit on one long cached chain whose oldest game is not over: `addr(0)`
+        // on its newest ancestor and `addr(1)..=addr(4)` on the ancestors below it, which the
+        // first capped walk records without reading. A ready chain needing uncached reads follows.
+        let depth = 100;
+        let owned_count = 5;
+        let (verifier, ancestors) = backlog(depth);
+        let ready_parent = addr(7);
+        let ready_tip = addr(owned_count);
+        let other = Address::repeat_byte(0xDD);
+        {
+            let mut games = verifier.games.lock().unwrap();
+            games.get_mut(&ancestors[0]).unwrap().game_over = false;
+            for index in 1..owned_count {
+                games.insert(
+                    addr(index),
+                    child_game(
+                        ancestors[depth - 1 - index as usize],
+                        game_state(other, claim_addr(), 0, false),
+                    ),
+                );
+            }
+            games.insert(
+                ready_parent,
+                child_game(registry_addr(), game_state(other, Address::ZERO, 0, false)),
+            );
+            games.insert(
+                ready_tip,
+                child_game(ready_parent, game_state(other, claim_addr(), 0, false)),
+            );
+        }
+        let (submitter, tx_manager) = bond_submitter(many_receipts(100));
+        let mut mgr = manager_with_games(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+            (0..=owned_count).map(|index| factory_game(index, 0)).collect(),
+        );
+        mgr.ancestors.record_parent_link(addr(0), ancestors[depth - 1]);
+        for index in 1..owned_count {
+            mgr.ancestors.record_parent_link(addr(index), ancestors[depth - 1 - index as usize]);
+        }
+        mgr.ancestors.record_parent_link(ancestors[0], registry_addr());
+        for pair in ancestors.windows(2) {
+            mgr.ancestors.record_parent_link(pair[1], pair[0]);
+        }
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        let targets = recorded_targets(&tx_manager);
+        assert!(targets.contains(&ready_tip), "{targets:?}");
+        let chain: HashSet<Address> = ancestors.iter().copied().collect();
+        let chain_reads = verifier
+            .parent_address_reads
+            .lock()
+            .unwrap()
+            .iter()
+            .chain(verifier.resolution_reads.lock().unwrap().iter())
+            .filter(|read| chain.contains(*read))
+            .count();
+        // The first walk spends at most its cap; each later owned game stops at an ancestor the
+        // first walk visited after reading that ancestor's resolution once.
+        assert!(
+            chain_reads <= AncestorResolver::MAX_READS_PER_WALK + (owned_count as usize - 1),
+            "chain read {chain_reads} times"
+        );
+    }
+
+    #[tokio::test]
     async fn scan_reserves_ancestor_reads_for_later_chains() {
         // `addr(0)` tops a long unowned chain whose oldest game is not over; `addr(1)` tops a
         // short ready chain that needs uncached reads.
