@@ -1,6 +1,9 @@
 //! Ancestor resolution for bond claiming.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use alloy_primitives::Address;
 use base_proof_contracts::AggregateVerifierClient;
@@ -29,6 +32,8 @@ pub enum ChainState {
 /// Per-scan state shared by every ancestor walk of one discovery scan.
 #[derive(Debug)]
 pub struct AncestorScan {
+    /// Monotonic time of the scan, used to expire cached resolutions.
+    now: Duration,
     /// RPC reads the scan may still make.
     reads_left: usize,
     /// Games walked in this scan, mapped to the state of their chain.
@@ -61,8 +66,9 @@ pub struct AncestorResolver {
     anchor_state_registry: Address,
     /// Parent links read in earlier scans, bounded by [`Self::MAX_CACHED_PARENT_LINKS`].
     parent_links: HashMap<Address, Address>,
-    /// Games read as resolved in earlier scans, bounded by [`Self::MAX_CACHED_RESOLVED_GAMES`].
-    resolved_games: HashSet<Address>,
+    /// Games read as resolved in earlier scans, mapped to the monotonic time their cached
+    /// resolution expires. Bounded by [`Self::MAX_CACHED_RESOLVED_GAMES`].
+    resolved_games: HashMap<Address, Duration>,
 }
 
 impl AncestorResolver {
@@ -89,9 +95,15 @@ impl AncestorResolver {
 
     /// Maximum number of cached resolved games.
     ///
-    /// A resolved game stays resolved, so cached entries never go stale. When the cache is full it is
-    /// cleared, which only costs the reads to learn the games again.
+    /// Entries expire after [`Self::RESOLVED_GAME_TTL`]. When the cache is full it is cleared, which
+    /// only costs the reads to learn the games again.
     pub const MAX_CACHED_RESOLVED_GAMES: usize = 65_536;
+
+    /// How long a game read as resolved is trusted without reading it again.
+    ///
+    /// `resolvedAt` is read from the latest L1 state, so an L1 reorg can undo a resolution that
+    /// was already cached. Two hours is well past any L1 reorg depth.
+    pub const RESOLVED_GAME_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 
     /// Maximum number of fallback resolves sent by one discovery scan.
     ///
@@ -101,7 +113,7 @@ impl AncestorResolver {
 
     /// Creates a resolver with empty caches for the chain anchored at `anchor_state_registry`.
     pub fn new(anchor_state_registry: Address) -> Self {
-        Self { anchor_state_registry, parent_links: HashMap::new(), resolved_games: HashSet::new() }
+        Self { anchor_state_registry, parent_links: HashMap::new(), resolved_games: HashMap::new() }
     }
 
     /// Records that `game`'s parent is `parent`, as if a previous scan had read it.
@@ -116,6 +128,27 @@ impl AncestorResolver {
         self.parent_links.insert(game, parent);
     }
 
+    /// Marks the cached resolutions of `game`'s ancestors as expired, from its parent down to the
+    /// first ancestor that is not cached as resolved.
+    ///
+    /// Called when a resolve of `game` fails: the failure may mean an L1 reorg undid a cached
+    /// ancestor resolution. The next walk through these ancestors reads their resolution again.
+    pub fn forget_resolved_ancestors(&mut self, game: Address) {
+        let mut current = game;
+        while let Some(parent) = self.parent_links.get(&current).copied() {
+            match self.resolved_games.get_mut(&parent) {
+                Some(expires_at) if !expires_at.is_zero() => *expires_at = Duration::ZERO,
+                _ => break,
+            }
+            current = parent;
+        }
+    }
+
+    /// Returns whether `game` is cached as resolved and the entry has not expired at `now`.
+    pub fn cached_resolved(&self, game: Address, now: Duration) -> bool {
+        self.resolved_games.get(&game).is_some_and(|expires_at| now < *expires_at)
+    }
+
     /// Returns `actions` with resolves first, each preceded by resolves for its unresolved
     /// ancestors, oldest first.
     ///
@@ -123,6 +156,9 @@ impl AncestorResolver {
     /// or retired, so an unresolved parent with another bond recipient would otherwise keep every
     /// descendant unresolved. Ancestors are only resolved here; their bonds are never unlocked or
     /// claimed.
+    ///
+    /// `now` is the scan's monotonic time; cached resolutions older than
+    /// [`Self::RESOLVED_GAME_TTL`] are read again.
     ///
     /// Each walk first follows parent links toward the root, which only costs reads for links not
     /// cached yet, then reads ancestor state from the oldest end. Every game-over ancestor is
@@ -144,11 +180,13 @@ impl AncestorResolver {
     pub async fn with_ancestor_resolves(
         &mut self,
         actions: Vec<BondAction>,
+        now: Duration,
         verifier_client: &dyn AggregateVerifierClient,
     ) -> Vec<BondAction> {
         let (resolves, others): (Vec<_>, Vec<_>) =
             actions.into_iter().partition(|action| matches!(action, BondAction::Resolve(_)));
         let mut scan = AncestorScan {
+            now,
             reads_left: Self::MAX_ANCESTOR_READS_PER_SCAN,
             visited: HashMap::new(),
             stalled: HashSet::new(),
@@ -208,7 +246,8 @@ impl AncestorResolver {
     /// `bond_evaluation_errors_total{error_type="ancestor_read"}`; an exhausted budget is not.
     ///
     /// A cached link costs nothing. An uncached link costs a read, plus a read of the new
-    /// ancestor's resolution so the walk ends at the first resolved ancestor.
+    /// ancestor's resolution so the walk ends at the first resolved ancestor. A cached link to an
+    /// ancestor whose cached resolution expired also costs a read of that resolution.
     pub async fn walk_links(
         &mut self,
         game_address: Address,
@@ -225,7 +264,7 @@ impl AncestorResolver {
             // The first game after the anchor has the `AnchorStateRegistry` as its parent.
             if parent.is_zero()
                 || parent == self.anchor_state_registry
-                || self.resolved_games.contains(&parent)
+                || self.cached_resolved(parent, scan.now)
             {
                 break ChainState::Ready;
             }
@@ -237,7 +276,8 @@ impl AncestorResolver {
                     *handled
                 };
             }
-            if !cached {
+            // An expired cached resolution may have been undone by an L1 reorg; read it again.
+            if !cached || self.resolved_games.contains_key(&parent) {
                 match self.is_resolved(parent, scan, verifier_client).await {
                     Some(true) => break ChainState::Ready,
                     Some(false) => {}
@@ -338,15 +378,16 @@ impl AncestorResolver {
     }
 
     /// Returns whether `game_address` is resolved, or `None` when a read fails or the scan's read
-    /// budget ran out. A resolved game stays in the cache; an unresolved one is remembered for
-    /// this scan only.
+    /// budget ran out. A resolved game stays in the cache until [`Self::RESOLVED_GAME_TTL`] passes
+    /// or [`Self::forget_resolved_ancestors`] expires it; an unresolved one is remembered for this
+    /// scan only.
     pub async fn is_resolved(
         &mut self,
         game_address: Address,
         scan: &mut AncestorScan,
         verifier_client: &dyn AggregateVerifierClient,
     ) -> Option<bool> {
-        if self.resolved_games.contains(&game_address) {
+        if self.cached_resolved(game_address, scan.now) {
             return Some(true);
         }
         if scan.unresolved.contains(&game_address) {
@@ -362,6 +403,7 @@ impl AncestorResolver {
             })
             .ok()?;
         if resolved_at == 0 {
+            self.resolved_games.remove(&game_address);
             scan.unresolved.insert(game_address);
             return Some(false);
         }
@@ -369,7 +411,7 @@ impl AncestorResolver {
             debug!("resolved game cache full, clearing it");
             self.resolved_games.clear();
         }
-        self.resolved_games.insert(game_address);
+        self.resolved_games.insert(game_address, scan.now.saturating_add(Self::RESOLVED_GAME_TTL));
         Some(true)
     }
 }

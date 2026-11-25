@@ -144,7 +144,7 @@ impl<C: Clock> BondManager<C> {
         ChallengerMetrics::bond_discovery_scans_total("full").increment(1);
         let actions = self.bond_actions(start_index..game_count, verifier_client).await;
         let claimable_count = actions.len();
-        let actions = self.ancestors.with_ancestor_resolves(actions, verifier_client).await;
+        let actions = self.ancestors.with_ancestor_resolves(actions, now, verifier_client).await;
         let action_count = actions.len();
         let mut finality_metric_records = Vec::new();
 
@@ -158,8 +158,7 @@ impl<C: Clock> BondManager<C> {
         self.last_scan = Some(now);
 
         if claimable_count > 0 {
-            ChallengerMetrics::bond_discovery_games_found_total()
-                .increment(claimable_count as u64);
+            ChallengerMetrics::bond_discovery_games_found_total().increment(claimable_count as u64);
         }
         if action_count > 0 {
             info!(games = claimable_count, actions = action_count, "bond discovery complete");
@@ -333,6 +332,9 @@ impl<C: Clock> BondManager<C> {
             Ok(_) => None,
             Err(e) => {
                 warn!(game = %game_address, error = %e, "failed to advance bond claim");
+                if matches!(action, BondAction::Resolve(_)) {
+                    self.ancestors.forget_resolved_ancestors(game_address);
+                }
                 None
             }
         }
@@ -1166,6 +1168,72 @@ mod tests {
                 .map(addr)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test]
+    async fn scan_reads_cached_resolved_parent_again_after_owned_resolve_fails() {
+        let claim_addr = claim_addr();
+        let other = Address::repeat_byte(0xDD);
+        let parent = addr(7);
+        let child = addr(0);
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (parent, child_game(registry_addr(), game_state(other, Address::ZERO, 1, false))),
+            (child, child_game(parent, game_state(other, claim_addr, 0, false))),
+        ])));
+        let (submitter, tx_manager) = bond_submitter(vec![
+            Ok(receipt_with_status(true, B256::ZERO)),
+            Ok(receipt_with_status(false, B256::ZERO)),
+            Ok(receipt_with_status(true, B256::ZERO)),
+            Ok(receipt_with_status(true, B256::ZERO)),
+        ]);
+        let mut mgr = manager(
+            claim_addr,
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(recorded_targets(&tx_manager), vec![child]);
+
+        verifier.games.lock().unwrap().get_mut(&parent).unwrap().resolved_at = 0;
+        mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(recorded_targets(&tx_manager), vec![child, child]);
+
+        mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(recorded_targets(&tx_manager)[2..], [parent, child]);
+    }
+
+    #[tokio::test]
+    async fn scan_reads_cached_resolved_parent_again_after_ttl() {
+        let claim_addr = claim_addr();
+        let other = Address::repeat_byte(0xDD);
+        let parent = addr(7);
+        let child = addr(0);
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (parent, child_game(registry_addr(), game_state(other, Address::ZERO, 1, false))),
+            (child, child_game(parent, game_state(other, claim_addr, 0, false))),
+        ])));
+        let (submitter, tx_manager) = bond_submitter(many_receipts(4));
+        let mut mgr = manager(
+            claim_addr,
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        verifier.games.lock().unwrap().get_mut(&parent).unwrap().resolved_at = 0;
+        mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        // Within the TTL the cached resolution is trusted.
+        assert_eq!(recorded_targets(&tx_manager), vec![child, child]);
+
+        mgr.clock.monotonic += AncestorResolver::RESOLVED_GAME_TTL;
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(recorded_targets(&tx_manager)[2..], [parent, child]);
     }
 
     /// Models an unowned `A0` that never finishes (blacklisted or retired) with unowned `A1` and
