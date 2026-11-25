@@ -2202,6 +2202,9 @@ mod tests {
         assert_eq!(recorded_targets(&tx_manager), expected);
     }
 
+    /// Selector of the revert a simulated `resolve()` of a game that is not over returns.
+    const GAME_NOT_OVER: [u8; 4] = [0xDE, 0xAD, 0xBE, 0xEF];
+
     /// A resolved unowned parent `P`, an unowned unresolved child `A` that is never game-over,
     /// and an owned game whose parent is `A`. Returns the verifier and `[P, A, owned]`.
     fn resolved_parent_unfinished_child(
@@ -2244,9 +2247,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scan_stalls_unfinished_ancestor_whose_parent_won() {
-        let (verifier, [parent, _, owned]) =
+    async fn scan_resolves_unfinished_ancestor_whose_parent_won_but_was_retired() {
+        // The parent stores `DEFENDER_WINS`, but its retired state makes the child's `resolve()`
+        // succeed as `CHALLENGER_WINS`, so the simulation accepts it.
+        let (verifier, [parent, child, owned]) =
             resolved_parent_unfinished_child(base_proof_contracts::GameStatus::DefenderWins);
+        let (submitter, tx_manager) = bond_submitter(many_receipts(3));
+        let mut mgr = manager(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        // The unfinished ancestor resolves before the owned game, and no fallback goes to the
+        // owned game.
+        assert_eq!(recorded_targets(&tx_manager), vec![child, owned]);
+        assert_eq!(*verifier.status_reads.lock().unwrap(), vec![parent]);
+        assert_eq!(*verifier.resolve_simulations.lock().unwrap(), vec![child]);
+    }
+
+    #[tokio::test]
+    async fn scan_stalls_unfinished_ancestor_whose_parent_won() {
+        let (verifier, [parent, child, owned]) =
+            resolved_parent_unfinished_child(base_proof_contracts::GameStatus::DefenderWins);
+        // The simulation reverts as `resolve()` does while the game is not over and its parent
+        // is neither blacklisted nor retired.
+        verifier.games.lock().unwrap().get_mut(&child).unwrap().resolve_revert =
+            Some(GAME_NOT_OVER);
         let (submitter, tx_manager) = bond_submitter(many_receipts(3));
         let mut mgr = manager(
             claim_addr(),

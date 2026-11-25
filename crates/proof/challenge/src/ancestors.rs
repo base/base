@@ -246,9 +246,11 @@ impl AncestorResolver {
     /// owned game is queued once its whole chain is queued or resolved.
     ///
     /// An unresolved ancestor that is not game-over stalls the chain, unless its parent is
-    /// resolved as `CHALLENGER_WINS`: the ancestor then resolves as `CHALLENGER_WINS` without being
-    /// game-over, so it is queued and the walk continues as ready. The parent's `status` is read
-    /// only in that case.
+    /// resolved and counts as `CHALLENGER_WINS`, by its stored status or because it is blacklisted
+    /// or retired: the ancestor then resolves as `CHALLENGER_WINS` without being game-over, so it
+    /// is queued and the walk continues as ready. The parent's `status` is read only in that
+    /// case, and its blacklisted or retired state is checked by simulating the ancestor's
+    /// `resolve()` only when the stored status is not `CHALLENGER_WINS`.
     ///
     /// Past a stalled ancestor the walk keeps reading the `resolvedAt` of newer ancestors: a
     /// resolved one clears the stall, and queuing continues from it. A chain that stays stalled
@@ -509,13 +511,17 @@ impl AncestorResolver {
         }
     }
 
-    /// Returns whether `game_address`'s parent is resolved as `CHALLENGER_WINS`, which lets the game
-    /// resolve as `CHALLENGER_WINS` whether or not it is game-over.
+    /// Returns whether `game_address`'s parent is resolved and makes the game resolve as
+    /// `CHALLENGER_WINS` whether or not it is game-over.
     ///
-    /// Reads the parent's status only when the parent is cached as resolved, so the walks that
-    /// do not reach this case make no extra reads. Returns `false` when the parent is not
-    /// resolved, the read budget ran out, or the read fails; a failed read is counted in
-    /// `bond_evaluation_errors_total{error_type="ancestor_read"}`.
+    /// The contract treats a blacklisted or retired parent as `CHALLENGER_WINS` whatever status it
+    /// stored, so a parent whose stored status is not `CHALLENGER_WINS` is checked by simulating
+    /// the game's own `resolve()`: it succeeds only for such a parent, because the game is not
+    /// game-over. Reads the parent's status only when the parent is cached as resolved, so the
+    /// walks that do not reach this case make no extra reads. Each read counts against the scan's
+    /// budget. Returns `false` when the parent is not resolved, the read budget ran out, or a read
+    /// fails; a failed read is counted in `bond_evaluation_errors_total{error_type="ancestor_read"}`.
+    /// A simulation that reverts is the expected answer, not a failed read.
     pub async fn parent_lost(
         &self,
         game_address: Address,
@@ -529,9 +535,22 @@ impl AncestorResolver {
             return false;
         }
         match verifier_client.status(parent).await {
-            Ok(status) => status == GameStatus::ChallengerWins,
+            Ok(GameStatus::ChallengerWins) => return true,
+            Ok(_) => {}
             Err(e) => {
                 debug!(game = %parent, error = %e, "failed to read ancestor status");
+                Self::record_ancestor_read_error();
+                return false;
+            }
+        }
+        if scan.take_read().is_none() {
+            return false;
+        }
+        match verifier_client.simulate_resolve(game_address).await {
+            Ok(()) => true,
+            Err(e) if e.is_execution_revert() => false,
+            Err(e) => {
+                debug!(game = %game_address, error = %e, "failed to simulate ancestor resolve");
                 Self::record_ancestor_read_error();
                 false
             }
