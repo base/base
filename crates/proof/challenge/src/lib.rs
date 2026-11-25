@@ -54,8 +54,11 @@ pub use validator::{
     IntermediateValidationParams, OutputValidator, ValidationResult, ValidatorError,
 };
 
+mod ancestors;
+pub use ancestors::{AncestorResolver, AncestorScan, ChainState};
+
 mod bond;
-pub use bond::{AncestorScan, BondManager, BondManagerConfig, ChainState};
+pub use bond::{BondAction, BondManager, BondManagerConfig};
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
