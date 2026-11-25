@@ -154,8 +154,9 @@ impl ChallengerMetrics {
     /// resolved onchain (e.g. by another actor).
     pub const STATUS_ALREADY_RESOLVED: &str = "already_resolved";
 
-    /// Label value when a speculative fallback resolve was not accepted. It is expected while the
-    /// stalled ancestor of the game is neither blacklisted nor retired.
+    /// Label value when the simulation of a speculative fallback resolve reverted with
+    /// `ParentGameNotResolved()`, so no transaction was sent. It is expected while the stalled
+    /// ancestor of the game is neither blacklisted nor retired.
     pub const STATUS_FALLBACK_REJECTED: &str = "fallback_rejected";
 
     /// Label value when an anchor update was skipped (game not eligible).

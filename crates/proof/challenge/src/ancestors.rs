@@ -247,9 +247,11 @@ impl AncestorResolver {
     /// Past a stalled ancestor the walk keeps reading the `resolvedAt` of newer ancestors: a
     /// resolved one clears the stall, and queuing continues from it. A chain that stays stalled
     /// gets one fallback resolve ([`BondAction::FallbackResolve`]) for the game directly below its
-    /// stalled ancestor, which succeeds when that ancestor is blacklisted or retired and otherwise
-    /// fails gas estimation. A failed fallback is counted in
-    /// `resolve_tx_outcome_total{status="fallback_rejected"}` and logged at debug level.
+    /// stalled ancestor, which succeeds when that ancestor is blacklisted or retired. Its
+    /// `resolve()` is simulated before sending; a simulation that reverts with
+    /// `ParentGameNotResolved()` sends nothing, is counted in
+    /// `resolve_tx_outcome_total{status="fallback_rejected"}`, and is logged at debug level. Any
+    /// other simulation failure, and any failure to send an accepted fallback, counts as `error`.
     /// The stall is kept when the read budget runs out or a read fails later in the walk. The
     /// resolution of the owned game's direct parent is always read when a budget ran out before
     /// the walk reached it, because a resolved parent makes the chain ready whatever lies

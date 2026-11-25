@@ -71,6 +71,8 @@ pub struct MockGameState {
     pub is_finalized: bool,
     /// Current anchor root returned by the `AnchorStateRegistry`.
     pub anchor_root: AnchorRoot,
+    /// Selector of the custom error a simulated `resolve()` reverts with (`None` succeeds).
+    pub resolve_revert: Option<[u8; 4]>,
 }
 
 impl Default for MockGameState {
@@ -97,6 +99,7 @@ impl Default for MockGameState {
             anchor_state_registry: Address::ZERO,
             is_finalized: true,
             anchor_root: AnchorRoot { root: B256::ZERO, l2_block_number: 0 },
+            resolve_revert: None,
         }
     }
 }
@@ -254,6 +257,8 @@ pub struct MockAggregateVerifier {
     pub status_reads: Mutex<Vec<Address>>,
     /// Addresses passed to `delayed_weth`, used by tests that assert cached reads.
     pub delayed_weth_reads: Mutex<Vec<Address>>,
+    /// Addresses passed to `simulate_resolve`, used by tests that assert simulations.
+    pub resolve_simulations: Mutex<Vec<Address>>,
     /// Addresses passed to the interval reads, used by tests that assert read counts.
     pub intermediate_block_interval_reads: Mutex<Vec<Address>>,
     /// `(block_interval, intermediate_block_interval)` returned for starting blocks
@@ -276,6 +281,7 @@ impl MockAggregateVerifier {
             resolution_reads: Mutex::new(Vec::new()),
             status_reads: Mutex::new(Vec::new()),
             delayed_weth_reads: Mutex::new(Vec::new()),
+            resolve_simulations: Mutex::new(Vec::new()),
             intermediate_block_interval_reads: Mutex::new(Vec::new()),
             intervals: (10, 5),
             fast_activation_block: u64::MAX,
@@ -446,6 +452,23 @@ impl AggregateVerifierClient for MockAggregateVerifier {
     async fn resolved_at(&self, game_address: Address) -> Result<u64, ContractError> {
         self.resolution_reads.lock().unwrap().push(game_address);
         self.get(game_address, |s| s.resolved_at)
+    }
+
+    async fn simulate_resolve(&self, game_address: Address) -> Result<(), ContractError> {
+        self.resolve_simulations.lock().unwrap().push(game_address);
+        let Some(selector) = self.get(game_address, |s| s.resolve_revert)? else {
+            return Ok(());
+        };
+        let data = format!(
+            r#"{{"code":3,"message":"execution reverted","data":"{}"}}"#,
+            Bytes::from(selector)
+        );
+        Err(ContractError::call(
+            "resolve simulation failed",
+            alloy_contract::Error::TransportError(alloy_transport::TransportError::ErrorResp(
+                serde_json::from_str(&data).expect("revert payload must parse"),
+            )),
+        ))
     }
 
     async fn bond_recipient(&self, game_address: Address) -> Result<Address, ContractError> {

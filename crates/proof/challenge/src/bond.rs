@@ -7,6 +7,7 @@ use alloy_primitives::Address;
 use base_proof_contracts::{
     AggregateVerifierClient, DelayedWETHClient, DelayedWETHContractClient,
     DisputeGameFactoryClient, encode_claim_credit_calldata, encode_resolve_calldata,
+    parent_game_not_resolved_selector,
 };
 use base_proof_rpc::L2Provider;
 use base_runtime::Clock;
@@ -27,10 +28,11 @@ pub enum BondAction {
     /// resolve. Its bond is never unlocked or claimed, and its resolution is not a finality
     /// sample.
     ResolveAncestor(Address),
-    /// A speculative resolve of the game directly below a stalled ancestor. It is expected to
-    /// fail unless that ancestor is blacklisted or retired, so a failure is not an error. Its
-    /// bond is never unlocked or claimed, and its resolution is a finality sample only when the
-    /// challenger owns the game.
+    /// A speculative resolve of the game directly below a stalled ancestor. `resolve()` is
+    /// simulated first and the transaction is sent only when the simulation succeeds, which it
+    /// does when that ancestor is blacklisted or retired. A simulation that reverts with
+    /// `ParentGameNotResolved()` is expected and is not an error. Its bond is never unlocked or
+    /// claimed, and its resolution is a finality sample only when the challenger owns the game.
     FallbackResolve {
         /// The game directly below the stalled ancestor.
         game_address: Address,
@@ -327,20 +329,39 @@ impl<C: Clock> BondManager<C> {
         let game_address = action.game_address();
         let result = match action {
             BondAction::Resolve(game_address) => self
-                .try_resolve(game_address, ChallengerMetrics::STATUS_ERROR, submitter)
+                .try_resolve(game_address, submitter)
                 .await
                 .map(Some)
                 .map_err(|e| eyre::eyre!(e)),
             BondAction::ResolveAncestor(game_address) => self
-                .try_resolve(game_address, ChallengerMetrics::STATUS_ERROR, submitter)
+                .try_resolve(game_address, submitter)
                 .await
                 .map(|_| None)
                 .map_err(|e| eyre::eyre!(e)),
-            BondAction::FallbackResolve { game_address, owned } => self
-                .try_resolve(game_address, ChallengerMetrics::STATUS_FALLBACK_REJECTED, submitter)
-                .await
-                .map(|confirmed_at| owned.then_some(confirmed_at))
-                .map_err(|e| eyre::eyre!(e)),
+            BondAction::FallbackResolve { game_address, owned } => {
+                match verifier_client.simulate_resolve(game_address).await {
+                    Ok(()) => self
+                        .try_resolve(game_address, submitter)
+                        .await
+                        .map(|confirmed_at| owned.then_some(confirmed_at))
+                        .map_err(|e| eyre::eyre!(e)),
+                    Err(e) if e.is_revert_with(parent_game_not_resolved_selector()) => {
+                        debug!(game = %game_address, "fallback resolve not accepted");
+                        ChallengerMetrics::resolve_tx_outcome_total(
+                            ChallengerMetrics::STATUS_FALLBACK_REJECTED,
+                        )
+                        .increment(1);
+                        return None;
+                    }
+                    Err(e) => {
+                        ChallengerMetrics::resolve_tx_outcome_total(
+                            ChallengerMetrics::STATUS_ERROR,
+                        )
+                        .increment(1);
+                        Err(eyre::eyre!(e))
+                    }
+                }
+            }
             BondAction::Unlock(game_address) => {
                 Self::send_claim_credit(game_address, "unlock", submitter)
                     .await
@@ -356,10 +377,6 @@ impl<C: Clock> BondManager<C> {
         match result {
             Ok(Some(confirmed_at)) if self.metrics_enabled => Some((game_address, confirmed_at)),
             Ok(_) => None,
-            Err(e) if matches!(action, BondAction::FallbackResolve { .. }) => {
-                debug!(game = %game_address, error = %e, "fallback resolve not accepted");
-                None
-            }
             Err(e) => {
                 warn!(game = %game_address, error = %e, "failed to advance bond claim");
                 if matches!(action, BondAction::Resolve(_) | BondAction::ResolveAncestor(_)) {
@@ -373,7 +390,6 @@ impl<C: Clock> BondManager<C> {
     async fn try_resolve<T: TxManager>(
         &self,
         game_address: Address,
-        failure_status: &'static str,
         submitter: &ChallengeSubmitter<T>,
     ) -> Result<u64, ChallengeSubmitError> {
         let calldata = encode_resolve_calldata();
@@ -387,7 +403,8 @@ impl<C: Clock> BondManager<C> {
                 Ok(confirmed_at)
             }
             Err(e) => {
-                ChallengerMetrics::resolve_tx_outcome_total(failure_status).increment(1);
+                ChallengerMetrics::resolve_tx_outcome_total(ChallengerMetrics::STATUS_ERROR)
+                    .increment(1);
                 Err(e)
             }
         }
@@ -1327,15 +1344,13 @@ mod tests {
                 child_game(registry_addr(), game_state(other, Address::ZERO, 0, false));
             stalled_state.game_over = false;
             games.insert(stalled, stalled_state);
-            games.insert(
-                addr(index),
-                child_game(stalled, game_state(other, claim_addr(), 0, false)),
-            );
+            let mut owned_state = child_game(stalled, game_state(other, claim_addr(), 0, false));
+            owned_state.resolve_revert =
+                Some(base_proof_contracts::parent_game_not_resolved_selector());
+            games.insert(addr(index), owned_state);
         }
         let verifier = Arc::new(MockAggregateVerifier::new(games));
-        let (submitter, tx_manager) = bond_submitter(
-            (0..2 * count).map(|_| Ok(receipt_with_status(false, B256::ZERO))).collect(),
-        );
+        let (submitter, tx_manager) = bond_submitter(vec![]);
         let mut mgr = manager_with_games(
             claim_addr(),
             "http://localhost:8545".parse().unwrap(),
@@ -1348,7 +1363,11 @@ mod tests {
         mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
 
-        let attempted: HashSet<Address> = recorded_targets(&tx_manager).into_iter().collect();
+        // Every fallback is rejected by its simulation, so none is sent.
+        assert!(recorded_targets(&tx_manager).is_empty());
+        let simulations = verifier.resolve_simulations.lock().unwrap();
+        assert_eq!(simulations.len(), 2 * AncestorResolver::MAX_FALLBACK_RESOLVES_PER_SCAN);
+        let attempted: HashSet<Address> = simulations.iter().copied().collect();
         assert_eq!(attempted, (0..count).map(addr).collect::<HashSet<_>>());
     }
 
@@ -1606,11 +1625,14 @@ mod tests {
             .sum()
     }
 
+    /// Runs one discovery scan under a local recorder, with every sent transaction mined as
+    /// reverted, and returns the recorder's snapshotter and the targets of the sent transactions.
     #[cfg(feature = "metrics")]
     fn scan_counting_resolve_outcomes(
         verifier: &MockAggregateVerifier,
-    ) -> metrics_util::debugging::Snapshotter {
-        let (submitter, _) = bond_submitter(vec![Ok(receipt_with_status(false, B256::ZERO))]);
+    ) -> (metrics_util::debugging::Snapshotter, Vec<Address>) {
+        let (submitter, tx_manager) =
+            bond_submitter(vec![Ok(receipt_with_status(false, B256::ZERO))]);
         let mut mgr = manager(
             claim_addr(),
             "http://localhost:8545".parse().unwrap(),
@@ -1629,25 +1651,63 @@ mod tests {
                     mgr.discover_claimable_games(verifier, &submitter).await.unwrap();
                 });
         });
-        snapshotter
+        (snapshotter, recorded_targets(&tx_manager))
+    }
+
+    /// An owned game directly below an unowned stalled ancestor, whose simulated `resolve()`
+    /// reverts with `resolve_revert`.
+    #[cfg(feature = "metrics")]
+    fn owned_game_below_stalled_ancestor(resolve_revert: Option<[u8; 4]>) -> MockAggregateVerifier {
+        let other = Address::repeat_byte(0xDD);
+        let stalled = addr(500);
+        let mut stalled_state = game_state(other, Address::ZERO, 0, false);
+        stalled_state.game_over = false;
+        let mut owned_state = child_game(stalled, game_state(other, claim_addr(), 0, false));
+        owned_state.resolve_revert = resolve_revert;
+        MockAggregateVerifier::new(HashMap::from([
+            (stalled, stalled_state),
+            (addr(0), owned_state),
+        ]))
     }
 
     #[cfg(feature = "metrics")]
     #[test]
     fn scan_counts_rejected_fallback_resolve_apart_from_resolve_errors() {
-        let other = Address::repeat_byte(0xDD);
-        let stalled = addr(500);
-        let mut stalled_state = game_state(other, Address::ZERO, 0, false);
-        stalled_state.game_over = false;
-        let verifier = MockAggregateVerifier::new(HashMap::from([
-            (stalled, stalled_state),
-            (addr(0), child_game(stalled, game_state(other, claim_addr(), 0, false))),
-        ]));
+        let verifier = owned_game_below_stalled_ancestor(Some(
+            base_proof_contracts::parent_game_not_resolved_selector(),
+        ));
 
-        let snapshotter = scan_counting_resolve_outcomes(&verifier);
+        let (snapshotter, sent) = scan_counting_resolve_outcomes(&verifier);
 
+        assert_eq!(*verifier.resolve_simulations.lock().unwrap(), vec![addr(0)]);
+        assert!(sent.is_empty(), "a rejected fallback is not sent: {sent:?}");
         assert_eq!(resolve_outcomes(&snapshotter, "fallback_rejected"), 1);
         assert_eq!(resolve_outcomes(&snapshotter, "error"), 0);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn scan_counts_failed_send_of_accepted_fallback_as_error() {
+        let verifier = owned_game_below_stalled_ancestor(None);
+
+        let (snapshotter, sent) = scan_counting_resolve_outcomes(&verifier);
+
+        assert_eq!(sent, vec![addr(0)]);
+        assert_eq!(resolve_outcomes(&snapshotter, "error"), 1);
+        assert_eq!(resolve_outcomes(&snapshotter, "fallback_rejected"), 0);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn scan_counts_fallback_simulation_failing_for_another_reason_as_error() {
+        let verifier =
+            owned_game_below_stalled_ancestor(Some(base_proof_contracts::invalid_proof_selector()));
+
+        let (snapshotter, sent) = scan_counting_resolve_outcomes(&verifier);
+
+        assert!(sent.is_empty(), "a fallback whose simulation fails is not sent: {sent:?}");
+        assert_eq!(resolve_outcomes(&snapshotter, "error"), 1);
+        assert_eq!(resolve_outcomes(&snapshotter, "fallback_rejected"), 0);
     }
 
     #[cfg(feature = "metrics")]
@@ -1660,7 +1720,7 @@ mod tests {
             (addr(0), child_game(parent, game_state(other, claim_addr(), 0, false))),
         ]));
 
-        let snapshotter = scan_counting_resolve_outcomes(&verifier);
+        let (snapshotter, _) = scan_counting_resolve_outcomes(&verifier);
 
         assert_eq!(resolve_outcomes(&snapshotter, "error"), 1);
         assert_eq!(resolve_outcomes(&snapshotter, "fallback_rejected"), 0);

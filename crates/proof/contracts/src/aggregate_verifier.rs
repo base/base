@@ -139,6 +139,10 @@ sol! {
         /// Error returned when the game has already resolved.
         error ClaimAlreadyResolved();
 
+        /// Error returned by `resolve` while the parent game is unresolved and
+        /// neither blacklisted nor retired.
+        error ParentGameNotResolved();
+
         /// Error returned by a verifier's `nullify` when the caller is not a
         /// registered, respected, unblacklisted, unretired dispute game.
         error NotProperGame();
@@ -437,6 +441,12 @@ pub trait AggregateVerifierClient: Send + Sync {
     /// Returns the timestamp at which the game was resolved (`0` if unresolved).
     async fn resolved_at(&self, game_address: Address) -> Result<u64, ContractError>;
 
+    /// Simulates `resolve()` on the game with an `eth_call`, without sending a transaction.
+    ///
+    /// Returns an error when `resolve()` would revert; [`ContractError::is_revert_with`] tells
+    /// which custom error it reverted with.
+    async fn simulate_resolve(&self, game_address: Address) -> Result<(), ContractError>;
+
     /// Returns the address that will receive the bond.
     async fn bond_recipient(&self, game_address: Address) -> Result<Address, ContractError>;
 
@@ -502,6 +512,11 @@ pub const fn invalid_proof_selector() -> [u8; 4] {
 /// The 4-byte selector for `AlreadyProven(uint8)`.
 pub const fn already_proven_selector() -> [u8; 4] {
     IAggregateVerifier::AlreadyProven::SELECTOR
+}
+
+/// The 4-byte selector for `ParentGameNotResolved()`.
+pub const fn parent_game_not_resolved_selector() -> [u8; 4] {
+    IAggregateVerifier::ParentGameNotResolved::SELECTOR
 }
 
 /// Encodes the calldata for `IAggregateVerifier.verifyProposalProof()`.
@@ -827,6 +842,13 @@ impl AggregateVerifierClient for AggregateVerifierContractClient {
             IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
 
         contract_call!(contract.resolvedAt().call(), "resolvedAt failed")
+    }
+
+    async fn simulate_resolve(&self, game_address: Address) -> Result<(), ContractError> {
+        let contract =
+            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
+
+        contract_call!(contract.resolve().call(), "resolve simulation failed").map(|_| ())
     }
 
     async fn bond_recipient(&self, game_address: Address) -> Result<Address, ContractError> {
