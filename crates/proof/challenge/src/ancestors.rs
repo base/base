@@ -47,7 +47,8 @@ pub struct AncestorScan {
     stalled: HashSet<Address>,
     /// Ancestors read as unresolved in this scan.
     unresolved: HashSet<Address>,
-    /// Games the scan resolves as owned games, which are the games of the scan's resolve actions.
+    /// Unresolved games the challenger owns, which the scan resolves as owned games wherever it
+    /// queues them, whether as a candidate or as an ancestor.
     owned: HashSet<Address>,
     /// Resolves queued in this scan, oldest first.
     resolves: Vec<BondAction>,
@@ -229,6 +230,11 @@ impl AncestorResolver {
     /// [`BondAction::ResolveAncestor`]: they are only resolved here, and their bonds are never
     /// unlocked or claimed.
     ///
+    /// `owned` holds the unresolved games discovery found the challenger owns, game-over or not,
+    /// so an owned ancestor queued by a walk is resolved as [`BondAction::Resolve`] and records a
+    /// finality sample. The games of `actions`' resolves are owned whether or not `owned` lists
+    /// them.
+    ///
     /// `now` is the scan's monotonic time; cached resolutions older than
     /// [`Self::RESOLVED_GAME_TTL`] are read again.
     ///
@@ -266,18 +272,20 @@ impl AncestorResolver {
     pub async fn with_ancestor_resolves(
         &mut self,
         actions: Vec<BondAction>,
+        mut owned: HashSet<Address>,
         now: Duration,
         verifier_client: &dyn AggregateVerifierClient,
     ) -> Vec<BondAction> {
         let (resolves, others): (Vec<_>, Vec<_>) =
             actions.into_iter().partition(|action| matches!(action, BondAction::Resolve(_)));
+        owned.extend(resolves.iter().map(|action| action.game_address()));
         let mut scan = AncestorScan {
             now,
             reads_left: Self::MAX_ANCESTOR_READS_PER_SCAN,
             walk_reads_left: Self::MAX_ANCESTOR_READS_PER_SCAN,
             read_denied: false,
             visited: HashMap::new(),
-            owned: resolves.iter().map(|action| action.game_address()).collect(),
+            owned,
             stalled: HashSet::new(),
             unresolved: HashSet::new(),
             resolves: Vec::new(),

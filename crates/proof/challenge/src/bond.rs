@@ -160,9 +160,13 @@ impl<C: Clock> BondManager<C> {
         );
 
         ChallengerMetrics::bond_discovery_scans_total("full").increment(1);
-        let actions = self.bond_actions(start_index..game_count, verifier_client).await;
+        let (actions, owned_unresolved) =
+            self.bond_actions(start_index..game_count, verifier_client).await;
         let claimable_count = actions.len();
-        let actions = self.ancestors.with_ancestor_resolves(actions, now, verifier_client).await;
+        let actions = self
+            .ancestors
+            .with_ancestor_resolves(actions, owned_unresolved, now, verifier_client)
+            .await;
         let action_count = actions.len();
         let mut finality_metric_records = Vec::new();
 
@@ -190,7 +194,8 @@ impl<C: Clock> BondManager<C> {
             .is_none_or(|last_scan| now.saturating_sub(last_scan) >= self.discovery_interval)
     }
 
-    /// Returns the bond actions for the games in `range`, in factory index order.
+    /// Returns the bond actions for the games in `range`, in factory index order, and the owned
+    /// games in `range` read as unresolved, whether or not they are game-over.
     ///
     /// Ancestor walks start in this order, so the oldest game of a chain is walked first and
     /// later walks stop at its already-visited descendants instead of each walking the chain.
@@ -198,24 +203,29 @@ impl<C: Clock> BondManager<C> {
         &self,
         range: std::ops::Range<u64>,
         verifier_client: &dyn AggregateVerifierClient,
-    ) -> Vec<BondAction> {
-        let mut actions: Vec<(u64, BondAction)> = stream::iter(range)
+    ) -> (Vec<BondAction>, HashSet<Address>) {
+        let mut evaluations: Vec<(u64, Option<BondAction>, Option<Address>)> = stream::iter(range)
             .map(|i| async move {
-                self.evaluate_game_for_bonds(i, verifier_client).await.map(|action| (i, action))
+                let (action, owned_unresolved) =
+                    self.evaluate_game_for_bonds(i, verifier_client).await;
+                (i, action, owned_unresolved)
             })
             .buffer_unordered(GameScanner::SCAN_CONCURRENCY)
-            .filter_map(std::future::ready)
             .collect()
             .await;
-        actions.sort_unstable_by_key(|(index, _)| *index);
-        actions.into_iter().map(|(_, action)| action).collect()
+        evaluations.sort_unstable_by_key(|(index, _, _)| *index);
+        let owned_unresolved = evaluations.iter().filter_map(|(_, _, owned)| *owned).collect();
+        let actions = evaluations.into_iter().filter_map(|(_, action, _)| action).collect();
+        (actions, owned_unresolved)
     }
 
+    /// Returns the bond action for the game at factory `index`, and the game's address when the
+    /// challenger owns it and it is unresolved.
     async fn evaluate_game_for_bonds(
         &self,
         index: u64,
         verifier_client: &dyn AggregateVerifierClient,
-    ) -> Option<BondAction> {
+    ) -> (Option<BondAction>, Option<Address>) {
         let game_at = match self.factory_client.game_at_index(index).await {
             Ok(game_at) => game_at,
             Err(e) => {
@@ -224,7 +234,7 @@ impl<C: Clock> BondManager<C> {
                     ChallengerMetrics::EVAL_ERROR_GAME_FETCH,
                 )
                 .increment(1);
-                return None;
+                return (None, None);
             }
         };
         let game_address = game_at.proxy;
@@ -240,14 +250,14 @@ impl<C: Clock> BondManager<C> {
                     ChallengerMetrics::EVAL_ERROR_BOND_READ,
                 )
                 .increment(1);
-                return None;
+                return (None, None);
             }
         };
 
         if !self.claim_addresses.contains(&bond_recipient)
             && (zk_prover == Address::ZERO || !self.claim_addresses.contains(&zk_prover))
         {
-            return None;
+            return (None, None);
         }
 
         let resolved_at = match verifier_client.resolved_at(game_address).await {
@@ -258,7 +268,7 @@ impl<C: Clock> BondManager<C> {
                     ChallengerMetrics::EVAL_ERROR_BOND_READ,
                 )
                 .increment(1);
-                return None;
+                return (None, None);
             }
         };
 
@@ -271,11 +281,11 @@ impl<C: Clock> BondManager<C> {
                         ChallengerMetrics::EVAL_ERROR_PHASE_READ,
                     )
                     .increment(1);
-                    return None;
+                    return (None, Some(game_address));
                 }
             };
 
-            return game_over.then_some(BondAction::Resolve(game_address));
+            return (game_over.then_some(BondAction::Resolve(game_address)), Some(game_address));
         }
 
         let bond_recipient = match verifier_client.bond_recipient(game_address).await {
@@ -286,12 +296,12 @@ impl<C: Clock> BondManager<C> {
                     ChallengerMetrics::EVAL_ERROR_BOND_READ,
                 )
                 .increment(1);
-                return None;
+                return (None, None);
             }
         };
 
         if !self.claim_addresses.contains(&bond_recipient) {
-            return None;
+            return (None, None);
         }
 
         let (bond_unlocked, bond_claimed) = match futures::try_join!(
@@ -305,19 +315,20 @@ impl<C: Clock> BondManager<C> {
                     ChallengerMetrics::EVAL_ERROR_BOND_READ,
                 )
                 .increment(1);
-                return None;
+                return (None, None);
             }
         };
 
         if bond_claimed {
-            return None;
+            return (None, None);
         }
 
-        if bond_unlocked {
-            Some(BondAction::WithdrawIfReady { game_address, bond_recipient })
+        let action = if bond_unlocked {
+            BondAction::WithdrawIfReady { game_address, bond_recipient }
         } else {
-            Some(BondAction::Unlock(game_address))
-        }
+            BondAction::Unlock(game_address)
+        };
+        (Some(action), None)
     }
 
     async fn process_action<T: TxManager>(
@@ -1061,6 +1072,69 @@ mod tests {
         assert_eq!(samples, vec![1]);
         assert_eq!(verifier.game_info_read_count(child), 1);
         assert_eq!(verifier.game_info_read_count(parent), 0);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn scan_records_finality_time_for_owned_unfinished_ancestor_whose_parent_lost() {
+        // `owned_ancestor` is not game-over, so discovery queues no resolve for it, but its
+        // parent resolved as `CHALLENGER_WINS`, so the walk from `owned_tip` resolves it.
+        let other = Address::repeat_byte(0xDD);
+        // The zero address is the root marker, so the owned games use nonzero addresses.
+        let [parent, owned_ancestor, owned_tip] = [addr(8), addr(1), addr(2)];
+        let mut parent_state =
+            child_game(registry_addr(), game_state(other, Address::ZERO, 1, false));
+        parent_state.status = base_proof_contracts::GameStatus::ChallengerWins;
+        let mut ancestor_state = child_game(parent, game_state(other, claim_addr(), 0, false));
+        ancestor_state.game_over = false;
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (parent, parent_state),
+            (owned_ancestor, ancestor_state),
+            (owned_tip, child_game(owned_ancestor, game_state(other, claim_addr(), 0, false))),
+        ])));
+        let (submitter, tx_manager) = bond_submitter(many_receipts(2));
+        let mut mgr = manager_with_games(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            true,
+            vec![factory_game(1, 0), factory_game(2, 0)],
+        );
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+
+        metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime must build")
+                .block_on(async {
+                    mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+                });
+        });
+
+        assert_eq!(recorded_targets(&tx_manager), vec![owned_ancestor, owned_tip]);
+        assert_eq!(finality_sample_count(&snapshotter), 2);
+        assert_eq!(verifier.game_info_read_count(owned_ancestor), 1);
+        assert_eq!(verifier.game_info_read_count(owned_tip), 1);
+    }
+
+    /// Returns the number of `game_finality_time_seconds` samples recorded.
+    #[cfg(feature = "metrics")]
+    fn finality_sample_count(snapshotter: &metrics_util::debugging::Snapshotter) -> usize {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .iter()
+            .filter(|(key, _, _, _)| {
+                key.kind() == MetricKind::Histogram
+                    && key.key().name() == "base_challenger.game_finality_time_seconds"
+            })
+            .map(|(_, _, _, value)| match value {
+                DebugValue::Histogram(samples) => samples.len(),
+                other => panic!("unexpected metric value {other:?}"),
+            })
+            .sum()
     }
 
     #[tokio::test]
