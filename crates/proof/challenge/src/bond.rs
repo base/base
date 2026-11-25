@@ -1375,10 +1375,10 @@ mod tests {
             fixed_clock(2_000_000_000),
             false,
         );
-        mgr.ancestors.parent_links.insert(addr(0), ancestors[depth - 1]);
-        mgr.ancestors.parent_links.insert(ancestors[0], registry_addr());
+        mgr.ancestors.record_parent_link(addr(0), ancestors[depth - 1]);
+        mgr.ancestors.record_parent_link(ancestors[0], registry_addr());
         for pair in ancestors.windows(2) {
-            mgr.ancestors.parent_links.insert(pair[1], pair[0]);
+            mgr.ancestors.record_parent_link(pair[1], pair[0]);
         }
 
         let before = ancestor_read_count(&verifier);

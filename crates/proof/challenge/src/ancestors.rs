@@ -60,7 +60,7 @@ pub struct AncestorResolver {
     /// `AnchorStateRegistry` address, used as the parent of the first game after the anchor.
     anchor_state_registry: Address,
     /// Parent links read in earlier scans, bounded by [`Self::MAX_CACHED_PARENT_LINKS`].
-    pub(crate) parent_links: HashMap<Address, Address>,
+    parent_links: HashMap<Address, Address>,
     /// Games read as resolved in earlier scans, bounded by [`Self::MAX_CACHED_RESOLVED_GAMES`].
     resolved_games: HashSet<Address>,
 }
@@ -102,6 +102,18 @@ impl AncestorResolver {
     /// Creates a resolver with empty caches for the chain anchored at `anchor_state_registry`.
     pub fn new(anchor_state_registry: Address) -> Self {
         Self { anchor_state_registry, parent_links: HashMap::new(), resolved_games: HashSet::new() }
+    }
+
+    /// Records that `game`'s parent is `parent`, as if a previous scan had read it.
+    ///
+    /// A game's parent never changes, so a recorded link is never stale. Respects the
+    /// [`Self::MAX_CACHED_PARENT_LINKS`] bound.
+    pub fn record_parent_link(&mut self, game: Address, parent: Address) {
+        if self.parent_links.len() >= Self::MAX_CACHED_PARENT_LINKS {
+            debug!("parent link cache full, clearing it");
+            self.parent_links.clear();
+        }
+        self.parent_links.insert(game, parent);
     }
 
     /// Returns `actions` with resolves first, each preceded by resolves for its unresolved
@@ -169,7 +181,7 @@ impl AncestorResolver {
     /// as this scan can, and returns the state of its chain. A chain stopped by
     /// [`Self::MAX_RESOLVES_PER_SCAN`] is deferred, not stalled. Records the state of every walked
     /// game in `scan`.
-    async fn queue_chain(
+    pub async fn queue_chain(
         &mut self,
         game_address: Address,
         scan: &mut AncestorScan,
@@ -197,7 +209,7 @@ impl AncestorResolver {
     ///
     /// A cached link costs nothing. An uncached link costs a read, plus a read of the new
     /// ancestor's resolution so the walk ends at the first resolved ancestor.
-    async fn walk_links(
+    pub async fn walk_links(
         &mut self,
         game_address: Address,
         scan: &mut AncestorScan,
@@ -244,7 +256,7 @@ impl AncestorResolver {
     /// A resolved ancestor clears any stall. An unresolved game-over one is queued while the
     /// chain is ready; below a stalled ancestor only its resolution is read, which costs one read
     /// per ancestor, and a read that fails or exceeds the budget keeps the stall.
-    async fn advance_ancestor(
+    pub async fn advance_ancestor(
         &mut self,
         ancestor: Address,
         child: Address,
@@ -294,14 +306,16 @@ impl AncestorResolver {
     }
 
     /// Counts a failed ancestor-walk read in `bond_evaluation_errors_total`.
-    fn record_ancestor_read_error() {
+    pub fn record_ancestor_read_error() {
         ChallengerMetrics::bond_evaluation_errors_total(
             ChallengerMetrics::EVAL_ERROR_ANCESTOR_READ,
         )
         .increment(1);
     }
 
-    async fn parent_link(
+    /// Returns `game_address`'s parent from the cache, or reads and caches it. Returns `None` when
+    /// the read fails or the scan's read budget ran out.
+    pub async fn parent_link(
         &mut self,
         game_address: Address,
         scan: &mut AncestorScan,
@@ -319,18 +333,14 @@ impl AncestorResolver {
                 Self::record_ancestor_read_error();
             })
             .ok()?;
-        if self.parent_links.len() >= Self::MAX_CACHED_PARENT_LINKS {
-            debug!("parent link cache full, clearing it");
-            self.parent_links.clear();
-        }
-        self.parent_links.insert(game_address, parent);
+        self.record_parent_link(game_address, parent);
         Some(parent)
     }
 
     /// Returns whether `game_address` is resolved, or `None` when a read fails or the scan's read
     /// budget ran out. A resolved game stays in the cache; an unresolved one is remembered for
     /// this scan only.
-    async fn is_resolved(
+    pub async fn is_resolved(
         &mut self,
         game_address: Address,
         scan: &mut AncestorScan,
