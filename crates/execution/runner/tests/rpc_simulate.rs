@@ -1,11 +1,11 @@
-//! Wire checks for timestamp-dependent simulation environments.
+//! Wire checks for simulation environments and state overrides.
 
 use std::sync::Arc;
 
 use alloy_eips::eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE};
 use base_execution_chainspec::BaseChainSpec;
 use base_node_runner::test_utils::TestHarness;
-use base_test_utils::{Account, build_test_genesis};
+use base_test_utils::{Account, build_test_genesis, build_test_genesis_cobalt};
 use serde_json::{Value, json};
 
 #[tokio::test]
@@ -96,6 +96,46 @@ async fn simulation_preserves_same_second_denim_timestamps_and_overrides() -> ey
             blocks[index]["calls"][0]["returnData"],
             json!(format!("0x{timestamp:064x}{base_fee:064x}"))
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn simulation_rejects_moving_dynamic_b20_precompile() -> eyre::Result<()> {
+    let harness = TestHarness::builder()
+        .with_chain_spec(Arc::new(BaseChainSpec::from_genesis(build_test_genesis_cobalt())))
+        .build()
+        .await?;
+    let client = harness.rpc_client()?;
+    let dynamic = "0xb200000000000000000000000000000000000001";
+    let identity = "0x0000000000000000000000000000000000000004";
+    let destination = "0x0000000000000000000000000000000000000123";
+    for trace_transfers in [false, true] {
+        let simulate_move = |source: &str, dest: &str, to: &str, input: &str| {
+            client.request::<_, Value>("eth_simulateV1", json!([{
+                "traceTransfers": trace_transfers,
+                "blockStateCalls": [{
+                    "stateOverrides": { (source): { "movePrecompileToAddress": dest } },
+                    "calls": [{ "from": Account::Alice.address(), "to": to, "gas": "0x186a0", "input": input }]
+                }]
+            }, "latest"]))
+        };
+        let err = simulate_move(
+            dynamic,
+            "0x000000000000000000000000000000000000dead",
+            &Account::Bob.address().to_string(),
+            "0x",
+        )
+        .await
+        .unwrap_err();
+        let error = err.as_error_resp().expect("JSON-RPC error response");
+        assert_eq!(error.code, -32602);
+        assert!(error.message.to_ascii_lowercase().contains(dynamic));
+
+        let response = simulate_move(identity, destination, destination, "0xdeadbeef").await?;
+        let result = &response[0]["calls"][0];
+        assert_eq!(result["status"], "0x1");
+        assert_eq!(result["returnData"], "0xdeadbeef");
     }
     Ok(())
 }
