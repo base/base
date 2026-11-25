@@ -198,11 +198,11 @@ impl AncestorResolver {
     /// The stall is kept when the read budget runs out or a read fails later in the walk.
     /// Fallbacks are deduplicated, capped by [`Self::MAX_FALLBACK_RESOLVES_PER_SCAN`] with the
     /// admitted ones rotating across scans, sent after the capped resolves and not counted against
-    /// them. A chain whose state is unknown because no
-    /// stalled ancestor was confirmed (a read failed or the read budget ran out) gets no resolve
-    /// this scan, not even the owned game's own, and waits for a later scan. Each failed read is
-    /// counted in `bond_evaluation_errors_total{error_type="ancestor_read"}`; running out of
-    /// budget is not an error.
+    /// them. A chain whose state is unknown because no stalled ancestor was confirmed (a read
+    /// failed or the read budget ran out) gets no resolve this scan, not even the owned game's
+    /// own, and waits for a later scan. Each failed read is counted in
+    /// `bond_evaluation_errors_total{error_type="ancestor_read"}`; running out of budget is not an
+    /// error.
     pub async fn with_ancestor_resolves(
         &mut self,
         actions: Vec<BondAction>,
