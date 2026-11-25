@@ -4,9 +4,11 @@
 //! Delegates all transaction lifecycle management (nonce, fees, signing, resubmission)
 //! to the shared [`TxManager`].
 
-use alloy_primitives::{Address, B256, U256};
+use std::sync::Arc;
+
+use alloy_primitives::{Address, B256};
 use async_trait::async_trait;
-use base_proof_contracts::{encode_create_calldata, encode_extra_data};
+use base_proof_contracts::{DisputeGameFactoryClient, encode_create_calldata, encode_extra_data};
 use base_proof_primitives::{ProofEncoder, Proposal};
 use base_proof_submission::{AggregateProofSubmitter, ProofSubmissionError};
 use base_tx_manager::{TxCandidate, TxManager};
@@ -71,23 +73,35 @@ impl OutputProposer for DryRunProposer {
 }
 
 /// Submits output proposals to L1 via the [`TxManager`].
-#[derive(Debug)]
+///
+/// The factory's `initBonds` entry is read before every create: the factory
+/// owner can change it with `setInitBond` at any time, and the factory rejects
+/// any create whose value differs from the current bond.
 pub struct ProposalSubmitter<T> {
     tx_manager: T,
+    factory_client: Arc<dyn DisputeGameFactoryClient>,
     factory_address: Address,
     game_type: u32,
-    init_bond: U256,
+}
+
+impl<T> std::fmt::Debug for ProposalSubmitter<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProposalSubmitter")
+            .field("factory_address", &self.factory_address)
+            .field("game_type", &self.game_type)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T> ProposalSubmitter<T> {
     /// Creates a new [`ProposalSubmitter`] backed by the given transaction manager.
-    pub const fn new(
+    pub fn new(
         tx_manager: T,
+        factory_client: Arc<dyn DisputeGameFactoryClient>,
         factory_address: Address,
         game_type: u32,
-        init_bond: U256,
     ) -> Self {
-        Self { tx_manager, factory_address, game_type, init_bond }
+        Self { tx_manager, factory_client, factory_address, game_type }
     }
 }
 
@@ -105,11 +119,16 @@ impl<T: TxManager + 'static> OutputProposer for ProposalSubmitter<T> {
         let extra_data = encode_extra_data(l2_block_number, parent_address, intermediate_roots);
         let calldata =
             encode_create_calldata(self.game_type, proposal.output_root, extra_data, proof_data);
+        let init_bond = self
+            .factory_client
+            .init_bonds(self.game_type)
+            .await
+            .map_err(|e| ProposerError::Contract(format!("init_bonds failed: {e}")))?;
 
         let candidate = TxCandidate {
             tx_data: calldata,
             to: Some(self.factory_address),
-            value: self.init_bond,
+            value: init_bond,
             ..Default::default()
         };
 
@@ -117,6 +136,7 @@ impl<T: TxManager + 'static> OutputProposer for ProposalSubmitter<T> {
             l2_block_number,
             factory = %self.factory_address,
             game_type = self.game_type,
+            init_bond = %init_bond,
             parent_address = %parent_address,
             tx_data_len = candidate.tx_data.len(),
             "Creating dispute game"
@@ -170,13 +190,15 @@ impl<T: TxManager + 'static> OutputProposer for ProposalSubmitter<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use alloy_consensus::{Eip658Value, Receipt, ReceiptEnvelope, ReceiptWithBloom};
-    use alloy_primitives::{Address, Bloom};
+    use alloy_primitives::{Address, Bloom, U256};
     use alloy_rpc_types_eth::TransactionReceipt;
     use base_tx_manager::{SendHandle, SendResponse, TxManagerError};
 
     use super::*;
-    use crate::test_utils::test_proposal;
+    use crate::test_utils::{MockDisputeGameFactory, test_proposal};
 
     fn receipt_with_status(success: bool) -> TransactionReceipt {
         let inner = ReceiptEnvelope::Legacy(ReceiptWithBloom {
@@ -203,22 +225,27 @@ mod tests {
         }
     }
 
-    fn test_submitter(response: SendResponse) -> ProposalSubmitter<MockTxManager> {
+    fn test_submitter(
+        response: SendResponse,
+        factory: Arc<MockDisputeGameFactory>,
+    ) -> ProposalSubmitter<MockTxManager> {
         ProposalSubmitter::new(
-            MockTxManager { response },
+            MockTxManager { response, sent_values: Mutex::default() },
+            factory,
             Address::repeat_byte(0x01),
             1,
-            U256::from(100_u64),
         )
     }
 
     #[derive(Debug)]
     struct MockTxManager {
         response: SendResponse,
+        sent_values: Mutex<Vec<U256>>,
     }
 
     impl TxManager for MockTxManager {
-        async fn send(&self, _candidate: TxCandidate) -> SendResponse {
+        async fn send(&self, candidate: TxCandidate) -> SendResponse {
+            self.sent_values.lock().unwrap().push(candidate.value);
             self.response.clone()
         }
 
@@ -232,8 +259,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn propose_output_sends_current_init_bond() {
+        let factory = Arc::new(MockDisputeGameFactory::default());
+        let submitter = test_submitter(Ok(receipt_with_status(true)), Arc::clone(&factory));
+
+        *factory.init_bond.lock().unwrap() = U256::from(100_u64);
+        submitter.propose_output(&test_proposal(200), Address::ZERO, &[]).await.unwrap();
+        *factory.init_bond.lock().unwrap() = U256::from(250_u64);
+        submitter.propose_output(&test_proposal(300), Address::ZERO, &[]).await.unwrap();
+
+        assert_eq!(
+            *submitter.tx_manager.sent_values.lock().unwrap(),
+            vec![U256::from(100_u64), U256::from(250_u64)],
+        );
+    }
+
+    #[tokio::test]
+    async fn propose_output_init_bond_read_failure_sends_nothing() {
+        let factory =
+            Arc::new(MockDisputeGameFactory { init_bonds_should_fail: true, ..Default::default() });
+        let submitter = test_submitter(Ok(receipt_with_status(true)), factory);
+
+        let err =
+            submitter.propose_output(&test_proposal(200), Address::ZERO, &[]).await.unwrap_err();
+
+        assert!(matches!(err, ProposerError::Contract(_)), "expected Contract, got {err:?}");
+        assert!(submitter.tx_manager.sent_values.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn propose_output_reverted() {
-        let submitter = test_submitter(Ok(receipt_with_status(false)));
+        let submitter = test_submitter(Ok(receipt_with_status(false)), Arc::default());
         let err =
             submitter.propose_output(&test_proposal(200), Address::ZERO, &[]).await.unwrap_err();
         assert!(matches!(err, ProposerError::Submission(ProofSubmissionError::TxReverted(_))));
@@ -241,7 +297,7 @@ mod tests {
 
     #[tokio::test]
     async fn propose_output_tx_manager_error() {
-        let submitter = test_submitter(Err(TxManagerError::NonceTooLow));
+        let submitter = test_submitter(Err(TxManagerError::NonceTooLow), Arc::default());
         let err =
             submitter.propose_output(&test_proposal(200), Address::ZERO, &[]).await.unwrap_err();
         assert!(
