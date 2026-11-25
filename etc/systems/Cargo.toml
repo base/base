@@ -59,6 +59,7 @@ base-node-core.workspace = true
 reth-ethereum-forks.workspace = true
 base-execution-txpool.workspace = true
 base-execution-chainspec.workspace = true
+base-execution-payload-builder.workspace = true
 reth-node-builder = { workspace = true, features = ["test-utils"] }
 
 # alloy

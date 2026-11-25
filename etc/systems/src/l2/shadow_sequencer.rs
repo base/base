@@ -102,6 +102,7 @@ impl ShadowSequencer {
             txpool_max_transactions: None,
             txpool_max_size_mb: None,
             txpool_max_account_slots: None,
+            root_experiment: None,
         })
         .await
         .wrap_err("Failed to start shadow builder")?;

@@ -19,9 +19,12 @@ use base_node_core::{
     BaseDeferredEngineValidatorBuilder, BasePayloadValidatorBuilder, args::RollupArgs,
     node::BasePoolBuilder,
 };
-use base_node_runner::{BaseNode, BaseNodeExtension, BaseProvider, FromExtensionConfig, NodeHooks};
+use base_node_runner::{
+    BaseNode, BaseNodeExtension, BaseProvider, DeferredStateRootBackfillBuilder,
+    DeferredStateRootPrepared, FromExtensionConfig, NodeHooks,
+};
 use base_txpool_rpc::{SendRawTransactionValidityConfig, SendRawTransactionValidityExtension};
-use eyre::{Result, WrapErr, eyre};
+use eyre::{Result, WrapErr, ensure, eyre};
 use reth_db::{
     ClientVersion, DatabaseEnv, init_db,
     mdbx::{DatabaseArguments, GIGABYTE, KILOBYTE, MaxReadTransactionDuration},
@@ -38,7 +41,7 @@ use tracing::warn;
 use url::Url;
 
 use super::InProcessNodeRuntime;
-use crate::{PortPool, config::BUILDER, setup::BUILDER_ENODE_ID};
+use crate::{PortPool, SnapshotRootExperiment, config::BUILDER, setup::BUILDER_ENODE_ID};
 
 /// Configuration for starting an in-process builder.
 #[derive(Debug)]
@@ -80,6 +83,8 @@ pub struct InProcessBuilderConfig {
     pub txpool_max_size_mb: Option<usize>,
     /// Optional maximum number of transaction slots retained per sender.
     pub txpool_max_account_slots: Option<usize>,
+    /// Optional deferred state root experiment, admitted against the caller-owned datadir.
+    pub root_experiment: Option<SnapshotRootExperiment>,
 }
 
 impl InProcessBuilderConfig {
@@ -158,8 +163,47 @@ impl InProcessBuilder {
         let da_config = builder_config.da_config.clone();
         let gas_limit_config = builder_config.gas_limit_config.clone();
 
-        let rollup_args = RollupArgs::default();
-        let base_node = BaseNode::new(rollup_args.clone());
+        let rollup_args =
+            config.root_experiment.as_ref().map_or_else(RollupArgs::default, |experiment| {
+                RollupArgs {
+                    deferred_state_root_disposable: true,
+                    deferred_state_root_snapshot: Some(experiment.snapshot_manifest.clone()),
+                    root_experiment_cohort: Some(experiment.cohort),
+                    ..Default::default()
+                }
+            });
+
+        let mut node_config = create_node_config(chain_spec, &data_path, &jwt_path, &config)?;
+        node_config.metrics = MetricArgs { prometheus: Some(metrics_addr), ..Default::default() };
+        // In-process system-test datadirs are disposable and may be restored from snapshots.
+        // Never reinsert a transaction journal captured in the source snapshot or write a new
+        // journal that can contaminate a later benchmark clone.
+        node_config.txpool.disable_transactions_backup = true;
+        node_config.txpool.transactions_backup_path = None;
+        let db_path = node_config.datadir().db();
+        let (db, prepared) = if config.datadir.is_some() {
+            DeferredStateRootPrepared::prepare_database(&node_config, &rollup_args, runtime.clone())
+                .wrap_err("Failed to open builder database")?
+        } else {
+            (create_test_db(&db_path)?, None)
+        };
+        let admission = prepared
+            .map(|prepared| {
+                prepared.consume(&node_config, &rollup_args, config.extra_extensions.len())
+            })
+            .transpose()?;
+        ensure!(
+            admission.is_some() == config.root_experiment.is_some(),
+            "root experiments require an admitted snapshot builder datadir"
+        );
+        if let Some(admission) = &admission {
+            admission.verify_before_launch(&node_config, db.clone(), runtime.clone())?;
+        }
+        let p2p_port = node_config.network.port;
+
+        let mut base_node = BaseNode::new(rollup_args.clone());
+        base_node.deferred_state_root =
+            admission.as_ref().map(|admission| Arc::clone(&admission.service));
 
         let addons = base_node
             .add_ons_builder()
@@ -171,22 +215,6 @@ impl InProcessBuilder {
                 payload_validator_builder: BasePayloadValidatorBuilder::default(),
                 service: base_node.deferred_state_root.clone(),
             });
-
-        let mut node_config = create_node_config(chain_spec, &data_path, &jwt_path, &config)?;
-        node_config.metrics = MetricArgs { prometheus: Some(metrics_addr), ..Default::default() };
-        // In-process system-test datadirs are disposable and may be restored from snapshots.
-        // Never reinsert a transaction journal captured in the source snapshot or write a new
-        // journal that can contaminate a later benchmark clone.
-        node_config.txpool.disable_transactions_backup = true;
-        node_config.txpool.transactions_backup_path = None;
-        let db_path = node_config.datadir().db();
-        let db = if config.datadir.is_some() {
-            init_db(db_path, node_config.db.database_args())
-                .wrap_err("Failed to open builder database")?
-        } else {
-            create_test_db(&db_path)?
-        };
-        let p2p_port = node_config.network.port;
 
         let extra_extensions = config.extra_extensions;
         let hooks = Box::new(SendRawTransactionValidityExtension::from_config(
@@ -216,22 +244,24 @@ impl InProcessBuilder {
             .with_launch_context(runtime.clone())
             .with_types::<BaseNode>();
 
-        let launched = extra_extensions
-            .into_iter()
-            .fold(hooks, |hooks, ext| ext.apply(hooks))
-            .apply_to(
+        let builder =
+            extra_extensions.into_iter().fold(hooks, |hooks, ext| ext.apply(hooks)).apply_to(
                 node_builder
                     .with_components(
-                        base_node
-                            .components()
-                            .pool(pool_component(&rollup_args))
-                            .payload(NativePayloadServiceBuilder::new(builder_config)),
+                        base_node.components().pool(pool_component(&rollup_args)).payload(
+                            NativePayloadServiceBuilder {
+                                builder_config,
+                                deferred_state_root: base_node.deferred_state_root.clone(),
+                            },
+                        ),
                     )
                     .with_add_ons(addons)
                     .on_component_initialized(move |_ctx| Ok(())),
-            )
-            .launch()
-            .await;
+            );
+        let launcher = builder
+            .engine_api_launcher()
+            .with_backfill(DeferredStateRootBackfillBuilder { admission });
+        let launched = builder.launch_with(launcher).await;
 
         let NodeHandle { node: node_handle, node_exit_future } =
             launched.wrap_err("Failed to launch builder node")?;
@@ -459,6 +489,10 @@ fn create_node_config(
     }
     if let Some(max_account_slots) = config.txpool_max_account_slots {
         node_config.txpool.max_account_slots = max_account_slots;
+    }
+    if config.root_experiment.is_some() {
+        // Root experiment admission refuses the default witness invalid-block hook.
+        node_config.debug.invalid_block_hook = None;
     }
 
     if config.http_port.is_none()

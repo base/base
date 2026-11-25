@@ -114,6 +114,7 @@ async fn standalone_dev_chain_extends_and_resumes_denim_head() -> Result<()> {
         txpool_max_transactions: None,
         txpool_max_size_mb: None,
         txpool_max_account_slots: None,
+        root_experiment: None,
     })
     .await?;
     let provider = RootProvider::<Base>::new_http(builder.rpc_url()?);

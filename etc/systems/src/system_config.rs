@@ -11,10 +11,12 @@ use std::{
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, B256};
 use base_common_chains::ChainConfig;
-use base_common_genesis::RollupConfig;
+use base_common_genesis::{BaseUpgrade, RollupConfig};
 use base_execution_chainspec::BaseChainSpec;
+use base_execution_payload_builder::PostStateRootCohort;
 use clap::ValueEnum;
 use eyre::{Result, WrapErr, bail, ensure};
+use reth_ethereum_forks::ForkCondition;
 use serde::{Deserialize, Serialize};
 
 use crate::BuilderEngineSharingConfig;
@@ -208,6 +210,38 @@ pub struct DevnetSnapshotConfig {
     /// Opt-in state sharing for the snapshot's native payload builder.
     #[serde(default)]
     pub builder_engine: BuilderEngineSharingConfig,
+    /// Optional deferred state root experiment for a builder-only continuation.
+    #[serde(skip)]
+    pub root_experiment: Option<SnapshotRootExperiment>,
+}
+
+/// Deferred state root (EIP-7862) experiment cohort for a builder-only snapshot continuation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotRootExperiment {
+    /// Root commitment cohort. `Deferred` activates the fork at the first local descendant.
+    pub cohort: PostStateRootCohort,
+    /// Store manifest written from the immutable source snapshot of the builder datadir.
+    pub snapshot_manifest: PathBuf,
+}
+
+impl SnapshotRootExperiment {
+    /// Chain ID of the disposable continuation. Root experiments refuse production chain IDs, and
+    /// the genesis hash does not commit to the chain ID, so the snapshot still opens.
+    pub const CHAIN_ID: u64 = 900;
+
+    /// Moves the continuation to [`Self::CHAIN_ID`] and schedules the fork for the deferred cohort.
+    pub fn apply(&self, chain: &mut ResolvedSnapshotChain, first_block_timestamp: u64) {
+        let activation = if self.cohort == PostStateRootCohort::Deferred {
+            ForkCondition::Timestamp(first_block_timestamp)
+        } else {
+            ForkCondition::Never
+        };
+        let chain_spec = Arc::make_mut(&mut chain.chain_spec);
+        chain_spec.inner.chain = Self::CHAIN_ID.into();
+        chain_spec.set_fork(BaseUpgrade::DeferredStateRoot, activation);
+        Arc::make_mut(&mut chain.rollup_config).l2_chain_id = Self::CHAIN_ID.into();
+        chain.l2_chain_id = Self::CHAIN_ID;
+    }
 }
 
 /// Initial execution state used by a devnet stack.
@@ -383,6 +417,7 @@ impl DevnetConfig {
                 block_gas_limit: None,
                 eip1559_elasticity_override: None,
                 builder_engine: BuilderEngineSharingConfig::default(),
+                root_experiment: None,
             })),
             stable: StableSystemTestConfig::standard(),
             use_stable_ports: false,
@@ -412,6 +447,10 @@ impl DevnetConfig {
         ensure!(
             snapshot.eip1559_elasticity_override != Some(0),
             "snapshot EIP-1559 elasticity override must be greater than zero"
+        );
+        ensure!(
+            snapshot.root_experiment.is_none() || snapshot.client_datadir.is_none(),
+            "root experiments run builder-only; omit the client datadir"
         );
 
         let Some(client_datadir) = &snapshot.client_datadir else {
@@ -463,8 +502,32 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        DEFAULT_SLOT_DURATION, DevnetConfig, DevnetL1Mode, DevnetL2State, SnapshotChainConfig,
+        DEFAULT_SLOT_DURATION, DevnetConfig, DevnetL1Mode, DevnetL2State, PostStateRootCohort,
+        SnapshotChainConfig, SnapshotRootExperiment,
     };
+
+    #[test]
+    fn root_experiment_continuation_passes_deferred_schedule_admission() {
+        let anchor = 2_000_000_000;
+        for (cohort, activation) in [
+            (PostStateRootCohort::Deferred, Some(anchor)),
+            (PostStateRootCohort::SerialReexecution, None),
+        ] {
+            let mut chain = SnapshotChainConfig::default().resolve().unwrap();
+            let genesis_hash = chain.chain_spec.genesis_hash();
+            SnapshotRootExperiment { cohort, snapshot_manifest: "manifest.json".into() }
+                .apply(&mut chain, anchor);
+
+            assert_eq!(
+                chain.chain_spec.validate_deferred_state_root_schedule().unwrap(),
+                activation
+            );
+            assert_eq!(chain.chain_spec.chain.id(), SnapshotRootExperiment::CHAIN_ID);
+            assert_eq!(chain.rollup_config.l2_chain_id.id(), SnapshotRootExperiment::CHAIN_ID);
+            assert_eq!(chain.l2_chain_id, SnapshotRootExperiment::CHAIN_ID);
+            assert_eq!(chain.chain_spec.genesis_hash(), genesis_hash);
+        }
+    }
 
     #[test]
     fn standard_config_matches_developer_devnet() {

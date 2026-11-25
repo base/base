@@ -51,6 +51,9 @@ pub use replay_cli::{
     REPLAY_RESULT_FILE, ReplayBenchmarkArgs, ReplayBlockTiming, ReplayMode, ReplayResult,
 };
 
+mod root_manifest;
+pub use root_manifest::RootManifestArgs;
+
 mod replay_proofs;
 pub use replay_proofs::{
     CountSummary, ProofsMethodSummary, ProofsSamples, ProofsSummary, ReplayProofsProbe,
@@ -137,7 +140,7 @@ mod system_config;
 pub use system_config::{
     DevnetBlockInterval, DevnetConfig, DevnetL1Mode, DevnetL2State, DevnetPrefund,
     DevnetSnapshotConfig, DevnetSnapshotHead, ResolvedSnapshotChain, SnapshotChainConfig,
-    StableSystemTestConfig, SystemTestPorts,
+    SnapshotRootExperiment, StableSystemTestConfig, SystemTestPorts,
 };
 
 #[cfg(feature = "upgrade-signal")]

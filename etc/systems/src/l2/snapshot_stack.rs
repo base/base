@@ -70,9 +70,12 @@ impl SnapshotL2Stack {
             .prefund
             .map(|value| StandalonePrefund { address: value.address, amount: value.amount });
         let block_interval = config.snapshot.block_interval;
-        let chain = config.snapshot.chain.resolve()?;
-        let canonical_rollup_config = Arc::clone(&chain.rollup_config);
+        let mut chain = config.snapshot.chain.resolve()?;
         let first_block_timestamp = Self::schedule_anchor(SystemTime::now())?;
+        if let Some(experiment) = &config.snapshot.root_experiment {
+            experiment.apply(&mut chain, first_block_timestamp);
+        }
+        let canonical_rollup_config = Arc::clone(&chain.rollup_config);
         let chain_spec = Arc::new(Self::chain_spec(
             (*chain.chain_spec).clone(),
             first_block_timestamp,
@@ -100,6 +103,7 @@ impl SnapshotL2Stack {
             txpool_max_transactions: Some(150_000),
             txpool_max_size_mb: Some(1_024),
             txpool_max_account_slots: Some(1_024),
+            root_experiment: config.snapshot.root_experiment.clone(),
         })
         .await
         .wrap_err("failed to start snapshot builder")?;

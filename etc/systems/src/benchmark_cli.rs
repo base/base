@@ -20,6 +20,7 @@ use alloy_rpc_types_eth::BlockNumberOrTag;
 use alloy_signer_local::PrivateKeySigner;
 use base_common_network::Base;
 use base_common_precompiles::ActivationFeature;
+use base_execution_payload_builder::PostStateRootCohort;
 use base_load_tests::{
     BaselineError, LoadTestDisplay, LoadTestExecutor, LoadTestRunHooks, LoadTestRunOptions,
     MetricsSummary, TestConfig, TxTypeConfig,
@@ -37,9 +38,9 @@ use crate::{
     DevnetBlockInterval, DevnetConfig, DevnetL2State, DevnetPrefund, EXPORT_BLOCKS_FILE,
     ExportedBlock, PendingFixtures, PrometheusBlockCollector, ReplayManifest,
     SnapshotBenchmarkReportConfig, SnapshotBenchmarkResult, SnapshotBlockMetrics,
-    SnapshotChainConfig, SnapshotL2Stack, SystemTestStack, SystemTestStackBuilder, TxProfile,
-    VisualizerMetadata, VisualizerRun, VisualizerRunResult, VisualizerSequencerMetrics,
-    VisualizerValidatorMetrics,
+    SnapshotChainConfig, SnapshotL2Stack, SnapshotRootExperiment, SystemTestStack,
+    SystemTestStackBuilder, TxProfile, VisualizerMetadata, VisualizerRun, VisualizerRunResult,
+    VisualizerSequencerMetrics, VisualizerValidatorMetrics,
 };
 
 /// Base benchmark launcher.
@@ -64,6 +65,8 @@ pub enum BenchmarkCommand {
     Replay(crate::ReplayBenchmarkArgs),
     /// Measure the L1 data an exported run or an RPC block range needs.
     Da(crate::DaBenchmarkArgs),
+    /// Write the deferred state root store manifest for an immutable source snapshot.
+    RootManifest(crate::RootManifestArgs),
 }
 
 /// Arguments for a fresh-devnet benchmark.
@@ -222,6 +225,13 @@ pub struct SnapshotBenchmarkArgs {
     /// when the workload references `__DOUBLE_COUNTER__`; `0` disables the mutator.
     #[arg(long, env = "BASE_BENCH_DOUBLE_COUNTER_MUTATOR_INTERVAL_MS", default_value_t = 5_000)]
     pub double_counter_mutator_interval_ms: u64,
+    /// Deferred state root experiment cohort for the builder, such as `serial-reexecution` or
+    /// `deferred`. Runs builder-only on a disposable chain ID.
+    #[arg(long, requires = "root_experiment_snapshot_manifest")]
+    pub root_experiment_cohort: Option<PostStateRootCohort>,
+    /// Manifest written by `base-bench root-manifest` from the builder datadir's source snapshot.
+    #[arg(long, requires = "root_experiment_cohort")]
+    pub root_experiment_snapshot_manifest: Option<PathBuf>,
 }
 
 /// Wei minted to the benchmark's ephemeral funder in the first local descendant (1,000,000 ETH),
@@ -260,6 +270,7 @@ impl BenchmarkCli {
             Some(BenchmarkCommand::Aggregate(args)) => args.run(),
             Some(BenchmarkCommand::Replay(args)) => args.run().await,
             Some(BenchmarkCommand::Da(args)) => args.run().await,
+            Some(BenchmarkCommand::RootManifest(args)) => args.run(),
         }
     }
 }
@@ -997,6 +1008,10 @@ impl SnapshotBenchmarkArgs {
         snapshot.builder_engine = self.builder_engine;
         snapshot.prefund =
             Some(DevnetPrefund { address: funder_key.address(), amount: PREFUND_AMOUNT_WEI });
+        snapshot.root_experiment =
+            self.root_experiment_cohort.zip(self.root_experiment_snapshot_manifest.clone()).map(
+                |(cohort, snapshot_manifest)| SnapshotRootExperiment { cohort, snapshot_manifest },
+            );
 
         Self::reset_output_dir(&self.output_dir)?;
         let result_path = self.output_dir.join(RESULT_FILE_NAME);
