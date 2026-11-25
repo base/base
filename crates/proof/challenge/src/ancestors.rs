@@ -6,7 +6,7 @@ use std::{
 };
 
 use alloy_primitives::Address;
-use base_proof_contracts::AggregateVerifierClient;
+use base_proof_contracts::{AggregateVerifierClient, GameStatus};
 use tracing::debug;
 
 use crate::{BondAction, ChallengerMetrics};
@@ -129,7 +129,7 @@ impl AncestorResolver {
 
     /// Maximum number of RPC reads one discovery scan makes while walking ancestors.
     ///
-    /// Counts every `parentAddress`, `resolvedAt`, and `gameOver` read of the walks. A walk that
+    /// Counts every `parentAddress`, `resolvedAt`, `gameOver`, and `status` read of the walks. A walk that
     /// runs out of reads stops for the scan. Parent links and resolved games stay cached, so a later
     /// scan skips what earlier scans learned and a chain of any length is cleared across scans.
     pub const MAX_ANCESTOR_READS_PER_SCAN: usize = 128;
@@ -230,6 +230,11 @@ impl AncestorResolver {
     /// budget or the walk's [`Self::MAX_READS_PER_WALK`] cap runs out, or
     /// [`Self::MAX_RESOLVES_PER_SCAN`] is reached; the rest of the chain waits for later scans. An
     /// owned game is queued once its whole chain is queued or resolved.
+    ///
+    /// An unresolved ancestor that is not game-over stalls the chain, unless its parent is
+    /// resolved as `CHALLENGER_WINS`: the ancestor then resolves as `CHALLENGER_WINS` without being
+    /// game-over, so it is queued and the walk continues as ready. The parent's `status` is read
+    /// only in that case.
     ///
     /// Past a stalled ancestor the walk keeps reading the `resolvedAt` of newer ancestors: a
     /// resolved one clears the stall, and queuing continues from it. A chain that stays stalled
@@ -412,8 +417,10 @@ impl AncestorResolver {
     /// Returns the chain state after `ancestor`, whose child on the walked chain is `child`.
     ///
     /// A resolved ancestor clears any stall. An unresolved game-over one is queued while the
-    /// chain is ready; below a stalled ancestor only its resolution is read, which costs one read
-    /// per ancestor, and a read that fails or exceeds the budget keeps the stall.
+    /// chain is ready, and so is an unresolved one that is not game-over when its parent resolved
+    /// as `CHALLENGER_WINS`: `resolve()` then resolves it without a game-over check. Below a
+    /// stalled ancestor only its resolution is read, which costs one read per ancestor, and a
+    /// read that fails or exceeds the budget keeps the stall.
     pub async fn advance_ancestor(
         &mut self,
         ancestor: Address,
@@ -451,6 +458,12 @@ impl AncestorResolver {
                 state
             }
             Ok(false) => {
+                if state == ChainState::Ready
+                    && self.parent_lost(ancestor, scan, verifier_client).await
+                {
+                    scan.resolves.push(scan.resolve_action(ancestor));
+                    return state;
+                }
                 debug!(game = %ancestor, "ancestor game not over, deferring descendant resolve");
                 scan.stalled.insert(ancestor);
                 ChainState::Stalled(child)
@@ -459,6 +472,35 @@ impl AncestorResolver {
                 debug!(game = %ancestor, error = %e, "failed to read ancestor gameOver");
                 Self::record_ancestor_read_error();
                 ChainState::Waiting
+            }
+        }
+    }
+
+    /// Returns whether `game_address`'s parent is resolved as `CHALLENGER_WINS`, which lets the game
+    /// resolve as `CHALLENGER_WINS` whether or not it is game-over.
+    ///
+    /// Reads the parent's status only when the parent is cached as resolved, so the walks that
+    /// do not reach this case make no extra reads. Returns `false` when the parent is not
+    /// resolved, the read budget ran out, or the read fails; a failed read is counted in
+    /// `bond_evaluation_errors_total{error_type="ancestor_read"}`.
+    pub async fn parent_lost(
+        &self,
+        game_address: Address,
+        scan: &mut AncestorScan,
+        verifier_client: &dyn AggregateVerifierClient,
+    ) -> bool {
+        let Some(parent) = self.parent_links.get(&game_address).copied() else {
+            return false;
+        };
+        if !self.cached_resolved(parent, scan.now) || scan.take_read().is_none() {
+            return false;
+        }
+        match verifier_client.status(parent).await {
+            Ok(status) => status == GameStatus::ChallengerWins,
+            Err(e) => {
+                debug!(game = %parent, error = %e, "failed to read ancestor status");
+                Self::record_ancestor_read_error();
+                false
             }
         }
     }

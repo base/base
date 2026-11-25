@@ -1852,6 +1852,66 @@ mod tests {
         assert_eq!(recorded_targets(&tx_manager), expected);
     }
 
+    /// A resolved unowned parent `P`, an unowned unresolved child `A` that is never game-over,
+    /// and an owned game whose parent is `A`. Returns the verifier and `[P, A, owned]`.
+    fn resolved_parent_unfinished_child(
+        parent_status: base_proof_contracts::GameStatus,
+    ) -> (Arc<MockAggregateVerifier>, [Address; 3]) {
+        let other = Address::repeat_byte(0xDD);
+        let [parent, child, owned] = [addr(8), addr(7), addr(0)];
+        let mut parent_state =
+            child_game(registry_addr(), game_state(other, Address::ZERO, 1, false));
+        parent_state.status = parent_status;
+        let mut child_state = child_game(parent, game_state(other, Address::ZERO, 0, false));
+        child_state.game_over = false;
+        let owned_state = child_game(child, game_state(other, claim_addr(), 0, false));
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (parent, parent_state),
+            (child, child_state),
+            (owned, owned_state),
+        ])));
+        (verifier, [parent, child, owned])
+    }
+
+    #[tokio::test]
+    async fn scan_resolves_unfinished_ancestor_whose_parent_lost() {
+        let (verifier, [parent, child, owned]) =
+            resolved_parent_unfinished_child(base_proof_contracts::GameStatus::ChallengerWins);
+        let (submitter, tx_manager) = bond_submitter(many_receipts(3));
+        let mut mgr = manager(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        // The unfinished ancestor resolves before the owned game, and no fallback goes to the
+        // owned game.
+        assert_eq!(recorded_targets(&tx_manager), vec![child, owned]);
+        assert_eq!(*verifier.status_reads.lock().unwrap(), vec![parent]);
+    }
+
+    #[tokio::test]
+    async fn scan_stalls_unfinished_ancestor_whose_parent_won() {
+        let (verifier, [parent, _, owned]) =
+            resolved_parent_unfinished_child(base_proof_contracts::GameStatus::DefenderWins);
+        let (submitter, tx_manager) = bond_submitter(many_receipts(3));
+        let mut mgr = manager(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        // The ancestor stays stalled, so the only resolve is the fallback to the game below it.
+        assert_eq!(recorded_targets(&tx_manager), vec![owned]);
+        assert_eq!(*verifier.status_reads.lock().unwrap(), vec![parent]);
+    }
+
     /// Applies the resolves `targets` as `AggregateVerifier.resolve()` does: a game resolves
     /// only when its parent is the `AnchorStateRegistry` or already resolved. Returns the games
     /// that resolved, in submission order.
