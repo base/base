@@ -87,7 +87,9 @@ pub enum ChainState {
     /// The scan's resolve cap was reached; the rest of the chain waits for a later scan.
     Deferred,
     /// A read failed or the read budget ran out before any stalled ancestor was confirmed, so
-    /// the chain state is unknown for this scan.
+    /// the chain state is unknown for this scan. The owned game gets no resolve, not even its
+    /// own, until a later scan learns the state. Read failures are counted in
+    /// `bond_evaluation_errors_total{error_type="ancestor_read"}`; an exhausted budget is not.
     Waiting,
     /// An unresolved ancestor that is not game-over blocks the chain. Holds the game directly
     /// below it, the only game whose resolve can succeed, when that ancestor is blacklisted or
@@ -283,7 +285,10 @@ impl<C: Clock> BondManager<C> {
     /// The stall is kept when the read budget runs out or a read fails later in the walk.
     /// Fallbacks are deduplicated, capped by [`MAX_FALLBACK_RESOLVES_PER_SCAN`], sent after the
     /// capped resolves and not counted against them. A chain whose state is unknown because no
-    /// stalled ancestor was confirmed gets none and waits for a later scan.
+    /// stalled ancestor was confirmed (a read failed or the read budget ran out) gets no resolve
+    /// this scan, not even the owned game's own, and waits for a later scan. Each failed read is
+    /// counted in `bond_evaluation_errors_total{error_type="ancestor_read"}`; running out of
+    /// budget is not an error.
     async fn with_ancestor_resolves(
         &mut self,
         actions: Vec<BondAction>,
@@ -346,7 +351,9 @@ impl<C: Clock> BondManager<C> {
     /// Follows parent links from `game_address` toward the root and returns the ancestors passed,
     /// oldest first, and the chain state of the game the walk stopped at: the root or a resolved
     /// game (ready), or a game handled earlier in this scan. A walk that cannot continue because
-    /// a read failed or the read budget ran out is waiting.
+    /// a read failed or the read budget ran out is waiting: its chain state is unknown, so the
+    /// chain gets no resolve this scan. Failed reads are counted in
+    /// `bond_evaluation_errors_total{error_type="ancestor_read"}`; an exhausted budget is not.
     ///
     /// A cached link costs nothing. An uncached link costs a read, plus a read of the new
     /// ancestor's resolution so the walk ends at the first resolved ancestor.
@@ -440,9 +447,18 @@ impl<C: Clock> BondManager<C> {
             }
             Err(e) => {
                 debug!(game = %ancestor, error = %e, "failed to read ancestor gameOver");
+                Self::record_ancestor_read_error();
                 ChainState::Waiting
             }
         }
+    }
+
+    /// Counts a failed ancestor-walk read in `bond_evaluation_errors_total`.
+    fn record_ancestor_read_error() {
+        ChallengerMetrics::bond_evaluation_errors_total(
+            ChallengerMetrics::EVAL_ERROR_ANCESTOR_READ,
+        )
+        .increment(1);
     }
 
     async fn parent_link(
@@ -458,7 +474,10 @@ impl<C: Clock> BondManager<C> {
         let parent = verifier_client
             .parent_address(game_address)
             .await
-            .inspect_err(|e| debug!(game = %game_address, error = %e, "failed to read parent game"))
+            .inspect_err(|e| {
+                debug!(game = %game_address, error = %e, "failed to read parent game");
+                Self::record_ancestor_read_error();
+            })
             .ok()?;
         if self.parent_links.len() >= MAX_CACHED_PARENT_LINKS {
             debug!("parent link cache full, clearing it");
@@ -487,9 +506,10 @@ impl<C: Clock> BondManager<C> {
         let resolved_at = verifier_client
             .resolved_at(game_address)
             .await
-            .inspect_err(
-                |e| debug!(game = %game_address, error = %e, "failed to read ancestor resolution"),
-            )
+            .inspect_err(|e| {
+                debug!(game = %game_address, error = %e, "failed to read ancestor resolution");
+                Self::record_ancestor_read_error();
+            })
             .ok()?;
         if resolved_at == 0 {
             scan.unresolved.insert(game_address);
@@ -1592,6 +1612,78 @@ mod tests {
         let targets = recorded_targets(&tx_manager);
         assert!(!targets.is_empty() && targets.len() < depth, "{}", targets.len());
         assert_eq!(targets, ancestors[..targets.len()]);
+    }
+
+    /// Runs one discovery scan under a local recorder and returns the number of resolves sent and
+    /// the `bond_evaluation_errors_total{error_type="ancestor_read"}` count.
+    #[cfg(feature = "metrics")]
+    fn scan_counting_ancestor_read_errors(
+        verifier: &MockAggregateVerifier,
+        receipts: usize,
+    ) -> (usize, u64) {
+        let (submitter, tx_manager) = bond_submitter(many_receipts(receipts));
+        let mut mgr = manager(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+
+        metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime must build")
+                .block_on(async {
+                    mgr.discover_claimable_games(verifier, &submitter).await.unwrap();
+                });
+        });
+
+        let errors = snapshotter
+            .snapshot()
+            .into_vec()
+            .iter()
+            .filter(|(key, _, _, _)| {
+                key.kind() == MetricKind::Counter
+                    && key.key().name() == "base_challenger.bond_evaluation_errors_total"
+                    && key.key().labels().any(|label| {
+                        label.key() == "error_type" && label.value() == "ancestor_read"
+                    })
+            })
+            .map(|(_, _, _, value)| match value {
+                DebugValue::Counter(count) => *count,
+                other => panic!("unexpected metric value {other:?}"),
+            })
+            .sum();
+        (tx_manager.recorded_calls().len(), errors)
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn scan_counts_ancestor_read_failure_and_sends_no_resolve() {
+        // The parent is unknown to the mock, so reading its resolution fails.
+        let state =
+            child_game(addr(7), game_state(Address::repeat_byte(0xDD), claim_addr(), 0, false));
+        let verifier = verifier(state);
+
+        let (sent, errors) = scan_counting_ancestor_read_errors(&verifier, 1);
+
+        assert_eq!(sent, 0);
+        assert_eq!(errors, 1);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn scan_does_not_count_exhausted_ancestor_read_budget() {
+        let depth = MAX_ANCESTOR_READS_PER_SCAN / 2 - 2;
+        let (verifier, _) = backlog(depth);
+
+        let (sent, errors) = scan_counting_ancestor_read_errors(&verifier, 2 * depth);
+
+        assert!(sent > 0 && sent < depth, "{sent}");
+        assert_eq!(errors, 0);
     }
 
     #[tokio::test]

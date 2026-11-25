@@ -115,7 +115,7 @@ base_metrics::define_metrics! {
     bond_discovery_games_found_total: counter,
 
     #[describe("Total bond evaluation failures by error type")]
-    #[label(name = "error_type", default = ["game_fetch", "bond_read", "phase_read"])]
+    #[label(name = "error_type", default = ["game_fetch", "bond_read", "phase_read", "ancestor_read"])]
     bond_evaluation_errors_total: counter,
 
     #[describe("Total anchor state update transaction outcomes")]
@@ -165,6 +165,11 @@ impl ChallengerMetrics {
 
     /// Label value for a bond phase determination failure.
     pub const EVAL_ERROR_PHASE_READ: &str = "phase_read";
+
+    /// Label value for a `parentAddress`, `resolvedAt` or `gameOver` read that failed while
+    /// walking the ancestors of an owned game. The owned game gets no resolve in that scan.
+    /// Running out of the scan's read budget is not counted.
+    pub const EVAL_ERROR_ANCESTOR_READ: &str = "ancestor_read";
 
     /// Label value for a prover session that exceeded its time budget.
     pub const PROOF_FAILURE_TIMEOUT: &str = "timeout";
