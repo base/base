@@ -1,5 +1,5 @@
 use alloc::sync::Arc;
-use core::fmt::Debug;
+use core::{fmt::Debug, num::NonZeroUsize};
 
 use alloy_consensus::Sealed;
 use alloy_evm::{EvmFactory, FromRecoveredTx, FromTxWithEncoded};
@@ -21,7 +21,7 @@ pub struct Prologue<P, H> {
     oracle_client: P,
     hint_writer: H,
     evm_factory: BaseEvmFactory,
-    oracle_cache_size: usize,
+    oracle_cache_size: NonZeroUsize,
 }
 
 impl<P, H> Prologue<P, H>
@@ -41,7 +41,7 @@ where
     /// (about 600 bytes), so `1 << 16` entries take under 50 MB including cache bookkeeping;
     /// contract code entries are larger. The cache only holds copies of preimages the proof reads,
     /// so it never grows past the size of the witness.
-    pub const DEFAULT_ORACLE_CACHE_SIZE: usize = 1 << 16;
+    pub const DEFAULT_ORACLE_CACHE_SIZE: NonZeroUsize = NonZeroUsize::new(1 << 16).unwrap();
 
     /// Creates a new prologue whose oracle cache holds
     /// [`DEFAULT_ORACLE_CACHE_SIZE`](Self::DEFAULT_ORACLE_CACHE_SIZE) preimages.
@@ -54,8 +54,8 @@ where
         }
     }
 
-    /// Sets the number of preimages kept by the oracle cache. Must be greater than zero.
-    pub const fn with_oracle_cache_size(mut self, oracle_cache_size: usize) -> Self {
+    /// Sets the number of preimages kept by the oracle cache.
+    pub const fn with_oracle_cache_size(mut self, oracle_cache_size: NonZeroUsize) -> Self {
         self.oracle_cache_size = oracle_cache_size;
         self
     }
@@ -69,7 +69,7 @@ where
         self,
     ) -> Result<FaultProofDriver<P, H, BaseEvmFactory>, FaultProofProgramError> {
         let oracle = Arc::new(CachingOracle::new(
-            self.oracle_cache_size,
+            self.oracle_cache_size.get(),
             self.oracle_client.clone(),
             self.hint_writer.clone(),
         ));

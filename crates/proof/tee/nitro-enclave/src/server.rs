@@ -1,5 +1,5 @@
 /// Enclave server — manages keys, attestation, signing, and proof execution.
-use std::sync::LazyLock;
+use std::{num::NonZeroUsize, sync::LazyLock};
 
 use alloy_primitives::{Address, B256, Bytes, keccak256, map::HashMap};
 use alloy_signer_local::PrivateKeySigner;
@@ -28,7 +28,7 @@ const PCR0_LENGTH: usize = 48;
 /// The enclave oracle is an in-memory map whose preimages are checked once when it is built, so a
 /// cache miss costs the same as a hit. A larger cache would only duplicate preimages that are
 /// already resident in the enclave's fixed memory allocation.
-const ENCLAVE_ORACLE_CACHE_SIZE: usize = 1024;
+const ENCLAVE_ORACLE_CACHE_SIZE: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
 /// Per-chain config hashes derived from [`ChainConfig::all`] at first access.
 ///
