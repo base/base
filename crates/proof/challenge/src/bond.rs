@@ -1236,6 +1236,42 @@ mod tests {
         assert_eq!(recorded_targets(&tx_manager)[2..], [parent, child]);
     }
 
+    #[tokio::test]
+    async fn scan_rotates_fallbacks_when_earlier_targets_keep_failing() {
+        let other = Address::repeat_byte(0xDD);
+        let count = AncestorResolver::MAX_FALLBACK_RESOLVES_PER_SCAN as u64 + 4;
+        let mut games = HashMap::new();
+        for index in 0..count {
+            let stalled = addr(500 + index);
+            let mut stalled_state =
+                child_game(registry_addr(), game_state(other, Address::ZERO, 0, false));
+            stalled_state.game_over = false;
+            games.insert(stalled, stalled_state);
+            games.insert(
+                addr(index),
+                child_game(stalled, game_state(other, claim_addr(), 0, false)),
+            );
+        }
+        let verifier = Arc::new(MockAggregateVerifier::new(games));
+        let (submitter, tx_manager) = bond_submitter(
+            (0..2 * count).map(|_| Ok(receipt_with_status(false, B256::ZERO))).collect(),
+        );
+        let mut mgr = manager_with_games(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+            (0..count).map(|index| factory_game(index, 0)).collect(),
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        let attempted: HashSet<Address> = recorded_targets(&tx_manager).into_iter().collect();
+        assert_eq!(attempted, (0..count).map(addr).collect::<HashSet<_>>());
+    }
+
     /// Models an unowned `A0` that never finishes (blacklisted or retired) with unowned `A1` and
     /// `A2` above it and an owned `addr(0)` on top. Returns the games `[A0, A1, A2]`.
     fn stalled_root_chain() -> (Arc<MockAggregateVerifier>, [Address; 3]) {

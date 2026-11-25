@@ -46,8 +46,10 @@ pub struct AncestorScan {
     unresolved: HashSet<Address>,
     /// Resolves queued in this scan, oldest first.
     resolves: Vec<BondAction>,
-    /// Resolves of games below a stalled ancestor, one per game.
+    /// Games directly below a stalled ancestor, in walk order, each listed once.
     fallbacks: Vec<Address>,
+    /// The games in `fallbacks`.
+    fallback_set: HashSet<Address>,
 }
 
 impl AncestorScan {
@@ -74,6 +76,8 @@ pub struct AncestorResolver {
     /// Games read as resolved in earlier scans, mapped to the monotonic time their cached
     /// resolution expires. Bounded by [`Self::MAX_CACHED_RESOLVED_GAMES`].
     resolved_games: HashMap<Address, Duration>,
+    /// Position in a scan's fallback candidates where the next scan starts admitting fallbacks.
+    fallback_cursor: usize,
 }
 
 impl AncestorResolver {
@@ -121,12 +125,19 @@ impl AncestorResolver {
     /// Maximum number of fallback resolves sent by one discovery scan.
     ///
     /// There is one fallback per distinct stalled ancestor, so a scan cannot send more than this many
-    /// even when the lookback window holds many stalled chains.
+    /// even when the lookback window holds many stalled chains. When a scan has more candidates
+    /// than this, the next scan starts admitting where the previous one stopped, wrapping around,
+    /// so every candidate is tried even when earlier ones keep failing.
     pub const MAX_FALLBACK_RESOLVES_PER_SCAN: usize = 16;
 
     /// Creates a resolver with empty caches for the chain anchored at `anchor_state_registry`.
     pub fn new(anchor_state_registry: Address) -> Self {
-        Self { anchor_state_registry, parent_links: HashMap::new(), resolved_games: HashMap::new() }
+        Self {
+            anchor_state_registry,
+            parent_links: HashMap::new(),
+            resolved_games: HashMap::new(),
+            fallback_cursor: 0,
+        }
     }
 
     /// Records that `game`'s parent is `parent`, as if a previous scan had read it.
@@ -185,8 +196,9 @@ impl AncestorResolver {
     /// gets one fallback resolve for the game directly below its stalled ancestor, which
     /// succeeds when that ancestor is blacklisted or retired and otherwise fails gas estimation.
     /// The stall is kept when the read budget runs out or a read fails later in the walk.
-    /// Fallbacks are deduplicated, capped by [`Self::MAX_FALLBACK_RESOLVES_PER_SCAN`], sent after the
-    /// capped resolves and not counted against them. A chain whose state is unknown because no
+    /// Fallbacks are deduplicated, capped by [`Self::MAX_FALLBACK_RESOLVES_PER_SCAN`] with the
+    /// admitted ones rotating across scans, sent after the capped resolves and not counted against
+    /// them. A chain whose state is unknown because no
     /// stalled ancestor was confirmed (a read failed or the read budget ran out) gets no resolve
     /// this scan, not even the owned game's own, and waits for a later scan. Each failed read is
     /// counted in `bond_evaluation_errors_total{error_type="ancestor_read"}`; running out of
@@ -208,6 +220,7 @@ impl AncestorResolver {
             unresolved: HashSet::new(),
             resolves: Vec::new(),
             fallbacks: Vec::new(),
+            fallback_set: HashSet::new(),
         };
 
         let resolve_count = resolves.len();
@@ -225,17 +238,29 @@ impl AncestorResolver {
                 }
             };
             if let ChainState::Stalled(target) = state
-                && scan.fallbacks.len() < Self::MAX_FALLBACK_RESOLVES_PER_SCAN
-                && !scan.fallbacks.contains(&target)
+                && scan.fallback_set.insert(target)
             {
                 scan.fallbacks.push(target);
             }
         }
 
         let mut ordered = scan.resolves;
-        ordered.extend(scan.fallbacks.into_iter().map(BondAction::Resolve));
+        ordered.extend(self.admit_fallbacks(&scan.fallbacks).map(BondAction::Resolve));
         ordered.extend(others);
         ordered
+    }
+
+    /// Returns up to [`Self::MAX_FALLBACK_RESOLVES_PER_SCAN`] of `candidates`, starting at the
+    /// position where the previous scan stopped and wrapping around, and moves that position past
+    /// the admitted candidates.
+    pub fn admit_fallbacks<'a>(
+        &mut self,
+        candidates: &'a [Address],
+    ) -> impl Iterator<Item = Address> + 'a {
+        let start = if candidates.is_empty() { 0 } else { self.fallback_cursor % candidates.len() };
+        let admitted = candidates.len().min(Self::MAX_FALLBACK_RESOLVES_PER_SCAN);
+        self.fallback_cursor = start + admitted;
+        candidates.iter().copied().cycle().skip(start).take(admitted)
     }
 
     /// Queues the resolves of `game_address` and its unresolved ancestors, oldest first, as far
