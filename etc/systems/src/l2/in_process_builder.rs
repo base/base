@@ -15,7 +15,10 @@ use base_execution_txpool::{
     BasePooledTransaction, BuilderApiImpl, BuilderApiServer, DEFAULT_MAX_VALIDITY_PREDICATES,
     ValiditySignatureMode,
 };
-use base_node_core::{args::RollupArgs, node::BasePoolBuilder};
+use base_node_core::{
+    BaseDeferredEngineValidatorBuilder, BasePayloadValidatorBuilder, args::RollupArgs,
+    node::BasePoolBuilder,
+};
 use base_node_runner::{BaseNode, BaseNodeExtension, BaseProvider, FromExtensionConfig, NodeHooks};
 use base_txpool_rpc::{SendRawTransactionValidityConfig, SendRawTransactionValidityExtension};
 use eyre::{Result, WrapErr, eyre};
@@ -158,16 +161,16 @@ impl InProcessBuilder {
         let rollup_args = RollupArgs::default();
         let base_node = BaseNode::new(rollup_args.clone());
 
-        let addons: base_node_core::BaseAddOns<
-            _,
-            base_execution_rpc::BaseEthApiBuilder,
-            base_node_core::BasePayloadValidatorBuilder,
-        > = base_node
+        let addons = base_node
             .add_ons_builder()
             .with_sequencer(rollup_args.sequencer.clone())
             .with_da_config(da_config)
             .with_gas_limit_config(gas_limit_config)
-            .build();
+            .build::<_, _, _, BaseDeferredEngineValidatorBuilder<BasePayloadValidatorBuilder>>()
+            .with_engine_validator(BaseDeferredEngineValidatorBuilder {
+                payload_validator_builder: BasePayloadValidatorBuilder::default(),
+                service: base_node.deferred_state_root.clone(),
+            });
 
         let mut node_config = create_node_config(chain_spec, &data_path, &jwt_path, &config)?;
         node_config.metrics = MetricArgs { prometheus: Some(metrics_addr), ..Default::default() };
