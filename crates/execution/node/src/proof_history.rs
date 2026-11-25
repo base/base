@@ -44,7 +44,10 @@ pub async fn launch_node_with_proof_history(
     builder: WithLaunchContext<NodeBuilder<Arc<DatabaseEnv>, BaseChainSpec>>,
     args: RollupArgs,
 ) -> eyre::Result<(), ErrReport> {
-    eyre::ensure!(builder.config().chain.validate_deferred_state_root_schedule()?.is_none(), "DeferredStateRoot requires the guarded disposable BaseNodeRunner, not proof-history launch");
+    eyre::ensure!(
+        builder.config().chain.validate_deferred_state_root_schedule()?.is_none(),
+        "DeferredStateRoot requires the guarded disposable BaseNodeRunner, not proof-history launch"
+    );
     let RollupArgs {
         sequencer,
         discovery_v4,

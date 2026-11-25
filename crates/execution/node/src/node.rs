@@ -478,8 +478,15 @@ where
     }
 
     /// Maps the engine validator builder while preserving all existing RPC configuration.
-    pub fn with_engine_validator<T>(self, validator: T) -> BaseAddOns<N, EthB, PVB, EB, T, RpcMiddleware> {
-        BaseAddOns::new(self.rpc_add_ons.with_engine_validator(validator), self.da_config, self.gas_limit_config)
+    pub fn with_engine_validator<T>(
+        self,
+        validator: T,
+    ) -> BaseAddOns<N, EthB, PVB, EB, T, RpcMiddleware> {
+        BaseAddOns::new(
+            self.rpc_add_ons.with_engine_validator(validator),
+            self.da_config,
+            self.gas_limit_config,
+        )
     }
 
     /// Maps the [`PayloadValidatorBuilder`] builder type.
@@ -694,7 +701,8 @@ impl<NetworkT> Default for BaseAddOnsBuilder<NetworkT> {
 impl<NetworkT, RpcMiddleware> BaseAddOnsBuilder<NetworkT, RpcMiddleware> {
     /// Applies the same fail-closed proof policy to every isolated root cohort.
     pub const fn with_proofs_disabled(mut self, disabled: bool) -> Self {
-        self.proofs_disabled = disabled; self
+        self.proofs_disabled = disabled;
+        self
     }
 
     /// With a [`SequencerClient`].
@@ -777,7 +785,8 @@ impl<NetworkT, RpcMiddleware> BaseAddOnsBuilder<NetworkT, RpcMiddleware> {
 
         BaseAddOns::new(
             RpcAddOns::new(
-                BaseEthApiBuilder::default().with_proofs_disabled(proofs_disabled)
+                BaseEthApiBuilder::default()
+                    .with_proofs_disabled(proofs_disabled)
                     .with_sequencer(sequencer_url)
                     .with_sequencer_headers(sequencer_headers)
                     .with_min_suggested_priority_fee(min_suggested_priority_fee),
@@ -1042,8 +1051,12 @@ impl BasePayloadBuilder {
     }
 
     /// Shares the active root service with the checked validator.
-    pub fn with_deferred_state_root(mut self, service: Option<Arc<base_execution_payload_builder::PostStateRootService>>) -> Self {
-        self.deferred_state_root = service; self
+    pub fn with_deferred_state_root(
+        mut self,
+        service: Option<Arc<base_execution_payload_builder::PostStateRootService>>,
+    ) -> Self {
+        self.deferred_state_root = service;
+        self
     }
 
     /// Configure the data availability configuration for the payload builder.
@@ -1372,8 +1385,12 @@ pub struct BaseConsensusBuilder {
 
 impl BaseConsensusBuilder {
     /// Carries the disposable runner's shared experimental admission into consensus startup.
-    pub fn with_deferred_state_root(mut self, service: Option<Arc<base_execution_payload_builder::PostStateRootService>>) -> Self {
-        self.deferred_state_root = service; self
+    pub fn with_deferred_state_root(
+        mut self,
+        service: Option<Arc<base_execution_payload_builder::PostStateRootService>>,
+    ) -> Self {
+        self.deferred_state_root = service;
+        self
     }
 }
 
@@ -1384,8 +1401,12 @@ where
     type Consensus = Arc<BaseBeaconConsensus>;
 
     async fn build_consensus(self, ctx: &BuilderContext<Node>) -> eyre::Result<Self::Consensus> {
-        if ctx.chain_spec().validate_deferred_state_root_schedule()? != self.deferred_state_root.as_ref().and_then(|service| service.activation) {
-            eyre::bail!("DeferredStateRoot requires guarded disposable runner admission before consensus startup");
+        if ctx.chain_spec().validate_deferred_state_root_schedule()?
+            != self.deferred_state_root.as_ref().and_then(|service| service.activation)
+        {
+            eyre::bail!(
+                "DeferredStateRoot requires guarded disposable runner admission before consensus startup"
+            );
         }
         Ok(Arc::new(BaseBeaconConsensus::new(ctx.chain_spec())))
     }

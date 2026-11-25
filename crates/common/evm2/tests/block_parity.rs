@@ -10,10 +10,10 @@
 //! block that, like every L2 block, opens with a deposit, followed by several transactions from
 //! the same sender.
 
-use alloy_hardforks::ForkCondition;
-use base_common_chains::{ChainUpgrades, Upgrades};
 use alloy_consensus::{TxEip1559, transaction::Recovered};
+use alloy_hardforks::ForkCondition;
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
+use base_common_chains::{ChainUpgrades, Upgrades};
 use base_common_consensus::{BaseReceipt, TxDeposit};
 use base_common_evm::{
     BaseSpecId as RevmBaseSpecId, BaseTransaction, Builder, DefaultBase, L1BlockInfo,
@@ -211,30 +211,63 @@ fn run_revm(upgrade: BaseUpgrade) -> BlockOutcome {
 #[test]
 fn commitment_activation_preserves_scheduled_execution() {
     for upgrade in [BaseUpgrade::Regolith, BaseUpgrade::Fjord, BaseUpgrade::Beryl] {
-        let forks = FORKS.into_iter()
+        let forks = FORKS
+            .into_iter()
             .filter(|fork| *fork <= upgrade)
             .map(|fork| (fork, ForkCondition::Timestamp(0)));
         let ordinary = ChainUpgrades::new(forks.clone());
-        let deferred = ChainUpgrades::new(forks.chain([
-            (BaseUpgrade::DeferredStateRoot, ForkCondition::Timestamp(100)),
-        ]));
+        let deferred = ChainUpgrades::new(
+            forks.chain([(BaseUpgrade::DeferredStateRoot, ForkCondition::Timestamp(100))]),
+        );
         for timestamp in [99, 100, 101] {
             let spec = RevmBaseSpecId::from_timestamp(&deferred, timestamp);
-            assert_eq!(spec.upgrade(), upgrade, "commitment activation must retain {upgrade:?} at {timestamp}");
-            assert_eq!(spec.into_eth_spec(), RevmBaseSpecId::from_timestamp(&ordinary, timestamp).into_eth_spec(), "commitment must not advance the Ethereum fork");
+            assert_eq!(
+                spec.upgrade(),
+                upgrade,
+                "commitment activation must retain {upgrade:?} at {timestamp}"
+            );
+            assert_eq!(
+                spec.into_eth_spec(),
+                RevmBaseSpecId::from_timestamp(&ordinary, timestamp).into_eth_spec(),
+                "commitment must not advance the Ethereum fork"
+            );
             let evm2_spec = BaseSpecId::new(spec.upgrade());
             for &feature in BaseFeature::ALL {
                 if feature == BaseFeature::ParentPostStateCommitment {
-                    assert_eq!(deferred.is_feature_active_at_timestamp(feature, timestamp), timestamp >= 100, "only the commitment schedule changes at activation");
+                    assert_eq!(
+                        deferred.is_feature_active_at_timestamp(feature, timestamp),
+                        timestamp >= 100,
+                        "only the commitment schedule changes at activation"
+                    );
                 } else {
-                    assert_eq!(deferred.is_feature_active_at_timestamp(feature, timestamp), ordinary.is_feature_active_at_timestamp(feature, timestamp), "scheduled {feature:?} must not change");
-                    assert_eq!(evm2_spec.is_feature_enabled(feature), upgrade.is_feature_enabled(feature), "EVM2 {feature:?} must retain its existing fork flags");
-                    assert_eq!(spec.is_feature_enabled(feature), upgrade.is_feature_enabled(feature), "revm {feature:?} must retain its existing fork flags");
+                    assert_eq!(
+                        deferred.is_feature_active_at_timestamp(feature, timestamp),
+                        ordinary.is_feature_active_at_timestamp(feature, timestamp),
+                        "scheduled {feature:?} must not change"
+                    );
+                    assert_eq!(
+                        evm2_spec.is_feature_enabled(feature),
+                        upgrade.is_feature_enabled(feature),
+                        "EVM2 {feature:?} must retain its existing fork flags"
+                    );
+                    assert_eq!(
+                        spec.is_feature_enabled(feature),
+                        upgrade.is_feature_enabled(feature),
+                        "revm {feature:?} must retain its existing fork flags"
+                    );
                 }
             }
             let evm2 = run_evm2(spec.upgrade());
-            assert_eq!(evm2, run_revm(spec.upgrade()), "scheduled engines must agree across commitment activation");
-            assert_eq!(evm2, run_evm2(upgrade), "commitment activation must preserve the original block outcome");
+            assert_eq!(
+                evm2,
+                run_revm(spec.upgrade()),
+                "scheduled engines must agree across commitment activation"
+            );
+            assert_eq!(
+                evm2,
+                run_evm2(upgrade),
+                "commitment activation must preserve the original block outcome"
+            );
         }
     }
 }

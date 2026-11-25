@@ -235,14 +235,20 @@ impl ExecutionNodeRuntimeConfig {
     where
         Rpc: RpcModuleValidator,
     {
-        let (builder, prepared) = self.into_prepared_node_builder::<Rpc>(ctx, &base_node_core::args::RollupArgs::default())?;
+        let (builder, prepared) = self
+            .into_prepared_node_builder::<Rpc>(ctx, &base_node_core::args::RollupArgs::default())?;
         eyre::ensure!(prepared.is_none(), "root experiments require the admitted launch API");
         Ok(builder)
     }
 
     /// Admits immutable stores read-only before init_db and returns a sealed launch handoff.
-    pub fn into_prepared_node_builder<Rpc>(mut self, ctx: CliContext, args: &base_node_core::args::RollupArgs) -> eyre::Result<(BaseNodeBuilder, Option<base_node_runner::DeferredStateRootPrepared>)>
-    where Rpc: RpcModuleValidator,
+    pub fn into_prepared_node_builder<Rpc>(
+        mut self,
+        ctx: CliContext,
+        args: &base_node_core::args::RollupArgs,
+    ) -> eyre::Result<(BaseNodeBuilder, Option<base_node_runner::DeferredStateRootPrepared>)>
+    where
+        Rpc: RpcModuleValidator,
     {
         if let Some(http_api) = &self.node_config.rpc.http_api {
             Rpc::validate_selection(http_api, "http.api").map_err(|e| eyre::eyre!("{e}"))?;
@@ -265,7 +271,11 @@ impl ExecutionNodeRuntimeConfig {
         let data_dir = self.node_config.datadir();
         let db_path = data_dir.db();
         info!(target: "reth::cli", path = ?db_path, "Opening database");
-        let (database, prepared) = base_node_runner::DeferredStateRootPrepared::prepare_database(&self.node_config, args, ctx.task_executor.clone())?;
+        let (database, prepared) = base_node_runner::DeferredStateRootPrepared::prepare_database(
+            &self.node_config,
+            args,
+            ctx.task_executor.clone(),
+        )?;
         let database = database.with_metrics();
 
         let builder = NodeBuilder::new(self.node_config)
@@ -329,10 +339,13 @@ impl ExecutionNodeLaunchConfig {
     {
         let (execution, standard) = self.into_runtime_config();
         let upgrade_signal_startup = execution.upgrade_signal_startup;
-        let (builder, prepared) = execution.into_prepared_node_builder::<Rpc>(ctx, &standard.rpc.rollup_args)?;
+        let (builder, prepared) =
+            execution.into_prepared_node_builder::<Rpc>(ctx, &standard.rpc.rollup_args)?;
         let builder = crate::StandardBaseRethNode::apply_initial_upgrade_signal_from_rollup_args_with_startup_mode(builder, &standard.rpc.rollup_args, upgrade_signal_startup).await?;
-        crate::StandardBaseRethNode::runner_with_version_metrics(standard)?.with_prepared_root_admission(prepared).launch(builder)
-        .await
+        crate::StandardBaseRethNode::runner_with_version_metrics(standard)?
+            .with_prepared_root_admission(prepared)
+            .launch(builder)
+            .await
     }
 
     /// Launches the execution node with the default RPC module validator.

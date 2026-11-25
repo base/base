@@ -11,9 +11,9 @@ use base_execution_payload_builder::{
 use base_execution_rpc::eth::BaseEthApiBuilder;
 use base_execution_txpool::GuardLimits;
 use base_node_core::{
-    BaseDeferredEngineValidatorBuilder, BaseAddOns, BaseAddOnsBuilder, BaseConsensusBuilder, BaseEngineApiBuilder, BaseEngineTypes,
-    BaseExecutorBuilder, BaseNetworkBuilder, BaseNodeComponentBuilder, BaseNodeTypes,
-    BasePayloadValidatorBuilder, BaseStorage,
+    BaseAddOns, BaseAddOnsBuilder, BaseConsensusBuilder, BaseDeferredEngineValidatorBuilder,
+    BaseEngineApiBuilder, BaseEngineTypes, BaseExecutorBuilder, BaseNetworkBuilder,
+    BaseNodeComponentBuilder, BaseNodeTypes, BasePayloadValidatorBuilder, BaseStorage,
     args::RollupArgs,
     node::{BasePayloadBuilder, BasePayloadServiceBuilder, BasePoolBuilder},
 };
@@ -143,7 +143,10 @@ impl BaseNode {
                     .with_deferred_state_root(self.deferred_state_root.clone()),
             ))
             .network(BaseNetworkBuilder::new(!discovery_v4))
-            .consensus(BaseConsensusBuilder::default().with_deferred_state_root(self.deferred_state_root.clone()))
+            .consensus(
+                BaseConsensusBuilder::default()
+                    .with_deferred_state_root(self.deferred_state_root.clone()),
+            )
     }
 
     /// Returns [`BaseAddOnsBuilder`] with configured arguments.
@@ -234,9 +237,12 @@ where
     }
 
     fn add_ons(&self) -> Self::AddOns {
-        self.add_ons_builder().build::<_, _, _, BaseDeferredEngineValidatorBuilder<BasePayloadValidatorBuilder>>().with_engine_validator(BaseDeferredEngineValidatorBuilder {
-            payload_validator_builder: BasePayloadValidatorBuilder::default(), service: self.deferred_state_root.clone(),
-        })
+        self.add_ons_builder()
+            .build::<_, _, _, BaseDeferredEngineValidatorBuilder<BasePayloadValidatorBuilder>>()
+            .with_engine_validator(BaseDeferredEngineValidatorBuilder {
+                payload_validator_builder: BasePayloadValidatorBuilder::default(),
+                service: self.deferred_state_root.clone(),
+            })
     }
 }
 

@@ -176,7 +176,7 @@ mod tests {
                     denim: None,
                     everest: None,
                     zenith: Some(1_000_000),
-            deferred_state_root: None,
+                    deferred_state_root: None,
                 },
                 activation_admin_address: None,
             }
@@ -257,7 +257,7 @@ mod tests {
                         denim: None,
                         everest: None,
                         zenith: None,
-            deferred_state_root: None,
+                        deferred_state_root: None,
                     },
                     activation_admin_address: None,
                 }),

@@ -178,24 +178,48 @@ async fn immutable_output_proof_rpc_parity() -> Result<()> {
     // Treat the deterministic persisted EL block as this isolated rollup's anchor. This
     // exercises the production output query without claiming L1 deposit/derivation support.
     let mut rollup = RollupConfig::default();
-    rollup.genesis.l2.number = 1; rollup.genesis.l2.hash = hash;
+    rollup.genesis.l2.number = 1;
+    rollup.genesis.l2.hash = hash;
     let (_, state) = tokio::sync::watch::channel(base_consensus_engine::EngineState::default());
     let (_, queue) = tokio::sync::watch::channel(0usize);
     let (output_tx, output_rx) = tokio::sync::oneshot::channel();
-    base_consensus_engine::EngineQueries::OutputAtBlock { block: BlockNumberOrTag::Number(1), sender: output_tx }
-        .handle(&state, &queue, &Arc::new(engine.clone()), &Arc::new(rollup)).await?;
+    base_consensus_engine::EngineQueries::OutputAtBlock {
+        block: BlockNumberOrTag::Number(1),
+        sender: output_tx,
+    }
+    .handle(&state, &queue, &Arc::new(engine.clone()), &Arc::new(rollup))
+    .await?;
     let (_, output, _) = output_rx.await?;
-    let proof = public.get_proof(base_common_consensus::Predeploys::L2_TO_L1_MESSAGE_PASSER, vec![B256::ZERO]).block_id(hash.into()).await?;
-    let auth_proof = reads.get_proof(base_common_consensus::Predeploys::L2_TO_L1_MESSAGE_PASSER, vec![B256::ZERO]).block_id(hash.into()).await?;
+    let proof = public
+        .get_proof(base_common_consensus::Predeploys::L2_TO_L1_MESSAGE_PASSER, vec![B256::ZERO])
+        .block_id(hash.into())
+        .await?;
+    let auth_proof = reads
+        .get_proof(base_common_consensus::Predeploys::L2_TO_L1_MESSAGE_PASSER, vec![B256::ZERO])
+        .block_id(hash.into())
+        .await?;
     assert_eq!(proof, auth_proof, "public/auth proof bytes must match exactly");
     assert_eq!(proof.storage_proof.len(), 1, "exactly one requested slot must be proved");
-    let golden = serde_json::to_vec(&json!({"proof": proof, "output_preimage": alloy_primitives::Bytes::copy_from_slice(&output.encode()), "output_hash": output.hash(), "block_hash": hash}))?;
-    assert_eq!(golden, include_bytes!("assets/deferred-root-baseline-rpc1.json"), "candidate must reproduce the immutable 432d627 output/proof RPC golden byte for byte");
+    let golden = serde_json::to_vec(
+        &json!({"proof": proof, "output_preimage": alloy_primitives::Bytes::copy_from_slice(&output.encode()), "output_hash": output.hash(), "block_hash": hash}),
+    )?;
+    assert_eq!(
+        golden,
+        include_bytes!("assets/deferred-root-baseline-rpc1.json"),
+        "candidate must reproduce the immutable 432d627 output/proof RPC golden byte for byte"
+    );
     if let Ok(path) = std::env::var("BASE_RPC_GOLDEN_WRITE") {
-        std::io::Write::write_all(&mut std::fs::OpenOptions::new().write(true).create_new(true).open(path)?, &golden)?;
+        std::io::Write::write_all(
+            &mut std::fs::OpenOptions::new().write(true).create_new(true).open(path)?,
+            &golden,
+        )?;
     }
     if let Ok(path) = std::env::var("BASE_RPC_GOLDEN_COMPARE") {
-        assert_eq!(golden, std::fs::read(path)?, "Never must match exact immutable baseline proof RPC/output query bytes");
+        assert_eq!(
+            golden,
+            std::fs::read(path)?,
+            "Never must match exact immutable baseline proof RPC/output query bytes"
+        );
     }
 
     // Consensus resets on `INVALID_FORK_CHOICE_STATE_ERROR`, so the typed path must surface

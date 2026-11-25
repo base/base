@@ -4,8 +4,9 @@ use alloy_rpc_types_engine::PayloadId;
 use base_common_consensus::{BaseTransaction, DepositReceiptExt};
 use base_common_rpc_types_engine::BasePayloadAttributes;
 use reth_payload_primitives::PayloadAttributes;
-use reth_primitives_traits::{FullBlockHeader, NodePrimitives, SignedTransaction, WithEncoded};
-use reth_primitives_traits::header::HeaderMut;
+use reth_primitives_traits::{
+    FullBlockHeader, NodePrimitives, SignedTransaction, WithEncoded, header::HeaderMut,
+};
 
 use crate::BasePayloadBuilderAttributes;
 

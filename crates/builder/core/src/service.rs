@@ -30,7 +30,8 @@ pub struct NativePayloadServiceBuilder {
     /// Builder configuration shared with the RPC extensions.
     pub builder_config: BuilderConfig,
     /// Admitted shared service supplied by the disposable runner, never inferred from headers.
-    pub deferred_state_root: Option<std::sync::Arc<base_execution_payload_builder::PostStateRootService>>,
+    pub deferred_state_root:
+        Option<std::sync::Arc<base_execution_payload_builder::PostStateRootService>>,
 }
 
 impl NativePayloadServiceBuilder {

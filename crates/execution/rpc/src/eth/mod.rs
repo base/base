@@ -18,8 +18,8 @@ use std::{
     sync::Arc,
 };
 
-use alloy_primitives::U256;
 use alloy_eips::BlockId;
+use alloy_primitives::U256;
 use base_common_chains::BaseUpgrade;
 use base_common_rpc_types::BaseRpcTypes;
 use base_execution_chainspec::BaseChainSpec;
@@ -32,15 +32,17 @@ use reth_node_api::{FullNodeComponents, FullNodeTypes, NodeTypes};
 use reth_node_builder::rpc::{EthApiBuilder, EthApiCtx, RpcNodeCoreFor};
 use reth_rpc::eth::core::EthApiInner;
 use reth_rpc_eth_api::{
-    EthApiTypes, FromEthApiError, FromEvmError, FullEthApiServer, RpcConvert, RpcConverter, RpcNodeCore,
-    RpcNodeCoreExt, RpcTypes,
+    EthApiTypes, FromEthApiError, FromEvmError, FullEthApiServer, RpcConvert, RpcConverter,
+    RpcNodeCore, RpcNodeCoreExt, RpcTypes,
     helpers::{
         EthApiSpec, EthFees, EthState, GetBlockAccessList, LoadFee, LoadPendingBlock, LoadState,
         SpawnBlocking, Trace,
     },
 };
-use reth_rpc_eth_types::{EthApiError, EthApiSettings, EthStateCache, FeeHistoryCache, GasPriceOracle};
-use reth_storage_api::{ProviderHeader, BlockIdReader};
+use reth_rpc_eth_types::{
+    EthApiError, EthApiSettings, EthStateCache, FeeHistoryCache, GasPriceOracle,
+};
+use reth_storage_api::{BlockIdReader, ProviderHeader};
 use reth_tasks::{
     Runtime,
     pool::{BlockingTaskGuard, BlockingTaskPool},
@@ -95,7 +97,9 @@ impl<N: RpcNodeCore, Rpc: RpcConvert> BaseEthApi<N, Rpc> {
 
     /// Disables proof RPC before the newly built API is shared with any server.
     pub fn with_proofs_disabled(mut self, disabled: bool) -> Self {
-        Arc::get_mut(&mut self.inner).expect("newly built API must not be shared").proofs_disabled = disabled;
+        Arc::get_mut(&mut self.inner)
+            .expect("newly built API must not be shared")
+            .proofs_disabled = disabled;
         self
     }
 
@@ -262,11 +266,20 @@ where
     where
         Self: EthApiSpec,
     {
-        if self.inner.proofs_disabled || self.provider().chain_spec().fork(BaseUpgrade::DeferredStateRoot) != reth_chainspec::ForkCondition::Never {
-            return Err(EthApiError::InvalidParams("proof RPC is unsupported with DeferredStateRoot".into()).into());
+        if self.inner.proofs_disabled
+            || self.provider().chain_spec().fork(BaseUpgrade::DeferredStateRoot)
+                != reth_chainspec::ForkCondition::Never
+        {
+            return Err(EthApiError::InvalidParams(
+                "proof RPC is unsupported with DeferredStateRoot".into(),
+            )
+            .into());
         }
         let chain_info = self.chain_info().map_err(Self::Error::from_eth_err)?;
-        let block_number = self.provider().block_number_for_id(block_id).map_err(Self::Error::from_eth_err)?
+        let block_number = self
+            .provider()
+            .block_number_for_id(block_id)
+            .map_err(Self::Error::from_eth_err)?
             .ok_or(EthApiError::HeaderNotFound(block_id))?;
         if chain_info.best_number.saturating_sub(block_number) > self.max_proof_window() {
             return Err(EthApiError::ExceedsMaxProofWindow.into());
@@ -385,7 +398,8 @@ impl<NetworkT> BaseEthApiBuilder<NetworkT> {
 
     /// Disables proof RPC for matched isolated root cohorts.
     pub const fn with_proofs_disabled(mut self, disabled: bool) -> Self {
-        self.proofs_disabled = disabled; self
+        self.proofs_disabled = disabled;
+        self
     }
 
     /// With a [`SequencerClient`].
@@ -445,6 +459,7 @@ where
             sequencer_client,
             U256::from(self.min_suggested_priority_fee),
             base_time,
-        ).with_proofs_disabled(self.proofs_disabled))
+        )
+        .with_proofs_disabled(self.proofs_disabled))
     }
 }

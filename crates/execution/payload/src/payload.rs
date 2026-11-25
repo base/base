@@ -299,7 +299,9 @@ impl<N: NodePrimitives> BaseBuiltPayload<N> {
     /// Selects a supported Engine export, protecting its independent comparison until import.
     /// Arbitrary raw `block()` clones are outside this builder comparison ownership contract.
     pub fn select_candidate(&self) {
-        if let Some(candidate) = &self.candidate { candidate.select(); }
+        if let Some(candidate) = &self.candidate {
+            candidate.select();
+        }
     }
 
     /// Returns the identifier of the payload.
@@ -336,7 +338,9 @@ impl<N: NodePrimitives> BuiltPayload for BaseBuiltPayload<N> {
     }
 
     fn executed_block(&self) -> Option<BuiltPayloadExecutedBlock<N>> {
-        if self.executed_block.is_some() { self.select_candidate(); }
+        if self.executed_block.is_some() {
+            self.select_candidate();
+        }
         self.executed_block.clone()
     }
 
