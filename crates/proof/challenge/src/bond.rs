@@ -143,6 +143,7 @@ impl<C: Clock> BondManager<C> {
 
         ChallengerMetrics::bond_discovery_scans_total("full").increment(1);
         let actions = self.bond_actions(start_index..game_count, verifier_client).await;
+        let claimable_count = actions.len();
         let actions = self.ancestors.with_ancestor_resolves(actions, verifier_client).await;
         let action_count = actions.len();
         let mut finality_metric_records = Vec::new();
@@ -156,9 +157,12 @@ impl<C: Clock> BondManager<C> {
         self.record_finality_metrics(finality_metric_records, verifier_client).await;
         self.last_scan = Some(now);
 
+        if claimable_count > 0 {
+            ChallengerMetrics::bond_discovery_games_found_total()
+                .increment(claimable_count as u64);
+        }
         if action_count > 0 {
-            ChallengerMetrics::bond_discovery_games_found_total().increment(action_count as u64);
-            info!(actions = action_count, "bond discovery complete");
+            info!(games = claimable_count, actions = action_count, "bond discovery complete");
         }
 
         Ok(())
@@ -1360,6 +1364,41 @@ mod tests {
 
         assert!(sent > 0 && sent < depth, "{sent}");
         assert_eq!(errors, 0);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn scan_counts_claimable_games_not_queued_ancestor_resolves() {
+        let (verifier, ancestors) = backlog(2);
+        let (submitter, tx_manager) = bond_submitter(many_receipts(3));
+        let mut mgr = manager(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+
+        metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime must build")
+                .block_on(async {
+                    mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+                });
+        });
+
+        let mut expected = ancestors;
+        expected.push(addr(0));
+        assert_eq!(recorded_targets(&tx_manager), expected);
+        let found = snapshotter.snapshot().into_vec().into_iter().find_map(|(key, _, _, value)| {
+            (key.kind() == MetricKind::Counter
+                && key.key().name() == "base_challenger.bond_discovery_games_found_total")
+                .then_some(value)
+        });
+        assert_eq!(found, Some(DebugValue::Counter(1)));
     }
 
     #[tokio::test]
