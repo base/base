@@ -364,6 +364,13 @@ pub struct RollupArgs {
     /// Immutable consistent pre-fork snapshot manifest with exact store-file digests and provenance.
     #[arg(long = "rollup.deferred-state-root-snapshot")]
     pub deferred_state_root_snapshot: Option<PathBuf>,
+    /// Benchmark-only alternative to a snapshot manifest: trusts an external restore system for
+    /// store byte identity and admits pruned snapshots. Requires a fresh restored copy every run.
+    #[arg(
+        long = "rollup.deferred-state-root-trusted-restore",
+        conflicts_with = "deferred_state_root_snapshot"
+    )]
+    pub deferred_state_root_trusted_restore: bool,
     /// Explicit custom-chain benchmark cohort: ordinary, serial-trusted, serial-reexecution, deferred.
     #[arg(long = "rollup.root-experiment-cohort")]
     pub root_experiment_cohort: Option<base_execution_payload_builder::PostStateRootCohort>,
@@ -570,6 +577,7 @@ impl Default for RollupArgs {
             txpool_ordering: TxpoolOrdering::default(),
             deferred_state_root_disposable: false,
             deferred_state_root_snapshot: None,
+            deferred_state_root_trusted_restore: false,
             root_experiment_cohort: None,
             root_experiment_queue: 6,
             root_experiment_ready: 128,

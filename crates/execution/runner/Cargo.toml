@@ -76,6 +76,7 @@ tracing-subscriber = { workspace = true, optional = true }
 tempfile.workspace = true
 reth-db-common.workspace = true
 base-protocol.workspace = true
+reth-prune-types.workspace = true
 base-common-evm2.workspace = true
 base-common-genesis.workspace = true
 base-consensus-engine.workspace = true

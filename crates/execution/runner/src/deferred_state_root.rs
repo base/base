@@ -81,6 +81,7 @@ impl DeferredStateRootPrepared {
                     .root_experiment_cohort
                     .is_none_or(|cohort| cohort == PostStateRootCohort::Ordinary)
                 && !args.deferred_state_root_disposable
+                && !args.deferred_state_root_trusted_restore
                 && args.deferred_state_root_snapshot.is_none(),
             "root experiments require the admitted launch API before writable database initialization"
         );
@@ -136,6 +137,8 @@ pub struct DeferredStateRootAdmission {
     pub marker: PathBuf,
     /// Verified immutable pre-fork snapshot, or fresh genesis.
     pub snapshot: Option<DeferredStateRootSnapshot>,
+    /// Benchmark restore: an external system guarantees store bytes, and pruning is allowed.
+    pub trusted_restore: bool,
 }
 
 impl DeferredStateRootAdmission {
@@ -307,7 +310,13 @@ impl DeferredStateRootAdmission {
             })
             .transpose()?;
         ensure!(
-            snapshot.is_some() || (!datadir.static_files().exists() && !datadir.rocksdb().exists()),
+            !(args.deferred_state_root_trusted_restore && snapshot.is_some()),
+            "trusted restore and a snapshot manifest are mutually exclusive"
+        );
+        ensure!(
+            snapshot.is_some()
+                || args.deferred_state_root_trusted_restore
+                || (!datadir.static_files().exists() && !datadir.rocksdb().exists()),
             "unmarked existing stores require a verified immutable pre-fork snapshot manifest"
         );
         if let Some(parent) = marker.parent() {
@@ -316,7 +325,7 @@ impl DeferredStateRootAdmission {
         let mut record = fs::OpenOptions::new().write(true).create_new(true).open(&marker)?;
         writeln!(
             record,
-            "chain={} genesis={} activation={:?} cohort={:?} queue={} ready={} timeout_ms={} snapshot={:?}",
+            "chain={} genesis={} activation={:?} cohort={:?} queue={} ready={} timeout_ms={} snapshot={:?} trusted_restore={}",
             config.chain.chain().id(),
             config.chain.genesis_hash(),
             activation,
@@ -324,7 +333,8 @@ impl DeferredStateRootAdmission {
             args.root_experiment_queue,
             args.root_experiment_ready,
             args.root_experiment_timeout_ms,
-            snapshot
+            snapshot,
+            args.deferred_state_root_trusted_restore
         )?;
         record.sync_all()?;
         if let Some(parent) = marker.parent() {
@@ -343,6 +353,7 @@ impl DeferredStateRootAdmission {
             }),
             marker,
             snapshot,
+            trusted_restore: args.deferred_state_root_trusted_restore,
         }))
     }
 
@@ -354,7 +365,7 @@ impl DeferredStateRootAdmission {
         db: reth_db::DatabaseEnv,
         runtime: reth_tasks::Runtime,
     ) -> Result<()> {
-        if self.snapshot.is_none() {
+        if self.snapshot.is_none() && !self.trusted_restore {
             let tx = db.tx()?;
             for table in reth_db::Tables::ALL {
                 // init_db records the executable version even in an otherwise empty database.
@@ -399,7 +410,7 @@ impl DeferredStateRootAdmission {
         );
         let tip = provider.last_block_number()?;
         ensure!(
-            provider.get_prune_checkpoints()?.is_empty(),
+            self.trusted_restore || provider.get_prune_checkpoints()?.is_empty(),
             "experimental snapshots must be unpruned"
         );
         ensure!(
@@ -467,8 +478,13 @@ impl DeferredStateRootAdmission {
                 frontier.is_none_or(|height| height <= tip),
                 "experimental snapshot has static files ahead of its checkpoint"
             );
-            if provider.cached_storage_settings().storage_v2
-                || matches!(segment, StaticFileSegment::Headers | StaticFileSegment::Transactions)
+            // Pruned segments of a trusted restore may legitimately end before the tip.
+            if !self.trusted_restore
+                && (provider.cached_storage_settings().storage_v2
+                    || matches!(
+                        segment,
+                        StaticFileSegment::Headers | StaticFileSegment::Transactions
+                    ))
             {
                 ensure!(
                     frontier.unwrap_or_default() == tip,
@@ -519,6 +535,15 @@ impl DeferredStateRootAdmission {
                 ensure!(
                     root == header.state_root,
                     "pre-fork snapshot actual MPT root must equal its legacy header"
+                );
+            }
+            None if self.trusted_restore => {
+                let header =
+                    header.ok_or_else(|| eyre::eyre!("restored snapshot tip header is missing"))?;
+                ensure!(
+                    LatestStateProviderRef::new(&provider).state_root(Default::default())?
+                        == header.state_root,
+                    "restored snapshot actual MPT root must equal its legacy header"
                 );
             }
             None => {
@@ -615,9 +640,10 @@ mod tests {
     use reth_chainspec::{Chain, ForkCondition};
     use reth_node_core::args::DatadirArgs;
     use reth_provider::{
-        ChainStateBlockWriter, StageCheckpointWriter, StaticFileWriter,
+        ChainStateBlockWriter, PruneCheckpointWriter, StageCheckpointWriter, StaticFileWriter,
         test_utils::create_test_provider_factory_with_node_types,
     };
+    use reth_prune_types::{PruneCheckpoint, PruneMode, PruneSegment};
     use reth_stages_types::StageCheckpoint;
 
     use super::*;
@@ -869,6 +895,7 @@ mod tests {
             service: Arc::new(PostStateRootService { activation: Some(10), ..Default::default() }),
             marker: PathBuf::new(),
             snapshot: None,
+            trusted_restore: false,
         };
         assert!(
             admission.verify_before_recovery(&factory).is_err(),
@@ -922,6 +949,7 @@ mod tests {
             service: Arc::new(PostStateRootService { activation: Some(10), ..Default::default() }),
             marker: PathBuf::new(),
             snapshot: None,
+            trusted_restore: false,
         };
         assert_eq!(
             admission.verify_before_recovery(&factory).unwrap_err().to_string(),
@@ -942,11 +970,47 @@ mod tests {
             service: Arc::new(PostStateRootService { activation: Some(10), ..Default::default() }),
             marker: PathBuf::new(),
             snapshot: None,
+            trusted_restore: false,
         };
         let error = admission.verify_before_recovery(&factory).unwrap_err();
         assert!(
             error.to_string().contains("inconsistent stage checkpoint Execution"),
             "checkpoint uncertainty must reject before any stock healing: {error}"
+        );
+    }
+
+    /// Benchmark restores rely on the restore system for store bytes and may be pruned.
+    #[test]
+    fn trusted_restore_admits_pruned_unmanifested_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(&directory.path().join("run1"));
+        fs::create_dir_all(config.datadir().rocksdb()).unwrap();
+        let trusted = RollupArgs { deferred_state_root_trusted_restore: true, ..args() };
+        let admission =
+            DeferredStateRootAdmission::preflight(&config, &trusted, 0).unwrap().unwrap();
+
+        let factory =
+            create_test_provider_factory_with_node_types::<crate::BaseNode>(Arc::new(chain()));
+        reth_db_common::init::init_genesis(&factory).unwrap();
+        let writer = factory.provider_rw().unwrap();
+        writer
+            .save_prune_checkpoint(
+                PruneSegment::SenderRecovery,
+                PruneCheckpoint {
+                    block_number: Some(0),
+                    tx_number: None,
+                    prune_mode: PruneMode::Full,
+                },
+            )
+            .unwrap();
+        writer.commit().unwrap();
+
+        admission.verify_before_recovery(&factory).unwrap();
+        let strict = DeferredStateRootAdmission { trusted_restore: false, ..admission };
+        assert_eq!(
+            strict.verify_before_recovery(&factory).unwrap_err().to_string(),
+            "experimental snapshots must be unpruned",
+            "pruned snapshots stay refused without the trusted restore acknowledgement"
         );
     }
 }

@@ -227,9 +227,11 @@ pub struct SnapshotBenchmarkArgs {
     pub double_counter_mutator_interval_ms: u64,
     /// Deferred state root experiment cohort for the builder, such as `serial-reexecution` or
     /// `deferred`. Runs builder-only on a disposable chain ID.
-    #[arg(long, requires = "root_experiment_snapshot_manifest")]
+    #[arg(long)]
     pub root_experiment_cohort: Option<PostStateRootCohort>,
     /// Manifest written by `base-bench root-manifest` from the builder datadir's source snapshot.
+    /// Omit it only when a restore system provides a fresh, identical datadir for every run;
+    /// admission then skips store hashing and admits pruned snapshots.
     #[arg(long, requires = "root_experiment_cohort")]
     pub root_experiment_snapshot_manifest: Option<PathBuf>,
 }
@@ -1009,9 +1011,10 @@ impl SnapshotBenchmarkArgs {
         snapshot.prefund =
             Some(DevnetPrefund { address: funder_key.address(), amount: PREFUND_AMOUNT_WEI });
         snapshot.root_experiment =
-            self.root_experiment_cohort.zip(self.root_experiment_snapshot_manifest.clone()).map(
-                |(cohort, snapshot_manifest)| SnapshotRootExperiment { cohort, snapshot_manifest },
-            );
+            self.root_experiment_cohort.map(|cohort| SnapshotRootExperiment {
+                cohort,
+                snapshot_manifest: self.root_experiment_snapshot_manifest.clone(),
+            });
 
         Self::reset_output_dir(&self.output_dir)?;
         let result_path = self.output_dir.join(RESULT_FILE_NAME);

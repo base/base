@@ -220,8 +220,9 @@ pub struct DevnetSnapshotConfig {
 pub struct SnapshotRootExperiment {
     /// Root commitment cohort. `Deferred` activates the fork at the first local descendant.
     pub cohort: PostStateRootCohort,
-    /// Store manifest written from the immutable source snapshot of the builder datadir.
-    pub snapshot_manifest: PathBuf,
+    /// Store manifest written from the immutable source snapshot of the builder datadir. Without
+    /// one, admission trusts the restore system for store bytes and admits pruned snapshots.
+    pub snapshot_manifest: Option<PathBuf>,
 }
 
 impl SnapshotRootExperiment {
@@ -515,8 +516,7 @@ mod tests {
         ] {
             let mut chain = SnapshotChainConfig::default().resolve().unwrap();
             let genesis_hash = chain.chain_spec.genesis_hash();
-            SnapshotRootExperiment { cohort, snapshot_manifest: "manifest.json".into() }
-                .apply(&mut chain, anchor);
+            SnapshotRootExperiment { cohort, snapshot_manifest: None }.apply(&mut chain, anchor);
 
             assert_eq!(
                 chain.chain_spec.validate_deferred_state_root_schedule().unwrap(),

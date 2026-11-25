@@ -167,7 +167,8 @@ impl InProcessBuilder {
             config.root_experiment.as_ref().map_or_else(RollupArgs::default, |experiment| {
                 RollupArgs {
                     deferred_state_root_disposable: true,
-                    deferred_state_root_snapshot: Some(experiment.snapshot_manifest.clone()),
+                    deferred_state_root_snapshot: experiment.snapshot_manifest.clone(),
+                    deferred_state_root_trusted_restore: experiment.snapshot_manifest.is_none(),
                     root_experiment_cohort: Some(experiment.cohort),
                     ..Default::default()
                 }

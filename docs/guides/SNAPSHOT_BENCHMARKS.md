@@ -133,6 +133,12 @@ Every run hashes all builder store files before launch, so startup time grows wi
 size. Each run also writes a `.<datadir-name>.deferred-state-root-run` marker next to the
 datadir. A datadir with a marker can never be reused. Restore a fresh copy instead.
 
+Hosts that restore the datadir from a fixed baseline before every run, such as the bare-metal
+schelk hosts, can omit `--root-experiment-snapshot-manifest`. Admission then trusts the restore
+for store bytes. It skips hashing, admits pruned snapshots, and only requires that the restored
+state root matches the tip header. Nothing checks that the restore actually happened, so use this
+mode only on hosts that guarantee it.
+
 ## Aggregate selected runs into one report
 
 Raw result directories are immutable inputs. Build a compact report index without
