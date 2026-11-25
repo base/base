@@ -696,14 +696,18 @@ impl ChallengerE2e {
                 provider,
                 parent,
                 BondStorage::STATUS_SLOT,
-                BondStorage::with_status(word, GameStatus::DefenderWins),
+                BondStorage::with_resolved_at(
+                    BondStorage::with_status(word, GameStatus::DefenderWins),
+                    due,
+                ),
             )
             .await?;
             ensure!(
-                verifier.status(parent).await? == GameStatus::DefenderWins,
-                "patched the status of game {game}'s parent {parent}, but it does not read as \
-                 DEFENDER_WINS; the AggregateVerifier storage layout has drifted from the bonds \
-                 module"
+                verifier.status(parent).await? == GameStatus::DefenderWins
+                    && verifier.resolved_at(parent).await? == due,
+                "patched the status and resolvedAt of game {game}'s parent {parent}, but it does \
+                 not read as DEFENDER_WINS resolved at {due}; the AggregateVerifier storage layout \
+                 has drifted from the bonds module"
             );
         }
         info!(phase = %Phase::Bonds, game = %game, parent = %parent, "the won game is due");
