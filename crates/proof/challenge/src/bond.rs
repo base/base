@@ -1880,6 +1880,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_reads_direct_parent_recorded_but_not_read_by_an_earlier_capped_walk() {
+        // `addr(0)` sits on a cached chain longer than one capped walk can read, whose oldest
+        // game is not over. `addr(1)`'s direct parent is a resolved ancestor in the middle of that
+        // chain, which the first walk records as stalled without reading it.
+        let depth = 100;
+        let (verifier, ancestors) = backlog(depth);
+        let parent = ancestors[depth / 2];
+        let other = Address::repeat_byte(0xDD);
+        {
+            let mut games = verifier.games.lock().unwrap();
+            games.get_mut(&ancestors[0]).unwrap().game_over = false;
+            games.get_mut(&parent).unwrap().resolved_at = 1;
+            games.insert(addr(1), child_game(parent, game_state(other, claim_addr(), 0, false)));
+        }
+        let (submitter, tx_manager) = bond_submitter(many_receipts(100));
+        let mut mgr = manager_with_games(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+            vec![factory_game(0, 0), factory_game(1, 0)],
+        );
+        mgr.ancestors.record_parent_link(addr(0), ancestors[depth - 1]);
+        mgr.ancestors.record_parent_link(addr(1), parent);
+        mgr.ancestors.record_parent_link(ancestors[0], registry_addr());
+        for pair in ancestors.windows(2) {
+            mgr.ancestors.record_parent_link(pair[1], pair[0]);
+        }
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        let targets = recorded_targets(&tx_manager);
+        assert!(targets.contains(&addr(1)), "{targets:?}");
+        // Only the second walk reads the parent's resolution.
+        let parent_reads = verifier
+            .resolution_reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|read| **read == parent)
+            .count();
+        assert_eq!(parent_reads, 1);
+    }
+
+    #[tokio::test]
     async fn scan_reserves_ancestor_reads_for_later_chains() {
         // `addr(0)` tops a long unowned chain whose oldest game is not over; `addr(1)` tops a
         // short ready chain that needs uncached reads.

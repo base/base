@@ -45,7 +45,7 @@ pub struct AncestorScan {
     visited: HashMap<Address, ChainState>,
     /// Ancestors read as not game-over in this scan.
     stalled: HashSet<Address>,
-    /// Ancestors read as unresolved in this scan.
+    /// Games read as unresolved in this scan, starting with the owned games discovery read.
     unresolved: HashSet<Address>,
     /// Unresolved games the challenger owns, which the scan resolves as owned games wherever it
     /// queues them, whether as a candidate or as an ancestor.
@@ -285,9 +285,10 @@ impl AncestorResolver {
             walk_reads_left: Self::MAX_ANCESTOR_READS_PER_SCAN,
             read_denied: false,
             visited: HashMap::new(),
+            // Discovery read the owned games as unresolved in this scan.
+            unresolved: owned.clone(),
             owned,
             stalled: HashSet::new(),
-            unresolved: HashSet::new(),
             resolves: Vec::new(),
             fallbacks: Vec::new(),
             fallback_set: HashSet::new(),
@@ -383,7 +384,10 @@ impl AncestorResolver {
 
     /// Follows parent links from `game_address` toward the root and returns the ancestors passed,
     /// oldest first, and the chain state of the game the walk stopped at: the root or a resolved
-    /// game (ready), or a game handled earlier in this scan. A walk that cannot continue because
+    /// game (ready), or a game handled earlier in this scan. A handled game that is neither ready
+    /// nor deferred and whose resolution this scan has not read, such as one an earlier capped
+    /// walk recorded without reading, costs a read of its resolution, and is ready when that
+    /// read finds it resolved. A walk that cannot continue because
     /// a read failed or the read budget ran out is waiting: its chain state is unknown, so the
     /// chain gets no resolve this scan. Failed reads are counted in
     /// `bond_evaluation_errors_total{error_type="ancestor_read"}`; an exhausted budget is not.
@@ -411,12 +415,21 @@ impl AncestorResolver {
             {
                 break ChainState::Ready;
             }
-            if let Some(handled) = scan.visited.get(&parent) {
+            if let Some(handled) = scan.visited.get(&parent).copied() {
+                // A capped walk records ancestors whose resolution it never read. A resolved
+                // one makes this chain ready whatever lies below it.
+                if !matches!(handled, ChainState::Ready | ChainState::Deferred)
+                    && !scan.unresolved.contains(&parent)
+                    && self.is_resolved(parent, scan, verifier_client).await == Some(true)
+                {
+                    scan.visited.insert(parent, ChainState::Ready);
+                    break ChainState::Ready;
+                }
                 // The game directly below a stalled game is the one that can resolve.
                 break if scan.stalled.contains(&parent) {
                     ChainState::Stalled(game)
                 } else {
-                    *handled
+                    handled
                 };
             }
             // An expired cached resolution may have been undone by an L1 reorg; read it again.
