@@ -80,7 +80,10 @@ pub enum TrieNode {
         /// The node decoded from the commitment's preimage, once opened. It must only be read:
         /// [`TrieNode::insert`] and [`TrieNode::delete`] replace the blinded node with it before
         /// modifying it, so `commitment` always commits to this node.
-        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        ///
+        /// This is a cache that is not part of the serialized form, so a deserialized node is
+        /// unopened.
+        #[cfg_attr(feature = "serde", serde(skip))]
         opened: Option<Box<Self>>,
     },
     /// A leaf node is a 2-item node with the encoding `rlp([encoded_path, value])`
@@ -131,41 +134,45 @@ impl TrieNode {
         }
     }
 
-    /// Opens the [`TrieNode`] if it is a [`TrieNode::Blinded`] node that has not been opened yet.
+    /// Replaces the [`TrieNode`] with its decoded node if it is a [`TrieNode::Blinded`] node,
+    /// dropping the commitment. The node is fetched unless it has already been opened.
+    pub fn unblind<F: TrieProvider>(&mut self, fetcher: &F) -> TrieNodeResult<()> {
+        if let Self::Blinded { commitment, opened } = self {
+            *self = match opened.take() {
+                Some(node) => *node,
+                None => Self::fetch_blinded(*commitment, fetcher)?,
+            };
+        }
+        Ok(())
+    }
+
+    /// Opens the [`TrieNode`] if it is a [`TrieNode::Blinded`] node that has not been opened yet,
+    /// keeping its commitment.
     ///
     /// A fetched node that is encoded in at least 32 bytes is kept in `opened`, next to its
     /// commitment. Any other fetched node replaces `self`, as its parent would not refer to it
     /// by hash.
-    pub fn unblind<F: TrieProvider>(&mut self, fetcher: &F) -> TrieNodeResult<()> {
+    fn open_blinded<F: TrieProvider>(&mut self, fetcher: &F) -> TrieNodeResult<()> {
         if let Self::Blinded { commitment, opened: opened @ None } = self {
-            if *commitment == EMPTY_ROOT_HASH {
-                // If the commitment is the empty root hash, the node is empty, and we don't need to
-                // reach out to the fetcher.
-                *self = Self::Empty;
+            let node = Self::fetch_blinded(*commitment, fetcher)?;
+            if matches!(node, Self::Leaf { .. } | Self::Extension { .. } | Self::Branch { .. })
+                && node.length() >= B256::ZERO.len()
+            {
+                *opened = Some(Box::new(node));
             } else {
-                let node = fetcher
-                    .trie_node_by_hash(*commitment)
-                    .map_err(|e| TrieNodeError::Provider(e.to_string()))?;
-                if matches!(node, Self::Leaf { .. } | Self::Extension { .. } | Self::Branch { .. })
-                    && node.length() >= B256::ZERO.len()
-                {
-                    *opened = Some(Box::new(node));
-                } else {
-                    *self = node;
-                }
+                *self = node;
             }
         }
         Ok(())
     }
 
-    /// Opens `self` if it is blinded and replaces it with its decoded node, dropping the
-    /// commitment. Called before `self` is modified.
-    fn reveal<F: TrieProvider>(&mut self, fetcher: &F) -> TrieNodeResult<()> {
-        self.unblind(fetcher)?;
-        if let Self::Blinded { opened: Some(node), .. } = self {
-            *self = mem::replace(node.as_mut(), Self::Empty);
+    /// Fetches the node that `commitment` commits to. The empty root hash commits to an empty
+    /// node, which is not fetched.
+    fn fetch_blinded<F: TrieProvider>(commitment: B256, fetcher: &F) -> TrieNodeResult<Self> {
+        if commitment == EMPTY_ROOT_HASH {
+            return Ok(Self::Empty);
         }
-        Ok(())
+        fetcher.trie_node_by_hash(commitment).map_err(|e| TrieNodeError::Provider(e.to_string()))
     }
 
     /// Walks down the trie to a leaf value with the given key, if it exists. Preimages for blinded
@@ -198,7 +205,6 @@ impl TrieNode {
             Self::Extension { prefix, node } => {
                 if path.slice(..prefix.len()) == *prefix {
                     // Follow extension branch
-                    node.unblind(fetcher)?;
                     node.open(&path.slice(prefix.len()..), fetcher)
                 } else {
                     Ok(None)
@@ -206,7 +212,7 @@ impl TrieNode {
             }
             Self::Blinded { opened: Some(node), .. } => node.open(path, fetcher),
             Self::Blinded { opened: None, .. } => {
-                self.unblind(fetcher)?;
+                self.open_blinded(fetcher)?;
                 self.open(path, fetcher)
             }
             Self::Empty => Ok(None),
@@ -330,7 +336,7 @@ impl TrieNode {
             Self::Blinded { .. } => {
                 // If a blinded node is approached, reveal the node and continue the insertion
                 // recursion.
-                self.reveal(fetcher)?;
+                self.unblind(fetcher)?;
                 self.insert(path, value, fetcher)
             }
         }
@@ -378,7 +384,7 @@ impl TrieNode {
                 self.collapse_if_possible(fetcher)
             }
             Self::Blinded { .. } => {
-                self.reveal(fetcher)?;
+                self.unblind(fetcher)?;
                 self.delete(path, fetcher)
             }
         }
@@ -451,8 +457,22 @@ impl TrieNode {
                             };
                         }
                         Self::Blinded { .. } => {
-                            non_empty_node.reveal(fetcher)?;
-                            self.collapse_if_possible(fetcher)?;
+                            non_empty_node.open_blinded(fetcher)?;
+                            if matches!(
+                                non_empty_node,
+                                Self::Blinded { opened: Some(node), .. }
+                                    if matches!(node.as_ref(), Self::Branch { .. })
+                            ) {
+                                // The branch is unchanged, so it moves under the new extension
+                                // with its commitment.
+                                *self = Self::Extension {
+                                    prefix: Nibbles::from_nibbles_unchecked([*index as u8]),
+                                    node: Box::new(mem::replace(non_empty_node, Self::Empty)),
+                                };
+                            } else {
+                                non_empty_node.unblind(fetcher)?;
+                                self.collapse_if_possible(fetcher)?;
+                            }
                         }
                         _ => {}
                     };
@@ -1133,6 +1153,83 @@ mod tests {
 
             assert_ne!(update_only.blind(), label(root));
             assert_eq!(read_then_update.blind(), update_only.blind());
+        }
+    }
+
+    #[test]
+    fn test_unblind_replaces_blinded_node_with_decoded_node() {
+        let keys = [key(&[0x11]), key(&[0x12]), key(&[0x90])];
+        let entries = keys.iter().map(|k| (*k, long_value(k[0]))).collect();
+        let (root, preimages) = trie_with_preimages(&entries);
+        let decoded_root = TrieNode::decode(&mut preimages[&root].as_ref()).unwrap();
+        let fetcher = TrieNodeProvider::new(preimages);
+
+        let mut unopened = TrieNode::new_blinded(root);
+        unopened.unblind(&fetcher).unwrap();
+        assert_eq!(unopened, decoded_root);
+
+        let mut read = TrieNode::new_blinded(root);
+        read.open(&Nibbles::unpack(keys[0]), &fetcher).unwrap();
+        read.unblind(&fetcher).unwrap();
+        assert!(matches!(read, TrieNode::Branch { .. }), "unblinded node: {read:?}");
+        assert_eq!(read.blind(), root);
+    }
+
+    #[test]
+    fn test_seal_after_deleting_sibling_reuses_surviving_branch_commitment() {
+        // The root branch has a branch child at nibble 1 and a leaf child at nibble 9. Deleting
+        // the leaf moves the unchanged branch under a new extension.
+        let (survivors, deleted) = ([key(&[0x11]), key(&[0x12])], key(&[0x90]));
+        let entries = survivors.iter().chain([&deleted]).map(|k| (*k, long_value(k[0]))).collect();
+        let (root, preimages) = trie_with_preimages(&entries);
+        let fetcher = TrieNodeProvider::new(labelled_preimages(&preimages));
+        let TrieNode::Branch { stack } = fetcher.trie_node_by_hash(label(root)).unwrap() else {
+            panic!("root is not a branch");
+        };
+        let TrieNode::Blinded { commitment: branch_label, .. } = stack[1] else {
+            panic!("nibble 1 is not blinded");
+        };
+        let expected = TrieNode::Extension {
+            prefix: Nibbles::from_nibbles_unchecked([1]),
+            node: Box::new(TrieNode::new_blinded(branch_label)),
+        }
+        .blind();
+
+        for read_first in [false, true] {
+            let mut trie = TrieNode::new_blinded(label(root));
+            if read_first {
+                trie.open(&Nibbles::unpack(survivors[0]), &fetcher).unwrap();
+            }
+            trie.delete(&Nibbles::unpack(deleted), &fetcher).unwrap();
+
+            assert_eq!(trie.blind(), expected, "read first: {read_first}");
+            for k in survivors {
+                assert_eq!(
+                    trie.open(&Nibbles::unpack(k), &fetcher).unwrap().cloned(),
+                    Some(long_value(k[0]))
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn test_blinded_node_bincode_round_trip_drops_opened_node() {
+        let keys = [key(&[0x11]), key(&[0x12]), key(&[0x90])];
+        let entries = keys.iter().map(|k| (*k, long_value(k[0]))).collect();
+        let (root, preimages) = trie_with_preimages(&entries);
+        let fetcher = TrieNodeProvider::new(preimages);
+        let mut opened = TrieNode::new_blinded(root);
+        opened.open(&Nibbles::unpack(keys[0]), &fetcher).unwrap();
+        assert!(matches!(opened, TrieNode::Blinded { opened: Some(_), .. }));
+
+        let config = bincode::config::standard();
+        for node in [TrieNode::new_blinded(root), opened] {
+            let encoded = bincode::serde::encode_to_vec(&node, config).unwrap();
+            let (decoded, read): (TrieNode, usize) =
+                bincode::serde::decode_from_slice(&encoded, config).unwrap();
+            assert_eq!(read, encoded.len());
+            assert_eq!(decoded, TrieNode::new_blinded(root));
         }
     }
 

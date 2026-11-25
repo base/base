@@ -5297,6 +5297,7 @@ dependencies = [
  "alloy-transport-http",
  "alloy-trie",
  "base-common-rpc-types-engine",
+ "bincode 2.0.1",
  "criterion",
  "proptest",
  "rand 0.9.5",
