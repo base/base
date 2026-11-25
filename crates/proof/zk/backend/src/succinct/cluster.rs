@@ -9,6 +9,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use alloy_primitives::{hex, keccak256};
 use async_trait::async_trait;
 use base_proof_zk_host::{ZkProver, ZkProverError, ZkSessionState};
 use base_prover_service_protocol::{
@@ -170,6 +171,9 @@ impl ClusterZkProver {
     /// Maximum number of deterministic cluster proof ids to try for one request.
     pub const MAX_SUBMIT_ATTEMPTS: u64 = 8;
 
+    /// Number of input-hash bytes kept in each cluster proof id.
+    pub const PROOF_ID_FINGERPRINT_BYTES: usize = 16;
+
     /// Create a cluster prover with a witness provider and cluster config.
     pub const fn new(provider: OpSuccinctWitnessProvider, config: ClusterZkProverConfig) -> Self {
         Self { provider, config }
@@ -319,9 +323,16 @@ impl ClusterZkProver {
         )))
     }
 
-    /// Build the cluster proof id for a prover-service session attempt.
-    pub fn proof_id_for_attempt(request_session_id: &str, attempt: u64) -> String {
-        let base_proof_id = format!("prover_service_{request_session_id}");
+    /// Build the cluster range proof id for a prover-service session attempt.
+    ///
+    /// `fingerprint` comes from [`Self::range_proof_fingerprint`], so a session id reused with
+    /// different inputs gets its own ids and attempt counter.
+    pub fn proof_id_for_attempt(
+        request_session_id: &str,
+        fingerprint: &str,
+        attempt: u64,
+    ) -> String {
+        let base_proof_id = format!("prover_service_{request_session_id}_{fingerprint}");
         if attempt == 0 {
             return base_proof_id;
         }
@@ -329,14 +340,81 @@ impl ClusterZkProver {
         format!("{base_proof_id}_retry_{attempt}")
     }
 
-    /// Build the deterministic cluster aggregation proof id for a prover-service session attempt.
-    pub fn aggregation_proof_id_for_attempt(request_session_id: &str, attempt: u64) -> String {
-        let base_proof_id = format!("prover_service_{request_session_id}_aggregation");
+    /// Build the cluster aggregation proof id for a prover-service session attempt.
+    ///
+    /// `fingerprint` comes from [`Self::aggregation_proof_fingerprint`].
+    pub fn aggregation_proof_id_for_attempt(
+        request_session_id: &str,
+        fingerprint: &str,
+        attempt: u64,
+    ) -> String {
+        let base_proof_id =
+            format!("prover_service_{request_session_id}_aggregation_{fingerprint}");
         if attempt == 0 {
             return base_proof_id;
         }
 
         format!("{base_proof_id}_retry_{attempt}")
+    }
+
+    /// Fingerprint of every input that determines a range proof: the block range, the
+    /// intermediate block interval, the sequence window, the L1 head, the schedule block, and the
+    /// range program verifying key. Cycle and gas limits only bound execution, so they are left
+    /// out; the VM and backend selectors are fixed for this backend.
+    pub fn range_proof_fingerprint(request: &ZkProofRequest, range_vk: [u8; 32]) -> String {
+        let mut preimage = b"range".to_vec();
+        Self::encode_range_inputs(&mut preimage, request);
+        preimage.extend_from_slice(&range_vk);
+        Self::fingerprint(&preimage)
+    }
+
+    /// Fingerprint of every input that determines an aggregation proof: the aggregated range
+    /// proof, the range request inputs, the prover address, the range program verifying key, and
+    /// the aggregation program. The aggregation L1 head is derived from the range proof.
+    pub fn aggregation_proof_fingerprint(
+        request: &SnarkPlonkProofRequest,
+        range_session: &ClusterSessionId,
+        range_vk: [u8; 32],
+    ) -> String {
+        let mut preimage = b"aggregation".to_vec();
+        Self::encode_range_inputs(&mut preimage, &request.proof);
+        preimage.extend_from_slice(request.prover_address.as_slice());
+        preimage.extend_from_slice(&range_vk);
+        preimage.extend_from_slice(keccak256(base_proof_succinct_elfs::AGGREGATION_ELF).as_slice());
+        for field in [&range_session.proof_id, &range_session.proof_output_id] {
+            preimage.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            preimage.extend_from_slice(field.as_bytes());
+        }
+        Self::fingerprint(&preimage)
+    }
+
+    /// Append the range request inputs to a fingerprint preimage with an unambiguous encoding.
+    pub fn encode_range_inputs(preimage: &mut Vec<u8>, request: &ZkProofRequest) {
+        preimage.extend_from_slice(&request.start_block_number.to_be_bytes());
+        preimage.extend_from_slice(&request.number_of_blocks_to_prove.to_be_bytes());
+        preimage.extend_from_slice(&request.intermediate_block_interval.get().to_be_bytes());
+        for value in [request.sequence_window, request.schedule_l2_block_number] {
+            match value {
+                Some(value) => {
+                    preimage.push(1);
+                    preimage.extend_from_slice(&value.to_be_bytes());
+                }
+                None => preimage.push(0),
+            }
+        }
+        match request.l1_head {
+            Some(l1_head) => {
+                preimage.push(1);
+                preimage.extend_from_slice(l1_head.as_slice());
+            }
+            None => preimage.push(0),
+        }
+    }
+
+    /// Hex encoding of the first [`Self::PROOF_ID_FINGERPRINT_BYTES`] bytes of the preimage's
+    /// keccak256 hash.
+    pub fn fingerprint(preimage: &[u8]) -> String {
+        hex::encode(&keccak256(preimage)[..Self::PROOF_ID_FINGERPRINT_BYTES])
     }
 
     /// Build a detailed failure reason from a cluster proof request proto.
@@ -525,10 +603,10 @@ impl ClusterZkProver {
         &self,
         request_session_id: &str,
         stage: &str,
-        id_for_attempt: impl Fn(&str, u64) -> String,
+        id_for_attempt: impl Fn(u64) -> String,
     ) -> Result<(String, Option<String>), ZkProverError> {
         for attempt in 0..Self::MAX_SUBMIT_ATTEMPTS {
-            let candidate = id_for_attempt(request_session_id, attempt);
+            let candidate = id_for_attempt(attempt);
             let Some(existing) = self.get_cluster_request_once(&candidate).await? else {
                 return Ok((candidate, None));
             };
@@ -590,8 +668,12 @@ impl ClusterZkProver {
         request: &ZkProofRequest,
         request_session_id: &str,
     ) -> Result<String, ZkProverError> {
+        let fingerprint =
+            Self::range_proof_fingerprint(request, self.config.range_vk.bytes32_raw());
         let (proof_id, existing_backend_session_id) = self
-            .find_available_proof_id(request_session_id, "range", Self::proof_id_for_attempt)
+            .find_available_proof_id(request_session_id, "range", |attempt| {
+                Self::proof_id_for_attempt(request_session_id, &fingerprint, attempt)
+            })
             .await?;
         if let Some(backend_session_id) = existing_backend_session_id {
             return Ok(backend_session_id);
@@ -757,18 +839,21 @@ impl ClusterZkProver {
         request_session_id: &str,
         range_backend_session_id: &str,
     ) -> Result<String, ZkProverError> {
+        let range_session = ClusterSessionId::parse(range_backend_session_id)?;
+        let fingerprint = Self::aggregation_proof_fingerprint(
+            request,
+            &range_session,
+            self.config.range_vk.bytes32_raw(),
+        );
         let (proof_id, existing_backend_session_id) = self
-            .find_available_proof_id(
-                request_session_id,
-                "aggregation",
-                Self::aggregation_proof_id_for_attempt,
-            )
+            .find_available_proof_id(request_session_id, "aggregation", |attempt| {
+                Self::aggregation_proof_id_for_attempt(request_session_id, &fingerprint, attempt)
+            })
             .await?;
         if let Some(backend_session_id) = existing_backend_session_id {
             return Ok(backend_session_id);
         }
 
-        let range_session = ClusterSessionId::parse(range_backend_session_id)?;
         let range_proof = self.download_cluster_proof(&range_session).await?;
         let stdin = self
             .provider
@@ -815,9 +900,9 @@ impl ClusterZkProver {
 
 #[async_trait]
 impl ZkProver for ClusterZkProver {
-    /// Submit the initial range (STARK) proof for a request. The range proof-id namespace is keyed
-    /// on `request_session_id`, which the orchestrator maps to exactly one request kind; aggregation
-    /// runs later under a distinct `_aggregation` proof id (see `aggregation_proof_id_for_attempt`).
+    /// Submit the initial range (STARK) proof for a request. Range proof ids are keyed on
+    /// `request_session_id` plus a fingerprint of the request inputs; aggregation runs later
+    /// under a distinct `_aggregation` proof id (see `aggregation_proof_id_for_attempt`).
     async fn submit(
         &self,
         request: &ZkProofRequest,
@@ -929,23 +1014,173 @@ impl ZkProver for ClusterZkProver {
 
 #[cfg(test)]
 mod tests {
-    use super::ClusterZkProver;
+    use std::num::NonZeroU64;
+
+    use alloy_primitives::{Address, B256};
+    use base_prover_service_protocol::{SnarkPlonkProofRequest, ZkBackend, ZkProofRequest, ZkVm};
+
+    use super::{ClusterSessionId, ClusterZkProver};
+
+    const RANGE_VK: [u8; 32] = [7; 32];
+
+    fn range_request() -> ZkProofRequest {
+        ZkProofRequest {
+            start_block_number: 100,
+            number_of_blocks_to_prove: 20,
+            sequence_window: None,
+            l1_head: Some(B256::repeat_byte(1)),
+            schedule_l2_block_number: Some(90),
+            intermediate_block_interval: NonZeroU64::new(5).unwrap(),
+            zk_vm: ZkVm::Sp1,
+            zk_backend: ZkBackend::Cluster,
+        }
+    }
+
+    fn aggregation_request() -> SnarkPlonkProofRequest {
+        SnarkPlonkProofRequest { proof: range_request(), prover_address: Address::repeat_byte(2) }
+    }
+
+    fn range_session() -> ClusterSessionId {
+        ClusterSessionId { proof_id: "range-1".to_owned(), proof_output_id: "output-1".to_owned() }
+    }
+
+    fn range_ids(request: &ZkProofRequest, range_vk: [u8; 32]) -> Vec<String> {
+        let fingerprint = ClusterZkProver::range_proof_fingerprint(request, range_vk);
+        (0..ClusterZkProver::MAX_SUBMIT_ATTEMPTS)
+            .map(|attempt| {
+                ClusterZkProver::proof_id_for_attempt("session-1", &fingerprint, attempt)
+            })
+            .collect()
+    }
+
+    fn aggregation_ids(
+        request: &SnarkPlonkProofRequest,
+        range_session: &ClusterSessionId,
+        range_vk: [u8; 32],
+    ) -> Vec<String> {
+        let fingerprint =
+            ClusterZkProver::aggregation_proof_fingerprint(request, range_session, range_vk);
+        (0..ClusterZkProver::MAX_SUBMIT_ATTEMPTS)
+            .map(|attempt| {
+                ClusterZkProver::aggregation_proof_id_for_attempt(
+                    "session-1",
+                    &fingerprint,
+                    attempt,
+                )
+            })
+            .collect()
+    }
+
+    fn assert_disjoint(left: &[String], right: &[String], case: &str) {
+        assert!(left.iter().all(|id| !right.contains(id)), "{case}: proof ids overlap");
+    }
 
     #[test]
     fn proof_id_for_attempt_uses_retry_suffix_after_first_attempt() {
-        let first = ClusterZkProver::proof_id_for_attempt("session-1", 0);
-        let retry = ClusterZkProver::proof_id_for_attempt("session-1", 2);
+        let first = ClusterZkProver::proof_id_for_attempt("session-1", "abcd", 0);
+        let retry = ClusterZkProver::proof_id_for_attempt("session-1", "abcd", 2);
 
-        assert_eq!(first, "prover_service_session-1");
-        assert_eq!(retry, "prover_service_session-1_retry_2");
+        assert_eq!(first, "prover_service_session-1_abcd");
+        assert_eq!(retry, "prover_service_session-1_abcd_retry_2");
     }
 
     #[test]
     fn aggregation_proof_id_for_attempt_uses_stage_suffix() {
-        let first = ClusterZkProver::aggregation_proof_id_for_attempt("session-1", 0);
-        let retry = ClusterZkProver::aggregation_proof_id_for_attempt("session-1", 2);
+        let first = ClusterZkProver::aggregation_proof_id_for_attempt("session-1", "abcd", 0);
+        let retry = ClusterZkProver::aggregation_proof_id_for_attempt("session-1", "abcd", 2);
 
-        assert_eq!(first, "prover_service_session-1_aggregation");
-        assert_eq!(retry, "prover_service_session-1_aggregation_retry_2");
+        assert_eq!(first, "prover_service_session-1_aggregation_abcd");
+        assert_eq!(retry, "prover_service_session-1_aggregation_abcd_retry_2");
+    }
+
+    #[test]
+    fn range_proof_ids_bind_the_l1_head() {
+        let other = ZkProofRequest { l1_head: Some(B256::repeat_byte(9)), ..range_request() };
+
+        assert_disjoint(
+            &range_ids(&range_request(), RANGE_VK),
+            &range_ids(&other, RANGE_VK),
+            "l1_head",
+        );
+    }
+
+    #[test]
+    fn range_proof_ids_bind_every_proof_input() {
+        let base = range_ids(&range_request(), RANGE_VK);
+        let cases = [
+            ("start block", ZkProofRequest { start_block_number: 105, ..range_request() }),
+            ("block count", ZkProofRequest { number_of_blocks_to_prove: 25, ..range_request() }),
+            (
+                "block interval",
+                ZkProofRequest {
+                    intermediate_block_interval: NonZeroU64::new(10).unwrap(),
+                    ..range_request()
+                },
+            ),
+            ("sequence window", ZkProofRequest { sequence_window: Some(50), ..range_request() }),
+            ("missing l1_head", ZkProofRequest { l1_head: None, ..range_request() }),
+            (
+                "schedule block",
+                ZkProofRequest { schedule_l2_block_number: Some(91), ..range_request() },
+            ),
+        ];
+        for (case, request) in cases {
+            assert_disjoint(&base, &range_ids(&request, RANGE_VK), case);
+        }
+        assert_disjoint(&base, &range_ids(&range_request(), [8; 32]), "range vk");
+    }
+
+    #[test]
+    fn aggregation_proof_ids_bind_every_proof_input() {
+        let base = aggregation_ids(&aggregation_request(), &range_session(), RANGE_VK);
+        let other_prover = SnarkPlonkProofRequest {
+            prover_address: Address::repeat_byte(3),
+            ..aggregation_request()
+        };
+        let other_l1_head = SnarkPlonkProofRequest {
+            proof: ZkProofRequest { l1_head: Some(B256::repeat_byte(9)), ..range_request() },
+            ..aggregation_request()
+        };
+        let other_range_proof =
+            ClusterSessionId { proof_output_id: "output-2".to_owned(), ..range_session() };
+
+        assert_disjoint(
+            &base,
+            &aggregation_ids(&other_prover, &range_session(), RANGE_VK),
+            "prover address",
+        );
+        assert_disjoint(
+            &base,
+            &aggregation_ids(&other_l1_head, &range_session(), RANGE_VK),
+            "l1_head",
+        );
+        assert_disjoint(
+            &base,
+            &aggregation_ids(&aggregation_request(), &other_range_proof, RANGE_VK),
+            "range proof",
+        );
+        assert_disjoint(
+            &base,
+            &aggregation_ids(&aggregation_request(), &range_session(), [8; 32]),
+            "range vk",
+        );
+    }
+
+    #[test]
+    fn proof_ids_are_stable_for_identical_inputs() {
+        assert_eq!(range_ids(&range_request(), RANGE_VK), range_ids(&range_request(), RANGE_VK));
+        assert_eq!(
+            aggregation_ids(&aggregation_request(), &range_session(), RANGE_VK),
+            aggregation_ids(&aggregation_request(), &range_session(), RANGE_VK),
+        );
+    }
+
+    #[test]
+    fn range_and_aggregation_proof_ids_do_not_overlap() {
+        assert_disjoint(
+            &range_ids(&range_request(), RANGE_VK),
+            &aggregation_ids(&aggregation_request(), &range_session(), RANGE_VK),
+            "stage",
+        );
     }
 }
