@@ -91,7 +91,7 @@ base_metrics::define_metrics! {
     invalid_dual_proposal_detected_total: counter,
 
     #[describe("Total number of resolve transaction outcomes")]
-    #[label(name = "status", default = ["success", "reverted", "error", "already_resolved"])]
+    #[label(name = "status", default = ["success", "reverted", "error", "already_resolved", "fallback_rejected"])]
     resolve_tx_outcome_total: counter,
 
     #[describe("Total number of claimCredit transactions submitted")]
@@ -153,6 +153,10 @@ impl ChallengerMetrics {
     /// Label value when a resolve was skipped because the game was already
     /// resolved onchain (e.g. by another actor).
     pub const STATUS_ALREADY_RESOLVED: &str = "already_resolved";
+
+    /// Label value when a speculative fallback resolve was not accepted. It is expected while the
+    /// stalled ancestor of the game is neither blacklisted nor retired.
+    pub const STATUS_FALLBACK_REJECTED: &str = "fallback_rejected";
 
     /// Label value when an anchor update was skipped (game not eligible).
     pub const STATUS_SKIPPED: &str = "skipped";

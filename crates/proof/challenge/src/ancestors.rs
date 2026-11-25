@@ -92,12 +92,20 @@ impl AncestorScan {
 
     /// Returns the resolve action for `game`: [`BondAction::Resolve`] for an owned game and
     /// [`BondAction::ResolveAncestor`] for any other.
+    ///
+    /// A fallback target is sent as [`Self::fallback_action`] instead.
     pub fn resolve_action(&self, game: Address) -> BondAction {
         if self.owned.contains(&game) {
             BondAction::Resolve(game)
         } else {
             BondAction::ResolveAncestor(game)
         }
+    }
+
+    /// Returns the [`BondAction::FallbackResolve`] for `game`, the game directly below a stalled
+    /// ancestor.
+    pub fn fallback_action(&self, game: Address) -> BondAction {
+        BondAction::FallbackResolve { game_address: game, owned: self.owned.contains(&game) }
     }
 }
 
@@ -238,8 +246,10 @@ impl AncestorResolver {
     ///
     /// Past a stalled ancestor the walk keeps reading the `resolvedAt` of newer ancestors: a
     /// resolved one clears the stall, and queuing continues from it. A chain that stays stalled
-    /// gets one fallback resolve for the game directly below its stalled ancestor, which
-    /// succeeds when that ancestor is blacklisted or retired and otherwise fails gas estimation.
+    /// gets one fallback resolve ([`BondAction::FallbackResolve`]) for the game directly below its
+    /// stalled ancestor, which succeeds when that ancestor is blacklisted or retired and otherwise
+    /// fails gas estimation. A failed fallback is counted in
+    /// `resolve_tx_outcome_total{status="fallback_rejected"}` and logged at debug level.
     /// The stall is kept when the read budget runs out or a read fails later in the walk. The
     /// resolution of the owned game's direct parent is always read when a budget ran out before
     /// the walk reached it, because a resolved parent makes the chain ready whatever lies
@@ -296,7 +306,7 @@ impl AncestorResolver {
 
         let mut ordered = std::mem::take(&mut scan.resolves);
         ordered.extend(
-            self.admit_fallbacks(&scan.fallbacks).map(|target| scan.resolve_action(target)),
+            self.admit_fallbacks(&scan.fallbacks).map(|target| scan.fallback_action(target)),
         );
         ordered.extend(others);
         ordered
