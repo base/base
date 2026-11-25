@@ -42,10 +42,14 @@ impl BootNode {
     /// Parses a [`NodeRecord`] and serializes according to CL format. Note: [`discv5`] is
     /// originally a CL library hence needs this format to add the node.
     pub fn from_unsigned(node_record: NodeRecord) -> Result<Self, PeerIdConversionError> {
+        let p2p_id = discv5::libp2p_identity::PeerId::from_bytes(
+            &PeerUtils::local_id_to_p2p_id(node_record.id)?.to_bytes(),
+        )
+        .expect("libp2p peer id bytes are valid");
         let multi_address = Multiaddr::from(node_record.address)
             .with(Protocol::Udp(node_record.udp_port))
             .with(Protocol::Tcp(node_record.tcp_port))
-            .with(Protocol::P2p(PeerUtils::local_id_to_p2p_id(node_record.id)?));
+            .with(Protocol::P2p(p2p_id));
         Ok(Self::Enode(multi_address))
     }
 
@@ -53,7 +57,8 @@ impl BootNode {
     pub fn to_multiaddr(&self) -> Option<Multiaddr> {
         match self {
             Self::Enode(addr) => Some(addr.clone()),
-            Self::Enr(enr) => PeerUtils::enr_to_multiaddr(enr),
+            Self::Enr(enr) => PeerUtils::enr_to_multiaddr(enr)
+                .and_then(|addr| Multiaddr::from_str(&addr.to_string()).ok()),
         }
     }
 
@@ -96,7 +101,10 @@ mod tests {
             .to_string();
 
         let peer_id = crate::PeerId::from_str(&peer_id).unwrap();
-        let p2p_peer_id = PeerUtils::local_id_to_p2p_id(peer_id).unwrap();
+        let p2p_peer_id = discv5::libp2p_identity::PeerId::from_bytes(
+            &PeerUtils::local_id_to_p2p_id(peer_id).unwrap().to_bytes(),
+        )
+        .unwrap();
 
         let expected_multiaddr = Multiaddr::empty()
             .with(Protocol::Ip4(Ipv4Addr::new(34, 65, 205, 244)))

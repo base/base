@@ -38,7 +38,6 @@ derive_more = { workspace = true, features = ["display"] }
 # compression
 brotli.workspace = true
 miniz_oxide.workspace = true
-alloc-no-stdlib.workspace = true
 
 # optional
 spin = { workspace = true, optional = true }

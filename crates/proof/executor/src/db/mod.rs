@@ -166,17 +166,18 @@ where
             // Compute the path to the account in the trie.
             let account_path = Nibbles::unpack(hashed_address.as_slice());
 
-            // If the account was destroyed, delete it from the trie and wipe its storage.
-            // For DestroyedChanged accounts the account was re-created after destruction, so
-            // fall through to re-insert the new state rather than skipping it.
+            // If the account was destroyed, always wipe its cached storage trie. Only delete the
+            // account leaf when it is gone at end of block; for DestroyedChanged accounts, fall
+            // through to overwrite the leaf in place so we never collapse a 2-child branch and
+            // unblind an untouched sibling that the execution witness omits.
             let maybe_account_info = bundle_account.account_info();
             if bundle_account.was_destroyed() {
-                match self.root_node.delete(&account_path, &self.fetcher) {
-                    Ok(()) | Err(TrieNodeError::KeyNotFound) => {}
-                    Err(e) => return Err(e.into()),
-                }
                 self.storage_roots.remove(address);
                 if maybe_account_info.is_none() {
+                    match self.root_node.delete(&account_path, &self.fetcher) {
+                        Ok(()) | Err(TrieNodeError::KeyNotFound) => {}
+                        Err(e) => return Err(e.into()),
+                    }
                     continue;
                 }
             }
@@ -349,12 +350,13 @@ where
 
 #[cfg(test)]
 mod tests {
-    use alloc::{collections::BTreeMap, string::String};
+    use alloc::{collections::BTreeMap, format, string::String};
+    use core::cell::RefCell;
 
     use alloy_consensus::Sealable;
     use alloy_primitives::{Bytes, U256, b256};
     use alloy_trie::{HashBuilder, KECCAK_EMPTY, proof::ProofRetainer};
-    use base_proof_mpt::{NoopTrieHinter, TrieProvider};
+    use base_proof_mpt::{NoopTrieHinter, NoopTrieProvider, TrieProvider};
     use revm::database::{AccountStatus, BundleAccount, states::StorageSlot as RvmStorageSlot};
 
     use super::*;
@@ -702,5 +704,118 @@ mod tests {
         slots.remove(&U256::from(5));
         accounts.remove(&Address::repeat_byte(20));
         assert_eq!(root, build_state(&accounts, &mut PreimageProvider::default()));
+    }
+
+    // A DestroyedChanged account on a 2-child branch must commit with only the nodes on its own
+    // path (what a block execution witness holds). Deleting its leaf before re-inserting it
+    // collapses the branch and tries to unblind the untouched sibling leaf.
+    #[test]
+    fn test_destroyed_changed_account_needs_no_sibling_node() {
+        struct PathOnlyWitnessProvider {
+            nodes: BTreeMap<B256, Bytes>,
+            requested: RefCell<Vec<B256>>,
+        }
+
+        impl TrieProvider for PathOnlyWitnessProvider {
+            type Error = String;
+
+            fn trie_node_by_hash(&self, key: B256) -> Result<TrieNode, Self::Error> {
+                self.requested.borrow_mut().push(key);
+                let preimage =
+                    self.nodes.get(&key).ok_or_else(|| format!("missing preimage for {key}"))?;
+                TrieNode::decode(&mut preimage.as_ref()).map_err(|e| format!("{e}"))
+            }
+        }
+
+        impl TrieDBProvider for PathOnlyWitnessProvider {
+            fn bytecode_by_hash(&self, _code_hash: B256) -> Result<Bytes, Self::Error> {
+                Ok(Bytes::default())
+            }
+
+            fn header_by_hash(&self, _hash: B256) -> Result<Header, Self::Error> {
+                Ok(Header::default())
+            }
+        }
+
+        fn account_rlp(balance: u64, storage_root: B256) -> Bytes {
+            let account =
+                TrieAccount { balance: U256::from(balance), storage_root, ..Default::default() };
+            let mut buf = Vec::new();
+            account.encode(&mut buf);
+            buf.into()
+        }
+
+        fn record_node(node: &TrieNode, out: &mut BTreeMap<B256, Bytes>) -> B256 {
+            let mut buf = Vec::new();
+            node.encode(&mut buf);
+            let hash = keccak256(&buf);
+            out.insert(hash, buf.into());
+            hash
+        }
+
+        let recreated = Address::repeat_byte(0x0a);
+        let sibling = Address::repeat_byte(0x0b);
+        let recreated_path = Nibbles::unpack(keccak256(recreated));
+        let sibling_path = Nibbles::unpack(keccak256(sibling));
+
+        let old_storage_root =
+            b256!("1111111111111111111111111111111111111111111111111111111111111111");
+        let mut parent_trie = TrieNode::Empty;
+        parent_trie
+            .insert(&recreated_path, account_rlp(1, old_storage_root), &NoopTrieProvider)
+            .unwrap();
+        parent_trie
+            .insert(&sibling_path, account_rlp(5, EMPTY_ROOT_HASH), &NoopTrieProvider)
+            .unwrap();
+        let parent_root = parent_trie.blind();
+
+        let TrieNode::Branch { stack } = &parent_trie else {
+            panic!("expected root branch for 2 accounts with distinct first nibbles");
+        };
+        let recreated_nibble = (keccak256(recreated)[0] >> 4) as usize;
+        let sibling_nibble = (keccak256(sibling)[0] >> 4) as usize;
+        assert_ne!(recreated_nibble, sibling_nibble);
+        let sibling_hash = stack[sibling_nibble].blind();
+
+        // Witness holds only nodes on the recreated account's path (root branch + recreated leaf);
+        // the untouched sibling leaf is omitted, matching debug_executePayload.
+        let mut witness_nodes = BTreeMap::new();
+        record_node(&parent_trie, &mut witness_nodes);
+        record_node(&stack[recreated_nibble], &mut witness_nodes);
+        assert!(!witness_nodes.contains_key(&sibling_hash));
+
+        let mut expected_trie = TrieNode::Empty;
+        expected_trie
+            .insert(&recreated_path, account_rlp(2, EMPTY_ROOT_HASH), &NoopTrieProvider)
+            .unwrap();
+        expected_trie
+            .insert(&sibling_path, account_rlp(5, EMPTY_ROOT_HASH), &NoopTrieProvider)
+            .unwrap();
+        let expected_root = expected_trie.blind();
+
+        let mut db = TrieDB::new(
+            Header { state_root: parent_root, ..Default::default() }.seal_slow(),
+            PathOnlyWitnessProvider { nodes: witness_nodes, requested: RefCell::new(Vec::new()) },
+            NoopTrieHinter,
+        );
+        // Populate `db.storage_roots` with the pre-destruction storage root, matching real execution.
+        assert!(db.basic(recreated).unwrap().is_some());
+        let bundle = bundle_with_account(
+            recreated,
+            BundleAccount::new(
+                Some(AccountInfo { balance: U256::from(1u64), ..Default::default() }),
+                Some(AccountInfo { balance: U256::from(2u64), ..Default::default() }),
+                Default::default(),
+                AccountStatus::DestroyedChanged,
+            ),
+        );
+
+        let root = db
+            .state_root(&bundle)
+            .expect("committing DestroyedChanged account must not require sibling node");
+        assert_eq!(root, expected_root);
+        let requested = db.fetcher.requested.borrow();
+        assert!(!requested.contains(&sibling_hash));
+        assert!(!requested.contains(&old_storage_root));
     }
 }

@@ -172,6 +172,11 @@ impl BatchReader {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
+    use alloy_consensus::{Signed, TxEip1559, TxEnvelope};
+    use alloy_eips::eip2718::Encodable2718;
+    use alloy_primitives::{Signature, U256};
     use base_common_genesis::{RollupConfig, UpgradeConfig};
     use miniz_oxide::{
         deflate::{CompressionLevel, compress_to_vec_zlib},
@@ -179,6 +184,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::SingleBatch;
 
     fn new_compressed_batch_data() -> Bytes {
         let file_contents =
@@ -224,6 +230,44 @@ mod tests {
             }
             other => panic!("expected UnsupportedType, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_brotli_round_trip_large_compressible_transactions() {
+        const CALLDATA_BYTES: usize = 100_000;
+        let transactions = (0..6)
+            .map(|nonce| {
+                let tx = TxEip1559 {
+                    chain_id: 1,
+                    nonce,
+                    gas_limit: 1_100_000,
+                    input: vec![0; CALLDATA_BYTES].into(),
+                    ..Default::default()
+                };
+                let signature = Signature::new(U256::ONE, U256::from(2), false);
+                TxEnvelope::Eip1559(Signed::new_unhashed(tx, signature)).encoded_2718().into()
+            })
+            .collect();
+        let single = SingleBatch { transactions, ..Default::default() };
+        let mut rlp = Vec::new();
+        single.rlp_header().encode(&mut rlp);
+        let batch = Batch::Single(single);
+        batch.encode(&mut rlp).unwrap();
+
+        let mut channel = vec![BatchReader::CHANNEL_VERSION_BROTLI];
+        brotli::BrotliCompress(
+            &mut rlp.as_slice(),
+            &mut channel,
+            &brotli::enc::BrotliEncoderParams::default(),
+        )
+        .unwrap();
+        assert!(channel.len() < CALLDATA_BYTES);
+
+        let mut reader =
+            BatchReader::new(channel, RollupConfig::MAX_RLP_BYTES_PER_CHANNEL_FJORD as usize, true);
+        let cfg = RollupConfig::default();
+        assert_eq!(reader.next_batch_strict(&cfg).unwrap(), Some(batch));
+        assert_eq!(reader.next_batch_strict(&cfg).unwrap(), None);
     }
 
     #[test]

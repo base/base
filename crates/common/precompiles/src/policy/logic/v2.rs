@@ -149,8 +149,23 @@ impl PolicyRegistryV2 {
         Ok(())
     }
 
+    /// Evaluates one child of a composite. The write path rejects composite children (see
+    /// [`Self::validate_composite_child_policies`]); this guard enforces that rule on read even
+    /// if storage bypassed validation (e.g. an RPC state override), which bounds evaluation depth.
+    fn is_authorized_child<S: PolicyAccounting>(
+        &self,
+        storage: &S,
+        child: u64,
+        account: Address,
+    ) -> Result<bool> {
+        if Self::is_composite(child) {
+            return Ok(false);
+        }
+        self.is_authorized(storage, child, account)
+    }
+
     /// Evaluates a UNION (OR) composite over its live child set: authorized if any child
-    /// authorizes. An empty set is unauthorized.
+    /// authorizes. An empty set is unauthorized. A composite child counts as unauthorized.
     fn is_authorized_union<S: PolicyAccounting>(
         &self,
         storage: &S,
@@ -158,7 +173,7 @@ impl PolicyRegistryV2 {
         account: Address,
     ) -> Result<bool> {
         for child in storage.read_children(policy_id)? {
-            if self.is_authorized(storage, child, account)? {
+            if self.is_authorized_child(storage, child, account)? {
                 return Ok(true);
             }
         }
@@ -166,7 +181,7 @@ impl PolicyRegistryV2 {
     }
 
     /// Evaluates an INTERSECT (AND) composite over its live child set: authorized only if every
-    /// child authorizes. An empty set is authorized.
+    /// child authorizes. An empty set is authorized. A composite child fails the intersection.
     fn is_authorized_intersect<S: PolicyAccounting>(
         &self,
         storage: &S,
@@ -174,7 +189,7 @@ impl PolicyRegistryV2 {
         account: Address,
     ) -> Result<bool> {
         for child in storage.read_children(policy_id)? {
-            if !self.is_authorized(storage, child, account)? {
+            if !self.is_authorized_child(storage, child, account)? {
                 return Ok(false);
             }
         }
@@ -587,8 +602,8 @@ mod tests {
     use base_precompile_storage::BasePrecompileError;
 
     use crate::{
-        FakePolicyAccounting, IPolicyRegistry, IPolicyRegistry::PolicyType, PolicyRegistryLogic,
-        PolicyRegistryV2,
+        FakePolicyAccounting, IPolicyRegistry, IPolicyRegistry::PolicyType, PolicyAccounting,
+        PolicyRegistryLogic, PolicyRegistryV2,
     };
 
     const ADMIN: Address = address!("0x1000000000000000000000000000000000000001");
@@ -1274,6 +1289,74 @@ mod tests {
         // Adding ALICE to B flips the result live, without touching the composite.
         LOGIC.update_allowlist(&mut rt, b, true, vec![ALICE]).unwrap();
         assert!(LOGIC.is_authorized(&rt, id, ALICE).unwrap());
+    }
+
+    /// Creates a valid composite, then overwrites its child set directly in storage, bypassing
+    /// creation-time validation the way an RPC state override can.
+    fn planted_composite(rt: &mut Storage, policy_type: PolicyType, children: &[u64]) -> u64 {
+        let a = create_allowlist(rt);
+        let b = create_allowlist(rt);
+        set_caller(rt, ADMIN);
+        let id = LOGIC.create_composite_policy(rt, ADMIN, policy_type, vec![a, b]).unwrap();
+        rt.write_children(id, children).unwrap();
+        id
+    }
+
+    #[test]
+    fn union_skips_planted_self_referential_composite_child() {
+        let mut rt = initialized();
+        let id = planted_composite(&mut rt, PolicyType::UNION, &[]);
+        rt.write_children(id, &[id]).unwrap();
+        assert!(!is_authorized(&rt, id, ALICE));
+    }
+
+    #[test]
+    fn intersect_denies_planted_self_referential_composite_child() {
+        let mut rt = initialized();
+        let id = planted_composite(&mut rt, PolicyType::INTERSECT, &[]);
+        // An empty intersection authorizes, so `false` proves the composite child fails closed.
+        assert!(is_authorized(&rt, id, ALICE));
+        rt.write_children(id, &[id]).unwrap();
+        assert!(!is_authorized(&rt, id, ALICE));
+    }
+
+    #[test]
+    fn union_with_planted_composite_child_still_evaluates_simple_children() {
+        let mut rt = initialized();
+        let a = create_allowlist(&mut rt);
+        LOGIC.update_allowlist(&mut rt, a, true, vec![ALICE]).unwrap();
+        let id = planted_composite(&mut rt, PolicyType::UNION, &[]);
+        rt.write_children(id, &[id, a]).unwrap();
+        assert!(is_authorized(&rt, id, ALICE));
+        assert!(!is_authorized(&rt, id, BOB));
+    }
+
+    #[test]
+    fn intersect_with_planted_composite_child_fails_closed() {
+        let mut rt = initialized();
+        let a = create_allowlist(&mut rt);
+        LOGIC.update_allowlist(&mut rt, a, true, vec![ALICE]).unwrap();
+        let id = planted_composite(&mut rt, PolicyType::INTERSECT, &[]);
+        rt.write_children(id, &[a, id]).unwrap();
+        assert!(!is_authorized(&rt, id, ALICE));
+    }
+
+    #[test]
+    fn planted_mutually_recursive_composites_terminate() {
+        let mut rt = initialized();
+        let union = planted_composite(&mut rt, PolicyType::UNION, &[]);
+        let intersect = planted_composite(&mut rt, PolicyType::INTERSECT, &[union]);
+        rt.write_children(union, &[intersect]).unwrap();
+        assert!(!is_authorized(&rt, union, ALICE));
+        assert!(!is_authorized(&rt, intersect, ALICE));
+    }
+
+    #[test]
+    fn planted_builtin_children_evaluate_unchanged() {
+        let mut rt = initialized();
+        let id =
+            planted_composite(&mut rt, PolicyType::UNION, &[PolicyRegistryV2::ALWAYS_ALLOW_ID]);
+        assert!(is_authorized(&rt, id, ALICE));
     }
 
     #[test]

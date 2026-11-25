@@ -664,8 +664,13 @@ mod tests {
     use base_common_genesis::UpgradeConfig;
     use base_common_rpc_types_engine::{BaseExecutionPayload, BaseExecutionPayloadV4, PayloadHash};
     use libp2p::{
-        gossipsub::{Message, MessageAcceptance},
+        SwarmBuilder,
+        gossipsub::{
+            AllowAllSubscriptionFilter, IdentityTransform, Message, MessageAcceptance,
+            MessageAuthenticity,
+        },
         multiaddr::Protocol,
+        noise, tcp, yamux,
     };
     #[cfg(feature = "metrics")]
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -909,6 +914,74 @@ mod tests {
                 event = b.next() => { b.handle_event(event.expect("swarm remains open")); }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn peer_subscriptions_outside_block_topics_are_not_retained() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut node = test_driver();
+            let address = node.start().await.unwrap();
+            let v4 = node.handler.blocks_v4_topic.hash();
+
+            // A plain gossipsub peer without the node's subscription filter.
+            let mut peer = SwarmBuilder::with_new_identity()
+                .with_tokio()
+                .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
+                .unwrap()
+                .with_behaviour(|_| {
+                    libp2p::gossipsub::Behaviour::<IdentityTransform, AllowAllSubscriptionFilter>::new(
+                        MessageAuthenticity::Anonymous,
+                        crate::default_config(),
+                    )
+                    .unwrap()
+                })
+                .unwrap()
+                .build();
+            let peer_id = *peer.local_peer_id();
+            let node_id = *node.local_peer_id();
+            peer.dial(address).unwrap();
+
+            // Subscribe only once connected: gossipsub then sends one RPC per subscription,
+            // in order, so receiving V4 means the earlier subscriptions were processed.
+            while !peer.behaviour().all_peers().any(|(id, _)| *id == node_id) {
+                tokio::select! {
+                    event = node.next() => {
+                        node.handle_event(event.expect("node swarm remains open"));
+                    }
+                    _ = peer.select_next_some() => {}
+                }
+            }
+            // 8 KiB stays below the 16 KiB control-message cap of newer gossipsub releases.
+            for topic in [
+                IdentTopic::new("t".repeat(8 << 10)),
+                IdentTopic::new("/optimism/10/3/blocks"),
+                IdentTopic::new(v4.to_string()),
+            ] {
+                peer.behaviour_mut().subscribe(&topic).unwrap();
+            }
+
+            loop {
+                let topics = node
+                    .swarm
+                    .behaviour()
+                    .gossipsub
+                    .all_peers()
+                    .find(|(id, _)| **id == peer_id)
+                    .map(|(_, topics)| topics.into_iter().cloned().collect::<Vec<_>>());
+                if topics.as_ref().is_some_and(|topics| topics.contains(&v4)) {
+                    assert_eq!(topics.unwrap(), [v4]);
+                    break;
+                }
+                tokio::select! {
+                    event = node.next() => {
+                        node.handle_event(event.expect("node swarm remains open"));
+                    }
+                    _ = peer.select_next_some() => {}
+                }
+            }
+        })
+        .await
+        .expect("the node must record the peer's block topic subscription");
     }
 
     #[tokio::test]

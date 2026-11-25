@@ -1,29 +1,33 @@
 use std::collections::BTreeMap;
 
 use alloy_consensus::BlockHeader;
+use alloy_eips::eip2930::{AccessList, AccessListItem, AccessListResult};
 use alloy_evm::{
     env::BlockEnvironment,
     overrides::{OverrideBlockHashes, apply_block_overrides, apply_state_overrides},
+    precompiles::PrecompilesMap,
 };
 use alloy_primitives::{B256, U256};
 use alloy_rpc_types_eth::{
     BlockId, BlockOverrides,
     simulate::{SimBlock, SimulatePayload, SimulatedBlock},
-    state::EvmOverrides,
+    state::{EvmOverrides, StateOverride},
 };
 use base_common_chains::{BaseFeature, Upgrades};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::{BaseNextBlockEnvAttributes, BasePendingForecast};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_errors::RethError;
-use reth_evm::{ConfigureEvm, Evm, HaltReasonFor, execute::BlockBuilder};
+use reth_evm::{
+    ConfigureEvm, Evm, EvmEnvFor, HaltReasonFor, TransactionEnvMut, execute::BlockBuilder,
+};
 use reth_primitives_traits::SealedHeader;
 use reth_revm::{database::StateProviderDatabase, db::State};
 use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
     EthApiTypes, FromEvmError, RpcBlock, RpcConvert,
     helpers::{
-        Call, EthCall, LoadBlock, LoadState, SpawnBlocking, estimate::EstimateCall,
+        Call, EthCall, LoadBlock, LoadState, SpawnBlocking, Trace, estimate::EstimateCall,
         pending_block::LoadPendingBlock,
     },
 };
@@ -37,8 +41,9 @@ use reth_tasks::CancelOnDrop;
 use revm::{
     context::Block,
     context_interface::{Cfg, result::ResultAndState},
+    state::EvmState,
 };
-use revm_inspectors::transfer::TransferInspector;
+use revm_inspectors::{access_list::AccessListInspector, transfer::TransferInspector};
 
 use crate::{BaseEthApi, BaseEthApiError, eth::RpcNodeCore};
 
@@ -203,11 +208,11 @@ where
                     let mut builder = this.evm_config().create_block_builder(evm, &parent, ctx);
 
                     if let Some(ref state_overrides) = state_overrides {
-                        simulate::apply_precompile_overrides(
+                        apply_base_precompile_overrides(
                             state_overrides,
                             builder.evm_mut().precompiles_mut(),
                         )
-                        .map_err(|e| Self::Error::from_eth_err(EthApiError::other(e)))?;
+                        .map_err(Self::Error::from_eth_err)?;
                     }
 
                     simulate::execute_transactions(
@@ -225,11 +230,11 @@ where
                     let mut builder = this.evm_config().create_block_builder(evm, &parent, ctx);
 
                     if let Some(ref state_overrides) = state_overrides {
-                        simulate::apply_precompile_overrides(
+                        apply_base_precompile_overrides(
                             state_overrides,
                             builder.evm_mut().precompiles_mut(),
                         )
-                        .map_err(|e| Self::Error::from_eth_err(EthApiError::other(e)))?;
+                        .map_err(Self::Error::from_eth_err)?;
                     }
 
                     simulate::execute_transactions(
@@ -265,6 +270,86 @@ where
         })
         .await
     }
+
+    /// Mirrors Reth's two-pass implementation, adding native storage to the emitted list.
+    fn create_access_list_with(
+        &self,
+        evm_env: EvmEnvFor<Self::Evm>,
+        at: BlockId,
+        request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
+        state_override: Option<StateOverride>,
+    ) -> impl Future<Output = Result<AccessListResult, Self::Error>> + Send
+    where
+        Self: Trace,
+    {
+        self.spawn_with_state_at_block(at, |this, mut db| {
+            let initial = request.as_ref().access_list.clone().unwrap_or_default();
+            let (evm_env, mut tx_env) = this.prepare_call_env(
+                evm_env,
+                request,
+                &mut db,
+                EvmOverrides::state(state_override),
+            )?;
+
+            let mut evm = this.evm_config().evm_with_env_and_inspector(
+                &mut db,
+                evm_env,
+                AccessListInspector::new(initial),
+            );
+
+            let result = evm.transact(tx_env.clone())?;
+            let inspector = core::mem::take(evm.inspector_mut());
+            let access_list =
+                build_access_list_with_native_storage(inspector, &result.state, evm.precompiles());
+            let gas_used = result.result.tx_gas_used();
+            tx_env.set_access_list(access_list.clone());
+            if let Err(err) = Self::Error::ensure_success(result.result) {
+                return Ok(AccessListResult {
+                    access_list,
+                    gas_used: U256::from(gas_used),
+                    error: Some(err.to_string()),
+                });
+            }
+
+            // Replay with the list we return so gas reflects its warmed slots.
+            evm.disable_inspector();
+            let result = evm.transact(tx_env)?;
+            let gas_used = result.result.tx_gas_used();
+            let error = Self::Error::ensure_success(result.result).err().map(|e| e.to_string());
+
+            Ok(AccessListResult { access_list, gas_used: U256::from(gas_used), error })
+        })
+    }
+}
+
+/// Combine opcode-inspected accesses with storage loaded at native precompile addresses.
+fn build_access_list_with_native_storage(
+    inspector: AccessListInspector,
+    state: &EvmState,
+    precompiles: &PrecompilesMap,
+) -> AccessList {
+    let mut touched = inspector.into_touched_slots();
+    // Native storage loads bypass the opcode inspector. The first-pass journal retains
+    // loaded slots even when the frame reverts, unlike a diff of changed storage.
+    for (address, account) in state {
+        if !account.storage.is_empty() && precompiles.get(address).is_some() {
+            touched
+                .entry(*address)
+                .or_default()
+                .extend(account.storage.keys().copied().map(B256::from));
+        }
+    }
+    let mut access_list = AccessList(
+        touched
+            .into_iter()
+            .map(|(address, keys)| AccessListItem {
+                address,
+                storage_keys: keys.into_iter().collect(),
+            })
+            .collect(),
+    );
+    access_list.sort();
+    access_list
 }
 
 impl<N, Rpc> EstimateCall for BaseEthApi<N, Rpc>
@@ -499,14 +584,111 @@ where
     Ok(out)
 }
 
+/// Reject lookup-only moves before applying any part of the batch. This error takes precedence
+/// over reth's move validation; batches without such a move keep reth's errors, including for
+/// self-moves. On alloy-evm upgrades, recheck that `addresses()` lists only installed entries:
+/// `get()` also consults the lookup, but `move_precompiles()` can only extract installed entries.
+fn apply_base_precompile_overrides(
+    state_overrides: &StateOverride,
+    precompiles: &mut PrecompilesMap,
+) -> Result<(), EthApiError> {
+    for (source, account_override) in state_overrides {
+        let Some(destination) = account_override.move_precompile_to else { continue };
+        if destination == *source {
+            continue; // Let reth report self-move errors.
+        }
+
+        let source_is_installed = precompiles.addresses().any(|installed| installed == source);
+        let source_is_lookup_only = !source_is_installed && precompiles.get(source).is_some();
+        if source_is_lookup_only {
+            return Err(EthApiError::InvalidParams(format!(
+                "movePrecompileToAddress is not supported for dynamic precompile {source}"
+            )));
+        }
+    }
+    simulate::apply_precompile_overrides(state_overrides, precompiles).map_err(EthApiError::other)
+}
+
 #[cfg(test)]
 mod tests {
     use alloy_consensus::Header;
+    use alloy_evm::precompiles::{DynPrecompile, PrecompileInput};
+    use alloy_primitives::{Address, Bytes, address};
+    use alloy_rpc_types_eth::state::AccountOverride;
     use base_common_chains::BaseUpgrade;
     use base_execution_chainspec::BaseChainSpecBuilder;
+    use jsonrpsee_types::ErrorObjectOwned;
     use reth_chainspec::ForkCondition;
+    use revm::precompile::{PrecompileOutput, Precompiles};
 
     use super::*;
+
+    const DYNAMIC: Address = address!("0xb200000000000000000000000000000000000001");
+    const INSTALLED: Address = Address::with_last_byte(1);
+    const DEST: Address = address!("0x0000000000000000000000000000000000000100");
+    const DEAD: Address = address!("0x000000000000000000000000000000000000dead");
+
+    fn precompiles_with_lookup() -> PrecompilesMap {
+        let mut map = PrecompilesMap::from_static(Precompiles::cancun());
+        map.set_precompile_lookup(|address: &Address| {
+            (*address == DYNAMIC).then(|| {
+                DynPrecompile::from(|_: PrecompileInput<'_>| {
+                    Ok(PrecompileOutput::new(0, Bytes::new(), 0))
+                })
+            })
+        });
+        map
+    }
+
+    fn moves(entries: &[(Address, Address)]) -> StateOverride {
+        entries
+            .iter()
+            .map(|&(source, dest)| {
+                (source, AccountOverride { move_precompile_to: Some(dest), ..Default::default() })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn apply_base_precompile_overrides_rejects_lookup_only_source_atomically() {
+        let mut map = precompiles_with_lookup();
+        let overrides = moves(&[(DYNAMIC, DEAD), (INSTALLED, DEST)]);
+        let err = apply_base_precompile_overrides(&overrides, &mut map).unwrap_err();
+        assert!(matches!(err, EthApiError::InvalidParams(msg) if msg ==
+            format!("movePrecompileToAddress is not supported for dynamic precompile {DYNAMIC}")));
+        assert!(map.get(&DYNAMIC).is_some());
+        assert!(map.get(&INSTALLED).is_some());
+        assert!(map.get(&DEAD).is_none());
+        assert!(map.get(&DEST).is_none());
+    }
+
+    #[test]
+    fn apply_base_precompile_overrides_moves_installed_precompile() {
+        let mut map = precompiles_with_lookup();
+        apply_base_precompile_overrides(&moves(&[(INSTALLED, DEST)]), &mut map).unwrap();
+        assert!(map.get(&DEST).is_some());
+        assert!(map.get(&INSTALLED).is_none());
+    }
+
+    #[test]
+    fn apply_base_precompile_overrides_preserves_upstream_errors() {
+        let mut map = precompiles_with_lookup();
+        for (source, dest, code) in [(DYNAMIC, DYNAMIC, -38022), (DEAD, DEST, -32000)] {
+            let err =
+                apply_base_precompile_overrides(&moves(&[(source, dest)]), &mut map).unwrap_err();
+            assert_eq!(ErrorObjectOwned::from(err).code(), code);
+        }
+    }
+
+    #[test]
+    fn apply_base_precompile_overrides_rejects_lookup_only_moves_before_upstream_validation() {
+        let mut map = precompiles_with_lookup();
+        for other in [(INSTALLED, INSTALLED), (DEAD, DEST)] {
+            let err = apply_base_precompile_overrides(&moves(&[other, (DYNAMIC, DEAD)]), &mut map)
+                .unwrap_err();
+            assert_eq!(ErrorObjectOwned::from(err).code(), -32602);
+        }
+    }
 
     fn denim_spec() -> BaseChainSpec {
         BaseChainSpecBuilder::base_mainnet()

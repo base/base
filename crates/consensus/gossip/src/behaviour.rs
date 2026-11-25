@@ -4,7 +4,10 @@ use std::convert::Infallible;
 
 use derive_more::Debug;
 use libp2p::{
-    gossipsub::{Config, IdentTopic, MessageAuthenticity},
+    gossipsub::{
+        Config, IdentTopic, IdentityTransform, MaxCountSubscriptionFilter, MessageAuthenticity,
+        WhitelistSubscriptionFilter,
+    },
     swarm::NetworkBehaviour,
 };
 use tracing::info;
@@ -38,7 +41,10 @@ pub struct Behaviour {
     #[debug(skip)]
     pub ping: libp2p::ping::Behaviour,
     /// Enables gossipsub as the routing layer.
-    pub gossipsub: libp2p::gossipsub::Behaviour,
+    pub gossipsub: libp2p::gossipsub::Behaviour<
+        IdentityTransform,
+        MaxCountSubscriptionFilter<WhitelistSubscriptionFilter>,
+    >,
     /// Enables the identify protocol.
     #[debug(skip)]
     pub identify: libp2p::identify::Behaviour,
@@ -71,8 +77,20 @@ impl Behaviour {
         let connection_limits = libp2p::connection_limits::Behaviour::new(connection_limits.into());
         let ping = libp2p::ping::Behaviour::default();
 
-        let mut gossipsub = libp2p::gossipsub::Behaviour::new(MessageAuthenticity::Anonymous, cfg)
-            .map_err(|_| BehaviourError::GossipsubCreationFailed)?;
+        // Peers may only advertise our block topics, so they cannot make the node store
+        // arbitrary topic names. The count limits keep libp2p's defaults.
+        let subscription_filter = MaxCountSubscriptionFilter {
+            filter: WhitelistSubscriptionFilter(
+                handlers.iter().flat_map(|handler| handler.allowed_topics()).collect(),
+            ),
+            ..Default::default()
+        };
+        let mut gossipsub = libp2p::gossipsub::Behaviour::new_with_subscription_filter(
+            MessageAuthenticity::Anonymous,
+            cfg,
+            subscription_filter,
+        )
+        .map_err(|_| BehaviourError::GossipsubCreationFailed)?;
 
         let identify = libp2p::identify::Behaviour::new(
             libp2p::identify::Config::new(String::new(), public_key)
