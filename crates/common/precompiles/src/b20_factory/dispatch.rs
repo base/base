@@ -13,9 +13,9 @@ use base_common_genesis::BaseUpgrade;
 use base_precompile_storage::{BasePrecompileError, PrecompileResult, Result, StorageCtx};
 
 use crate::{
-    B20FactoryStorage, B20Variant, Factory, FactoryV1, FactoryVersion, FactoryVersions,
-    IB20Factory, NoopPrecompileCallObserver, PrecompileAuxiliaryMetrics, PrecompileCallObserver,
-    PrecompileCallRecorder, PrecompileMetricLabels,
+    B20FactoryStorage, B20Variant, CalldataGas, Factory, FactoryV1, FactoryVersion,
+    FactoryVersions, IB20Factory, NoopPrecompileCallObserver, PrecompileAuxiliaryMetrics,
+    PrecompileCallObserver, PrecompileCallRecorder, PrecompileMetricLabels,
 };
 
 impl<'a> B20FactoryStorage<'a> {
@@ -50,7 +50,7 @@ impl<'a> B20FactoryStorage<'a> {
                 BasePrecompileError::revert(IB20Factory::NonPayable {}),
             );
         }
-        if let Err(error) = recorder.deduct_calldata_gas(ctx, calldata) {
+        if let Err(error) = CalldataGas::deduct(ctx, calldata) {
             return recorder.record_base_error_result(ctx, error);
         }
         // Gate by hardfork: resolve the active version once.
@@ -146,7 +146,7 @@ impl<'a> B20FactoryStorage<'a> {
     where
         O: PrecompileCallObserver,
     {
-        PrecompileCallRecorder::<O>::deduct_internal_calldata_gas(ctx, &request.init_calls)?;
+        CalldataGas::deduct_internal_calls(ctx, &request.init_calls)?;
 
         let logic = version.implementation();
         let caller = ctx.caller();

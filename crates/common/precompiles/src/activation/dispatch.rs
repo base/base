@@ -6,7 +6,7 @@ use base_common_genesis::{BaseFeature, BaseUpgrade};
 use base_precompile_storage::{BasePrecompileError, PrecompileResult, StorageCtx};
 
 use crate::{
-    ActivationAdminConfig, ActivationRegistryStorage,
+    ActivationAdminConfig, ActivationRegistryStorage, CalldataGas,
     IActivationRegistry::{self, IActivationRegistryCalls as C},
     NoopPrecompileCallObserver, PrecompileCallObserver, PrecompileCallRecorder,
     PrecompileMetricLabels,
@@ -58,7 +58,7 @@ impl ActivationRegistryStorage<'_> {
                 BasePrecompileError::revert(IActivationRegistry::NonPayable {}),
             );
         }
-        if let Err(error) = recorder.deduct_calldata_gas(ctx, calldata) {
+        if let Err(error) = CalldataGas::deduct(ctx, calldata) {
             return recorder.record_base_error_result(ctx, error);
         }
         recorder.record_base_result(ctx, self.inner(calldata, admin_config), |output| output)

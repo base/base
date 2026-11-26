@@ -17,7 +17,7 @@ use base_precompile_storage::{BasePrecompileError, PrecompileResult, StorageCtx}
 
 use crate::{
     AssetAccounting, AssetCall, AssetVersion, AssetVersions, B20AssetStorage, B20AssetToken,
-    B20PolicyType, B20TokenRole,
+    B20PolicyType, B20TokenRole, CalldataGas,
     IB20::{self, IB20Calls as C},
     IB20Asset::{self, IB20AssetCalls as SC},
     NoopPrecompileCallObserver, PermitArgs, PolicyAccounting, PrecompileAuxiliaryMetrics,
@@ -54,7 +54,7 @@ impl<S: AssetAccounting, A: PolicyAccounting> B20AssetToken<S, A> {
             return recorder
                 .record_base_error_result(ctx, BasePrecompileError::revert(IB20::NonPayable {}));
         }
-        if let Err(error) = recorder.deduct_calldata_gas(ctx, calldata) {
+        if let Err(error) = CalldataGas::deduct(ctx, calldata) {
             return recorder.record_base_error_result(ctx, error);
         }
         // Gate by hardfork: resolve the active version once. `None` is unreachable in practice —
@@ -474,7 +474,7 @@ impl<S: AssetAccounting, A: PolicyAccounting> B20AssetToken<S, A> {
     where
         O: PrecompileCallObserver,
     {
-        PrecompileCallRecorder::<O>::deduct_internal_calldata_gas(ctx, &announce.internal_calls)?;
+        CalldataGas::deduct_internal_calls(ctx, &announce.internal_calls)?;
 
         let count = announce.internal_calls.len();
         let bytes: usize = announce.internal_calls.iter().map(|call| call.len()).sum();
@@ -492,7 +492,7 @@ impl<S: AssetAccounting, A: PolicyAccounting> B20AssetToken<S, A> {
         // Each internal call is dispatched via `route`, a direct Rust function call, so it pays no
         // EVM call-frame overhead: the base-std Solidity reference routes each entry through a
         // DELEGATECALL, which the native precompile does not execute. It does decode the entry like
-        // a top-level call, which is why `deduct_internal_calldata_gas` charges every entry above.
+        // a top-level call, which is why `CalldataGas::deduct_internal_calls` charges every entry above.
         for call_bytes in internal_calls {
             if call_bytes.len() < 4 {
                 return Err(BasePrecompileError::revert(IB20Asset::InternalCallMalformed {

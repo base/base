@@ -52,9 +52,12 @@ pub use common::{
 mod observer;
 pub use observer::{EndGuard, NoopPrecompileCallObserver, PrecompileCallObserver};
 
+mod calldata_gas;
+pub use calldata_gas::{CALLDATA_WORD_GAS, CalldataGas};
+
 mod metrics;
 pub use metrics::{
-    CALLDATA_WORD_GAS, PrecompileAuxiliaryMetrics, PrecompileCallMetric, PrecompileCallOutcome,
+    PrecompileAuxiliaryMetrics, PrecompileCallMetric, PrecompileCallOutcome,
     PrecompileCallRecorder, PrecompileCallStatus, PrecompileCallTimer, PrecompileErrorClassifier,
     PrecompileErrorKind, PrecompileMetricLabels, PrecompileSelector,
 };
