@@ -8,7 +8,11 @@
 //!
 //! Beryl, Cobalt and Denim are live and charge only the outer calldata, however many internal
 //! calls it carries or how its offsets alias. From Everest each internal call also pays calldata
-//! gas for its own bytes. The two tables below pin both sides of that boundary.
+//! gas for its own bytes. The two gas tables below pin both sides of that boundary.
+//!
+//! The charge is a fork rule and adds no logic version. The versioning table pins, for every fork
+//! from Azul on, the asset, stablecoin, factory and policy versions it resolves, its storage
+//! profile, and whether it charges internal calls.
 //!
 //! ## Blessing
 //! To (re)generate the pins after an intentional change, run:
@@ -19,11 +23,13 @@ use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_sol_types::{SolCall, SolValue};
 use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
-    ActivationAdminConfig, ActivationFeature, ActivationRegistryStorage, B20_MAX_SUPPLY_CAP,
-    B20AssetInit, B20AssetStorage, B20AssetToken, B20FactoryStorage, B20TokenRole,
-    FakePolicyAccounting, IB20, IB20Asset, IB20Factory, PolicyVersions,
+    ActivationAdminConfig, ActivationFeature, ActivationRegistryStorage, AssetVersion,
+    AssetVersions, B20_MAX_SUPPLY_CAP, B20AssetInit, B20AssetStorage, B20AssetToken,
+    B20FactoryStorage, B20TokenRole, FactoryVersion, FactoryVersions, FakePolicyAccounting, IB20,
+    IB20Asset, IB20Factory, PolicyVersion, PolicyVersions, StablecoinVersion, StablecoinVersions,
+    UpgradeGatedStorageFeatures,
 };
-use base_precompile_storage::StorageCtx;
+use base_precompile_storage::{StorageCtx, StorageFeatures};
 use revm::state::Bytecode;
 
 mod common;
@@ -247,6 +253,37 @@ fn aliased_payload() -> Vec<u8> {
     IB20Asset::extraMetadataCall { key: "k".repeat(ALIASED_KEY_BYTES) }.abi_encode()
 }
 
+/// The `isAnnouncementIdUsed` read every reference aliases in the id-lookup case (324 bytes).
+fn aliased_id_lookup() -> Vec<u8> {
+    IB20Asset::isAnnouncementIdUsedCall { id: "k".repeat(ALIASED_KEY_BYTES) }.abi_encode()
+}
+
+/// What one fork resolves for the B-20 precompiles.
+#[derive(Debug, PartialEq, Eq)]
+struct ForkProfile {
+    asset: Option<AssetVersion>,
+    stablecoin: Option<StablecoinVersion>,
+    factory: Option<FactoryVersion>,
+    policy: Option<PolicyVersion>,
+    storage: StorageFeatures,
+    charges_internal_calls: bool,
+}
+
+impl ForkProfile {
+    /// Resolves the profile active at `upgrade`.
+    fn at(upgrade: BaseUpgrade) -> Self {
+        let storage = UpgradeGatedStorageFeatures::from_upgrade(upgrade);
+        Self {
+            asset: AssetVersions::from_base_upgrade(upgrade),
+            stablecoin: StablecoinVersions::from_base_upgrade(upgrade),
+            factory: FactoryVersions::from_base_upgrade(upgrade),
+            policy: PolicyVersions::from_base_upgrade(upgrade),
+            storage,
+            charges_internal_calls: storage.internal_call_calldata_gas_enabled(),
+        }
+    }
+}
+
 /// Every pinned call, in the order of the tables below.
 fn cases() -> Vec<(&'static str, Call)> {
     vec![
@@ -262,6 +299,10 @@ fn cases() -> Vec<(&'static str, Call)> {
         (
             "announce_aliased_internal_calls",
             Call::Asset(aliased_announce(ALIASED_REFERENCES, &aliased_payload())),
+        ),
+        (
+            "announce_aliased_id_lookups",
+            Call::Asset(aliased_announce(ALIASED_REFERENCES, &aliased_id_lookup())),
         ),
         (
             "batch_mint_static_arrays",
@@ -357,6 +398,7 @@ fn golden_internal_call_gas_is_frozen_before_everest() {
         ("announce_one_internal_call", 84),
         ("announce_three_internal_calls", 144),
         ("announce_aliased_internal_calls", 180),
+        ("announce_aliased_id_lookups", 180),
         ("batch_mint_static_arrays", 54),
         ("create_asset_no_init_calls", 32_338),
         ("create_asset_one_init_call", 32_368),
@@ -372,9 +414,9 @@ fn golden_internal_call_gas_is_frozen_before_everest() {
 
 /// From Everest each internal call and init call also pays calldata gas for its own bytes, at 6
 /// gas per 32-byte word. Calls that carry none, and `batchMint`, whose arrays hold static elements
-/// and route nothing, cost what they cost before Everest.
+/// and route nothing, cost what they cost before Everest. Later forks inherit the charge.
 #[test]
-fn golden_internal_call_gas_at_everest() {
+fn golden_internal_call_gas_from_everest() {
     let expected: &[(&str, u64)] = &[
         ("announce_no_internal_calls", 60),
         // 84 + 12 for one 36-byte call.
@@ -383,6 +425,8 @@ fn golden_internal_call_gas_at_everest() {
         ("announce_three_internal_calls", 192),
         // 180 + 8 * 66: every reference pays for the 324-byte payload it aliases.
         ("announce_aliased_internal_calls", 708),
+        // 180 + 8 * 66: the same shape with `isAnnouncementIdUsed(string)` as the shared call.
+        ("announce_aliased_id_lookups", 708),
         ("batch_mint_static_arrays", 54),
         ("create_asset_no_init_calls", 32_338),
         // 32,368 + 18 for one 68-byte call.
@@ -395,5 +439,79 @@ fn golden_internal_call_gas_at_everest() {
         ("create_asset_nested_announce_init_call", 32_590),
     ];
 
-    bless_or_assert_gas_charged(BaseUpgrade::Everest, &gas_charged(BaseUpgrade::Everest), expected);
+    for upgrade in [BaseUpgrade::Everest, BaseUpgrade::Zenith] {
+        bless_or_assert_gas_charged(upgrade, &gas_charged(upgrade), expected);
+    }
+}
+
+// ============================================================================
+// versioning
+// ============================================================================
+
+/// Pins what each fork resolves. The internal-call charge turns on with the Everest storage
+/// profile and adds no logic version: Everest and Zenith resolve the versions Denim does.
+#[test]
+fn golden_fork_profiles() {
+    let frozen = |asset, stablecoin, policy, storage| ForkProfile {
+        asset: Some(asset),
+        stablecoin: Some(stablecoin),
+        factory: Some(FactoryVersion::V1),
+        policy: Some(policy),
+        storage,
+        charges_internal_calls: false,
+    };
+    let from_everest = || ForkProfile {
+        asset: Some(AssetVersion::V3),
+        stablecoin: Some(StablecoinVersion::V3),
+        factory: Some(FactoryVersion::V1),
+        policy: Some(PolicyVersion::V3),
+        storage: StorageFeatures::Everest,
+        charges_internal_calls: true,
+    };
+    let expected = [
+        (
+            BaseUpgrade::Azul,
+            ForkProfile {
+                asset: None,
+                stablecoin: None,
+                factory: None,
+                policy: None,
+                storage: StorageFeatures::Legacy,
+                charges_internal_calls: false,
+            },
+        ),
+        (
+            BaseUpgrade::Beryl,
+            frozen(
+                AssetVersion::V1,
+                StablecoinVersion::V1,
+                PolicyVersion::V1,
+                StorageFeatures::Legacy,
+            ),
+        ),
+        (
+            BaseUpgrade::Cobalt,
+            frozen(
+                AssetVersion::V2,
+                StablecoinVersion::V2,
+                PolicyVersion::V2,
+                StorageFeatures::Cobalt,
+            ),
+        ),
+        (
+            BaseUpgrade::Denim,
+            frozen(
+                AssetVersion::V3,
+                StablecoinVersion::V3,
+                PolicyVersion::V3,
+                StorageFeatures::Cobalt,
+            ),
+        ),
+        (BaseUpgrade::Everest, from_everest()),
+        (BaseUpgrade::Zenith, from_everest()),
+    ];
+
+    for (upgrade, profile) in expected {
+        assert_eq!(ForkProfile::at(upgrade), profile, "{upgrade:?}");
+    }
 }
