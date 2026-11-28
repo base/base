@@ -15,4 +15,7 @@ workspace = true
 # never depend on base-tiger (the node package): base-tiger depends on this crate and implements
 # `Engine` for its `Node`.
 [dependencies]
+base-protocol = { workspace = true, features = ["std", "serde"] }
+base-consensus-derive.workspace = true
+base-consensus-upgrades.workspace = true
 serde_json = { workspace = true, features = ["std"] }

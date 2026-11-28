@@ -33,6 +33,12 @@ base-common-consensus = { path = "../crates/common/consensus", default-features 
 base-common-rpc-types = { path = "../crates/common/rpc-types", default-features = false }
 base-common-rpc-types-engine = { path = "../crates/common/rpc-types-engine", default-features = false }
 
+# base consensus: the derivation specification (base-tiger-cl only).
+base-protocol = { path = "../crates/consensus/protocol", default-features = false }
+base-consensus-derive = { path = "../crates/consensus/derive", default-features = false }
+base-consensus-upgrades = { path = "../crates/consensus/upgrades", default-features = false }
+base-common-blobs = { path = "../crates/common/blobs", default-features = false }
+
 # evm2
 evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "9b037449c846515624ff6afde739f2b764851446", default-features = false }
 evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "9b037449c846515624ff6afde739f2b764851446", default-features = false, features = ["std", "serde"] }
