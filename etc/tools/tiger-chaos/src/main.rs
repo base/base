@@ -130,6 +130,9 @@ enum Command {
         /// tiger as `name=http_url,auth_url`.
         #[arg(long)]
         tiger: String,
+        /// tiger's CL JSON-RPC URL (its `--rpc.port`).
+        #[arg(long)]
+        tiger_cl: String,
         /// The reference node's EL JSON-RPC URL.
         #[arg(long)]
         reference_el: String,
@@ -180,6 +183,7 @@ fn main() -> eyre::Result<()> {
             root,
             launch,
             tiger,
+            tiger_cl,
             reference_el,
             reference_cl,
             safedb,
@@ -195,6 +199,7 @@ fn main() -> eyre::Result<()> {
                 root,
                 launch,
                 tiger,
+                tiger_cl,
                 reference_el,
                 reference_cl,
                 safedb,

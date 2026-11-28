@@ -37,6 +37,8 @@ pub struct ClChaosConfig {
     pub launch: PathBuf,
     /// tiger as `name=http_url,auth_url`.
     pub tiger: String,
+    /// tiger's CL JSON-RPC URL (`--rpc.port`: `optimism_syncStatus`, `optimism_safeHeadAtL1Block`).
+    pub tiger_cl: String,
     /// The reference node's EL JSON-RPC URL (base-reth of a base-consensus + base-reth pair).
     pub reference_el: String,
     /// The reference node's CL JSON-RPC URL (base-consensus).
@@ -147,6 +149,10 @@ struct ClShared {
     /// The highest safe and finalized blocks tiger served in the current epoch.
     safe: Mutex<Option<Tagged>>,
     finalized: Mutex<Option<Tagged>>,
+    /// The CL's safe head (`optimism_syncStatus`) last read in the current epoch.
+    cl_safe: Mutex<Option<Tagged>>,
+    /// Reads that compared the CL's heads with the EL's tags.
+    cl_reads: AtomicU64,
     /// The highest safe block tiger served in any epoch.
     max_safe: AtomicU64,
     reads: AtomicU64,
@@ -182,6 +188,7 @@ pub struct ClChaos {
     rng: Rng,
     proc: NodeProcess,
     tiger: NodeClient,
+    tiger_cl: NodeClient,
     reference: NodeClient,
     reference_cl: NodeClient,
     shared: Arc<ClShared>,
@@ -196,6 +203,7 @@ impl ClChaos {
         fs::create_dir_all(&config.root)?;
         let jwt = config.root.join("jwt.hex");
         let tiger = NodeClient::parse(&config.tiger, &jwt)?;
+        let tiger_cl = NodeClient::parse(&format!("tiger-cl={0},{0}", config.tiger_cl), &jwt)?;
         let reference =
             NodeClient::parse(&format!("reference={0},{0}", config.reference_el), &jwt)?;
         let reference_cl =
@@ -206,6 +214,7 @@ impl ClChaos {
             config,
             proc,
             tiger,
+            tiger_cl,
             reference,
             reference_cl,
             shared: Arc::new(ClShared::default()),
@@ -213,9 +222,13 @@ impl ClChaos {
         };
         *this.shared.started.lock().expect("started") = Some(Instant::now());
         let reader = {
-            let (shared, tiger, reference) =
-                (Arc::clone(&this.shared), this.tiger.clone(), this.reference.clone());
-            thread::spawn(move || Self::read_loop(&shared, &tiger, &reference))
+            let (shared, tiger, tiger_cl, reference) = (
+                Arc::clone(&this.shared),
+                this.tiger.clone(),
+                this.tiger_cl.clone(),
+                this.reference.clone(),
+            );
+            thread::spawn(move || Self::read_loop(&shared, &tiger, &tiger_cl, &reference))
         };
         let result = this.drive();
         this.shared.stop.store(true, Ordering::SeqCst);
@@ -357,6 +370,7 @@ impl ClChaos {
         let epoch = self.shared.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         *self.shared.safe.lock().expect("safe") = None;
         *self.shared.finalized.lock().expect("finalized") = None;
+        *self.shared.cl_safe.lock().expect("cl safe") = None;
         for tag in ["safe", "finalized"] {
             if let Some(block) = Self::tagged(&self.tiger, tag) {
                 Self::check_canonical(
@@ -391,6 +405,7 @@ impl ClChaos {
                 thread::sleep(Duration::from_millis(500));
             }
         }
+        self.check_safe_head_at_current_l1();
         let entries = SafeDbFile::entries(&self.config.safedb);
         self.check_safedb_against_reference(&entries, "reopened");
         // Every entry's L2 block must be tiger's own canonical block at that height.
@@ -405,6 +420,28 @@ impl ClChaos {
             }
         }
         Ok(())
+    }
+
+    /// tiger's `optimism_safeHeadAtL1Block` at its current L1 block names its CL's safe head, when
+    /// neither moved across the reads.
+    fn check_safe_head_at_current_l1(&self) {
+        let status = |node: &NodeClient| node.result("optimism_syncStatus", &json!([])).ok();
+        let Some(before) = status(&self.tiger_cl) else { return };
+        let Some(l1) = before["current_l1"]["number"].as_u64().filter(|n| *n > 0) else { return };
+        let answer =
+            self.tiger_cl.result("optimism_safeHeadAtL1Block", &json!([format!("{l1:#x}")]));
+        let Some(after) = status(&self.tiger_cl) else { return };
+        if before["safe_l2"] != after["safe_l2"] || before["current_l1"] != after["current_l1"] {
+            return;
+        }
+        self.shared.event("safeHeadAtL1Checked");
+        let head = answer.as_ref().ok().map(|a| a["safeHead"]["hash"].clone());
+        if head.as_ref() != Some(&after["safe_l2"]["hash"]) {
+            self.shared.violation(
+                "safedb-vs-cl-safe",
+                json!({ "l1": l1, "safeHeadAtL1Block": format!("{answer:?}"), "safe_l2": after["safe_l2"] }),
+            );
+        }
     }
 
     /// Every entry of tiger's safe-head database names the reference's canonical block at its
@@ -441,16 +478,23 @@ impl ClChaos {
         }
     }
 
-    fn read_loop(shared: &ClShared, tiger: &NodeClient, reference: &NodeClient) {
+    fn read_loop(
+        shared: &ClShared,
+        tiger: &NodeClient,
+        tiger_cl: &NodeClient,
+        reference: &NodeClient,
+    ) {
         while !shared.stop.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(250));
             if !shared.open.load(Ordering::SeqCst) {
                 continue;
             }
             let epoch = shared.epoch.load(Ordering::SeqCst);
+            let before = Self::sync_status(tiger_cl);
             let latest = Self::tagged(tiger, "latest");
             let safe = Self::tagged(tiger, "safe");
             let finalized = Self::tagged(tiger, "finalized");
+            let after = Self::sync_status(tiger_cl);
             // A read that straddled a kill belongs to no epoch.
             if !shared.open.load(Ordering::SeqCst) || shared.epoch.load(Ordering::SeqCst) != epoch {
                 continue;
@@ -477,6 +521,26 @@ impl ClChaos {
             if let Some(safe) = safe {
                 shared.max_safe.fetch_max(safe.number, Ordering::SeqCst);
             }
+            // The CL's heads, where they did not move across the EL reads, are the EL's tags.
+            if let (Some(before), Some(after)) = (before, after) {
+                shared.cl_reads.fetch_add(1, Ordering::SeqCst);
+                for (tag, i, el) in [("safe", 0, safe), ("finalized", 1, finalized)] {
+                    if before[i] == after[i] && el.is_some_and(|el| el != before[i]) {
+                        shared.violation(
+                            &format!("el-cl-{tag}"),
+                            json!({ "cl": before[i], "el": el }),
+                        );
+                    }
+                }
+                let mut last = shared.cl_safe.lock().expect("cl safe");
+                if let Some(prev) = *last
+                    && after[0].number < prev.number
+                {
+                    shared
+                        .violation("cl-safe-backwards", json!({ "before": prev, "now": after[0] }));
+                }
+                *last = Some(after[0]);
+            }
             if let (Some(latest), Some(safe), Some(finalized)) = (latest, safe, finalized)
                 && !(finalized.number <= safe.number && safe.number <= latest.number)
             {
@@ -498,6 +562,20 @@ impl ClChaos {
                 json!({ "tiger": block, "reference": reference_hash }),
             );
         }
+    }
+
+    /// tiger's CL `[safe_l2, finalized_l2]` from `optimism_syncStatus`, once it has them.
+    fn sync_status(node: &NodeClient) -> Option<[Tagged; 2]> {
+        let status = node.result("optimism_syncStatus", &json!([])).ok()?;
+        let head = |key: &str| {
+            Some(Tagged {
+                number: status[key]["number"].as_u64()?,
+                hash: status[key]["hash"].as_str()?.parse().ok()?,
+            })
+        };
+        let heads = [head("safe_l2")?, head("finalized_l2")?];
+        // Until the CL has its first forkchoice state it reports zero heads.
+        (!heads[0].hash.is_zero()).then_some(heads)
     }
 
     fn tagged(node: &NodeClient, tag: &str) -> Option<Tagged> {
@@ -555,6 +633,7 @@ impl ClChaos {
             "seconds": self.shared.now(),
             "epochs": self.shared.epoch.load(Ordering::SeqCst),
             "reads": self.shared.reads.load(Ordering::SeqCst),
+            "clReads": self.shared.cl_reads.load(Ordering::SeqCst),
             "maxSafe": self.shared.max_safe.load(Ordering::SeqCst),
             "events": *self.shared.events.lock().expect("events"),
             "violations": *self.shared.violations.lock().expect("violations"),
