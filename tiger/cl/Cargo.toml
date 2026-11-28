@@ -31,3 +31,7 @@ alloy-rpc-types-engine = { workspace = true, features = ["std", "serde"] }
 
 serde = { workspace = true, features = ["std", "derive"] }
 serde_json = { workspace = true, features = ["std"] }
+
+# libp2p transport (src/libp2p)
+secp256k1 = { workspace = true, features = ["std", "global-context"] }
+getrandom = { workspace = true, features = ["std"] }

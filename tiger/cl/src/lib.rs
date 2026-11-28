@@ -14,3 +14,9 @@ pub use engine_driver::{
     EngineDriver, EngineState, INVALID_FORKCHOICE_STATE, InsertError, L1Blocks, MAX_REORG_SEQ_WINDOWS, Safety, Severity,
     SyncState, SyncUpdate, TEMPORARY_RETRY_PAUSE, Task, TaskError,
 };
+
+mod libp2p;
+pub use libp2p::{
+    Acceptance, Libp2p, Libp2pArgs, Libp2pConfig, Libp2pMessage, Libp2pPeerId, MessageId,
+    ScoreLevel,
+};
