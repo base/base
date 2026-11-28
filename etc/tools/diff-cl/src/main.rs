@@ -55,6 +55,9 @@ enum Command {
         /// Output file.
         #[arg(long)]
         out: PathBuf,
+        /// Nothing goes wrong in the case.
+        #[arg(long)]
+        clean: bool,
     },
     /// Runs saved cases.
     Run {
@@ -62,6 +65,38 @@ enum Command {
         common: Common,
         /// Case files.
         paths: Vec<PathBuf>,
+    },
+    /// Replays Base mainnet: derives real blocks from real L1 with every adapter.
+    Replay {
+        #[command(flatten)]
+        common: Common,
+        /// First L2 block's parent (the EL's safe head). Without it, picks random recent starts.
+        #[arg(long)]
+        start: Option<u64>,
+        /// Blocks to derive per case.
+        #[arg(long, default_value_t = 300)]
+        count: u64,
+        /// Cases to run (random starts within the blob retention window).
+        #[arg(long, default_value_t = 1)]
+        cases: u64,
+        /// L1 blocks before the start's L1 origin to serve.
+        #[arg(long, default_value_t = 20)]
+        lookback: u64,
+        /// Seconds of L1 after the last L2 block to serve.
+        #[arg(long, default_value_t = 900)]
+        forward_secs: u64,
+        /// L1 RPC URLs.
+        #[arg(long, default_values_t = ["https://ethereum-rpc.publicnode.com".to_string(), "https://eth.drpc.org".to_string()])]
+        l1_rpc: Vec<String>,
+        /// Base mainnet RPC URLs.
+        #[arg(long, default_values_t = ["https://base-rpc.publicnode.com".to_string(), "https://mainnet.base.org".to_string()])]
+        l2_rpc: Vec<String>,
+        /// Beacon API URL.
+        #[arg(long, default_value = "https://ethereum-beacon-api.publicnode.com")]
+        beacon: String,
+        /// Cache directory for fetched data.
+        #[arg(long, default_value = "diff-cl-cache")]
+        cache: PathBuf,
     },
     /// Generates and runs cases until the duration ends.
     Fuzz {
@@ -222,10 +257,11 @@ fn summarize(outcome: &Outcome) -> String {
 async fn main() -> eyre::Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Gen { seed, l1_blocks, profile, out } => {
+        Command::Gen { seed, l1_blocks, profile, out, clean } => {
             let profile = parse_profile(&profile)?;
             let scenario = tokio::task::spawn_blocking(move || {
-                Generator::new(seed, profile).generate(l1_blocks)
+                if clean { Generator::clean(seed, profile) } else { Generator::new(seed, profile) }
+                    .generate(l1_blocks)
             })
             .await??;
             std::fs::write(&out, serde_json::to_vec(&scenario)?)?;
@@ -260,6 +296,90 @@ async fn main() -> eyre::Result<()> {
                     println!("{summary}");
                 }
             }
+        }
+        Command::Replay {
+            common,
+            start,
+            count,
+            cases,
+            lookback,
+            forward_secs,
+            l1_rpc,
+            l2_rpc,
+            beacon,
+            cache,
+        } => {
+            let fetcher = base_diff_cl::MainnetFetcher::new(l1_rpc, l2_rpc, beacon, cache);
+            let mut worker = Worker::new(&common.adapters, 0);
+            std::fs::create_dir_all(&common.out)?;
+            let head = fetcher.l2_head().await?;
+            let mut totals = (0u64, 0u64, 0u64);
+            for i in 0..cases {
+                // Blobs are kept about 18 days; stay well inside that.
+                let start = start
+                    .map(|s| s + i * count)
+                    .unwrap_or_else(|| head - 1000 - rand::random_range(0..12 * 24 * 3600 * 5));
+                let scenario = match fetcher.case(start, count, lookback, forward_secs).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        println!("start {start}: fetch failed: {e:#}");
+                        continue;
+                    }
+                };
+                let case = PreparedCase::new(scenario.clone())?;
+                let started = Instant::now();
+                let outcome = worker
+                    .run(&case, Duration::from_secs(common.timeout), common.drops, &common.out)
+                    .await;
+                // Check every adapter against the real chain too.
+                let known: std::collections::HashMap<u64, String> = scenario
+                    .known_l2
+                    .iter()
+                    .map(|b| (b.header.number, b.header.hash_slow().to_string()))
+                    .collect();
+                for (name, records) in &outcome.records {
+                    let mut matched = 0;
+                    let mut mismatched = vec![];
+                    for r in records {
+                        for e in &r.el {
+                            if let base_diff_cl::ElEvent::Built { number, result, .. } = e {
+                                if known.get(number) == Some(result) {
+                                    matched += 1
+                                } else {
+                                    mismatched.push(*number)
+                                }
+                            }
+                        }
+                    }
+                    let safe = records
+                        .last()
+                        .and_then(|r| r.response.get("report"))
+                        .and_then(|r| r["safe"]["number"].as_u64())
+                        .unwrap_or_default();
+                    println!(
+                        "start {start} {name}: safe {safe} (target {}), built {matched} real, {} not real {:?}",
+                        start + count,
+                        mismatched.len(),
+                        &mismatched[..mismatched.len().min(5)]
+                    );
+                    if name == &outcome.records[0].0 {
+                        totals.0 += matched;
+                        totals.1 += mismatched.len() as u64;
+                    }
+                }
+                println!("  in {:?}", started.elapsed());
+                let summary = summarize(&outcome);
+                if !summary.is_empty() {
+                    totals.2 += 1;
+                    let sig = format!("replay:{start}");
+                    let dir = save_finding(&common.out, "replay", &sig, &scenario, &outcome)?;
+                    println!("{summary}\n  saved {}", dir.display());
+                }
+            }
+            println!(
+                "replay totals: reference built {} real blocks, {} not real; {} cases diverged",
+                totals.0, totals.1, totals.2
+            );
         }
         Command::Fuzz { common, jobs, duration, seed, max_l1_blocks, profile } => {
             let profile = parse_profile(&profile)?;

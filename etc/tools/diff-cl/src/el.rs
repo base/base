@@ -29,8 +29,9 @@ use base_common_consensus::BaseTxEnvelope;
 use base_common_genesis::{BaseFeature, RollupConfig};
 use base_common_rpc_types::Transaction as BaseRpcTransaction;
 use base_common_rpc_types_engine::{
-    BaseExecutionPayload, BaseExecutionPayloadEnvelopeV3, BaseExecutionPayloadEnvelopeV4,
-    BaseExecutionPayloadEnvelopeV5, BaseExecutionPayloadV4, BasePayloadAttributes, ExecutionData,
+    BaseExecutionPayload, BaseExecutionPayloadEnvelope, BaseExecutionPayloadEnvelopeV3,
+    BaseExecutionPayloadEnvelopeV4, BaseExecutionPayloadEnvelopeV5, BaseExecutionPayloadV4,
+    BasePayloadAttributes, ExecutionData,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -56,6 +57,29 @@ impl L2Block {
     /// The block number.
     pub const fn number(&self) -> u64 {
         self.block.header.number
+    }
+
+    /// Decodes a stored block.
+    pub fn from_known(known: &crate::KnownL2Block) -> eyre::Result<Self> {
+        let transactions = known
+            .txs
+            .iter()
+            .map(|tx| BaseTxEnvelope::decode_2718(&mut tx.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let withdrawals = known.header.withdrawals_root.map(|_| Default::default());
+        Ok(Self::new(Block {
+            header: known.header.clone(),
+            body: BlockBody { transactions, ommers: vec![], withdrawals },
+        }))
+    }
+
+    /// The block as a gossiped payload envelope.
+    pub fn envelope(&self) -> BaseExecutionPayloadEnvelope {
+        let (payload, _) = BaseExecutionPayload::from_block_unchecked(self.hash, &self.block);
+        BaseExecutionPayloadEnvelope {
+            parent_beacon_block_root: self.block.header.parent_beacon_block_root,
+            execution_payload: payload,
+        }
     }
 
     /// The block as `eth_getBlockBy*` returns it.

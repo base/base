@@ -9,10 +9,7 @@ use std::{
     time::Duration,
 };
 
-use alloy_consensus::{Block, BlockBody};
-use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::B256;
-use base_common_consensus::BaseTxEnvelope;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
@@ -128,16 +125,7 @@ impl PreparedCase {
 }
 
 fn l2_block(known: &KnownL2Block) -> eyre::Result<L2Block> {
-    let transactions = known
-        .txs
-        .iter()
-        .map(|tx| BaseTxEnvelope::decode_2718(&mut tx.as_ref()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let withdrawals = known.header.withdrawals_root.map(|_| Default::default());
-    Ok(L2Block::new(Block {
-        header: known.header.clone(),
-        body: BlockBody { transactions, ommers: vec![], withdrawals },
-    }))
+    L2Block::from_known(known)
 }
 
 fn block_op(op: &str, block: &L1Block) -> Value {
@@ -160,7 +148,7 @@ pub async fn run_case(
     let s = &case.scenario;
     let mut view =
         L1View::new(case.l1.iter().cloned(), s.beacon_genesis, s.rollup_config.l1_chain_id);
-    view.set_head(s.rollup_config.genesis.l1.hash)?;
+    view.set_head(case.l1.first().ok_or_else(|| eyre::eyre!("no L1 blocks"))?.hash)?;
     let view = Arc::new(RwLock::new(view));
     let chain = s.l2_chain.iter().map(l2_block).collect::<eyre::Result<Vec<_>>>()?;
     let last = chain.last().map(|b| b.hash).unwrap_or_default();
@@ -215,7 +203,19 @@ pub async fn run_case(
             }
             op = block_op(&name, &block);
         }
-        let response = adapter.call(op, timeout).await?;
+        let mut response = adapter.call(op, timeout).await?;
+        // Accept report fields at the top level too.
+        if response.get("ok") == Some(&Value::Bool(true))
+            && response.get("report").is_none()
+            && let Value::Object(fields) = &response
+        {
+            let report: serde_json::Map<String, Value> = fields
+                .iter()
+                .filter(|(k, _)| *k != "id" && *k != "ok")
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            response = json!({"id": response["id"], "ok": true, "report": report});
+        }
         let (events, forkchoice) = {
             let mut el = el.lock().expect("el lock");
             (std::mem::take(&mut el.events), el.forkchoice())
@@ -331,8 +331,12 @@ pub fn compare(
                 }
             }
             if !fields.is_empty() {
-                let op =
-                    reference.1.get(i).or_else(|| records.get(i)).map(|r| r.op.clone()).unwrap_or_default();
+                let op = reference
+                    .1
+                    .get(i)
+                    .or_else(|| records.get(i))
+                    .map(|r| r.op.clone())
+                    .unwrap_or_default();
                 divergences.push(Divergence { adapter: name.clone(), op_index: i, op, fields });
                 break;
             }

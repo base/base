@@ -22,3 +22,6 @@ mod runner;
 pub use runner::{
     AdapterProcess, AdapterSpec, Divergence, OpRecord, PreparedCase, compare, flatten, run_case,
 };
+
+mod mainnet;
+pub use mainnet::{MAINNET_BEACON_GENESIS, MainnetFetcher};

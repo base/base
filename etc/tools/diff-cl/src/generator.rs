@@ -29,7 +29,6 @@ use base_common_consensus::BaseBlock;
 use base_common_genesis::{
     BaseFeature, ChainGenesis, RollupConfig, SystemConfig, SystemConfigUpdate,
 };
-use base_common_rpc_types_engine::{BaseExecutionPayload, BaseExecutionPayloadEnvelope};
 use base_consensus_derive::{
     AttributesBuilder, ChainProvider, L2ChainProvider, PipelineError, PipelineErrorKind,
     StatefulAttributesBuilder,
@@ -315,6 +314,7 @@ pub struct Generator {
     notes: Vec<String>,
     /// The sequencer hit an error it cannot build past (an undecodable deposit).
     halted: bool,
+    clean: bool,
 }
 
 impl std::fmt::Debug for Generator {
@@ -324,6 +324,20 @@ impl std::fmt::Debug for Generator {
 }
 
 impl Generator {
+    /// A generator for case `seed` with nothing going wrong: every frame posted once, in order,
+    /// no reorgs, deposits or config updates, no unsafe payloads beyond the bootstrap one.
+    pub fn clean(seed: u64, profile: Option<Profile>) -> Self {
+        let mut generator = Self::new(seed, profile);
+        generator.clean = true;
+        generator.chaos = Chaos {
+            blob: generator.chaos.blob,
+            span: generator.chaos.span,
+            brotli: generator.chaos.brotli,
+            ..Default::default()
+        };
+        generator
+    }
+
     /// A generator for case `seed`.
     pub fn new(seed: u64, profile: Option<Profile>) -> Self {
         let mut rng = StdRng::seed_from_u64(seed);
@@ -524,6 +538,7 @@ impl Generator {
             kzg_cache: HashMap::new(),
             notes: vec![],
             halted: false,
+            clean: false,
         }
     }
 
@@ -731,8 +746,11 @@ impl Generator {
             miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6)
         };
         let id: ChannelId = self.rng.random();
-        let max =
-            if self.rng.random_bool(0.5) { 120_000 } else { self.rng.random_range(40..2_000) };
+        let max = if self.clean || self.rng.random_bool(0.5) {
+            120_000
+        } else {
+            self.rng.random_range(40..2_000)
+        };
         let chunks: Vec<&[u8]> = compressed.chunks(max).collect();
         let mut frames: Vec<Vec<u8>> = chunks
             .iter()
@@ -1114,14 +1132,6 @@ impl Generator {
         self.main.push(block);
     }
 
-    fn envelope(block: &L2Block) -> BaseExecutionPayloadEnvelope {
-        let (payload, _) = BaseExecutionPayload::from_block_unchecked(block.hash, &block.block);
-        BaseExecutionPayloadEnvelope {
-            parent_beacon_block_root: block.block.header.parent_beacon_block_root,
-            execution_payload: payload,
-        }
-    }
-
     /// Generates a case of about `l1_blocks` L1 blocks.
     pub fn generate(mut self, l1_blocks: u64) -> eyre::Result<Scenario> {
         // Bootstrap: the first unsafe block lets the validator finish EL sync.
@@ -1140,7 +1150,7 @@ impl Generator {
             }
             if unsafe_sent == 0 && self.l2.len() > 1 {
                 let block = Arc::clone(&self.l2[1].block);
-                self.steps.push(Step::Unsafe { envelope: Box::new(Self::envelope(&block)) });
+                self.steps.push(Step::Unsafe { envelope: Box::new(block.envelope()) });
                 unsafe_sent = 1;
             }
             self.batch_up(parent.number() + 1);
@@ -1176,7 +1186,7 @@ impl Generator {
                 let to = self.rng.random_range(unsafe_sent as usize + 1..self.l2.len());
                 for i in unsafe_sent as usize + 1..=to {
                     let block = Arc::clone(&self.l2[i].block);
-                    self.steps.push(Step::Unsafe { envelope: Box::new(Self::envelope(&block)) });
+                    self.steps.push(Step::Unsafe { envelope: Box::new(block.envelope()) });
                 }
                 unsafe_sent = to as u64;
             }
@@ -1192,7 +1202,7 @@ impl Generator {
                 attributes.transactions.get_or_insert_default().push(tx);
                 let block = self.el.lock().expect("lock").build(&parent.block, &attributes);
                 if let Ok(block) = block {
-                    self.steps.push(Step::Unsafe { envelope: Box::new(Self::envelope(&block)) });
+                    self.steps.push(Step::Unsafe { envelope: Box::new(block.envelope()) });
                     self.notes.push("conflicting unsafe payload".into());
                 }
             }
@@ -1203,7 +1213,7 @@ impl Generator {
                 self.steps.push(Step::Restart);
                 unsafe_sent += 1;
                 let block = Arc::clone(&self.l2[unsafe_sent as usize].block);
-                self.steps.push(Step::Unsafe { envelope: Box::new(Self::envelope(&block)) });
+                self.steps.push(Step::Unsafe { envelope: Box::new(block.envelope()) });
             }
         }
         // Drain: post everything still pending so the tail can become safe.
