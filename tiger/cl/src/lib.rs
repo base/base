@@ -40,7 +40,9 @@ pub use derivation_actor::{DerivationActor, DerivationOutput, DerivationState, D
 
 mod gossip;
 pub use gossip::{
-    BLOCK_TOPICS, BlockValidator, MAX_GOSSIP_SIZE, Validated, Verdict, gossipsub_message_id,
+    BLOCK_TOPICS, BlockValidator, Gossip, GossipArgs, GossipNode, Input as GossipInput, MAX_GOSSIP_SIZE,
+    PeerLimits, Report as GossipReport, SeenBlocks, Tp2pArgs, Tp2pConfig, Tp2pMode, Tp2pPeer,
+    Transport, Validated, Verdict, gossipsub_message_id,
 };
 
 #[cfg(test)]
