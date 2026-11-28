@@ -81,19 +81,26 @@ pub struct Discv5Config {
     pub tcp_port: u16,
     /// The IP to advertise; when `None`, the advertised UDP socket follows PONG votes.
     pub external_ip: Option<IpAddr>,
-    /// The fork id to advertise under `opel`.
-    pub fork_id: ForkId,
+    /// The discv5 protocol id: [`BASE_PROTOCOL_ID`] for base-reth's execution network,
+    /// [`DISCV5_PROTOCOL_ID`] for the consensus network.
+    pub protocol_id: [u8; 6],
+    /// The fork id to advertise under `opel` (execution layer).
+    pub fork_id: Option<ForkId>,
+    /// Extra ENR pairs, each a key and its raw RLP value (the consensus layer's `opstack`).
+    pub enr_entries: Vec<(Vec<u8>, Vec<u8>)>,
     /// Nodes to bootstrap from.
     pub bootnodes: Vec<NodeRecord>,
 }
 
-/// A node found by discovery with an RLPx endpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A node found by discovery with a TCP endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundNode {
     /// The dialable record.
     pub record: NodeRecord,
     /// The fork id in its ENR, if any.
     pub fork_id: Option<ForkId>,
+    /// The verified record itself.
+    pub enr: Enr,
 }
 
 /// Session keys with one node.
@@ -361,8 +368,15 @@ impl Discv5 {
                 _ => None,
             },
         };
-        let local_enr =
-            Enr::build(&config.secret_key, 1, ip, config.tcp_port, udp_port, Some(config.fork_id));
+        let local_enr = Enr::build_with_entries(
+            &config.secret_key,
+            1,
+            ip,
+            config.tcp_port,
+            udp_port,
+            config.fork_id,
+            &config.enr_entries,
+        );
         let key = config.secret_key;
         let local_id = node_id(&PublicKey::from_secret_key_global(&key));
         let mut contacts = HashMap::new();
@@ -376,7 +390,7 @@ impl Discv5 {
             socket,
             key,
             local_id,
-            protocol_id: BASE_PROTOCOL_ID,
+            protocol_id: config.protocol_id,
             state: Mutex::new(State {
                 ip_votes: ip.is_none().then(IpVotes::default),
                 local_enr,
@@ -777,13 +791,14 @@ impl Inner {
             return;
         }
         let seq = state.local_enr.seq + 1;
-        state.local_enr = Enr::build(
+        state.local_enr = Enr::build_with_entries(
             &self.key,
             seq,
             Some(*majority.ip()),
             self.config.tcp_port,
             majority.port(),
-            Some(self.config.fork_id),
+            self.config.fork_id,
+            &self.config.enr_entries,
         );
     }
 
@@ -797,9 +812,12 @@ impl Inner {
         if let Some(tcp) = enr.tcp_socket()
             && state.found.len() < MAX_FOUND
         {
+            // The routing table keeps the record too; found records are capped at MAX_FOUND
+            // between takes, so this copies at most that many per lookup round.
             state.found.push(FoundNode {
                 record: NodeRecord { id: enr.peer_id(), addr: tcp, udp_port: udp.port() },
                 fork_id: enr.fork_id(),
+                enr: enr.clone(),
             });
         }
         let distance = log2_distance(&self.local_id, &id) as usize;
@@ -1030,7 +1048,9 @@ mod tests {
                 listen_addr,
                 tcp_port: 0,
                 external_ip: None,
-                fork_id,
+                protocol_id: BASE_PROTOCOL_ID,
+                fork_id: Some(fork_id),
+                enr_entries: vec![],
                 bootnodes: vec![],
             },
             state: Mutex::new(State {
@@ -1310,7 +1330,9 @@ mod tests {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             tcp_port: 30303,
             external_ip: None,
-            fork_id,
+            protocol_id: BASE_PROTOCOL_ID,
+            fork_id: Some(fork_id),
+            enr_entries: vec![],
             bootnodes,
         };
         let a_key = random_secret_key();
@@ -1332,5 +1354,37 @@ mod tests {
         assert_eq!(found[0].record.addr.port(), 30303);
         a.shutdown();
         b.shutdown();
+
+        // The consensus layer's shape: protocol id `discv5`, an `opstack` entry, no fork id.
+        let opstack = (b"opstack".to_vec(), vec![0x83, 0x85, 0x42, 0x00]);
+        let cl_config = |key: SecretKey, bootnodes| Discv5Config {
+            protocol_id: DISCV5_PROTOCOL_ID,
+            fork_id: None,
+            enr_entries: vec![opstack.clone()],
+            ..config(key, bootnodes)
+        };
+        let a_key = random_secret_key();
+        let a = Discv5::start(cl_config(a_key, vec![])).unwrap();
+        let a_record = NodeRecord {
+            id: peer_id(&PublicKey::from_secret_key_global(&a_key)),
+            addr: SocketAddr::new(a.local_addr().ip(), 30303),
+            udp_port: a.local_addr().port(),
+        };
+        // A base-reth node (protocol id `basev0`) cannot talk to it.
+        let el = Discv5::start(config(random_secret_key(), vec![a_record])).unwrap();
+        let b = Discv5::start(cl_config(random_secret_key(), vec![a_record])).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut found = Vec::new();
+        while Instant::now() < deadline && found.is_empty() {
+            thread::sleep(Duration::from_millis(50));
+            found = b.take_found();
+        }
+        assert_eq!(found[0].record.id, a_record.id);
+        assert_eq!(found[0].fork_id, None);
+        assert_eq!(found[0].enr.get_raw(b"opstack"), Some(&opstack.1[..]));
+        assert!(el.take_found().is_empty());
+        for node in [a, b, el] {
+            node.shutdown();
+        }
     }
 }

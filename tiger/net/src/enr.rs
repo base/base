@@ -68,6 +68,20 @@ impl Enr {
         udp: u16,
         fork_id: Option<ForkId>,
     ) -> Self {
+        Self::build_with_entries(key, seq, ip, tcp, udp, fork_id, &[])
+    }
+
+    /// [`Enr::build`] with extra pairs, each a key and its value as raw RLP (the consensus
+    /// layer's `opstack` entry, for example).
+    pub fn build_with_entries(
+        key: &SecretKey,
+        seq: u64,
+        ip: Option<Ipv4Addr>,
+        tcp: u16,
+        udp: u16,
+        fork_id: Option<ForkId>,
+        entries: &[(Vec<u8>, Vec<u8>)],
+    ) -> Self {
         let public_key = PublicKey::from_secret_key_global(key);
         let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = vec![
             (b"id".to_vec(), raw(&&b"v4"[..])),
@@ -86,15 +100,21 @@ impl Enr {
             // reth's `EnrForkIdEntry`: the RLP list `[fork_id]`.
             pairs.push((FORK_KEY.to_vec(), raw(&vec![fork_id])));
         }
+        pairs.extend(entries.iter().cloned());
         pairs.sort();
         let digest = keccak256(encode_list_of_raw(&[content(seq, &pairs)]));
         let signature = sign_compact(digest, key);
         Self { seq, pairs, signature, public_key }
     }
 
+    /// The raw RLP value of `key`.
+    pub fn get_raw(&self, key: &[u8]) -> Option<&[u8]> {
+        self.pairs.iter().find(|(k, _)| k == key).map(|(_, value)| value.as_slice())
+    }
+
     /// The value of `key`, decoded.
     fn get_decoded<T: Decodable>(&self, key: &[u8]) -> Option<T> {
-        let mut value = self.pairs.iter().find(|(k, _)| k == key)?.1.as_slice();
+        let mut value = self.get_raw(key)?;
         T::decode(&mut value).ok()
     }
 
@@ -268,6 +288,23 @@ mod tests {
         let fork_id = ForkId { hash: [1, 2, 3, 4], next: 5 };
         let enr =
             Enr::build(&key, 7, Some(Ipv4Addr::new(10, 0, 0, 1)), 30303, 30304, Some(fork_id));
+        // base-reth's record bytes are fixed: a known key and fork id give this exact record.
+        let el_key = SecretKey::from_byte_array([7; 32]).unwrap();
+        let el_fork = ForkId { hash: [0xfc, 0x3a, 0x28, 0x5d], next: 1_764_691_201 };
+        let el =
+            Enr::build(&el_key, 3, Some(Ipv4Addr::new(10, 0, 0, 1)), 30303, 30304, Some(el_fork));
+        assert_eq!(
+            el.to_text(),
+            "enr:-Jy4QE3axdoQAxTYH63QBZyjnJE7zKz10qn_ais1-n0cZG3LNrLZC20xcl_iy5SBNv6kxV7MAx-owL24q2wmo2SYQnADgmlkgnY0gmlwhAoAAAGEb3BlbMvKhPw6KF2EaS8NAYlzZWNwMjU2azGhApicC3bLVjlx_cm-8x7AbDVg8ySdbunl2DxXYlWW4F9vg3RjcIJ2X4N1ZHCCdmA"
+        );
+        // Extra entries are signed in key order and read back raw.
+        let opstack = (b"opstack".to_vec(), vec![0x83, 0x85, 0x42, 0x00]);
+        let entries = std::slice::from_ref(&opstack);
+        let cl = Enr::build_with_entries(&el_key, 1, None, 9222, 9223, None, entries);
+        let cl = Enr::from_text(&cl.to_text()).unwrap();
+        assert_eq!(cl.get_raw(b"opstack"), Some(&opstack.1[..]));
+        assert_eq!(cl.fork_id(), None);
+
         let mut bytes = enr.encode();
         let decoded = Enr::decode(&mut bytes.as_slice()).unwrap();
         assert_eq!(decoded.fork_id(), Some(fork_id));

@@ -241,7 +241,9 @@ impl Network {
                     listen_addr: addr,
                     tcp_port,
                     external_ip: config.external_ip,
-                    fork_id,
+                    protocol_id: crate::discv5::BASE_PROTOCOL_ID,
+                    fork_id: Some(fork_id),
+                    enr_entries: Vec::new(),
                     bootnodes: config.bootnodes.clone(),
                 })?)
             }
