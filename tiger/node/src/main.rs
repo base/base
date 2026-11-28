@@ -240,8 +240,22 @@ impl NodeArgs {
         base_tiger_cl::Config::parse(&args)
     }
 
-    fn run(self) -> Result<(), String> {
-        let genesis = Genesis::load(&self.chain, &[])?;
+    fn run(mut self) -> Result<(), String> {
+        // `--upgrade-signal.mode startup-apply`: the L1 schedule moves the EL's fork times first,
+        // then the CL's, so a schedule the EL rejects leaves the CL untouched and stops startup.
+        let schedule = match &self.cl {
+            Some(cl) => cl.read_startup_upgrade_schedule()?,
+            None => None,
+        };
+        let activations: Vec<_> = schedule
+            .iter()
+            .flat_map(|schedule| &schedule.signals)
+            .map(|signal| (signal.upgrade, signal.activation()))
+            .collect();
+        let genesis = Genesis::load(&self.chain, &activations)?;
+        if let (Some(cl), Some(schedule)) = (&mut self.cl, &schedule) {
+            cl.apply_upgrade_schedule(schedule);
+        }
         eprintln!(
             "tiger: chain {} genesis {} {}",
             genesis.chain.chain_id, genesis.header.number, genesis.hash
