@@ -693,7 +693,8 @@ impl Node {
 
     /// [`Self::failure`] for a result of `tx` on `evm`, naming the halts whose revm reason
     /// depends on the opcode (re-running the call finds it): evm2's single `InvalidOpcode`, and
-    /// `DUPn` on a short stack, which revm reports as `StackOverflow`.
+    /// `DUPn` on a short stack, which revm reports as `StackOverflow`, and `CREATE2` on a
+    /// three-item stack (see [`LastStep::revm_create2_halt`]).
     pub(super) fn failure_on(
         evm: &mut Evm<'_, BaseEvmTypes>,
         tx: &alloy_consensus::transaction::Recovered<BaseTxEnvelope>,
@@ -709,7 +710,11 @@ impl Node {
         evm.clear_inspector();
         drop(rerun);
         // The top frame's halt ends the call, so its opcode is the last one stepped.
-        let message = match last.into_inner().0 {
+        let last = last.into_inner();
+        if let Some(stop) = last.revm_halt.filter(|_| result.stop == InstrStop::StackUnderflow) {
+            return RpcError::new(-32003, Self::halt_message(stop, gas));
+        }
+        let message = match last.step {
             // revm's DUPn charges its 3 gas, then halts with `StackOverflow` when `dup` fails.
             Some((0x80..=0x8f, remaining)) if result.stop == InstrStop::StackUnderflow => {
                 if remaining < 3 {
@@ -1104,6 +1109,14 @@ mod tests {
         // revm reports DUPn on a short stack as an overflow; other underflows stay underflows.
         assert_eq!(message("eth_call", "0x8f"), json!("EVM error: StackOverflow"));
         assert_eq!(message("eth_call", "0x50"), json!("EVM error: StackUnderflow"));
+        // revm checks CREATE2's length before it pops the salt; a short stack underflows after.
+        assert_eq!(message("eth_call", "0x62ffffff60006000f5"), json!("EVM error: CreateInitCodeSizeLimit"));
+        assert_eq!(message("eth_call", "0x600160006000f5"), json!("EVM error: StackUnderflow"));
+        assert_eq!(message("eth_call", "0x63ffffffff60006000f5"), json!("EVM error: CreateInitCodeSizeLimit"));
+        let wide = format!("0x7f{}60006000f5", "ff".repeat(32));
+        assert!(message("eth_call", &wide).as_str().unwrap().starts_with("out of gas: invalid operand"));
+        // CREATE2 with a salt checks the length like revm already.
+        assert_eq!(message("eth_call", "0x600062ffffff60006000f5"), json!("EVM error: CreateInitCodeSizeLimit"));
         // createAccessList applies the state overrides before it rejects a Base transaction.
         let both = json!({ callee: { "state": {}, "stateDiff": {} } });
         let base_tx = call(&node, "eth_createAccessList", json!([{ "type": "0x79" }, "latest", both]));

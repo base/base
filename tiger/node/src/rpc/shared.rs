@@ -7,9 +7,9 @@ use std::{cell::RefCell, rc::Rc};
 
 use alloy_primitives::{Address, Log, U256};
 use evm2::{
-    EvmTypesHost,
+    EvmFeatures, EvmTypesHost,
     Inspector,
-    interpreter::{Interpreter, Message, MessageResult},
+    interpreter::{InstrStop, Interpreter, Message, MessageResult, op},
 };
 
 /// An inspector shared between an EVM and the RPC method that reads its result.
@@ -74,12 +74,59 @@ impl<T: EvmTypesHost, I: Inspector<T>> Inspector<T> for Shared<I> {
     }
 }
 
-/// The opcode and remaining gas of the last instruction stepped.
+/// The opcode and remaining gas of the last instruction stepped, and the halt revm reports for it
+/// when that differs from evm2's by more than the opcode.
 #[derive(Debug, Default)]
-pub(super) struct LastStep(pub(super) Option<(u8, u64)>);
+pub(super) struct LastStep {
+    pub(super) step: Option<(u8, u64)>,
+    pub(super) revm_halt: Option<InstrStop>,
+}
+
+impl LastStep {
+    /// revm's halt for `CREATE2` on a three-item stack, where evm2 pops the salt first and halts
+    /// with `StackUnderflow`. revm pops value, offset and length, checks the length, charges the
+    /// initcode gas and expands memory, and only then pops the salt.
+    pub(super) fn revm_create2_halt<T: EvmTypesHost>(interp: &Interpreter<'_, '_, T>) -> InstrStop {
+        let stack = interp.stack();
+        let (Some(offset), Some(len)) = (stack.peek(1), stack.peek(2)) else {
+            return InstrStop::StackUnderflow;
+        };
+        let Ok(len) = usize::try_from(len) else { return InstrStop::InvalidOperandOOG };
+        if len == 0 {
+            return InstrStop::StackUnderflow;
+        }
+        let version = interp.version();
+        let mut remaining = interp.gas().remaining();
+        if version.features.contains(EvmFeatures::EIP3860) {
+            if len > version.max_initcode_size {
+                return InstrStop::CreateInitCodeSizeLimit;
+            }
+            let cost = version.gas_params.initcode_cost(len);
+            if remaining < cost {
+                return InstrStop::OutOfGas;
+            }
+            remaining -= cost;
+        }
+        let Ok(offset) = usize::try_from(offset) else { return InstrStop::InvalidOperandOOG };
+        let words = offset.saturating_add(len).div_ceil(32);
+        let current = interp.memory().len() / 32;
+        if words > current {
+            if interp.memory().limit_reached(words) {
+                return InstrStop::MemoryLimitOOG;
+            }
+            let cost = version.gas_params.memory_cost(words) - version.gas_params.memory_cost(current);
+            if remaining < cost {
+                return InstrStop::MemoryOOG;
+            }
+        }
+        InstrStop::StackUnderflow
+    }
+}
 
 impl<T: EvmTypesHost> Inspector<T> for LastStep {
     fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
-        self.0 = Some((interp.opcode(), interp.gas().remaining()));
+        let opcode = interp.opcode();
+        self.step = Some((opcode, interp.gas().remaining()));
+        self.revm_halt = (opcode == op::CREATE2 && interp.stack().len() == 3).then(|| Self::revm_create2_halt(interp));
     }
 }
