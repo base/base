@@ -315,7 +315,9 @@ impl SafeDbDump {
     /// Splits the keys whose entries differ into expected classes and unexpected keys.
     /// `reset-anchor` is the entry a reset writes at its safe head's L1 origin (both clients
     /// re-anchor there), recognized by the entry's L2 block having that L1 origin on the
-    /// reference chain. Keys below `joined` are `pre-join`. The command in `DIFF_CL_CLASSIFIER`, when set, then reclassifies the
+    /// reference chain. `reset-gap` is the key the other node holds for that same reset head,
+    /// which the reset deleted and re-derivation does not write again. Keys below `joined` are
+    /// `pre-join`. The command in `DIFF_CL_CLASSIFIER`, when set, then reclassifies the
     /// remaining keys: it reads `{"left": {"name", "entries"}, "right": {...}, "keys": [...]}`
     /// on stdin and prints `{"expected": {"<class>": [keys]}}`.
     pub fn classify(
@@ -329,22 +331,38 @@ impl SafeDbDump {
         keys.dedup();
         let mut expected: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         let mut unexpected = Vec::new();
-        for k in keys {
-            if a.1.get(&k) == b.1.get(&k) {
-                continue;
+        // Reset anchors per side: (key, L2 number) of entries whose L2 block has that key as
+        // its L1 origin on the reference chain.
+        let is_anchor = |k: u64, e: &SafeHeadEntry| {
+            reference
+                .cl()
+                .and_then(|cl| JsonRpc::call(cl, "optimism_outputAtBlock", json!([format!("0x{:x}", e.l2_number)])))
+                .is_ok_and(|o| o["blockRef"]["l1origin"]["number"].as_u64() == Some(k))
+        };
+        let differing: Vec<u64> = keys.into_iter().filter(|k| a.1.get(k) != b.1.get(k)).collect();
+        let mut anchors: [Vec<(u64, u64)>; 2] = [Vec::new(), Vec::new()];
+        for &k in differing.iter().filter(|k| **k >= joined) {
+            for (side, m) in [a.1, b.1].iter().enumerate() {
+                if let Some(e) = m.get(&k)
+                    && is_anchor(k, e)
+                {
+                    anchors[side].push((k, e.l2_number));
+                }
             }
+        }
+        for k in differing {
             if k < joined {
                 expected.entry("pre-join".into()).or_default().push(k);
-                continue;
-            }
-            let anchor = [a.1, b.1].iter().any(|m| {
-                m.get(&k).is_some_and(|e| {
-                    reference.cl().and_then(|cl| JsonRpc::call(cl, "optimism_outputAtBlock", json!([format!("0x{:x}", e.l2_number)])))
-                        .is_ok_and(|o| o["blockRef"]["l1origin"]["number"].as_u64() == Some(k))
-                })
-            });
-            if anchor {
+            } else if anchors.iter().flatten().any(|(ak, _)| *ak == k) {
                 expected.entry("reset-anchor".into()).or_default().push(k);
+            } else if [(a.1, b.1, 0), (b.1, a.1, 1)].iter().any(|(mine, other, side)| {
+                // A reset deletes entries from the first one at or above the reset head and
+                // re-derivation does not write the reset head again, so the side that reset
+                // lacks the other's entry for the reset head itself.
+                !mine.contains_key(&k)
+                    && other.get(&k).is_some_and(|e| anchors[*side].iter().any(|(ak, n)| *ak < k && *n == e.l2_number))
+            }) {
+                expected.entry("reset-gap".into()).or_default().push(k);
             } else {
                 unexpected.push(k);
             }

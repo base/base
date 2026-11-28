@@ -58,7 +58,7 @@ Safe-head differences fall into classes that are counted but are not findings:
   lowest L1 key it ever held a real entry for, and a node has no history from before it started
   or caught up by execution-layer sync. Join points never move up, so a node that later loses
   entries is still caught.
-- `reset-anchor`: the entry a reset writes at its safe head's L1 origin.
+- `reset-anchor`: the entry a reset writes at its safe head's L1 origin; `reset-gap`: the other node's entry for that same reset head, which the reset deleted and re-derivation does not write again.
 - classes added by the optional command in `DIFF_CL_CLASSIFIER`. It reads
   `{"left":{"name","entries"},"right":{...},"keys":[...]}` on stdin and prints
   `{"expected":{"<class>":[keys]}}`.
