@@ -373,13 +373,30 @@ impl MockEl {
                 return Err(RpcError { code: -38002, message: "Invalid forkchoice state".into() });
             }
         }
+        // As reth: the head becomes canonical first, then the finalized and then the safe label
+        // must be canonical blocks, or the update fails there (keeping what it already applied).
+        // A zero safe or finalized hash leaves that label where it is.
         self.set_head(head.hash);
-        // As reth: a zero safe or finalized hash leaves that label where it is.
-        if !state.safe_block_hash.is_zero() {
-            self.safe = state.safe_block_hash;
-        }
-        if !state.finalized_block_hash.is_zero() {
-            self.finalized = state.finalized_block_hash;
+        for (label, finalized) in
+            [(state.finalized_block_hash, true), (state.safe_block_hash, false)]
+        {
+            if label.is_zero() {
+                continue;
+            }
+            let number = self.blocks[&label].number();
+            if self.by_number(number).is_none_or(|b| b.hash != label) {
+                self.events.push(ElEvent::Forkchoice {
+                    method: method.into(),
+                    state: fcs,
+                    status: "INVALID_FORKCHOICE_STATE".into(),
+                });
+                return Err(RpcError { code: -38002, message: "Invalid forkchoice state".into() });
+            }
+            if finalized {
+                self.finalized = label;
+            } else {
+                self.safe = label;
+            }
         }
         self.events.push(ElEvent::Forkchoice {
             method: method.into(),

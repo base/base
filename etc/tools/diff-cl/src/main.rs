@@ -187,25 +187,23 @@ impl Worker {
             let datadir = out.join("tmp").join(format!("w{}-{}", self.id, spec.name));
             let case = case.clone();
             futures.push(async move {
-                let result = run_case(&case, &mut proc, datadir, timeout).await;
-                (proc, result)
+                let mut records = vec![];
+                let result = run_case(&case, &mut proc, datadir, timeout, &mut records).await;
+                (proc, result, records)
             });
         }
         let results = futures::future::join_all(futures).await;
         let mut records = vec![];
         let mut failures = vec![];
-        for (i, (proc, result)) in results.into_iter().enumerate() {
+        for (i, (proc, result, r)) in results.into_iter().enumerate() {
             let name = self.specs[i].name.clone();
+            let unresponsive = r.last().is_some_and(|r| r.response.get("unresponsive").is_some());
             match result {
-                Ok(r) => {
-                    self.procs[i] = Some(proc);
-                    records.push((name, r));
-                }
-                Err(e) => {
-                    failures.push(format!("{name}: {e:#}"));
-                    records.push((name, vec![]));
-                }
+                Ok(()) if !unresponsive => self.procs[i] = Some(proc),
+                Ok(()) => {}
+                Err(e) => failures.push(format!("{name}: {e:#}")),
             }
+            records.push((name, r));
         }
         let divergences = if records.len() > 1 && failures.is_empty() {
             compare(&records[0], &records[1..], drops)

@@ -140,13 +140,15 @@ fn block_op(op: &str, block: &L1Block) -> Value {
     })
 }
 
-/// Runs `case` on one adapter process, op by op. Stops at the first failed op.
+/// Runs `case` on one adapter process, op by op, into `records`. Stops at the first failed op.
+/// An error (such as an adapter that stops answering) leaves the ops before it in `records`.
 pub async fn run_case(
     case: &PreparedCase,
     adapter: &mut AdapterProcess,
     datadir: PathBuf,
     timeout: Duration,
-) -> eyre::Result<Vec<OpRecord>> {
+    records: &mut Vec<OpRecord>,
+) -> eyre::Result<()> {
     let s = &case.scenario;
     let mut view =
         L1View::new(case.l1.iter().cloned(), s.beacon_genesis, s.rollup_config.l1_chain_id);
@@ -171,7 +173,6 @@ pub async fn run_case(
     // The CL never reads the terminal total difficulty, and a u128 does not fit a JSON value.
     let mut l1_chain_config = s.l1_chain_config.clone();
     l1_chain_config.terminal_total_difficulty = None;
-    let mut records = vec![];
     let mut ops = vec![json!({
         "op": "start",
         "rollupConfig": s.rollup_config,
@@ -206,7 +207,15 @@ pub async fn run_case(
             }
             op = block_op(&name, &block);
         }
-        let mut response = adapter.call(op, timeout).await?;
+        // A CL that never settles (both CLs can loop on an EL that refuses their forkchoice)
+        // fails the op like any other failure; the process is replaced afterwards.
+        let mut response = match adapter.call(op, timeout).await {
+            Ok(response) => response,
+            Err(e) if adapter.alive() => {
+                json!({"ok": false, "error": format!("{e:#}"), "unresponsive": true})
+            }
+            Err(e) => return Err(e),
+        };
         // Accept report fields at the top level too.
         if response.get("ok") == Some(&Value::Bool(true))
             && response.get("report").is_none()
@@ -229,9 +238,11 @@ pub async fn run_case(
             break;
         }
     }
-    let _ = adapter.call(json!({"op": "stop"}), timeout).await;
+    if records.last().is_none_or(|r| r.response.get("unresponsive").is_none()) {
+        let _ = adapter.call(json!({"op": "stop"}), timeout).await;
+    }
     let _ = std::fs::remove_dir_all(&datadir);
-    Ok(records)
+    Ok(())
 }
 
 /// Flattens one op record into comparable fields.

@@ -51,7 +51,7 @@ const QUIET: Duration = Duration::from_millis(50);
 /// Harness endpoint, on the L1 RPC server, that counts the case's L1 and EL requests.
 const ACTIVITY_PATH: &str = "/__activity";
 /// Longest an op may take to settle.
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(120);
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Targets whose warnings report dropped batches, channels and frames.
 const DROP_TARGETS: &[&str] = &[
