@@ -265,9 +265,18 @@ impl crate::L1Blocks for L1Client {
         self.block_info(BlockTag::Number(number)).map_err(|error| error.to_string())
     }
 
-    fn latest(&self) -> Result<BlockInfo, String> {
-        self.block_info(BlockTag::Latest)
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "the L1 node has no latest block".to_owned())
+    fn block_by_label(&self, label: crate::L1Label) -> Result<Option<BlockInfo>, String> {
+        let tag = match label {
+            crate::L1Label::Latest => BlockTag::Latest,
+            crate::L1Label::Safe => BlockTag::Safe,
+            crate::L1Label::Finalized => BlockTag::Finalized,
+        };
+        self.block_info(tag).map_err(|error| error.to_string())
+    }
+
+    fn logs(&self, address: Address, block_hash: B256) -> Result<Vec<alloy_primitives::Log>, String> {
+        Self::logs(self, address, block_hash)
+            .map(|logs| logs.into_iter().map(|log| log.inner).collect())
+            .map_err(|error| error.to_string())
     }
 }
