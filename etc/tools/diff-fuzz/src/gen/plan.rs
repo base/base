@@ -1621,7 +1621,12 @@ impl<'a> Planner<'a> {
         // A delegation change needs the protocol nonce; one in ten tries another nonce anyway.
         let delegation_ok = mode == "protocol" || self.rng.chance(10);
         let account_changes = if delegation_ok && self.rng.chance(15) {
-            vec![AccountChange::Delegation(Delegation { target: self.delegate() })]
+            // The designator the change writes must be a known code for the post state.
+            let target = self.delegate();
+            let mut designator = vec![0xef, 0x01, 0x00];
+            designator.extend_from_slice(target.as_slice());
+            self.new_codes.push(designator.into());
+            vec![AccountChange::Delegation(Delegation { target })]
         } else {
             Vec::new()
         };
