@@ -7,7 +7,10 @@ use std::{
     fmt,
     io::{self, BufReader, Read, Write},
     net::{TcpStream, ToSocketAddrs},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -22,11 +25,12 @@ use super::{
     jsonrpc::{INTERNAL_ERROR, Id, MAX_SIZE, RpcError, TwoPointZero},
 };
 
-/// An `http://` execution client endpoint.
-#[derive(Debug)]
+/// An `http://` or `https://` execution client endpoint.
 pub(super) struct Forwarder {
     host: String,
     port: u16,
+    /// The TLS configuration of an `https://` endpoint.
+    tls: Option<Arc<rustls::ClientConfig>>,
     /// The path and query requests are posted to.
     target: String,
     /// `Basic` credentials from the URL's user info.
@@ -97,6 +101,18 @@ impl<'de> Deserialize<'de> for Response<'de> {
     }
 }
 
+impl fmt::Debug for Forwarder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scheme = if self.tls.is_some() { "https" } else { "http" };
+        write!(f, "Forwarder({scheme}://{}:{}{})", self.host, self.port, self.target)
+    }
+}
+
+/// A connection to the endpoint, plain or TLS.
+trait Stream: Read + Write {}
+
+impl<T: Read + Write> Stream for T {}
+
 fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -110,12 +126,18 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 impl Forwarder {
-    /// A forwarder to `url`, with base-consensus's `--rpc.timeout` per request. Only `http://`
-    /// endpoints are supported.
+    /// A forwarder to `url`, with base-consensus's `--rpc.timeout` per request. `https://`
+    /// endpoints are verified against the Mozilla roots (jsonrpsee uses the platform's store).
     pub(super) fn new(url: &str, timeout: Duration) -> Result<Self, String> {
-        let rest = url
-            .strip_prefix("http://")
-            .ok_or_else(|| format!("--rpc.execution-forwarding-endpoint {url}: only http:// endpoints are supported"))?;
+        let flag = "--rpc.execution-forwarding-endpoint";
+        let (rest, tls) = match (url.strip_prefix("http://"), url.strip_prefix("https://")) {
+            (Some(rest), _) => (rest, None),
+            (None, Some(rest)) => {
+                (rest, Some(crate::http::tls_config().map_err(|error| format!("{flag} {url}: tls: {error}"))?))
+            }
+            (None, None) => return Err(format!("{flag} {url}: only http:// and https:// endpoints are supported")),
+        };
+        let default_port = if tls.is_some() { 443 } else { 80 };
         let (authority, target) = match rest.find(['/', '?']) {
             Some(i) if rest.as_bytes()[i] == b'/' => (&rest[..i], rest[i..].to_owned()),
             Some(i) => (&rest[..i], format!("/{}", &rest[i..])),
@@ -128,23 +150,23 @@ impl Forwarder {
         let authorization = userinfo
             .and_then(|userinfo| userinfo.split_once(':'))
             .map(|(user, password)| format!("Basic {}", base64(format!("{user}:{password}").as_bytes())));
-        let bad = || format!("--rpc.execution-forwarding-endpoint {url}: bad host or port");
+        let bad = || format!("{flag} {url}: bad host or port");
         let port = |text: &str| text.parse::<u16>().map_err(|_| bad());
         let (host, port) = match hostport.strip_prefix('[') {
             Some(bracketed) => match bracketed.split_once(']').ok_or_else(bad)? {
-                (host, "") => (host, 80),
+                (host, "") => (host, default_port),
                 (host, rest) => (host, port(rest.strip_prefix(':').ok_or_else(bad)?)?),
             },
             None => match hostport.rsplit_once(':') {
                 Some((host, text)) => (host, port(text)?),
-                None => (hostport, 80),
+                None => (hostport, default_port),
             },
         };
         if host.is_empty() {
             return Err(bad());
         }
         let host = host.to_owned();
-        Ok(Self { host, port, target, authorization, timeout, next_id: AtomicU64::new(0) })
+        Ok(Self { host, port, tls, target, authorization, timeout, next_id: AtomicU64::new(0) })
     }
 
     /// Calls `method` with the raw `params` and returns the endpoint's result or error.
@@ -196,13 +218,24 @@ impl Forwarder {
             head.push_str(&format!("authorization: {authorization}\r\n"));
         }
         head.push_str("\r\n");
-        let mut writer = stream.try_clone()?;
-        writer.write_all(head.as_bytes())?;
-        writer.write_all(body.as_bytes())?;
+        // A clone of the socket sets the read timeout under the TLS session.
+        let socket = stream.try_clone()?;
+        let mut stream: Box<dyn Stream> = match &self.tls {
+            None => Box::new(stream),
+            Some(config) => {
+                let name = rustls::pki_types::ServerName::try_from(self.host.clone()).map_err(io::Error::other)?;
+                let connection = rustls::ClientConnection::new(Arc::clone(config), name).map_err(io::Error::other)?;
+                Box::new(rustls::StreamOwned::new(connection, stream))
+            }
+        };
+        socket.set_read_timeout(Some(self.timeout))?;
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(body.as_bytes())?;
+        stream.flush()?;
         let mut reader = BufReader::new(stream);
         let remaining = || deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
         loop {
-            reader.get_ref().set_read_timeout(Some(remaining()))?;
+            socket.set_read_timeout(Some(remaining()))?;
             let (status_line, headers) = match http::read_head(&mut reader, false) {
                 Ok(Some(head)) => head,
                 Ok(None) => return Err(io::ErrorKind::UnexpectedEof.into()),

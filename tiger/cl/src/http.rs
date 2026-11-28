@@ -132,16 +132,7 @@ impl Http {
         if host.is_empty() {
             return Err(format!("{url}: no host"));
         }
-        let tls = if tls {
-            let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let builder = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|error| format!("{url}: tls: {error}"))?;
-            Some(Arc::new(builder.with_root_certificates(roots).with_no_client_auth()))
-        } else {
-            None
-        };
+        let tls = if tls { Some(tls_config().map_err(|error| format!("{url}: tls: {error}"))?) } else { None };
         Ok(Self {
             host: host.to_owned(),
             port,
@@ -227,6 +218,15 @@ impl Http {
             }
         })
     }
+}
+
+/// The TLS client configuration for `https://` endpoints: rustls with the `ring` provider,
+/// verifying against the Mozilla roots.
+pub(crate) fn tls_config() -> Result<Arc<rustls::ClientConfig>, rustls::Error> {
+    let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?;
+    Ok(Arc::new(builder.with_root_certificates(roots).with_no_client_auth()))
 }
 
 /// Reads an HTTP/1.1 response: its status code, whether the connection stays open after it, and
