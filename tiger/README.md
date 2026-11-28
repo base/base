@@ -283,6 +283,7 @@ for malloc) made exec p90 slower in every round.
 | `precompiles/` | `base-tiger-precompiles` | Base native precompiles (activation and policy registries, B-20 tokens and factory, transaction context, nonce manager), ported from `base-common-precompiles`, with their storage module: the `PrecompileStorageProvider` boundary, the fixed gas schedule, and the slot and string/array helpers the hand-written storage layouts use. |
 | `net/` | `base-tiger-net` | Peer-to-peer networking and EL sync: discv5, RLPx, eth/69 (client and server), peers, header and body downloader. |
 | `p2p/` | `base-tiger-p2p` | Experimental tp2p protocol (feature `tp2p`, off by default): Noise XK transport, peer exchange, EL block and witness sync, and the CL gossip transport `base-consensus` can use. |
+| `cl/` | `base-tiger-cl` | The embedded consensus layer (`tiger node --cl`): base-consensus's engine driver, derivation actor and L1 watcher over the in-process EL, the L1 and beacon clients, the safe-head database, unsafe block gossip over libp2p and tp2p with its bridge, the node RPC, and (feature `diff-adapter`) the CL fuzz adapter. |
 | `node/` | `base-tiger` | The `tiger` binary: node, Engine API, JSON-RPC, and (feature `diff-adapter`) the differential fuzz adapter. |
 
 ## Dependencies
@@ -313,6 +314,7 @@ Every direct dependency and why it is here. Anything not listed is pulled in by 
 | `getrandom` | Random node keys, nonces and ephemeral keys from the OS. |
 | `rustls` | TLS for an `https://` stateless upstream (operators' proof endpoints are https) and, in the consensus layer, for `https://` L1 RPC and beacon endpoints; `ring` provider, no aws-lc. |
 | `webpki-roots` | The Mozilla root certificates rustls verifies the upstream's certificate against. |
+| `base-protocol`, `base-consensus-derive`, `base-consensus-upgrades` (cl) | The derivation specification, reused unchanged as the EL reuses `base-common-*`: frames, channels, singular and span batches and their validity rules, the pipeline stages (Holocene and later), the attributes builder and the upgrade transactions. No reth or revm in their trees; they bring `brotli` and `miniz_oxide` (channel decompression, which tiger would otherwise have to write) and `unsigned-varint`. |
 | `c-kzg` (cl) | KZG commitments of L1 blobs, checked against their versioned hashes as base-consensus's beacon client does (already in the tree through evm2's point evaluation precompile, with the same trusted setup). |
 | `async-trait` (cl) | The derivation pipeline's provider traits are `async_trait`s; tiger implements them with synchronous bodies and polls the pipeline to completion without a runtime. |
 | `cc` (build) | Compiles the vendored libmdbx C sources. |
