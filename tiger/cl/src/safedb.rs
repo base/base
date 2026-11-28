@@ -3,7 +3,7 @@
 //! `optimism_safeHeadAtL1Block`.
 //!
 //! On disk it is an append-only log of fixed-size records, each fsynced before the call returns:
-//! an update inserts (or replaces) one entry, a reset applies base-consensus's reset rule. A torn
+//! an update inserts (or replaces) one entry, a reset rewinds to the reset safe head. A torn
 //! or corrupt tail record is dropped on open. Writes go through [`FileFaults`], so tiger's
 //! `TIGER_FAULT` layer counts and breaks them like the store's.
 
@@ -147,9 +147,12 @@ impl SafeDb {
     }
 
     /// Drops entries from the first one at or after `safe_head`'s L1 origin whose L2 head is at or
-    /// beyond `safe_head`, and records `safe_head` at its origin (base-consensus's
-    /// `safe_head_reset`); a no-op when no entry reaches it.
+    /// beyond `safe_head`, and records `safe_head` at its origin; a no-op when no entry reaches
+    /// it, and for an unset head (zero hash), so entries below a real reset point always survive.
     pub fn reset(&mut self, safe_head: L2BlockInfo) -> io::Result<()> {
+        if safe_head.block_info.hash == B256::ZERO {
+            return Ok(());
+        }
         let entry = SafeHeadEntry {
             l1_hash: safe_head.l1_origin.hash,
             l2_hash: safe_head.block_info.hash,
@@ -208,8 +211,9 @@ mod tests {
         let expect: Vec<(u64, u64)> = vec![(2, 18), (3, 10)];
         let got: Vec<(u64, u64)> = db.entries().iter().map(|(k, v)| (*k, v.l2_number)).collect();
         assert_eq!(got, expect);
-        // A reset no entry reaches changes nothing.
+        // A reset no entry reaches changes nothing, and neither does an unset head.
         db.reset(l2(50, 9)).unwrap();
+        db.reset(L2BlockInfo::default()).unwrap();
         assert_eq!(db.entries().len(), 2);
         assert_eq!(db.safe_head_at(4).unwrap().1.l2_number, 10);
         assert_eq!(db.safe_head_at(2).unwrap().1.l2_number, 18);

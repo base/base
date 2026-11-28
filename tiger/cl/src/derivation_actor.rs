@@ -199,11 +199,12 @@ impl<P: Pipeline> DerivationActor<P> {
 
     /// A signal from the engine (reset or flush).
     pub fn on_signal(&mut self, signal: Signal, safedb: Option<&Mutex<SafeDb>>) -> Result<(), String> {
-        if let Signal::Reset(_) = signal {
+        if let Signal::Reset(reset) = signal {
             self.finalizer.clear();
             self.pending_derived_from = None;
+            // The safe-head database rewinds to the safe head the pipeline resets to.
             if let Some(db) = safedb
-                && let Err(error) = db.lock().expect("safedb lock").reset(self.confirmed_safe_head)
+                && let Err(error) = db.lock().expect("safedb lock").reset(reset.l2_safe_head)
             {
                 eprintln!("tiger-cl: failed to reset safe head db: {error}");
             }
