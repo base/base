@@ -40,6 +40,9 @@ pub(crate) const MAX_CODE_BYTES: usize = 64 << 20;
 struct Shard {
     accounts: HashMap<Address, Option<AccountInfo>>,
     storage: HashMap<(Address, U256), U256>,
+    /// How many of `storage`'s slots each address has, so clearing an address's storage scans
+    /// the shard only when it holds some (a deleted account rarely has cached slots).
+    slot_counts: HashMap<Address, u32>,
     codes: HashMap<B256, Bytecode>,
     code_bytes: usize,
 }
@@ -51,25 +54,40 @@ const EVICT_FRACTION: usize = 64;
 const OVERSHOOT_FRACTION: usize = 8;
 
 /// Inserts into `map` unless it is full beyond its overshoot (see [`OVERSHOOT_FRACTION`]) until
-/// [`ExecCache::apply`] trims it.
-fn bounded_insert<K: std::hash::Hash + Eq, V>(map: &mut HashMap<K, V>, cap: usize, key: K, value: V) {
+/// [`ExecCache::apply`] trims it. Returns whether `key` is new.
+fn bounded_insert<K: std::hash::Hash + Eq, V>(map: &mut HashMap<K, V>, cap: usize, key: K, value: V) -> bool {
     if map.len() < cap + cap / OVERSHOOT_FRACTION || map.contains_key(&key) {
-        map.insert(key, value);
+        return map.insert(key, value).is_none();
+    }
+    false
+}
+
+/// Counts one fewer cached slot of `address`.
+fn uncount(counts: &mut HashMap<Address, u32>, address: &Address) {
+    let count = counts.get_mut(address).expect("a cached slot is counted");
+    *count -= 1;
+    if *count == 0 {
+        counts.remove(address);
     }
 }
 
 /// Trims `map` to below `cap` by dropping every n-th entry in table order. Table order is hash
 /// order, so entries of every age go alike. (Taking the first entries instead takes mostly the
 /// newest: the scan starts where earlier evictions emptied the table, where new entries land.)
-fn trim<K, V>(map: &mut HashMap<K, V>, cap: usize) {
+/// `dropped` sees each key dropped.
+fn trim<K, V>(map: &mut HashMap<K, V>, cap: usize, mut dropped: impl FnMut(&K)) {
     if map.len() <= cap {
         return;
     }
     let every = map.len() / (map.len() - cap + cap / EVICT_FRACTION);
     let mut index = 0;
-    map.retain(|_, _| {
+    map.retain(|key, _| {
         index += 1;
-        index % every != 0
+        let keep = index % every != 0;
+        if !keep {
+            dropped(key);
+        }
+        keep
     });
 }
 
@@ -138,8 +156,8 @@ impl ExecCache {
     /// Caches storage `slot` of `address` as the head's state reads it.
     pub fn put_storage(&self, generation: u64, address: Address, slot: U256, value: U256) {
         let mut shard = self.slot_shard(&address, &slot);
-        if self.current(generation) {
-            bounded_insert(&mut shard.storage, MAX_SLOTS / SHARDS, (address, slot), value);
+        if self.current(generation) && bounded_insert(&mut shard.storage, MAX_SLOTS / SHARDS, (address, slot), value) {
+            *shard.slot_counts.entry(address).or_default() += 1;
         }
     }
 
@@ -177,8 +195,14 @@ impl ExecCache {
             .collect();
         if !cleared.is_empty() {
             for shard in &self.shards {
-                let mut shard = shard.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let shard = &mut *shard.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !cleared.iter().any(|address| shard.slot_counts.contains_key(address)) {
+                    continue;
+                }
                 shard.storage.retain(|(address, _), _| !cleared.contains(address));
+                for address in &cleared {
+                    shard.slot_counts.remove(address);
+                }
             }
         }
         for (address, slot, value) in &changes.storage {
@@ -196,9 +220,10 @@ impl ExecCache {
         }
         // Off the execution path: the block is validated and the next one not started.
         for shard in &self.shards {
-            let mut shard = shard.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            trim(&mut shard.accounts, MAX_ACCOUNTS / SHARDS);
-            trim(&mut shard.storage, MAX_SLOTS / SHARDS);
+            let shard = &mut *shard.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            trim(&mut shard.accounts, MAX_ACCOUNTS / SHARDS, |_| {});
+            let counts = &mut shard.slot_counts;
+            trim(&mut shard.storage, MAX_SLOTS / SHARDS, |(address, _)| uncount(counts, address));
         }
     }
 
@@ -216,7 +241,7 @@ mod tests {
     use alloy_primitives::{Address, B256, Bytes, U256};
     use base_tiger_trie::{AccountInfo, BlockChanges};
 
-    use super::{EVICT_FRACTION, ExecCache, MAX_ACCOUNTS};
+    use super::{EVICT_FRACTION, ExecCache, MAX_ACCOUNTS, MAX_SLOTS};
 
     fn account(nonce: u64) -> Option<AccountInfo> {
         Some(AccountInfo { nonce, ..AccountInfo::default() })
@@ -307,5 +332,27 @@ mod tests {
         };
         let (newest, oldest) = (survived(filled + 19_000..filled + 20_000), survived(0..filled));
         assert!(newest > 0.9 && newest >= oldest, "newest {newest}, oldest {oldest}");
+    }
+
+    /// Trims keep the per-address slot counts exact, so deleting an account still drops every
+    /// slot of it that survived the trim, and nothing else.
+    #[test]
+    fn deleting_an_account_after_a_trim_drops_its_slots() {
+        let cache = ExecCache::default();
+        for index in 0..MAX_SLOTS as u64 + 100_000 {
+            cache.put_storage(cache.generation(), address(index % 64), U256::from(index / 64), U256::from(1));
+        }
+        cache.apply(&BlockChanges::default());
+        let (deleted, kept) = (address(7), address(8));
+        cache.apply(&BlockChanges { accounts: vec![(deleted, None)], ..BlockChanges::default() });
+        let mut kept_slots = 0;
+        for shard in &cache.shards {
+            let shard = shard.lock().unwrap();
+            assert!(shard.storage.len() <= MAX_SLOTS / 16, "trimmed");
+            assert_eq!(shard.slot_counts.values().map(|count| *count as usize).sum::<usize>(), shard.storage.len());
+            assert!(!shard.storage.keys().any(|(address, _)| *address == deleted));
+            kept_slots += shard.storage.keys().filter(|(address, _)| *address == kept).count();
+        }
+        assert!(kept_slots > 0);
     }
 }
