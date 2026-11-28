@@ -504,7 +504,7 @@ pub(super) mod test_utils {
                 genesis[field] = value.clone();
             }
         }
-        let genesis = Genesis::parse(&genesis.to_string()).expect("test genesis parses");
+        let genesis = Genesis::parse(&genesis.to_string(), &[]).expect("test genesis parses");
         Node::open(dir, genesis, None).expect("test node opens")
     }
 

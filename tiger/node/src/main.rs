@@ -241,7 +241,7 @@ impl NodeArgs {
     }
 
     fn run(self) -> Result<(), String> {
-        let genesis = Genesis::load(&self.chain)?;
+        let genesis = Genesis::load(&self.chain, &[])?;
         eprintln!(
             "tiger: chain {} genesis {} {}",
             genesis.chain.chain_id, genesis.header.number, genesis.hash

@@ -9,7 +9,9 @@ use alloy_eips::{eip1559::INITIAL_BASE_FEE, eip7685::EMPTY_REQUESTS_HASH};
 use alloy_genesis::Genesis as GethGenesis;
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256, b256, keccak256};
 use base_common_consensus::Predeploys;
-use base_common_genesis::{BaseFeature, BaseUpgradeConfig, FeeConfig, UpgradeConfig};
+use base_common_genesis::{
+    BaseFeature, BaseUpgrade, BaseUpgradeConfig, FeeConfig, UpgradeActivation, UpgradeConfig,
+};
 use base_tiger_evm::ChainSpec;
 use serde::Deserialize;
 
@@ -69,30 +71,64 @@ impl Genesis {
     const BASE_SEPOLIA_HASH: B256 =
         b256!("0dcc9e089e30b90ddfc55be9a37dd15bc551aeee999d2e2b51414c54eaf934e4");
 
-    /// The chain named by `--chain`: `base`, `base-sepolia`, or a path to a genesis file.
-    pub fn load(chain: &str) -> Result<Self, String> {
+    /// The chain named by `--chain`: `base`, `base-sepolia`, or a path to a genesis file, with
+    /// `activations` (an L1 upgrade-signal schedule read at startup) applied over its upgrades.
+    pub fn load(chain: &str, activations: &[(BaseUpgrade, UpgradeActivation)]) -> Result<Self, String> {
         match chain {
-            "base" | "base-mainnet" => Ok(Self::built_in(ChainSpec::base_mainnet(), Self::BASE_MAINNET_HASH)),
-            "base-sepolia" => Ok(Self::built_in(ChainSpec::base_sepolia(), Self::BASE_SEPOLIA_HASH)),
+            "base" | "base-mainnet" => {
+                Self::built_in(ChainSpec::base_mainnet(), Self::BASE_MAINNET_HASH, activations)
+            }
+            "base-sepolia" => Self::built_in(ChainSpec::base_sepolia(), Self::BASE_SEPOLIA_HASH, activations),
             path => {
                 let json = std::fs::read_to_string(path)
                     .map_err(|error| format!("reading genesis {path}: {error}"))?;
-                Self::parse(&json)
+                Self::parse(&json, activations)
             }
         }
     }
 
-    fn built_in(chain: ChainSpec, hash: B256) -> Self {
+    /// A built-in chain. Its genesis header is a stub under the legacy hash, which `activations`
+    /// leave unchanged: no upgrade is active at either chain's genesis.
+    fn built_in(
+        mut chain: ChainSpec,
+        hash: B256,
+        activations: &[(BaseUpgrade, UpgradeActivation)],
+    ) -> Result<Self, String> {
+        Self::apply_activations(&mut chain, activations)?;
         let header = Header {
             number: chain.genesis_number,
             timestamp: chain.genesis_timestamp,
             ..Header::default()
         };
-        Self { chain, header, hash, alloc: None }
+        Ok(Self { chain, header, hash, alloc: None })
     }
 
-    /// Parses a genesis file, building its chain spec and genesis header as base-reth does.
-    pub fn parse(json: &str) -> Result<Self, String> {
+    /// Applies an L1 upgrade-signal schedule to `chain`'s upgrades, as base-reth's
+    /// `UpgradeActivationSink for BaseChainSpec`: only execution upgrades enter its fork
+    /// schedule, so contract-only ones (Delta, PectraBlobSchedule, Zenith) keep the chain's own
+    /// times, and a Beryl schedule needs a non-zero activation admin.
+    fn apply_activations(
+        chain: &mut ChainSpec,
+        activations: &[(BaseUpgrade, UpgradeActivation)],
+    ) -> Result<(), String> {
+        let check = |chain: &ChainSpec| {
+            if chain.upgrades.base.beryl.is_some() && chain.activation_admin.is_none_or(|admin| admin.is_zero()) {
+                return Err(format!("Beryl-enabled chain {} needs a non-zero activationAdminAddress", chain.chain_id));
+            }
+            Ok(())
+        };
+        // base-reth checks the chain spec when it builds it and again after each activation.
+        check(chain)?;
+        for (upgrade, activation) in activations.iter().filter(|(upgrade, _)| upgrade.is_execution()) {
+            chain.upgrades.set_activation(*upgrade, *activation);
+            check(chain)?;
+        }
+        Ok(())
+    }
+
+    /// Parses a genesis file with `activations` applied, building its chain spec and genesis
+    /// header as base-reth does (the header after `refresh_genesis_header`).
+    pub fn parse(json: &str, activations: &[(BaseUpgrade, UpgradeActivation)]) -> Result<Self, String> {
         let genesis: GethGenesis =
             serde_json::from_str(json).map_err(|error| format!("parsing genesis: {error}"))?;
         let config: BaseConfig = genesis
@@ -125,7 +161,7 @@ impl Genesis {
             jovian_time: config.jovian_time,
             base: config.base,
         };
-        let chain = ChainSpec {
+        let mut chain = ChainSpec {
             chain_id: genesis.config.chain_id,
             upgrades,
             fee_config,
@@ -134,14 +170,7 @@ impl Genesis {
             block_time: config.block_time.unwrap_or_default(),
             activation_admin: config.activation_admin_address,
         };
-        if chain.upgrades.base.beryl.is_some()
-            && chain.activation_admin.is_none_or(|admin| admin.is_zero())
-        {
-            return Err(format!(
-                "Beryl-enabled chain {} needs a non-zero activationAdminAddress",
-                chain.chain_id
-            ));
-        }
+        Self::apply_activations(&mut chain, activations)?;
         if genesis.config.london_block != Some(0) {
             return Err("only chains with London at genesis are supported".into());
         }
@@ -234,4 +263,41 @@ pub fn genesis_changes(alloc: &BTreeMap<Address, GenesisAccount>) -> base_tiger_
         }
     }
     changes
+}
+
+#[cfg(test)]
+mod tests {
+    use base_common_genesis::{BaseUpgrade, UpgradeActivation};
+
+    use super::Genesis;
+    use crate::rpc::test_utils::genesis;
+
+    /// An L1 schedule applied at startup moves execution upgrades only and rebuilds the genesis
+    /// header, as base-reth's chain spec sink and `refresh_genesis_header` do.
+    #[test]
+    fn startup_activations_move_execution_upgrades_and_rebuild_the_header() {
+        let json = genesis().to_string();
+        let plain = Genesis::parse(&json, &[]).unwrap();
+        assert!(plain.header.parent_beacon_block_root.is_some());
+
+        let at_genesis = [(BaseUpgrade::Ecotone, UpgradeActivation::Timestamp(0))];
+        assert_eq!(Genesis::parse(&json, &at_genesis).unwrap().hash, plain.hash);
+
+        let schedule = [
+            (BaseUpgrade::Delta, UpgradeActivation::Timestamp(7)),
+            (BaseUpgrade::Ecotone, UpgradeActivation::Timestamp(5)),
+            (BaseUpgrade::Isthmus, UpgradeActivation::Never),
+        ];
+        let moved = Genesis::parse(&json, &schedule).unwrap();
+        assert_eq!(moved.chain.upgrades.delta_time, None);
+        assert_eq!(moved.chain.upgrades.ecotone_time, Some(5));
+        assert_eq!(moved.chain.upgrades.isthmus_time, None);
+        assert_eq!(moved.header.parent_beacon_block_root, None);
+        assert_eq!(moved.header.requests_hash, None);
+        assert_ne!(moved.hash, plain.hash);
+
+        let beryl = [(BaseUpgrade::Beryl, UpgradeActivation::Timestamp(9))];
+        assert!(Genesis::parse(&json, &beryl).unwrap_err().contains("activationAdminAddress"));
+        assert!(Genesis::load("base", &beryl).is_ok());
+    }
 }

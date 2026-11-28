@@ -146,7 +146,7 @@ fn fill_exec_cache(cache: &crate::ExecCache) {
 
 fn replay(options: &Replay) -> Result<(), String> {
     let blocks = read_blocks(&options.blocks)?;
-    let node = Node::open(&options.datadir, Genesis::load(&options.chain)?, None)?;
+    let node = Node::open(&options.datadir, Genesis::load(&options.chain, &[])?, None)?;
     {
         let mut chain = node.chain.write().expect("chain lock");
         chain.set_persistence(u64::MAX, 0, None)?;
