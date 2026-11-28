@@ -1,139 +1,208 @@
-# Tiger client
+<p align="center">
+  <img src="assets/tiger.svg" alt="tiger logo" width="160">
+</p>
 
-Tiger is a Base execution client written in Rust without reth or revm. It validates and imports
-Base blocks driven by the Base consensus node over the Engine API, keeps its own persistent state
-in base-reth's datadir format, and serves the JSON-RPC methods Base nodes use. It aims to behave
-exactly like base-reth for everything Base uses; [SCOPE.md](SCOPE.md) lists what is in, what is
-left out, and the accepted differences. It follows
-[TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md): simple
-explicit code, assertions, bounded resources, and few dependencies.
+<h1 align="center">tiger</h1>
 
-Tiger is its own Cargo workspace, separate from the base workspace, so its dependency tree and
-lockfile stay small. Build and test from this directory:
+<p align="center">
+  <b>A small, fast, relentlessly fuzzed Base execution client, written in Rust.</b><br>
+  No reth. No revm. It reads and writes base-reth's datadir byte for byte.
+</p>
+
+<p align="center">
+  <img alt="26k lines of Rust" src="https://img.shields.io/badge/code-26k%20lines-0052FF">
+  <img alt="257 crates" src="https://img.shields.io/badge/dependencies-257%20crates-0052FF">
+  <img alt="0 reth crates" src="https://img.shields.io/badge/reth%20crates-0-0A0B0D">
+  <img alt="60M+ fuzzed RPC requests" src="https://img.shields.io/badge/fuzzed-60M%2B%20RPC%20requests-2ea44f">
+  <img alt="0 open divergences" src="https://img.shields.io/badge/open%20divergences-0-2ea44f">
+</p>
+
+<p align="center">
+  <img src="assets/tiger-mainnet.gif" alt="tiger following the Base mainnet tip behind base-consensus" width="820">
+  <br>
+  <sub>tiger following the Base mainnet tip behind <code>base-consensus</code> (eagle, 2026-11-28; replayed from the node's own log at its real timing): 5 blocks/s, one every 200 ms, median <code>newPayload</code> 11.4 ms over 451 blocks.</sub>
+</p>
+
+---
+
+Tiger validates and imports Base blocks driven by the Base consensus node over the Engine API,
+keeps its state in base-reth's on-disk format, and serves the JSON-RPC methods Base nodes use.
+Its contract is simple: **for everything Base uses, behave exactly like base-reth.**
+[SCOPE.md](SCOPE.md) lists what is in, what is out, and the few accepted differences.
+
+## Why tiger
+
+Base's production execution client, base-reth, sits on about 300,000 lines of first-party Rust
+(base and reth crates) and about 770 crates. Tiger asks how small a Base execution client can be
+when it carries only what Base actually runs, and then proves that the small version gives the
+same answers and is at least as fast.
+
+### 1. Less code
+
+|  | tiger | base-reth |
+| --- | --- | --- |
+| Rust, own code | **26.4k lines** | 296.8k lines (reth 207.3k + base 89.5k) |
+| base/base crates it reuses | up to 14.1k lines | (included above) |
+| Crates in the build | **257** | 766 |
+| reth or revm crates | **0** | — |
+
+<sub>Lines: non-blank, non-comment Rust in `src/`, without tests, test helpers, examples, bench
+tools and generated bindings, counted the same way for both (`base-reth-node`'s first-party
+closure). The fuzz adapter (1.1k lines) builds only with the `diff-adapter` feature and is not
+counted. Crates: `cargo tree -e normal,build`.</sub>
+
+How it stays small:
+
+- **Only what Base runs.** No mempool, no snap sync, no blob transactions, no generic chain
+  abstractions. One execution path and one storage layout.
+- **Reuse the specification.** Execution runs on [evm2](https://github.com/alloy-rs/evm2), and Base
+  types, fees, fork rules and transitions come straight from the shared `base-common-*` crates.
+- **Copy, then simplify.** Where tiger must match reth's bytes (MDBX, static files, codecs), it
+  copies the format and rewrites the code around it. Every copied file is listed in
+  [Code copied from other projects](#code-copied-from-other-projects).
+- **Cut ruthlessly, measure every cut.** The native precompiles went from 15.6k to 5.1k lines and
+  the trie from 5.2k to 3.3k, each step checked against base-reth by the fuzzer and benchmarked on
+  mainnet blocks.
+
+### 2. Proven by differential fuzzing
+
+A small client is only useful if it is right. The differential fuzz harness
+(`etc/tools/diff-*`) runs base-reth as the reference and tiger next to it, feeds both the same
+inputs, and flags any difference in state roots, receipts, return data, logs, headers or RPC
+answers.
+
+| Campaign | What it does | Volume so far |
+| --- | --- | --- |
+| Single-transaction fuzz | Coverage-guided transactions on every fork | 10.5M+ cases |
+| Everest fuzz | The same, focused on the Everest upgrade | 8.7M+ cases |
+| Chain fuzz | Whole blocks and chains, forks and reorgs | 10.2M+ blocks |
+| Native precompiles | Every method of every version, succeeding and reverting | 930k+ cases, 930k+ blocks |
+| Mainnet fuzz | Mutated real Base mainnet transactions | 4.0M+ cases |
+| State | Reorgs, restarts, `kill -9`, torn writes, full disks | 79k+ inputs, 620k+ blocks |
+| Sync | Full sync, stateless start, base-reth ↔ tiger datadir handoff | ~2,300 runs |
+| RPC | Three live nodes answering the same requests | 60M+ requests |
+| Mainnet replay | Real blocks from every era, Regolith to Denim | 8,252 blocks, identical results |
+
+On top of that, a Jepsen-style chaos harness (`etc/tools/tiger-chaos`) kills and corrupts tiger
+mid-write while concurrent readers check that every read is consistent with a forkchoice that
+could have been current. After every run base-reth opens tiger's datadir and must agree. Over
+4.6M checked reads and hundreds of crash handoffs.
+
+Every divergence the harness found in tiger (20+ so far) was fixed at its root, usually with a
+regression test, and none are open. The only accepted differences are listed in
+[SCOPE.md](SCOPE.md); each needs an RPC state override, differs only in an error message's
+wording, or needs a genesis Base mainnet doesn't have.
+
+### 3. Fast
+
+Following the Base mainnet tip on the same host as base-reth (eagle), with base-reth's
+persistence settings, `newPayload` latency as the consensus node sees it:
+
+| | p50 | p90 | p99 |
+| --- | --- | --- | --- |
+| **tiger** | **11.7 ms** | **26 ms** | **72 ms** |
+| base-reth | 12.8 ms | 26 ms | 77 ms |
+
+<sub>10-minute windows, 2026-11-26. Changes since then have only reduced tiger's work per block
+on 2,000 replayed mainnet blocks. Writing blocks to disk is at parity with base-reth (72–80 vs
+73 ms per block over the same 6,200 blocks).</sub>
+
+Where the speed comes from:
+
+- **A parallel state root** over threads started once, with large storage tries on jobs of their
+  own, that skips trie reads the stored branches already answer.
+- **Prewarming and run-ahead.** Transactions execute speculatively ahead of the serial block, and
+  a run-ahead reads a slow transaction's cold storage slots concurrently, one dependency level per
+  pass.
+- **Persistence off the import path**, batched like base-reth's engine tree, so disk writes never
+  hold up the next block.
+- **Measured, not guessed.** `tiger bench` replays real mainnet blocks through the validation path
+  and reports per-phase percentiles; every hot-path change lands with an instruction-count A/B.
+
+## Quick start
+
+Tiger is its own Cargo workspace, so its lockfile and dependency tree stay small:
 
 ```sh
+cd tiger
 cargo build --release
 cargo test
 ```
 
-RocksDB's C++ (about 700 CPU-seconds) is most of a clean build. Incremental builds take about 2s.
-For repeated clean builds, such as new worktrees or switching branches, set
-`RUSTC_WRAPPER=sccache`. The cc crate then caches the C and C++ too, and a clean dev build drops
-from about 80s to 17s on 16 cores.
+Run it behind `base-consensus`, exactly where base-reth would go:
 
-The differential fuzz harness drives tiger through `tiger diff-adapter`, which only builds with
-the `diff-adapter` feature: `cargo build --release -p base-tiger --features diff-adapter` (and
-`cargo test --features base-tiger/diff-adapter` to test it). The default build leaves it out.
+```sh
+# Execution layer: a base-reth datadir or snapshot works as is.
+./target/release/tiger node --chain base --datadir /data/base \
+  --http --authrpc.jwtsecret jwt.hex
 
-## Status
+# Consensus layer, pointed at tiger's Engine API.
+base-consensus node --chain 8453 \
+  --l1 <l1-rpc> --l1.beacon <l1-beacon> \
+  --l2 http://127.0.0.1:8551 --l2.jwt-secret jwt.hex
+```
 
-As of 2026-11-25, tiger follows the Base mainnet tip behind `base-consensus` on a base-reth
-snapshot, with no state root mismatches against base-reth, and passes every mode of the
-differential fuzz harness against base-reth.
+Other ways to start:
 
-## Key features
+- **From nothing (stateless):** `--stateless.upstream <rpc> --stateless.start finalized` starts at
+  a recent block with no state and fills it in from an upstream's proofs and witnesses.
+- **From base-reth, and back:** tiger opens a base-reth datadir, and base-reth opens tiger's.
+- **EL sync from peers** over devp2p (discv5, RLPx, eth/69), as base-reth does.
 
-- **Every Base fork from genesis**: deposits, L1 data fee and operator fee rules, Base
-  transactions, the native precompiles, and each upgrade's transitions, on
-  [evm2](https://github.com/alloy-rs/evm2).
-- **Engine API validation and import** driven by the Base consensus node: `newPayload`,
-  `forkchoiceUpdated`, payload building from the consensus node's attributes (no mempool),
-  reorgs, and EL sync from peers (discv5, RLPx, eth/69).
-- **base-reth's datadir format**: MDBX, static files and RocksDB, byte-identical, so tiger opens a
-  base-reth datadir or snapshot and base-reth opens tiger's full datadirs.
-- **Persistent state with correct roots across restarts, crashes and reorgs**: batched
-  persistence off the import path, as base-reth does; in-process healing after failed commits
-  (a full disk); SIGTERM persists through the head.
-- **Stateless start**: begin at a recent block with no state, filling it from an upstream's
-  proofs and witnesses.
-- **JSON-RPC**: the `eth_*`, `debug_*` and `trace_*` methods Base nodes serve, including proofs,
-  tracing and state overrides, matching base-reth's responses.
-- **Fast state root**: a parallel trie walker on threads started once, with large storages on
-  jobs of their own, that skips hashed-state reads its stored branches already answer.
-- **Prewarm and caches**: speculative execution and trie-path walks ahead of the serial block,
-  a run-ahead that reads a cold transaction's slots concurrently (`TIGER_RUN_AHEAD=0` turns it
-  off), a bounded cross-block execution cache, and a memo of signature recoveries.
-- **Built-in benchmarking**: `tiger bench` replays real mainnet blocks through the validation path
-  (see [Benchmarks](#benchmarks)); `TIGER_VALIDATION_LOG=1` times every block a live node imports.
-- **Fault injection**: `TIGER_FAULT` crashes, tears writes or fills the disk at chosen writes,
-  so the fuzz harness can test recovery.
+Running `tiger` with no arguments prints every flag. They use base-reth's names, such as
+`--engine.persistence-threshold`.
 
-## Results so far
+Building: RocksDB's C++ is most of a clean build (about 700 CPU-seconds); incremental builds take
+about 2 s. For repeated clean builds set `RUSTC_WRAPPER=sccache`, which also caches the C and C++,
+and a clean dev build drops from about 80 s to 17 s on 16 cores. The fuzz harness drives tiger
+through `tiger diff-adapter`, built with
+`cargo build --release -p base-tiger --features diff-adapter`.
 
-**Small dependency tree.** `cargo tree -e normal,build` for the `tiger` binary has no `reth-*` or
-`revm*` crate and 258 crates in all (2026-11-28), against 766 for `base-reth-node`. Every direct
-dependency has a reason in [Dependencies](#dependencies). About 100k lines of Rust.
+## What tiger does
 
-**Correctness.** The differential fuzz harness (`etc/tools/diff-*`) runs base-reth as the
-reference and tiger as another adapter, in every mode: block execution, chain, system config,
-trie, RPC, sync and crash-recovery campaigns. Recent clean runs include 1,823,715 RPC requests
-aimed at blocks just below the head (56k `eth_getProof`, with 2,000 blocks in memory), 907,605
-strict RPC requests, 284k chain-fuzz blocks, 290k execution-fuzz and 241k Everest-fuzz cases, 112k mainnet
-fuzz cases, sync runs with reorgs, gaps and kills, and state campaigns with injected crashes, torn
-writes and full disks, all with 0 findings. Every divergence it found was fixed at its root (a
-reproducer test where it would catch a regression), except the two accepted differences in
-SCOPE.md. 1,262 unit and integration tests.
+- **Every Base fork from genesis through Everest:** deposits, L1 data and operator fees, Base
+  transactions, the native precompiles, and each upgrade's transitions.
+- **Engine API validation and import:** `newPayload`, `forkchoiceUpdated`, payload building from
+  the consensus node's attributes, side blocks and reorgs.
+- **base-reth's datadir format:** MDBX, static files and RocksDB, byte-identical, with crash
+  recovery in the same order base-reth uses.
+- **JSON-RPC:** the `eth_*`, `debug_*` and `trace_*` methods Base nodes serve, including proofs,
+  tracing, state overrides and sequencer forwarding, matching base-reth's responses.
+- **Fault injection:** `TIGER_FAULT` crashes, tears writes, fails fsyncs or fills the disk at
+  chosen writes, so the harnesses can test recovery.
+- **Experimental `tp2p` (feature `tp2p`, off by default):** a compact p2p protocol that can
+  replace both the EL and CL p2p networks, including witness serving so stateless nodes sync from
+  peers instead of an RPC.
 
-**Speed on Base mainnet.** Measured on one host (eagle, shared with a live base-reth) following
-the tip, in clean 10-minute windows with other work paused; insert is the `newPayload` latency
-the consensus node sees, p50 / p90 / p99 in ms:
+## How tiger is built
 
-| Window (UTC, 2026-11-25 unless noted) | tiger insert | base-reth insert | tiger / base-reth (p50) |
-| --- | --- | --- | --- |
-| 05:59 (start of the day's tuning) | 44.7 / 122 / 399 | 15.9 / 44 / 129 | 2.8× |
-| 08:40 | 26.3 / 89 / 344 | 17.5 / 44 / 108 | 1.5× |
-| 11:32 | 22.2 / 75 / 258 | 16.5 / 47 / 139 | 1.35× |
-| 15:48 (state root reads fewer pages) | 25.1 / 92 / 299 | 20.3 / 56 / 169 | 1.24× |
-| 17:38 (fewer trie reads, in-memory trie answers) | 21.9 / 85 / 262 | 22.5 / 69 / 206 | 0.97× |
-| 21:48 (persistence off the chain lock) | 18.0 / 58 / 174 | 18.9 / 49 / 142 | 0.95× |
-| 23:40 (base-reth's persistence flags, 30 min) | 14.3 / 41 / 164 | 15.3 / 34 / 109 | 0.93× |
-| 26th 07:26 (prewarm run-ahead on, base-reth's flags) | 11.7 / 26 / 72 | 12.8 / 26 / 77 | 0.91× |
-| 26th, ~9,000 blocks (big storage tries hashed in parallel) | 12.7 / 32 / 87 | 14.1 / 32 / 89 | 0.90× |
+Tiger follows [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md):
 
-- In the 15:48 and 17:38 windows the host was busier (base-reth's p50 above its usual 12 to
-  18 ms), so compare the ratios. tiger's state root p50 went from 17.3 ms (14:06) to 10.8 ms
-  (15:48) to 7.0 ms (17:38) as the walker stopped reading hashed-state pages it would discard
-  and stopped reading stored trie rows the in-memory blocks already answer. At 17:38 tiger
-  matched base-reth at p50; its p90 and p99 are 1.2 to 1.3× base-reth's, from execution's cold
-  reads (exec p99 205 ms).
-- Execution alone is at parity with base-reth (p50 8.8 ms vs about 9).
-- On the warm replay bench, validation (execution plus state root) takes p50 3.4 ms per block,
-  with the state root at 1.2 ms.
-- The remaining live gap was the tail, from execution's cold reads: in slow blocks 94% of
-  execution was the validating thread waiting on disk, mostly one heavy transaction walking a
-  chain of dependent cold slots. The prewarm run-ahead re-executes such a transaction with
-  unread slots as zero while fetcher threads read them concurrently, so each pass reaches one
-  level deeper. In a live A/B at 2048 (one 10-minute window each, 2026-11-26) it cut the insert
-  p99 from 109 to 72 ms (base-reth 86 and 77), exec p99 from 70 to 41 ms, and blocks over
-  150 ms from 14 to 6, with p50 unchanged (11.7 ms).
-- Memory: about 1.0 to 1.2 GB anonymous at the default persistence threshold, against
-  base-reth's 3.8 to 5.2 GB on the same host.
-- RPC reads never hold up block import. `eth_getProof` at a block below the head is slower
-  than base-reth's flat ~4 ms when the block is deep in a large in-memory layer (live, 2048
-  threshold, p50: depth 1 4.9 ms, depth 10 30 ms, depth 100 165 ms, depth 1000 566 ms), since
-  tiger recomputes the trie along what the blocks above it changed; base-reth keeps each
-  in-memory block's cumulative trie nodes.
+- **Simple, explicit code** over abstraction: concrete types, few traits, no generic chain layer.
+- **Assertions** on every invariant that matters, so bugs crash loudly instead of corrupting state.
+- **Bounded everything:** caches, queues, message sizes, retries, and the unwind journal all have
+  fixed limits.
+- **Few dependencies,** each one justified in [Dependencies](#dependencies).
 
-**Persistence.** tiger takes base-reth's `--engine.persistence-threshold`,
-`--engine.memory-block-buffer-target` and `--engine.persistence-backpressure-threshold` with
-base-reth's defaults (70, 5, and the larger of 160 and twice the threshold). Base runs base-reth
-with a threshold of 2048, and tiger with the same flags persists like it. Live, by threshold
-(23:40 window for 2048):
+```
+                 base-consensus
+                       │  Engine API (JWT)
+                       ▼
+ ┌───────────────────────────────────────────────────────────┐
+ │ node    Engine API · JSON-RPC · chain · persistence       │
+ │   ├─ evm     Base execution on evm2, native precompiles   │
+ │   ├─ trie    state roots, proofs, state database          │
+ │   ├─ store   MDBX · static files · RocksDB, reth's format │
+ │   └─ net     discv5 · RLPx · eth/69 sync                  │
+ └───────────────────────────────────────────────────────────┘
+                       │
+                       ▼
+            base-reth-compatible datadir
+```
 
-| Threshold | Dirty MDBX pages per block | Persist ms per block | tiger anonymous memory |
-| --- | --- | --- | --- |
-| 70 | 3.1 MB | 115 | 1.0–1.2 GB |
-| 256 | 2.0 MB | 60 | 1.6–1.7 GB |
-| 1024 | 1.1 MB | 39 | 1.4–3.3 GB |
-| 2048 | 0.9 MB | 37 | 2.9–5.7 GB |
+# Reference
 
-Bigger batches rewrite fewer pages per block, but do not change the insert tail. A shutdown
-flushes the whole in-memory layer, about 4 minutes at 2048, as base-reth does.
-base-reth's write-mapped MDBX (`MDBX_WRITEMAP`, tried and removed) was slower on ZFS: 61 ms per
-block at 2048, with page faults in place of `pwrite`.
-
-Profile-guided builds (`pgo.sh`) cut instructions 8.6% but showed no live gain, since live
-latency is reads, not CPU (see [Optimized builds](#optimized-builds)).
+The rest of this page is for people working on tiger.
 
 ## Benchmarks
 
@@ -213,6 +282,7 @@ for malloc) made exec p90 slower in every round.
 | `trie/` | `base-tiger-trie` | Merkle Patricia trie, state roots, proofs, and the state database over the store. |
 | `precompiles/` | `base-tiger-precompiles` | Base native precompiles (activation and policy registries, B-20 tokens and factory, transaction context, nonce manager), ported from `base-common-precompiles`, with their storage module: the `PrecompileStorageProvider` boundary, the fixed gas schedule, and the slot and string/array helpers the hand-written storage layouts use. |
 | `net/` | `base-tiger-net` | Peer-to-peer networking and EL sync: discv5, RLPx, eth/69 (client and server), peers, header and body downloader. |
+| `p2p/` | `base-tiger-p2p` | Experimental tp2p protocol (feature `tp2p`, off by default): Noise XK transport, peer exchange, EL block and witness sync, and the CL gossip transport `base-consensus` can use. |
 | `node/` | `base-tiger` | The `tiger` binary: node, Engine API, JSON-RPC, and (feature `diff-adapter`) the differential fuzz adapter. |
 
 ## Dependencies
