@@ -116,6 +116,14 @@ enum Command {
         /// Keep passing runs' datadirs too.
         #[arg(long)]
         keep_datadirs: bool,
+        /// Percentage of timed kills aimed inside a persistence commit's parallel libmdbx page
+        /// writes.
+        #[arg(long, default_value_t = 0)]
+        page_kill_percent: u64,
+        /// `tiptool` binary (prints a stopped datadir's last committed block): a crashed unarmed
+        /// tiger must reopen exactly there.
+        #[arg(long)]
+        tip_tool: Option<PathBuf>,
     },
     /// EL+CL crash mode: kills tiger with its embedded consensus layer (`--cl`) while it
     /// follows a live devnet, and checks its forkchoice tags and safe-head database against a
@@ -235,6 +243,8 @@ fn main() -> eyre::Result<()> {
             stateless_percent,
             real_disk_percent,
             reopen_kill_percent,
+            page_kill_percent,
+            tip_tool,
         } => {
             fs::create_dir_all(&root)?;
             let loaded: Vec<Arc<Recording>> = recordings
@@ -264,7 +274,12 @@ fn main() -> eyre::Result<()> {
                     readers,
                     seed,
                     intensity,
-                    fault_modes: fault_modes.split(',').map(str::to_owned).collect(),
+                    // `--fault-modes ''` arms no faults.
+                    fault_modes: fault_modes
+                        .split(',')
+                        .filter(|m| !m.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
                     snapshot_percent,
                     crash_handoff_percent,
                     duplicate_percent,
@@ -272,6 +287,8 @@ fn main() -> eyre::Result<()> {
                     stateless_percent,
                     real_disk_percent,
                     reopen_kill_percent,
+                    page_kill_percent,
+                    tip_tool: tip_tool.clone(),
                 };
                 let report = ChaosRun::execute(&config, &loaded[which], run)?;
                 eprintln!(

@@ -9,7 +9,7 @@ pub use history::{
 };
 
 mod faults;
-pub use faults::{NodeProcs, SmallDisk, StoreFault};
+pub use faults::{KillPoint, NodeProcs, SmallDisk, StoreFault};
 
 mod cl_chaos;
 pub use cl_chaos::{ClChaos, ClChaosConfig, ClViolation, SafeDbEntry, SafeDbFile};

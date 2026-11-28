@@ -23,7 +23,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Fcu, NodeProcs, Reader, Recording, Shared, SmallDisk, StepKind, StoreFault, Timeline,
+    Fcu, KillPoint, NodeProcs, Reader, Recording, Shared, SmallDisk, StepKind, StoreFault, Timeline,
     Violation,
     history::{Epoch, proof_root, verify_account_proof},
     recording::{self, copy_dir},
@@ -82,6 +82,12 @@ pub struct ChaosConfig {
     pub real_disk_percent: u64,
     /// Percentage of restarts killed again while reopening.
     pub reopen_kill_percent: u64,
+    /// Percentage of timed kills aimed inside a persistence commit's parallel libmdbx page
+    /// writes.
+    pub page_kill_percent: u64,
+    /// `tiptool` binary: prints a stopped datadir's last committed block. With it, a crashed
+    /// unarmed tiger must reopen at exactly that block.
+    pub tip_tool: Option<PathBuf>,
 }
 
 /// What one run did.
@@ -133,7 +139,9 @@ pub struct ChaosRun {
     /// Set before the driver kills tiger on purpose.
     expected_death: Arc<AtomicBool>,
     /// Kill thread in flight.
-    killer: Option<thread::JoinHandle<()>>,
+    killer: Option<thread::JoinHandle<KillPoint>>,
+    /// The block the crashed datadir had committed, which the reopen must land on.
+    committed_tip: Option<u64>,
     events: BTreeMap<String, u64>,
     /// Log of driver actions, for reproducers.
     actions: Vec<Value>,
@@ -287,6 +295,7 @@ impl ChaosRun {
             heads_seen: HashSet::from([recording.genesis]),
             expected_death: Arc::new(AtomicBool::new(false)),
             killer: None,
+            committed_tip: None,
             events: BTreeMap::new(),
             actions: Vec::new(),
             base_written: false,
@@ -376,9 +385,7 @@ impl ChaosRun {
         for reader in readers {
             let _ = reader.join();
         }
-        if let Some(killer) = this.killer.take() {
-            let _ = killer.join();
-        }
+        this.join_killer();
         if let Err(error) = &result {
             this.shared.violation(
                 "harness",
@@ -543,9 +550,7 @@ impl ChaosRun {
     /// Recovers first when tiger died since the last call (a kill thread fired, or an armed
     /// fault crashed it in the background).
     fn settle(&mut self) -> eyre::Result<()> {
-        if let Some(killer) = self.killer.take() {
-            let _ = killer.join();
-        }
+        self.join_killer();
         if !self.proc.alive()
             || self.expected_death.load(Ordering::SeqCst)
             || self.proc.injected_crash().is_some()
@@ -677,11 +682,25 @@ impl ChaosRun {
     fn chaos_action(&mut self) -> eyre::Result<()> {
         self.settle()?;
         let fill = if self.real_disk && self.ballast_until.is_none() { 18 } else { 0 };
-        match self.rng.weighted(&[16, 22, 8, 10, 24, 20, fill]) {
+        // Without fault modes no process runs with `TIGER_FAULT` set.
+        let arm = if self.config.fault_modes.is_empty() { 0 } else { 24 };
+        match self.rng.weighted(&[16, 22, 8, 10, arm, 20, fill]) {
             0 => {
                 self.event("kill", json!(null));
                 self.kill_now();
                 self.recover(false)?;
+            }
+            1 if self.rng.chance(self.config.page_kill_percent) => {
+                let delay = *self.rng.pick(&[0u64, 0, 0, 20, 100, 400, 1500]);
+                self.event("killInPagesAimed", json!({ "delayUs": delay }));
+                self.join_killer();
+                let expected = Arc::clone(&self.expected_death);
+                self.killer = Some(NodeProcs::kill_in_page_writes(
+                    self.proc.datadir(),
+                    Duration::from_secs(20),
+                    Duration::from_micros(delay),
+                    move || expected.store(true, Ordering::SeqCst),
+                ));
             }
             1 => {
                 let delay = self.rng.below(400);
@@ -701,9 +720,7 @@ impl ChaosRun {
                 self.event("termThenKill", json!({ "delayMs": delay }));
                 self.close();
                 self.kill_after(Duration::from_millis(delay), true);
-                if let Some(killer) = self.killer.take() {
-                    let _ = killer.join();
-                }
+                self.join_killer();
                 // Whether the clean stop finished before the kill decides what must survive.
                 let clean =
                     self.log_since_start().contains("persisted every block through the head");
@@ -771,15 +788,45 @@ impl ChaosRun {
     fn kill_now(&mut self) {
         self.close();
         self.expected_death.store(true, Ordering::SeqCst);
+        let point = NodeProcs::kill(&self.proc.datadir());
         self.proc.stop(true);
+        self.kill_point(point);
+    }
+
+    /// Waits for the kill thread in flight, if any, and counts where its kill landed.
+    fn join_killer(&mut self) {
+        if let Some(point) = self.killer.take().and_then(|killer| killer.join().ok()) {
+            self.kill_point(point);
+        }
+    }
+
+    /// Counts where a kill landed in a libmdbx commit.
+    fn kill_point(&mut self, point: KillPoint) {
+        if point.in_parallel_page_writes() {
+            self.event(
+                "killInParallelPages",
+                json!({ "pageWrites": point.page_writes, "writers": point.page_writers }),
+            );
+        } else if point.page_writes > 0 {
+            self.event("killInPageWrite", json!(null));
+        }
+    }
+
+    /// The last block the stopped tiger's datadir committed, when the reopen must land exactly
+    /// there: a crash of an unarmed full node (`--tip-tool`).
+    fn committed_tip(&self) -> Option<u64> {
+        let tool = self.config.tip_tool.as_ref()?;
+        if self.armed || self.floor > 0 {
+            return None;
+        }
+        let output = std::process::Command::new(tool).arg(self.proc.datadir()).output().ok()?;
+        String::from_utf8_lossy(&output.stdout).trim().parse().ok()
     }
 
     /// Kills tiger after `delay` from another thread (`term`: SIGTERM first, SIGKILL after the
     /// delay), so the kill lands inside whatever tiger is doing then.
     fn kill_after(&mut self, delay: Duration, term: bool) {
-        if let Some(killer) = self.killer.take() {
-            let _ = killer.join();
-        }
+        self.join_killer();
         let expected = Arc::clone(&self.expected_death);
         self.killer = Some(NodeProcs::kill_after(self.proc.datadir(), delay, term, move || {
             expected.store(true, Ordering::SeqCst);
@@ -1075,9 +1122,7 @@ impl ChaosRun {
                 return Ok(());
             }
         }
-        if let Some(killer) = self.killer.take() {
-            let _ = killer.join();
-        }
+        self.join_killer();
         self.close();
         // Wait for the process to exit when it is going down by itself.
         let started = Instant::now();
@@ -1114,9 +1159,7 @@ impl ChaosRun {
     /// opens a new epoch. `clean`: the last process stopped cleanly, so every block through its
     /// head must have survived.
     fn recover(&mut self, clean: bool) -> eyre::Result<()> {
-        if let Some(killer) = self.killer.take() {
-            let _ = killer.join();
-        }
+        self.join_killer();
         self.proc.stop(true);
         self.expected_death.store(false, Ordering::SeqCst);
         // A reopened node retries nothing a full disk failed; it is still full under a ballast.
@@ -1128,6 +1171,7 @@ impl ChaosRun {
             self.crash_handoff()?;
         }
         let armed = self.proc.fault.is_some();
+        self.committed_tip = self.committed_tip();
         append_log(&self.proc.log_path(), "launch: start\n");
         self.proc.spawn(false)?;
         // Crash again while it reopens and heals.
@@ -1137,8 +1181,11 @@ impl ChaosRun {
             }
             let delay = self.rng.below(400);
             thread::sleep(Duration::from_millis(delay));
+            let point = NodeProcs::kill(&self.proc.datadir());
             self.proc.stop(true);
             self.event("killDuringReopen", json!({ "delayMs": delay }));
+            self.kill_point(point);
+            self.committed_tip = self.committed_tip();
             append_log(&self.proc.log_path(), "launch: start\n");
             self.proc.spawn(false)?;
         }
@@ -1193,6 +1240,18 @@ impl ChaosRun {
             self.violation("recovered-unknown", json!("latest"), json!("a recorded block"), block);
             bail!("tiger reopened at an unknown block");
         };
+        let tip = self.committed_tip.take();
+        if let Some(tip) = tip.filter(|tip| *tip != rec.blocks[&head].number) {
+            self.violation(
+                "recovered-tip",
+                json!("latest after a crash"),
+                json!({ "number": tip, "why": "the crashed datadir's Finish checkpoint" }),
+                json!({ "hash": head, "number": rec.blocks[&head].number }),
+            );
+        }
+        if tip.is_some() {
+            self.event("tipChecked", json!(null));
+        }
         match expected {
             Some(expected) if expected != head => self.violation(
                 "recovered-head",
@@ -1422,8 +1481,8 @@ impl ChaosRun {
         if self.real_disk && self.proc.fault.is_none() {
             FAULT_WINDOW.store(false, Ordering::SeqCst);
         }
-        if let Some(killer) = self.killer.take() {
-            let _ = killer.join();
+        if self.killer.is_some() {
+            self.join_killer();
             // A late kill: recover before the final checks.
             if !self.proc.alive() {
                 self.recover(false)?;

@@ -35,7 +35,10 @@ same for both clients. Between steps, at
 - stops it with SIGTERM, or with SIGTERM and then SIGKILL up to 1.5 s later (inside the
   shutdown drain);
 - restarts it with a `TIGER_FAULT` store fault armed (`--fault-modes`): torn writes, lost
-  unsynced writes (power loss), full disk, and the other modes the tiger build supports;
+  unsynced writes (power loss), full disk, and the other modes the tiger build supports.
+  `--fault-modes=` arms none, so every process runs without `TIGER_FAULT` (the fault layer keeps
+  libmdbx's serial page writes; without it a commit of 64 or more write items uses the parallel
+  writers, `TIGER_MDBX_WRITERS`);
 - flaps the forkchoice between branch tips above the finalized block, then returns.
 
 In `--real-disk-percent` of runs started from genesis or stateless, tiger's datadir is a 256-megabyte
@@ -45,6 +48,18 @@ file leaving at most a megabyte free for 1 to 40 steps: every write path meets a
 node that cannot open on a full disk must open once the ballast is gone, and after tiger's next
 step with free space errors count again. In `--reopen-kill-percent` of restarts tiger is killed
 again 0 to 400 ms into reopening (inside its heal), up to three times in a row.
+
+Every kill first stops tiger with SIGSTOP and records where it landed: a kill with tiger's
+parallel libmdbx page writers alive (a `persistence` thread beyond the first, which a commit
+starts for its page-write phase and joins before the sync and the meta page) or with several
+threads inside a `pwrite` to `mdbx.dat` counts as `killInParallelPages`; one thread inside such
+a write counts as `killInPageWrite`. In `--page-kill-percent` of the timed kills the kill thread
+instead waits for the next commit's parallel page writers and kills tiger 0 to 1.5 ms into that
+phase (`killInPagesAimed`).
+
+With `--tip-tool` (a small program that prints a stopped datadir's `Finish` checkpoint), every
+crash of an unarmed full node is followed by reading the checkpoint tiger committed last, and
+the reopened head must be exactly that block (`recovered-tip`).
 
 In `--duplicate-percent` of Engine API calls the same call is also sent from another thread at
 the same time, as a consensus node retrying after its own timeout; both must succeed.
