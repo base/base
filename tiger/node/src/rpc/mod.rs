@@ -202,9 +202,11 @@ impl Node {
             }
             "eth_getTransactionByHash" => {
                 let hash: B256 = param(p, 0)?;
-                let chain = self.chain.read().expect("chain lock");
-                let Some((number, index)) = chain.transaction(&hash) else { return Ok(Value::Null) };
-                let block = chain.canonical_block(number).expect("indexed transactions are canonical");
+                let (block, index) = {
+                    let chain = self.chain.read().expect("chain lock");
+                    let Some((number, index)) = chain.transaction(&hash) else { return Ok(Value::Null) };
+                    (chain.canonical_block(number).expect("indexed transactions are canonical"), index)
+                };
                 Ok(self.transaction_json(&block, index))
             }
             "eth_getTransactionReceipt" => {
@@ -348,10 +350,22 @@ impl Node {
     }
 
 
-    /// The RPC form of transaction `index` of `block`.
+    /// The RPC form of transaction `index` of `block`. Takes the chain lock for a deposit.
     pub fn transaction_json(&self, block: &StoredBlock, index: usize) -> Value {
         let tx = block.transactions[index].clone();
-        let receipt = &block.receipts[index];
+        // base-reth's `BaseTxInfoMapper` reads a deposit's nonce and receipt version from the
+        // receipt its hash indexes, not from `block`: a deposit hash included again later (or a
+        // deposit in a side block) shows that other inclusion's receipt, or none.
+        let indexed;
+        let receipt = if tx.is_deposit() {
+            let chain = self.chain.read().expect("chain lock");
+            indexed = chain.transaction(&block.tx_hashes[index]).map(|(number, at)| {
+                chain.canonical_block(number).expect("indexed transactions are canonical").receipts[at].clone()
+            });
+            indexed.as_ref()
+        } else {
+            Some(&block.receipts[index])
+        };
         let info = BaseTransactionInfo::new(
             TransactionInfo {
                 hash: Some(block.tx_hashes[index]),
@@ -362,8 +376,8 @@ impl Node {
                 base_fee: block.header.base_fee_per_gas,
             },
             DepositInfo {
-                deposit_nonce: receipt.deposit_nonce(),
-                deposit_receipt_version: receipt.deposit_receipt_version(),
+                deposit_nonce: receipt.and_then(|receipt| receipt.deposit_nonce()),
+                deposit_receipt_version: receipt.and_then(|receipt| receipt.deposit_receipt_version()),
             },
         );
         let recovered = Recovered::new_unchecked(tx, block.senders[index]);
@@ -482,6 +496,41 @@ pub(super) mod test_utils {
         })
     }
 
+    /// Builds the next block on `node`'s head (made with Jovian extra data, as [`node_with`]'s
+    /// `"extraData": "0x0100000032000000060000000000000000"`) from `transactions`, imports it through validation
+    /// and makes it canonical.
+    pub(crate) fn advance(node: &Node, transactions: &[alloy_primitives::Bytes]) {
+        let chain = node.chain.read().expect("chain lock");
+        let parent = chain.head();
+        let timestamp = parent.header.timestamp + 2;
+        let template = alloy_consensus::Header {
+            parent_hash: parent.hash,
+            number: parent.number() + 1,
+            timestamp,
+            gas_limit: parent.header.gas_limit,
+            base_fee_per_gas: base_tiger_evm::BlockRules { chain: &node.spec }.next_base_fee(&parent.header, timestamp),
+            beneficiary: parent.header.beneficiary,
+            parent_beacon_block_root: Some(alloy_primitives::B256::ZERO),
+            ..Default::default()
+        };
+        let mut extra = vec![1, 0, 0, 0, 50, 0, 0, 0, 6];
+        extra.extend_from_slice(&[0; 8]);
+        let state = chain.state_after(&parent).expect("head state");
+        let built = crate::BlockExecution { chain: &node.spec }
+            .build(&crate::BlockExecution::env(&template), extra.into(), Some(0), transactions, false, &state)
+            .expect("the block builds");
+        drop(state);
+        drop(chain);
+        let header = built.executed.expect("the block builds").header;
+        let hash = header.hash_slow();
+        let validated = node.validate_block(&header, hash, transactions).expect("validates").expect("valid");
+        let mut engine = node.engine.lock().expect("engine lock");
+        let imported = node.store_validated(&mut engine, header, hash, validated).expect("imports");
+        assert!(matches!(imported, crate::Imported::Valid), "{imported:?}");
+        drop(engine);
+        node.chain.write().expect("chain lock").set_canonical(hash).expect("canonical");
+    }
+
     /// The node's reply to `body`.
     pub(crate) fn reply(node: &Node, body: &str) -> Option<Value> {
         node.handle_body(body.as_bytes(), false)
@@ -492,7 +541,36 @@ pub(super) mod test_utils {
 mod tests {
     use serde_json::json;
 
-    use super::{RpcConfig, test_utils::{node, node_at, reply}};
+    use super::{RpcConfig, test_utils::{advance, node, node_at, node_with, reply}};
+
+    #[test]
+    fn deposit_views_take_the_nonce_of_the_receipt_their_hash_indexes() {
+        // One deposit included in blocks 1 and 2: executed at sender nonces 0 and 1.
+        let deposit = base_common_consensus::TxDeposit {
+            source_hash: alloy_primitives::B256::with_last_byte(1),
+            from: alloy_primitives::Address::with_last_byte(0x10),
+            to: alloy_primitives::TxKind::Call(alloy_primitives::Address::with_last_byte(0x20)),
+            mint: 1,
+            gas_limit: 100_000,
+            ..Default::default()
+        };
+        let raw: alloy_primitives::Bytes = alloy_eips::eip2718::Encodable2718::encoded_2718(
+            &base_common_consensus::BaseTxEnvelope::Deposit(alloy_consensus::Sealed::new(deposit)),
+        )
+        .into();
+        let node = node_with(0, json!({ "extraData": "0x0100000032000000060000000000000000" }));
+        advance(&node, std::slice::from_ref(&raw));
+        let call = |method: &str, params: serde_json::Value| {
+            let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+            reply(&node, &body.to_string()).expect("answered")["result"].clone()
+        };
+        let in_block_one = || call("eth_getTransactionByBlockNumberAndIndex", json!(["0x1", "0x0"]))["nonce"].clone();
+        assert_eq!(in_block_one(), json!("0x0"));
+        advance(&node, std::slice::from_ref(&raw));
+        // base-reth's transaction views look the receipt up by hash, which now finds block 2's.
+        assert_eq!(in_block_one(), json!("0x1"));
+        assert_eq!(call("eth_getBlockByNumber", json!(["0x1", true]))["transactions"][0]["nonce"], json!("0x1"));
+    }
 
     #[test]
     fn http_api_selects_namespaces_as_reth() {
