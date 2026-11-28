@@ -20,3 +20,9 @@ pub use libp2p::{
     Acceptance, Libp2p, Libp2pArgs, Libp2pConfig, Libp2pMessage, Libp2pPeerId, MessageId,
     ScoreLevel,
 };
+
+mod safedb;
+pub use safedb::{FileFaults, RECORD_LEN, SafeDb, SafeHeadEntry};
+
+mod derivation_actor;
+pub use derivation_actor::{DerivationActor, DerivationOutput, DerivationState, DerivationUpdate, L2Finalizer, Pipeline};

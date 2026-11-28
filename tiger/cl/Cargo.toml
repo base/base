@@ -29,6 +29,7 @@ alloy-primitives = { workspace = true, features = ["std", "serde"] }
 alloy-rpc-types-eth = { workspace = true, features = ["std", "serde"] }
 alloy-rpc-types-engine = { workspace = true, features = ["std", "serde"] }
 
+ring.workspace = true
 serde = { workspace = true, features = ["std", "derive"] }
 serde_json = { workspace = true, features = ["std"] }
 

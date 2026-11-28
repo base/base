@@ -1261,6 +1261,7 @@ dependencies = [
  "base-consensus-upgrades",
  "base-protocol",
  "getrandom 0.3.4",
+ "ring",
  "secp256k1 0.31.1",
  "serde",
  "serde_json",
