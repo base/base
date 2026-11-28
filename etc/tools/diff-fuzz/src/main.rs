@@ -503,11 +503,14 @@ enum Command {
     },
 }
 
-/// Eras of the chains real nodes follow: the Engine API payloads they take start at Isthmus.
+/// Eras of the chains real nodes follow: the Engine API payloads they take start at Isthmus,
+/// and a genesis comes before Denim, so tip chains start just before Denim and cross into it
+/// (and into Everest when it has an activation time).
 fn node_chain_options() -> GeneratorOptions {
     GeneratorOptions {
-        eras: vec![Era::Isthmus, Era::Jovian, Era::Azul, Era::Beryl, Era::Cobalt, Era::Denim],
+        eras: Era::targeted().into_iter().filter(|era| *era >= Era::Isthmus).collect(),
         max_nonce_deposit_creates: false,
+        genesis_before_denim: true,
         ..GeneratorOptions::default()
     }
 }

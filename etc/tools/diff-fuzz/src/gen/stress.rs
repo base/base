@@ -120,9 +120,13 @@ pub struct Stress;
 impl Stress {
     /// Most code a blob deployment asks for (one past the EIP-170 limit, which fails).
     pub const MAX_BLOB: u64 = 0x6001;
-    /// Empty genesis accounts (balance, nonce, and code all zero) for EIP-161 removal; the odd
-    /// ones hold storage.
+    /// Empty genesis accounts (balance, nonce and code all zero) for EIP-161 removal. They hold
+    /// no storage unless [`Self::EMPTY_ACCOUNT_STORAGE_ENV`] is set: after Cancun only a genesis
+    /// can create an account with storage and no code, and Base mainnet's genesis has none.
     pub const EMPTY_ACCOUNTS: u64 = 12;
+    /// Environment variable that, set to `1`, gives the odd empty accounts storage, for the
+    /// historical slice (an EIP-161 wipe of storage; base-reth's v2 changesets drop it).
+    pub const EMPTY_ACCOUNT_STORAGE_ENV: &str = "BASE_DIFF_EMPTY_ACCOUNT_STORAGE";
     /// Stress traffic of a block never exceeds this many transactions.
     pub const MAX_TXS: u8 = 12;
 
@@ -319,9 +323,10 @@ impl Stress {
         for slot in 0..rng.range(64, 400) {
             account.storage.insert(B256::from(U256::from(slot)), U256::from(rng.range(1, 1 << 40)));
         }
+        let storage = std::env::var(Self::EMPTY_ACCOUNT_STORAGE_ENV).is_ok_and(|v| v.trim() == "1");
         for index in 0..Self::EMPTY_ACCOUNTS {
             let account = state.accounts.entry(Self::empty_account(index)).or_default();
-            if index % 2 == 1 {
+            if storage && index % 2 == 1 {
                 for slot in 0..index {
                     account.storage.insert(B256::from(U256::from(slot)), U256::from(slot + 1));
                 }

@@ -445,14 +445,7 @@ impl ChainFuzzer {
         s.stats.fresh += 1;
         drop(s);
         let seed = driver.seed.wrapping_mul(1_000_000).wrapping_add(index);
-        let mut options = driver.options.clone();
-        if self.guided {
-            // Guided runs start few fresh chains, so they rotate the era a fresh chain targets
-            // (before its activation or within it) instead of weighting recent eras: every
-            // era, Regolith included, gets an equal share.
-            let eras = Era::targeted();
-            options.eras = vec![eras[index as usize % eras.len()]];
-        }
+        let options = driver.options.clone();
         let chain = catch_unwind(AssertUnwindSafe(|| ChainGenerator::new(seed, options))).ok()?;
         Some(ChainRun {
             chain,

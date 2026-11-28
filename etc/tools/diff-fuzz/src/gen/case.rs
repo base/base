@@ -41,6 +41,10 @@ pub struct GeneratorOptions {
     /// Whether chains carry the state-stress contract and accounts at genesis (see
     /// [`crate::Stress`]), so blocks can be planned with a [`crate::StressPlan`].
     pub state_stress: bool,
+    /// Whether a chain's genesis must come before Denim activation, as for chains real nodes
+    /// follow (see [`crate::ChainFollower::write_genesis`]). A chain that would start in Denim
+    /// or later starts just before Denim activation instead and crosses into it.
+    pub genesis_before_denim: bool,
 }
 
 impl Default for GeneratorOptions {
@@ -53,6 +57,7 @@ impl Default for GeneratorOptions {
             activation_percent: 15,
             max_nonce_deposit_creates: true,
             state_stress: false,
+            genesis_before_denim: false,
         }
     }
 }
@@ -68,17 +73,32 @@ impl GeneratorOptions {
         }
     }
 
-    /// Picks an era, weighting recent eras most.
+    /// Weight, in thousandths of all picks, shared by the tip eras (Denim and Everest).
+    pub const TIP_WEIGHT: u64 = 880;
+    /// Weight of each era from Ecotone to Cobalt.
+    pub const POST_CANCUN_WEIGHT: u64 = 11;
+    /// Weight of each era before Ecotone (before Cancun on Base).
+    pub const PRE_CANCUN_WEIGHT: u64 = 10;
+
+    /// Picks an era from `self.eras`, weighted towards the tip (see [`Self::pick_weighted`]).
     pub fn pick_era(&self, rng: &mut Rng) -> Era {
-        let weights: Vec<u64> = self
-            .eras
+        Self::pick_weighted(&self.eras, rng)
+    }
+
+    /// Picks one of `eras`: with every era targeted, Denim and Everest together get about 88% of
+    /// picks (split evenly), each era from Ecotone to Cobalt about 1.1%, and Regolith and Canyon
+    /// 1% each, so testing stays at the tip with a small historical slice.
+    pub fn pick_weighted(eras: &[Era], rng: &mut Rng) -> Era {
+        let tip = eras.iter().filter(|era| **era >= Era::Denim).count() as u64;
+        let weights: Vec<u64> = eras
             .iter()
-            .map(|era| {
-                let position = Era::all().iter().position(|e| e == era).unwrap_or(0) as u64;
-                1 + position * position
+            .map(|era| match era {
+                Era::Regolith | Era::Canyon => Self::PRE_CANCUN_WEIGHT,
+                era if *era >= Era::Denim => Self::TIP_WEIGHT / tip,
+                _ => Self::POST_CANCUN_WEIGHT,
             })
             .collect();
-        self.eras[rng.weighted(&weights)]
+        eras[rng.weighted(&weights)]
     }
 }
 

@@ -92,16 +92,20 @@ impl ChainGenerator {
         let mut rng = Rng::new(&[seed, u64::MAX]);
         let crossings: Vec<Era> =
             CROSSINGS.into_iter().filter(|era| options.eras.contains(era)).collect();
-        let parent_number = if !crossings.is_empty()
+        let mut parent_number = if !crossings.is_empty()
             && rng.chance((options.activation_percent.max(1) * 3).min(100))
         {
-            let fork = *rng.pick(&crossings);
+            let fork = GeneratorOptions::pick_weighted(&crossings, &mut rng);
             schedule.first_block_at(fork.activation_timestamp()) - rng.range(1, 6)
         } else {
             let era = options.pick_era(&mut rng);
             let (first, last) = era_blocks(era);
             rng.range(first.max(2), last.saturating_sub(10_000).max(first + 1)) - 1
         };
+        let denim = schedule.first_block_at(Era::Denim.activation_timestamp());
+        if options.genesis_before_denim && parent_number >= denim {
+            parent_number = denim - rng.range(1, 6);
+        }
         let parent_timestamp = schedule.timestamp_parts(parent_number).0;
         let era = Era::at(parent_timestamp);
         let sys = SysConfig::random(&mut rng, schedule.timestamp_parts(parent_number + 1).0);
