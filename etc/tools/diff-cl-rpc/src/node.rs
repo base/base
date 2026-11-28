@@ -12,8 +12,9 @@ use crate::{HttpClient, RawRequest};
 pub struct Node {
     /// Name used in reports.
     pub name: String,
-    /// Consensus-node RPC.
-    pub cl: HttpClient,
+    /// Consensus-node RPC, or `None` for a node whose consensus layer serves no RPC yet; its
+    /// heads then come from the execution node's `latest`, `safe` and `finalized` blocks.
+    pub cl: Option<HttpClient>,
     /// Execution-node JSON-RPC.
     pub el: HttpClient,
 }
@@ -22,7 +23,7 @@ impl FromStr for Node {
     type Err = eyre::Report;
 
     /// Parses `name=CL_ADDR,EL_ADDR`, such as `ref=127.0.0.1:19545,127.0.0.1:19645`. An
-    /// `http://` prefix is accepted and ignored.
+    /// `http://` prefix is accepted and ignored; `-` as `CL_ADDR` means no consensus RPC.
     fn from_str(s: &str) -> eyre::Result<Self> {
         let (name, rest) = s.split_once('=').ok_or_else(|| eyre!("expected name=CL,EL: {s}"))?;
         let (cl, el) = rest.split_once(',').ok_or_else(|| eyre!("expected name=CL,EL: {s}"))?;
@@ -34,9 +35,16 @@ impl FromStr for Node {
         let timeout = Duration::from_secs(20);
         Ok(Self {
             name: name.to_string(),
-            cl: HttpClient { addr: addr(cl)?, timeout },
+            cl: if cl == "-" { None } else { Some(HttpClient { addr: addr(cl)?, timeout }) },
             el: HttpClient { addr: addr(el)?, timeout },
         })
+    }
+}
+
+impl Node {
+    /// The consensus RPC; fails for a node without one.
+    pub fn cl(&self) -> eyre::Result<&HttpClient> {
+        self.cl.as_ref().ok_or_else(|| eyre!("{} serves no consensus RPC", self.name))
     }
 }
 
@@ -90,9 +98,27 @@ impl JsonRpc {
         Ok(out)
     }
 
-    /// The node's `optimism_syncStatus`.
+    /// The node's `optimism_syncStatus`, or for a node without consensus RPC the L2 heads read
+    /// from its execution node (`{"unsafe_l2", "local_safe_l2", "safe_l2", "finalized_l2"}`, each
+    /// `{number, hash}`).
     pub fn sync_status(node: &Node) -> eyre::Result<Value> {
-        Self::call(&node.cl, "optimism_syncStatus", json!([]))
+        if let Some(cl) = &node.cl {
+            return Self::call(cl, "optimism_syncStatus", json!([]));
+        }
+        let head = |tag: &str| -> eyre::Result<Value> {
+            Ok(match Self::el_hash(node, json!(tag))? {
+                Some((n, h)) => json!({"number": n, "hash": h}),
+                None => json!({"number": 0, "hash": format!("0x{}", "0".repeat(64))}),
+            })
+        };
+        let safe = head("safe")?;
+        Ok(json!({"unsafe_l2": head("latest")?, "local_safe_l2": safe, "safe_l2": safe, "finalized_l2": head("finalized")?}))
+    }
+
+    /// The `{number, hash}` of each L2 head, the part of the sync status every node can report.
+    pub fn heads(status: &Value) -> Value {
+        let h = |f: &str| json!([status[f]["number"], status[f]["hash"]]);
+        json!({"unsafe_l2": h("unsafe_l2"), "safe_l2": h("safe_l2"), "finalized_l2": h("finalized_l2")})
     }
 
     /// The execution node's block hash at `tag` (a number or a tag), or `None` when it has none.

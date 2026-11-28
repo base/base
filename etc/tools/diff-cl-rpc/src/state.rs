@@ -87,8 +87,10 @@ impl SyncCheck {
         for _ in 0..40 {
             last = Self::statuses(nodes);
             if last.iter().all(|s| s.is_ok()) {
-                let first = last[0].as_ref().expect("ok");
-                if last.iter().all(|s| s.as_ref().expect("ok") == first) {
+                let partial = nodes.iter().any(|n| n.cl.is_none());
+                let view = |s: &Value| if partial { JsonRpc::heads(s) } else { s.clone() };
+                let first = view(last[0].as_ref().expect("ok"));
+                if last.iter().all(|s| view(s.as_ref().expect("ok")) == first) {
                     self.lagging_since.clear();
                     break;
                 }
@@ -142,7 +144,7 @@ impl SyncCheck {
                         continue;
                     }
                     let num = status[field]["number"].as_u64().unwrap_or(0);
-                    let tmp = Node { name: "l1".into(), cl: *l1, el: *l1 };
+                    let tmp = Node { name: "l1".into(), cl: None, el: *l1 };
                     if let Ok(Some((_, h))) = JsonRpc::el_hash(&tmp, json!(num))
                         && h != hash
                     {
@@ -153,7 +155,9 @@ impl SyncCheck {
                     }
                 }
             }
-            issues.extend(Self::el_agreement(node));
+            if node.cl.is_some() {
+                issues.extend(Self::el_agreement(node));
+            }
         }
         issues
     }
@@ -217,7 +221,7 @@ impl SafeDbDump {
             let calls: Vec<(String, Value)> = (n..=end)
                 .map(|i| ("optimism_safeHeadAtL1Block".to_string(), json!([format!("0x{i:x}")])))
                 .collect();
-            for r in JsonRpc::batch(&node.cl, &calls)? {
+            for r in JsonRpc::batch(node.cl()?, &calls)? {
                 if r.get("error").is_some() {
                     continue;
                 }
@@ -257,7 +261,7 @@ impl SafeDbDump {
     /// classified `pre-join`. A join point never moves up, so a node that later loses entries
     /// above it is still caught.
     pub fn compare_live(nodes: &[Node], joins: &mut BTreeMap<String, u64>) -> eyre::Result<(usize, Vec<Value>)> {
-        let cfg = JsonRpc::call(&nodes[0].cl, "optimism_rollupConfig", json!([]))?;
+        let cfg = JsonRpc::call(nodes[0].cl()?, "optimism_rollupConfig", json!([]))?;
         let from = cfg["genesis"]["l1"]["number"].as_u64().unwrap_or(0);
         let mut issues = Vec::new();
         let mut compared = 0;
@@ -330,7 +334,7 @@ impl SafeDbDump {
             }
             let anchor = [a.1, b.1].iter().any(|m| {
                 m.get(&k).is_some_and(|e| {
-                    JsonRpc::call(&reference.cl, "optimism_outputAtBlock", json!([format!("0x{:x}", e.l2_number)]))
+                    reference.cl().and_then(|cl| JsonRpc::call(cl, "optimism_outputAtBlock", json!([format!("0x{:x}", e.l2_number)])))
                         .is_ok_and(|o| o["blockRef"]["l1origin"]["number"].as_u64() == Some(k))
                 })
             });

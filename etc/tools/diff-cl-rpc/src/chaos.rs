@@ -278,6 +278,7 @@ impl Chaos {
             self.last_heads = (self.last_heads.0.max(safe), self.last_heads.1.max(fin));
             let cur = s["current_l1"]["number"].as_u64().unwrap_or(0);
             if cur > 0
+                && self.target.cl.is_some()
                 && let Ok(m) = SafeDbDump::fetch_live(&self.target, cur.saturating_sub(3), cur)
             {
                 self.served.extend(m);
@@ -416,7 +417,13 @@ impl Chaos {
             }
             Action::FullDisk => {
                 let left = SmallDisk::fill(&self.config.datadir, 1 << 20).map(|r| r.0).unwrap_or(0);
-                let hold = Duration::from_secs(self.rng.random_range(10..120));
+                // Mostly short; a third long enough for the execution layer to persist and every L1
+                // block's safe-head write to meet the full disk.
+                let hold = if self.rng.random_ratio(1, 3) {
+                    Duration::from_secs(self.rng.random_range(300..900))
+                } else {
+                    Duration::from_secs(self.rng.random_range(10..120))
+                };
                 eprintln!("disk full ({left} bytes left) for {hold:?}");
                 let start = Instant::now();
                 while start.elapsed() < hold {
@@ -524,7 +531,7 @@ impl Chaos {
             let (r, t) =
                 (JsonRpc::sync_status(&self.reference), JsonRpc::sync_status(&self.target));
             if let (Ok(r), Ok(t)) = (&r, &t) {
-                let same = ["unsafe_l2", "safe_l2", "finalized_l2"].iter().all(|f| r[f] == t[f]);
+                let same = JsonRpc::heads(r) == JsonRpc::heads(t);
                 if same {
                     break;
                 }
@@ -540,6 +547,10 @@ impl Chaos {
         }
         self.totals.converged += 1;
         self.totals.converge_secs_total += start.elapsed().as_secs();
+        self.compare_blocks(action);
+        if self.target.cl.is_none() {
+            return;
+        }
         match SafeDbDump::compare_live(&pair, &mut self.joins) {
             Ok((_, issues)) => {
                 for i in issues {
@@ -562,6 +573,28 @@ impl Chaos {
         self.compare_outputs(action);
     }
 
+    /// Compares the execution nodes' blocks (hash and state root) at random safe heights.
+    fn compare_blocks(&mut self, action: Action) {
+        let Ok(s) = JsonRpc::sync_status(&self.reference) else { return };
+        let safe = s["safe_l2"]["number"].as_u64().unwrap_or(0);
+        for _ in 0..10 {
+            let n = self.rng.random_range(0..=safe);
+            let p = json!([format!("0x{n:x}"), false]);
+            let get = |node: &Node| {
+                JsonRpc::call(&node.el, "eth_getBlockByNumber", p.clone())
+                    .map(|b| json!({"hash": b["hash"], "stateRoot": b["stateRoot"], "receiptsRoot": b["receiptsRoot"]}))
+            };
+            if let (Ok(a), Ok(b)) = (get(&self.reference), get(&self.target))
+                && a != b
+            {
+                self.issue(
+                    format!("chaos/execution block differs after {action:?}: {}", self.target.name),
+                    json!({"block": n, "reference": a, "target": b}),
+                );
+            }
+        }
+    }
+
     /// Compares `optimism_outputAtBlock` on random safe blocks.
     fn compare_outputs(&mut self, action: Action) {
         let Ok(s) = JsonRpc::sync_status(&self.reference) else { return };
@@ -569,8 +602,9 @@ impl Chaos {
         for _ in 0..10 {
             let n = self.rng.random_range(0..=safe);
             let p = json!([format!("0x{n:x}")]);
-            let a = JsonRpc::envelope(&self.reference.cl, "optimism_outputAtBlock", p.clone());
-            let b = JsonRpc::envelope(&self.target.cl, "optimism_outputAtBlock", p);
+            let (Ok(rcl), Ok(tcl)) = (self.reference.cl(), self.target.cl()) else { return };
+            let a = JsonRpc::envelope(rcl, "optimism_outputAtBlock", p.clone());
+            let b = JsonRpc::envelope(tcl, "optimism_outputAtBlock", p);
             if let (Ok(mut a), Ok(mut b)) = (a, b) {
                 for v in [&mut a, &mut b] {
                     if let Some(o) = v.get_mut("result").and_then(|r| r.as_object_mut()) {

@@ -97,11 +97,9 @@ impl Normalizer {
             Value::Number(_) => json!("number"),
             Value::String(_) => json!("string"),
             Value::Array(a) => {
-                let mut shapes: Vec<Value> = a.iter().map(Self::shape).collect();
-                shapes.sort_by_key(|s| s.to_string());
-                shapes.dedup();
-                // Peer lists can be empty on one node and full on another.
-                json!({"array": if shapes.len() > 1 { json!("mixed") } else { shapes.pop().unwrap_or_else(|| json!("any")) }})
+                // Peer lists can be empty on one node and full on another, and which optional
+                // fields a peer has depends on how it was found: keep the fields every element has.
+                json!({"array": Self::common(a.iter())})
             }
             Value::Object(o) => {
                 // Maps keyed by peer id: compare the shape of their values only.
@@ -109,13 +107,30 @@ impl Normalizer {
                     k.starts_with("16Uiu2") || k.starts_with("12D3") || k.starts_with("Qm")
                 }) && !o.is_empty()
                 {
-                    let first = o.values().next().map(Self::shape).unwrap_or(Value::Null);
-                    return json!({"peerMap": first});
+                    return json!({"peerMap": Self::common(o.values())});
                 }
                 Value::Object(
                     o.iter().map(|(k, v)| (k.clone(), Self::shape(v))).collect::<Map<_, _>>(),
                 )
             }
+        }
+    }
+}
+
+impl Normalizer {
+    /// The shape common to all `values`: for objects, the keys every object has with the
+    /// shape of their first value; otherwise the first value's shape.
+    fn common<'a>(values: impl Iterator<Item = &'a Value>) -> Value {
+        let shapes: Vec<Value> = values.map(Self::shape).collect();
+        let Some(first) = shapes.first() else { return json!("any") };
+        match first {
+            Value::Object(o) => Value::Object(
+                o.iter()
+                    .filter(|(k, _)| shapes.iter().all(|s| s.get(k.as_str()).is_some()))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            ),
+            v => v.clone(),
         }
     }
 }

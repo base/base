@@ -40,7 +40,7 @@ Everest mode, where Denim activates at block 25 and Everest at block 100.
   - SIGTERM;
   - SIGTERM, then SIGKILL up to 1.5 s later;
   - SIGKILL during reopening, up to three times;
-  - a full disk, where a ballast file leaves 1 `MiB` free for 10 to 120 s.
+  - a full disk, where a ballast file leaves 1 `MiB` free for 10 to 120 s, or a third of the time 5 to 15 minutes.
 
   Checks:
   - every safe-head entry served before a crash is in the offline database dump afterwards;
@@ -52,6 +52,7 @@ Everest mode, where Denim activates at block 25 and Everest at block 100.
 
   Regressions of the safe and finalized heads across crashes are counted as observations, to
   compare against base-consensus's own profile.
+
 Safe-head differences fall into classes that are counted but are not findings:
 - `pre-join`: keys below the later of the two nodes' join points. A node's join point is the
   lowest L1 key it ever held a real entry for, and a node has no history from before it started

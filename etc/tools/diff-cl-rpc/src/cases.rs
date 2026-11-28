@@ -231,6 +231,8 @@ pub struct Generator {
     pub recent_payload: Option<Value>,
     /// Peer ids the generator may never block (the nodes' real peers).
     pub protected_peers: Vec<String>,
+    /// Includes `admin_postUnsafePayload` payloads with undecodable transactions.
+    pub undecodable_tx_payloads: bool,
 }
 
 const BASE58: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -613,10 +615,15 @@ impl Generator {
                 (p, "payload-no-beacon-root".into())
             }
             6 => (base["executionPayload"].clone(), "payload-bare".into()),
-            7 => {
+            7 if self.undecodable_tx_payloads => {
                 let mut p = base;
                 p["executionPayload"]["transactions"] = json!(["0x00", "0x7e"]);
                 (p, "payload-bad-txs".into())
+            }
+            7 => {
+                let mut p = base;
+                p["executionPayload"]["unknownField"] = json!("0x01");
+                (p, "payload-extra-field".into())
             }
             8 => {
                 let mut p = base;

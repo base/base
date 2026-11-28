@@ -70,13 +70,17 @@ pub struct CampaignConfig {
     pub reset_every: Option<Duration>,
     /// Interval between safe-head database comparisons.
     pub safedb_every: Duration,
+    /// Sends `admin_postUnsafePayload` payloads with undecodable transactions.
+    pub undecodable_tx_payloads: bool,
 }
 
 /// The live RPC campaign.
 #[derive(Debug)]
 pub struct Campaign {
-    /// Nodes; the first is the reference.
+    /// Nodes with consensus RPC; the first is the reference.
     pub nodes: Vec<Node>,
+    /// Nodes without consensus RPC yet: only their heads are checked, against the reference.
+    pub followers: Vec<Node>,
     /// Settings.
     pub config: CampaignConfig,
     /// Case generator.
@@ -92,19 +96,23 @@ pub struct Campaign {
 impl Campaign {
     /// Creates a campaign.
     pub fn new(nodes: Vec<Node>, config: CampaignConfig) -> Self {
+        let (nodes, followers): (Vec<Node>, Vec<Node>) = nodes.into_iter().partition(|n| n.cl.is_some());
         let generator = Generator {
             rng: StdRng::seed_from_u64(config.seed),
             heights: Heights::default(),
             recent_payload: None,
             protected_peers: Vec::new(),
+            undecodable_tx_payloads: config.undecodable_tx_payloads,
         };
         let sync = SyncCheck::new(config.l1);
-        Self { nodes, config, generator, totals: Totals::default(), sync, joins: BTreeMap::new() }
+        Self { nodes, followers, config, generator, totals: Totals::default(), sync, joins: BTreeMap::new() }
     }
 
     /// Runs until the duration elapses.
     pub fn run(&mut self) -> eyre::Result<()> {
         fs::create_dir_all(self.config.out.join("findings"))?;
+        // Start from empty block lists on every node.
+        self.cleanup();
         let start = Instant::now();
         let mut last_heights = Instant::now() - Duration::from_secs(3600);
         let mut last_sync = Instant::now();
@@ -173,7 +181,7 @@ impl Campaign {
             genesis_l1,
         };
         if genesis_l1 == 0 {
-            let cfg = JsonRpc::call(&self.nodes[0].cl, "optimism_rollupConfig", json!([]))?;
+            let cfg = JsonRpc::call(self.nodes[0].cl()?, "optimism_rollupConfig", json!([]))?;
             self.generator.heights.genesis_l1 =
                 cfg["genesis"]["l1"]["number"].as_u64().unwrap_or(0);
         }
@@ -222,7 +230,7 @@ impl Campaign {
     pub fn send_all(&self, case: &Case, req: &RawRequest) -> Vec<Answer> {
         thread::scope(|s| {
             let handles: Vec<_> =
-                self.nodes.iter().map(|n| s.spawn(move || n.cl.send(req))).collect();
+                self.nodes.iter().map(|n| s.spawn(move || n.cl.as_ref().expect("checked at start").send(req))).collect();
             handles
                 .into_iter()
                 .map(|h| self.config.normalizer.answer(case, &h.join().expect("sender thread")))
@@ -423,7 +431,8 @@ impl Campaign {
 
     fn sync_check(&mut self) {
         self.totals.sync_checks += 1;
-        for issue in self.sync.check(&self.nodes) {
+        let all: Vec<Node> = self.nodes.iter().chain(&self.followers).cloned().collect();
+        for issue in self.sync.check(&all) {
             *self.totals.findings.entry(issue.signature.clone()).or_default() += 1;
             if self.totals.findings[&issue.signature] == 1 {
                 let n = self.totals.findings.len();
@@ -492,14 +501,15 @@ impl Campaign {
             ("opp2p_listBlockedSubnets", "opp2p_unblockSubnet"),
         ];
         for node in &self.nodes {
+            let Some(cl) = &node.cl else { continue };
             for (list, unblock) in lists {
-                if let Ok(Value::Array(items)) = JsonRpc::call(&node.cl, list, json!([])) {
+                if let Ok(Value::Array(items)) = JsonRpc::call(cl, list, json!([])) {
                     for item in items {
-                        let _ = JsonRpc::call(&node.cl, unblock, json!([item]));
+                        let _ = JsonRpc::call(cl, unblock, json!([item]));
                     }
                 }
             }
-            let _ = JsonRpc::call(&node.cl, "admin_setRecoverMode", json!([false]));
+            let _ = JsonRpc::call(cl, "admin_setRecoverMode", json!([false]));
         }
     }
 
@@ -512,7 +522,7 @@ impl Campaign {
     /// Writes `summary.json`.
     pub fn write_summary(&self) -> eyre::Result<()> {
         let path = self.config.out.join("summary.json");
-        let v = json!({"time": Self::now(), "nodes": self.nodes.iter().map(|n| &n.name).collect::<Vec<_>>(),
+        let v = json!({"time": Self::now(), "nodes": self.nodes.iter().map(|n| &n.name).collect::<Vec<_>>(), "followers": self.followers.iter().map(|n| &n.name).collect::<Vec<_>>(),
             "heights": self.generator.heights, "totals": self.totals, "lag": self.sync.lag_stats()});
         fs::write(&path, serde_json::to_string_pretty(&v)?).wrap_err("summary")
     }

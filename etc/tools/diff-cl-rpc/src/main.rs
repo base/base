@@ -87,6 +87,9 @@ enum Cmd {
         /// Minutes between safe-head database comparisons.
         #[arg(long, default_value_t = 5)]
         safedb_minutes: u64,
+        /// Also send `admin_postUnsafePayload` payloads with undecodable transactions.
+        #[arg(long)]
+        undecodable_tx_payloads: bool,
     },
     /// Crash, restart and full-disk testing of one node against a reference.
     Chaos(Box<ChaosArgs>),
@@ -119,6 +122,7 @@ fn main() -> eyre::Result<()> {
             ignore_version,
             reset_minutes,
             safedb_minutes,
+            undecodable_tx_payloads,
         } => {
             let l1 = l1
                 .map(|a| -> eyre::Result<HttpClient> {
@@ -136,6 +140,7 @@ fn main() -> eyre::Result<()> {
                 normalizer: Normalizer { ignore_version },
                 reset_every: (reset_minutes > 0).then(|| Duration::from_secs(reset_minutes * 60)),
                 safedb_every: Duration::from_secs(safedb_minutes * 60),
+                undecodable_tx_payloads,
             };
             Campaign::new(nodes, config).run()
         }
