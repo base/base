@@ -24,6 +24,7 @@ const USAGE: &str = "usage:
              [--max-outbound-peers <n>] [--max-inbound-peers <n>] [--nat extip:<ip>]
              [--tp2p.listen <ip:port>] [--tp2p.advertise <ip:port>] [--tp2p.bootnodes <tp2p://key@host:port,...>]
              [--tp2p.trusted <tp2p://...>] [--tp2p.serve-witness] [--tp2p.only]   (built with --features tp2p)
+             [--cl <base-consensus flags: --l1, --l1-beacon, --l2-config-file, --p2p.*, --rpc.*, ...>]
   tiger diff-adapter
   tiger cl-diff-adapter   (built with --features cl-diff-adapter)
   tiger cl-gossip <flags> (see cl/src/gossip)
@@ -47,6 +48,8 @@ struct NodeArgs {
     /// `--tp2p.*` (feature `tp2p`).
     #[cfg(feature = "tp2p")]
     tp2p: Tp2pFlags,
+    /// `--cl`: the embedded consensus layer, from the flags `tiger node` does not take.
+    cl: Option<base_tiger_cl::Config>,
 }
 
 /// `--tp2p.*` options as given.
@@ -109,6 +112,9 @@ impl NodeArgs {
         let list = |text: String| -> Vec<String> {
             text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
         };
+        // With `--cl`, the flags `tiger node` does not take, with their values, go to the CL.
+        let cl = args.iter().any(|arg| arg == "--cl");
+        let mut cl_args = Vec::new();
         let mut index = 0;
         while index < args.len() {
             let (flag, inline) = match args[index].split_once('=') {
@@ -126,6 +132,7 @@ impl NodeArgs {
             let parse_port = |text: String| text.parse::<u16>().map_err(|error| format!("{text}: {error}"));
             match flag.as_str() {
                 "--chain" => chain = Some(value()?),
+                "--cl" => {}
                 "--datadir" => datadir = Some(PathBuf::from(value()?)),
                 "--http" => {}
                 "--http.addr" => http_addr = parse_ip(value()?)?,
@@ -180,16 +187,25 @@ impl NodeArgs {
                     let ignored = value()?;
                     eprintln!("tiger: ignoring {flag} {ignored}");
                 }
+                _ if cl => {
+                    cl_args.push(args[index].clone());
+                    while args.get(index + 1).is_some_and(|next| !next.starts_with("--")) {
+                        index += 1;
+                        cl_args.push(args[index].clone());
+                    }
+                }
                 flag => return Err(format!("unknown flag {flag}")),
             }
             index += 1;
         }
+        let chain = chain.ok_or("--chain is required")?;
+        let cl = if cl { Some(Self::cl_config(&chain, cl_args)?) } else { None };
         #[cfg(feature = "tp2p")]
         if tp2p.listen.is_none() && (tp2p.only || tp2p.serve_witness || !tp2p.bootnodes.is_empty()) {
             return Err("--tp2p.only, --tp2p.serve-witness and --tp2p.bootnodes need --tp2p.listen".into());
         }
         Ok(Self {
-            chain: chain.ok_or("--chain is required")?,
+            chain,
             datadir: datadir.ok_or("--datadir is required")?,
             http: SocketAddr::new(http_addr, http_port),
             auth: SocketAddr::new(auth_addr, auth_port),
@@ -200,7 +216,27 @@ impl NodeArgs {
             persistence,
             #[cfg(feature = "tp2p")]
             tp2p,
+            cl,
         })
+    }
+
+    /// The CL's configuration: its L2 chain follows `--chain` (base-consensus's `--chain` is a
+    /// chain id), and a chain from a genesis file needs `--l2-config-file`.
+    fn cl_config(chain: &str, mut args: Vec<String>) -> Result<base_tiger_cl::Config, String> {
+        let chain_id = match chain {
+            "base" | "base-mainnet" => Some("8453"),
+            "base-sepolia" => Some("84532"),
+            _ => None,
+        };
+        match chain_id {
+            Some(id) => args.splice(0..0, ["--chain".to_owned(), id.to_owned()]).for_each(drop),
+            None if args.iter().any(|arg| {
+                let flag = arg.split('=').next().unwrap_or(arg);
+                flag == "--l2-config-file" || flag == "--rollup-cfg"
+            }) => {}
+            None => return Err(format!("--cl with --chain {chain} needs --l2-config-file")),
+        }
+        base_tiger_cl::Config::parse(&args)
     }
 
     fn run(self) -> Result<(), String> {
@@ -255,8 +291,21 @@ impl NodeArgs {
         node.start_prewarm();
         node.start_persistence()?;
         base_tiger::serve(Arc::clone(&node), self.auth, Some(jwt))?;
-        base_tiger::serve(node, self.http, None)?;
+        base_tiger::serve(Arc::clone(&node), self.http, None)?;
         eprintln!("tiger: serving http on {} and the Engine API on {}", self.http, self.auth);
+        // Kept for the life of the process; SIGTERM exits from the persistence thread.
+        let _cl = match self.cl {
+            Some(config) => {
+                // TIGER_FAULT covers the CL's safe-head appends too.
+                let faults = base_tiger_cl::FileFaults {
+                    before_write: base_tiger_store::Fault::before_write,
+                    after_sync: base_tiger_store::Fault::after_sync,
+                };
+                eprintln!("tiger: consensus layer on");
+                Some(base_tiger_cl::run(config, node as Arc<dyn base_tiger_cl::Engine>, faults)?)
+            }
+            None => None,
+        };
         loop {
             std::thread::park();
         }
