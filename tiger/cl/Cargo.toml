@@ -29,7 +29,6 @@ alloy-consensus = { workspace = true, features = ["std", "serde"] }
 alloy-primitives = { workspace = true, features = ["std", "serde", "k256"] }
 alloy-rpc-types-eth = { workspace = true, features = ["std", "serde"] }
 alloy-rpc-types-engine = { workspace = true, features = ["std", "serde"] }
-alloy-genesis = { workspace = true, features = ["std"] }
 
 ring.workspace = true
 serde = { workspace = true, features = ["std", "derive"] }
