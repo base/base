@@ -64,6 +64,6 @@ pub use l1_watcher::{WatcherConfig, spawn as spawn_l1_watcher};
 
 mod node;
 pub use node::{
-    BASE_MAINNET_SIGNER, BASE_SEPOLIA_SIGNER, Cl, DEVNET_SIGNER, EVENT_BUFFER, UNSAFE_BLOCK_SIGNER_SLOT, genesis_signer,
+    BASE_MAINNET_SIGNER, BASE_SEPOLIA_SIGNER, Cl, DEVNET_SIGNER, EVENT_BUFFER, STATUS_INTERVAL, UNSAFE_BLOCK_SIGNER_SLOT, genesis_signer,
     resolve_unsafe_signer, run,
 };

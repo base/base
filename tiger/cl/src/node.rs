@@ -31,6 +31,9 @@ pub const BASE_SEPOLIA_SIGNER: Address = alloy_primitives::address!("b830b99c95E
 /// The devnet's built-in unsafe block signer (chain config `devnet`, chain id 84538453).
 pub const DEVNET_SIGNER: Address = alloy_primitives::address!("cf17274338d3128f6C96d9af54511a17e8b38a08");
 
+/// How often the driver logs its heads.
+pub const STATUS_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Events buffered between the inputs (L1 watcher, gossip) and the driver.
 pub const EVENT_BUFFER: usize = 1024;
 
@@ -216,7 +219,22 @@ fn drive(
     stop: &AtomicBool,
 ) -> Result<(), String> {
     driver.bootstrap();
+    let mut next_status = std::time::Instant::now();
     while !stop.load(Ordering::Relaxed) {
+        if std::time::Instant::now() >= next_status {
+            next_status = std::time::Instant::now() + STATUS_INTERVAL;
+            let heads = driver.heads;
+            eprintln!(
+                "tiger-cl: unsafe {} safe {} finalized {} l1 origin {} l1 head {} el synced {} queue {}",
+                heads.sync.unsafe_head.block_info.number,
+                heads.sync.safe_head.block_info.number,
+                heads.sync.finalized_head.block_info.number,
+                heads.derivation_origin.map_or(0, |b| b.number),
+                heads.l1_head.map_or(0, |b| b.number),
+                heads.el_sync_finished,
+                heads.engine_queue,
+            );
+        }
         while let Ok(event) = events.try_recv() {
             apply(driver, event)?;
         }

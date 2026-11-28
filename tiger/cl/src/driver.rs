@@ -247,6 +247,12 @@ impl<P: Pipeline> Driver<P> {
     /// `notify_derivation_of_reset`).
     fn reset(&mut self) -> Result<(), String> {
         let safe_head = self.engine.reset(&*self.l1).map_err(|error| format!("engine reset failed: {error}"))?;
+        eprintln!(
+            "tiger-cl: reset to safe {} unsafe {} finalized {}",
+            safe_head.block_info.number,
+            self.engine.state.sync.unsafe_head.block_info.number,
+            self.engine.state.sync.finalized_head.block_info.number
+        );
         self.resets.push(safe_head);
         self.inbox.push_back(ToDerivation::Signal(DerivationActor::<P>::reset_signal(safe_head)));
         self.send_safe_head_if_updated();
