@@ -37,6 +37,16 @@ L1_HASH=$(echo "$L1_JSON" | jq -r .hash)
 L1_NUM=$(( $(echo "$L1_JSON" | jq -r .number) ))
 L1_TIME=$(( $(echo "$L1_JSON" | jq -r .timestamp) ))
 L2_TIME=$(( L1_TIME + 2 ))
+# Base upgrades Azul through Everest (the tip: 200 ms blocks from Denim) activate a few blocks
+# after genesis, so the execution layer's upgrade transitions run. TIP=0 stops at Jovian.
+TIP=${TIP:-1}
+TIP_TIME=$(( L2_TIME + 6 ))
+BASE_UPGRADES="\"azul\": $TIP_TIME, \"beryl\": $TIP_TIME, \"cobalt\": $TIP_TIME, \"denim\": $TIP_TIME, \"everest\": $TIP_TIME"
+GENESIS_BASE="\"base\": { $BASE_UPGRADES }, \"activationAdminAddress\": \"0x00000000000000000000000000000000000000aa\","
+# Denim's BaseTime transition links its implementation behind the canonical predeploy proxy, which
+# must already exist with the ProxyAdmin predeploy as its EIP-1967 admin.
+BASE_TIME_PROXY="\"4200000000000000000000000000000000000030\": { \"balance\": \"0x0\", \"code\": \"0x$(tr -d '[:space:]' < "$ROOT/crates/common/evm/src/bytecode/proxy.hex")\", \"storage\": { \"0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103\": \"0x0000000000000000000000004200000000000000000000000000000000000018\" } },"
+[ "$TIP" = 1 ] || { BASE_UPGRADES=""; GENESIS_BASE=""; BASE_TIME_PROXY=""; }
 L1_GENESIS_TIME=$(( $($CAST rpc --rpc-url http://127.0.0.1:8545 eth_getBlockByNumber 0x0 false | jq -r .timestamp) ))
 svc dn-beacon "python3 $HERE/beacon-stub.py $L1_GENESIS_TIME 5052"
 
@@ -52,7 +62,7 @@ cat > genesis.json <<EOF
     "grayGlacierBlock": 0, "mergeNetsplitBlock": 0, "bedrockBlock": 0, "regolithTime": 0,
     "canyonTime": 0, "deltaTime": 0, "ecotoneTime": 0, "fjordTime": 0, "graniteTime": 0,
     "holoceneTime": 0, "isthmusTime": 0, "jovianTime": 0, "shanghaiTime": 0, "cancunTime": 0, "pragueTime": 0,
-    "terminalTotalDifficulty": 0, "terminalTotalDifficultyPassed": true,
+    "terminalTotalDifficulty": 0, "terminalTotalDifficultyPassed": true, $GENESIS_BASE
     "optimism": { "eip1559Elasticity": 6, "eip1559Denominator": 50, "eip1559DenominatorCanyon": 250 }
   },
   "nonce": "0x0", "timestamp": "$(printf '0x%x' $L2_TIME)", "extraData": "0x0100000032000000060000000000000000",
@@ -61,6 +71,7 @@ cat > genesis.json <<EOF
   "coinbase": "0x4200000000000000000000000000000000000011", "baseFeePerGas": "0x3b9aca00",
   "excessBlobGas": "0x0", "blobGasUsed": "0x0",
   "alloc": {
+    $BASE_TIME_PROXY
     "4200000000000000000000000000000000000015": { "balance": "0x0", "code": "0x43425500" },
     "$SEQ_ADDR": { "balance": "0x3635c9adc5dea00000" }
   }
@@ -99,7 +110,7 @@ cat > rollup.json <<EOF
   "block_time": 2, "max_sequencer_drift": 600, "seq_window_size": 3600, "channel_timeout": 300,
   "l1_chain_id": $L1_CHAIN, "l2_chain_id": $L2_CHAIN,
   "regolith_time": 0, "canyon_time": 0, "delta_time": 0, "ecotone_time": 0, "fjord_time": 0,
-  "granite_time": 0, "holocene_time": 0, "isthmus_time": 0, "jovian_time": 0,
+  "granite_time": 0, "holocene_time": 0, "isthmus_time": 0, "jovian_time": 0, "base": { $BASE_UPGRADES },
   "batch_inbox_address": "0xff00000000000000000000000000000000084539",
   "deposit_contract_address": "0x00000000000000000000000000000000000000d0",
   "l1_system_config_address": "$SYSCFG",

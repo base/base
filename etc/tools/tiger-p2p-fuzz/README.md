@@ -39,7 +39,9 @@ the eclipse attackers dormant until the victim restarts, with the peers it saved
 `--no-anchors`, with none. Every run checks
 safety (no honest node accepts an invalid message), liveness (every honest node receives every
 accepted message once the network heals), eclipse (a victim keeps at least one honest peer),
-request answers, and that queues stay within their caps.
+request answers, and that queues stay within their caps. The sequencer publishes every 200 ms,
+Denim and Everest's block time, unless `--block-ms` says otherwise (`--block-ms 2000` for
+pre-Denim chains).
 
 ## tp2p devnet acceptance
 
@@ -47,7 +49,9 @@ request answers, and that queues stay within their caps.
 tp2p` and running with libp2p and devp2p off: a sequencer, a follower (EL sync and unsafe blocks
 over tp2p) and a stateless tiger that gets its witnesses from tiger peers. The stateless tiger
 reads its start block from the sequencer's RPC through a proxy that logs every method it calls.
-The scripts run each process as an Amp orb service.
+Base upgrades Azul through Everest activate 6 s after L2 genesis, so the execution layer's
+upgrade transitions run and blocks come every 200 ms from Denim on (`TIP=0` stops at Jovian). The
+scripts run each process as an Amp orb service.
 
 ```sh
 devnet/down.sh; devnet/up.sh    # data and logs in /tmp/tp2p-devnet

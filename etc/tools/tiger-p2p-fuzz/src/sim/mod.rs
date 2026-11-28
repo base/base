@@ -821,7 +821,8 @@ fn parse(args: &[String]) -> Result<(Options, u64), String> {
         attacker_groups: 4,
         duration_ms: 120_000,
         deadline_ms: 5_000,
-        block_ms: 2_000,
+        // Denim and Everest produce a block every 200 ms; `--block-ms 2000` runs pre-Denim timing.
+        block_ms: 200,
         payload: 20_000,
         partition: None,
         fanout: 6,
