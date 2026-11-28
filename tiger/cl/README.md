@@ -24,3 +24,14 @@ this crate never depends on the node package.
   error-to-reset mapping) and `Derivation`, the `base-consensus-derive` pipeline built as
   base-consensus's `OnlinePipeline`, polled to completion by `block_on`. `mainnet_replay`
   (ignored, needs the network) derives real Base mainnet blocks and compares them with the chain.
+
+## Node RPC
+
+The node RPC (`src/rpc`, `serve`) answers as base-consensus's RPC actor does for a validator:
+`healthz`, the `optimism_*` methods, the `opp2p_*` methods as base-consensus answers them over tp2p,
+and with `--rpc.enable-admin` the `admin_*` methods. Methods it does not serve answer -32601, or go
+to `--rpc.execution-forwarding-endpoint` (`http://` only) when set. Envelopes, error codes and
+messages, and HTTP statuses match jsonrpsee 0.26 as base-consensus configures it: the request
+types are copied from `jsonrpsee-types`, and the server is checked against a live base-consensus
+byte for byte. Not served yet: `base_upgradeReadiness`, which needs the L1 upgrade signal, and
+libp2p peer data for `opp2p_*`. `tiger cl dump` prints the safe-head DB for the CL fuzzer.

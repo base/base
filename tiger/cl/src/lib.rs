@@ -69,3 +69,6 @@ pub use node::{
     BASE_MAINNET_SIGNER, BASE_SEPOLIA_SIGNER, Cl, DEVNET_SIGNER, EVENT_BUFFER, STATUS_INTERVAL, UNSAFE_BLOCK_SIGNER_SLOT, genesis_signer,
     resolve_unsafe_signer, run,
 };
+
+mod rpc;
+pub use rpc::{RpcArgs, RpcHandle, dump, serve};
