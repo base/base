@@ -58,6 +58,11 @@ devnet/down.sh; devnet/up.sh    # data and logs in /tmp/tp2p-devnet
 devnet/check.sh                 # same hash and state root on every block, open sockets, upstream calls
 ```
 
+`LOAD=1 devnet/up.sh` makes base-reth (`$RETH`) the sequencer's execution client, since tiger has
+no transaction pool, and adds a storage-heavy contract and 16 funded accounts. `devnet/spam.py`
+then fills blocks with transactions that read and rewrite many storage slots, which makes witnesses
+large. `devnet/lag.py` samples how far the follower and the stateless node trail the sequencer.
+
 ## EL differential
 
 `el` compares tiger's devp2p stack (`base-tiger-net`) against base-reth (the reth crates pinned in

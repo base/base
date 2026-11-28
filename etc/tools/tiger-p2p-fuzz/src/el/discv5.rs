@@ -43,7 +43,9 @@ fn harness() -> &'static Harness {
             listen_addr: "127.0.0.1:0".parse().unwrap(),
             tcp_port: 0,
             external_ip: None,
-            fork_id: ForkId { hash: [0; 4], next: 0 },
+            protocol_id: BASE_PROTOCOL_ID,
+            fork_id: Some(ForkId { hash: [0; 4], next: 0 }),
+            enr_entries: Vec::new(),
             bootnodes: Vec::new(),
         })
         .expect("start tiger discv5");
