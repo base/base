@@ -10,7 +10,8 @@ use std::{
 
 use base_common_rpc_types_engine::BaseExecutionPayloadEnvelope;
 use base_consensus_derive::Signal;
-use base_protocol::{BlockInfo, L2BlockInfo};
+use base_common_consensus::BaseTxEnvelope;
+use base_protocol::{BaseTimeUpdateTx, BlockInfo, L2BlockInfo};
 
 use crate::{
     DerivationActor, DerivationOutput, EngineDriver, L1Blocks, Pipeline, SafeDb, Severity, SyncState,
@@ -35,6 +36,8 @@ pub enum Event {
     L1Finalized(BlockInfo),
     /// A validated unsafe payload from gossip.
     UnsafePayload(Box<BaseExecutionPayloadEnvelope>),
+    /// An unsafe payload posted to `admin_postUnsafePayload`, which skips gossip validation.
+    AdminUnsafePayload(Box<BaseExecutionPayloadEnvelope>),
 }
 
 /// A message from the engine to the derivation actor.
@@ -150,6 +153,26 @@ impl<P: Pipeline> Driver<P> {
                     self.engine.rollup.l2_block_timestamp(payload.block_number().saturating_sub(1)),
                 );
                 self.engine.enqueue(Task::InsertUnsafe(envelope));
+            }
+            Event::AdminUnsafePayload(envelope) => {
+                // The BaseTime schedule is checked at ingress, as gossip validation checks it; a
+                // payload that does not convert into a block is left to the insert task.
+                if let Ok(block) = envelope.execution_payload.clone().try_into_block::<BaseTxEnvelope>()
+                    && let Err(error) = BaseTimeUpdateTx::validate_block_timestamp(
+                        &self.engine.rollup,
+                        &block.body.transactions,
+                        block.header.number,
+                        block.header.timestamp,
+                    )
+                {
+                    eprintln!(
+                        "tiger-cl: dropped admin payload: number={} error={:?}",
+                        block.header.number,
+                        error.to_string()
+                    );
+                    return Ok(());
+                }
+                return self.handle(Event::UnsafePayload(envelope));
             }
         }
         Ok(())

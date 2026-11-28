@@ -17,7 +17,7 @@ use serde_json::json;
 
 use crate::{
     BlockTag, Config, Derivation, Driver, Engine, EngineDriver, Event, FileFaults, Gossip, GossipArgs,
-    L1Blocks, L1Client, L1Config, SafeDb, WatcherConfig,
+    L1Blocks, L1Client, L1Config, RpcArgs, RpcHandle, SafeDb, WatcherConfig, serve,
 };
 
 /// The system config's `unsafeBlockSigner` storage slot.
@@ -41,6 +41,8 @@ pub const EVENT_BUFFER: usize = 1024;
 #[derive(Debug)]
 pub struct Cl {
     stop: Arc<AtomicBool>,
+    /// The node RPC server, unless `--rpc.disabled`.
+    pub rpc: Option<RpcHandle>,
     /// The gossip transports.
     pub gossip: Arc<Gossip>,
     threads: Vec<thread::JoinHandle<()>>,
@@ -50,6 +52,9 @@ impl Cl {
     /// Stops the CL's threads and waits for them.
     pub fn shutdown(mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(rpc) = self.rpc.take() {
+            rpc.stop();
+        }
         if let Some(gossip) = Arc::get_mut(&mut self.gossip) {
             gossip.shutdown();
         }
@@ -122,13 +127,14 @@ pub fn resolve_unsafe_signer(config: &Config, l1: &L1Client) -> Result<Address, 
     })
 }
 
-/// Starts the CL over `engine` with `config`. Gossip flags come from [`Config::rest`]; any other
-/// unknown flag is an error. A fatal driver error stops the process, as it stops base-consensus.
+/// Starts the CL over `engine` with `config`. Gossip and RPC flags come from [`Config::rest`];
+/// any other unknown flag is an error. A fatal driver error stops the process, as it stops base-consensus.
 pub fn run(config: Config, engine: Arc<dyn Engine>, faults: FileFaults) -> Result<Cl, String> {
     let mut gossip_args = GossipArgs::default();
+    let mut rpc_args = RpcArgs::from_env()?;
     let mut rest = config.rest.clone().into_iter();
     while let Some(flag) = rest.next() {
-        if !gossip_args.parse_flag(&flag, &mut rest)? {
+        if !gossip_args.parse_flag(&flag, &mut rest)? && !rpc_args.parse_flag(&flag, &mut rest)? {
             return Err(format!("unknown CL flag {flag}"));
         }
     }
@@ -145,18 +151,48 @@ pub fn run(config: Config, engine: Arc<dyn Engine>, faults: FileFaults) -> Resul
     l1_config.verifier_l1_confs = config.verifier_confs;
     let pipeline = Derivation::new(Arc::clone(&config.rollup), l1_config, l1.clone(), Arc::clone(&engine))?;
     let mut driver = Driver::new(
-        EngineDriver::new(Arc::clone(&config.rollup), engine),
+        EngineDriver::new(Arc::clone(&config.rollup), Arc::clone(&engine)),
         pipeline,
         Arc::new(l1.clone()) as Arc<dyn L1Blocks + Send + Sync>,
-        safedb,
+        safedb.clone(),
     );
 
     let stop = Arc::new(AtomicBool::new(false));
     let (events, event_rx) = mpsc::sync_channel::<Event>(EVENT_BUFFER);
+    let mut threads = Vec::new();
+
+    let rpc = if rpc_args.disabled {
+        None
+    } else {
+        let (admin_payloads, admin_rx) = mpsc::channel::<Box<BaseExecutionPayloadEnvelope>>();
+        let rpc = serve(
+            &rpc_args,
+            Arc::clone(&config.rollup),
+            engine,
+            Arc::clone(&driver.published),
+            safedb,
+            Some(admin_payloads),
+        )
+        .map_err(|error| format!("rpc: {error}"))?;
+        eprintln!("tiger-cl: rpc on {}", rpc.local_addr());
+        let forward = events.clone();
+        threads.push(
+            thread::Builder::new()
+                .name("cl-rpc-admin".into())
+                .spawn(move || {
+                    while let Ok(envelope) = admin_rx.recv() {
+                        if forward.send(Event::AdminUnsafePayload(envelope)).is_err() {
+                            return;
+                        }
+                    }
+                })
+                .map_err(|error| error.to_string())?,
+        );
+        Some(rpc)
+    };
     let (gossip, payloads) = Gossip::start(Arc::clone(&config.rollup), signer, &gossip_args)
         .map_err(|error| format!("gossip: {error}"))?;
     let gossip = Arc::new(gossip);
-    let mut threads = Vec::new();
 
     let forward = events.clone();
     threads.push(
@@ -201,7 +237,7 @@ pub fn run(config: Config, engine: Arc<dyn Engine>, faults: FileFaults) -> Resul
             })
             .map_err(|error| error.to_string())?,
     );
-    Ok(Cl { stop, gossip, threads })
+    Ok(Cl { stop, rpc, gossip, threads })
 }
 
 fn apply(driver: &mut Driver<Derivation>, event: Event) -> Result<(), String> {
