@@ -1335,11 +1335,11 @@ impl ChaosRun {
         if let Err(error) = result {
             proc.stop(true);
             let tail = tail_of(&proc.log_path(), 30);
-            // base-reth cannot open a changeset segment whose header claims more blocks than its
-            // `.csoff` holds, a state its own unwind and open-time heal leave on a crash or a
-            // failed `.conf` write (quirks B2 and B4); tiger reopens it, as the run goes on to check.
+            // base-reth cannot open a changeset segment whose sidecar claims more than its files
+            // hold, a state its own unwind and open-time heal leave on a crash or a failed `.conf`
+            // write (quirks B2 and B4); tiger reopens it, as the run goes on to check.
             if tail.iter().any(|l| l.contains("failed to fill whole buffer"))
-                && changeset_header_ahead(&self.proc.datadir())
+                && changeset_sidecar_ahead(&self.proc.datadir())
             {
                 self.event("crashHandoffQuirkB2", json!(null));
                 fs::remove_dir_all(&handoff)?;
@@ -1611,16 +1611,32 @@ fn append_log(path: &Path, line: &str) {
     }
 }
 
-/// Whether a changeset segment's `.conf` claims more blocks than its `.csoff` sidecar records.
-/// The block count is the header's `changeset_offsets_len`, a little-endian u64 at byte 0x2e.
-fn changeset_header_ahead(datadir: &Path) -> bool {
+/// Whether a changeset segment's sidecar claims more than its files hold, a state base-reth
+/// cannot open (quirks B2 and B4): the `.conf` header claims more blocks than the `.csoff`
+/// records (its `changeset_offsets_len`, a little-endian u64 at byte 0x2e), or the last `.csoff`
+/// record (first row, row count) reaches past the rows the `.off` file holds (one column:
+/// `1 + 8 * (rows + 1)` bytes), as when a crash cut the data before the sidecar.
+fn changeset_sidecar_ahead(datadir: &Path) -> bool {
     ["account", "storage"].iter().any(|segment| {
         let base = datadir.join(format!("static_files/static_file_{segment}-change-sets_0_499999"));
-        let claimed = fs::read(base.with_extension("conf")).ok().and_then(|conf| {
-            conf.get(0x2e..0x36).map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+        let u64_at = |bytes: &[u8], at: usize| {
+            bytes.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+        };
+        let (Ok(conf), Ok(csoff), Ok(off)) = (
+            fs::read(base.with_extension("conf")),
+            fs::read(base.with_extension("csoff")),
+            fs::metadata(base.with_extension("off")),
+        ) else {
+            return false;
+        };
+        let records = csoff.len() as u64 / 16;
+        let rows = off.len().saturating_sub(1) / 8;
+        let rows = rows.saturating_sub(1);
+        let last_end = records.checked_sub(1).and_then(|i| {
+            Some(u64_at(&csoff, i as usize * 16)? + u64_at(&csoff, i as usize * 16 + 8)?)
         });
-        let records = fs::metadata(base.with_extension("csoff")).map(|m| m.len() / 16);
-        matches!((claimed, records), (Some(claimed), Ok(records)) if claimed > records)
+        u64_at(&conf, 0x2e).is_some_and(|claimed| claimed > records)
+            || last_end.is_some_and(|end| end > rows)
     })
 }
 
