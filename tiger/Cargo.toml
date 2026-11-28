@@ -69,7 +69,7 @@ getrandom = { version = "0.3.4", default-features = false }
 secp256k1 = { version = "0.31.1", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
-# blob KZG commitments (consensus layer); already in the tree through evm2's point evaluation
+# blob KZG commitments (consensus layer)
 c-kzg = { version = "2.1.7", default-features = false, features = ["ethereum_kzg_settings"] }
 
 # the derivation pipeline's async traits (consensus layer), polled to completion without a runtime

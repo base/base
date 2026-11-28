@@ -130,6 +130,16 @@ impl Engine for RpcEngine {
     }
 }
 
+/// An `Engine` that forwards every read to the L2 RPC over HTTP, as base-consensus reads its EL,
+/// for comparing the two pipelines like for like (`TIGER_REPLAY_L2_HTTP=1`).
+struct HttpL2(L1Client);
+
+impl Engine for HttpL2 {
+    fn call(&self, method: &str, params: &Value) -> Result<Value, EngineError> {
+        self.0.call(method, params.clone()).map_err(|error| EngineError { code: -32603, message: error.to_string() })
+    }
+}
+
 fn retry<T>(mut call: impl FnMut() -> Result<T, String>) -> T {
     for attempt in 1.. {
         match call() {
@@ -226,7 +236,13 @@ fn mainnet_replay() {
     .unwrap();
     let mut l1_config = L1Config::new(l1_chain);
     l1_config.prefetch = env("TIGER_REPLAY_PREFETCH", "1") == "1";
-    let mut derivation = Derivation::new(Arc::clone(&rollup), l1_config, l1, engine.clone()).unwrap();
+    let l2_engine: Arc<dyn Engine> = if env("TIGER_REPLAY_L2_HTTP", "0") == "1" {
+        let url = env("TIGER_L2_RPC", "https://base-rpc.publicnode.com");
+        Arc::new(HttpL2(L1Client::new(&url, "http://unused").unwrap()))
+    } else {
+        engine.clone()
+    };
+    let mut derivation = Derivation::new(Arc::clone(&rollup), l1_config, l1, l2_engine).unwrap();
 
     let seed = env("TIGER_REPLAY_SEED", "1") == "1";
     let mut cursor = engine.info(&rollup, start);

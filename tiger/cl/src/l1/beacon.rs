@@ -121,8 +121,9 @@ fn quantity(value: &Value) -> Option<u64> {
 /// to the version, 1.
 pub fn blob_versioned_hash(blob: &Blob) -> Result<B256, BeaconError> {
     let kzg_blob = c_kzg::Blob::from_bytes(blob.as_slice()).map_err(|error| BeaconError::Kzg(error.to_string()))?;
-    // The precompute value evm2's point evaluation uses, so one process loads the setup once.
-    let commitment = c_kzg::ethereum_kzg_settings(8)
+    // No precomputed tables: they speed up cell proofs, not commitments, and cost a second of
+    // loading (2.2 s to load the setup without them, 3.1 s with precompute 8).
+    let commitment = c_kzg::ethereum_kzg_settings(0)
         .blob_to_kzg_commitment(&kzg_blob)
         .map_err(|error| BeaconError::Kzg(error.to_string()))?;
     let digest = ring::digest::digest(&ring::digest::SHA256, commitment.as_slice());
