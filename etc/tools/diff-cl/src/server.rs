@@ -1,0 +1,132 @@
+//! HTTP servers on 127.0.0.1 that put the case's L1 (JSON-RPC and beacon API) and the mock L2
+//! execution layer in front of a consensus client.
+
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex, RwLock},
+};
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{RawQuery, State},
+    http::{StatusCode, Uri},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde_json::{Value, json};
+use tokio::{net::TcpListener, sync::oneshot};
+
+use crate::{L1View, MockEl};
+
+/// A JSON-RPC error.
+#[derive(Clone, Debug)]
+pub struct RpcError {
+    /// Error code.
+    pub code: i64,
+    /// Message.
+    pub message: String,
+}
+
+impl RpcError {
+    /// Invalid params.
+    pub fn invalid(what: &str) -> Self {
+        Self { code: -32602, message: format!("invalid {what}") }
+    }
+
+    /// Unknown method.
+    pub fn method_not_found(method: &str) -> Self {
+        Self { code: -32601, message: format!("method {method} not found") }
+    }
+}
+
+/// Something that answers JSON-RPC calls.
+pub trait RpcHandler: Send + Sync + 'static {
+    /// Answers one call.
+    fn call(&self, method: &str, params: &Value) -> Result<Value, RpcError>;
+    /// Answers a GET (the beacon API); `None` when the server has no GET routes.
+    fn get(&self, _path: &str, _query: Option<&str>) -> Option<(u16, Value)> {
+        None
+    }
+}
+
+impl RpcHandler for RwLock<L1View> {
+    fn call(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        self.read().expect("l1 lock").handle(method, params)
+    }
+
+    fn get(&self, path: &str, query: Option<&str>) -> Option<(u16, Value)> {
+        Some(self.read().expect("l1 lock").beacon(path, query))
+    }
+}
+
+impl RpcHandler for Mutex<MockEl> {
+    fn call(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        self.lock().expect("el lock").handle(method, params)
+    }
+}
+
+fn answer(handler: &dyn RpcHandler, request: &Value) -> Value {
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let method = request.get("method").and_then(Value::as_str).unwrap_or_default();
+    let params = request.get("params").cloned().unwrap_or(Value::Array(vec![]));
+    match handler.call(method, &params) {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err(e) => {
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": e.code, "message": e.message}})
+        }
+    }
+}
+
+async fn rpc(State(handler): State<Arc<dyn RpcHandler>>, body: Bytes) -> Response {
+    let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+        return Json(json!({"jsonrpc": "2.0", "id": null,
+            "error": {"code": -32700, "message": "parse error"}}))
+        .into_response();
+    };
+    let response = match &request {
+        Value::Array(calls) => Value::Array(calls.iter().map(|c| answer(&*handler, c)).collect()),
+        call => answer(&*handler, call),
+    };
+    Json(response).into_response()
+}
+
+async fn rest(
+    State(handler): State<Arc<dyn RpcHandler>>,
+    uri: Uri,
+    RawQuery(query): RawQuery,
+) -> Response {
+    match handler.get(uri.path(), query.as_deref()) {
+        Some((status, body)) => {
+            (StatusCode::from_u16(status).unwrap_or(StatusCode::OK), Json(body)).into_response()
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// A running server; dropping it shuts the server down.
+#[derive(Debug)]
+pub struct Server {
+    /// `http://127.0.0.1:<port>`.
+    pub url: String,
+    _shutdown: oneshot::Sender<()>,
+}
+
+impl Server {
+    /// Serves `handler` on a free localhost port.
+    pub async fn spawn(handler: Arc<dyn RpcHandler>) -> eyre::Result<Self> {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let app =
+            Router::new().route("/", post(rpc)).fallback(get(rest).post(rpc)).with_state(handler);
+        let (tx, rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        Ok(Self { url, _shutdown: tx })
+    }
+}

@@ -4193,6 +4193,74 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-diff-cl"
+version = "0.0.0"
+dependencies = [
+ "alloy-consensus 2.5.0",
+ "alloy-eips 2.5.0",
+ "alloy-genesis",
+ "alloy-primitives",
+ "alloy-rlp",
+ "alloy-rpc-types-beacon",
+ "alloy-rpc-types-engine",
+ "alloy-rpc-types-eth 2.5.0",
+ "alloy-serde 2.5.0",
+ "alloy-signer 2.5.0",
+ "alloy-signer-local 2.5.0",
+ "alloy-trie",
+ "async-trait",
+ "axum 0.8.9",
+ "base-common-blobs",
+ "base-common-chains",
+ "base-common-consensus",
+ "base-common-genesis",
+ "base-common-rpc-types",
+ "base-common-rpc-types-engine",
+ "base-comp",
+ "base-consensus-derive",
+ "base-protocol",
+ "brotli",
+ "c-kzg",
+ "clap",
+ "eyre",
+ "futures",
+ "miniz_oxide 0.9.1",
+ "rand 0.9.5",
+ "reqwest 0.13.4",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "base-diff-cl-adapter"
+version = "0.0.0"
+dependencies = [
+ "alloy-genesis",
+ "alloy-primitives",
+ "alloy-provider",
+ "alloy-rpc-types-engine",
+ "async-trait",
+ "base-common-genesis",
+ "base-common-network",
+ "base-common-rpc-types-engine",
+ "base-consensus-derive",
+ "base-consensus-engine",
+ "base-consensus-node",
+ "base-consensus-providers",
+ "base-consensus-safedb",
+ "base-protocol",
+ "eyre",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "base-diff-fuzz"
 version = "0.0.0"
 dependencies = [

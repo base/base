@@ -1,0 +1,53 @@
+[package]
+name = "base-diff-cl"
+description = "Differential fuzz and mainnet replay harness for Base consensus-layer derivation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# alloy
+alloy-rlp.workspace = true
+alloy-trie = { workspace = true, features = ["std"] }
+alloy-eips = { workspace = true, features = ["std", "serde", "kzg"] }
+alloy-serde = { workspace = true, features = ["std"] }
+alloy-genesis = { workspace = true, features = ["std"] }
+alloy-signer.workspace = true
+alloy-signer-local.workspace = true
+alloy-consensus = { workspace = true, features = ["std", "serde", "k256", "kzg"] }
+alloy-primitives = { workspace = true, features = ["std", "serde", "rlp", "rand"] }
+alloy-rpc-types-eth = { workspace = true, features = ["std", "serde"] }
+alloy-rpc-types-beacon.workspace = true
+alloy-rpc-types-engine = { workspace = true, features = ["std", "serde"] }
+
+# base
+base-protocol = { workspace = true, features = ["std", "serde"] }
+base-comp = { workspace = true, features = ["std"] }
+base-common-genesis = { workspace = true, features = ["std", "serde"] }
+base-common-consensus = { workspace = true, features = ["std", "k256", "serde"] }
+base-common-rpc-types.workspace = true
+base-common-rpc-types-engine = { workspace = true, features = ["std", "serde"] }
+base-consensus-derive.workspace = true
+base-common-blobs = { workspace = true, features = ["std"] }
+base-common-chains.workspace = true
+
+# misc
+c-kzg = { workspace = true, features = ["std", "ethereum_kzg_settings"] }
+rand = { workspace = true, features = ["std", "std_rng", "small_rng"] }
+eyre.workspace = true
+async-trait.workspace = true
+miniz_oxide = { workspace = true, features = ["std"] }
+brotli = { workspace = true, features = ["std"] }
+reqwest = { workspace = true, features = ["json"] }
+axum = { workspace = true, features = ["http1", "json", "tokio", "query"] }
+tokio = { workspace = true, features = ["full"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["unbounded_depth"] }
+clap = { workspace = true, features = ["derive"] }
+futures.workspace = true
