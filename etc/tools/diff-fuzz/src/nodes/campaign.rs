@@ -420,8 +420,11 @@ impl RpcCampaign {
     /// names (it iterates a randomly seeded map).
     pub const REFERENCE_RETRIES: usize = 3;
     /// Times the reference is asked again for a request at the `pending` block, whose random
-    /// `prevRandao` changes the result only for some values, so three retries can all agree.
-    pub const PENDING_REFERENCE_RETRIES: usize = 12;
+    /// `prevRandao` changes the result only for some values, so three retries can all agree. Some
+    /// calls change for about one value in twenty, which twelve retries miss about half the time;
+    /// the retries stop at the first different answer, so only a deterministic divergence pays
+    /// for all of them.
+    pub const PENDING_REFERENCE_RETRIES: usize = 100;
 
     /// Compares the replies to one case and records the outcome.
     ///
