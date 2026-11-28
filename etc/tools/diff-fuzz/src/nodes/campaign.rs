@@ -464,8 +464,7 @@ impl RpcCampaign {
             .or_else(|| Self::override_order(case, &replies))
             .or_else(|| Self::persisted_blockhash(case, head, &normalized))
             .or_else(|| Self::precompile_delegation(case, &normalized))
-            .or_else(|| Self::overflowing_balance(case, &normalized))
-            .or_else(|| Self::base_tx_simulation(case, &normalized));
+            .or_else(|| Self::overflowing_balance(case, &normalized));
         if Self::simulate_encoding_only(case, &normalized) {
             *summary
                 .lock()
@@ -684,13 +683,6 @@ impl RpcCampaign {
     /// comes near 2^256); accepted as won't-fix (finding R11).
     pub const ACCEPTED_OVERFLOWING_BALANCE: &str =
         "accepted: transfer overflows an overridden balance (R11, won't fix)";
-    /// Tiger refuses to simulate a Base transaction (type 0x79) in eth\_call and
-    /// eth\_estimateGas, which base/base simulates. An open finding (R13) counted as one class
-    /// until tiger implements it, so it does not hide other differences under new signatures.
-    pub const OPEN_BASE_TX_SIMULATION: &str =
-        "open: tiger does not simulate Base transactions yet (R13)";
-    /// Tiger's refusal message for [`Self::OPEN_BASE_TX_SIMULATION`].
-    pub const BASE_TX_SIMULATION_REFUSAL: &str = "Base transaction simulation is not supported yet";
     /// base/base accepts a JSON number as a call's `type`.
     pub const KNOWN_BASE_INTEGER_TYPE: &str = "base: integer type accepted";
 
@@ -1114,30 +1106,6 @@ impl RpcCampaign {
             precompile && code.len() == 2 + 46 && code.starts_with("0xef0100")
         });
         delegated.then_some((Self::ACCEPTED_PRECOMPILE_DELEGATION, base))
-    }
-
-    /// [`Self::OPEN_BASE_TX_SIMULATION`] with base's index, when the nodes disagree on an
-    /// eth\_call or eth\_estimateGas of type 0x79 and every other node refuses it with -32603
-    /// and [`Self::BASE_TX_SIMULATION_REFUSAL`]. A tiger node that answers otherwise is still
-    /// compared with the others.
-    pub fn base_tx_simulation(
-        case: &RpcCase,
-        normalized: &[(String, Value)],
-    ) -> Option<(&'static str, usize)> {
-        let base = normalized.iter().position(|(n, _)| n == "base")?;
-        if normalized.iter().all(|(_, v)| *v == normalized[base].1)
-            || !matches!(case.method.as_str(), "eth_call" | "eth_estimateGas")
-        {
-            return None;
-        }
-        let body: Value = serde_json::from_str(&case.body).ok()?;
-        let refused = |v: &Value| {
-            v["error"]["code"] == -32603
-                && v["error"]["message"] == Self::BASE_TX_SIMULATION_REFUSAL
-        };
-        (body["params"][0]["type"] == "0x79"
-            && normalized.iter().enumerate().all(|(i, (_, v))| i == base || refused(v)))
-        .then_some((Self::OPEN_BASE_TX_SIMULATION, base))
     }
 
     /// [`Self::ACCEPTED_OVERFLOWING_BALANCE`] with base's index, when the nodes disagree on an
@@ -2034,47 +2002,6 @@ mod tests {
         assert_eq!(RpcCampaign::precompile_delegation(&case(past, &delegation), &ok), None);
         let high = "0x1000000000000000000000000000000000000004";
         assert_eq!(RpcCampaign::precompile_delegation(&case(high, &delegation), &ok), None);
-    }
-
-    #[test]
-    fn base_tx_simulation_needs_every_tiger_to_refuse_a_0x79_call() {
-        let refusal = json!({"id":1,"error":{"code":-32603,"message":RpcCampaign::BASE_TX_SIMULATION_REFUSAL}});
-        let replies = |other: Value| {
-            vec![
-                ("base".to_owned(), json!({"id":1,"result":"0x"})),
-                ("tiger-mem".to_owned(), refusal.clone()),
-                ("tiger-512".to_owned(), other),
-            ]
-        };
-        let case = |method: &str, tx: Value| RpcCase::new("call", method, json!([tx]));
-        let base_tx = json!({"from": "0x00000000000000000000000000000000000000bb", "type": "0x79"});
-        for method in ["eth_call", "eth_estimateGas"] {
-            assert_eq!(
-                RpcCampaign::base_tx_simulation(
-                    &case(method, base_tx.clone()),
-                    &replies(refusal.clone())
-                ),
-                Some((RpcCampaign::OPEN_BASE_TX_SIMULATION, 0))
-            );
-        }
-        // A tiger that answers a 0x79 call differently, another type, or another method is compared.
-        let other = json!({"id":1,"result":"0x01"});
-        assert_eq!(
-            RpcCampaign::base_tx_simulation(&case("eth_call", base_tx.clone()), &replies(other)),
-            None
-        );
-        let eip1559 = json!({"from": "0x00000000000000000000000000000000000000bb", "type": "0x2"});
-        assert_eq!(
-            RpcCampaign::base_tx_simulation(&case("eth_call", eip1559), &replies(refusal.clone())),
-            None
-        );
-        assert_eq!(
-            RpcCampaign::base_tx_simulation(
-                &case("eth_createAccessList", base_tx),
-                &replies(refusal.clone())
-            ),
-            None
-        );
     }
 
     #[test]
