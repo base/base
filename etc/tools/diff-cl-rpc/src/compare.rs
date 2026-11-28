@@ -119,13 +119,15 @@ impl Normalizer {
 
 impl Normalizer {
     /// The shape common to all `values`: for objects, the keys every object has with the
-    /// shape of their first value; otherwise the first value's shape.
+    /// shape of their first value, minus `ENR`, which a peer only has while it is in the
+    /// discovery table; otherwise the first value's shape.
     fn common<'a>(values: impl Iterator<Item = &'a Value>) -> Value {
         let shapes: Vec<Value> = values.map(Self::shape).collect();
         let Some(first) = shapes.first() else { return json!("any") };
         match first {
             Value::Object(o) => Value::Object(
                 o.iter()
+                    .filter(|(k, _)| k.as_str() != "ENR")
                     .filter(|(k, _)| shapes.iter().all(|s| s.get(k.as_str()).is_some()))
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect(),
