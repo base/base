@@ -141,7 +141,10 @@ impl Node {
             "eth_getBlockByNumber" | "eth_getBlockByHash" => {
                 // reth parses every parameter before it resolves the block.
                 let full: bool = param(p, 1)?;
-                let block = self.block_by_hash_or_tag(method.ends_with("ByHash"), p.get(0))?;
+                let block = match self.block_by_hash_or_tag(method.ends_with("ByHash"), p.get(0))? {
+                    Some(block) => Some(block),
+                    None => self.block_below_start(p.get(0))?,
+                };
                 Ok(block.map_or(Value::Null, |block| self.block_json(&block, full)))
             }
             "eth_getTransactionCount" if param::<Option<U256>>(p, 2)?.is_some_and(|key| !key.is_zero()) => {
@@ -289,9 +292,42 @@ impl Node {
         self.find_block(Some(&json!(tag)))
     }
 
+    /// A block below a stateless node's start block, which base-reth serves but the datadir does
+    /// not hold: the upstream's, checked against its header, and by hash only if it is below the
+    /// start block. base-consensus reads these when it resets: its sync start and derivation
+    /// reset walk back by parent hash from the safe head, at first the start block. An unknown
+    /// hash, or any hash the upstream fails to serve, is `None`.
+    fn block_below_start(&self, param: Option<&Value>) -> Result<Option<Arc<StoredBlock>>, RpcError> {
+        let Some(upstream) = &self.upstream else { return Ok(None) };
+        let first = self.chain.read().expect("chain lock").first();
+        let id = param.cloned().map(serde_json::from_value::<BlockId>).transpose().map_err(|error| RpcError::invalid_params(error.to_string()))?;
+        let block = match id {
+            Some(BlockId::Hash(hash)) => {
+                let block = crate::Chain::fetch_block(upstream, &hash.block_hash.to_string(), &self.spec).ok();
+                block.filter(|block| block.hash == hash.block_hash && block.number() < first)
+            }
+            Some(BlockId::Number(tag @ (BlockNumberOrTag::Number(_) | BlockNumberOrTag::Earliest))) => {
+                // reth's earliest block is number zero, whatever the genesis number.
+                let number = tag.as_number().unwrap_or(0);
+                if number >= first {
+                    return Ok(None);
+                }
+                let block = crate::Chain::fetch_block(upstream, &format!("{number:#x}"), &self.spec)
+                    .map_err(|error| RpcError::internal(format!("block {number} below the stateless start: {error}")))?;
+                if block.number() != number {
+                    return Err(RpcError::internal(format!("the upstream served block {} for block {number}", block.number())));
+                }
+                Some(block)
+            }
+            _ => None,
+        };
+        Ok(block.map(Arc::new))
+    }
+
     /// Whether block `number` was pruned: the datadir starts with the genesis or start block
     /// but holds bodies only from a later block. Blocks below the first block (a nonzero genesis,
-    /// a stateless start) do not exist: they are unknown, as in base-reth, not pruned.
+    /// a stateless start) are not pruned: below a nonzero genesis they do not exist, as in
+    /// base-reth, and below a stateless start only the upstream holds them.
     pub fn is_pruned(chain: &crate::Chain, number: u64) -> bool {
         chain.earliest() > chain.first() && number < chain.earliest()
     }
@@ -539,6 +575,8 @@ pub(super) mod test_utils {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+
     use serde_json::json;
 
     use super::{RpcConfig, test_utils::{advance, node, node_at, node_with, reply}};
@@ -610,6 +648,60 @@ mod tests {
         // Every parameter is parsed before the block is resolved.
         assert_eq!(call("eth_getBlockByNumber", json!(["earliest", "false"]))["error"]["code"], json!(-32602));
         assert!(call("eth_getBlockByNumber", json!(["0x3e8", false]))["result"].is_object());
+    }
+
+    /// A stateless node serves the blocks below its first block from the upstream, as base-reth
+    /// does from its history: base-consensus walks back to them by parent hash when it resets.
+    #[test]
+    fn blocks_below_the_first_block_come_from_the_upstream() {
+        let header = alloy_consensus::Header {
+            number: 999,
+            transactions_root: alloy_trie::EMPTY_ROOT_HASH,
+            receipts_root: alloy_trie::EMPTY_ROOT_HASH,
+            ..Default::default()
+        };
+        let hash = header.hash_slow();
+        let block = alloy_consensus::Block::<base_common_consensus::BaseTxEnvelope> { header, body: Default::default() };
+        let raw_block = alloy_primitives::Bytes::from(alloy_rlp::encode(&block));
+        // An upstream that serves block 999 for every block it is asked for.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                let mut length = 0;
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let result = match request["method"].as_str() {
+                    Some("debug_getRawBlock") => json!(raw_block),
+                    _ => json!([]),
+                };
+                let reply = json!({ "jsonrpc": "2.0", "id": 1, "result": result }).to_string();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", reply.len());
+                let mut stream = reader.into_inner();
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let mut node = node_at(1_000);
+        node.upstream = Some(crate::Upstream::new(&url).unwrap());
+        let call = |method: &str, params: serde_json::Value| {
+            let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+            reply(&node, &body.to_string()).expect("a request is answered")["result"].clone()
+        };
+        assert_eq!(call("eth_getBlockByNumber", json!(["0x3e7", true]))["hash"], json!(hash));
+        assert_eq!(call("eth_getBlockByHash", json!([hash, true]))["number"], json!("0x3e7"));
+        // The upstream's answer must be the block asked for.
+        assert_eq!(call("eth_getBlockByHash", json!([alloy_primitives::B256::repeat_byte(1), false])), json!(null));
+        assert_eq!(call("eth_getBlockByNumber", json!(["0x3e9", false])), json!(null));
     }
 
 }

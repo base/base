@@ -578,33 +578,40 @@ impl Chain {
         if chain_id != json!(format!("{:#x}", genesis.chain.chain_id)) {
             return Err(format!("the upstream serves chain {chain_id}, not {}", genesis.chain.chain_id));
         }
-        let (block_rlp, raw_receipts) = start.upstream.raw_block(start.block)?;
-        let block: alloy_consensus::Block<SignedTx> =
-            alloy_rlp::decode_exact(&block_rlp).map_err(|error| format!("upstream start block: {error}"))?;
-        let header = block.header;
-        if header.number <= genesis.header.number {
-            return Err(format!("stateless start block {} is not above the genesis block", header.number));
+        let block = Self::fetch_block(start.upstream, start.block, &genesis.chain)?;
+        if block.number() <= genesis.header.number {
+            return Err(format!("stateless start block {} is not above the genesis block", block.number()));
         }
+        Ok(block)
+    }
+
+    /// The upstream's block `block` (a number, tag or hash, as `debug_getRawBlock` takes it) with
+    /// its receipts, both checked against its header.
+    pub fn fetch_block(upstream: &Upstream, block: &str, chain: &base_tiger_evm::ChainSpec) -> Result<StoredBlock, String> {
+        let (block_rlp, raw_receipts) = upstream.raw_block(block)?;
+        let block: alloy_consensus::Block<SignedTx> =
+            alloy_rlp::decode_exact(&block_rlp).map_err(|error| format!("upstream block: {error}"))?;
+        let header = block.header;
         let mut transactions = Vec::with_capacity(block.body.transactions.len());
         let mut senders = Vec::with_capacity(block.body.transactions.len());
         for tx in &block.body.transactions {
             let (signed, recovered) = base_tiger_evm::Transactions::decode(&tx.encoded_2718().into())
-                .map_err(|error| format!("upstream start block transaction: {error}"))?;
+                .map_err(|error| format!("upstream block transaction: {error}"))?;
             senders.push(recovered.signer());
             transactions.push(signed);
         }
         if alloy_consensus::proofs::calculate_transaction_root(&transactions) != header.transactions_root {
-            return Err("upstream start block: transactions do not match its header".into());
+            return Err("upstream block: transactions do not match its header".into());
         }
         let receipts = raw_receipts
             .iter()
             .map(|raw| BaseReceiptEnvelope::decode_2718_exact(raw))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| format!("upstream start block receipt: {error}"))?;
+            .map_err(|error| format!("upstream block receipt: {error}"))?;
         if receipts.len() != transactions.len()
-            || base_tiger_evm::receipts_root(&genesis.chain, header.timestamp, &receipts) != header.receipts_root
+            || base_tiger_evm::receipts_root(chain, header.timestamp, &receipts) != header.receipts_root
         {
-            return Err("upstream start block: receipts do not match its header".into());
+            return Err("upstream block: receipts do not match its header".into());
         }
         let hash = header.hash_slow();
         Ok(StoredBlock::new(header, hash, transactions, senders, receipts, None))
