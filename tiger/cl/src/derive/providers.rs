@@ -221,8 +221,9 @@ impl ChainProvider for L1ChainProvider {
         if let Some(block) = self.blocks.get(&hash) {
             return Ok(block.clone());
         }
-        let (info, transactions) = match self.prefetched_by_hash(&hash) {
-            Some(block) => (block.info, block.transactions.clone()),
+        let prefetched = self.prefetched_by_hash(&hash);
+        let (info, transactions) = match prefetched.as_ref().and_then(|block| Some((block.info, block.transactions.clone()?))) {
+            Some(found) => found,
             None => {
                 let started = Instant::now();
                 let block = self.l1.block_by_hash(hash, true);

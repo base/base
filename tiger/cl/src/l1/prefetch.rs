@@ -7,6 +7,10 @@
 //! question: finalized blocks cannot reorg, and a hash names one block. Memory is bounded by a
 //! window of blocks around the pipeline's origin. Anything not here (beyond finalized, a failed
 //! fetch, blobs the beacon did not give) the providers fetch themselves.
+//!
+//! Behind the pipeline's origin a block keeps only its header and receipts, which the attributes
+//! builder reads for the L2 epoch (that lags the origin by the batcher's delay); its transactions
+//! and blobs are needed only while it is the origin.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -25,9 +29,9 @@ use super::{BlockTag, L1Client, parse_block, parse_receipts};
 
 /// Blocks read ahead of the pipeline's next block.
 const AHEAD: u64 = 64;
-/// Blocks kept behind it (the attributes builder reads its epoch's header and receipts, and a
-/// reset moves the origin back by up to a channel timeout).
-const BEHIND: u64 = 16;
+/// Blocks whose header and receipts are kept behind it (the attributes builder reads its epoch's,
+/// which lags the origin by the batcher's delay).
+const BEHIND: u64 = 64;
 /// Blocks in one batched call (two calls each: the block and its receipts).
 const BATCH: u64 = 8;
 /// Fetch threads.
@@ -44,12 +48,13 @@ pub struct Prefetched {
     pub info: BlockInfo,
     /// The header.
     pub header: Header,
-    /// The transactions.
-    pub transactions: Vec<TxEnvelope>,
+    /// The transactions; dropped once the block is behind the origin.
+    pub transactions: Option<Vec<TxEnvelope>>,
     /// The receipts.
     pub receipts: Vec<Receipt>,
     /// The blobs of the blob transactions sent to the batch inbox, by versioned hash, each
-    /// checked against its hash. Empty when the beacon did not give them all.
+    /// checked against its hash. Empty when the beacon did not give them all, and once the block
+    /// is behind the origin.
     pub blobs: HashMap<B256, Box<Blob>>,
 }
 
@@ -113,6 +118,21 @@ impl Prefetcher {
         for number in dropped {
             let block = state.blocks.remove(&number).expect("listed");
             state.by_hash.remove(&block.info.hash);
+        }
+        let behind: Vec<u64> = state
+            .blocks
+            .range(..next.saturating_sub(1))
+            .filter(|(_, block)| block.transactions.is_some())
+            .map(|(number, _)| *number)
+            .collect();
+        for number in behind {
+            let block = state.blocks.remove(&number).expect("listed");
+            let (info, header, receipts) = match Arc::try_unwrap(block) {
+                Ok(block) => (block.info, block.header, block.receipts),
+                Err(block) => (block.info, block.header.clone(), block.receipts.clone()),
+            };
+            let stripped = Prefetched { info, header, transactions: None, receipts, blobs: HashMap::new() };
+            state.blocks.insert(number, Arc::new(stripped));
         }
         drop(state);
         self.shared.wake.notify_all();
@@ -227,7 +247,7 @@ fn fetch(l1: &L1Client, numbers: &[u64], schedule: BlobSchedule) -> Result<Vec<P
         let info = block.info();
         assert_eq!(info.number, *number);
         let blobs = inbox_blobs(l1, &info, &block.transactions, schedule);
-        blocks.push(Prefetched { info, header: block.header, transactions: block.transactions, receipts, blobs });
+        blocks.push(Prefetched { info, header: block.header, transactions: Some(block.transactions), receipts, blobs });
     }
     Ok(blocks)
 }

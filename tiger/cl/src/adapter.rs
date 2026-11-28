@@ -22,6 +22,8 @@ use crate::BlockValidator;
 pub struct Adapter {
     /// Unsafe block validation, set by `reset`.
     gossip: Option<BlockValidator>,
+    /// The CL under derivation fuzzing, set by `start` (see `derive_adapter.rs`).
+    derivation: Option<crate::derive_adapter::Session>,
 }
 
 impl Adapter {
@@ -50,10 +52,30 @@ impl Adapter {
         let result = match request["op"].as_str() {
             Some("reset") => self.reset(request),
             Some("validate") => self.validate(request),
+            Some("start") => crate::derive_adapter::Session::start(request).map(|(session, report)| {
+                self.derivation = Some(session);
+                report
+            }),
+            Some(op @ ("l1Head" | "l1Finalized" | "unsafe" | "restart")) => match self.derivation.as_mut() {
+                Some(session) => session.handle(op, request),
+                None => Err(format!("{op} before start")),
+            },
+            Some("stop") => {
+                self.derivation = None;
+                Ok(json!({ "ok": true }))
+            }
             Some(op) => Err(format!("unknown op {op:?}")),
             None => Err("missing op".to_owned()),
         };
-        result.unwrap_or_else(|error| json!({ "error": error }))
+        let mut reply = result.unwrap_or_else(|error| json!({ "error": error }));
+        // The derivation harness numbers its requests and reads `ok` on every reply.
+        if let Some(id) = request.get("id") {
+            reply["id"] = id.clone();
+            if reply.get("error").is_some() {
+                reply["ok"] = false.into();
+            }
+        }
+        reply
     }
 
     fn reset(&mut self, request: &Value) -> Result<Value, String> {

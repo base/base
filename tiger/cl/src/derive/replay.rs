@@ -8,7 +8,8 @@
 //!
 //! `TIGER_REPLAY_COUNT` (default 2000) blocks are derived from the safe head at
 //! `TIGER_REPLAY_START` (default: that many blocks plus a margin below Base's safe head).
-//! Endpoints: `TIGER_L1_RPC`, `TIGER_L1_BEACON`, `TIGER_L2_RPC` (the public ones by default).
+//! Endpoints: `TIGER_L1_RPC`, `TIGER_L1_BEACON`, `TIGER_L2_RPC` (the publicnode ones by default;
+//! mainnet.base.org allows 25 requests per second, batch members included).
 //! The L2 blocks are read before the clock starts, so the measured time is derivation's: L1 and
 //! beacon reads (prefetched), the pipeline, and parsing the L2 blocks the in-process EL would
 //! hand over as JSON.
@@ -34,7 +35,7 @@ use super::{Derivation, L1Config};
 use crate::{Engine, EngineError, L1Client};
 
 /// L2 blocks read in one batched call.
-const L2_BATCH: u64 = 25;
+const L2_BATCH: u64 = 50;
 
 /// An `Engine` that answers the L2 provider's reads from a Base RPC, through a cache filled by
 /// number ranges ahead of time.
@@ -60,10 +61,13 @@ impl RpcEngine {
                 .iter()
                 .map(|n| ("eth_getBlockByNumber", json!([format!("{n:#x}"), true])))
                 .collect();
-            let results = retry(|| self.rpc.batch(&calls).map_err(|error| error.to_string()));
+            let results = retry(|| {
+                let results = self.rpc.batch(&calls).map_err(|error| error.to_string())?;
+                results.into_iter().collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+            });
             let mut blocks = self.blocks.lock().unwrap();
             for result in results {
-                let block: Value = serde_json::from_str(result.expect("L2 block").get()).unwrap();
+                let block: Value = serde_json::from_str(result.get()).unwrap();
                 let hash: B256 = serde_json::from_value(block["hash"].clone()).unwrap();
                 let n = u64::from_str_radix(block["number"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
                 blocks.1.insert(n, hash);
@@ -201,7 +205,7 @@ fn mainnet_replay() {
         Arc::new(serde_json::from_str(include_str!("../../testdata/base-mainnet-rollup.json")).unwrap());
     let l1_chain = Arc::new(serde_json::from_str(include_str!("../../testdata/eth-mainnet-l1.json")).unwrap());
     let count: u64 = env("TIGER_REPLAY_COUNT", "2000").parse().unwrap();
-    let l2 = L1Client::new(&env("TIGER_L2_RPC", "https://mainnet.base.org"), "http://unused").unwrap();
+    let l2 = L1Client::new(&env("TIGER_L2_RPC", "https://base-rpc.publicnode.com"), "http://unused").unwrap();
     let start = match std::env::var("TIGER_REPLAY_START") {
         Ok(start) => start.parse().unwrap(),
         Err(_) => {
@@ -263,7 +267,7 @@ fn mainnet_replay() {
             derived += 1;
             if first.is_none() {
                 first = Some((Instant::now(), derivation.stats()));
-                eprintln!("first attributes after {:?}", started.elapsed());
+                eprintln!("first attributes after {:?}: {:?}", started.elapsed(), derivation.stats());
             }
             if derived % 500 == 0 {
                 eprintln!("{derived} blocks, origin {:?}", derivation.origin().map(|o| o.number));

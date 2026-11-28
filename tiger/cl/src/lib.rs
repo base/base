@@ -51,6 +51,8 @@ pub mod test_utils;
 #[cfg(feature = "diff-adapter")]
 mod adapter;
 #[cfg(feature = "diff-adapter")]
+mod derive_adapter;
+#[cfg(feature = "diff-adapter")]
 pub use adapter::Adapter;
 
 mod driver;
