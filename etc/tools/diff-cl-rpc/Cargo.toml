@@ -1,0 +1,25 @@
+[package]
+name = "base-diff-cl-rpc"
+description = "Differential fuzzing of consensus-node RPC, safe-head database and crash recovery"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+base-diff-fuzz = { path = "../diff-fuzz" }
+base-tiger-chaos = { path = "../tiger-chaos" }
+
+redb.workspace = true
+libc.workspace = true
+eyre.workspace = true
+rand = { workspace = true, features = ["std", "std_rng", "thread_rng"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["std"] }
+clap = { workspace = true, features = ["derive"] }

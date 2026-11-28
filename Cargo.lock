@@ -4261,6 +4261,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-diff-cl-rpc"
+version = "0.0.0"
+dependencies = [
+ "base-diff-fuzz",
+ "base-tiger-chaos",
+ "clap",
+ "eyre",
+ "libc",
+ "rand 0.9.5",
+ "redb",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "base-diff-fuzz"
 version = "0.0.0"
 dependencies = [
