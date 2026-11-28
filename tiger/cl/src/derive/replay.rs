@@ -322,3 +322,234 @@ fn mainnet_replay() {
         after.prefetch_misses - before.prefetch_misses,
     );
 }
+
+/// The real chain as the execution layer the driver talks to: its blocks are all present as
+/// unsafe blocks, so derivation consolidates them (and the driver seeds their system configs),
+/// as on a validator that follows gossip. It answers `newPayload` and forkchoice updates
+/// `VALID`, keeps the forkchoice labels, and refuses to build: a build means consolidation
+/// found a mismatch.
+struct ChainEl {
+    chain: Arc<RpcEngine>,
+    /// Latest, safe and finalized.
+    labels: Mutex<[B256; 3]>,
+    /// The highest block the EL holds: the unsafe tip, then whatever `newPayload` inserted.
+    head: std::sync::atomic::AtomicU64,
+}
+
+impl ChainEl {
+    /// A block reply, or null for a block past the EL's head.
+    fn held(&self, block: Value) -> Value {
+        let number = block["number"].as_str().map(|n| u64::from_str_radix(n.trim_start_matches("0x"), 16).unwrap());
+        match number {
+            Some(number) if number <= self.head.load(std::sync::atomic::Ordering::Relaxed) => block,
+            _ => Value::Null,
+        }
+    }
+}
+
+impl Engine for ChainEl {
+    fn call(&self, method: &str, params: &Value) -> Result<Value, EngineError> {
+        if method.starts_with("engine_newPayload") {
+            let number = u64::from_str_radix(params[0]["blockNumber"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+            self.head.fetch_max(number, std::sync::atomic::Ordering::Relaxed);
+            return Ok(json!({ "status": "VALID", "latestValidHash": params[0]["blockHash"], "validationError": null }));
+        }
+        if method.starts_with("engine_forkchoiceUpdated") {
+            if !params[1].is_null() {
+                return Err(EngineError { code: -32000, message: "the replay EL does not build".into() });
+            }
+            let mut labels = self.labels.lock().unwrap();
+            for (index, key) in ["headBlockHash", "safeBlockHash", "finalizedBlockHash"].iter().enumerate() {
+                let hash: B256 = serde_json::from_value(params[0][key].clone()).unwrap();
+                if !hash.is_zero() {
+                    labels[index] = hash;
+                }
+            }
+            let head = labels[0];
+            return Ok(json!({
+                "payloadStatus": { "status": "VALID", "latestValidHash": head, "validationError": null },
+                "payloadId": null,
+            }));
+        }
+        match (method, params[0].as_str()) {
+            ("eth_getBlockByNumber", Some(label @ ("latest" | "safe" | "finalized"))) => {
+                let index = ["latest", "safe", "finalized"].iter().position(|l| *l == label).unwrap();
+                let hash = self.labels.lock().unwrap()[index];
+                self.chain.call("eth_getBlockByHash", &json!([hash, true]))
+            }
+            ("eth_getBlockByNumber", Some(number)) => {
+                let number = u64::from_str_radix(number.trim_start_matches("0x"), 16).unwrap();
+                if number > self.head.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(Value::Null);
+                }
+                self.chain.call(method, params)
+            }
+            ("eth_getBlockByHash", _) => Ok(self.held(self.chain.call(method, params)?)),
+            ("eth_chainId", _) => Ok(json!("0x2105")),
+            _ => Err(EngineError { code: -32601, message: format!("{method} not served") }),
+        }
+    }
+}
+
+/// Derives Base mainnet through the real driver (engine driver, derivation actor, seeding) on
+/// an EL that already holds the real chain as unsafe blocks, and reports how fast the safe head
+/// advances. Same endpoints and `TIGER_REPLAY_START`/`TIGER_REPLAY_COUNT` as `mainnet_replay`.
+#[test]
+#[ignore = "needs the network: derives Base mainnet blocks from L1 through the driver"]
+fn mainnet_driver_replay() {
+    use crate::{Driver, EngineDriver, Event};
+    use base_common_rpc_types_engine::BaseExecutionPayloadEnvelope;
+
+    let rollup: Arc<RollupConfig> =
+        Arc::new(serde_json::from_str(include_str!("../../testdata/base-mainnet-rollup.json")).unwrap());
+    let l1_chain = Arc::new(serde_json::from_str(include_str!("../../testdata/eth-mainnet-l1.json")).unwrap());
+    let count: u64 = env("TIGER_REPLAY_COUNT", "2000").parse().unwrap();
+    let start: u64 = env("TIGER_REPLAY_START", "63530000").parse().unwrap();
+    // The unsafe chain reaches well past what the L1 limit lets derivation reach.
+    let tip = start + count + 3000;
+    let l2 = L1Client::new(&env("TIGER_L2_RPC", "https://base-rpc.publicnode.com"), "http://unused").unwrap();
+    let chain = Arc::new(RpcEngine { rpc: l2, blocks: Mutex::default() });
+    chain.load(start.saturating_sub(4000), tip + 2 - start.saturating_sub(4000));
+    let hash = |number: u64| chain.info(&rollup, number).block_info.hash;
+    let el = Arc::new(ChainEl { chain: Arc::clone(&chain), labels: Mutex::new([hash(tip), hash(start), hash(start)]),
+        head: std::sync::atomic::AtomicU64::new(tip),
+    });
+
+    let l1 = L1Client::new(
+        &env("TIGER_L1_RPC", "https://ethereum-rpc.publicnode.com"),
+        &env("TIGER_L1_BEACON", "https://ethereum-beacon-api.publicnode.com"),
+    )
+    .unwrap();
+    // Derivation reads L1 up to `limit`: one confirmation behind an L1 head at `limit + 1`.
+    let limit = chain.info(&rollup, start + count).l1_origin.number + 40;
+    let mut l1_config = L1Config::new(l1_chain);
+    l1_config.verifier_l1_confs = 1;
+    let derivation = Derivation::new(Arc::clone(&rollup), l1_config, l1.clone(), el.clone()).unwrap();
+    let mut driver = Driver::new(EngineDriver::new(Arc::clone(&rollup), el.clone()), derivation, Arc::new(l1.clone()), None);
+
+    // The L1 watcher's head first: derivation starts as soon as EL sync finishes.
+    let head = l1.block_info(crate::BlockTag::Number(limit + 1)).unwrap().unwrap();
+    let derivation_head = l1.block_info(crate::BlockTag::Number(limit)).unwrap().unwrap();
+    driver.derivation.pipeline.set_l1_head(head.number);
+    driver.bootstrap();
+    driver.handle(Event::L1Head { head, derivation: derivation_head }).unwrap();
+    let next = chain.block(tip + 1);
+    let envelope = BaseExecutionPayloadEnvelope {
+        parent_beacon_block_root: next.header.parent_beacon_block_root,
+        execution_payload: base_common_rpc_types_engine::BaseExecutionPayload::from_block_unchecked(hash(tip + 1), &next).0,
+    };
+    let before = driver.derivation.pipeline.stats();
+    let started = Instant::now();
+    let mut first: Option<(Instant, super::DerivationStats, u64)> = None;
+    driver.handle(Event::UnsafePayload(Box::new(envelope))).unwrap();
+    while driver.step().unwrap() {
+        let safe = driver.engine.state.sync.safe_head.block_info.number;
+        if first.is_none() && safe > start {
+            first = Some((Instant::now(), driver.derivation.pipeline.stats(), safe));
+        }
+    }
+    assert!(driver.heads.el_sync_finished, "EL sync did not finish");
+    let elapsed = started.elapsed().as_secs_f64();
+    let after = driver.derivation.pipeline.stats();
+    let (first_at, at_first, first_safe) = first.expect("no block made safe");
+    let safe = driver.heads.sync.safe_head;
+    assert_eq!(safe.block_info.hash, hash(safe.block_info.number), "safe head is not the real block");
+    let advanced = safe.block_info.number - start;
+    assert!(advanced >= count, "safe head {} short of {}", safe.block_info.number, start + count);
+    let delta = |a: (u64, u64), b: (u64, u64)| (seconds(a.0 - b.0), a.1 - b.1);
+    let steady = first_at.elapsed().as_secs_f64();
+    eprintln!(
+        "driver: safe head {start} -> {} (real blocks, L1 up to {limit}) in {elapsed:.2} s, the first after {:.2} s; \
+         then {} blocks in {steady:.2} s: {:.0} blocks/s. Since the first: steps {:?}, L1 RPC waits {:?}, \
+         beacon waits {:?}, L2 reads {:?}; prefetch hits {}; resets {}; before: {:?}",
+        safe.block_info.number,
+        elapsed - steady,
+        safe.block_info.number - first_safe,
+        (safe.block_info.number - first_safe) as f64 / steady,
+        delta(after.step, at_first.step),
+        delta(after.l1_rpc, at_first.l1_rpc),
+        delta(after.beacon, at_first.beacon),
+        delta(after.l2, at_first.l2),
+        after.prefetch_hits - at_first.prefetch_hits,
+        driver.resets.len(),
+        before,
+    );
+}
+
+/// What one L1 block costs on the chain-tip path, read through the providers as the pipeline
+/// reads it (header by number, receipts, transactions, the batcher's blobs with their KZG checks),
+/// for the latest L1 blocks that carry Base blobs: without read-ahead, and with the prefetcher
+/// told the new head at the moment the pipeline starts on it.
+#[test]
+#[ignore = "needs the network: times the tip path on recent L1 blocks"]
+fn tip_blob_latency() {
+    use alloy_consensus::Transaction;
+    use base_consensus_derive::{BlobProvider, ChainProvider};
+
+    use super::{BeaconBlobProvider, L1ChainProvider, Stats, block_on};
+    use crate::l1::{BlobSchedule, Prefetcher};
+
+    let rollup: RollupConfig = serde_json::from_str(include_str!("../../testdata/base-mainnet-rollup.json")).unwrap();
+    let l1 = L1Client::new(
+        &env("TIGER_L1_RPC", "https://ethereum-rpc.publicnode.com"),
+        &env("TIGER_L1_BEACON", "https://ethereum-beacon-api.publicnode.com"),
+    )
+    .unwrap();
+    let genesis = l1.beacon().genesis_time().unwrap();
+    let head = l1.block_number().unwrap();
+    let schedule = BlobSchedule { genesis_time: genesis, seconds_per_slot: 12, batch_inbox: rollup.batch_inbox_address };
+    let ms = |started: Instant| started.elapsed().as_secs_f64() * 1e3;
+    let mut batcher_blocks = Vec::new();
+    for number in (head - 80..=head).rev() {
+        let block = retry(|| l1.block(crate::BlockTag::Number(number), true).map_err(|e| e.to_string())).unwrap();
+        let blobs: usize = block
+            .transactions
+            .iter()
+            .filter(|tx| Transaction::to(*tx) == Some(rollup.batch_inbox_address))
+            .map(|tx| tx.blob_versioned_hashes().map_or(0, <[B256]>::len))
+            .sum();
+        if blobs > 0 {
+            batcher_blocks.push((number, blobs));
+        }
+        if batcher_blocks.len() == 6 {
+            break;
+        }
+    }
+    for (number, blobs) in batcher_blocks {
+        let mut line = format!("L1 {number}: {blobs} blobs;");
+        for prefetching in [true, false] {
+            let stats = Arc::new(Stats::default());
+            let prefetch = prefetching.then(|| Arc::new(Prefetcher::start(l1.clone(), schedule)));
+            let head = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let mut chain = L1ChainProvider::new(l1.clone(), prefetch.clone(), true, head, 0, Arc::clone(&stats));
+            let mut blob_provider = BeaconBlobProvider::new(l1.clone(), prefetch.clone(), genesis, 12, stats);
+            if let Some(prefetch) = &prefetch {
+                // A running node knows the finalized block already.
+                prefetch.advance(number);
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            let started = Instant::now();
+            if let Some(prefetch) = &prefetch {
+                prefetch.set_head(number);
+            }
+            let info = block_on(chain.block_info_by_number(number)).unwrap();
+            let header_ms = ms(started);
+            block_on(chain.receipts_by_hash(info.hash)).unwrap();
+            let receipts_ms = ms(started);
+            let (_, transactions) = block_on(chain.block_info_and_transactions_by_hash(info.hash)).unwrap();
+            let txs_ms = ms(started);
+            let hashes: Vec<B256> = transactions
+                .iter()
+                .filter(|tx| Transaction::to(*tx) == Some(rollup.batch_inbox_address))
+                .flat_map(|tx| tx.blob_versioned_hashes().unwrap_or_default().to_vec())
+                .collect();
+            block_on(blob_provider.get_and_validate_blobs(&info, &hashes)).unwrap();
+            let total_ms = ms(started);
+            line += &format!(
+                " {}: header {header_ms:.0}, +receipts {receipts_ms:.0}, +txs {txs_ms:.0}, +blobs {total_ms:.0} ms;",
+                if prefetching { "read-ahead" } else { "serial" },
+            );
+        }
+        eprintln!("{line}");
+    }
+}

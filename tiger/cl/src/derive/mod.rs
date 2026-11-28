@@ -256,8 +256,13 @@ impl Derivation {
 
     /// Records the L1 head the L1 watcher saw, for the confirmation depth
     /// (`verifier_l1_confs`); base-consensus's `L1HeadNumber`.
+    /// The prefetcher also reads up to this head, so at the chain tip a new L1 block's
+    /// receipts, transactions and blobs are fetched while the pipeline reads its header.
     pub fn set_l1_head(&self, number: u64) {
         self.l1_head.store(number, Ordering::Relaxed);
+        if let Some(prefetch) = &self.prefetch {
+            prefetch.set_head(number);
+        }
     }
 
     /// Where derivation's time went so far.

@@ -83,13 +83,15 @@ impl Beacon {
         }
         let blobs: Blobs<'_> = serde_json::from_slice(&response.body)
             .map_err(|error| BeaconError::Http(format!("blobs: {error}")))?;
-        let mut by_hash = HashMap::with_capacity(blobs.data.len());
+        let mut decoded = Vec::with_capacity(blobs.data.len());
         for text in blobs.data {
             let mut blob = Box::new(Blob::ZERO);
             hex::decode_to_slice(text, blob.as_mut_slice())
                 .map_err(|error| BeaconError::Http(format!("blob: {error}")))?;
-            by_hash.insert(blob_versioned_hash(&blob)?, blob);
+            decoded.push(blob);
         }
+        let versioned = versioned_hashes(&decoded)?;
+        let by_hash: HashMap<B256, Box<Blob>> = versioned.into_iter().zip(decoded).collect();
         hashes
             .iter()
             .map(|hash| {
@@ -116,6 +118,27 @@ fn quantity(value: &Value) -> Option<u64> {
         _ => None,
     }
 }
+
+/// The versioned hashes of `blobs`, computed on up to one thread per blob: a commitment takes
+/// about 50 ms, and a batcher's L1 block carries several blobs, so at the chain tip this is most
+/// of the time between an L1 block and its batches.
+fn versioned_hashes(blobs: &[Box<Blob>]) -> Result<Vec<B256>, BeaconError> {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, MAX_KZG_THREADS);
+    if blobs.len() <= 1 || threads == 1 {
+        return blobs.iter().map(|blob| blob_versioned_hash(blob)).collect();
+    }
+    let chunk = blobs.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = blobs
+            .chunks(chunk)
+            .map(|blobs| scope.spawn(move || blobs.iter().map(|blob| blob_versioned_hash(blob)).collect::<Vec<_>>()))
+            .collect();
+        workers.into_iter().flat_map(|worker| worker.join().expect("KZG thread")).collect()
+    })
+}
+
+/// The most threads one blob request computes commitments on.
+const MAX_KZG_THREADS: usize = 8;
 
 /// The versioned hash of `blob` (EIP-4844): its KZG commitment's SHA-256 with the first byte set
 /// to the version, 1.

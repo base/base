@@ -2,9 +2,12 @@
 //! transactions, receipts, and the blobs sent to the batch inbox, fetched on background threads
 //! in batched JSON-RPC calls.
 //!
-//! Only finalized blocks are read ahead, and a block read by number is kept by its computed hash,
-//! so what the providers serve from here is exactly what the RPC would answer for the same
-//! question: finalized blocks cannot reorg, and a hash names one block. Memory is bounded by a
+//! A block read by number is kept by its computed hash, so what the providers serve from here is
+//! exactly what the RPC would answer for the same question: a hash names one block, and lookups
+//! by number are answered only for finalized blocks, which cannot reorg. At the chain tip the
+//! L1 head (`set_l1_head`) extends the window past finalized: those blocks are served by hash
+//! only, and a lookup by hash waits for a read in flight, so the block, its receipts and its
+//! blobs arrive in one batch and one beacon call while the pipeline reads the header. Memory is bounded by a
 //! window of blocks around the pipeline's origin. Anything not here (beyond finalized, a failed
 //! fetch, blobs the beacon did not give) the providers fetch themselves.
 //!
@@ -46,6 +49,9 @@ const RETRY_DELAY: Duration = Duration::from_secs(1);
 pub struct Prefetched {
     /// The block's info (its hash is the header's computed hash).
     pub info: BlockInfo,
+    /// Whether the block was finalized when it was read by number, so it is the canonical block
+    /// at its number (otherwise it is served by hash only).
+    pub finalized: bool,
     /// The header.
     pub header: Header,
     /// The transactions; dropped once the block is behind the origin.
@@ -64,7 +70,11 @@ struct State {
     next: u64,
     /// The latest finalized block number seen, and when it was read.
     finalized: u64,
+    /// The L1 head the watcher last reported (0: none yet).
+    head: u64,
     finalized_at: Option<Instant>,
+    /// Whether the first read of the finalized block finished (whatever its outcome).
+    finalized_known: bool,
     blocks: BTreeMap<u64, Arc<Prefetched>>,
     by_hash: HashMap<B256, u64>,
     claimed: BTreeSet<u64>,
@@ -127,26 +137,48 @@ impl Prefetcher {
             .collect();
         for number in behind {
             let block = state.blocks.remove(&number).expect("listed");
-            let (info, header, receipts) = match Arc::try_unwrap(block) {
-                Ok(block) => (block.info, block.header, block.receipts),
-                Err(block) => (block.info, block.header.clone(), block.receipts.clone()),
+            let (info, finalized, header, receipts) = match Arc::try_unwrap(block) {
+                Ok(block) => (block.info, block.finalized, block.header, block.receipts),
+                Err(block) => (block.info, block.finalized, block.header.clone(), block.receipts.clone()),
             };
-            let stripped = Prefetched { info, header, transactions: None, receipts, blobs: HashMap::new() };
+            let stripped = Prefetched { info, finalized, header, transactions: None, receipts, blobs: HashMap::new() };
             state.blocks.insert(number, Arc::new(stripped));
         }
         drop(state);
         self.shared.wake.notify_all();
     }
 
-    /// The finalized block at `number`, if it was read ahead.
-    pub fn by_number(&self, number: u64) -> Option<Arc<Prefetched>> {
-        self.shared.state.lock().expect("prefetch state").blocks.get(&number).cloned()
+    /// Tells the prefetcher the L1 head, which it reads up to (served by hash only past
+    /// finalized).
+    pub fn set_head(&self, head: u64) {
+        let mut state = self.shared.state.lock().expect("prefetch state");
+        if head > state.head {
+            state.head = head;
+            drop(state);
+            self.shared.wake.notify_all();
+        }
     }
 
-    /// The block with hash `hash`, if it was read ahead.
-    pub fn by_hash(&self, hash: &B256) -> Option<Arc<Prefetched>> {
+    /// The finalized block at `number`, if it was read ahead.
+    pub fn by_number(&self, number: u64) -> Option<Arc<Prefetched>> {
         let state = self.shared.state.lock().expect("prefetch state");
-        state.by_hash.get(hash).and_then(|number| state.blocks.get(number)).cloned()
+        state.blocks.get(&number).filter(|block| block.finalized).cloned()
+    }
+
+    /// The block with hash `hash`, if it was read ahead. If blocks past finalized are being
+    /// read, it waits for those reads (not later ones) to finish, since one may be this block.
+    pub fn by_hash(&self, hash: &B256) -> Option<Arc<Prefetched>> {
+        let mut state = self.shared.state.lock().expect("prefetch state");
+        let pending: Vec<u64> = state.claimed.range(state.finalized + 1..).copied().collect();
+        loop {
+            if let Some(block) = state.by_hash.get(hash).and_then(|number| state.blocks.get(number)) {
+                return Some(Arc::clone(block));
+            }
+            if !pending.iter().any(|number| state.claimed.contains(number)) {
+                return None;
+            }
+            state = self.shared.wake.wait(state).expect("prefetch state");
+        }
     }
 }
 
@@ -160,7 +192,7 @@ impl Drop for Prefetcher {
 /// A fetch thread: claims the lowest missing blocks of the window and reads them.
 fn work(l1: &L1Client, shared: &Shared, schedule: BlobSchedule) {
     loop {
-        let (numbers, refresh) = {
+        let (numbers, finalized, refresh) = {
             let mut state = shared.state.lock().expect("prefetch state");
             loop {
                 if state.stopped {
@@ -168,35 +200,47 @@ fn work(l1: &L1Client, shared: &Shared, schedule: BlobSchedule) {
                 }
                 let refresh_due =
                     state.finalized_at.is_none_or(|at| at.elapsed() >= FINALIZED_POLL);
-                let high = (state.next + AHEAD).min(state.finalized);
+                let high = (state.next + AHEAD).min(state.finalized.max(state.head));
+                // Which blocks are finalized must be known before any is read.
+                if !state.finalized_known {
+                    if state.finalized_at.is_none() && state.next > 0 {
+                        state.finalized_at = Some(Instant::now());
+                        break (Vec::new(), 0, true);
+                    }
+                    state = shared.wake.wait_timeout(state, FINALIZED_POLL).expect("prefetch state").0;
+                    continue;
+                }
                 let numbers: Vec<u64> = (state.next.max(1)..=high)
                     .filter(|number| !state.blocks.contains_key(number) && !state.claimed.contains(number))
                     .take(BATCH as usize)
                     .collect();
                 if !numbers.is_empty() {
                     state.claimed.extend(&numbers);
-                    break (numbers, false);
+                    break (numbers, state.finalized, false);
                 }
                 // The window is full, or waits on finalization: read the finalized block again
                 // when it is due (one thread at a time), else wait for the pipeline to advance.
-                if state.next > 0 && state.next + AHEAD > state.finalized && refresh_due {
+                if state.next > 0 && state.next + AHEAD > state.finalized.max(state.head) && refresh_due {
                     state.finalized_at = Some(Instant::now());
-                    break (Vec::new(), true);
+                    break (Vec::new(), 0, true);
                 }
                 state = shared.wake.wait_timeout(state, FINALIZED_POLL).expect("prefetch state").0;
             }
         };
         if refresh {
-            if let Ok(Some(block)) = l1.block(BlockTag::Finalized, false) {
-                let mut state = shared.state.lock().expect("prefetch state");
+            let finalized = l1.block(BlockTag::Finalized, false);
+            let mut state = shared.state.lock().expect("prefetch state");
+            if let Ok(Some(block)) = finalized {
                 state.finalized = state.finalized.max(block.header.number);
-                drop(state);
-                shared.wake.notify_all();
             }
+            state.finalized_known = true;
+            drop(state);
+            shared.wake.notify_all();
             continue;
         }
-        let fetched = fetch(l1, &numbers, schedule);
+        let fetched = fetch(l1, &numbers, finalized, schedule);
         let mut state = shared.state.lock().expect("prefetch state");
+        shared.wake.notify_all();
         for number in &numbers {
             state.claimed.remove(number);
         }
@@ -221,7 +265,13 @@ fn work(l1: &L1Client, shared: &Shared, schedule: BlobSchedule) {
 }
 
 /// Reads blocks `numbers` with their receipts in one batch, then their inbox blobs.
-fn fetch(l1: &L1Client, numbers: &[u64], schedule: BlobSchedule) -> Result<Vec<Prefetched>, String> {
+/// `finalized` is the finalized block number when they were claimed.
+fn fetch(
+    l1: &L1Client,
+    numbers: &[u64],
+    finalized: u64,
+    schedule: BlobSchedule,
+) -> Result<Vec<Prefetched>, String> {
     let mut calls = Vec::with_capacity(numbers.len() * 2);
     for number in numbers {
         let tag = format!("{number:#x}");
@@ -247,7 +297,7 @@ fn fetch(l1: &L1Client, numbers: &[u64], schedule: BlobSchedule) -> Result<Vec<P
         let info = block.info();
         assert_eq!(info.number, *number);
         let blobs = inbox_blobs(l1, &info, &block.transactions, schedule);
-        blocks.push(Prefetched { info, header: block.header, transactions: Some(block.transactions), receipts, blobs });
+        blocks.push(Prefetched { info, finalized: *number <= finalized, header: block.header, transactions: Some(block.transactions), receipts, blobs });
     }
     Ok(blocks)
 }
@@ -273,5 +323,112 @@ fn inbox_blobs(
     match l1.beacon().blobs(slot, &hashes) {
         Ok(blobs) => hashes.into_iter().zip(blobs).collect(),
         Err(_) => HashMap::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+    };
+
+    use serde_json::Value;
+
+    use super::*;
+    use serde_json::json;
+
+    /// The header at `number` of a chain of empty blocks.
+    fn header(number: u64) -> Header {
+        let mut chain = Header { timestamp: 1_000, ..Default::default() };
+        for n in 1..=number {
+            chain = Header { parent_hash: chain.hash_slow(), number: n, timestamp: 1_000 + n * 12, ..Default::default() };
+        }
+        chain
+    }
+
+    fn header_hash(number: u64) -> B256 {
+        header(number).hash_slow()
+    }
+
+    /// The JSON of the block at `number`.
+    fn block_json(number: u64) -> Value {
+        let chain = header(number);
+        let block = alloy_rpc_types_eth::Block::<TxEnvelope>::from_consensus(
+            alloy_consensus::Block { header: chain, body: Default::default() },
+            None,
+        );
+        serde_json::to_value(block).unwrap()
+    }
+
+    /// An L1 node whose finalized block is 5, answering blocks by number and empty receipts.
+    fn serve_l1() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let stream = stream.unwrap();
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut writer = stream;
+                    loop {
+                        let (mut line, mut length) = (String::new(), 0);
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            if let Some(value) = line.strip_prefix("Content-Length: ") {
+                                length = value.trim().parse().unwrap();
+                            }
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let mut body = vec![0; length];
+                        reader.read_exact(&mut body).unwrap();
+                        let request: Value = serde_json::from_slice(&body).unwrap();
+                        let answer = |call: &Value| {
+                            let result = match (call["method"].as_str().unwrap(), call["params"][0].as_str().unwrap()) {
+                                ("eth_getBlockByNumber", "finalized") => block_json(5),
+                                ("eth_getBlockByNumber", number) => {
+                                    block_json(u64::from_str_radix(number.trim_start_matches("0x"), 16).unwrap())
+                                }
+                                ("eth_getBlockReceipts", _) => json!([]),
+                                _ => Value::Null,
+                            };
+                            json!({ "jsonrpc": "2.0", "id": call["id"], "result": result })
+                        };
+                        let reply = match &request {
+                            Value::Array(calls) => Value::Array(calls.iter().map(answer).collect()),
+                            call => answer(call),
+                        };
+                        let reply = reply.to_string();
+                        write!(writer, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    /// Blocks past finalized are read up to the L1 head but served by hash only: by number, the
+    /// canonical block could still change.
+    #[test]
+    fn serves_unfinalized_blocks_by_hash_only() {
+        let l1 = L1Client::new(&serve_l1(), "http://127.0.0.1:1").unwrap();
+        let schedule = BlobSchedule { genesis_time: 0, seconds_per_slot: 12, batch_inbox: Address::ZERO };
+        let prefetcher = Prefetcher::start(l1, schedule);
+        prefetcher.advance(3);
+        prefetcher.set_head(8);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while prefetcher.by_hash(&header_hash(8)).is_none() {
+            assert!(Instant::now() < deadline, "block 8 never read");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(prefetcher.by_number(5).map(|block| block.info.hash), Some(header_hash(5)));
+        assert!(prefetcher.by_number(6).is_none(), "block 6 is not finalized");
+        assert_eq!(prefetcher.by_hash(&header_hash(6)).map(|block| block.info.number), Some(6));
+        assert!(prefetcher.by_number(9).is_none() && prefetcher.by_hash(&header_hash(9)).is_none(), "past the head");
     }
 }

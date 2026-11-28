@@ -20,10 +20,15 @@ this crate never depends on the node package.
   checked against its versioned hash with c-kzg). `Prefetcher` reads finalized L1 blocks,
   receipts and batch inbox blobs ahead of the pipeline on background threads, in batched calls,
   within a bounded window; providers serve from it only what the RPC would answer the same way.
+  At the chain tip the L1 head extends the window past finalized: those blocks are served by hash
+  only, so a new block's receipts, transactions and blobs arrive in one batch and one beacon call
+  while the pipeline reads its header. Blob commitments are computed on one thread per blob.
 - `src/derive/`: the providers with base-consensus's semantics (caches, confirmation depth,
   error-to-reset mapping) and `Derivation`, the `base-consensus-derive` pipeline built as
   base-consensus's `OnlinePipeline`, polled to completion by `block_on`. `mainnet_replay`
-  (ignored, needs the network) derives real Base mainnet blocks and compares them with the chain.
+  (ignored, needs the network) derives real Base mainnet blocks and compares them with the chain;
+  `mainnet_driver_replay` runs them through the driver on an EL holding the real chain, and
+  `tip_blob_latency` times the tip path on the latest L1 blocks.
 
 ## Node RPC
 
