@@ -35,7 +35,6 @@ serde_json = { workspace = true, features = ["std"] }
 
 # unsafe block gossip (src/gossip)
 base-tiger-p2p.workspace = true
-ring.workspace = true
 snap.workspace = true
 
 # libp2p transport (src/libp2p)
