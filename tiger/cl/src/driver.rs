@@ -167,11 +167,12 @@ impl<P: Pipeline> Driver<P> {
     /// inputs between steps.
     pub fn step(&mut self) -> Result<bool, String> {
         self.drain_engine()?;
-        self.apply_derivation_outputs()?;
+        let applied = self.apply_derivation_outputs()?;
         let Some(message) = self.inbox.pop_front() else {
-            // A deferred task stays queued until the next input, as in base-consensus.
+            // Tasks just enqueued from derivation outputs still need a drain. A deferred task
+            // stays queued until the next input, as in base-consensus.
             self.publish();
-            return Ok(!self.derivation.out.is_empty());
+            return Ok(applied);
         };
         match message {
             ToDerivation::Signal(signal) => self.derivation.on_signal(signal, self.safedb.as_deref())?,
@@ -192,9 +193,12 @@ impl<P: Pipeline> Driver<P> {
         *self.published.lock().expect("heads lock") = self.heads;
     }
 
-    /// What the derivation actor sent, applied as the engine actor receives it.
-    fn apply_derivation_outputs(&mut self) -> Result<(), String> {
-        for output in std::mem::take(&mut self.derivation.out) {
+    /// What the derivation actor sent, applied as the engine actor receives it. Returns whether
+    /// there was any output.
+    fn apply_derivation_outputs(&mut self) -> Result<bool, String> {
+        let outputs = std::mem::take(&mut self.derivation.out);
+        let applied = !outputs.is_empty();
+        for output in outputs {
             match output {
                 DerivationOutput::Attributes(attributes) => self.engine.enqueue(Task::Consolidate(attributes)),
                 DerivationOutput::Finalized(number) => self.engine.enqueue(Task::Finalize(number)),
@@ -207,7 +211,7 @@ impl<P: Pipeline> Driver<P> {
                 }
             }
         }
-        Ok(())
+        Ok(applied)
     }
 
     /// The engine processor's `drain`: runs the queue, handles a failure by severity, reports a
