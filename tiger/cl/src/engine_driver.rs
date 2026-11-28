@@ -110,6 +110,8 @@ pub enum Severity {
     Reset,
     /// Drop the task and flush the pipeline's current channel.
     Flush,
+    /// Drop the task and leave every head and actor as it is.
+    Drop,
 }
 
 /// A failed task.
@@ -266,7 +268,8 @@ impl EngineDriver {
     }
 
     /// Runs queued tasks in priority order until the queue is empty or a task fails. A failed
-    /// task stays queued (to be retried) unless it failed with a flush error.
+    /// task stays queued (to be retried) unless it failed with a flush error. A task that fails
+    /// with a drop error is logged and removed, and draining continues.
     pub fn drain(&mut self) -> Result<(), TaskError> {
         while let Some(queued) = self.tasks.peek() {
             let task = queued.task.clone();
@@ -277,6 +280,10 @@ impl EngineDriver {
                         std::thread::sleep(TEMPORARY_RETRY_PAUSE);
                     }
                     Err(error) if error.severity == Severity::Flush => break Err(error),
+                    Err(error) if error.severity == Severity::Drop => {
+                        eprintln!("tiger-cl: dropped engine task: {}", error.message);
+                        break Ok(());
+                    }
                     Err(error) => return Err(error),
                 }
             };
@@ -291,6 +298,15 @@ impl EngineDriver {
             Task::InsertUnsafe(envelope) => match self.insert(envelope, Safety::Unsafe) {
                 // Externally received payloads the EL rejects are dropped.
                 Err(InsertError::Status(PayloadStatusEnum::Invalid { .. })) => Ok(()),
+                // So are payloads that do not decode into a block.
+                Err(InsertError::Decode(message)) => Err(TaskError::new(
+                    Severity::Drop,
+                    format!(
+                        "kind=unsafe_payload number={} hash={} error={message:?}",
+                        envelope.execution_payload.block_number(),
+                        envelope.execution_payload.block_hash()
+                    ),
+                )),
                 result => result.map(|_| ()).map_err(InsertError::into_task_error),
             },
             Task::Consolidate(attributes) => self.consolidate_task(attributes),
@@ -492,9 +508,9 @@ impl EngineDriver {
                 ),
             ),
         }
-        .map_err(|error| InsertError::Critical(format!("payload to block: {error}")))?;
+        .map_err(|error| InsertError::Decode(format!("payload to block: {error}")))?;
         let new_ref = L2BlockInfo::from_block_and_genesis(&block, &self.rollup.genesis)
-            .map_err(|error| InsertError::Critical(format!("block info: {error}")))?;
+            .map_err(|error| InsertError::Decode(format!("block info: {error}")))?;
         if safety == Safety::Unsafe && !self.unsafe_applicable(&new_ref) {
             return Ok(self.state.sync.unsafe_head);
         }
@@ -821,7 +837,9 @@ impl EngineDriver {
 /// Why an insert failed, with base-consensus's `InsertTaskError` severities.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InsertError {
-    /// The payload does not convert to a block, or breaks the BaseTime schedule.
+    /// The payload does not decode or convert into a block.
+    Decode(String),
+    /// The block breaks the BaseTime schedule.
     Critical(String),
     /// `newPayload` failed.
     Failed(String),
@@ -835,12 +853,56 @@ impl InsertError {
     /// The task error base-consensus reports for it.
     pub fn into_task_error(self) -> TaskError {
         match self {
-            Self::Critical(message) => TaskError::new(Severity::Critical, message),
+            Self::Decode(message) | Self::Critical(message) => TaskError::new(Severity::Critical, message),
             Self::Failed(message) => TaskError::new(Severity::Temporary, format!("insert failed: {message}")),
             Self::Status(status) => {
                 TaskError::new(Severity::Temporary, format!("unexpected payload status {status:?}"))
             }
             Self::Forkchoice(error) => error,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils;
+
+    /// An EL that fails the test on any call: a payload that does not decode never reaches it.
+    struct NoEngine;
+
+    impl Engine for NoEngine {
+        fn call(&self, method: &str, _params: &Value) -> Result<Value, EngineError> {
+            panic!("unexpected engine call {method}");
+        }
+    }
+
+    fn envelope(transactions: &[&str]) -> Box<BaseExecutionPayloadEnvelope> {
+        let zero = format!("0x{}", "00".repeat(32));
+        Box::new(
+            serde_json::from_value(json!({
+                "parentBeaconBlockRoot": zero,
+                "executionPayload": {
+                    "parentHash": zero, "feeRecipient": format!("0x{}", "00".repeat(20)),
+                    "stateRoot": zero, "receiptsRoot": zero, "logsBloom": format!("0x{}", "00".repeat(256)),
+                    "prevRandao": zero, "blockNumber": "0x1", "gasLimit": "0x1c9c380", "gasUsed": "0x0",
+                    "timestamp": "0x2", "extraData": "0x", "baseFeePerGas": "0x1", "blockHash": zero,
+                    "transactions": transactions, "withdrawals": [], "blobGasUsed": "0x0", "excessBlobGas": "0x0",
+                },
+            }))
+            .expect("envelope"),
+        )
+    }
+
+    #[test]
+    fn undecodable_unsafe_payloads_are_dropped() {
+        let mut driver = EngineDriver::new(Arc::new(test_utils::rollup_config(None, None)), Arc::new(NoEngine));
+        let state = driver.state;
+        // An empty typed transaction, and an unknown transaction type.
+        driver.enqueue(Task::InsertUnsafe(envelope(&["0x00"])));
+        driver.enqueue(Task::InsertUnsafe(envelope(&["0x7f01"])));
+        assert_eq!(driver.drain(), Ok(()));
+        assert_eq!(driver.queue_len(), 0);
+        assert_eq!(driver.state, state);
     }
 }

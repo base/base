@@ -247,7 +247,7 @@ impl<P: Pipeline> Driver<P> {
                 self.inbox.push_back(ToDerivation::Signal(Signal::FlushChannel));
                 Ok(())
             }
-            Severity::Temporary | Severity::Deferred => Ok(()),
+            Severity::Temporary | Severity::Deferred | Severity::Drop => Ok(()),
         }
     }
 
