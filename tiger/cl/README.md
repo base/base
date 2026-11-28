@@ -35,3 +35,13 @@ messages, and HTTP statuses match jsonrpsee 0.26 as base-consensus configures it
 types are copied from `jsonrpsee-types`, and the server is checked against a live base-consensus
 byte for byte. Not served yet: `base_upgradeReadiness`, which needs the L1 upgrade signal, and
 libp2p peer data for `opp2p_*`. `tiger cl dump` prints the safe-head DB for the CL fuzzer.
+
+## Known gaps
+
+- L1 upgrade signal (`crates/utilities/upgrade-signal`): tiger runs the built-in upgrade
+  schedule, which is what base-consensus's default `--upgrade-signal.mode metrics-only` leaves in
+  force; the metrics-only flags (`--upgrade-signal.contract`, `.mode metrics-only`,
+  `.l1-block-tag`) are accepted and do nothing. `startup-apply` and `runtime-admin`, which take
+  activation times from the L1 ProtocolVersions contract, refuse to start rather than run on the
+  built-in schedule, and `base_upgradeReadiness` is not served. If Base production switches to an
+  applying mode, tiger needs a minimal ProtocolVersions reader.

@@ -76,6 +76,9 @@ impl Config {
             (&["--l1.finalized-poll-interval-ms"], "finalized-poll"),
             (&["--safedb.path"], "safedb"),
             (&["--p2p.unsafe.block.signer"], "signer"),
+            (&["--upgrade-signal.contract"], "upgrade-contract"),
+            (&["--upgrade-signal.mode"], "upgrade-mode"),
+            (&["--upgrade-signal.l1-block-tag"], "upgrade-tag"),
         ];
         let mut i = 0;
         while i < args.len() {
@@ -110,6 +113,38 @@ impl Config {
         let parse_u64 = |key: &str, var: &str| -> Result<Option<u64>, String> {
             env(key, var).map(|v| v.parse::<u64>().map_err(|e| format!("{key}: {e}"))).transpose()
         };
+
+        // The L1 upgrade signal: tiger runs the built-in upgrade schedule, which is what
+        // base-consensus's default metrics-only mode leaves in force. The applying modes would
+        // change activation times from L1, which tiger does not implement, so they refuse to start.
+        if let Some(contract) = env("upgrade-contract", "BASE_NODE_UPGRADE_SIGNAL_CONTRACT") {
+            contract
+                .parse::<alloy_primitives::Address>()
+                .map_err(|e| format!("--upgrade-signal.contract: {e}"))?;
+        }
+        match env("upgrade-mode", "BASE_NODE_UPGRADE_SIGNAL_MODE").as_deref() {
+            None | Some("metrics-only") => {}
+            Some(mode @ ("startup-apply" | "runtime-admin")) => {
+                return Err(format!(
+                    "--upgrade-signal.mode {mode} is not supported: tiger only runs the built-in \
+                     upgrade schedule (metrics-only); remove the flag or set it to metrics-only"
+                ));
+            }
+            Some(mode) => {
+                return Err(format!(
+                    "--upgrade-signal.mode: invalid value '{mode}' [possible values: metrics-only, \
+                     startup-apply, runtime-admin]"
+                ));
+            }
+        }
+        match env("upgrade-tag", "BASE_NODE_UPGRADE_SIGNAL_L1_BLOCK_TAG").as_deref() {
+            None | Some("finalized" | "safe" | "latest") => {}
+            Some(tag) => {
+                return Err(format!(
+                    "--upgrade-signal.l1-block-tag: invalid value '{tag}' [possible values: finalized, safe, latest]"
+                ));
+            }
+        }
 
         let chain = parse_u64("chain", "BASE_NODE_NETWORK")?.unwrap_or(8453);
         let rollup: RollupConfig = match env("l2-config", "BASE_NODE_ROLLUP_CONFIG") {
@@ -187,5 +222,30 @@ mod tests {
         assert_eq!(config.rest, vec!["--rpc.port".to_string(), "9545".to_string()]);
         let sepolia: RollupConfig = serde_json::from_str(ROLLUP_84532).unwrap();
         assert_eq!(sepolia.l1_chain_id, 11_155_111);
+    }
+
+    #[test]
+    fn upgrade_signal_applying_modes_refuse_to_start() {
+        let args = |extra: &[&str]| -> Vec<String> {
+            ["--l1", "http://l1", "--l1-beacon", "http://beacon"]
+                .iter()
+                .chain(extra)
+                .map(|s| s.to_string())
+                .collect()
+        };
+        let config = Config::parse(&args(&[
+            "--upgrade-signal.mode",
+            "metrics-only",
+            "--upgrade-signal.l1-block-tag=safe",
+            "--upgrade-signal.contract",
+            "0x7480Afc8D99a5c645c247dB5A1e4a4f440e6e095",
+        ]))
+        .unwrap();
+        assert!(config.rest.is_empty());
+        for mode in ["startup-apply", "runtime-admin"] {
+            let error = Config::parse(&args(&["--upgrade-signal.mode", mode])).unwrap_err();
+            assert!(error.contains("not supported"), "{error}");
+        }
+        assert!(Config::parse(&args(&["--upgrade-signal.mode=apply"])).is_err());
     }
 }
