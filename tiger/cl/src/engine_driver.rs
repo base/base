@@ -190,12 +190,27 @@ impl Ord for Queued {
     }
 }
 
-/// The L1 reads a forkchoice reset needs.
+/// An L1 block label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum L1Label {
+    /// The head.
+    Latest,
+    /// The safe block.
+    Safe,
+    /// The finalized block.
+    Finalized,
+}
+
+/// The L1 reads the driver and the L1 watcher make (forkchoice resets, head polling, system
+/// config logs).
 pub trait L1Blocks {
     /// The canonical L1 block at `number`, or `None` beyond the L1 head.
     fn block_by_number(&self, number: u64) -> Result<Option<BlockInfo>, String>;
-    /// The L1 head.
-    fn latest(&self) -> Result<BlockInfo, String>;
+    /// The block with this label, `None` when the node has none (no finalized block yet).
+    fn block_by_label(&self, label: L1Label) -> Result<Option<BlockInfo>, String>;
+    /// The logs emitted by `address` in the block with hash `block_hash`.
+    fn logs(&self, address: alloy_primitives::Address, block_hash: B256)
+    -> Result<Vec<alloy_primitives::Log>, String>;
 }
 
 /// The engine task queue and state.
@@ -751,7 +766,10 @@ impl EngineDriver {
                 None => {
                     let number = match l1_head_number {
                         Some(number) => number,
-                        None => *l1_head_number.insert(l1.latest()?.number),
+                        None => {
+                            let latest = l1.block_by_label(L1Label::Latest)?.ok_or("L1 head not found")?;
+                            *l1_head_number.insert(latest.number)
+                        }
                     };
                     origin.number > number
                 }

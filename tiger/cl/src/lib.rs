@@ -25,7 +25,7 @@ pub use attributes_match::{Mismatch, check as check_attributes};
 
 mod engine_driver;
 pub use engine_driver::{
-    EngineDriver, EngineState, INVALID_FORKCHOICE_STATE, InsertError, L1Blocks, MAX_REORG_SEQ_WINDOWS, Safety, Severity,
+    EngineDriver, EngineState, INVALID_FORKCHOICE_STATE, InsertError, L1Blocks, L1Label, MAX_REORG_SEQ_WINDOWS, Safety, Severity,
     SyncState, SyncUpdate, TEMPORARY_RETRY_PAUSE, Task, TaskError,
 };
 
@@ -58,3 +58,6 @@ pub use driver::{Driver, Event, Heads};
 
 mod config;
 pub use config::{Config, HEAD_POLL_INTERVAL, L1_1, L1_11155111, ROLLUP_8453, ROLLUP_84532, default_finalized_poll_interval};
+
+mod l1_watcher;
+pub use l1_watcher::{WatcherConfig, spawn as spawn_l1_watcher};
