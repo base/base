@@ -28580,7 +28580,10 @@ void osal_ioring_walk(osal_ioring_t *ior, iov_ctx_t *ctx,
  * its crash points count. */
 #define TIGER_IOR_WRITERS_DEFAULT 4
 #define TIGER_IOR_WRITERS_MAX 64
-#define TIGER_IOR_PARALLEL_MIN_ITEMS 64
+/* Below this many items the serial loop writes them: starting the threads costs tens of
+ * microseconds, about one page write. Low enough that devnet commits (median ~22 items) take the
+ * parallel path, so crash tests of the production build cover it. */
+#define TIGER_IOR_PARALLEL_MIN_ITEMS 8
 
 extern int (*tiger_hook_pwrite)(mdbx_filehandle_t fd, const void *buf, size_t bytes, uint64_t offset);
 
