@@ -1,16 +1,23 @@
 //! Writing hashed state and trie node changes into the datadir's tables, as reth's
 //! `write_hashed_state` and `write_trie_updates` do.
 
-use base_tiger_store::{Db, Dbi, Rw, StorageEntry, Table, TrieCodec, Txn};
+use base_tiger_store::{Cursor, Db, Rw, StorageEntry, Table, TrieCodec, Txn};
 
 use crate::{HashedState, TrieError, TrieUpdates};
 
 /// Deletes the duplicate of `key` whose value starts with `prefix`, if any.
-fn delete_dup(txn: &mut Txn<Rw>, dbi: Dbi, key: &[u8], prefix: &[u8]) -> Result<(), TrieError> {
-    let mut cursor = txn.cursor_rw(dbi)?;
+fn delete_dup(cursor: &mut Cursor<'_, Rw>, key: &[u8], prefix: &[u8]) -> Result<(), TrieError> {
     let found = cursor.seek_dup(key, prefix)?.is_some_and(|(_, value)| value.starts_with(prefix));
     if found {
         cursor.delete_current()?;
+    }
+    Ok(())
+}
+
+/// Deletes every duplicate of `key`.
+fn delete_all(cursor: &mut Cursor<'_, Rw>, key: &[u8]) -> Result<(), TrieError> {
+    if cursor.seek_exact(key)?.is_some() {
+        cursor.delete_all_dups()?;
     }
     Ok(())
 }
@@ -32,17 +39,18 @@ impl StateWriter {
                 }
             }
         }
-        let storages = db.dbi(Table::HashedStorages);
+        // One cursor for every storage write: opening one per write was a large share of commits.
+        let mut cursor = txn.cursor_rw(db.dbi(Table::HashedStorages))?;
         for (key, storage) in &state.storages {
             if storage.wiped {
-                txn.delete(storages, key.as_slice(), None)?;
+                delete_all(&mut cursor, key.as_slice())?;
             }
             for (slot, value) in &storage.slots {
                 if !storage.wiped {
-                    delete_dup(txn, storages, key.as_slice(), slot.as_slice())?;
+                    delete_dup(&mut cursor, key.as_slice(), slot.as_slice())?;
                 }
                 if !value.is_zero() {
-                    txn.put(storages, key.as_slice(), &StorageEntry { key: *slot, value: *value }.to_bytes())?;
+                    cursor.put(key.as_slice(), &StorageEntry { key: *slot, value: *value }.to_bytes())?;
                 }
             }
         }
@@ -65,16 +73,16 @@ impl StateWriter {
                 }
             }
         }
-        let storages = db.dbi(Table::StoragesTrie);
+        let mut cursor = txn.cursor_rw(db.dbi(Table::StoragesTrie))?;
         for (address, trie) in &updates.storage_tries {
             if trie.wiped {
-                txn.delete(storages, address.as_slice(), None)?;
+                delete_all(&mut cursor, address.as_slice())?;
             }
             for (path, node) in &trie.nodes {
                 let subkey = TrieCodec::packed_key(path);
-                delete_dup(txn, storages, address.as_slice(), &subkey)?;
+                delete_dup(&mut cursor, address.as_slice(), &subkey)?;
                 if let Some(node) = node {
-                    txn.put(storages, address.as_slice(), &TrieCodec::storage_entry(path, node))?;
+                    cursor.put(address.as_slice(), &TrieCodec::storage_entry(path, node))?;
                 }
             }
         }

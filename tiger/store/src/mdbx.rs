@@ -393,6 +393,20 @@ impl Cursor<'_, Rw> {
         // SAFETY: valid cursor of a write transaction.
         MdbxError::check(unsafe { ffi::mdbx_cursor_del(self.ptr, ffi::MDBX_CURRENT) })
     }
+
+    /// In a `DUPSORT` table: deletes every duplicate of the current key.
+    pub fn delete_all_dups(&mut self) -> Result<(), MdbxError> {
+        // SAFETY: valid cursor of a write transaction.
+        MdbxError::check(unsafe { ffi::mdbx_cursor_del(self.ptr, ffi::MDBX_ALLDUPS) })
+    }
+
+    /// Writes `key` = `value`, as [`Txn::put`] does.
+    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), MdbxError> {
+        let key = val(key);
+        let mut data = val(value);
+        // SAFETY: valid cursor of a write transaction; MDBX copies the bytes.
+        MdbxError::check(unsafe { ffi::mdbx_cursor_put(self.ptr, &key, &mut data, ffi::MDBX_UPSERT) })
+    }
 }
 
 impl<K> Drop for Cursor<'_, K> {
