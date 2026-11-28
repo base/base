@@ -52,6 +52,16 @@ Everest mode, where Denim activates at block 25 and Everest at block 100.
 
   Regressions of the safe and finalized heads across crashes are counted as observations, to
   compare against base-consensus's own profile.
+Safe-head differences fall into classes that are counted but are not findings:
+- `pre-join`: keys below the later of the two nodes' join points. A node's join point is the
+  lowest L1 key it ever held a real entry for, and a node has no history from before it started
+  or caught up by execution-layer sync. Join points never move up, so a node that later loses
+  entries is still caught.
+- `reset-anchor`: the entry a reset writes at its safe head's L1 origin.
+- classes added by the optional command in `DIFF_CL_CLASSIFIER`. It reads
+  `{"left":{"name","entries"},"right":{...},"keys":[...]}` on stdin and prints
+  `{"expected":{"<class>":[keys]}}`.
+
 - `dump-redb --safedb F [--checkpoint F]`: base-consensus's redb databases as JSON, in the
   schema shared with `tiger cl dump`:
   `{"safedb":[{"l1Number","l1Hash","l2Number","l2Hash"}...], "checkpoints":{"safe","finalized"}, "meta":{}}`.

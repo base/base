@@ -89,6 +89,8 @@ pub struct ChaosTotals {
     pub converged: u64,
     /// Issues by signature.
     pub findings: BTreeMap<String, u64>,
+    /// Expected safe-head differences by class and pair (such as `reset-anchor`).
+    pub expected: BTreeMap<String, u64>,
     /// Safe-head entries checked for durability.
     pub durable_entries_checked: u64,
     /// Reopens where the finalized head was below the last one served before the crash, and the
@@ -125,6 +127,7 @@ pub struct Chaos {
     fault_rng: base_diff_fuzz::Rng,
     /// The `TIGER_FAULT` armed in the current epoch.
     armed: Option<String>,
+    joins: BTreeMap<String, u64>,
 }
 
 impl Chaos {
@@ -144,6 +147,7 @@ impl Chaos {
             last_heads: (0, 0),
             fault_rng,
             armed: None,
+            joins: BTreeMap::new(),
         }
     }
 
@@ -376,7 +380,7 @@ impl Chaos {
         let action = actions[self.rng.random_range(0..actions.len())];
         *self.totals.actions.entry(format!("{action:?}")).or_default() += 1;
         let before = JsonRpc::sync_status(&self.target).ok();
-        let crashed = match action {
+        let _crashed = match action {
             Action::Kill => {
                 // A random point between observations.
                 thread::sleep(Duration::from_millis(self.rng.random_range(0..2000)));
@@ -435,9 +439,8 @@ impl Chaos {
                 true
             }
         };
-        if crashed {
-            self.check_durability();
-        }
+        // After a clean stop as well: nothing served may be missing from the files.
+        self.check_durability();
         let served_before = (self.last_heads, before);
         self.start_with(true)?;
         if self.armed.is_some() {
@@ -461,6 +464,15 @@ impl Chaos {
             self.start()?;
             return Ok(());
         };
+        // Right after opening, heads not yet loaded read as zero; wait for the safe head.
+        let mut reopened = reopened;
+        let start = Instant::now();
+        while reopened["safe_l2"]["number"].as_u64().unwrap_or(0) == 0 && start.elapsed() < Duration::from_secs(120) {
+            thread::sleep(Duration::from_millis(200));
+            if let Ok(s) = JsonRpc::sync_status(&self.target) {
+                reopened = s;
+            }
+        }
         self.after_reopen(action, &reopened, served_before.0);
         self.converge(action);
         Ok(())
@@ -528,9 +540,14 @@ impl Chaos {
         }
         self.totals.converged += 1;
         self.totals.converge_secs_total += start.elapsed().as_secs();
-        match SafeDbDump::compare_live(&pair) {
+        match SafeDbDump::compare_live(&pair, &mut self.joins) {
             Ok((_, issues)) => {
                 for i in issues {
+                    if i.get("expected").is_some() {
+                        let sig = i["signature"].as_str().unwrap_or("expected").to_string();
+                        *self.totals.expected.entry(sig).or_default() += 1;
+                        continue;
+                    }
                     self.issue(
                         format!(
                             "chaos/after {action:?}: {}",

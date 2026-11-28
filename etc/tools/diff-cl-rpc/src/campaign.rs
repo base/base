@@ -38,6 +38,8 @@ pub struct Totals {
     pub per_method: BTreeMap<String, u64>,
     /// Divergences per signature.
     pub findings: BTreeMap<String, u64>,
+    /// Expected safe-head differences by class and pair (such as `reset-anchor`).
+    pub expected: BTreeMap<String, u64>,
     /// Sync-status comparisons.
     pub sync_checks: u64,
     /// Safe-head database comparisons and entries compared.
@@ -83,6 +85,8 @@ pub struct Campaign {
     pub totals: Totals,
     /// Sync-status checker.
     pub sync: SyncCheck,
+    /// Safe-head join point of each node (see [`SafeDbDump::compare_live`]).
+    pub joins: BTreeMap<String, u64>,
 }
 
 impl Campaign {
@@ -95,7 +99,7 @@ impl Campaign {
             protected_peers: Vec::new(),
         };
         let sync = SyncCheck::new(config.l1);
-        Self { nodes, config, generator, totals: Totals::default(), sync }
+        Self { nodes, config, generator, totals: Totals::default(), sync, joins: BTreeMap::new() }
     }
 
     /// Runs until the duration elapses.
@@ -283,6 +287,24 @@ impl Campaign {
     }
 
     fn record(&mut self, case: &Case, answers: &[Answer]) {
+        // A failed exchange is a finding only when the node is down afterwards (the request may
+        // have crashed it); otherwise it is counted as a transient node error.
+        let failed: Vec<usize> =
+            (0..answers.len()).filter(|i| answers[*i].body == json!({"transportError": true})).collect();
+        if !failed.is_empty() {
+            thread::sleep(Duration::from_secs(2));
+            let down: Vec<String> = failed
+                .iter()
+                .filter(|i| JsonRpc::sync_status(&self.nodes[**i]).is_err())
+                .map(|i| self.nodes[*i].name.clone())
+                .collect();
+            if down.is_empty() {
+                for i in failed {
+                    *self.totals.node_errors.entry(self.nodes[i].name.clone()).or_default() += 1;
+                }
+                return;
+            }
+        }
         let (idx, (path, l, r)) = answers
             .iter()
             .enumerate()
@@ -418,11 +440,15 @@ impl Campaign {
 
     fn safedb_check(&mut self) {
         self.totals.safedb_checks += 1;
-        match SafeDbDump::compare_live(&self.nodes) {
+        match SafeDbDump::compare_live(&self.nodes, &mut self.joins) {
             Ok((entries, issues)) => {
                 self.totals.safedb_entries += entries as u64;
                 for issue in issues {
                     let sig = issue["signature"].as_str().unwrap_or("safedb").to_string();
+                    if issue.get("expected").is_some() {
+                        *self.totals.expected.entry(sig).or_default() += 1;
+                        continue;
+                    }
                     let count = self.totals.findings.entry(sig.clone()).or_default();
                     *count += 1;
                     if *count == 1 {

@@ -250,13 +250,20 @@ impl SafeDbDump {
 
     /// Compares every node's live safe-head entries with the reference's over the settled
     /// range. Returns the number of entries compared and the issues.
-    pub fn compare_live(nodes: &[Node]) -> eyre::Result<(usize, Vec<Value>)> {
+    ///
+    /// `joins` holds each node's join point: the lowest L1 key it ever held a real (nonzero)
+    /// entry for. A node has no entries from before it joined the chain (it started later or
+    /// caught up by execution-layer sync), so keys below the later join point of a pair are
+    /// classified `pre-join`. A join point never moves up, so a node that later loses entries
+    /// above it is still caught.
+    pub fn compare_live(nodes: &[Node], joins: &mut BTreeMap<String, u64>) -> eyre::Result<(usize, Vec<Value>)> {
         let cfg = JsonRpc::call(&nodes[0].cl, "optimism_rollupConfig", json!([]))?;
         let from = cfg["genesis"]["l1"]["number"].as_u64().unwrap_or(0);
         let mut issues = Vec::new();
         let mut compared = 0;
         let upper = Self::settled_upper(nodes)?;
         let reference = Self::fetch_live(&nodes[0], from, upper)?;
+        Self::note_join(joins, &nodes[0].name, &reference);
         for node in &nodes[1..] {
             let mut theirs = Self::fetch_live(node, from, upper)?;
             let mut mine = reference.clone();
@@ -267,32 +274,101 @@ impl SafeDbDump {
                 theirs = Self::fetch_live(node, from, upper)?;
             }
             compared += mine.len();
-            if let Some(d) = Self::diff(&mine, &theirs) {
+            Self::note_join(joins, &node.name, &theirs);
+            let joined = joins.get(&nodes[0].name).copied().unwrap_or(0).max(joins.get(&node.name).copied().unwrap_or(0));
+            let (expected, unexpected) =
+                Self::classify(&nodes[0], (&nodes[0].name, &mine), (&node.name, &theirs), joined);
+            for (class, keys) in expected {
+                issues.push(json!({
+                    "signature": format!("{class}: {} vs {}", nodes[0].name, node.name),
+                    "expected": class,
+                    "keys": keys,
+                }));
+            }
+            if !unexpected.is_empty() {
                 issues.push(json!({
                     "signature": format!("safedb/entries differ: {} vs {}", nodes[0].name, node.name),
                     "range": [from, upper],
-                    "differences": d,
+                    "differences": unexpected.into_iter().take(20).map(|k| json!({"l1Number": k, "left": mine.get(&k), "right": theirs.get(&k)})).collect::<Vec<_>>(),
                 }));
             }
         }
         Ok((compared, issues))
     }
 
-    /// The first 20 keys whose entries differ, with both sides.
-    pub fn diff(
-        a: &BTreeMap<u64, SafeHeadEntry>,
-        b: &BTreeMap<u64, SafeHeadEntry>,
-    ) -> Option<Value> {
-        let mut keys: Vec<&u64> = a.keys().chain(b.keys()).collect();
-        keys.sort();
+    fn note_join(joins: &mut BTreeMap<String, u64>, name: &str, m: &BTreeMap<u64, SafeHeadEntry>) {
+        if let Some(k) = m.values().find(|e| e.l1_hash != ZERO_HASH).map(|e| e.l1_number) {
+            let j = joins.entry(name.to_string()).or_insert(k);
+            *j = (*j).min(k);
+        }
+    }
+
+    /// Splits the keys whose entries differ into expected classes and unexpected keys.
+    /// `reset-anchor` is the entry a reset writes at its safe head's L1 origin (both clients
+    /// re-anchor there), recognized by the entry's L2 block having that L1 origin on the
+    /// reference chain. Keys below `joined` are `pre-join`. The command in `DIFF_CL_CLASSIFIER`, when set, then reclassifies the
+    /// remaining keys: it reads `{"left": {"name", "entries"}, "right": {...}, "keys": [...]}`
+    /// on stdin and prints `{"expected": {"<class>": [keys]}}`.
+    pub fn classify(
+        reference: &Node,
+        a: (&str, &BTreeMap<u64, SafeHeadEntry>),
+        b: (&str, &BTreeMap<u64, SafeHeadEntry>),
+        joined: u64,
+    ) -> (BTreeMap<String, Vec<u64>>, Vec<u64>) {
+        let mut keys: Vec<u64> = a.1.keys().chain(b.1.keys()).copied().collect();
+        keys.sort_unstable();
         keys.dedup();
-        let diffs: Vec<Value> = keys
-            .into_iter()
-            .filter(|k| a.get(k) != b.get(k))
-            .take(20)
-            .map(|k| json!({"l1Number": k, "left": a.get(k), "right": b.get(k)}))
-            .collect();
-        (!diffs.is_empty()).then(|| json!(diffs))
+        let mut expected: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        let mut unexpected = Vec::new();
+        for k in keys {
+            if a.1.get(&k) == b.1.get(&k) {
+                continue;
+            }
+            if k < joined {
+                expected.entry("pre-join".into()).or_default().push(k);
+                continue;
+            }
+            let anchor = [a.1, b.1].iter().any(|m| {
+                m.get(&k).is_some_and(|e| {
+                    JsonRpc::call(&reference.cl, "optimism_outputAtBlock", json!([format!("0x{:x}", e.l2_number)]))
+                        .is_ok_and(|o| o["blockRef"]["l1origin"]["number"].as_u64() == Some(k))
+                })
+            });
+            if anchor {
+                expected.entry("reset-anchor".into()).or_default().push(k);
+            } else {
+                unexpected.push(k);
+            }
+        }
+        if let (Ok(cmd), false) = (std::env::var("DIFF_CL_CLASSIFIER"), unexpected.is_empty()) {
+            let input = json!({
+                "left": {"name": a.0, "entries": a.1.values().collect::<Vec<_>>()},
+                "right": {"name": b.0, "entries": b.1.values().collect::<Vec<_>>()},
+                "keys": unexpected,
+            });
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&cmd)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    use std::io::Write;
+                    child.stdin.take().expect("piped").write_all(input.to_string().as_bytes())?;
+                    child.wait_with_output()
+                });
+            if let Ok(out) = out
+                && let Ok(v) = serde_json::from_slice::<Value>(&out.stdout)
+                && let Some(classes) = v["expected"].as_object()
+            {
+                for (class, keys) in classes {
+                    let keys: Vec<u64> = keys.as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+                    unexpected.retain(|k| !keys.contains(k));
+                    expected.entry(class.clone()).or_default().extend(keys);
+                }
+            }
+        }
+        (expected, unexpected)
     }
 
     /// Dumps base-consensus's redb safe-head database and checkpoint database in the shared
