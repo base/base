@@ -39,3 +39,6 @@ pub use adapter::Adapter;
 
 mod driver;
 pub use driver::{Driver, Event, Heads};
+
+mod config;
+pub use config::{Config, HEAD_POLL_INTERVAL, L1_1, L1_11155111, ROLLUP_8453, ROLLUP_84532, default_finalized_poll_interval};
