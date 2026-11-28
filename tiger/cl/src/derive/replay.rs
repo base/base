@@ -334,6 +334,8 @@ struct ChainEl {
     labels: Mutex<[B256; 3]>,
     /// The highest block the EL holds: the unsafe tip, then whatever `newPayload` inserted.
     head: std::sync::atomic::AtomicU64,
+    /// The first build request: the parent's hash and the payload attributes.
+    build: Mutex<Option<(B256, BasePayloadAttributes)>>,
 }
 
 impl ChainEl {
@@ -356,6 +358,9 @@ impl Engine for ChainEl {
         }
         if method.starts_with("engine_forkchoiceUpdated") {
             if !params[1].is_null() {
+                let parent = serde_json::from_value(params[0]["headBlockHash"].clone()).unwrap();
+                let attributes = serde_json::from_value(params[1].clone()).unwrap();
+                self.build.lock().unwrap().get_or_insert((parent, attributes));
                 return Err(EngineError { code: -32000, message: "the replay EL does not build".into() });
             }
             let mut labels = self.labels.lock().unwrap();
@@ -413,6 +418,7 @@ fn mainnet_driver_replay() {
     let hash = |number: u64| chain.info(&rollup, number).block_info.hash;
     let el = Arc::new(ChainEl { chain: Arc::clone(&chain), labels: Mutex::new([hash(tip), hash(start), hash(start)]),
         head: std::sync::atomic::AtomicU64::new(tip),
+        build: Mutex::default(),
     });
 
     let l1 = L1Client::new(
@@ -552,4 +558,325 @@ fn tip_blob_latency() {
         }
         eprintln!("{line}");
     }
+}
+
+/// An L1 RPC for the reorg test, in front of the real one. It answers `latest` and `safe` with
+/// the head it is told, `finalized` with a fixed block, and hides blocks past the head. Once the
+/// fork is on, blocks `first..first + fork.len()` are replaced by a fork that carries the same
+/// transactions, receipts and blobs under other hashes (one more byte of extra data), as when a
+/// batcher transaction is included again after a reorg. Calls naming an original block's hash
+/// still get the original, as an L1 node keeps serving a reorged-out block by hash.
+struct ForkL1 {
+    upstream: L1Client,
+    finalized: u64,
+    head: std::sync::atomic::AtomicU64,
+    forked: std::sync::atomic::AtomicBool,
+    first: u64,
+    /// Per forked block: the original hash, the fork's hash and the fork's extra data, as hex.
+    fork: Vec<(String, String, String)>,
+}
+
+impl ForkL1 {
+    fn new(upstream: L1Client, finalized: u64, first: u64, len: u64) -> Self {
+        let mut parent: Option<B256> = None;
+        let mut fork = Vec::new();
+        for number in first..first + len {
+            let value = retry(|| {
+                upstream.call("eth_getBlockByNumber", json!([format!("{number:#x}"), false])).map_err(|e| e.to_string())
+            });
+            let original: B256 = serde_json::from_value(value["hash"].clone()).unwrap();
+            let mut header: alloy_rpc_types_eth::Header = serde_json::from_value(value).unwrap();
+            assert_eq!(header.inner.hash_slow(), original);
+            let mut extra = header.inner.extra_data.to_vec();
+            extra.push(0xff);
+            header.inner.extra_data = extra.into();
+            if let Some(parent) = parent {
+                header.inner.parent_hash = parent;
+            }
+            let hash = header.inner.hash_slow();
+            parent = Some(hash);
+            fork.push((
+                alloy_primitives::hex::encode_prefixed(original),
+                alloy_primitives::hex::encode_prefixed(hash),
+                alloy_primitives::hex::encode_prefixed(&header.inner.extra_data),
+            ));
+        }
+        Self {
+            upstream,
+            finalized,
+            head: std::sync::atomic::AtomicU64::new(0),
+            forked: std::sync::atomic::AtomicBool::new(false),
+            first,
+            fork,
+        }
+    }
+
+    fn fork_hash(&self, number: u64) -> B256 {
+        self.fork[usize::try_from(number - self.first).unwrap()].1.parse().unwrap()
+    }
+
+    /// `text` with every original hash replaced by its fork's, or the reverse.
+    fn swap(&self, text: &str, to_fork: bool) -> String {
+        self.fork.iter().fold(text.to_owned(), |text, (original, fork, _)| {
+            if to_fork { text.replace(original, fork) } else { text.replace(fork, original) }
+        })
+    }
+
+    /// Sets the fork's extra data on its block objects.
+    fn patch(&self, value: &mut Value) {
+        match value {
+            Value::Object(object) => {
+                let fork = object.get("hash").and_then(Value::as_str).and_then(|hash| {
+                    self.fork.iter().find(|(_, fork, _)| fork == hash).map(|(_, _, extra)| extra.clone())
+                });
+                if let (Some(extra), true) = (fork, object.contains_key("extraData")) {
+                    object.insert("extraData".into(), Value::String(extra));
+                }
+                object.values_mut().for_each(|value| self.patch(value));
+            }
+            Value::Array(values) => values.iter_mut().for_each(|value| self.patch(value)),
+            _ => {}
+        }
+    }
+
+    fn result(&self, method: &str, params: &Value) -> Result<Value, String> {
+        let head = self.head.load(std::sync::atomic::Ordering::SeqCst);
+        if method == "eth_blockNumber" {
+            return Ok(json!(format!("{head:#x}")));
+        }
+        let text = params.to_string();
+        let forked = self.forked.load(std::sync::atomic::Ordering::SeqCst)
+            && !self.fork.iter().any(|(original, _, _)| text.contains(original.as_str()));
+        let mut params: Value =
+            if forked { serde_json::from_str(&self.swap(&text, false)).unwrap() } else { params.clone() };
+        if matches!(method, "eth_getBlockByNumber" | "eth_getBlockReceipts")
+            && let Some(tag) = params[0].as_str()
+            && tag.len() < 66
+        {
+            let number = match tag {
+                "latest" | "safe" | "pending" => head,
+                "finalized" => self.finalized,
+                number => u64::from_str_radix(number.trim_start_matches("0x"), 16).unwrap(),
+            };
+            if number > head {
+                return Ok(Value::Null);
+            }
+            params[0] = json!(format!("{number:#x}"));
+        }
+        let value = self.upstream.call(method, params).map_err(|error| error.to_string())?;
+        if !forked {
+            return Ok(value);
+        }
+        let mut value: Value = serde_json::from_str(&self.swap(&value.to_string(), true)).unwrap();
+        self.patch(&mut value);
+        Ok(value)
+    }
+
+    fn answer(&self, request: &Value) -> Value {
+        match self.result(request["method"].as_str().unwrap_or_default(), &request["params"]) {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }),
+            Err(message) => {
+                json!({ "jsonrpc": "2.0", "id": request["id"], "error": { "code": -32000, "message": message } })
+            }
+        }
+    }
+
+    /// Serves JSON-RPC over HTTP/1.1 with keep-alive on a local port; returns its URL.
+    fn serve(self: &Arc<Self>) -> String {
+        use std::io::{BufRead, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = Arc::clone(self);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let server = Arc::clone(&server);
+                std::thread::spawn(move || {
+                    let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                    let mut writer = stream;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut length = 0;
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let header = line.trim();
+                            if header.is_empty() {
+                                break;
+                            }
+                            if let Some((name, value)) = header.split_once(':')
+                                && name.eq_ignore_ascii_case("content-length")
+                            {
+                                length = value.trim().parse().unwrap();
+                            }
+                        }
+                        let mut body = vec![0; length];
+                        if reader.read_exact(&mut body).is_err() {
+                            return;
+                        }
+                        let reply = match serde_json::from_slice::<Value>(&body).unwrap() {
+                            Value::Array(calls) => Value::Array(calls.iter().map(|call| server.answer(call)).collect()),
+                            call => server.answer(&call),
+                        };
+                        let body = reply.to_string();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if writer.write_all(response.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        url
+    }
+}
+
+/// An L1 reorg past a batcher block at the tip, through the real driver. Derivation reads L1 up
+/// to one block after a batcher block `B` and makes its batches safe; then L1 reorgs from `B` on
+/// to a fork that carries the same data under other hashes, and the head moves 20 blocks on.
+/// The pipeline must detect the reorg when its origin's successor no longer links to it, reset,
+/// and re-derive from the fork every real block whose L1 origin precedes it. The L2 blocks whose
+/// L1 origin was reorged out leave the unsafe chain, and their batches no longer apply.
+#[test]
+#[ignore = "needs the network: an L1 reorg at the tip, through the driver"]
+fn mainnet_driver_l1_reorg() {
+    use alloy_consensus::Transaction;
+    use base_protocol::BlockInfo;
+
+    use crate::{Driver, EngineDriver, Event};
+    use base_common_rpc_types_engine::BaseExecutionPayloadEnvelope;
+
+    const FORK_LEN: u64 = 21;
+    let rollup: Arc<RollupConfig> =
+        Arc::new(serde_json::from_str(include_str!("../../testdata/base-mainnet-rollup.json")).unwrap());
+    let l1_chain: Arc<alloy_genesis::ChainConfig> =
+        Arc::new(serde_json::from_str(include_str!("../../testdata/eth-mainnet-l1.json")).unwrap());
+    let start: u64 = env("TIGER_REPLAY_START", "63530000").parse().unwrap();
+    let tip = start + 3000;
+    let l2 = L1Client::new(&env("TIGER_L2_RPC", "https://base-rpc.publicnode.com"), "http://unused").unwrap();
+    let chain = Arc::new(RpcEngine { rpc: l2, blocks: Mutex::default() });
+    chain.load(start.saturating_sub(4000), tip + 2 - start.saturating_sub(4000));
+    let hash = |number: u64| chain.info(&rollup, number).block_info.hash;
+    let rpc_url = env("TIGER_L1_RPC", "https://ethereum-rpc.publicnode.com");
+    let beacon_url = env("TIGER_L1_BEACON", "https://ethereum-beacon-api.publicnode.com");
+    let upstream = L1Client::new(&rpc_url, &beacon_url).unwrap();
+
+    // The first batcher block 40 L1 blocks past the start's origin: its batches extend the safe
+    // chain.
+    let mut batcher = chain.info(&rollup, start).l1_origin.number + 40;
+    loop {
+        let block =
+            retry(|| upstream.block(crate::BlockTag::Number(batcher), true).map_err(|e| e.to_string())).unwrap();
+        if block.transactions.iter().any(|tx| Transaction::to(tx) == Some(rollup.batch_inbox_address)) {
+            break;
+        }
+        batcher += 1;
+    }
+    let last = batcher + FORK_LEN - 1;
+
+    let run = |reorg: bool| -> (L2BlockInfo, L2BlockInfo, usize, BlockInfo, ForkL1Probe) {
+        let server = Arc::new(ForkL1::new(upstream.clone(), batcher - 10, batcher, FORK_LEN));
+        let l1 = L1Client::new(&server.serve(), &beacon_url).unwrap();
+        let el = Arc::new(ChainEl {
+            chain: Arc::clone(&chain),
+            labels: Mutex::new([hash(tip), hash(start), hash(start)]),
+            head: std::sync::atomic::AtomicU64::new(tip),
+            build: Mutex::default(),
+        });
+        let mut l1_config = L1Config::new(Arc::clone(&l1_chain));
+        l1_config.verifier_l1_confs = 1;
+        let derivation = Derivation::new(Arc::clone(&rollup), l1_config, l1.clone(), el.clone()).unwrap();
+        let mut driver =
+            Driver::new(EngineDriver::new(Arc::clone(&rollup), el.clone()), derivation, Arc::new(l1.clone()), None);
+        let l1_head = |driver: &mut Driver<Derivation>, number: u64| {
+            server.head.store(number, std::sync::atomic::Ordering::SeqCst);
+            let head = l1.block_info(crate::BlockTag::Number(number)).unwrap().unwrap();
+            let derivation = l1.block_info(crate::BlockTag::Number(number - 1)).unwrap().unwrap();
+            driver.derivation.pipeline.set_l1_head(number);
+            driver.handle(Event::L1Head { head, derivation }).unwrap();
+        };
+
+        // Derivation reads L1 up to `batcher + 1`, one confirmation behind the head.
+        l1_head(&mut driver, batcher + 2);
+        driver.bootstrap();
+        let next = chain.block(tip + 1);
+        let envelope = BaseExecutionPayloadEnvelope {
+            parent_beacon_block_root: next.header.parent_beacon_block_root,
+            execution_payload: base_common_rpc_types_engine::BaseExecutionPayload::from_block_unchecked(
+                hash(tip + 1),
+                &next,
+            )
+            .0,
+        };
+        driver.handle(Event::UnsafePayload(Box::new(envelope))).unwrap();
+        driver.settle().unwrap();
+        assert!(driver.heads.el_sync_finished, "EL sync did not finish");
+        let before = driver.heads.sync.safe_head;
+        let origin_before = driver.heads.derivation_origin.unwrap();
+        let resets = driver.resets.len();
+
+        server.forked.store(reorg, std::sync::atomic::Ordering::SeqCst);
+        // The head that shows the reorg, then the next one: as in base-consensus, a reset that
+        // leaves the safe head where it was lets derivation wait for the next L1 head.
+        l1_head(&mut driver, last - 1);
+        driver.settle().unwrap();
+        l1_head(&mut driver, last);
+        driver.settle().unwrap();
+        let probe = ForkL1Probe {
+            origin_before,
+            fork: if reorg { (batcher..=last).map(|number| server.fork_hash(number)).collect() } else { Vec::new() },
+            build: el.build.lock().unwrap().take(),
+        };
+        let origin = driver.heads.derivation_origin.unwrap();
+        (before, driver.heads.sync.safe_head, driver.resets.len() - resets, origin, probe)
+    };
+
+    let (control_before, control_after, control_resets, control_origin, control) = run(false);
+    let (before, after, resets, origin, probe) = run(true);
+    eprintln!(
+        "reorg at batcher L1 block {batcher}: safe {} -> {} through the reorg (origin {} at the reorg, then {} {}), \
+         {resets} resets; control without it: safe {} -> {}, {control_resets} resets, origin {} {}",
+        before.block_info.number,
+        after.block_info.number,
+        probe.origin_before.number,
+        origin.number,
+        origin.hash,
+        control_before.block_info.number,
+        control_after.block_info.number,
+        control_origin.number,
+        control_origin.hash,
+    );
+    assert_eq!(before, control_before, "the runs differ before the reorg");
+    assert!(before.block_info.number > start, "the batcher block made nothing safe");
+    assert!(probe.origin_before.number >= batcher, "derivation never consumed the batcher block");
+    assert_eq!(control_resets, 0, "the control run reset");
+    assert!(control.build.is_none(), "the control run built a block");
+    assert!(resets >= 1, "the reorg caused no reset");
+    // One confirmation behind the head.
+    assert_eq!(origin.number, last - 1);
+    assert_eq!(origin.hash, probe.fork[probe.fork.len() - 2], "the origin is not on the fork");
+    assert_ne!(origin.hash, control_origin.hash);
+    // Every real block whose L1 origin precedes the fork is derived again and stays safe.
+    assert_eq!(after.block_info.hash, hash(after.block_info.number), "safe head is not the real block");
+    let next = chain.info(&rollup, after.block_info.number + 1);
+    assert!(after.l1_origin.number < batcher && next.l1_origin.number >= batcher, "safe head {after:?}");
+    assert!(control_after.block_info.number > after.block_info.number);
+    // The batches of the next blocks name the reorged-out L1 block as their origin, so they are
+    // dropped: nothing more is derived, and nothing is built, within the sequencing window.
+    assert!(probe.build.is_none(), "built {:?}", probe.build);
+}
+
+/// What a reorg test run saw besides the heads: the origin when the reorg happened, the fork's
+/// block hashes from the batcher block on, and the first block the EL was asked to build.
+struct ForkL1Probe {
+    origin_before: base_protocol::BlockInfo,
+    fork: Vec<B256>,
+    build: Option<(B256, BasePayloadAttributes)>,
 }
