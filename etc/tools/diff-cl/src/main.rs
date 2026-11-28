@@ -80,7 +80,7 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         cases: u64,
         /// L1 blocks before the start's L1 origin to serve.
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value_t = 60)]
         lookback: u64,
         /// Seconds of L1 after the last L2 block to serve.
         #[arg(long, default_value_t = 900)]

@@ -10,7 +10,7 @@ mod el;
 pub use el::{ElEvent, L2Block, MockEl};
 
 mod server;
-pub use server::{RpcError, RpcHandler, Server};
+pub use server::{ACTIVITY_PATH, Activity, RpcError, RpcHandler, Server};
 
 mod scenario;
 pub use scenario::{KnownL2Block, Scenario, Step};

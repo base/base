@@ -45,8 +45,11 @@ use tracing_subscriber::{Layer, layer::Context, prelude::*};
 
 /// Cache size the node gives its derivation providers.
 const DERIVATION_PROVIDER_CACHE_SIZE: usize = 1024;
-/// How long the stack must be silent (no log events, no actor messages) to count as settled.
-const QUIET: Duration = Duration::from_millis(25);
+/// How long the stack must be silent (no log events, no actor messages, no requests to the
+/// harness) to count as settled.
+const QUIET: Duration = Duration::from_millis(50);
+/// Harness endpoint, on the L1 RPC server, that counts the case's L1 and EL requests.
+const ACTIVITY_PATH: &str = "/__activity";
 /// Longest an op may take to settle.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -63,6 +66,11 @@ const DROP_TARGETS: &[&str] = &[
     "frame_queue",
     "l1_retrieval",
 ];
+
+/// HTTP client targets, and `log`, which the log bridge gives every `log` record (reqwest logs
+/// that way). Their events do not count as activity: settling polls the harness over HTTP, and
+/// the harness counts in-flight requests instead.
+const HTTP_TARGETS: &[&str] = &["hyper", "reqwest", "rustls", "h2", "log"];
 
 /// What the tracing layer saw.
 #[derive(Debug, Default)]
@@ -100,8 +108,11 @@ impl tracing::field::Visit for Fields {
 
 impl<S: Subscriber> Layer<S> for ObserveLayer {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
-        self.0.events.fetch_add(1, Ordering::Relaxed);
         let meta = event.metadata();
+        if HTTP_TARGETS.iter().any(|t| meta.target().starts_with(t)) {
+            return;
+        }
+        self.0.events.fetch_add(1, Ordering::Relaxed);
         if *meta.level() == Level::WARN && DROP_TARGETS.contains(&meta.target()) {
             let mut fields = Fields::default();
             event.record(&mut fields);
@@ -213,6 +224,7 @@ struct Node {
     engine_state: watch::Receiver<EngineState>,
     origin: watch::Receiver<Option<BlockInfo>>,
     l1_head_number: Arc<AtomicU64>,
+    activity_url: String,
 }
 
 impl Drop for Node {
@@ -352,7 +364,17 @@ impl Node {
                 }
             }));
         }
-        Ok(Self { cancel, tasks, derivation_tx, engine_tx, engine_state, origin, l1_head_number })
+        let activity_url = format!("{}{ACTIVITY_PATH}", op.l1_rpc.trim_end_matches('/'));
+        Ok(Self {
+            cancel,
+            tasks,
+            derivation_tx,
+            engine_tx,
+            engine_state,
+            origin,
+            l1_head_number,
+            activity_url,
+        })
     }
 }
 
@@ -376,10 +398,20 @@ fn block_info(op: &Value) -> eyre::Result<BlockInfo> {
 }
 
 impl Adapter {
-    /// Waits until neither actor logs nor passes messages for [`QUIET`].
+    /// The harness's request counters, or `None` when it does not serve them.
+    async fn activity(client: &reqwest::Client, url: &str) -> Option<(u64, u64)> {
+        let body: Value = client.get(url).send().await.ok()?.json().await.ok()?;
+        Some((body.get("started")?.as_u64()?, body.get("finished")?.as_u64()?))
+    }
+
+    /// Waits until neither actor logs, passes messages nor talks to the harness for [`QUIET`].
+    /// Under load the actors can wait on an L1 or EL response for longer than [`QUIET`] without
+    /// logging, so in-flight requests count as activity.
     async fn settle(observed: &Observed, shared: &Shared, node: &Node) -> eyre::Result<()> {
         let started = Instant::now();
+        let client = reqwest::Client::new();
         let mut last = observed.events.load(Ordering::Relaxed);
+        let mut last_activity = Self::activity(&client, &node.activity_url).await;
         let mut quiet_since = Instant::now();
         loop {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -390,8 +422,11 @@ impl Adapter {
             let queued = node.derivation_tx.max_capacity() - node.derivation_tx.capacity()
                 + node.engine_tx.max_capacity()
                 - node.engine_tx.capacity();
-            if now != last || queued > 0 || observed.busy.load(Ordering::SeqCst) > 0 {
+            let activity = Self::activity(&client, &node.activity_url).await;
+            let requesting = activity.is_some_and(|(s, f)| s != f) || activity != last_activity;
+            if now != last || queued > 0 || requesting || observed.busy.load(Ordering::SeqCst) > 0 {
                 last = now;
+                last_activity = activity;
                 quiet_since = Instant::now();
             } else if quiet_since.elapsed() >= QUIET {
                 return Ok(());

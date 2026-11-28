@@ -65,6 +65,70 @@ impl MainnetFetcher {
         Err(last)
     }
 
+    /// The headers and L1-info deposits of L2 blocks `from..to`, which is all a CL reads of the
+    /// blocks below its safe head (the pipeline's reset walks back a channel timeout of them).
+    async fn l2_ancestors(&self, from: u64, to: u64) -> eyre::Result<Vec<KnownL2Block>> {
+        let mut out = vec![];
+        let mut n = from;
+        while n < to {
+            let end = (n + 50).min(to);
+            let key = format!("ancestors-{n}-{end}");
+            let path = self.cache.join(format!("{key}.json"));
+            let batch: Vec<Value> = if let Ok(bytes) = std::fs::read(&path) {
+                serde_json::from_slice(&bytes)?
+            } else {
+                let mut request = vec![];
+                for (i, b) in (n..end).enumerate() {
+                    request.push(json!({"jsonrpc":"2.0","id":2*i,"method":"eth_getBlockByNumber","params":[format!("{b:#x}"), false]}));
+                    request.push(json!({"jsonrpc":"2.0","id":2*i+1,"method":"eth_getTransactionByBlockNumberAndIndex","params":[format!("{b:#x}"), "0x0"]}));
+                }
+                let mut last = eyre::eyre!("no endpoints");
+                let mut got = None;
+                for attempt in 0..6 {
+                    let url = &self.l2[attempt % self.l2.len()];
+                    match self.client.post(url).json(&request).send().await {
+                        Ok(r) => match r.json::<Vec<Value>>().await {
+                            Ok(mut v)
+                                if v.len() == request.len()
+                                    && v.iter()
+                                        .all(|x| x.get("result").is_some_and(|r| !r.is_null())) =>
+                            {
+                                v.sort_by_key(|x| x["id"].as_u64());
+                                got = Some(
+                                    v.into_iter().map(|x| x["result"].clone()).collect::<Vec<_>>(),
+                                );
+                                break;
+                            }
+                            Ok(_) => last = eyre::eyre!("{url}: incomplete batch"),
+                            Err(e) => last = eyre::eyre!("{url}: {e}"),
+                        },
+                        Err(e) => last = eyre::eyre!("{url}: {e}"),
+                    }
+                    tokio::time::sleep(Duration::from_millis(1000 * (attempt as u64 + 1))).await;
+                }
+                let got = got.ok_or(last)?;
+                std::fs::create_dir_all(&self.cache)?;
+                std::fs::write(&path, serde_json::to_vec(&got)?)?;
+                got
+            };
+            for pair in batch.chunks(2) {
+                let header: alloy_rpc_types_eth::Header = serde_json::from_value(pair[0].clone())?;
+                let tx: base_common_rpc_types::Transaction =
+                    serde_json::from_value(pair[1].clone())?;
+                eyre::ensure!(
+                    header.inner.hash_slow() == header.hash,
+                    "L2 ancestor does not hash to its hash"
+                );
+                out.push(KnownL2Block {
+                    header: header.inner,
+                    txs: vec![Bytes::from(tx.inner.inner.into_inner().encoded_2718())],
+                });
+            }
+            n = end;
+        }
+        Ok(out)
+    }
+
     async fn blobs(&self, slot: u64, hashes: &[B256]) -> eyre::Result<Vec<Bytes>> {
         let list = hashes.iter().map(|h| h.to_string()).collect::<Vec<_>>().join(",");
         let path = self
@@ -205,6 +269,14 @@ impl MainnetFetcher {
             },
         };
         let info = L2BlockInfo::from_block_and_genesis(&first_block, &cfg.genesis)?;
+        // The pipeline's reset walks back until the L1 origin is a channel timeout behind; serve
+        // that many ancestors (block time can be 200ms, so estimate from the timestamps).
+        let timeout = cfg.channel_timeout(first.header.timestamp);
+        let span_secs = (timeout + 4) * 12;
+        let block_ms =
+            cfg.l2_block_timestamp_millis(start) - cfg.l2_block_timestamp_millis(start - 1);
+        let ancestors_count = span_secs * 1000 / block_ms.max(1) + 50;
+        let ancestors = self.l2_ancestors(start - ancestors_count, start).await?;
         let end_time = l2.last().expect("blocks").header.timestamp + forward_secs;
         let mut l1_blocks = vec![];
         let mut n = info.l1_origin.number.saturating_sub(lookback);
@@ -235,9 +307,9 @@ impl MainnetFetcher {
             l1_chain_config: l1_cfg,
             beacon_genesis: MAINNET_BEACON_GENESIS,
             l1_blocks,
-            l2_chain: vec![l2[0].clone()],
-            l2_safe: None,
-            l2_finalized: None,
+            l2_chain: ancestors.into_iter().chain([l2[0].clone()]).collect(),
+            l2_safe: Some(l2[0].header.hash_slow()),
+            l2_finalized: Some(l2[0].header.hash_slow()),
             known_l2: l2[1..].to_vec(),
             sequenced_to: start + count,
             steps,

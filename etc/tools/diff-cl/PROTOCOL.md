@@ -38,6 +38,11 @@ Every op except `stop` returns once the CL has **settled**: derivation stepped u
 error other than `NotEnoughData` (the point where base-consensus's derivation actor yields), every
 attribute it produced was applied through the engine driver, and the engine queue is empty.
 
+Adapters that detect settling by silence can also poll `GET <l1Rpc>/__activity`, which returns
+`{"started": n, "finished": m}`: the requests the case's L1 and EL servers have started and
+finished. Requests in flight (`started != finished`) or a changed `started` mean the CL is still
+working. Under load, a CL can wait on a response for tens of milliseconds without logging.
+
 - `{"op": "start", "rollupConfig": {rollup.json}, "l1ChainConfig": {alloy ChainConfig},
   "l1Rpc": "http://127.0.0.1:P", "beacon": "http://127.0.0.1:P", "l2": "http://127.0.0.1:Q",
   "datadir": "/path", "verifierL1Confs": 0}` builds a validator CL and bootstraps it from the

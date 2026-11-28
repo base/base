@@ -17,7 +17,9 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout, Command},
 };
 
-use crate::{ElEvent, KnownL2Block, L1Block, L1View, L2Block, MockEl, Scenario, Server, Step};
+use crate::{
+    Activity, ElEvent, KnownL2Block, L1Block, L1View, L2Block, MockEl, Scenario, Server, Step,
+};
 
 /// An adapter as `name=command args...`.
 #[derive(Clone, Debug)]
@@ -160,8 +162,9 @@ pub async fn run_case(
         s.l2_finalized.unwrap_or(last),
         known,
     )));
-    let l1_server = Server::spawn(Arc::clone(&view) as _).await?;
-    let el_server = Server::spawn(Arc::clone(&el) as _).await?;
+    let activity = Arc::new(Activity::default());
+    let l1_server = Server::spawn(Arc::clone(&view) as _, Arc::clone(&activity)).await?;
+    let el_server = Server::spawn(Arc::clone(&el) as _, activity).await?;
     let _ = std::fs::remove_dir_all(&datadir);
     std::fs::create_dir_all(&datadir)?;
 
@@ -236,9 +239,7 @@ pub fn flatten(record: &OpRecord, include_drops: bool) -> BTreeMap<String, Strin
     let mut out = BTreeMap::new();
     let r = &record.response;
     out.insert("ok".into(), r.get("ok").cloned().unwrap_or(Value::Null).to_string());
-    if let Some(e) = r.get("error") {
-        out.insert("error".into(), e.to_string());
-    }
+    // Error text is each CL's own wording; `ok` already says whether the op failed.
     if let Some(report) = r.get("report") {
         for key in ["safe", "finalized", "unsafe", "origin", "resets"] {
             out.insert(

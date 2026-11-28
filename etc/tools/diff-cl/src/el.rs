@@ -374,8 +374,13 @@ impl MockEl {
             }
         }
         self.set_head(head.hash);
-        self.safe = state.safe_block_hash;
-        self.finalized = state.finalized_block_hash;
+        // As reth: a zero safe or finalized hash leaves that label where it is.
+        if !state.safe_block_hash.is_zero() {
+            self.safe = state.safe_block_hash;
+        }
+        if !state.finalized_block_hash.is_zero() {
+            self.finalized = state.finalized_block_hash;
+        }
         self.events.push(ElEvent::Forkchoice {
             method: method.into(),
             state: fcs,

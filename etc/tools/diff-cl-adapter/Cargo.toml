@@ -35,6 +35,7 @@ alloy-rpc-types-engine = { workspace = true, features = ["std", "serde", "jwt"] 
 
 # misc
 url.workspace = true
+reqwest = { workspace = true, features = ["json"] }
 eyre.workspace = true
 async-trait.workspace = true
 tokio-util.workspace = true

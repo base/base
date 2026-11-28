@@ -3,7 +3,10 @@
 
 use std::{
     net::SocketAddr,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use axum::{
@@ -78,7 +81,50 @@ fn answer(handler: &dyn RpcHandler, request: &Value) -> Value {
     }
 }
 
-async fn rpc(State(handler): State<Arc<dyn RpcHandler>>, body: Bytes) -> Response {
+/// Requests a case's servers have started and finished. An adapter polls it at
+/// [`ACTIVITY_PATH`] to tell whether its CL still talks to L1 or the EL.
+#[derive(Debug, Default)]
+pub struct Activity {
+    started: AtomicU64,
+    finished: AtomicU64,
+}
+
+/// Path every server answers with `{"started": n, "finished": m}` for its case's [`Activity`].
+pub const ACTIVITY_PATH: &str = "/__activity";
+
+/// Counts one request from start to finish.
+struct InFlight(Arc<Activity>);
+
+impl InFlight {
+    fn new(activity: &Arc<Activity>) -> Self {
+        activity.started.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(activity))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.finished.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    handler: Arc<dyn RpcHandler>,
+    activity: Arc<Activity>,
+}
+
+async fn activity_counts(State(state): State<AppState>) -> Response {
+    Json(json!({
+        "started": state.activity.started.load(Ordering::SeqCst),
+        "finished": state.activity.finished.load(Ordering::SeqCst),
+    }))
+    .into_response()
+}
+
+async fn rpc(State(state): State<AppState>, body: Bytes) -> Response {
+    let _in_flight = InFlight::new(&state.activity);
+    let handler = state.handler;
     let Ok(request) = serde_json::from_slice::<Value>(&body) else {
         return Json(json!({"jsonrpc": "2.0", "id": null,
             "error": {"code": -32700, "message": "parse error"}}))
@@ -91,12 +137,9 @@ async fn rpc(State(handler): State<Arc<dyn RpcHandler>>, body: Bytes) -> Respons
     Json(response).into_response()
 }
 
-async fn rest(
-    State(handler): State<Arc<dyn RpcHandler>>,
-    uri: Uri,
-    RawQuery(query): RawQuery,
-) -> Response {
-    match handler.get(uri.path(), query.as_deref()) {
+async fn rest(State(state): State<AppState>, uri: Uri, RawQuery(query): RawQuery) -> Response {
+    let _in_flight = InFlight::new(&state.activity);
+    match state.handler.get(uri.path(), query.as_deref()) {
         Some((status, body)) => {
             (StatusCode::from_u16(status).unwrap_or(StatusCode::OK), Json(body)).into_response()
         }
@@ -113,12 +156,18 @@ pub struct Server {
 }
 
 impl Server {
-    /// Serves `handler` on a free localhost port.
-    pub async fn spawn(handler: Arc<dyn RpcHandler>) -> eyre::Result<Self> {
+    /// Serves `handler` on a free localhost port, counting its requests in `activity`.
+    pub async fn spawn(
+        handler: Arc<dyn RpcHandler>,
+        activity: Arc<Activity>,
+    ) -> eyre::Result<Self> {
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
         let url = format!("http://{}", listener.local_addr()?);
-        let app =
-            Router::new().route("/", post(rpc)).fallback(get(rest).post(rpc)).with_state(handler);
+        let app = Router::new()
+            .route("/", post(rpc))
+            .route(ACTIVITY_PATH, get(activity_counts))
+            .fallback(get(rest).post(rpc))
+            .with_state(AppState { handler, activity });
         let (tx, rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
             let _ = axum::serve(listener, app)
