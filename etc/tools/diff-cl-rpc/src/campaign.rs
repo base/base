@@ -241,7 +241,7 @@ impl Campaign {
     const fn tries(class: Class) -> usize {
         match class {
             Class::Static | Class::Shape => 3,
-            Class::Live => 40,
+            Class::Live => 12,
             Class::Mutating => 1,
         }
     }
@@ -268,7 +268,7 @@ impl Campaign {
             // Head-dependent answers may differ only because the nodes' heads differ. Resend
             // the case at a moment when every node reports the same sync status; a difference
             // then is a divergence.
-            for _ in 0..40 {
+            for _ in 0..15 {
                 let statuses: Vec<_> =
                     self.nodes.iter().map(|n| JsonRpc::sync_status(n).ok()).collect();
                 if statuses.iter().all(|s| s.is_some() && *s == statuses[0]) {
@@ -323,7 +323,7 @@ impl Campaign {
                 JsonDiff::first(&left, &right).map(|d| (i, d))
             })
             .expect("a differing answer");
-        let family = case.label.split('/').take(2).collect::<Vec<_>>().join("/");
+        let family = case.label.split('/').next().unwrap_or_default().to_string();
         let sig = format!(
             "{family} {} vs {}: {}",
             self.nodes[0].name,
