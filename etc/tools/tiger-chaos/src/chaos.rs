@@ -334,6 +334,16 @@ impl ChaosRun {
         }
         if base_crash {
             first = this.run_base_until_killed()?;
+            // base-reth sometimes reopens its own crashed datadir with state that is not its head's
+            // (B3); tiger would only reproduce that, so crash it again elsewhere.
+            for _ in 0..4 {
+                if this.base_crash_consistent()? {
+                    break;
+                }
+                let _ = fs::remove_dir_all(this.proc.datadir());
+                let _ = fs::remove_dir_all(dir.join("base-crashed"));
+                first = this.run_base_until_killed()?;
+            }
         }
         if let Some((_, start)) = &stateless {
             let start_block = &recording.blocks[start];
@@ -613,6 +623,56 @@ impl ChaosRun {
         Ok(index)
     }
 
+    /// Whether base-reth, reopening a copy of its own crashed datadir, serves its head's state
+    /// (the proofs of accounts near the head match the head's state root).
+    fn base_crash_consistent(&mut self) -> eyre::Result<bool> {
+        let rec = self.rec();
+        let check = self.dir.join("handoff");
+        let _ = fs::remove_dir_all(&check);
+        copy_dir(&self.proc.datadir(), &check)?;
+        let mut proc =
+            NodeProcess::new("handoff".into(), self.config.launch.clone(), self.dir.clone());
+        let node = NodeClient::parse(
+            &Self::handoff_spec(self.config.port_offset),
+            &self.dir.join("jwt.hex"),
+        )?;
+        proc.spawn(false)?;
+        let mut problem = None;
+        if proc.wait_ready(&node).is_err() {
+            problem = Some(json!("base-reth cannot reopen its crashed datadir"));
+        } else if let Ok(block) = node.result("eth_getBlockByNumber", &json!(["latest", false])) {
+            let head = recording::hash(&block["hash"]).unwrap_or_default();
+            // The head's state, and the genesis state rebuilt from the changesets (a canonical
+            // block 1 on another branch executes on it).
+            'check: for at in [head, rec.genesis] {
+                let Some(info) = rec.blocks.get(&at) else { continue };
+                // B1: base-reth's own proofs are wrong below a storage wipe on its chain.
+                let top = rec.blocks.get(&head).map_or(0, |b| b.number);
+                if at != head
+                    && (1..=top).any(|n| {
+                        rec.ancestor_at(head, n).is_some_and(|h| rec.blocks[&h].wipes_storage)
+                    })
+                {
+                    continue;
+                }
+                for (address, slots) in rec.keys_near(at, 4) {
+                    let request = json!([address, slots, format!("{:#x}", info.number)]);
+                    let root = node.result("eth_getProof", &request).map(|p| proof_root(&p));
+                    if !matches!(root, Ok(Ok(r)) if r == info.state_root) {
+                        problem = Some(json!({ "head": head, "at": at, "proof": request }));
+                        break 'check;
+                    }
+                }
+            }
+        }
+        proc.stop(false);
+        let _ = fs::remove_dir_all(&check);
+        if let Some(detail) = &problem {
+            self.event("baseCrashInconsistent", detail.clone());
+        }
+        Ok(problem.is_none())
+    }
+
     /// Fills tiger's datadir file system (a small tmpfs, `--real-disk-percent` of runs) with a
     /// ballast file, leaving at most a megabyte free, for 1 to 40 steps: every write path meets a
     /// real `ENOSPC`, the `RocksDB` WAL and the libmdbx file growth included.
@@ -742,9 +802,9 @@ impl ChaosRun {
                 let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else { continue };
                 let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else { continue };
                 let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
-                let on_port = args.windows(2).any(|w| {
-                    w[0] == b"--http.port" && ports.iter().any(|p| w[1] == p.as_bytes())
-                });
+                let on_port = args
+                    .windows(2)
+                    .any(|w| w[0] == b"--http.port" && ports.iter().any(|p| w[1] == p.as_bytes()));
                 if on_port && args.contains(&b"node".as_slice()) {
                     pids.push(pid);
                 }
@@ -811,7 +871,9 @@ impl ChaosRun {
         self.proc.stop(false);
         let log = self.log_since_start();
         let clean = log.contains("persisted every block through the head");
-        if !clean && !log.contains("tiger-fault:") && self.ballast_until.is_none() {
+        // Disk errors are expected while the window is open (a full disk, or space freed
+        // moments ago): the shutdown's persistence may fail then.
+        if !clean && !log.contains("tiger-fault:") && !fault_window_open() {
             self.violation(
                 "stop",
                 json!("SIGTERM before arming a fault"),
@@ -821,7 +883,14 @@ impl ChaosRun {
         }
         self.proc.fault = Some(spec);
         FAULT_WINDOW
-            .store(mode == "enospc" || mode == "eio" || mode == "fsync_eio", Ordering::SeqCst);
+            // A full real disk keeps the window open whatever the fault.
+            .store(
+                mode == "enospc"
+                    || mode == "eio"
+                    || mode == "fsync_eio"
+                    || self.ballast_until.is_some(),
+                Ordering::SeqCst,
+            );
         self.recover(clean)
     }
 
@@ -1009,6 +1078,8 @@ impl ChaosRun {
                 });
                 timeline.fcus.len() - 1
             };
+            // tiger may commit the update and die before answering: the head counts from now.
+            self.heads_seen.insert(effective);
             let state = json!({ "headBlockHash": head, "safeBlockHash": safe, "finalizedBlockHash": finalized });
             let params = json!([state, null]);
             let dup = self.duplicate("engine_forkchoiceUpdatedV3", &params);
@@ -1340,6 +1411,16 @@ impl ChaosRun {
         if let Err(error) = result {
             proc.stop(true);
             let tail = tail_of(&proc.log_path(), 30);
+            // base-reth cannot open a changeset segment whose header claims more blocks than its
+            // `.csoff` holds, a state its own unwind and open-time heal leave on a crash or a
+            // failed `.conf` write (quirks B2 and B4); tiger reopens it, as the run goes on to check.
+            if tail.iter().any(|l| l.contains("failed to fill whole buffer"))
+                && changeset_header_ahead(&self.proc.datadir())
+            {
+                self.event("crashHandoffQuirkB2", json!(null));
+                fs::remove_dir_all(&handoff)?;
+                return Ok(());
+            }
             // tiger has not reopened it yet: keep the crashed datadir as it was, for a repro.
             let kept = self.dir.join(format!("crashed-{}", self.epoch()));
             copy_dir(&self.proc.datadir(), &kept)?;
@@ -1604,6 +1685,19 @@ fn append_log(path: &Path, line: &str) {
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = file.write_all(line.as_bytes());
     }
+}
+
+/// Whether a changeset segment's `.conf` claims more blocks than its `.csoff` sidecar records.
+/// The block count is the header's `changeset_offsets_len`, a little-endian u64 at byte 0x2e.
+fn changeset_header_ahead(datadir: &Path) -> bool {
+    ["account", "storage"].iter().any(|segment| {
+        let base = datadir.join(format!("static_files/static_file_{segment}-change-sets_0_499999"));
+        let claimed = fs::read(base.with_extension("conf")).ok().and_then(|conf| {
+            conf.get(0x2e..0x36).map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+        });
+        let records = fs::metadata(base.with_extension("csoff")).map(|m| m.len() / 16);
+        matches!((claimed, records), (Some(claimed), Ok(records)) if claimed > records)
+    })
 }
 
 fn tail_of(path: &Path, lines: usize) -> Vec<String> {
