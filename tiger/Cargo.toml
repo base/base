@@ -73,6 +73,9 @@ webpki-roots = "1"
 # tests only
 k256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 
+# gossip (base-tiger-cl): snappy, as libp2p's unsafe block gossip compresses it
+snap = { version = "1.1.2", default-features = false }
+
 # serialization
 serde = { version = "1.0.228", default-features = false }
 serde_json = { version = "1.0.151", default-features = false }

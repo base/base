@@ -25,7 +25,7 @@ base-common-rpc-types-engine = { workspace = true, features = ["std", "serde"] }
 
 alloy-eips = { workspace = true, features = ["std", "serde"] }
 alloy-consensus = { workspace = true, features = ["std", "serde"] }
-alloy-primitives = { workspace = true, features = ["std", "serde"] }
+alloy-primitives = { workspace = true, features = ["std", "serde", "k256"] }
 alloy-rpc-types-eth = { workspace = true, features = ["std", "serde"] }
 alloy-rpc-types-engine = { workspace = true, features = ["std", "serde"] }
 
@@ -33,6 +33,19 @@ ring.workspace = true
 serde = { workspace = true, features = ["std", "derive"] }
 serde_json = { workspace = true, features = ["std"] }
 
+# unsafe block gossip (src/gossip)
+base-tiger-p2p.workspace = true
+ring.workspace = true
+snap.workspace = true
+
 # libp2p transport (src/libp2p)
 secp256k1 = { workspace = true, features = ["std", "global-context"] }
 getrandom = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+k256.workspace = true
+
+[features]
+# The differential fuzz harness's CL adapter (`tiger cl-diff-adapter`): JSON lines on stdin and
+# stdout, one op per line.
+diff-adapter = []

@@ -318,6 +318,7 @@ Every direct dependency and why it is here. Anything not listed is pulled in by 
 | `zstd` | base-reth's compact transaction and receipt encodings in static files are zstd-compressed with reth's dictionaries. |
 | `base-common-consensus` (store) | The Base transaction and receipt types the static-file codecs encode. |
 | `alloy-sol-types` | Solidity ABI encoding and decoding of the native precompile interfaces (`sol!`), and the node's decoding of revert reasons into RPC error messages as reth does. |
+| `snap` (cl) | Snappy for unsafe block gossip: the gossipsub message id hashes the decompressed payload as base-consensus does (already in the tree through `base-common-rpc-types-engine`, whose envelope codecs the CL reuses to decode and encode gossip). |
 | `k256` (dev) | Signing EIP-2612 permits in the B-20 permit tests (already in the tree through `alloy-primitives/k256`). |
 
 ## Code copied from other projects

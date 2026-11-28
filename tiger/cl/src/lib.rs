@@ -26,3 +26,16 @@ pub use safedb::{FileFaults, RECORD_LEN, SafeDb, SafeHeadEntry};
 
 mod derivation_actor;
 pub use derivation_actor::{DerivationActor, DerivationOutput, DerivationState, DerivationUpdate, L2Finalizer, Pipeline};
+
+mod gossip;
+pub use gossip::{
+    BLOCK_TOPICS, BlockValidator, MAX_GOSSIP_SIZE, Validated, Verdict, gossipsub_message_id,
+};
+
+#[cfg(test)]
+pub mod test_utils;
+
+#[cfg(feature = "diff-adapter")]
+mod adapter;
+#[cfg(feature = "diff-adapter")]
+pub use adapter::Adapter;
