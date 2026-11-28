@@ -442,27 +442,8 @@ pub(super) mod test_utils {
     }
 
     fn open(dir: &std::path::Path, number: u64, overrides: &Value) -> Node {
-        let genesis = json!({
-            "config": {
-                "chainId": 8453, "homesteadBlock": 0, "eip150Block": 0, "eip155Block": 0, "eip158Block": 0,
-                "byzantiumBlock": 0, "constantinopleBlock": 0, "petersburgBlock": 0, "istanbulBlock": 0,
-                "muirGlacierBlock": 0, "berlinBlock": 0, "londonBlock": 0, "arrowGlacierBlock": 0,
-                "grayGlacierBlock": 0, "mergeNetsplitBlock": 0, "bedrockBlock": 0, "regolithTime": 0,
-                "canyonTime": 0, "deltaTime": 0, "ecotoneTime": 0, "fjordTime": 0, "graniteTime": 0,
-                "holoceneTime": 0, "isthmusTime": 0, "jovianTime": 0, "blockTime": 2,
-                "terminalTotalDifficulty": 0, "terminalTotalDifficultyPassed": true,
-                "optimism": { "eip1559Elasticity": 6, "eip1559Denominator": 50, "eip1559DenominatorCanyon": 250 }
-            },
-            "number": format!("{number:#x}"), "nonce": "0x0", "timestamp": "0x0", "extraData": "0x000000000100000006", "gasLimit": "0x1c9c380",
-            "difficulty": "0x0", "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
-            "coinbase": "0x4200000000000000000000000000000000000011", "baseFeePerGas": "0x1",
-            "excessBlobGas": "0x0", "blobGasUsed": "0x0",
-            "alloc": {
-                REVERTER: { "balance": "0x0", "code": "0x60aa60005360016000fd" },
-                "0x0000000000000000000000000000000000000001": { "balance": "0xde0b6b3a7640000" }
-            }
-        });
-        let mut genesis = genesis;
+        let mut genesis = genesis();
+        genesis["number"] = json!(format!("{number:#x}"));
         for (field, value) in overrides.as_object().expect("overrides are an object") {
             if field == "alloc" {
                 for (address, account) in value.as_object().expect("alloc is an object") {
@@ -474,6 +455,30 @@ pub(super) mod test_utils {
         }
         let genesis = Genesis::parse(&genesis.to_string()).expect("test genesis parses");
         Node::open(dir, genesis, None).expect("test node opens")
+    }
+
+    /// The test genesis at block 0, before [`node_with`]'s overrides.
+    pub(crate) fn genesis() -> Value {
+        json!({
+            "config": {
+                "chainId": 8453, "homesteadBlock": 0, "eip150Block": 0, "eip155Block": 0, "eip158Block": 0,
+                "byzantiumBlock": 0, "constantinopleBlock": 0, "petersburgBlock": 0, "istanbulBlock": 0,
+                "muirGlacierBlock": 0, "berlinBlock": 0, "londonBlock": 0, "arrowGlacierBlock": 0,
+                "grayGlacierBlock": 0, "mergeNetsplitBlock": 0, "bedrockBlock": 0, "regolithTime": 0,
+                "canyonTime": 0, "deltaTime": 0, "ecotoneTime": 0, "fjordTime": 0, "graniteTime": 0,
+                "holoceneTime": 0, "isthmusTime": 0, "jovianTime": 0, "blockTime": 2,
+                "terminalTotalDifficulty": 0, "terminalTotalDifficultyPassed": true,
+                "optimism": { "eip1559Elasticity": 6, "eip1559Denominator": 50, "eip1559DenominatorCanyon": 250 }
+            },
+            "number": "0x0", "nonce": "0x0", "timestamp": "0x0", "extraData": "0x000000000100000006", "gasLimit": "0x1c9c380",
+            "difficulty": "0x0", "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "coinbase": "0x4200000000000000000000000000000000000011", "baseFeePerGas": "0x1",
+            "excessBlobGas": "0x0", "blobGasUsed": "0x0",
+            "alloc": {
+                REVERTER: { "balance": "0x0", "code": "0x60aa60005360016000fd" },
+                "0x0000000000000000000000000000000000000001": { "balance": "0xde0b6b3a7640000" }
+            }
+        })
     }
 
     /// The node's reply to `body`.

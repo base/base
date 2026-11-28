@@ -10,9 +10,10 @@ use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, TxKind, U64, U256,
 use alloy_rpc_types_eth::{BlockOverrides, TransactionRequest, state::StateOverride};
 use base_common_genesis::BaseFeature;
 use base_common_rpc_types::BaseTransactionRequest;
-use base_tiger_evm::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks, BlockRules};
+use base_common_consensus::Predeploys;
+use base_tiger_evm::{BaseEvmTypes, BaseForkActivations, BaseSpecId, BaseTime, BaseTxEnvelope, BaseTxHandlerHooks, BlockRules};
 use evm2::{
-    AccountInfo, Evm, EvmFeatures, SpecId, TxResult,
+    AccountInfo, BlockStateAccumulator, Evm, EvmFeatures, SpecId, TxResult,
     bytecode::Bytecode,
     env::BlockEnv,
     ethereum::{LazyTxEip7702, TxEnvelope, eip4844},
@@ -47,6 +48,9 @@ const RETH_MAX_UNPERSISTED_BLOCKS: u64 = 51;
 /// Gas kept for a callee's stipend in the optimistic estimate.
 const CALL_STIPEND_GAS: u64 = 2_300;
 
+/// Slot of the `BaseTime` predeploy whose low 16 bits hold the block's millisecond part.
+const BASE_TIME_MILLIS_SLOT: U256 = U256::ZERO;
+
 /// Which method an environment is for: they disable different checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CallKind {
@@ -65,6 +69,9 @@ pub(super) struct CallBlock {
     pub env: BlockEnv<BaseEvmTypes>,
     /// The timestamp that selects the spec: the block's own, never an overridden one.
     pub spec_timestamp: u64,
+    /// The Denim schedule's millisecond part of a forecast `pending` block, which base-reth's
+    /// `eth_call` and `eth_estimateGas` write into `BaseTime` beneath the state overrides.
+    pub forecast_millis: Option<u16>,
 }
 
 /// A request turned into transaction fields, as alloy-evm's `TryIntoTxEnv` does.
@@ -234,12 +241,17 @@ impl Node {
     /// with the Denim schedule's timestamp when `forecast` is set (as base-reth's `eth_call` and
     /// `eth_estimateGas` do) and twelve seconds later otherwise.
     pub(super) fn call_block(&self, tag: Option<&Value>, forecast: bool) -> Result<CallBlock, RpcError> {
+        let mut forecast_millis = None;
         let (parent, number, timestamp, basefee, prevrandao) = if tag.and_then(Value::as_str) == Some("pending") {
             let parent = self.chain.read().expect("chain lock").head();
             let header = &parent.header;
             let number = header.number + 1;
             let timestamp = match self.spec.denim_schedule().filter(|_| forecast) {
-                Some(schedule) => schedule.block_timestamp_parts(number).0,
+                Some(schedule) => {
+                    let (timestamp, millis) = schedule.block_timestamp_parts(number);
+                    forecast_millis = Some(millis);
+                    timestamp
+                }
                 None => header.timestamp + 12,
             };
             let base_fee = BlockRules { chain: &self.spec }.next_base_fee(header, timestamp).unwrap_or_default();
@@ -262,7 +274,7 @@ impl Node {
             prevrandao: U256::from_be_bytes(prevrandao.0),
             ..BlockEnv::<BaseEvmTypes>::default()
         };
-        Ok(CallBlock { parent, env, spec_timestamp: timestamp })
+        Ok(CallBlock { parent, env, spec_timestamp: timestamp, forecast_millis })
     }
 
     /// reth's `-32001 block not found: <id>` for a block a request named, printed as alloy's
@@ -381,6 +393,25 @@ impl Node {
         for (number, hash) in overrides.block_hash.iter().flatten() {
             evm.overlay_db_mut().insert_block_hash(&U256::from(*number), hash);
         }
+    }
+
+    /// Writes a forecast `pending` block's `BaseTime` transition into the EVM's overlay, as
+    /// base-reth's `BasePendingForecast::state_overrides`: the Denim predeploy install, then the
+    /// millisecond part. State overrides applied afterwards take precedence.
+    pub(super) fn apply_forecast(&self, evm: &mut Evm<'_, BaseEvmTypes>, block: &CallBlock) -> Result<(), RpcError> {
+        let Some(millis) = block.forecast_millis else { return Ok(()) };
+        if !self.spec.is_feature_active_at_timestamp(BaseFeature::SubsecondBlocks, block.spec_timestamp) {
+            return Ok(());
+        }
+        BaseTime::ensure_predeploy(&self.spec, block.spec_timestamp, evm, &mut BlockStateAccumulator::default())
+            .map_err(Self::handler_error)?;
+        let packed = evm
+            .state_mut()
+            .storage_slot_untracked(&Predeploys::BASE_TIME, &BASE_TIME_MILLIS_SLOT)
+            .map_err(|error| Self::handler_error(HandlerError::Fatal(error)))?;
+        let packed = (packed & !U256::from(u16::MAX)) | U256::from(millis);
+        evm.overlay_db_mut().insert_account_storage(&Predeploys::BASE_TIME, &BASE_TIME_MILLIS_SLOT, &packed);
+        Ok(())
     }
 
     /// Applies state overrides to the EVM's overlay, as alloy-evm's `apply_state_overrides`.
@@ -592,6 +623,7 @@ impl Node {
         if let Some(overrides) = block_overrides {
             Self::apply_block_hash_overrides(chain, &mut evm, overrides, block.parent.number());
         }
+        self.apply_forecast(&mut evm, block)?;
         if let Some(overrides) = state_overrides {
             Self::apply_state_overrides(&mut evm, overrides)?;
         }
@@ -789,6 +821,7 @@ impl Node {
             if let Some(overrides) = &block_overrides {
                 Self::apply_block_hash_overrides(&chain, &mut evm, overrides, block.parent.number());
             }
+            self.apply_forecast(&mut evm, &block)?;
             if let Some(overrides) = &state_overrides {
                 Self::apply_state_overrides(&mut evm, overrides)?;
             }
@@ -986,7 +1019,7 @@ impl Node {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::super::test_utils::{REVERTER, node, reply};
+    use super::super::test_utils::{REVERTER, node, node_with, reply};
 
     fn call(node: &crate::Node, method: &str, params: Value) -> Value {
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
@@ -1022,6 +1055,34 @@ mod tests {
         assert_eq!(call(&node, "eth_call", json!([underpaid]))["error"]["code"], json!(-32003));
                 // An unknown block is -32001.
         assert_eq!(call(&node, "eth_call", json!([{ "to": REVERTER }, "0x5"]))["error"]["code"], json!(-32001));
+    }
+
+    #[test]
+    fn pending_calls_see_the_forecast_base_time_millis() {
+        // Denim from genesis; `BaseTime` is already linked and holds millisecond part 0x2bc under
+        // a high word, and its stand-in code returns slot 0.
+        let base_time = "0x4200000000000000000000000000000000000030";
+        let mut genesis = super::super::test_utils::genesis();
+        genesis["config"]["base"] = json!({ "v1": 0, "v2": 0, "v3": 0, "denim": 0 });
+        genesis["config"]["activationAdminAddress"] = json!("0xcb00000000000000000000000000000000000000");
+        genesis["alloc"][base_time] = json!({
+            "balance": "0x0",
+            "code": "0x5f545f5260205ff3",
+            "storage": {
+                "0x0000000000000000000000000000000000000000000000000000000000000000": "0x00000000000000000000000000000000000000000000000000000000000102bc",
+                "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc": "0x000000000000000000000000c0d3c0d3c0d3c0d3c0d3c0d3c0d3c0d3c0d30030",
+                "0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103": "0x0000000000000000000000004200000000000000000000000000000000000018"
+            }
+        });
+        let node = node_with(0, json!({ "config": genesis["config"], "alloc": genesis["alloc"] }));
+        let millis = node.spec.denim_schedule().expect("Denim is scheduled").block_timestamp_parts(1).1;
+        assert_ne!(millis, 0x2bc);
+        let read = json!({ "to": base_time });
+        assert_eq!(call(&node, "eth_call", json!([read, "latest"]))["result"], json!(format!("0x{:064x}", 0x102bc)));
+        // `pending` keeps the high bits and writes the next block's part beneath the overrides.
+        assert_eq!(call(&node, "eth_call", json!([read, "pending"]))["result"], json!(format!("0x{:064x}", 0x10000 | u32::from(millis))));
+        let diff = json!({ base_time: { "stateDiff": { format!("0x{:064x}", 0): format!("0x{:064x}", 7) } } });
+        assert_eq!(call(&node, "eth_call", json!([read, "pending", diff]))["result"], json!(format!("0x{:064x}", 7)));
     }
 
     #[test]
