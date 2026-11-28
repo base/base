@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use alloy_primitives::B256;
@@ -20,6 +20,10 @@ use tokio::{
 use crate::{
     Activity, ElEvent, KnownL2Block, L1Block, L1View, L2Block, MockEl, Scenario, Server, Step,
 };
+
+/// Longest one adapter may take for a whole case. A CL that keeps working without settling, but
+/// within each op's timeout, otherwise holds a fuzz worker for hours.
+pub const CASE_DEADLINE: Duration = Duration::from_secs(15 * 60);
 
 /// An adapter as `name=command args...`.
 #[derive(Clone, Debug)]
@@ -103,6 +107,9 @@ pub struct OpRecord {
     pub el: Vec<ElEvent>,
     /// The EL's forkchoice after the op.
     pub forkchoice: [B256; 3],
+    /// L1, beacon and EL requests the CL made during the op, by method.
+    #[serde(default)]
+    pub requests: BTreeMap<String, u64>,
 }
 
 /// The decoded L1 blocks of a scenario, shared by every adapter's servers.
@@ -166,7 +173,8 @@ pub async fn run_case(
     )));
     let activity = Arc::new(Activity::default());
     let l1_server = Server::spawn(Arc::clone(&view) as _, Arc::clone(&activity)).await?;
-    let el_server = Server::spawn(Arc::clone(&el) as _, activity).await?;
+    let el_server = Server::spawn(Arc::clone(&el) as _, Arc::clone(&activity)).await?;
+    let started = Instant::now();
     let _ = std::fs::remove_dir_all(&datadir);
     std::fs::create_dir_all(&datadir)?;
 
@@ -194,6 +202,11 @@ pub async fn run_case(
     }));
     for mut op in ops {
         let name = op["op"].as_str().unwrap_or_default().to_string();
+        eyre::ensure!(
+            started.elapsed() < CASE_DEADLINE,
+            "case ran past {CASE_DEADLINE:?} after {} ops",
+            records.len()
+        );
         if name == "l1Head" || name == "l1Finalized" {
             let hash: B256 = serde_json::from_value(op["hash"].clone())?;
             let mut v = view.write().expect("l1 lock");
@@ -233,7 +246,8 @@ pub async fn run_case(
             (std::mem::take(&mut el.events), el.forkchoice())
         };
         let failed = response.get("ok") != Some(&Value::Bool(true));
-        records.push(OpRecord { op: name, response, el: events, forkchoice });
+        let requests = activity.take_methods();
+        records.push(OpRecord { op: name, response, el: events, forkchoice, requests });
         if failed {
             break;
         }

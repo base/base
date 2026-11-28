@@ -2,6 +2,7 @@
 //! execution layer in front of a consensus client.
 
 use std::{
+    collections::BTreeMap,
     net::SocketAddr,
     sync::{
         Arc, Mutex, RwLock,
@@ -69,9 +70,10 @@ impl RpcHandler for Mutex<MockEl> {
     }
 }
 
-fn answer(handler: &dyn RpcHandler, request: &Value) -> Value {
+fn answer(handler: &dyn RpcHandler, activity: &Activity, request: &Value) -> Value {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = request.get("method").and_then(Value::as_str).unwrap_or_default();
+    activity.count(method);
     let params = request.get("params").cloned().unwrap_or(Value::Array(vec![]));
     match handler.call(method, &params) {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
@@ -87,6 +89,19 @@ fn answer(handler: &dyn RpcHandler, request: &Value) -> Value {
 pub struct Activity {
     started: AtomicU64,
     finished: AtomicU64,
+    methods: Mutex<BTreeMap<String, u64>>,
+}
+
+impl Activity {
+    /// Requests by JSON-RPC method (or `GET` and the beacon path's first segments) since the
+    /// last call.
+    pub fn take_methods(&self) -> BTreeMap<String, u64> {
+        std::mem::take(&mut *self.methods.lock().expect("methods lock"))
+    }
+
+    fn count(&self, method: &str) {
+        *self.methods.lock().expect("methods lock").entry(method.to_string()).or_default() += 1;
+    }
 }
 
 /// Path every server answers with `{"started": n, "finished": m}` for its case's [`Activity`].
@@ -131,14 +146,18 @@ async fn rpc(State(state): State<AppState>, body: Bytes) -> Response {
         .into_response();
     };
     let response = match &request {
-        Value::Array(calls) => Value::Array(calls.iter().map(|c| answer(&*handler, c)).collect()),
-        call => answer(&*handler, call),
+        Value::Array(calls) => {
+            Value::Array(calls.iter().map(|c| answer(&*handler, &state.activity, c)).collect())
+        }
+        call => answer(&*handler, &state.activity, call),
     };
     Json(response).into_response()
 }
 
 async fn rest(State(state): State<AppState>, uri: Uri, RawQuery(query): RawQuery) -> Response {
     let _in_flight = InFlight::new(&state.activity);
+    let route: Vec<&str> = uri.path().split('/').filter(|s| !s.is_empty()).take(3).collect();
+    state.activity.count(&format!("GET /{}", route.join("/")));
     match state.handler.get(uri.path(), query.as_deref()) {
         Some((status, body)) => {
             (StatusCode::from_u16(status).unwrap_or(StatusCode::OK), Json(body)).into_response()
