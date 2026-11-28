@@ -3,6 +3,20 @@
 mod engine;
 pub use engine::{Engine, EngineError};
 
+mod http;
+
+mod l1;
+pub use l1::{
+    Beacon, BeaconError, BlockTag, L1_RPC_TIMEOUT, L1Block, L1Client, L1Error, Prefetched, Prefetcher,
+    blob_versioned_hash,
+};
+
+mod derive;
+pub use derive::{
+    BeaconBlobProvider, Derivation, DerivationStats, EngineL2Provider, L1ChainProvider, L1Config,
+    L2ProviderError, block_on,
+};
+
 mod l2;
 pub use l2::{L2BlockId, L2Error, RpcBlock, block as l2_block, block_info as l2_block_info};
 

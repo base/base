@@ -311,8 +311,10 @@ Every direct dependency and why it is here. Anything not listed is pulled in by 
 | `aes`, `ctr` | AES-256-CTR for RLPx ECIES and frame encryption, and AES-128-CTR for discv5 packet headers (`ring` has no CTR mode). |
 | `ring` | SHA-256 and HMAC for the RLPx ECIES KDF and MAC, discv5's HKDF, and HS256 Engine API JWTs; AES-128-GCM for discv5 messages (already in the tree as rustls's provider). |
 | `getrandom` | Random node keys, nonces and ephemeral keys from the OS. |
-| `rustls` | TLS for an `https://` stateless upstream (operators' proof endpoints are https); `ring` provider, no aws-lc. |
+| `rustls` | TLS for an `https://` stateless upstream (operators' proof endpoints are https) and, in the consensus layer, for `https://` L1 RPC and beacon endpoints; `ring` provider, no aws-lc. |
 | `webpki-roots` | The Mozilla root certificates rustls verifies the upstream's certificate against. |
+| `c-kzg` (cl) | KZG commitments of L1 blobs, checked against their versioned hashes as base-consensus's beacon client does (already in the tree through evm2's point evaluation precompile, with the same trusted setup). |
+| `async-trait` (cl) | The derivation pipeline's provider traits are `async_trait`s; tiger implements them with synchronous bodies and polls the pipeline to completion without a runtime. |
 | `cc` (build) | Compiles the vendored libmdbx C sources. |
 | `rocksdb` | base-reth storage v2 keeps five tables (history indices, transaction hash numbers, block access lists) in RocksDB; tiger must read and write the same files. Features `lz4`, `zstd` (reth's column family compression), `bindgen-runtime`. |
 | `zstd` | base-reth's compact transaction and receipt encodings in static files are zstd-compressed with reth's dictionaries. |

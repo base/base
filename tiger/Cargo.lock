@@ -1254,6 +1254,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-engine",
  "alloy-rpc-types-eth",
+ "async-trait",
  "base-common-consensus",
  "base-common-genesis",
  "base-common-rpc-types",
@@ -1262,13 +1263,16 @@ dependencies = [
  "base-consensus-upgrades",
  "base-protocol",
  "base-tiger-p2p",
+ "c-kzg",
  "getrandom 0.3.4",
  "k256 0.13.4",
  "ring",
+ "rustls",
  "secp256k1 0.31.1",
  "serde",
  "serde_json",
  "snap",
+ "webpki-roots",
 ]
 
 [[package]]

@@ -9,3 +9,18 @@ Its behavior is base-consensus's (base/base `crates/consensus/*`, `bin/consensus
 
 The node package (`base-tiger`) depends on this crate and implements `Engine` for its `Node`;
 this crate never depends on the node package.
+
+## L1 access and derivation
+
+- `src/http.rs`: a minimal HTTP/1.1 client (plain or rustls, keep-alive pool, per-request
+  deadline), copied from the node package's upstream client and simplified.
+- `src/l1/`: `L1Client` for the L1 execution JSON-RPC (blocks by number, label or hash,
+  receipts, logs, batches) and the beacon API (`Beacon`: genesis, spec, and blobs from
+  `/eth/v1/beacon/blobs/{slot}`, the endpoint base-consensus uses after PeerDAS, each blob
+  checked against its versioned hash with c-kzg). `Prefetcher` reads finalized L1 blocks,
+  receipts and batch inbox blobs ahead of the pipeline on background threads, in batched calls,
+  within a bounded window; providers serve from it only what the RPC would answer the same way.
+- `src/derive/`: the providers with base-consensus's semantics (caches, confirmation depth,
+  error-to-reset mapping) and `Derivation`, the `base-consensus-derive` pipeline built as
+  base-consensus's `OnlinePipeline`, polled to completion by `block_on`. `mainnet_replay`
+  (ignored, needs the network) derives real Base mainnet blocks and compares them with the chain.

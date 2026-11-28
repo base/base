@@ -29,10 +29,17 @@ alloy-consensus = { workspace = true, features = ["std", "serde"] }
 alloy-primitives = { workspace = true, features = ["std", "serde", "k256"] }
 alloy-rpc-types-eth = { workspace = true, features = ["std", "serde"] }
 alloy-rpc-types-engine = { workspace = true, features = ["std", "serde"] }
+alloy-genesis = { workspace = true, features = ["std"] }
 
 ring.workspace = true
 serde = { workspace = true, features = ["std", "derive"] }
-serde_json = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std", "raw_value"] }
+
+# L1 access and derivation (src/l1, src/derive)
+rustls.workspace = true
+webpki-roots.workspace = true
+async-trait.workspace = true
+c-kzg = { workspace = true, features = ["std"] }
 
 # unsafe block gossip (src/gossip)
 base-tiger-p2p.workspace = true

@@ -1,0 +1,58 @@
+{
+  "genesis": {
+    "l1": {
+      "number": 17481768,
+      "hash": "0x5c13d307623a926cd31415036c8b7fa14572f9dac64528e857a470511fc30771"
+    },
+    "l2": {
+      "number": 0,
+      "hash": "0xf712aa9241cc24369b143cf6dce85f0902a9731e70d66818a3a5845b296c73dd"
+    },
+    "l2_time": 1686789347,
+    "system_config": {
+      "batcherAddr": "0x5050f69a9786f081509234f1a7f4684b5e5b76c9",
+      "overhead": "0x00000000000000000000000000000000000000000000000000000000000000bc",
+      "scalar": "0x00000000000000000000000000000000000000000000000000000000000a6fe0",
+      "gasLimit": 30000000,
+      "baseFeeScalar": null,
+      "blobBaseFeeScalar": null,
+      "eip1559Denominator": null,
+      "eip1559Elasticity": null,
+      "operatorFeeScalar": null,
+      "operatorFeeConstant": null,
+      "minBaseFee": null,
+      "daFootprintGasScalar": null
+    }
+  },
+  "block_time": 2,
+  "max_sequencer_drift": 600,
+  "seq_window_size": 3600,
+  "channel_timeout": 300,
+  "granite_channel_timeout": 50,
+  "l1_chain_id": 1,
+  "l2_chain_id": 8453,
+  "regolith_time": 1686789347,
+  "canyon_time": 1704992401,
+  "delta_time": 1708560000,
+  "ecotone_time": 1710374401,
+  "fjord_time": 1720627201,
+  "granite_time": 1726070401,
+  "holocene_time": 1736445601,
+  "isthmus_time": 1746806401,
+  "jovian_time": 1764691201,
+  "base": {
+    "azul": 1779991200,
+    "beryl": 1782410400,
+    "cobalt": 1790791200,
+    "denim": 1793901600
+  },
+  "batch_inbox_address": "0xff00000000000000000000000000000000008453",
+  "deposit_contract_address": "0x49048044d57e1c92a77f79988d21fa8faf74e97e",
+  "l1_system_config_address": "0x73a79fab69143498ed3712e519a88a918e1f4072",
+  "protocol_versions_address": "0x8062abc286f5e7d9428a0ccb9abd71e50d93b935",
+  "chain_op_config": {
+    "eip1559Elasticity": 6,
+    "eip1559Denominator": 50,
+    "eip1559DenominatorCanyon": 250
+  }
+}
