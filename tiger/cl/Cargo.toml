@@ -18,4 +18,16 @@ workspace = true
 base-protocol = { workspace = true, features = ["std", "serde"] }
 base-consensus-derive.workspace = true
 base-consensus-upgrades.workspace = true
+base-common-genesis = { workspace = true, features = ["std", "serde"] }
+base-common-consensus = { workspace = true, features = ["std", "serde"] }
+base-common-rpc-types = { workspace = true, features = ["std"] }
+base-common-rpc-types-engine = { workspace = true, features = ["std", "serde"] }
+
+alloy-eips = { workspace = true, features = ["std", "serde"] }
+alloy-consensus = { workspace = true, features = ["std", "serde"] }
+alloy-primitives = { workspace = true, features = ["std", "serde"] }
+alloy-rpc-types-eth = { workspace = true, features = ["std", "serde"] }
+alloy-rpc-types-engine = { workspace = true, features = ["std", "serde"] }
+
+serde = { workspace = true, features = ["std", "derive"] }
 serde_json = { workspace = true, features = ["std"] }
