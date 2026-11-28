@@ -419,6 +419,12 @@ impl Discv5 {
         std::mem::take(&mut self.inner.state.lock().unwrap().found)
     }
 
+    /// The node count of the routing table (the sum of its bucket lengths); pending
+    /// replacement entries are excluded.
+    pub fn table_len(&self) -> usize {
+        self.inner.state.lock().unwrap().buckets.iter().map(Vec::len).sum()
+    }
+
     /// The local record in text form.
     pub fn local_enr_text(&self) -> String {
         self.inner.state.lock().unwrap().local_enr.to_text()
@@ -1352,6 +1358,7 @@ mod tests {
         assert_eq!(found[0].record.id, a_record.id);
         assert_eq!(found[0].fork_id, Some(fork_id));
         assert_eq!(found[0].record.addr.port(), 30303);
+        assert!(b.table_len() >= 1);
         a.shutdown();
         b.shutdown();
 
