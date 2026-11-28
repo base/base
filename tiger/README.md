@@ -104,8 +104,9 @@ persistence settings, `newPayload` latency as the consensus node sees it:
 | base-reth | 12.8 ms | 26 ms | 77 ms |
 
 <sub>10-minute windows, 2026-11-26. Changes since then have only reduced tiger's work per block
-on 2,000 replayed mainnet blocks. Writing blocks to disk is faster than base-reth: 44 vs 73 ms per
-block over the same 6,200 blocks (base-reth measured in an earlier run on the same host).</sub>
+on 2,000 replayed mainnet blocks. Writing blocks to disk is 2.3× faster than base-reth: 37.7 vs
+86.4 ms per block over the same 6,200 blocks, measured back to back (base-reth with its default
+pruning; tiger does not prune).</sub>
 
 Where the speed comes from:
 
