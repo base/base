@@ -23,7 +23,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Fcu, Reader, Recording, Shared, StepKind, Timeline, Violation,
+    Fcu, NodeProcs, Reader, Recording, Shared, SmallDisk, StepKind, StoreFault, Timeline,
+    Violation,
     history::{Epoch, proof_root, verify_account_proof},
     recording::{self, copy_dir},
 };
@@ -223,10 +224,7 @@ impl ChaosRun {
         let dir = config.root.join(format!("run-{run}"));
         if dir.exists() {
             // A run that died with its datadir on a tmpfs left the mount behind.
-            let _ = std::process::Command::new("sudo")
-                .args(["-n", "umount", "-l"])
-                .arg(dir.join("tiger"))
-                .status();
+            SmallDisk::unmount(&dir.join("tiger"), true);
             fs::remove_dir_all(&dir)?;
         }
         fs::create_dir_all(&dir)?;
@@ -363,17 +361,7 @@ impl ChaosRun {
         }
         fs::create_dir_all(this.proc.datadir())?;
         if snapshot.is_none() && !base_crash && this.rng.chance(config.real_disk_percent) {
-            let status = std::process::Command::new("sudo")
-                .args(["-n", "mount", "-t", "tmpfs", "-o", "size=256m", "tmpfs"])
-                .arg(this.proc.datadir())
-                .status()?;
-            // SAFETY: getuid has no preconditions.
-            let uid = unsafe { libc::getuid() };
-            let chown = std::process::Command::new("sudo")
-                .args(["-n", "chown", &uid.to_string()])
-                .arg(this.proc.datadir())
-                .status()?;
-            this.real_disk = status.success() && chown.success();
+            this.real_disk = SmallDisk::mount(&this.proc.datadir())?;
             this.event("realDisk", json!(this.real_disk));
         }
         append_log(&this.proc.log_path(), "launch: start\n");
@@ -405,10 +393,7 @@ impl ChaosRun {
             if !this.shared.violations.lock().expect("violations").is_empty() {
                 let _ = copy_dir(&this.proc.datadir(), &dir.join("tiger-kept"));
             }
-            let _ = std::process::Command::new("sudo")
-                .args(["-n", "umount"])
-                .arg(this.proc.datadir())
-                .status();
+            SmallDisk::unmount(&this.proc.datadir(), false);
         }
         if let Some(mut upstream) = this.upstream.take() {
             upstream.stop(true);
@@ -589,15 +574,8 @@ impl ChaosRun {
         let mut killer = None;
         while index < rec.steps.len() {
             if index == kill_at {
-                let datadir = proc.datadir();
                 let delay = Duration::from_millis(self.rng.below(300));
-                killer = Some(thread::spawn(move || {
-                    thread::sleep(delay);
-                    for pid in Self::node_pids(&datadir) {
-                        // SAFETY: kill has no memory-safety preconditions.
-                        unsafe { libc::kill(pid, libc::SIGKILL) };
-                    }
-                }));
+                killer = Some(NodeProcs::kill_after(proc.datadir(), delay, false, || {}));
             }
             let step = &rec.steps[index];
             let Ok(reply) = base.engine(&step.method, &step.params) else { break };
@@ -677,27 +655,10 @@ impl ChaosRun {
     /// ballast file, leaving at most a megabyte free, for 1 to 40 steps: every write path meets a
     /// real `ENOSPC`, the `RocksDB` WAL and the libmdbx file growth included.
     fn fill_disk(&mut self) -> eyre::Result<()> {
-        let datadir = self.proc.datadir();
-        let output = std::process::Command::new("df")
-            .args(["--output=avail", "-B1"])
-            .arg(&datadir)
-            .output()?;
-        let avail: u64 = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .nth(1)
-            .and_then(|l| l.trim().parse().ok())
-            .unwrap_or(0);
         let leave = *self.rng.pick(&[0u64, 4096, 65536, 1 << 20]);
         let steps = self.rng.range(1, 40) as usize;
-        let ballast = datadir.join("ballast");
-        let status = std::process::Command::new("fallocate")
-            .args(["-l", &avail.saturating_sub(leave).max(4096).to_string()])
-            .arg(&ballast)
-            .status()?;
-        self.event(
-            "fillDisk",
-            json!({ "avail": avail, "leave": leave, "steps": steps, "ok": status.success() }),
-        );
+        let (avail, ok) = SmallDisk::fill(&self.proc.datadir(), leave)?;
+        self.event("fillDisk", json!({ "avail": avail, "leave": leave, "steps": steps, "ok": ok }));
         FAULT_WINDOW.store(true, Ordering::SeqCst);
         self.ballast_until = Some(self.shared.progress.load(Ordering::SeqCst) + steps);
         Ok(())
@@ -706,7 +667,7 @@ impl ChaosRun {
     /// Removes the ballast; the window for disk errors closes after the first step tiger takes
     /// `FREED_SETTLE` later.
     fn release_disk(&mut self) {
-        let _ = fs::remove_file(self.proc.datadir().join("ballast"));
+        SmallDisk::release(&self.proc.datadir());
         self.ballast_until = None;
         self.disk_freed_at = Some(Instant::now());
         self.event("releaseDisk", json!(null));
@@ -772,24 +733,6 @@ impl ChaosRun {
     }
 
     /// The node's processes, found by their datadir argument.
-    fn node_pids(datadir: &Path) -> Vec<i32> {
-        let needle = datadir.to_string_lossy().into_owned();
-        let me = std::process::id() as i32;
-        let mut pids = Vec::new();
-        for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
-            let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else { continue };
-            if pid == me {
-                continue;
-            }
-            let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else { continue };
-            let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
-            if args.contains(&needle.as_bytes()) && args.contains(&b"node".as_slice()) {
-                pids.push(pid);
-            }
-        }
-        pids
-    }
-
     /// Kills node processes left on this campaign's ports (by a harness that exited without
     /// stopping them, or another campaign on the same offset): a stale node would answer for
     /// the run's tiger.
@@ -837,35 +780,15 @@ impl ChaosRun {
         if let Some(killer) = self.killer.take() {
             let _ = killer.join();
         }
-        let datadir = self.proc.datadir();
         let expected = Arc::clone(&self.expected_death);
-        if term {
-            for pid in Self::node_pids(&datadir) {
-                // SAFETY: kill has no memory-safety preconditions.
-                unsafe { libc::kill(pid, libc::SIGTERM) };
-            }
-        }
-        self.killer = Some(thread::spawn(move || {
-            thread::sleep(delay);
+        self.killer = Some(NodeProcs::kill_after(self.proc.datadir(), delay, term, move || {
             expected.store(true, Ordering::SeqCst);
-            for pid in Self::node_pids(&datadir) {
-                // SAFETY: as above.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
-            }
         }));
     }
 
     /// Restarts tiger cleanly with a store fault armed for the new process.
     fn arm_fault(&mut self) -> eyre::Result<()> {
-        let mode = self.rng.pick(&self.config.fault_modes).clone();
-        let limit = *self.rng.pick(&[40u64, 300, 2_000, 8_000]);
-        let writes = self.rng.range(1, limit);
-        let seed = self.rng.next_u64() % 1_000_000;
-        let mut spec = format!("seed={seed},crash_after_writes={writes},mode={mode}");
-        if mode == "enospc" || mode == "eio" {
-            let count = *self.rng.pick(&[1u64, 1, 2, 6, 30]);
-            spec.push_str(&format!(",fail_writes={count}"));
-        }
+        let spec = StoreFault::random(&mut self.rng, &self.config.fault_modes);
         self.event("fault", json!(spec));
         self.close();
         self.proc.stop(false);
@@ -881,16 +804,12 @@ impl ChaosRun {
                 json!(self.log_tail()),
             );
         }
+        // A full real disk keeps the window open whatever the fault.
+        FAULT_WINDOW.store(
+            StoreFault::fails_without_crash(&spec) || self.ballast_until.is_some(),
+            Ordering::SeqCst,
+        );
         self.proc.fault = Some(spec);
-        FAULT_WINDOW
-            // A full real disk keeps the window open whatever the fault.
-            .store(
-                mode == "enospc"
-                    || mode == "eio"
-                    || mode == "fsync_eio"
-                    || self.ballast_until.is_some(),
-                Ordering::SeqCst,
-            );
         self.recover(clean)
     }
 
