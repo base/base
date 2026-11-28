@@ -38,6 +38,8 @@ pub struct Config {
     pub finalized_poll_interval: Duration,
     /// `--safedb.path`; the safe-head database is off without it, as in base-consensus.
     pub safedb_path: Option<PathBuf>,
+    /// `--p2p.unsafe.block.signer`: the signer when L1 and the built-in config have none.
+    pub unsafe_block_signer: Option<alloy_primitives::Address>,
     /// The arguments this parser does not own (RPC and p2p flags), for their own parsers.
     pub rest: Vec<String>,
 }
@@ -73,6 +75,7 @@ impl Config {
             (&["--l1.verifier-confs"], "confs"),
             (&["--l1.finalized-poll-interval-ms"], "finalized-poll"),
             (&["--safedb.path"], "safedb"),
+            (&["--p2p.unsafe.block.signer"], "signer"),
         ];
         let mut i = 0;
         while i < args.len() {
@@ -150,6 +153,9 @@ impl Config {
             verifier_confs: parse_u64("confs", "BASE_NODE_VERIFIER_L1_CONFS")?.unwrap_or(0),
             finalized_poll_interval,
             safedb_path: env("safedb", "BASE_NODE_SAFEDB_PATH").map(PathBuf::from),
+            unsafe_block_signer: env("signer", "BASE_NODE_P2P_UNSAFE_BLOCK_SIGNER")
+                .map(|v| v.parse().map_err(|e| format!("--p2p.unsafe.block.signer: {e}")))
+                .transpose()?,
             rest,
         })
     }
