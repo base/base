@@ -25,6 +25,7 @@ mod forward;
 mod http;
 mod jsonrpc;
 mod methods;
+mod opp2p;
 mod p2p;
 
 /// A running RPC server.

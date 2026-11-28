@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use super::{
     forward::Forwarder,
     jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND, Params, RpcError, Service},
+    opp2p,
     p2p::{IpNetParam, Multiaddr, PeerId},
 };
 use crate::{Engine, Gossip, Heads, SafeDb, l2};
@@ -92,7 +93,7 @@ impl std::fmt::Debug for Methods {
 }
 
 /// Decodes one param named `name` (positional or named), as jsonrpsee's generated code does.
-fn one<'a, T: Deserialize<'a>>(params: Params<'a>, name: &'static str) -> Result<T, RpcError> {
+pub(super) fn one<'a, T: Deserialize<'a>>(params: Params<'a>, name: &'static str) -> Result<T, RpcError> {
     if !params.is_object() {
         return params.sequence().next();
     }
@@ -130,7 +131,7 @@ params_object!(PayloadParams, payload, "payload", "payload");
 params_object!(UnsafeHeadParams, unsafe_head, "unsafe_head", "unsafeHead");
 params_object!(ModeParams, mode, "mode", "mode");
 
-fn to_json<T: Serialize>(value: &T) -> Result<String, RpcError> {
+pub(super) fn to_json<T: Serialize>(value: &T) -> Result<String, RpcError> {
     serde_json::to_string(value).map_err(|_| RpcError::code(INTERNAL_ERROR))
 }
 
@@ -149,6 +150,12 @@ impl Service for Methods {
 impl Methods {
     /// Answers `method`, or `None` when this server does not register it.
     fn serve(&self, method: &str, params: Params<'_>) -> Option<Result<String, RpcError>> {
+        if method.starts_with("opp2p_") {
+            let gossip = self.gossip.as_ref().and_then(Weak::upgrade);
+            if let Some(libp2p) = gossip.as_ref().and_then(|gossip| gossip.libp2p.as_ref()) {
+                return opp2p::serve(libp2p, method, params);
+            }
+        }
         let internal = || Err(RpcError::code(INTERNAL_ERROR));
         Some(match method {
             "healthz" => to_json(&Healthz { version: env!("CARGO_PKG_VERSION") }),
@@ -162,7 +169,7 @@ impl Methods {
                 one::<BlockNumberOrTag>(params, "block_number").and_then(|block| self.safe_head_at_l1_block(block))
             }
 
-            // The p2p methods as base-consensus answers them over tp2p, whose network actor
+            // Without libp2p, the p2p methods as base-consensus answers them over tp2p, whose network actor
             // drops p2p RPC requests: a query fails when its reply channel closes, a command
             // that needs no reply succeeds.
             "opp2p_self" | "opp2p_peerCount" | "opp2p_peerStats" | "opp2p_discoveryTable"
@@ -180,7 +187,7 @@ impl Methods {
             }
             "opp2p_connectPeer" => one::<String>(params, "peer").and_then(|peer| match Multiaddr::parse(&peer) {
                 None => Err(RpcError::new(INVALID_PARAMS, "Invalid multiaddr")),
-                Some(address) if !address.has_peer_id => {
+                Some(address) if address.peer_id.is_none() => {
                     Err(RpcError::new(INVALID_PARAMS, "Impossible to extract peer ID from multiaddr"))
                 }
                 // The connect request is sent; the connected-peers query that follows fails.
