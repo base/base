@@ -5,13 +5,13 @@
 <h1 align="center">tiger</h1>
 
 <p align="center">
-  <b>A small, fast, relentlessly fuzzed Base execution client, written in Rust.</b><br>
-  No reth. No revm. It reads and writes base-reth's datadir byte for byte.
+  <b>A small, fast, relentlessly fuzzed Base node, written in Rust.</b><br>
+  Execution and consensus in one binary. No reth. No revm. It reads and writes base-reth's datadir byte for byte.
 </p>
 
 <p align="center">
-  <img alt="26k lines of Rust" src="https://img.shields.io/badge/code-26k%20lines-0052FF">
-  <img alt="257 crates" src="https://img.shields.io/badge/dependencies-257%20crates-0052FF">
+  <img alt="43k lines of Rust" src="https://img.shields.io/badge/code-43k%20lines%20(EL%2031k%20%C2%B7%20CL%2012k)-0052FF">
+  <img alt="281 crates" src="https://img.shields.io/badge/dependencies-281%20crates-0052FF">
   <img alt="0 reth crates" src="https://img.shields.io/badge/reth%20crates-0-0A0B0D">
   <img alt="60M+ fuzzed RPC requests" src="https://img.shields.io/badge/fuzzed-60M%2B%20RPC%20requests-2ea44f">
   <img alt="0 open divergences" src="https://img.shields.io/badge/open%20divergences-0-2ea44f">
@@ -25,51 +25,68 @@
 
 ---
 
-Tiger validates and imports Base blocks driven by the Base consensus node over the Engine API,
-keeps its state in base-reth's on-disk format, and serves the JSON-RPC methods Base nodes use.
-Its contract is simple: **for everything Base uses, behave exactly like base-reth.**
-[SCOPE.md](SCOPE.md) lists what is in, what is out, and the few accepted differences.
+Tiger is a complete Base node. Its execution layer (EL) validates and imports Base blocks, keeps
+state in base-reth's on-disk format and serves the JSON-RPC methods Base nodes use. Its embedded
+consensus layer (CL, `tiger node --cl`) follows unsafe blocks over the Base libp2p gossip network,
+derives the safe chain from L1 and drives the EL in-process, with no Engine API hop. The EL also
+runs on its own behind `base-consensus`, exactly where base-reth goes.
+
+Its contract is simple: **for everything Base uses, behave exactly like base-reth and
+base-consensus.** [SCOPE.md](SCOPE.md) lists what is in, what is out, and the few accepted
+differences; [cl/README.md](cl/README.md) covers the consensus layer.
 
 ## Why tiger
 
-Base's production execution client, base-reth, sits on about 300,000 lines of first-party Rust
-(base and reth crates) and about 770 crates. Tiger asks how small a Base execution client can be
-when it carries only what Base actually runs, and then proves that the small version gives the
-same answers and is at least as fast.
+A Base node today is base-reth plus base-consensus: about 330,000 lines of first-party Rust (base
+and reth crates) and about 930 crates. Tiger asks how small a Base node can be when it carries
+only what Base actually runs, and then proves that the small version gives the same answers and
+is at least as fast.
 
 ### 1. Less code
 
-|  | tiger | base-reth |
+|  | tiger | base (base-reth + base-consensus) |
 | --- | --- | --- |
-| Rust, own code | **26.4k lines** | 296.8k lines (reth 207.3k + base 89.5k) |
-| base/base crates it reuses | up to 14.1k lines | (included above) |
-| Crates in the build | **257** | 766 |
-| reth or revm crates | **0** | — |
+| Rust, own code | **43.4k lines** | 329.3k lines (reth 196.7k + base 132.6k) |
+| … execution layer | **28.0k** (+3.1k tp2p) | base-reth: 286.0k |
+| … consensus layer | **12.3k** (libp2p subset 5.3k) | base-consensus: 172.7k |
+| base/base crates it reuses | 23.4k lines (8.8k of them the derivation spec) | (included above) |
+| Crates in the build | **281** | 931 |
+| reth or revm crates | **0** | 98 reth crates |
 
 <sub>Lines: non-blank, non-comment Rust in `src/`, without tests, test helpers, examples, bench
-tools and generated bindings, counted the same way for both (`base-reth-node`'s first-party
-closure). The fuzz adapter (1.1k lines) builds only with the `diff-adapter` feature and is not
-counted. Crates: `cargo tree -e normal,build`.</sub>
+tools and generated bindings, counted the same way for both, over each binary's default-feature
+build closure (`cargo tree -e normal`; tiger at 1ededa716). The EL and CL columns overlap on the
+base side, because base-reth and base-consensus share crates. Fuzz adapters and edge coverage
+(1.6k lines) build only with their features and are not counted. Crates: `cargo tree -e
+normal,build`.</sub>
 
 How it stays small:
 
-- **Only what Base runs.** No mempool, no snap sync, no blob transactions, no generic chain
-  abstractions. One execution path and one storage layout.
-- **Reuse the specification.** Execution runs on [evm2](https://github.com/alloy-rs/evm2), and Base
-  types, fees, fork rules and transitions come straight from the shared `base-common-*` crates.
-- **Copy, then simplify.** Where tiger must match reth's bytes (MDBX, static files, codecs), it
-  copies the format and rewrites the code around it. Every copied file is listed in
-  [Code copied from other projects](#code-copied-from-other-projects).
+- **Only what Base runs.** No mempool, no snap sync, no blob transactions, no generic chain or
+  network abstractions. One execution path, one storage layout, one consensus driver.
+- **Reuse the specification.** Execution runs on [evm2](https://github.com/alloy-rs/evm2); Base
+  types, fees, fork rules and transitions come from the shared `base-common-*` crates, and the
+  derivation rules (frames, channels, batches, pipeline stages) from `base-protocol` and
+  `base-consensus-derive`, unchanged.
+- **Copy, then simplify.** Where tiger must match bytes (MDBX, static files, codecs, libp2p wire
+  formats, jsonrpsee envelopes), it copies the format and rewrites the code around it. Every
+  copied file is listed in [Code copied from other projects](#code-copied-from-other-projects).
+- **No async runtime.** The CL polls the derivation pipeline to completion on its own threads,
+  and the libp2p stack (noise, yamux, gossipsub v1.2, discv5) is a sans-IO subset of what Base
+  uses, 5.3k lines in place of rust-libp2p and tokio.
 - **Cut ruthlessly, measure every cut.** The native precompiles went from 15.6k to 5.1k lines and
   the trie from 5.2k to 3.3k, each step checked against base-reth by the fuzzer and benchmarked on
   mainnet blocks.
 
 ### 2. Proven by differential fuzzing
 
-A small client is only useful if it is right. The differential fuzz harness
-(`etc/tools/diff-*`) runs base-reth as the reference and tiger next to it, feeds both the same
-inputs, and flags any difference in state roots, receipts, return data, logs, headers or RPC
-answers.
+A small client is only useful if it is right. The differential fuzz harnesses (`etc/tools/diff-*`)
+run base-reth and base-consensus as the reference with tiger next to them, feed both the same
+inputs, and flag any difference in state roots, receipts, return data, logs, headers, derived
+blocks, safe heads or RPC answers. Campaigns weight the current forks: about 88% of cases run on
+Denim and Everest.
+
+**Execution layer**
 
 | Campaign | What it does | Volume so far |
 | --- | --- | --- |
@@ -83,30 +100,62 @@ answers.
 | RPC | Three live nodes answering the same requests | 60M+ requests |
 | Mainnet replay | Real blocks from every era, Regolith to Denim | 8,252 blocks, identical results |
 
-On top of that, a Jepsen-style chaos harness (`etc/tools/tiger-chaos`) kills and corrupts tiger
-mid-write while concurrent readers check that every read is consistent with a forkchoice that
-could have been current. After every run base-reth opens tiger's datadir and must agree. Over
-4.6M checked reads and hundreds of crash handoffs.
+**Consensus layer**
 
-Every divergence the harness found in tiger (20+ so far) was fixed at its root, usually with a
-regression test, and none are open. The only accepted differences are listed in
-[SCOPE.md](SCOPE.md); each needs an RPC state override, differs only in an error message's
-wording, or needs a genesis Base mainnet doesn't have.
+| Campaign | What it does | Volume so far |
+| --- | --- | --- |
+| Derivation | Simulated L1 with lost, reordered, late and garbage frames, bad batches, every system config update, L1 reorgs and restarts; every derived attribute and head compared | 660 cases, 200k+ safe blocks, 1,020 resets |
+| Derivation, mainnet | Random recent 300-block windows of real Base mainnet, derived from real L1 and blobs | every block identical, 0 resets |
+| Node RPC | Every `optimism_*`, `opp2p_*` and `admin_*` method on live devnet nodes, compared to the byte | 14k+ cases |
+| Gossip | Block validation verdicts and message ids against base-consensus; ENR admission; peer scoring against rust-libp2p | 50k cases, 10k ENRs, 715k score events |
+| Crash | `kill -9` mid-derivation and disk faults; safe-head database and EL heads checked after every reopen | running, 0 divergences |
+
+On top of that, a Jepsen-style chaos harness (`etc/tools/tiger-chaos`) kills and corrupts tiger
+mid-write, including inside MDBX's parallel commit, while concurrent readers check that every read
+is consistent with a forkchoice that could have been current. After every run base-reth opens
+tiger's datadir and must agree. Over 39M checked reads and 1,000+ crash reopens, each landing
+exactly on the last committed block.
+
+Every divergence the harnesses found in tiger was fixed at its root, usually with a regression
+test, and none are open. The only accepted differences are listed in [SCOPE.md](SCOPE.md); each
+needs an RPC state override, differs only in an error message's wording, or needs a genesis Base
+mainnet doesn't have.
+
+On Base mainnet, `tiger node --cl` matched base-consensus's safe and finalized hashes in every
+sample (30/30 and 35/35), and its `optimism_outputAtBlock` matched an output root recomputed from
+base-reth.
 
 ### 3. Fast
 
-Following the Base mainnet tip on the same host as base-reth (eagle), with base-reth's
-persistence settings, `newPayload` latency as the consensus node sees it:
+Following the Base mainnet tip on the same host as base-reth (eagle), `newPayload` latency as the
+consensus node sees it:
 
 | | p50 | p90 | p99 |
 | --- | --- | --- | --- |
 | **tiger** | **11.7 ms** | **26 ms** | **72 ms** |
 | base-reth | 12.8 ms | 26 ms | 77 ms |
 
-<sub>10-minute windows, 2026-11-26. Changes since then have only reduced tiger's work per block
-on 2,000 replayed mainnet blocks. Writing blocks to disk is 2.3× faster than base-reth: 37.7 vs
-86.4 ms per block over the same 6,200 blocks, measured back to back (base-reth with its default
-pruning; tiger does not prune).</sub>
+<sub>10-minute windows, 2026-11-26. Changes since then have only reduced tiger's work per
+block.</sub>
+
+Replaying the same 6,200 mainnet blocks back to back on eagle:
+
+| | Write to disk, per block | `newPayload` p50 / p99 | `forkchoiceUpdated` p99 |
+| --- | --- | --- | --- |
+| **tiger** | **37.7 ms** | **8.7–9.0 / 84–115 ms** | **2.8–3.1 ms** |
+| base-reth | 86.4 ms | 16.9 / 258.9 ms | 5.7 ms |
+
+<sub>base-reth runs with its default pruning; tiger does not prune.</sub>
+
+The consensus layer:
+
+| | tiger | base-consensus |
+| --- | --- | --- |
+| Derivation, 2,000 mainnet blocks | **76 µs/block** (24×) | 1,794 µs/block |
+| Same setup, like for like (no read-ahead, L2 over HTTP) | 1,827 µs/block | 1,794 µs/block |
+| Reset to first attributes | **4.6 s** | 9.7 s |
+| L1 header to validated blobs, per batcher block | **~800 ms** | ~1,420 ms |
+| Gossip block to import, same devnet mesh | **0.6 ms earlier** (median) | — |
 
 Where the speed comes from:
 
@@ -115,8 +164,10 @@ Where the speed comes from:
 - **Prewarming and run-ahead.** Transactions execute speculatively ahead of the serial block, and
   a run-ahead reads a slow transaction's cold storage slots concurrently, one dependency level per
   pass.
-- **Persistence off the import path**, batched like base-reth's engine tree, so disk writes never
-  hold up the next block.
+- **Persistence off the import path**, batched like base-reth's engine tree, with MDBX's commit
+  pages written from several threads, so disk writes never hold up the next block.
+- **An in-process CL.** Engine calls are function calls, L1 blocks, receipts and blobs are read
+  ahead in batches, and KZG checks run in parallel.
 - **Measured, not guessed.** `tiger bench` replays real mainnet blocks through the validation path
   and reports per-phase percentiles; every hot-path change lands with an instruction-count A/B.
 
@@ -130,7 +181,14 @@ cargo build --release
 cargo test
 ```
 
-Run it behind `base-consensus`, exactly where base-reth would go:
+Run a complete Base node in one process (CL flags use base-consensus's names):
+
+```sh
+./target/release/tiger node --chain base --datadir /data/base --http \
+  --cl --l1 <l1-rpc> --l1.beacon <l1-beacon>
+```
+
+Or run the EL behind `base-consensus`, exactly where base-reth would go:
 
 ```sh
 # Execution layer: a base-reth datadir or snapshot works as is.
@@ -146,18 +204,19 @@ base-consensus node --chain 8453 \
 Other ways to start:
 
 - **From nothing (stateless):** `--stateless.upstream <rpc> --stateless.start finalized` starts at
-  a recent block with no state and fills it in from an upstream's proofs and witnesses.
+  a recent block with no state and fills it in from an upstream's proofs and witnesses, or from
+  tiger peers over tp2p.
 - **From base-reth, and back:** tiger opens a base-reth datadir, and base-reth opens tiger's.
 - **EL sync from peers** over devp2p (discv5, RLPx, eth/69), as base-reth does.
 
-Running `tiger` with no arguments prints every flag. They use base-reth's names, such as
-`--engine.persistence-threshold`.
+Running `tiger` with no arguments prints every flag. They use base-reth's and base-consensus's
+names, such as `--engine.persistence-threshold` and `--p2p.no-discovery`.
 
 Building: RocksDB's C++ is most of a clean build (about 700 CPU-seconds); incremental builds take
 about 2 s. For repeated clean builds set `RUSTC_WRAPPER=sccache`, which also caches the C and C++,
-and a clean dev build drops from about 80 s to 17 s on 16 cores. The fuzz harness drives tiger
-through `tiger diff-adapter`, built with
-`cargo build --release -p base-tiger --features diff-adapter`.
+and a clean dev build drops from about 80 s to 17 s on 16 cores. The fuzz harnesses drive tiger
+through `tiger diff-adapter` and `tiger cl-diff-adapter`, built with
+`cargo build --release -p base-tiger --features diff-adapter,cl-diff-adapter`.
 
 ## What tiger does
 
@@ -165,15 +224,19 @@ through `tiger diff-adapter`, built with
   transactions, the native precompiles, and each upgrade's transitions.
 - **Engine API validation and import:** `newPayload`, `forkchoiceUpdated`, payload building from
   the consensus node's attributes, side blocks and reorgs.
+- **An embedded consensus layer:** base-consensus's engine driver, derivation from L1 calldata and
+  blobs, finality, unsafe block gossip over libp2p, the safe-head database, the node RPC
+  (`optimism_*`, `opp2p_*`, `admin_*`), and the L1 upgrade schedule at startup.
 - **base-reth's datadir format:** MDBX, static files and RocksDB, byte-identical, with crash
   recovery in the same order base-reth uses.
 - **JSON-RPC:** the `eth_*`, `debug_*` and `trace_*` methods Base nodes serve, including proofs,
   tracing, state overrides and sequencer forwarding, matching base-reth's responses.
 - **Fault injection:** `TIGER_FAULT` crashes, tears writes, fails fsyncs or fills the disk at
   chosen writes, so the harnesses can test recovery.
-- **Experimental `tp2p` (feature `tp2p`, off by default):** a compact p2p protocol that can
-  replace both the EL and CL p2p networks, including witness serving so stateless nodes sync from
-  peers instead of an RPC.
+- **Experimental `tp2p`:** a compact p2p protocol that can replace both the EL and CL p2p
+  networks, bridged to libp2p for the CL, with witness serving so stateless nodes sync from peers
+  instead of an RPC. On a loaded devnet hour, a stateless node fed only by tp2p stayed within 3
+  blocks of the sequencer.
 
 ## How tiger is built
 
@@ -186,10 +249,13 @@ Tiger follows [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/
 - **Few dependencies,** each one justified in [Dependencies](#dependencies).
 
 ```
-                 base-consensus
-                       │  Engine API (JWT)
-                       ▼
+        L1 RPC + beacon            Base gossip (libp2p ⇄ tp2p)
+               │                              │
+               ▼                              ▼
  ┌───────────────────────────────────────────────────────────┐
+ │ cl      derivation · engine driver · safe-head DB · RPC   │
+ │            │ in-process Engine calls                      │
+ │            ▼                    (or base-consensus, JWT)  │
  │ node    Engine API · JSON-RPC · chain · persistence       │
  │   ├─ evm     Base execution on evm2, native precompiles   │
  │   ├─ trie    state roots, proofs, state database          │
