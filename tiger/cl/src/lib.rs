@@ -58,6 +58,12 @@ pub use adapter::Adapter;
 mod driver;
 pub use driver::{Driver, Event, Heads};
 
+mod upgrade_signal;
+pub use upgrade_signal::{
+    HALT_LEAD_POLL_INTERVALS, MAX_SCHEDULE_LENGTH, ReadError, STARTUP_RETRY_INTERVAL, UpgradeSchedule, UpgradeSignal,
+    UpgradeSignalArgs, UpgradeSignalMode, UpgradeSignalTag, decode_schedule, node_protocol_version, version_cmp,
+};
+
 mod config;
 pub use config::{Config, HEAD_POLL_INTERVAL, L1_1, L1_11155111, ROLLUP_8453, ROLLUP_84532, default_finalized_poll_interval};
 

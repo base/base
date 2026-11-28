@@ -5,6 +5,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use base_common_genesis::RollupConfig;
 
+use crate::{UpgradeSchedule, UpgradeSignalArgs, UpgradeSignalMode, UpgradeSignalTag};
+
 /// Base mainnet's rollup config, as base-consensus's built-in chain config serializes it.
 pub const ROLLUP_8453: &str = include_str!("../res/rollup-8453.json");
 /// Base Sepolia's rollup config.
@@ -40,6 +42,8 @@ pub struct Config {
     pub safedb_path: Option<PathBuf>,
     /// `--p2p.unsafe.block.signer`: the signer when L1 and the built-in config have none.
     pub unsafe_block_signer: Option<alloy_primitives::Address>,
+    /// The `--upgrade-signal.*` flags.
+    pub upgrade_signal: UpgradeSignalArgs,
     /// The arguments this parser does not own (RPC and p2p flags), for their own parsers.
     pub rest: Vec<String>,
 }
@@ -79,6 +83,7 @@ impl Config {
             (&["--upgrade-signal.contract"], "upgrade-contract"),
             (&["--upgrade-signal.mode"], "upgrade-mode"),
             (&["--upgrade-signal.l1-block-tag"], "upgrade-tag"),
+            (&["--upgrade-signal.l1-rpc"], "upgrade-l1-rpc"),
         ];
         let mut i = 0;
         while i < args.len() {
@@ -114,20 +119,24 @@ impl Config {
             env(key, var).map(|v| v.parse::<u64>().map_err(|e| format!("{key}: {e}"))).transpose()
         };
 
-        // The L1 upgrade signal: tiger runs the built-in upgrade schedule, which is what
-        // base-consensus's default metrics-only mode leaves in force. The applying modes would
-        // change activation times from L1, which tiger does not implement, so they refuse to start.
+        // The L1 upgrade signal. metrics-only leaves the built-in schedule in force; startup-apply
+        // reads the L1 schedule once before startup (`Config::read_startup_upgrade_schedule`);
+        // runtime-admin, which re-applies it live, is not implemented and refuses to start.
+        let mut upgrade_signal = UpgradeSignalArgs::default();
         if let Some(contract) = env("upgrade-contract", "BASE_NODE_UPGRADE_SIGNAL_CONTRACT") {
-            contract
-                .parse::<alloy_primitives::Address>()
-                .map_err(|e| format!("--upgrade-signal.contract: {e}"))?;
+            upgrade_signal.contract = Some(
+                contract
+                    .parse::<alloy_primitives::Address>()
+                    .map_err(|e| format!("--upgrade-signal.contract: {e}"))?,
+            );
         }
-        match env("upgrade-mode", "BASE_NODE_UPGRADE_SIGNAL_MODE").as_deref() {
-            None | Some("metrics-only") => {}
-            Some(mode @ ("startup-apply" | "runtime-admin")) => {
+        upgrade_signal.mode = match env("upgrade-mode", "BASE_NODE_UPGRADE_SIGNAL_MODE").as_deref() {
+            None | Some("metrics-only") => UpgradeSignalMode::MetricsOnly,
+            Some("startup-apply") => UpgradeSignalMode::StartupApply,
+            Some(mode @ "runtime-admin") => {
                 return Err(format!(
-                    "--upgrade-signal.mode {mode} is not supported: tiger only runs the built-in \
-                     upgrade schedule (metrics-only); remove the flag or set it to metrics-only"
+                    "--upgrade-signal.mode {mode} is not supported: tiger applies the L1 upgrade schedule only \
+                     at startup (startup-apply) or runs the built-in schedule (metrics-only)"
                 ));
             }
             Some(mode) => {
@@ -136,15 +145,17 @@ impl Config {
                      startup-apply, runtime-admin]"
                 ));
             }
-        }
-        match env("upgrade-tag", "BASE_NODE_UPGRADE_SIGNAL_L1_BLOCK_TAG").as_deref() {
-            None | Some("finalized" | "safe" | "latest") => {}
+        };
+        upgrade_signal.tag = match env("upgrade-tag", "BASE_NODE_UPGRADE_SIGNAL_L1_BLOCK_TAG").as_deref() {
+            None | Some("finalized") => UpgradeSignalTag::Finalized,
+            Some("safe") => UpgradeSignalTag::Safe,
+            Some("latest") => UpgradeSignalTag::Latest,
             Some(tag) => {
                 return Err(format!(
                     "--upgrade-signal.l1-block-tag: invalid value '{tag}' [possible values: finalized, safe, latest]"
                 ));
             }
-        }
+        };
 
         let chain = parse_u64("chain", "BASE_NODE_NETWORK")?.unwrap_or(8453);
         let rollup: RollupConfig = match env("l2-config", "BASE_NODE_ROLLUP_CONFIG") {
@@ -171,6 +182,8 @@ impl Config {
                 serde_json::from_str(json).expect("built-in L1 config parses")
             }
         };
+        upgrade_signal.apply_chain_default(rollup.l2_chain_id.id());
+        upgrade_signal.l1_rpc = env("upgrade-l1-rpc", "BASE_NODE_UPGRADE_SIGNAL_L1_RPC");
         let l1_rpc = env("l1", "BASE_NODE_L1_ETH_RPC").ok_or("--l1-eth-rpc is required")?;
         let l1_beacon = env("beacon", "BASE_NODE_L1_BEACON").ok_or("--l1-beacon is required")?;
         let finalized_poll_interval = parse_u64("finalized-poll", "BASE_NODE_FINALIZED_POLL_INTERVAL_MS")?
@@ -191,8 +204,31 @@ impl Config {
             unsafe_block_signer: env("signer", "BASE_NODE_P2P_UNSAFE_BLOCK_SIGNER")
                 .map(|v| v.parse().map_err(|e| format!("--p2p.unsafe.block.signer: {e}")))
                 .transpose()?,
+            upgrade_signal,
             rest,
         })
+    }
+
+    /// With `--upgrade-signal.mode startup-apply`, reads the L1 upgrade schedule (retrying until
+    /// L1 answers with a non-empty schedule) and checks it; none in other modes. The caller
+    /// applies it with [`Self::apply_upgrade_schedule`] and to the EL before either starts.
+    pub fn read_startup_upgrade_schedule(&self) -> Result<Option<UpgradeSchedule>, String> {
+        if self.upgrade_signal.mode != UpgradeSignalMode::StartupApply {
+            return Ok(None);
+        }
+        let Some(contract) = self.upgrade_signal.contract else { return Ok(None) };
+        let l1_rpc = self.upgrade_signal.l1_rpc.as_deref().unwrap_or(&self.l1_rpc);
+        let l1 = crate::L1Client::new(l1_rpc, &self.l1_beacon)?;
+        UpgradeSchedule::read_startup(&l1, contract, self.upgrade_signal.tag).map(Some)
+    }
+
+    /// Applies an upgrade schedule to the rollup config.
+    pub fn apply_upgrade_schedule(&mut self, schedule: &UpgradeSchedule) {
+        let (applied, cleared, ignored) = schedule.apply_to_rollup(Arc::make_mut(&mut self.rollup));
+        eprintln!(
+            "tiger-cl: upgrade signal: rollup config applied={applied} cleared={cleared} ignored={ignored} l1_block={}",
+            schedule.l1_block_number
+        );
     }
 }
 
@@ -225,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_signal_applying_modes_refuse_to_start() {
+    fn upgrade_signal_modes() {
         let args = |extra: &[&str]| -> Vec<String> {
             ["--l1", "http://l1", "--l1-beacon", "http://beacon"]
                 .iter()
@@ -242,10 +278,13 @@ mod tests {
         ]))
         .unwrap();
         assert!(config.rest.is_empty());
-        for mode in ["startup-apply", "runtime-admin"] {
-            let error = Config::parse(&args(&["--upgrade-signal.mode", mode])).unwrap_err();
-            assert!(error.contains("not supported"), "{error}");
-        }
+        assert_eq!(config.upgrade_signal.tag, UpgradeSignalTag::Safe);
+        // The mainnet contract is the default; startup-apply is accepted, runtime-admin is not.
+        let config = Config::parse(&args(&["--upgrade-signal.mode", "startup-apply"])).unwrap();
+        assert_eq!(config.upgrade_signal.mode, UpgradeSignalMode::StartupApply);
+        assert!(config.upgrade_signal.contract.is_some());
+        let error = Config::parse(&args(&["--upgrade-signal.mode", "runtime-admin"])).unwrap_err();
+        assert!(error.contains("not supported"), "{error}");
         assert!(Config::parse(&args(&["--upgrade-signal.mode=apply"])).is_err());
     }
 }
