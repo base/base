@@ -56,6 +56,9 @@ pub struct SafeDb {
     file: File,
     len: u64,
     entries: BTreeMap<u64, SafeHeadEntry>,
+    /// The last reset applied, until an update records anything else. The rule is not idempotent
+    /// (the re-anchored head is itself a cut point), so repeating the same reset is skipped.
+    last_reset: Option<(u64, SafeHeadEntry)>,
     faults: FileFaults,
 }
 
@@ -74,7 +77,7 @@ impl SafeDb {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let mut db =
-            Self { path: path.to_path_buf(), file, len: 0, entries: BTreeMap::new(), faults };
+            Self { path: path.to_path_buf(), file, len: 0, entries: BTreeMap::new(), last_reset: None, faults };
         for record in bytes.chunks_exact(RECORD_LEN) {
             let (body, sum) = record.split_at(BODY_LEN);
             if checksum(body) != sum {
@@ -143,12 +146,19 @@ impl SafeDb {
         };
         self.append(UPDATE, l1_block.number, entry)?;
         self.entries.insert(l1_block.number, entry);
+        // Recording the reset head at its own origin (the engine's safe head report after the
+        // reset) changes nothing, so the reset still counts as the last one applied.
+        if self.last_reset != Some((l1_block.number, entry)) {
+            self.last_reset = None;
+        }
         Ok(())
     }
 
     /// Drops entries from the first one at or after `safe_head`'s L1 origin whose L2 head is at or
     /// beyond `safe_head`, and records `safe_head` at its origin; a no-op when no entry reaches
-    /// it, and for an unset head (zero hash), so entries below a real reset point always survive.
+    /// it, for an unset head (zero hash), so entries below a real reset point always survive, and
+    /// for the reset last applied with no update since (a restart resets on both the pipeline
+    /// reset and EL sync completion, with the same head).
     pub fn reset(&mut self, safe_head: L2BlockInfo) -> io::Result<()> {
         if safe_head.block_info.hash == B256::ZERO {
             return Ok(());
@@ -159,11 +169,15 @@ impl SafeDb {
             l2_number: safe_head.block_info.number,
         };
         let origin = safe_head.l1_origin.number;
+        if self.last_reset == Some((origin, entry)) {
+            return Ok(());
+        }
         if !self.entries.range(origin..).any(|(_, e)| e.l2_number >= entry.l2_number) {
             return Ok(());
         }
         self.append(RESET, origin, entry)?;
         self.apply_reset(origin, entry);
+        self.last_reset = Some((origin, entry));
         Ok(())
     }
 
@@ -209,6 +223,13 @@ mod tests {
         // everything after go, and the head is recorded at its origin.
         db.reset(l2(18, 2)).unwrap();
         let expect: Vec<(u64, u64)> = vec![(2, 18), (3, 10)];
+        let got: Vec<(u64, u64)> = db.entries().iter().map(|(k, v)| (*k, v.l2_number)).collect();
+        assert_eq!(got, expect);
+        // The engine reports the reset head as the safe head, then EL sync completion resets to
+        // it again: L1 3 survives.
+        db.update(l2(18, 2), BlockInfo { number: 2, hash: B256::with_last_byte(102), ..Default::default() })
+            .unwrap();
+        db.reset(l2(18, 2)).unwrap();
         let got: Vec<(u64, u64)> = db.entries().iter().map(|(k, v)| (*k, v.l2_number)).collect();
         assert_eq!(got, expect);
         // A reset no entry reaches changes nothing, and neither does an unset head.
