@@ -174,6 +174,12 @@ impl Rocks {
         self.db.get_cf(self.cf(table), key)
     }
 
+    /// The values of `keys`, which must be in ascending order, in one batched lookup.
+    pub fn multi_get(&self, table: RocksTable, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>, RocksError> {
+        let values = self.db.batched_multi_get_cf(self.cf(table), keys, true);
+        values.into_iter().map(|value| Ok(value?.map(|value| value.to_vec()))).collect()
+    }
+
     /// The first entry with a key at or after `key`.
     pub fn seek(&self, table: RocksTable, key: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>, RocksError> {
         let mut iter = self.db.raw_iterator_cf(self.cf(table));
@@ -398,21 +404,23 @@ impl History {
         Ok(shards)
     }
 
-    /// Queues appending `blocks` (ascending, all above the stored ones) to `prefix`'s history.
-    pub fn append(rocks: &Rocks, table: RocksTable, prefix: &[u8], blocks: &[u64], batch: &mut RocksBatch) -> Result<(), String> {
-        if blocks.is_empty() {
-            return Ok(());
+    /// Queues appending blocks (ascending, all above the stored ones) to each prefix's history.
+    /// `appends` must be in ascending prefix order: their last shards are read in one batched
+    /// lookup.
+    pub fn append(rocks: &Rocks, table: RocksTable, appends: &[(&[u8], &[u64])], batch: &mut RocksBatch) -> Result<(), String> {
+        let keys: Vec<Vec<u8>> = appends.iter().map(|(prefix, _)| Self::key(prefix, u64::MAX)).collect();
+        let lasts = rocks.multi_get(table, &keys).map_err(|e| e.to_string())?;
+        for ((prefix, blocks), last) in appends.iter().zip(lasts) {
+            let mut list = match last {
+                Some(value) => BlockList::decode(&value)?.0,
+                None => Vec::new(),
+            };
+            if let (Some(last), Some(first)) = (list.last(), blocks.first()) {
+                assert!(first > last, "history append must be ascending");
+            }
+            list.extend_from_slice(blocks);
+            Self::put_shards(table, prefix, &list, batch);
         }
-        let last_key = Self::key(prefix, u64::MAX);
-        let mut list = match rocks.get(table, &last_key).map_err(|e| e.to_string())? {
-            Some(value) => BlockList::decode(&value)?.0,
-            None => Vec::new(),
-        };
-        if let (Some(last), Some(first)) = (list.last(), blocks.first()) {
-            assert!(first > last, "history append must be ascending");
-        }
-        list.extend_from_slice(blocks);
-        Self::put_shards(table, prefix, &list, batch);
         Ok(())
     }
 
@@ -514,7 +522,7 @@ mod tests {
         let all: Vec<u64> = (0..4_500u64).map(|i| i * 2 + 10).collect();
         for chunk in all.chunks(700) {
             let mut batch = RocksBatch::default();
-            History::append(&rocks, table, &prefix, chunk, &mut batch).unwrap();
+            History::append(&rocks, table, &[(&prefix[..], chunk)], &mut batch).unwrap();
             rocks.write(batch).unwrap();
         }
         let shards = History::shards(&rocks, table, &prefix).unwrap();

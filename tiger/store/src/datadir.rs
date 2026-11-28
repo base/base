@@ -384,8 +384,18 @@ impl WriteTxn<'_> {
 
     fn write_rocks(&mut self) -> Result<(), StoreError> {
         let mut batch = RocksBatch::default();
-        for ((table, prefix), blocks) in std::mem::take(&mut self.history) {
-            History::append(&self.datadir.rocks, table, &prefix, &blocks, &mut batch).map_err(StoreError::Corrupt)?;
+        let history = std::mem::take(&mut self.history);
+        // The map is ordered by table, then prefix: one batched append per table.
+        let mut appends: Vec<(&[u8], &[u64])> = Vec::new();
+        let mut entries = history.iter().peekable();
+        while let Some(((table, prefix), blocks)) = entries.next() {
+            if !blocks.is_empty() {
+                appends.push((prefix, blocks));
+            }
+            if entries.peek().is_none_or(|((next, _), _)| next != table) {
+                History::append(&self.datadir.rocks, *table, &appends, &mut batch).map_err(StoreError::Corrupt)?;
+                appends.clear();
+            }
         }
         batch.ops.append(&mut std::mem::take(&mut self.rocks).ops);
         self.datadir.rocks.write(batch)?;
