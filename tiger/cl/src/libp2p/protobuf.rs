@@ -198,11 +198,8 @@ pub(super) fn uvarint(buf: &[u8]) -> Result<Option<(u64, usize)>, ()> {
         if i >= 10 {
             return Err(());
         }
-        let k = (b & 0x7f) as u64;
-        if i == 9 && k > 1 {
-            return Err(());
-        }
-        value |= k << (7 * i);
+        // The tenth byte's bits above 2^64 are dropped, as unsigned-varint 0.8's `u64` does.
+        value |= ((b & 0x7f) as u64) << (7 * i);
         if b & 0x80 == 0 {
             if b == 0 && i > 0 {
                 return Err(());
@@ -233,6 +230,13 @@ mod tests {
         assert_eq!(uvarint(&[0x00]), Ok(Some((0, 1))));
         assert_eq!(uvarint(&[0x80]), Ok(None));
         assert_eq!(uvarint(&[0xac, 0x02]), Ok(Some((300, 2))));
+        // Ten bytes: the last byte's bits past 2^64 are dropped, an eleventh byte overflows.
+        let mut ten = [0x80u8; 10];
+        ten[9] = 0x02;
+        assert_eq!(uvarint(&ten), Ok(Some((0, 10))));
+        ten[9] = 0x03;
+        assert_eq!(uvarint(&ten), Ok(Some((1 << 63, 10))));
+        assert_eq!(uvarint(&[0xff; 11]), Err(()));
         assert_eq!(split_frame(&[3, 1, 2], 10), Ok(None));
         assert_eq!(split_frame(&[3, 1, 2, 3], 2), Err(()));
         assert_eq!(split_frame(&[3, 1, 2, 3, 9], 10), Ok(Some((1, 3))));

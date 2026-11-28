@@ -30,7 +30,10 @@ pub use engine_driver::{
 };
 
 mod libp2p;
-pub use libp2p::{Libp2p, Libp2pArgs, Libp2pConfig, Libp2pMessage, Libp2pPeerId, MessageId, ScoreLevel};
+pub use libp2p::{
+    Identify, Libp2p, Libp2pArgs, Libp2pConfig, Libp2pControl, Libp2pLocal, Libp2pMessage, Libp2pPeer,
+    Libp2pPeerId, Libp2pStatus, MessageId, ScoreLevel,
+};
 
 mod safedb;
 pub use safedb::{FileFaults, RECORD_LEN, SafeDb, SafeHeadEntry};
@@ -54,6 +57,8 @@ mod adapter;
 mod derive_adapter;
 #[cfg(feature = "diff-adapter")]
 pub use adapter::Adapter;
+#[cfg(feature = "diff-adapter")]
+pub use libp2p::Libp2pAdapter;
 
 mod driver;
 pub use driver::{Driver, Event, Heads};

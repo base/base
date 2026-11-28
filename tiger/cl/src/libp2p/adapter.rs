@@ -23,12 +23,11 @@ use std::{
 };
 
 use base_common_genesis::RollupConfig;
-use base_tiger_net::Enr;
 use serde_json::{Value, json};
 
 use super::{
     Libp2pArgs, Libp2pPeerId, ScoreLevel,
-    enr::{dial_target, validate},
+    enr::{dial_target, parse_enr, validate},
     score::{GRAYLIST_THRESHOLD, PeerScore, RejectReason, ScoreParams},
 };
 
@@ -46,6 +45,8 @@ pub struct Libp2pAdapter {
     /// Ban threshold and duration (`--p2p.ban.*`) when bans are on.
     ban: Option<(f64, Duration)>,
     banned: HashMap<Libp2pPeerId, Instant>,
+    /// Each peer's connection IPs, removed again on `disconnect` as the router does.
+    ips: HashMap<Libp2pPeerId, Vec<IpAddr>>,
     /// The virtual clock, advanced only by `decay`.
     now: Instant,
     next_message: u64,
@@ -76,6 +77,7 @@ impl Libp2pAdapter {
             score,
             ban,
             banned: HashMap::new(),
+            ips: HashMap::new(),
             now: Instant::now(),
             next_message: 0,
         })
@@ -91,8 +93,8 @@ impl Libp2pAdapter {
     }
 
     fn enr(&self, text: &str) -> Value {
-        let (accept, reason) = match Enr::from_text(text) {
-            Err(error) => (false, format!("invalid record: {error:?}")),
+        let (accept, reason) = match parse_enr(text) {
+            Err(error) => (false, format!("invalid record: {error}")),
             Ok(enr) => match validate(&enr, self.chain_id) {
                 Err(rejection) => (false, rejection.to_string()),
                 Ok(()) if dial_target(&enr).is_none() => (false, "no tcp socket".to_owned()),
@@ -139,8 +141,12 @@ impl Libp2pAdapter {
                         .parse()
                         .map_err(|e| format!("connect: ip: {e}"))?;
                     score.add_ip(&peer, ip);
+                    self.ips.entry(peer.clone()).or_default().push(ip);
                 }
                 "disconnect" => {
+                    for ip in self.ips.remove(&peer).unwrap_or_default() {
+                        score.remove_ip(&peer, &ip);
+                    }
                     score.remove_peer(&peer, now);
                 }
                 "graft" => score.graft(&peer, topic()?, now),
@@ -260,6 +266,21 @@ mod tests {
         assert_eq!((r["score"].as_f64(), r["graylisted"].as_bool()), (Some(0.0), Some(false)));
     }
 
+    /// A peer retained after disconnecting (score <= 0) no longer counts toward its IP's
+    /// colocation, as rust-libp2p removes the IP on connection close.
+    #[test]
+    fn disconnect_releases_the_peers_ip() {
+        let mut a = adapter(json!({}));
+        for n in 0..11 {
+            peer(&mut a, &format!("p{n}"), json!({ "event": "connect", "ip": "10.0.0.1" }));
+        }
+        for n in 0..3 {
+            peer(&mut a, &format!("p{n}"), json!({ "event": "disconnect" }));
+        }
+        let r = peer(&mut a, "new", json!({ "event": "connect", "ip": "10.0.0.1" }));
+        assert_eq!(r["ip_colocation"], 0.0);
+    }
+
     #[test]
     fn admits_records_of_our_chain_with_a_tcp_socket() {
         let a = adapter(json!({}));
@@ -272,5 +293,17 @@ mod tests {
             assert_eq!(reply["reason"], "Invalid Chain ID: 84532");
         }
         assert!(a.enr("enr:-bad")["reason"].as_str().unwrap().starts_with("invalid record"));
+        // An IPv6-only record (ip6 + tcp6) is dialed through its tcp6 socket.
+        let ipv6 = "enr:-Kq4QJGBwAmyzZCDiMMBDbvanxR2MvDDfZ1wZnq2-z-DPmJWX7irHysFJ3rBIYdyVD_NixI8JFWPfcPzOk7kB2UfQLOF1OBKp7iCaWSCdjSDaXA2kP0AAAAAAAAAAAAAAAAAAAGHb3BzdGFja4OFQgCJc2VjcDI1NmsxoQPn0hY5fsprMDj-q1LAnQAjoL72gtcIPw0UjJFXR8rbAoR0Y3A2giOMg3VkcIImKQ";
+        assert_eq!(a.enr(ipv6), json!({ "accept": true, "reason": "Valid ENR" }));
+        // The prefix is optional; base64 padding is refused.
+        let bootnode = super::super::bootnodes::default_bootnodes(8453)[0];
+        assert_eq!(a.enr(&bootnode[4..])["accept"], true);
+        assert!(
+            a.enr(&format!("{bootnode}=="))["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("invalid record")
+        );
     }
 }

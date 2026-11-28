@@ -146,12 +146,11 @@ impl Libp2pPeerId {
     }
 
     /// Parses the base58 text form.
-    pub(super) fn from_base58(text: &str) -> Option<Self> {
+    pub fn from_base58(text: &str) -> Option<Self> {
         Self::from_bytes(&base58_decode(text)?)
     }
 
     /// The public key inside an identity-multihash peer id.
-    #[cfg(test)]
     pub(super) fn public_key(&self) -> Option<RemoteKey> {
         match self.0.as_slice() {
             [0x00, _, rest @ ..] => RemoteKey::decode_protobuf(rest).ok(),

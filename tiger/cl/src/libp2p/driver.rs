@@ -9,7 +9,7 @@
 //! peer's queued messages (rust-libp2p's 2,560, counted as slow-peer penalties when full).
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
@@ -21,11 +21,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use base_tiger_net::{DISCV5_PROTOCOL_ID, Discv5, Discv5Config, Enr, NodeRecord};
+use alloy_primitives::B256;
+use base_tiger_net::{
+    DISCV5_PROTOCOL_ID, Discv5, Discv5Config, Enr, NodeRecord, SessionDirection, TableEntry,
+};
 
 use super::{
-    Command, Libp2pConfig, Libp2pMessage, Libp2pPeerId, MessageId, ScoreLevel,
-    enr::{OPSTACK_KEY, dial_target, node_peer_id, opstack_value, validate},
+    Command, Libp2pConfig, Libp2pControl, Libp2pLocal, Libp2pMessage, Libp2pPeer, Libp2pPeerId,
+    Libp2pStatus, MessageId, ScoreLevel,
+    enr::{
+        OPSTACK_KEY, check_admissible, dial_target, node_peer_id, opstack_chain_id, opstack_value,
+        parse_enr, validate,
+    },
     identity::{Keypair, RemoteKey},
     multistream::{self, HEADER, MAX_PROPOSALS, NA, put_message, take_message},
     noise::{self, CipherState, MAX_NOISE_MESSAGE, MAX_PLAINTEXT},
@@ -33,6 +40,7 @@ use super::{
     router::{Class, Output, PeerKind, Router, RouterConfig},
     rpc::Rpc,
     score::{PeerScore, ScoreParams},
+    status::{Identify, PEERSTORE_SIZE, in_subnet, node_id},
     yamux::{self, ACK, FIN, HEADER_LEN, Header, INITIAL_WINDOW, RST, SYN, SendStreams},
 };
 
@@ -44,6 +52,10 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often the writer pings over yamux, keeping idle connections measurable and alive.
 const PING_INTERVAL: Duration = Duration::from_secs(15);
+/// The first ping, early so the RPC has a latency soon after connecting.
+const FIRST_PING: Duration = Duration::from_secs(1);
+/// Identify messages longer than this are refused (rust-libp2p's 4096-byte limit).
+const MAX_IDENTIFY: usize = 4096 + 10;
 /// Inbound connections upgrading at once (base-consensus's `max_pending_incoming`).
 const MAX_PENDING_INBOUND: usize = 5;
 /// Inbound streams open at once on one connection.
@@ -119,6 +131,11 @@ pub(super) enum Event {
         conn: ConnId,
         rpc: Rpc,
     },
+    /// The peer's identify message.
+    Identify {
+        conn: ConnId,
+        identify: Identify,
+    },
 }
 
 /// What the core sends a connection's writer.
@@ -163,6 +180,23 @@ pub(super) struct WriterHandle {
     queued: Arc<AtomicUsize>,
     dropped: Arc<AtomicU64>,
     socket: Arc<TcpStream>,
+    ping: Arc<PingClock>,
+}
+
+/// The connection's yamux ping: when the writer sent the last one, and the last round trip
+/// the reader measured from its ACK (nanoseconds since `epoch`; 0 for none).
+#[derive(Debug)]
+struct PingClock {
+    epoch: Instant,
+    sent: AtomicU64,
+    rtt: AtomicU64,
+}
+
+impl PingClock {
+    fn latency(&self) -> Option<Duration> {
+        let rtt = self.rtt.load(Ordering::Relaxed);
+        (rtt != 0).then(|| Duration::from_nanos(rtt))
+    }
 }
 
 impl WriterHandle {
@@ -310,12 +344,13 @@ fn run_writer(
     rx: mpsc::Receiver<WriterCmd>,
     queued: Arc<AtomicUsize>,
     dropped: Arc<AtomicU64>,
+    ping: Arc<PingClock>,
 ) {
     let mut streams = SendStreams::default();
     let mut gossip_stream: Option<u32> = None;
     let mut pending_gossip: VecDeque<(Vec<u8>, Class, Instant)> = VecDeque::new();
     let mut out = Vec::new();
-    let mut next_ping = Instant::now() + PING_INTERVAL;
+    let mut next_ping = Instant::now() + FIRST_PING;
     let mut ping_id = 0u32;
     'outer: loop {
         let first = match rx.recv_timeout(next_ping.saturating_duration_since(Instant::now())) {
@@ -326,6 +361,7 @@ fn run_writer(
         if Instant::now() >= next_ping {
             ping_id = ping_id.wrapping_add(1);
             yamux::put_control(&mut out, yamux::TYPE_PING, SYN, 0, ping_id);
+            ping.sent.store(ping.epoch.elapsed().as_nanos() as u64, Ordering::Relaxed);
             next_ping = Instant::now() + PING_INTERVAL;
         }
         let mut cmd = first;
@@ -424,6 +460,19 @@ enum Proto {
     GossipIn,
     PingIn,
     Discard,
+    /// Our identify stream: waiting for the header and the answer, then reading the message
+    /// to the remote's FIN.
+    IdentifyOut {
+        header: bool,
+        negotiated: bool,
+    },
+}
+
+impl Proto {
+    /// Whether we opened the stream (it does not count against the inbound stream cap).
+    const fn ours(&self) -> bool {
+        matches!(self, Self::Dialing { .. } | Self::GossipOut | Self::IdentifyOut { .. })
+    }
 }
 
 #[derive(Debug)]
@@ -446,11 +495,7 @@ struct Reader {
 
 impl Reader {
     fn reset(&mut self, id: u32) {
-        if self
-            .streams
-            .remove(&id)
-            .is_some_and(|s| !matches!(s.proto, Proto::Dialing { .. } | Proto::GossipOut))
-        {
+        if self.streams.remove(&id).is_some_and(|s| !s.proto.ours()) {
             self.inbound_streams -= 1;
         }
         self.writer.send(WriterCmd::Reset { stream: id });
@@ -590,6 +635,33 @@ impl Reader {
                     stream.buf.clear();
                     return Ok(());
                 }
+                Proto::IdentifyOut { header, negotiated: false } => {
+                    let Ok(message) = take_message(&mut stream.buf) else {
+                        self.reset(id);
+                        return Ok(());
+                    };
+                    let Some(message) = message else { return Ok(()) };
+                    if !header {
+                        if message != HEADER {
+                            self.reset(id);
+                            return Ok(());
+                        }
+                        stream.proto = Proto::IdentifyOut { header: true, negotiated: false };
+                    } else if message == IDENTIFY_PROTOCOL {
+                        stream.proto = Proto::IdentifyOut { header: true, negotiated: true };
+                        // We send nothing on it: half-close our side.
+                        self.data(id, Vec::new(), true);
+                    } else {
+                        self.reset(id);
+                        return Ok(());
+                    }
+                }
+                Proto::IdentifyOut { negotiated: true, .. } => {
+                    if stream.buf.len() > MAX_IDENTIFY {
+                        self.reset(id);
+                    }
+                    return Ok(());
+                }
             }
         }
     }
@@ -597,6 +669,14 @@ impl Reader {
     fn on_frame(&mut self, header: Header, body: Vec<u8>) -> io::Result<()> {
         match header.kind {
             yamux::TYPE_PING => {
+                if header.flags & ACK != 0 {
+                    let clock = &self.writer.ping;
+                    let sent = clock.sent.load(Ordering::Relaxed);
+                    let now = clock.epoch.elapsed().as_nanos() as u64;
+                    if sent != 0 && now > sent {
+                        clock.rtt.store(now - sent, Ordering::Relaxed);
+                    }
+                }
                 if header.flags & SYN != 0 {
                     let mut frame = Vec::new();
                     yamux::put_control(&mut frame, yamux::TYPE_PING, ACK, 0, header.length);
@@ -632,7 +712,11 @@ impl Reader {
         }
         if header.flags & RST != 0 {
             if let Some(stream) = self.streams.remove(&id) {
-                if matches!(stream.proto, Proto::Dialing { .. } | Proto::GossipOut) {
+                if matches!(stream.proto, Proto::IdentifyOut { .. }) {
+                    self.writer.send(WriterCmd::Forget { stream: id });
+                    return Ok(());
+                }
+                if stream.proto.ours() {
                     // Our gossipsub stream is gone: rust-libp2p closes the connection's
                     // gossipsub handler the same way.
                     return Err(invalid("gossipsub stream reset"));
@@ -661,6 +745,15 @@ impl Reader {
             self.process(id)?;
         }
         if header.flags & FIN != 0
+            && let Some(stream) = self.streams.get(&id)
+            && matches!(stream.proto, Proto::IdentifyOut { negotiated: true, .. })
+        {
+            if let Ok(identify) = Identify::decode(&stream.buf) {
+                let _ = self.events.send(Event::Identify { conn: self.conn, identify });
+            }
+            self.streams.remove(&id);
+            self.writer.send(WriterCmd::Forget { stream: id });
+        } else if header.flags & FIN != 0
             && let Some(stream) = self.streams.get(&id)
             && matches!(
                 stream.proto,
@@ -692,6 +785,22 @@ fn run_reader(mut reader: Reader, mut secure: SecureReader, outbound: bool) -> i
     put_message(&mut hello, HEADER);
     put_message(&mut hello, GOSSIP_PROTOCOLS[0].0);
     reader.data(gossip_id, hello, false);
+    // Ask for the peer's identify message, as rust-libp2p's identify does on every connection.
+    let identify_id = gossip_id + 2;
+    reader.streams.insert(
+        identify_id,
+        RecvStream {
+            proto: Proto::IdentifyOut { header: false, negotiated: false },
+            buf: Vec::new(),
+            window: INITIAL_WINDOW,
+            unacked: 0,
+        },
+    );
+    reader.writer.send(WriterCmd::Open { stream: identify_id, flags: SYN });
+    let mut hello = Vec::new();
+    put_message(&mut hello, HEADER);
+    put_message(&mut hello, IDENTIFY_PROTOCOL);
+    reader.data(identify_id, hello, false);
     let mut header = [0u8; HEADER_LEN];
     loop {
         if let Err(error) = secure.read_exact(&mut header) {
@@ -801,11 +910,17 @@ fn run_connection(
             Ok(socket) => socket,
             Err(_) => return,
         }),
+        ping: Arc::new(PingClock {
+            epoch: Instant::now(),
+            sent: AtomicU64::new(0),
+            rtt: AtomicU64::new(0),
+        }),
     };
-    let (queued, dropped) = (handle.queued.clone(), handle.dropped.clone());
+    let (queued, dropped, ping) =
+        (handle.queued.clone(), handle.dropped.clone(), handle.ping.clone());
     if thread::Builder::new()
         .name("tiger-libp2p-w".into())
-        .spawn(move || run_writer(writer, rx, queued, dropped))
+        .spawn(move || run_writer(writer, rx, queued, dropped, ping))
         .is_err()
     {
         return;
@@ -881,6 +996,21 @@ struct Core {
     /// `TIGER_LIBP2P_DEBUG`: connection events on stderr.
     debug: bool,
     last_reports: HashMap<Libp2pPeerId, (f64, f64, f64, f64, f64)>,
+    /// The connection gate the RPC edits (base-consensus's `ConnectionGater`).
+    gate: Gate,
+    /// Identify messages by peer, with when each was last used (an LRU of `PEERSTORE_SIZE`).
+    peerstore: HashMap<Libp2pPeerId, (Identify, Instant)>,
+    /// The bound listen address.
+    local_addr: SocketAddr,
+}
+
+/// Peers, addresses and subnets blocked, and peers protected, through the RPC.
+#[derive(Debug, Default)]
+struct Gate {
+    blocked_peers: BTreeSet<Libp2pPeerId>,
+    blocked_addrs: BTreeSet<IpAddr>,
+    blocked_subnets: BTreeSet<(IpAddr, u8)>,
+    protected: BTreeSet<Libp2pPeerId>,
 }
 
 impl Core {
@@ -888,12 +1018,165 @@ impl Core {
         self.peers.len()
     }
 
+    /// Trusted peers and peers the RPC protected: exempt from the cap, retries and bans.
+    fn protected(&self, peer: &Libp2pPeerId) -> bool {
+        self.gate.protected.contains(peer) || self.trusted.iter().any(|t| t.peer == *peer)
+    }
+
+    /// Whether the gate refuses a connection with `peer` at `ip`.
+    fn gate_refuses(&self, peer: &Libp2pPeerId, ip: IpAddr) -> bool {
+        self.gate.blocked_peers.contains(peer)
+            || self.gate.blocked_addrs.contains(&ip)
+            || self.gate.blocked_subnets.iter().any(|(net, prefix)| in_subnet(ip, *net, *prefix))
+    }
+
+    /// Records `peer`'s identify message, evicting the least recently used disconnected peer
+    /// (else the least recently used one) when the peerstore is full.
+    fn on_identify(&mut self, peer: Libp2pPeerId, identify: Identify, now: Instant) {
+        if !self.peerstore.contains_key(&peer) && self.peerstore.len() >= PEERSTORE_SIZE {
+            let victim = self
+                .peerstore
+                .iter()
+                .filter(|(p, _)| !self.peers.contains_key(*p))
+                .min_by_key(|(_, (_, used))| *used)
+                .or_else(|| self.peerstore.iter().min_by_key(|(_, (_, used))| *used))
+                .map(|(p, _)| p.clone());
+            if let Some(victim) = victim {
+                self.peerstore.remove(&victim);
+            }
+        }
+        self.peerstore.insert(peer, (identify, now));
+    }
+
+    fn on_control(&mut self, control: Libp2pControl, now: Instant) {
+        let close = |core: &Self, peer: &Libp2pPeerId| {
+            if let Some(conn) = core.peers.get(peer).and_then(|id| core.conns.get(id)) {
+                conn.writer.close();
+            }
+        };
+        match control {
+            Libp2pControl::Connect(addr) => {
+                if let Some((target, _)) = parse_peer(&addr) {
+                    self.dial(target, now);
+                }
+            }
+            Libp2pControl::Disconnect(peer) => close(self, &peer),
+            Libp2pControl::BlockPeer(peer) => {
+                self.router.set_blacklisted(&peer, true);
+                self.gate.blocked_peers.insert(peer);
+            }
+            Libp2pControl::UnblockPeer(peer) => {
+                self.router.set_blacklisted(&peer, false);
+                self.gate.blocked_peers.remove(&peer);
+            }
+            Libp2pControl::BlockAddr(ip) => {
+                self.gate.blocked_addrs.insert(ip);
+            }
+            Libp2pControl::UnblockAddr(ip) => {
+                self.gate.blocked_addrs.remove(&ip);
+            }
+            Libp2pControl::BlockSubnet(ip, prefix) => {
+                self.gate.blocked_subnets.insert((ip, prefix));
+            }
+            Libp2pControl::UnblockSubnet(ip, prefix) => {
+                self.gate.blocked_subnets.remove(&(ip, prefix));
+            }
+            Libp2pControl::Protect(peer) => {
+                self.gate.protected.insert(peer);
+            }
+            Libp2pControl::Unprotect(peer) => {
+                self.gate.protected.remove(&peer);
+            }
+        }
+    }
+
+    fn status(&self) -> Libp2pStatus {
+        let local_peer = self.shared.keypair.public.peer_id();
+        let block_topics: Vec<String> =
+            (0..4).map(|n| format!("/optimism/{}/{n}/blocks", self.config.chain_id)).collect();
+        let table = self.discovery.as_ref().map(Discv5::table).unwrap_or_default();
+        let by_node: HashMap<B256, &TableEntry> = table.iter().map(|e| (e.node_id, e)).collect();
+        let mut ids: Vec<Libp2pPeerId> = self.peers.keys().cloned().collect();
+        ids.extend(self.peerstore.keys().filter(|p| !self.peers.contains_key(*p)).cloned());
+        let score = self.router.score.as_ref();
+        let peers = ids
+            .into_iter()
+            .filter_map(|peer_id| {
+                let node_id = node_id(&peer_id.public_key()?)?;
+                let entry = by_node.get(&node_id);
+                let enr = entry.and_then(|e| e.enr.as_ref());
+                let conn = self.peers.get(&peer_id).and_then(|id| self.conns.get(id));
+                let report = score.map(|s| s.report(&peer_id)).unwrap_or_default();
+                let topics = self.router.peer_topics(&peer_id);
+                Some(Libp2pPeer {
+                    node_id,
+                    enr: enr.map(Enr::to_text),
+                    chain_id: enr.and_then(|e| opstack_chain_id(e).ok()),
+                    disc_incoming: entry
+                        .and_then(|e| e.session)
+                        .map(|d| d == SessionDirection::Incoming),
+                    connected: conn.is_some(),
+                    protected: self.protected(&peer_id),
+                    identify: self.peerstore.get(&peer_id).map(|(i, _)| i.clone()),
+                    latency: conn.and_then(|c| c.writer.ping.latency()),
+                    gossip_blocks: topics
+                        .is_some_and(|t| block_topics.iter().any(|b| t.contains(b))),
+                    score: self.router.peer_score(&peer_id),
+                    ip_colocation: report.ip_colocation,
+                    behaviour: report.behaviour,
+                    topic: report.topic,
+                    peer_id,
+                })
+            })
+            .collect();
+        let subscribed = |topic: &String| {
+            self.peers
+                .keys()
+                .filter(|p| self.router.peer_topics(p).is_some_and(|t| t.contains(topic)))
+                .count()
+        };
+        let mut protected: BTreeSet<Libp2pPeerId> = self.gate.protected.clone();
+        protected.extend(self.trusted.iter().map(|t| t.peer.clone()));
+        Libp2pStatus {
+            local: Libp2pLocal {
+                node_id: node_id(&self.shared.keypair.public).expect("secp256k1 identity"),
+                enr: self.discovery.as_ref().map(Discv5::local_enr_text),
+                addresses: vec![format!(
+                    "{}/p2p/{local_peer}",
+                    super::status::multiaddr_text(&multiaddr(&self.local_addr, None))
+                        .unwrap_or_default()
+                )],
+                chain_id: self.config.chain_id,
+                peer_id: local_peer,
+            },
+            peers,
+            known: self.peerstore.len(),
+            blocked_peers: self.gate.blocked_peers.iter().cloned().collect(),
+            blocked_addrs: self.gate.blocked_addrs.iter().copied().collect(),
+            blocked_subnets: self.gate.blocked_subnets.iter().copied().collect(),
+            protected: protected.into_iter().collect(),
+            discovery_table: table
+                .iter()
+                .filter_map(|e| e.enr.as_ref().map(Enr::to_text))
+                .collect(),
+            discovery_connected: table.iter().filter(|e| e.session.is_some()).count(),
+            block_topic_peers: [
+                subscribed(&block_topics[0]),
+                subscribed(&block_topics[1]),
+                subscribed(&block_topics[2]),
+                subscribed(&block_topics[3]),
+            ],
+            max_peers: self.config.peers_hi,
+        }
+    }
+
     fn dial(&mut self, target: Target, now: Instant) {
-        let protected = self.trusted.iter().any(|t| t.peer == target.peer);
+        let protected = self.protected(&target.peer);
         if self.peers.contains_key(&target.peer)
             || self.pending_dials.contains_key(&target.peer)
             || self.banned.get(&target.peer).is_some_and(|until| *until > now)
             || (!protected && self.retry.get(&target.peer).is_some_and(|(at, _)| *at > now))
+            || self.gate_refuses(&target.peer, target.addr.ip())
             || target.peer == self.shared.keypair.public.peer_id()
             || self.pending_dials.len() >= self.config.max_pending_outgoing as usize
             || (!protected && self.established() >= self.config.peers_hi as usize)
@@ -946,8 +1229,9 @@ impl Core {
         if outbound {
             self.pending_dials.remove(&peer);
         }
-        let protected = self.trusted.iter().any(|t| t.peer == peer);
+        let protected = self.protected(&peer);
         let refuse = self.peers.contains_key(&peer)
+            || (!outbound && self.gate_refuses(&peer, addr.ip()))
             || self.banned.get(&peer).is_some_and(|until| *until > now)
             || (!protected && self.established() >= self.config.peers_hi as usize)
             || self.shared.shutdown.load(Ordering::Relaxed);
@@ -1046,6 +1330,10 @@ impl Core {
                 }
                 self.topics = topics;
             }
+            Command::Status(reply) => {
+                let _ = reply.send(self.status());
+            }
+            Command::Control(control) => self.on_control(control, now),
             Command::Shutdown => return false,
         }
         self.flush(now);
@@ -1091,12 +1379,12 @@ impl Core {
         let to_ban: Vec<Libp2pPeerId> = self
             .peers
             .keys()
-            .filter(|p| {
-                self.router.peer_score(p) < threshold && !self.trusted.iter().any(|t| t.peer == **p)
-            })
+            .filter(|p| self.router.peer_score(p) < threshold && !self.protected(p))
             .cloned()
             .collect();
         for peer in to_ban {
+            // base-consensus also drops a banned peer from the identify peerstore.
+            self.peerstore.remove(&peer);
             self.banned.insert(peer.clone(), now + duration);
             if let Some(conn) = self.peers.get(&peer).and_then(|id| self.conns.get(id)) {
                 conn.writer.close();
@@ -1109,7 +1397,9 @@ impl Core {
         let Some(discovery) = &self.discovery else { return };
         for node in discovery.take_found() {
             self.discovered += 1;
-            if validate(&node.enr, self.config.chain_id).is_err() {
+            if check_admissible(&node.enr).is_err()
+                || validate(&node.enr, self.config.chain_id).is_err()
+            {
                 continue;
             }
             self.admitted += 1;
@@ -1130,7 +1420,7 @@ impl Core {
 /// `/ip4|ip6|dns4|dns/<host>/tcp/<port>/p2p/<id>`.
 fn parse_peer(text: &str) -> Option<(Target, Option<NodeRecord>)> {
     if text.starts_with("enr:") {
-        let enr = Enr::from_text(text).ok()?;
+        let enr = parse_enr(text).ok()?;
         let record = enr_record(&enr);
         return Some((dial_target(&enr).map(|(addr, peer)| Target { addr, peer })?, record));
     }
@@ -1294,6 +1584,9 @@ pub(super) fn start(
         score_log: std::env::var_os("TIGER_LIBP2P_SCORE_LOG").is_some_and(|v| !v.is_empty()),
         debug: std::env::var_os("TIGER_LIBP2P_DEBUG").is_some_and(|v| !v.is_empty()),
         last_reports: HashMap::new(),
+        gate: Gate::default(),
+        peerstore: HashMap::new(),
+        local_addr,
     };
     core.on_command(Command::SetTopics(topics), Instant::now());
     {
@@ -1345,6 +1638,12 @@ fn run_core(mut core: Core, events: mpsc::Receiver<Event>) {
                             }
                             let peer = c.peer.clone();
                             core.router.peer_kind(&peer, kind);
+                        }
+                    }
+                    Event::Identify { conn, identify } => {
+                        if let Some(c) = core.conns.get(&conn) {
+                            let peer = c.peer.clone();
+                            core.on_identify(peer, identify, now);
                         }
                     }
                     Event::Rpc { conn, rpc } => {
@@ -1460,6 +1759,78 @@ mod tests {
             assert!(args.parse_flag(&flag, &mut iter).unwrap(), "{flag}");
         }
         Libp2p::start(args.config(8453, 2).unwrap(), vec![TOPIC.into()]).unwrap()
+    }
+
+    fn wait_status(
+        node: &Libp2p,
+        what: &str,
+        until: impl Fn(&crate::Libp2pStatus) -> bool,
+    ) -> crate::Libp2pStatus {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let status = node.status(Duration::from_secs(1)).expect("core answers");
+            if until(&status) {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}: {status:#?}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// The RPC snapshot reports a connected peer with its identify message, latency and block
+    /// topic; blocking it and disconnecting keeps it in the peerstore, disconnected, and its
+    /// redials refused.
+    #[test]
+    fn status_reports_peers_and_the_gate_refuses_blocked_ones() {
+        let (a, _a_rx) = node(3, None);
+        let (b, _b_rx) = node(
+            4,
+            Some(format!("/ip4/127.0.0.1/tcp/{}/p2p/{}", a.local_addr().port(), a.local_peer())),
+        );
+        let b_id = b.local_peer().clone();
+        let status = wait_status(&a, "b identified with a latency", |s| {
+            s.peers.iter().any(|p| p.peer_id == b_id && p.identify.is_some() && p.latency.is_some())
+        });
+        let peer = status.peers.iter().find(|p| p.peer_id == b_id).unwrap();
+        let identify = peer.identify.as_ref().unwrap();
+        assert_eq!(identify.user_agent, "tiger");
+        assert!(identify.protocols.iter().any(|p| p == "/meshsub/1.2.0"));
+        assert_eq!(
+            identify.listen_addrs,
+            [format!("/ip4/127.0.0.1/tcp/{}", b.local_addr().port())]
+        );
+        assert!(
+            peer.connected && !peer.protected && peer.enr.is_none() && peer.disc_incoming.is_none()
+        );
+        assert_eq!(status.known, 1);
+        assert_eq!(
+            status.local.addresses,
+            [format!("/ip4/127.0.0.1/tcp/{}/p2p/{}", a.local_addr().port(), a.local_peer())]
+        );
+        let status = wait_status(&a, "b's subscription", |s| s.block_topic_peers == [0, 0, 0, 1]);
+        assert!(status.peers[0].gossip_blocks);
+        // b trusts a, so b is protected on b's side, not on a's.
+        let b_status = b.status(Duration::from_secs(1)).unwrap();
+        assert_eq!(b_status.protected, std::slice::from_ref(a.local_peer()));
+
+        a.control(crate::Libp2pControl::BlockPeer(b_id.clone()));
+        a.control(crate::Libp2pControl::Disconnect(b_id.clone()));
+        let status = wait_status(&a, "b disconnected", |s| {
+            s.peers.iter().any(|p| p.peer_id == b_id && !p.connected)
+        });
+        assert_eq!(status.blocked_peers, std::slice::from_ref(&b_id));
+        assert_eq!(status.known, 1);
+        // b keeps redialing a (its trusted peer, retried after 5 s): still refused.
+        thread::sleep(Duration::from_secs(7));
+        let status = a.status(Duration::from_secs(1)).unwrap();
+        assert!(status.peers.iter().all(|p| !p.connected), "{status:#?}");
+        a.control(crate::Libp2pControl::BlockSubnet("127.0.0.0".parse().unwrap(), 8));
+        a.control(crate::Libp2pControl::UnblockPeer(b_id.clone()));
+        let status = a.status(Duration::from_secs(1)).unwrap();
+        assert!(status.blocked_peers.is_empty());
+        assert_eq!(status.blocked_subnets, [("127.0.0.0".parse().unwrap(), 8)]);
+        a.shutdown();
+        b.shutdown();
     }
 
     fn hex(bytes: &[u8]) -> String {

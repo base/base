@@ -25,8 +25,10 @@ pub use args::{Libp2pArgs, ScoreLevel};
 mod adapter;
 mod bootnodes;
 mod driver;
+mod status;
 #[cfg(feature = "diff-adapter")]
 pub use adapter::Libp2pAdapter;
+pub use status::{Identify, Libp2pControl, Libp2pLocal, Libp2pPeer, Libp2pStatus};
 mod enr;
 mod identity;
 mod multistream;
@@ -157,6 +159,8 @@ enum Command {
     Validated(MessageId, Verdict),
     Publish(String, Vec<u8>),
     SetTopics(Vec<String>),
+    Status(mpsc::Sender<Libp2pStatus>),
+    Control(Libp2pControl),
     Shutdown,
 }
 
@@ -205,6 +209,19 @@ impl Libp2p {
     /// Replaces the subscribed topics.
     pub fn set_topics(&self, topics: Vec<String>) {
         let _ = self.send(Command::SetTopics(topics));
+    }
+
+    /// A snapshot for the `opp2p_*` RPC methods: a round trip to the core thread, `None` when
+    /// it has stopped or does not answer within `timeout`.
+    pub fn status(&self, timeout: Duration) -> Option<Libp2pStatus> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::Status(tx)).ok()?;
+        rx.recv_timeout(timeout).ok()
+    }
+
+    /// Applies an RPC change to the gate or the connections (fire and forget).
+    pub fn control(&self, control: Libp2pControl) {
+        let _ = self.send(Command::Control(control));
     }
 
     /// Stops the transport's threads.

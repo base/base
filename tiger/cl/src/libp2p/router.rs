@@ -301,6 +301,8 @@ pub(super) struct Router {
     count_received_ihave: HashMap<Libp2pPeerId, usize>,
     count_sent_iwant: HashMap<Libp2pPeerId, usize>,
     explicit: HashSet<Libp2pPeerId>,
+    /// Peers whose messages and subscriptions are dropped (rust-libp2p's blacklist).
+    blacklist: HashSet<Libp2pPeerId>,
     heartbeat_ticks: u64,
     outputs: Vec<Output>,
     rng: Rng,
@@ -324,6 +326,7 @@ impl Router {
             count_received_ihave: HashMap::new(),
             count_sent_iwant: HashMap::new(),
             explicit: HashSet::new(),
+            blacklist: HashSet::new(),
             heartbeat_ticks: 0,
             outputs: Vec::new(),
             rng: Rng::new(seed),
@@ -345,6 +348,20 @@ impl Router {
     }
 
     /// Marks `peer` explicit (a trusted peer): never in the mesh, always sent every message.
+    /// Adds `peer` to the blacklist, or removes it.
+    pub(super) fn set_blacklisted(&mut self, peer: &Libp2pPeerId, blacklisted: bool) {
+        if blacklisted {
+            self.blacklist.insert(peer.clone());
+        } else {
+            self.blacklist.remove(peer);
+        }
+    }
+
+    /// The topics `peer` is subscribed to.
+    pub(super) fn peer_topics(&self, peer: &Libp2pPeerId) -> Option<&BTreeSet<String>> {
+        self.peers.get(peer).map(|p| &p.topics)
+    }
+
     pub(super) fn add_explicit(&mut self, peer: Libp2pPeerId) {
         self.explicit.insert(peer);
     }
@@ -554,7 +571,11 @@ impl Router {
     }
 
     /// Handles one RPC from `peer` (rust-libp2p's `on_connection_handler_event`).
-    pub(super) fn handle_rpc(&mut self, peer: &Libp2pPeerId, rpc: Rpc, now: Instant) {
+    pub(super) fn handle_rpc(&mut self, peer: &Libp2pPeerId, mut rpc: Rpc, now: Instant) {
+        if self.blacklist.contains(peer) {
+            rpc.subscriptions.clear();
+            rpc.messages.clear();
+        }
         if !rpc.subscriptions.is_empty() {
             self.handle_subscriptions(peer, &rpc.subscriptions, now);
         }

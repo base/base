@@ -3,7 +3,7 @@
 //! bytes of `varint(chain_id) || varint(version)`, the version must be 0 and the chain id
 //! must be ours.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use base_tiger_net::{Enr, PeerId};
 use secp256k1::PublicKey;
@@ -89,6 +89,15 @@ impl std::fmt::Display for EnrRejection {
 
 /// base-consensus's `EnrValidation::validate`.
 pub(super) fn validate(enr: &Enr, chain_id: u64) -> Result<(), EnrRejection> {
+    let chain = opstack_chain_id(enr)?;
+    if chain != chain_id {
+        return Err(EnrRejection::InvalidChainId(chain));
+    }
+    Ok(())
+}
+
+/// The chain id of the `opstack` entry (base-consensus's `BaseEnr::try_from`: version 0 only).
+pub(super) fn opstack_chain_id(enr: &Enr) -> Result<u64, EnrRejection> {
     let raw = enr.get_raw(OPSTACK_KEY).ok_or(EnrRejection::MissingKey)?;
     let bytes = rlp_bytes(raw).map_err(EnrRejection::Decode)?;
     let (chain, used) =
@@ -100,15 +109,74 @@ pub(super) fn validate(enr: &Enr, chain_id: u64) -> Result<(), EnrRejection> {
     if version != 0 {
         return Err(EnrRejection::InvalidVersion(version));
     }
-    if chain != chain_id {
-        return Err(EnrRejection::InvalidChainId(chain));
+    Ok(chain)
+}
+
+/// Where to dial an admitted record, as base-consensus's `PeerUtils::enr_to_multiaddr`: its
+/// `ip`/`tcp` socket, else its `ip6`/`tcp6` socket, and its libp2p peer id.
+pub(super) fn dial_target(enr: &Enr) -> Option<(SocketAddr, Libp2pPeerId)> {
+    let socket = |ip: &[u8], port: &[u8]| -> Option<SocketAddr> {
+        let port = rlp_u16(enr.get_raw(port)?).ok()?;
+        let ip: IpAddr = match rlp_bytes(enr.get_raw(ip)?).ok()? {
+            &[a, b, c, d] => Ipv4Addr::new(a, b, c, d).into(),
+            bytes => Ipv6Addr::from(<[u8; 16]>::try_from(bytes).ok()?).into(),
+        };
+        Some(SocketAddr::new(ip, port))
+    };
+    let addr = socket(b"ip", b"tcp")
+        .filter(SocketAddr::is_ipv4)
+        .or_else(|| socket(b"ip6", b"tcp6").filter(SocketAddr::is_ipv6))?;
+    Some((addr, node_peer_id(&enr.peer_id())?))
+}
+
+/// An RLP unsigned integer as alloy-rlp's `u16::decode` reads one.
+fn rlp_u16(raw: &[u8]) -> Result<u16, &'static str> {
+    let bytes = rlp_bytes(raw)?;
+    if bytes.len() > 2 {
+        return Err("overflow");
+    }
+    if bytes.first() == Some(&0) {
+        return Err("leading zero");
+    }
+    Ok(bytes.iter().fold(0u16, |acc, b| acc << 8 | u16::from(*b)))
+}
+
+/// The checks the enr crate makes while decoding a record, beyond those `Enr::decode` makes:
+/// the ports decode as `u16` and the addresses as 4 and 16 bytes.
+fn check_keys(enr: &Enr) -> Result<(), &'static str> {
+    for key in [&b"tcp"[..], b"tcp6", b"udp", b"udp6"] {
+        if let Some(raw) = enr.get_raw(key) {
+            rlp_u16(raw)?;
+        }
+    }
+    for (key, len) in [(&b"ip"[..], 4), (b"ip6", 16)] {
+        if let Some(raw) = enr.get_raw(key)
+            && rlp_bytes(raw)?.len() != len
+        {
+            return Err("unexpected length");
+        }
     }
     Ok(())
 }
 
-/// Where to dial an admitted record: its TCP socket and libp2p peer id.
-pub(super) fn dial_target(enr: &Enr) -> Option<(SocketAddr, Libp2pPeerId)> {
-    Some((enr.tcp_socket()?, node_peer_id(&enr.peer_id())?))
+/// Parses an ENR's text form as base-consensus does (the enr crate's `Enr::from_str`): the
+/// `enr:` prefix is optional, base64 padding is refused, and the per-key checks apply.
+pub(super) fn parse_enr(text: &str) -> Result<Enr, String> {
+    if text.len() < 4 {
+        return Err("Invalid ENR string".to_owned());
+    }
+    let body = text.strip_prefix("enr:").unwrap_or(text);
+    if body.contains('=') {
+        return Err("Invalid base64 encoding".to_owned());
+    }
+    let enr = Enr::from_text(&format!("enr:{body}")).map_err(|e| format!("{e:?}"))?;
+    check_admissible(&enr)?;
+    Ok(enr)
+}
+
+/// [`check_keys`] for a record from discovery or text.
+pub(super) fn check_admissible(enr: &Enr) -> Result<(), String> {
+    check_keys(enr).map_err(|e| format!("Invalid ENR: {e}"))
 }
 
 /// The libp2p peer id of a discovery node id (an uncompressed secp256k1 key without its prefix).
@@ -154,6 +222,10 @@ mod tests {
             Err(EnrRejection::Decode(_))
         ));
         assert!(matches!(validate(&record(Some(vec![0xc0])), 8453), Err(EnrRejection::Decode(_))));
+        // A ten-byte chain id loses its bits past 2^64, as unsigned-varint 0.8 decodes it.
+        let mut wide = vec![0x8c, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, 0x00];
+        wide[0] = 0x80 + 11;
+        assert_eq!(validate(&record(Some(wide)), 8453), Err(EnrRejection::InvalidChainId(0)));
         let (addr, peer) = dial_target(&record(None)).unwrap();
         assert_eq!(addr, "10.0.0.1:9222".parse().unwrap());
         assert_eq!(&peer.as_bytes()[..2], &[0x00, 0x25]);
