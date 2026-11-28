@@ -28,7 +28,7 @@ pub use state::{Misses, NodeDb, NodeState, ParentState, StateReadError, Transact
 
 mod chain;
 pub use chain::{
-    BLOCK_HASH_WINDOW, Chain, Forkchoice, FoundBlock, MEMORY_BLOCK_BUFFER_TARGET, MemRebuild, PERSISTENCE_BACKPRESSURE_THRESHOLD, PERSISTENCE_THRESHOLD, PersistBatch, StateParts, StatelessStart,
+    BLOCK_HASH_WINDOW, Chain, Forkchoice, FoundBlock, MEMORY_BLOCK_BUFFER_TARGET, MemRebuild, PERSISTENCE_BACKPRESSURE_THRESHOLD, PERSISTENCE_THRESHOLD, PersistBatch, Retired, StateParts, StatelessStart,
     StoredBlock, Validation,
 };
 

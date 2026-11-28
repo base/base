@@ -15,6 +15,9 @@ use crate::Node;
 
 /// How often the persistence thread checks for a batch.
 const POLL: Duration = Duration::from_millis(20);
+/// How many times the persistence thread merges blocks imported while it rebuilt the in-memory
+/// layer before it takes the chain lock.
+const CATCH_UP_ROUNDS: usize = 4;
 /// How long the persistence thread waits after a failed batch commit before it retries.
 const RETRY: Duration = Duration::from_secs(1);
 /// `SIGINT` and `SIGTERM` (the same numbers on Linux and macOS).
@@ -114,10 +117,19 @@ impl Node {
         if !batch.commit()? {
             return Ok(false);
         }
-        // The new in-memory layer is built without the chain lock, which imports need.
+        // The new in-memory layer is built without the chain lock, which imports need, and so
+        // are blocks imported while it was built, so the lock mostly just swaps it in.
         let above = self.chain.read().expect("chain lock").blocks_above(&batch);
-        let rebuilt = above.as_deref().map(|blocks| crate::MemRebuild::build(batch.last().0, blocks));
-        self.chain.write().expect("chain lock").persisted(&batch, rebuilt)?;
+        let mut rebuilt = above.as_deref().map(|blocks| crate::MemRebuild::build(batch.last().0, blocks));
+        for _ in 0..CATCH_UP_ROUNDS {
+            let Some(rebuilt) = rebuilt.as_mut() else { break };
+            let Some(above) = self.chain.read().expect("chain lock").blocks_above(&batch) else { break };
+            if !rebuilt.catch_up(&above) {
+                break;
+            }
+        }
+        let retired = self.chain.write().expect("chain lock").persisted(&batch, rebuilt)?;
+        drop(retired);
         *self.persistence.batches.lock().expect("persistence lock") += 1;
         self.persistence.persisted.notify_all();
         Ok(true)

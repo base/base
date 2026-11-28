@@ -343,21 +343,39 @@ pub struct MemRebuild {
     blocks: Vec<B256>,
 }
 
+/// An in-memory layer [`Chain::persisted`] replaced, with its transaction index.
+pub type Retired = (Arc<MemState>, HashMap<B256, (u64, usize)>);
+
 impl MemRebuild {
     /// Merges `blocks` (from [`Chain::blocks_above`]) over stored block `over`.
     pub fn build(over: u64, blocks: &[(Arc<StoredBlock>, Arc<Validation>)]) -> Self {
         let mut rebuilt = Self { mem: MemState::new(over), txs: HashMap::default(), blocks: Vec::with_capacity(blocks.len()) };
+        rebuilt.extend(blocks);
+        rebuilt
+    }
+
+    /// Merges the blocks of `above` (from [`Chain::blocks_above`]) past those already merged,
+    /// when it still starts with them. Returns whether it merged any.
+    pub fn catch_up(&mut self, above: &[(Arc<StoredBlock>, Arc<Validation>)]) -> bool {
+        let merged = self.blocks.len();
+        let extends = above.len() > merged && above.iter().zip(&self.blocks).all(|((block, _), hash)| block.hash == *hash);
+        if extends {
+            self.extend(&above[merged..]);
+        }
+        extends
+    }
+
+    fn extend(&mut self, blocks: &[(Arc<StoredBlock>, Arc<Validation>)]) {
         for (block, validation) in blocks {
             let Validation::Prepared(prepared) = &**validation else { unreachable!("blocks_above takes prepared ones") };
             let trie = prepared.trie_updates().expect("blocks_above takes ones with trie updates");
             let changes = block.changes.as_ref().expect("blocks_above takes ones with changes");
-            rebuilt.mem.extend(block.number(), prepared.hashed(), trie, &changes.codes);
+            self.mem.extend(block.number(), prepared.hashed(), trie, &changes.codes);
             for (index, tx) in block.tx_hashes.iter().enumerate() {
-                rebuilt.txs.insert(*tx, (block.number(), index));
+                self.txs.insert(*tx, (block.number(), index));
             }
-            rebuilt.blocks.push(block.hash);
+            self.blocks.push(block.hash);
         }
-        rebuilt
     }
 }
 
@@ -1231,10 +1249,11 @@ impl Chain {
     /// Takes in a committed persistence batch: its blocks leave `canon` for the datadir, and the
     /// in-memory layer becomes `rebuilt` (when it covers a prefix of the blocks still above the
     /// batch, the later ones merged on top) or is rebuilt here. A batch a reorg overtook is
-    /// ignored (the reorg took in the datadir tip itself).
-    pub fn persisted(&mut self, batch: &PersistBatch, rebuilt: Option<MemRebuild>) -> Result<(), String> {
+    /// ignored (the reorg took in the datadir tip itself). Returns the replaced layer, for the
+    /// caller to free after it drops the chain lock.
+    pub fn persisted(&mut self, batch: &PersistBatch, rebuilt: Option<MemRebuild>) -> Result<Option<Retired>, String> {
         if self.epoch.load(Ordering::SeqCst) != batch.started || self.disk != batch.disk {
-            return Ok(());
+            return Ok(None);
         }
         let (number, hash) = batch.last();
         self.canon.drain(..(number - self.disk.0) as usize);
@@ -1242,11 +1261,12 @@ impl Chain {
         let covers = |rebuilt: &MemRebuild, canon: &[Arc<StoredBlock>]| {
             rebuilt.blocks.len() <= canon.len() && rebuilt.blocks.iter().zip(canon).all(|(hash, block)| *hash == block.hash)
         };
+        let mut retired = None;
         match rebuilt {
             Some(rebuilt) if covers(&rebuilt, &self.canon) => {
                 let later = self.canon.split_off(rebuilt.blocks.len());
-                self.mem = Arc::new(rebuilt.mem);
-                self.mem_txs = rebuilt.txs;
+                let mem = std::mem::replace(&mut self.mem, Arc::new(rebuilt.mem));
+                retired = Some((mem, std::mem::replace(&mut self.mem_txs, rebuilt.txs)));
                 self.head = match self.canon.last() {
                     Some(block) => Arc::clone(block),
                     None => self.disk_block(),
@@ -1258,7 +1278,7 @@ impl Chain {
             _ => self.rebuild_mem()?,
         }
         self.prune();
-        Ok(())
+        Ok(retired)
     }
 
     /// Makes `head` (a stored block) the canonical head of a partial state: unwinds the datadir
