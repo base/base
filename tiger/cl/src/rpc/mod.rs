@@ -16,7 +16,7 @@ use std::{
 use base_common_genesis::RollupConfig;
 use base_common_rpc_types_engine::BaseExecutionPayloadEnvelope;
 
-use crate::{Engine, FileFaults, Heads, SafeDb};
+use crate::{Engine, FileFaults, Gossip, Heads, SafeDb};
 
 mod args;
 pub use args::RpcArgs;
@@ -63,6 +63,7 @@ pub fn serve(
     heads: Arc<Mutex<Heads>>,
     safedb: Option<Arc<Mutex<SafeDb>>>,
     unsafe_payloads: Option<Sender<Box<BaseExecutionPayloadEnvelope>>>,
+    gossip: Option<Arc<Gossip>>,
 ) -> io::Result<RpcHandle> {
     let forward = match &args.execution_forwarding_endpoint {
         Some(url) => Some(forward::Forwarder::new(url, args.timeout).map_err(io::Error::other)?),
@@ -76,6 +77,7 @@ pub fn serve(
         admin: args.enable_admin,
         unsafe_payloads,
         forward,
+        gossip: gossip.as_ref().map(Arc::downgrade),
     };
     let listener = TcpListener::bind((args.addr, args.port))?;
     let address = listener.local_addr()?;
@@ -200,7 +202,7 @@ mod tests {
         heads.sync.local_safe_head = L2BlockInfo { block_info: block(4), ..Default::default() };
         heads.sync.safe_head = L2BlockInfo { block_info: block(3), ..Default::default() };
         let args = RpcArgs { addr: Ipv4Addr::LOCALHOST.into(), port: 0, ..args };
-        serve(&args, Arc::new(rollup), Arc::new(FakeEl), Arc::new(Mutex::new(heads)), safedb, None).unwrap()
+        serve(&args, Arc::new(rollup), Arc::new(FakeEl), Arc::new(Mutex::new(heads)), safedb, None, None).unwrap()
     }
 
     /// Sends raw HTTP and returns the status and body of the response.

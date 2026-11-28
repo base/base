@@ -177,6 +177,7 @@ pub fn run(config: Config, engine: Arc<dyn Engine>, faults: FileFaults) -> Resul
             Arc::clone(&driver.published),
             safedb,
             Some(admin_payloads),
+            Some(Arc::clone(&gossip)),
         )
         .map_err(|error| format!("rpc: {error}"))?;
         eprintln!("tiger-cl: rpc on {}", rpc.local_addr());

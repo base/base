@@ -9,7 +9,7 @@
 
 use std::{
     net::IpAddr,
-    sync::{Arc, Mutex, mpsc::Sender},
+    sync::{Arc, Mutex, Weak, mpsc::Sender},
 };
 
 use alloy_eips::{BlockNumHash, BlockNumberOrTag};
@@ -26,7 +26,7 @@ use super::{
     jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND, Params, RpcError, Service},
     p2p::{IpNetParam, Multiaddr, PeerId},
 };
-use crate::{Engine, Heads, SafeDb, l2};
+use crate::{Engine, Gossip, Heads, SafeDb, l2};
 
 /// The JSON-RPC server error code base-consensus answers safe head lookups it cannot serve with.
 const SAFE_HEAD_UNAVAILABLE: i32 = -32000;
@@ -78,11 +78,16 @@ pub(super) struct Methods {
     pub(super) unsafe_payloads: Option<Sender<Box<BaseExecutionPayloadEnvelope>>>,
     /// The execution client methods this server does not serve are forwarded to.
     pub(super) forward: Option<Forwarder>,
+    /// The gossip transports, read by the `opp2p_*` methods; `None` or a gossip without libp2p
+    /// answers as base-consensus with only tp2p running. Weak, so connection threads that outlive
+    /// [`super::RpcHandle::stop`] do not keep [`crate::Cl::shutdown`] from shutting gossip down.
+    pub(super) gossip: Option<Weak<Gossip>>,
 }
 
 impl std::fmt::Debug for Methods {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Methods").field("admin", &self.admin).finish_non_exhaustive()
+        let libp2p = self.gossip.as_ref().and_then(Weak::upgrade).is_some_and(|gossip| gossip.libp2p.is_some());
+        f.debug_struct("Methods").field("admin", &self.admin).field("libp2p", &libp2p).finish_non_exhaustive()
     }
 }
 
