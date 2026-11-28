@@ -20,8 +20,8 @@ pub use generator::{Generator, Profile};
 
 mod runner;
 pub use runner::{
-    AdapterProcess, AdapterSpec, CASE_DEADLINE, Divergence, OpRecord, PreparedCase, compare,
-    flatten, run_case,
+    AdapterProcess, AdapterSpec, CASE_DEADLINE, CASE_DEADLINE_ERROR, Divergence, OpRecord,
+    PreparedCase, compare, flatten, run_case,
 };
 
 mod mainnet;

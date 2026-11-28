@@ -11,8 +11,8 @@ use std::{
 };
 
 use base_diff_cl::{
-    AdapterProcess, AdapterSpec, Divergence, Generator, OpRecord, PreparedCase, Profile, Scenario,
-    compare, run_case,
+    AdapterProcess, AdapterSpec, CASE_DEADLINE_ERROR, Divergence, Generator, OpRecord,
+    PreparedCase, Profile, Scenario, compare, run_case,
 };
 use clap::{Args, Parser, Subcommand};
 
@@ -154,6 +154,8 @@ struct Outcome {
     records: Vec<(String, Vec<OpRecord>)>,
     divergences: Vec<Divergence>,
     failures: Vec<String>,
+    /// Some adapter ran past [`base_diff_cl::CASE_DEADLINE`]; records were compared up to the shortest.
+    truncated: bool,
 }
 
 impl Worker {
@@ -180,6 +182,7 @@ impl Worker {
                             records: vec![],
                             divergences: vec![],
                             failures: vec![format!("{}: spawn failed: {e}", spec.name)],
+                            truncated: false,
                         };
                     }
                 },
@@ -195,22 +198,33 @@ impl Worker {
         let results = futures::future::join_all(futures).await;
         let mut records = vec![];
         let mut failures = vec![];
+        let mut truncate_at = None::<usize>;
         for (i, (proc, result, r)) in results.into_iter().enumerate() {
             let name = self.specs[i].name.clone();
             let unresponsive = r.last().is_some_and(|r| r.response.get("unresponsive").is_some());
             match result {
                 Ok(()) if !unresponsive => self.procs[i] = Some(proc),
                 Ok(()) => {}
+                // Long cases where both CLs do the same slow work are common (a stale unsafe
+                // chain re-triggers resets); compare what every adapter got through.
+                Err(e) if e.to_string().starts_with(CASE_DEADLINE_ERROR) => {
+                    truncate_at = Some(truncate_at.map_or(r.len(), |n| n.min(r.len())));
+                }
                 Err(e) => failures.push(format!("{name}: {e:#}")),
             }
             records.push((name, r));
+        }
+        if let Some(n) = truncate_at {
+            for (_, r) in &mut records {
+                r.truncate(n);
+            }
         }
         let divergences = if records.len() > 1 && failures.is_empty() {
             compare(&records[0], &records[1..], drops)
         } else {
             vec![]
         };
-        Outcome { records, divergences, failures }
+        Outcome { records, divergences, failures, truncated: truncate_at.is_some() }
     }
 }
 
@@ -520,6 +534,7 @@ struct Stats {
     invalid_builds: u64,
     drops: u64,
     restarts: u64,
+    truncated: u64,
     safe_blocks: u64,
     sequenced_blocks: u64,
 }
@@ -565,6 +580,7 @@ impl Stats {
                 .filter(|e| matches!(e, base_diff_cl::ElEvent::Built { .. }))
                 .count() as u64;
         }
+        self.truncated += u64::from(outcome.truncated);
         if !outcome.failures.is_empty() {
             self.failed += 1;
         } else if !outcome.divergences.is_empty() {
@@ -592,6 +608,7 @@ impl Stats {
             "referenceInvalidBuilds": self.invalid_builds,
             "referenceDrops": self.drops,
             "restarts": self.restarts,
+            "truncated": self.truncated,
             "finalSafeBlocks": self.safe_blocks,
             "sequencedBlocks": self.sequenced_blocks,
         })

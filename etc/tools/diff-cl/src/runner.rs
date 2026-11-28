@@ -25,6 +25,9 @@ use crate::{
 /// within each op's timeout, otherwise holds a fuzz worker for hours.
 pub const CASE_DEADLINE: Duration = Duration::from_secs(15 * 60);
 
+/// How the error for a case past [`CASE_DEADLINE`] starts.
+pub const CASE_DEADLINE_ERROR: &str = "case ran past the deadline";
+
 /// An adapter as `name=command args...`.
 #[derive(Clone, Debug)]
 pub struct AdapterSpec {
@@ -204,7 +207,7 @@ pub async fn run_case(
         let name = op["op"].as_str().unwrap_or_default().to_string();
         eyre::ensure!(
             started.elapsed() < CASE_DEADLINE,
-            "case ran past {CASE_DEADLINE:?} after {} ops",
+            "{CASE_DEADLINE_ERROR} ({CASE_DEADLINE:?}) after {} ops",
             records.len()
         );
         if name == "l1Head" || name == "l1Finalized" {
