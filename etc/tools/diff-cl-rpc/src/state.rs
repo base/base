@@ -300,6 +300,11 @@ impl SafeDbDump {
         Ok((compared, issues))
     }
 
+    /// The lowest key holding a real (nonzero) entry.
+    pub fn join_point(m: &BTreeMap<u64, SafeHeadEntry>) -> u64 {
+        m.values().find(|e| e.l1_hash != ZERO_HASH).map_or(0, |e| e.l1_number)
+    }
+
     fn note_join(joins: &mut BTreeMap<String, u64>, name: &str, m: &BTreeMap<u64, SafeHeadEntry>) {
         if let Some(k) = m.values().find(|e| e.l1_hash != ZERO_HASH).map(|e| e.l1_number) {
             let j = joins.entry(name.to_string()).or_insert(k);

@@ -150,7 +150,8 @@ pub const METHODS: &[Method] = &[
     Method {
         name: "admin_clearPendingP2pConnections",
         params: &[],
-        class: Class::Mutating,
+        // The count of pending connections cleared depends on the node's peers.
+        class: Class::Shape,
         weight: 1,
     },
     Method { name: "admin_sequencerActive", params: &[], class: Class::Static, weight: 2 },

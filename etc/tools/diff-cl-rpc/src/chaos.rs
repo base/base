@@ -549,6 +549,7 @@ impl Chaos {
         self.totals.converge_secs_total += start.elapsed().as_secs();
         self.compare_blocks(action);
         if self.target.cl.is_none() {
+            self.compare_dump(action);
             return;
         }
         match SafeDbDump::compare_live(&pair, &mut self.joins) {
@@ -571,6 +572,37 @@ impl Chaos {
             Err(e) => eprintln!("safedb compare: {e:#}"),
         }
         self.compare_outputs(action);
+    }
+
+    /// For a target without consensus RPC: compares its safe-head database, read with the dump
+    /// command while it runs, with the reference's entries, up to ten L1 blocks below the
+    /// reference's current L1 block (both nodes have settled those).
+    fn compare_dump(&mut self, action: Action) {
+        let (Ok(dump), Ok(status)) = (self.offline_dump(), JsonRpc::sync_status(&self.reference)) else { return };
+        let upper = status["current_l1"]["number"].as_u64().unwrap_or(0).saturating_sub(10);
+        let theirs: BTreeMap<u64, SafeHeadEntry> = dump["safedb"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| serde_json::from_value::<SafeHeadEntry>(e.clone()).ok())
+            .filter(|e| e.l1_number <= upper)
+            .map(|e| (e.l1_number, e))
+            .collect();
+        let Ok(mine) = SafeDbDump::fetch_live(&self.reference, 0, upper) else { return };
+        let joined = SafeDbDump::join_point(&mine).max(SafeDbDump::join_point(&theirs));
+        let (expected, unexpected) =
+            SafeDbDump::classify(&self.reference, (&self.reference.name, &mine), (&self.target.name, &theirs), joined);
+        for class in expected.keys() {
+            *self.totals.expected.entry(format!("{class}: {} vs {}", self.reference.name, self.target.name)).or_default() += 1;
+        }
+        if !unexpected.is_empty() {
+            let d: Vec<Value> = unexpected
+                .iter()
+                .take(20)
+                .map(|k| json!({"l1Number": k, "reference": mine.get(k), "target": theirs.get(k)}))
+                .collect();
+            self.issue(format!("chaos/after {action:?}: safedb/entries differ (dump): {}", self.target.name), json!({"upper": upper, "differences": d}));
+        }
     }
 
     /// Compares the execution nodes' blocks (hash and state root) at random safe heights.
