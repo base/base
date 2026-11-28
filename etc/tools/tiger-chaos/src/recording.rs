@@ -190,7 +190,9 @@ impl Recording {
         let proc = NodeProcess::new(node.name.clone(), launch.to_path_buf(), root.to_path_buf());
         let adapter = Adapter::new(AdapterSpec::parse(adapter)?, Duration::from_secs(300));
         let options = GeneratorOptions {
-            eras: vec![Era::Isthmus, Era::Jovian, Era::Azul, Era::Beryl, Era::Cobalt, Era::Denim],
+            // Isthmus on, narrowed by `BASE_DIFF_MIN_ERA` and `BASE_DIFF_MAX_ERA`; Everest joins when
+            // `BASE_DIFF_EVEREST_TIMESTAMP` schedules it.
+            eras: Era::targeted().into_iter().filter(|era| *era >= Era::Isthmus).collect(),
             max_nonce_deposit_creates: false,
             state_stress: true,
             ..GeneratorOptions::default()
