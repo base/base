@@ -90,6 +90,9 @@ enum Cmd {
         /// Also send `admin_postUnsafePayload` payloads with undecodable transactions.
         #[arg(long)]
         undecodable_tx_payloads: bool,
+        /// File of known divergences, one `PATTERN<TAB>LABEL` per line, where PATTERN is `*`-separated substrings of the finding signature.
+        #[arg(long)]
+        known: Option<PathBuf>,
     },
     /// Crash, restart and full-disk testing of one node against a reference.
     Chaos(Box<ChaosArgs>),
@@ -123,7 +126,16 @@ fn main() -> eyre::Result<()> {
             reset_minutes,
             safedb_minutes,
             undecodable_tx_payloads,
+            known,
         } => {
+            let known = match known {
+                Some(p) => std::fs::read_to_string(p)?
+                    .lines()
+                    .filter_map(|l| l.split_once('\t'))
+                    .map(|(a, b)| (a.to_string(), b.to_string()))
+                    .collect(),
+                None => Vec::new(),
+            };
             let l1 = l1
                 .map(|a| -> eyre::Result<HttpClient> {
                     Ok(HttpClient {
@@ -141,6 +153,7 @@ fn main() -> eyre::Result<()> {
                 reset_every: (reset_minutes > 0).then(|| Duration::from_secs(reset_minutes * 60)),
                 safedb_every: Duration::from_secs(safedb_minutes * 60),
                 undecodable_tx_payloads,
+                known,
             };
             Campaign::new(nodes, config).run()
         }

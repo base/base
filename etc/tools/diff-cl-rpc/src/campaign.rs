@@ -38,6 +38,8 @@ pub struct Totals {
     pub per_method: BTreeMap<String, u64>,
     /// Divergences per signature.
     pub findings: BTreeMap<String, u64>,
+    /// Known divergences per label and signature.
+    pub known: BTreeMap<String, u64>,
     /// Expected safe-head differences by class and pair (such as `reset-anchor`).
     pub expected: BTreeMap<String, u64>,
     /// Sync-status comparisons.
@@ -72,6 +74,9 @@ pub struct CampaignConfig {
     pub safedb_every: Duration,
     /// Sends `admin_postUnsafePayload` payloads with undecodable transactions.
     pub undecodable_tx_payloads: bool,
+    /// Known divergences: (`*`-separated substrings that all occur in a finding signature, label). Matching divergences are
+    /// counted under `known` instead of being recorded as findings.
+    pub known: Vec<(String, String)>,
 }
 
 /// The live RPC campaign.
@@ -330,6 +335,10 @@ impl Campaign {
             self.nodes[idx].name,
             JsonDiff::signature(&path, &l, &r)
         );
+        if let Some((_, label)) = self.config.known.iter().find(|(pat, _)| pat.split('*').all(|part| sig.contains(part))) {
+            *self.totals.known.entry(format!("{label}: {sig}")).or_default() += 1;
+            return;
+        }
         let count = self.totals.findings.entry(sig.clone()).or_default();
         *count += 1;
         if *count > 1 {
