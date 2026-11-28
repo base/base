@@ -101,6 +101,9 @@ mod state;
 /// Most times a request takes a state's parts again after the datadir changed under them.
 const STATE_ATTEMPTS: usize = 3;
 
+/// How long a request is answered again while unwinds keep cutting the history it reads.
+const UNWIND_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn param<T: serde::de::DeserializeOwned>(params: &Value, index: usize) -> Result<T, RpcError> {
     let value = params.get(index).cloned().unwrap_or(Value::Null);
     serde_json::from_value(value).map_err(params::invalid_params)
@@ -108,25 +111,32 @@ fn param<T: serde::de::DeserializeOwned>(params: &Value, index: usize) -> Result
 
 impl Node {
     /// Answers one non-Engine JSON-RPC method, again when a reorg dropped the block whose state
-    /// it read (see [`RpcError::REORGED`]), or when it failed while the datadir unwound: a read
-    /// of history from before the unwind can find its static files cut (`StateView` fails such
-    /// reads), and the next attempt reads the unwound datadir. A block that stays dropped, as
-    /// one named by a hash does, ends in that read's error.
+    /// it read (see [`RpcError::REORGED`]), up to [`STATE_ATTEMPTS`] times; and again when it
+    /// failed while the datadir unwound, for up to [`UNWIND_RETRY_WINDOW`]: a read of history
+    /// from before an unwind can find its static files cut (`StateView` fails such reads), and
+    /// the next attempt reads the unwound datadir. A burst of reorgs below the persisted tip
+    /// unwinds again and again, so these retries are bounded by time, not by count. A block
+    /// that stays dropped, as one named by a hash does, ends in that read's error.
     pub fn rpc(&self, method: &str, p: &Value) -> Result<Value, RpcError> {
-        for _ in 1..STATE_ATTEMPTS {
+        let start = std::time::Instant::now();
+        let mut reorged = 0;
+        loop {
             let heals = self.chain.read().expect("chain lock").db.datadir.heals();
-            match self.rpc_once(method, p) {
-                Err(error) if error.code == RpcError::REORGED => {}
+            let answer = self.rpc_once(method, p);
+            match &answer {
+                Err(error) if error.code == RpcError::REORGED => {
+                    reorged += 1;
+                    if reorged == STATE_ATTEMPTS {
+                        return Err(RpcError::internal(error.message.clone()));
+                    }
+                }
                 Err(error)
                     if error.code == -32603
+                        && start.elapsed() < UNWIND_RETRY_WINDOW
                         && self.chain.read().expect("chain lock").db.datadir.heals() != heals => {}
-                answer => return answer,
+                _ => return answer,
             }
         }
-        self.rpc_once(method, p).map_err(|error| match error.code {
-            RpcError::REORGED => RpcError::internal(error.message),
-            _ => error,
-        })
     }
 
     fn rpc_once(&self, method: &str, p: &Value) -> Result<Value, RpcError> {
