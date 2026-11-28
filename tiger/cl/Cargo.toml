@@ -1,0 +1,18 @@
+[package]
+name = "base-tiger-cl"
+description = "The tiger consensus layer: Base derivation, unsafe gossip and node RPC, driving tiger's engine in-process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+# The CL's dependency tree is reported apart from the EL's (README.md, "Dependencies"). It must
+# never depend on base-tiger (the node package): base-tiger depends on this crate and implements
+# `Engine` for its `Node`.
+[dependencies]
+serde_json = { workspace = true, features = ["std"] }

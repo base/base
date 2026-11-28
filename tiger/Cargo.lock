@@ -1138,6 +1138,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-tiger-cl"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "base-tiger-evm"
 version = "0.0.0"
 dependencies = [
