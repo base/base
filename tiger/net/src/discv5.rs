@@ -92,6 +92,26 @@ pub struct Discv5Config {
     pub bootnodes: Vec<NodeRecord>,
 }
 
+/// Who initiated a node's live session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionDirection {
+    /// The remote completed a handshake we challenged.
+    Incoming,
+    /// We completed a handshake the remote challenged.
+    Outgoing,
+}
+
+/// A routing table node, for RPC reporting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableEntry {
+    /// Its node id.
+    pub node_id: B256,
+    /// Its record, once known.
+    pub enr: Option<Enr>,
+    /// Its live session, if any.
+    pub session: Option<SessionDirection>,
+}
+
 /// A node found by discovery with a TCP endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundNode {
@@ -108,6 +128,8 @@ pub struct FoundNode {
 struct Session {
     write_key: [u8; 16],
     read_key: [u8; 16],
+    /// Whether the remote initiated the handshake.
+    incoming: bool,
 }
 
 /// A node we can talk to: its key and address, and its record once known.
@@ -425,6 +447,27 @@ impl Discv5 {
         self.inner.state.lock().unwrap().buckets.iter().map(Vec::len).sum()
     }
 
+    /// Every routing table node (pending replacement entries excluded) with its record and
+    /// session. A live session stands in for sigp discv5's Connected status, with one gap: sigp
+    /// marks a node Disconnected when its session expires or a request to it times out, while
+    /// tiger drops a session only on handshake failure or pending-entry eviction, so a dead node
+    /// can still show a session.
+    pub fn table(&self) -> Vec<TableEntry> {
+        let state = self.inner.state.lock().unwrap();
+        state
+            .buckets
+            .iter()
+            .flatten()
+            .map(|id| TableEntry {
+                node_id: *id,
+                enr: state.contacts.get(id).and_then(|c| c.enr.clone()),
+                session: state.sessions.get(id).map(|s| {
+                    if s.incoming { SessionDirection::Incoming } else { SessionDirection::Outgoing }
+                }),
+            })
+            .collect()
+    }
+
     /// The local record in text form.
     pub fn local_enr_text(&self) -> String {
         self.inner.state.lock().unwrap().local_enr.to_text()
@@ -604,7 +647,7 @@ impl Inner {
         let (nonce, out) =
             self.seal(&request.node, FLAG_HANDSHAKE, &authdata, key, &request.plaintext);
         self.send_to(&out, from);
-        state.sessions.insert(request.node, Session { write_key, read_key });
+        state.sessions.insert(request.node, Session { write_key, read_key, incoming: false });
         let node = request.node;
         let request_kind = request_kind_and_id(&request.plaintext).map(|(kind, _)| kind);
         state.outgoing.insert(nonce, Outgoing { sent: Instant::now(), ..request });
@@ -683,7 +726,10 @@ impl Inner {
         if state.sessions.len() >= MAX_SESSIONS {
             state.sessions.clear();
         }
-        state.sessions.insert(src, Session { write_key: recipient_key, read_key: initiator_key });
+        state.sessions.insert(
+            src,
+            Session { write_key: recipient_key, read_key: initiator_key, incoming: true },
+        );
         self.on_message(state, src, from, &plaintext);
     }
 
@@ -1359,6 +1405,7 @@ mod tests {
         assert_eq!(found[0].fork_id, Some(fork_id));
         assert_eq!(found[0].record.addr.port(), 30303);
         assert!(b.table_len() >= 1);
+        assert!(b.table().iter().any(|e| e.session == Some(SessionDirection::Outgoing)));
         a.shutdown();
         b.shutdown();
 

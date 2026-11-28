@@ -31,7 +31,9 @@ mod enr;
 pub use enr::{Enr, EnrError, FORK_KEY};
 
 mod discv5;
-pub use discv5::{BASE_PROTOCOL_ID, DISCV5_PROTOCOL_ID, Discv5, Discv5Config, FoundNode};
+pub use discv5::{
+    BASE_PROTOCOL_ID, DISCV5_PROTOCOL_ID, Discv5, Discv5Config, FoundNode, SessionDirection, TableEntry,
+};
 
 mod peer;
 pub use peer::{BlockSource, ChainHead, Peer, RequestError, Response};
