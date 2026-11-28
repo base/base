@@ -3,7 +3,7 @@
 //! come in as method calls; what base-consensus sends to the engine actor collects in
 //! [`DerivationActor::out`] for the node loop to apply in order.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Mutex};
 
 use alloy_primitives::B256;
 use base_consensus_derive::{
@@ -198,12 +198,12 @@ impl<P: Pipeline> DerivationActor<P> {
     }
 
     /// A signal from the engine (reset or flush).
-    pub fn on_signal(&mut self, signal: Signal, safedb: Option<&mut SafeDb>) -> Result<(), String> {
+    pub fn on_signal(&mut self, signal: Signal, safedb: Option<&Mutex<SafeDb>>) -> Result<(), String> {
         if let Signal::Reset(_) = signal {
             self.finalizer.clear();
             self.pending_derived_from = None;
             if let Some(db) = safedb
-                && let Err(error) = db.reset(self.confirmed_safe_head)
+                && let Err(error) = db.lock().expect("safedb lock").reset(self.confirmed_safe_head)
             {
                 eprintln!("tiger-cl: failed to reset safe head db: {error}");
             }
@@ -229,7 +229,7 @@ impl<P: Pipeline> DerivationActor<P> {
     }
 
     /// The engine's safe head changed.
-    pub fn on_safe_head(&mut self, safe_head: L2BlockInfo, safedb: Option<&mut SafeDb>) -> Result<(), String> {
+    pub fn on_safe_head(&mut self, safe_head: L2BlockInfo, safedb: Option<&Mutex<SafeDb>>) -> Result<(), String> {
         let l1_block = self.pending_derived_from.take().unwrap_or(BlockInfo {
             number: safe_head.l1_origin.number,
             hash: safe_head.l1_origin.hash,
@@ -237,7 +237,7 @@ impl<P: Pipeline> DerivationActor<P> {
             timestamp: 0,
         });
         if let Some(db) = safedb
-            && let Err(error) = db.update(safe_head, l1_block)
+            && let Err(error) = db.lock().expect("safedb lock").update(safe_head, l1_block)
         {
             eprintln!("tiger-cl: failed to record safe head update: {error}");
         }
@@ -252,10 +252,10 @@ impl<P: Pipeline> DerivationActor<P> {
     pub fn on_el_sync_completed(
         &mut self,
         safe_head: L2BlockInfo,
-        safedb: Option<&mut SafeDb>,
+        safedb: Option<&Mutex<SafeDb>>,
     ) -> Result<(), String> {
         if let Some(db) = safedb
-            && let Err(error) = db.reset(safe_head)
+            && let Err(error) = db.lock().expect("safedb lock").reset(safe_head)
         {
             eprintln!("tiger-cl: failed to reset safe head db on EL sync completion: {error}");
         }

@@ -3,7 +3,10 @@
 //! channels, the driver keeps the derivation actor's inbox as a queue and applies both sides in
 //! the order those channels deliver them.
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 
 use base_common_rpc_types_engine::BaseExecutionPayloadEnvelope;
 use base_consensus_derive::Signal;
@@ -18,8 +21,14 @@ use crate::{
 /// An input to the driver.
 #[derive(Debug, Clone)]
 pub enum Event {
-    /// A new L1 head (after verifier confirmations).
-    L1Head(BlockInfo),
+    /// A new L1 head, and the block derivation may use (the head minus the verifier
+    /// confirmations).
+    L1Head {
+        /// The L1 head.
+        head: BlockInfo,
+        /// The derivation head.
+        derivation: BlockInfo,
+    },
     /// A new L1 safe block.
     L1Safe(BlockInfo),
     /// A new L1 finalized block.
@@ -63,10 +72,12 @@ pub struct Driver<P: Pipeline> {
     pub derivation: DerivationActor<P>,
     /// L1 reads for forkchoice resets.
     pub l1: Arc<dyn L1Blocks + Send + Sync>,
-    /// The safe-head database, when enabled.
-    pub safedb: Option<SafeDb>,
-    /// The heads, for the RPC.
+    /// The safe-head database, when enabled; the RPC reads it too.
+    pub safedb: Option<Arc<Mutex<SafeDb>>>,
+    /// The heads.
     pub heads: Heads,
+    /// The heads as last published, for the RPC.
+    pub published: Arc<Mutex<Heads>>,
     /// Resets signaled to the pipeline since this was last cleared (for the diff adapter).
     pub resets: Vec<L2BlockInfo>,
     inbox: VecDeque<ToDerivation>,
@@ -86,7 +97,7 @@ impl<P: Pipeline> Driver<P> {
         engine: EngineDriver,
         pipeline: P,
         l1: Arc<dyn L1Blocks + Send + Sync>,
-        safedb: Option<SafeDb>,
+        safedb: Option<Arc<Mutex<SafeDb>>>,
     ) -> Self {
         Self {
             engine,
@@ -94,6 +105,7 @@ impl<P: Pipeline> Driver<P> {
             l1,
             safedb,
             heads: Heads::default(),
+            published: Arc::new(Mutex::new(Heads::default())),
             resets: Vec::new(),
             inbox: VecDeque::new(),
             el_sync_complete: false,
@@ -121,8 +133,8 @@ impl<P: Pipeline> Driver<P> {
     /// Applies one input; [`Self::settle`] then runs everything it caused.
     pub fn handle(&mut self, event: Event) -> Result<(), String> {
         match event {
-            Event::L1Head(block) => {
-                self.heads.l1_head = Some(block);
+            Event::L1Head { head, derivation: _ } => {
+                self.heads.l1_head = Some(head);
                 self.derivation.on_l1_head()?;
             }
             Event::L1Safe(block) => self.heads.l1_safe = Some(block),
@@ -162,10 +174,10 @@ impl<P: Pipeline> Driver<P> {
             return Ok(!self.derivation.out.is_empty());
         };
         match message {
-            ToDerivation::Signal(signal) => self.derivation.on_signal(signal, self.safedb.as_mut())?,
-            ToDerivation::SafeHead(head) => self.derivation.on_safe_head(head, self.safedb.as_mut())?,
+            ToDerivation::Signal(signal) => self.derivation.on_signal(signal, self.safedb.as_deref())?,
+            ToDerivation::SafeHead(head) => self.derivation.on_safe_head(head, self.safedb.as_deref())?,
             ToDerivation::ElSyncCompleted(head) => {
-                self.derivation.on_el_sync_completed(head, self.safedb.as_mut())?;
+                self.derivation.on_el_sync_completed(head, self.safedb.as_deref())?;
             }
         }
         self.publish();
@@ -177,6 +189,7 @@ impl<P: Pipeline> Driver<P> {
         self.heads.el_sync_finished = self.engine.state.el_sync_finished;
         self.heads.derivation_origin = self.derivation.origin;
         self.heads.engine_queue = self.engine.queue_len();
+        *self.published.lock().expect("heads lock") = self.heads;
     }
 
     /// What the derivation actor sent, applied as the engine actor receives it.
