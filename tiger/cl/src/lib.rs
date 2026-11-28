@@ -16,10 +16,7 @@ pub use engine_driver::{
 };
 
 mod libp2p;
-pub use libp2p::{
-    Acceptance, Libp2p, Libp2pArgs, Libp2pConfig, Libp2pMessage, Libp2pPeerId, MessageId,
-    ScoreLevel,
-};
+pub use libp2p::{Libp2p, Libp2pArgs, Libp2pConfig, Libp2pMessage, Libp2pPeerId, MessageId, ScoreLevel};
 
 mod safedb;
 pub use safedb::{FileFaults, RECORD_LEN, SafeDb, SafeHeadEntry};

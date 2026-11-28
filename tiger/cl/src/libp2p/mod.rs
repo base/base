@@ -9,12 +9,14 @@
 //! mesh parameters, message ids and peer scoring.
 //!
 //! Validation is not done here: every new message goes to the caller as a [`Libp2pMessage`],
-//! and stays unforwarded until the caller reports its [`Acceptance`] through
+//! and stays unforwarded until the caller reports its [`Verdict`] through
 //! [`Libp2p::validated`].
 
 use std::{fmt, net::IpAddr, sync::mpsc, time::Duration};
 
 use secp256k1::SecretKey;
+
+use crate::Verdict;
 
 mod args;
 pub use args::{Libp2pArgs, ScoreLevel};
@@ -73,17 +75,6 @@ pub struct Libp2pConfig {
 /// A gossipsub message id: base-consensus's message-id function (20 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MessageId(pub [u8; 20]);
-
-/// A validation verdict, rust-libp2p's `MessageAcceptance`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Acceptance {
-    /// Valid: forward it to the mesh.
-    Accept,
-    /// Drop it without penalty.
-    Ignore,
-    /// Invalid: drop it and penalize the sender (topic scoring).
-    Reject,
-}
 
 /// A libp2p peer id: the multihash of the peer's protobuf-encoded public key.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -148,7 +139,7 @@ pub struct Libp2pMessage {
 /// A request from a [`Libp2p`] handle to the core thread.
 #[derive(Debug)]
 enum Command {
-    Validated(MessageId, Acceptance),
+    Validated(MessageId, Verdict),
     Publish(String, Vec<u8>),
     SetTopics(Vec<String>),
     Shutdown,
@@ -186,7 +177,7 @@ impl Libp2p {
     }
 
     /// Reports the verdict on a message received from this transport.
-    pub fn validated(&self, id: MessageId, verdict: Acceptance) {
+    pub fn validated(&self, id: MessageId, verdict: Verdict) {
         let _ = self.commands.send(Command::Validated(id, verdict));
     }
 
