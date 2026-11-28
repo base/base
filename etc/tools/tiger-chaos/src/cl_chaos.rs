@@ -525,7 +525,10 @@ impl ClChaos {
             if let (Some(before), Some(after)) = (before, after) {
                 shared.cl_reads.fetch_add(1, Ordering::SeqCst);
                 for (tag, i, el) in [("safe", 0, safe), ("finalized", 1, finalized)] {
-                    if before[i] == after[i] && el.is_some_and(|el| el != before[i]) {
+                    if before[i] == after[i]
+                        && el.is_some_and(|el| el != before[i])
+                        && !Self::status_reaches(tiger_cl, i, el)
+                    {
                         shared.violation(
                             &format!("el-cl-{tag}"),
                             json!({ "cl": before[i], "el": el }),
@@ -565,6 +568,22 @@ impl ClChaos {
     }
 
     /// tiger's CL `[safe_l2, finalized_l2]` from `optimism_syncStatus`, once it has them.
+    /// Whether the CL's head `i` (0 safe, 1 finalized) reaches `el` within two seconds: the CL
+    /// publishes its heads after the forkchoice update that moved the EL's tag, so a read can
+    /// land between the two.
+    fn status_reaches(tiger_cl: &NodeClient, i: usize, el: Option<Tagged>) -> bool {
+        let Some(el) = el else { return true };
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(2) {
+            // The EL's tag is checked against the reference chain on its own.
+            if Self::sync_status(tiger_cl).is_some_and(|heads| heads[i].number >= el.number) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
     fn sync_status(node: &NodeClient) -> Option<[Tagged; 2]> {
         let status = node.result("optimism_syncStatus", &json!([])).ok()?;
         let head = |key: &str| {
