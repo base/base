@@ -195,6 +195,8 @@ impl Recording {
             eras: Era::targeted().into_iter().filter(|era| *era >= Era::Isthmus).collect(),
             max_nonce_deposit_creates: false,
             state_stress: true,
+            // Nodes cannot follow a chain whose genesis is after Denim activation.
+            genesis_before_denim: true,
             ..GeneratorOptions::default()
         };
         let mut session = StateSession::start(
