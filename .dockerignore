@@ -1,5 +1,6 @@
 reth-data/
 target/
+tiger/target/
 assets/
 .devnet/
 .git/

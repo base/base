@@ -56,6 +56,9 @@ COPY bin ./bin
 COPY crates ./crates
 COPY etc/tools ./etc/tools
 COPY etc/systems ./etc/systems
+# base-consensus's optional tp2p transport and the tiger fuzz tools in etc/tools are path
+# dependencies into tiger's workspace, which Cargo resolves even when they are not built.
+COPY tiger ./tiger
 
 FROM workspace-source AS planner
 RUN cargo chef prepare --recipe-path recipe.json
@@ -68,6 +71,7 @@ ARG CARGO_CHEF_ARGS="--package base --package base-reth-node --package base-cons
 ARG CARGO_FEATURES=""
 ARG SCCACHE_CACHE_ID=rust-services-sccache
 COPY --from=planner /app/recipe.json recipe.json
+COPY --from=workspace-source /app/tiger ./tiger
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=${SCCACHE_CACHE_ID},target=/sccache,sharing=locked \
