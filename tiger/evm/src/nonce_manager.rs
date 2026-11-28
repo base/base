@@ -121,19 +121,17 @@ impl NonceManager {
         Ok(())
     }
 
-    /// Gives the nonce manager account its `0xEF` code stub unless it already carries it, the
-    /// reference's `__initialize` before a persistent write. The Everest transition has normally
-    /// planted it already, making this a no-op.
+    /// Sets the nonce manager account's `0xEF` code stub, as the reference's `__initialize` does
+    /// before every persistent write, even when the Everest transition already planted it. The
+    /// stub then sits in the state overlay, so a later call into the nonce manager in the block
+    /// reads no code from the database, as on the reference, whose execution witness therefore
+    /// omits it.
     fn ensure_stub(evm: &mut Evm<'_, BaseEvmTypes>) -> HandlerResult<()> {
         let stub = Bytecode::new_legacy(Bytes::from_static(&Self::ACCOUNT_STUB));
-        let stub_hash = stub.hash_slow();
-        let mut account = evm
-            .state_mut()
+        evm.state_mut()
             .account(&NonceManagerSlots::ADDRESS, false)
-            .map_err(HandlerError::Fatal)?;
-        if account.code_hash() != stub_hash {
-            account.set_code(stub_hash, stub);
-        }
+            .map_err(HandlerError::Fatal)?
+            .set_code_slow(stub);
         Ok(())
     }
 

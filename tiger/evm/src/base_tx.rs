@@ -1181,7 +1181,9 @@ mod tests {
     use base_common_genesis::BaseUpgrade;
     use base_common_l1_fees::L1FeeParams;
     use evm2::{
-        AccountInfo, BaseEvmConfigSelector, EvmConfigSelector, env::BlockEnv, evm::InMemoryDB,
+        AccountInfo, BaseEvmConfigSelector, EvmConfigSelector,
+        env::BlockEnv,
+        evm::{DbResult, DynDatabase, InMemoryDB},
     };
     use k256::ecdsa::SigningKey;
 
@@ -1315,6 +1317,10 @@ mod tests {
         }
 
         fn evm(&self) -> Evm<'static, BaseEvmTypes> {
+            self.evm_over(self.db.clone())
+        }
+
+        fn evm_over(&self, db: impl DynDatabase + 'static) -> Evm<'static, BaseEvmTypes> {
             let spec = BaseSpecId::new(self.upgrade);
             let config =
                 <BaseEvmConfigSelector as EvmConfigSelector<BaseEvmTypes>>::execution_config(spec);
@@ -1334,7 +1340,7 @@ mod tests {
                 spec,
                 block,
                 BaseEvmTypes::tx_registry(spec),
-                self.db.clone(),
+                db,
                 BaseEvmTypes::precompiles(spec, &crate::ChainSpec::base_mainnet()),
             );
             evm.ext_mut().l1 = self.l1;
@@ -1631,6 +1637,64 @@ mod tests {
         // Inclusion sees the same advanced nonce.
         let result = transact(&mut evm, &signed).expect("Base tx executes");
         assert!(result.status, "inclusion must observe nonce {}", current_nonce + 1);
+    }
+
+    /// A node database: accounts come without code, which is read by hash. It refuses the
+    /// nonce manager's `0xEF` stub, which base-reth never reads after a nonce manager write in
+    /// the block (its write keeps the stub in the journal), so its execution witness omits it.
+    #[derive(Debug)]
+    struct NoStubCodeDb(InMemoryDB);
+
+    impl DynDatabase for NoStubCodeDb {
+        fn get_account(&mut self, address: &Address) -> DbResult<Option<AccountInfo>> {
+            let info = DynDatabase::get_account(&mut self.0, address)?;
+            Ok(info.map(|info| AccountInfo { code: None, ..info }))
+        }
+
+        fn get_code_by_hash(&mut self, code_hash: &B256) -> DbResult<Bytecode> {
+            assert_ne!(*code_hash, keccak256([0xef]), "read the nonce manager stub code");
+            DynDatabase::get_code_by_hash(&mut self.0, code_hash)
+        }
+
+        fn get_storage(&mut self, address: &Address, key: &U256) -> DbResult<U256> {
+            DynDatabase::get_storage(&mut self.0, address, key)
+        }
+
+        fn get_block_hash(&mut self, number: &U256) -> DbResult<B256> {
+            DynDatabase::get_block_hash(&mut self.0, number)
+        }
+    }
+
+    /// After a 2D nonce write, calls into the nonce manager, in the same transaction and in a
+    /// later one of the block, run without reading its stub code from the database.
+    #[test]
+    fn nonce_manager_calls_after_a_nonce_write_read_no_stub_code() {
+        use crate::{BaseBlockExecutionCtx, BaseBlockExecutor};
+
+        let key = signing_key(0x2c);
+        let sender = eoa_address(&key);
+        let mut get_nonce = keccak256("getNonce(address,uint256)")[..4].to_vec();
+        get_nonce.extend_from_slice(sender.into_word().as_slice());
+        get_nonce.extend_from_slice(&U256::from(7).to_be_bytes::<32>());
+        let get_nonce =
+            Call { to: NonceManagerSlots::ADDRESS, value: U256::ZERO, data: get_nonce.into() };
+        let mut fixture = Fixture::new(sender, eth(), &[]);
+        fixture.code(NonceManagerSlots::ADDRESS, bytes!("ef"));
+        let mut executor = BaseBlockExecutor::new(
+            fixture.evm_over(NoStubCodeDb(fixture.db.clone())),
+            BaseBlockExecutionCtx::default(),
+        );
+        let bump = TxBase {
+            nonce_key: U256::from(7),
+            calls: vec![vec![get_nonce.clone()]],
+            ..base_tx()
+        };
+        let read = TxBase { calls: vec![vec![get_nonce]], ..base_tx() };
+        for tx in [bump, read] {
+            executor.execute_transaction(&envelope(&eoa_signed(tx, &key))).expect("tx is included");
+        }
+        let (_, result, _) = executor.finish();
+        assert!(result.receipts.iter().all(|receipt| receipt.status()));
     }
 
     /// Records the call tree an inspector sees: `(depth, caller, destination, input, gas limit)`
