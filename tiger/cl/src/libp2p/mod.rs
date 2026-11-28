@@ -21,8 +21,12 @@ use crate::Verdict;
 mod args;
 pub use args::{Libp2pArgs, ScoreLevel};
 
+#[cfg(feature = "diff-adapter")]
+mod adapter;
 mod bootnodes;
 mod driver;
+#[cfg(feature = "diff-adapter")]
+pub use adapter::Libp2pAdapter;
 mod enr;
 mod identity;
 mod multistream;

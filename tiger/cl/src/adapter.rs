@@ -15,6 +15,10 @@ use crate::BlockValidator;
 ///   "now_ms":ms}` → `{"result":"accept|ignore|reject|unsubscribed","reason":"..",
 ///   "msg_id":"<hex>"}`. `unsubscribed` is a topic gossipsub never delivers (not one of the four
 ///   block topics); `msg_id` is the gossipsub id base-consensus computes.
+/// - `{"op":"enr","enr":"enr:.."}` → `{"accept":bool,"reason":".."}` and
+///   `{"op":"peer","peer":"<id>","event":"..",..}` → `{"score","graylisted","banned","topic",
+///   "ip_colocation","behaviour","slow"}`: libp2p ENR admission and peer scoring (see
+///   `libp2p/adapter.rs`); `reset` also takes `ban`, `scoring` (`off|light`) and `topic_scoring`.
 ///
 /// A malformed request or an unknown op answers `{"error":".."}`. Each op is one arm of
 /// [`Self::handle`].
@@ -24,6 +28,8 @@ pub struct Adapter {
     gossip: Option<BlockValidator>,
     /// The CL under derivation fuzzing, set by `start` (see `derive_adapter.rs`).
     derivation: Option<crate::derive_adapter::Session>,
+    /// The `peer` and `enr` ops, set by `reset` (see `libp2p/adapter.rs`).
+    libp2p: Option<crate::libp2p::Libp2pAdapter>,
 }
 
 impl Adapter {
@@ -52,6 +58,10 @@ impl Adapter {
         let result = match request["op"].as_str() {
             Some("reset") => self.reset(request),
             Some("validate") => self.validate(request),
+            Some(op @ ("peer" | "enr")) => match self.libp2p.as_mut() {
+                Some(libp2p) => libp2p.handle(op, request),
+                None => Err(format!("{op} before reset")),
+            },
             Some("start") => crate::derive_adapter::Session::start(request).map(|(session, report)| {
                 self.derivation = Some(session);
                 report
@@ -86,7 +96,10 @@ impl Adapter {
             .ok_or("missing signer")?
             .parse()
             .map_err(|error| format!("signer: {error}"))?;
-        self.gossip = Some(BlockValidator::new(rollup, signer));
+        let libp2p = crate::libp2p::Libp2pAdapter::reset(&rollup, request)?;
+        let gossip = BlockValidator::new(rollup, signer);
+        self.libp2p = Some(libp2p);
+        self.gossip = Some(gossip);
         Ok(json!({ "ok": true }))
     }
 

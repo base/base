@@ -64,6 +64,13 @@ const TRUSTED_REDIAL_INTERVAL: Duration = Duration::from_secs(60);
 /// Dials per address within `REDIAL_PERIOD` (`--p2p.redial` 500, `--p2p.redial.period` 60 min).
 const MAX_REDIALS: u64 = 500;
 const REDIAL_PERIOD: Duration = Duration::from_secs(3600);
+/// A peer whose dial or connection failed waits `RETRY_BASE * 2^(failures - 1)` before the
+/// next dial, up to `RETRY_MAX`: discovered peers that refuse us (most mainnet peers are full and
+/// close at once) are not redialed every second.
+const RETRY_BASE: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(640);
+/// A connection that lasted this long resets its peer's failures.
+const STABLE_CONNECTION: Duration = Duration::from_secs(60);
 /// Messages waiting for the application.
 const MESSAGE_QUEUE: usize = 1024;
 /// Core events waiting (connections block when the core falls behind).
@@ -840,6 +847,7 @@ struct Conn {
     addr: SocketAddr,
     writer: WriterHandle,
     dropped_seen: u64,
+    since: Instant,
 }
 
 /// A peer to dial.
@@ -863,6 +871,11 @@ struct Core {
     banned: HashMap<Libp2pPeerId, Instant>,
     trusted: Vec<Target>,
     candidates: VecDeque<Target>,
+    /// Per peer: when it may be dialed again, and its consecutive failures.
+    retry: HashMap<Libp2pPeerId, (Instant, u32)>,
+    /// Discovered records, and those admitted by the `opstack` check (for the status line).
+    discovered: u64,
+    admitted: u64,
     discovery: Option<Discv5>,
     score_log: bool,
     /// `TIGER_LIBP2P_DEBUG`: connection events on stderr.
@@ -880,6 +893,7 @@ impl Core {
         if self.peers.contains_key(&target.peer)
             || self.pending_dials.contains_key(&target.peer)
             || self.banned.get(&target.peer).is_some_and(|until| *until > now)
+            || (!protected && self.retry.get(&target.peer).is_some_and(|(at, _)| *at > now))
             || target.peer == self.shared.keypair.public.peer_id()
             || self.pending_dials.len() >= self.config.max_pending_outgoing as usize
             || (!protected && self.established() >= self.config.peers_hi as usize)
@@ -948,11 +962,23 @@ impl Core {
         }
         self.router.connected(&peer, Some(addr.ip()), outbound);
         self.peers.insert(peer.clone(), conn);
-        self.conns.insert(conn, Conn { peer, addr, writer, dropped_seen: 0 });
+        self.conns.insert(conn, Conn { peer, addr, writer, dropped_seen: 0, since: now });
         self.flush(now);
     }
 
     fn on_closed(&mut self, conn: ConnId, outbound_dial: Option<Libp2pPeerId>, now: Instant) {
+        let failed = match (&outbound_dial, self.conns.get(&conn)) {
+            (_, Some(c)) => {
+                Some((c.peer.clone(), now.duration_since(c.since) >= STABLE_CONNECTION))
+            }
+            (Some(peer), None) => Some((peer.clone(), false)),
+            (None, None) => None,
+        };
+        if let Some((peer, stable)) = failed {
+            let entry = self.retry.entry(peer).or_insert((now, 0));
+            entry.1 = if stable { 1 } else { entry.1 + 1 };
+            entry.0 = now + (RETRY_BASE * 2u32.pow(entry.1.min(8) - 1)).min(RETRY_MAX);
+        }
         if let Some(peer) = outbound_dial {
             self.pending_dials.remove(&peer);
         }
@@ -1082,9 +1108,11 @@ impl Core {
     fn take_discovered(&mut self) {
         let Some(discovery) = &self.discovery else { return };
         for node in discovery.take_found() {
+            self.discovered += 1;
             if validate(&node.enr, self.config.chain_id).is_err() {
                 continue;
             }
+            self.admitted += 1;
             if let Some((addr, peer)) = dial_target(&node.enr) {
                 let target = Target { addr, peer };
                 if !self.candidates.contains(&target) {
@@ -1259,6 +1287,9 @@ pub(super) fn start(
         banned: HashMap::new(),
         trusted,
         candidates,
+        retry: HashMap::new(),
+        discovered: 0,
+        admitted: 0,
         discovery,
         score_log: std::env::var_os("TIGER_LIBP2P_SCORE_LOG").is_some_and(|v| !v.is_empty()),
         debug: std::env::var_os("TIGER_LIBP2P_DEBUG").is_some_and(|v| !v.is_empty()),
@@ -1370,12 +1401,20 @@ fn run_core(mut core: Core, events: mpsc::Receiver<Event>) {
             }
             core.pending_dials
                 .retain(|_, at| now.duration_since(*at) < DIAL_TIMEOUT + UPGRADE_TIMEOUT);
+            core.retry.retain(|_, (at, _)| now < *at + RETRY_MAX);
             next_dial = now + Duration::from_secs(1);
         }
         if now >= next_status {
             let mesh: Vec<String> =
                 core.router.mesh_sizes().iter().map(|(t, n)| format!("{t}={n}")).collect();
-            eprintln!("tiger-cl: libp2p: {} peers, mesh {}", core.established(), mesh.join(" "));
+            eprintln!(
+                "tiger-cl: libp2p: {} peers, mesh {}, discovered {} admitted {} candidates {}",
+                core.established(),
+                mesh.join(" "),
+                core.discovered,
+                core.admitted,
+                core.candidates.len()
+            );
             next_status = now + Duration::from_secs(if core.debug { 10 } else { 60 });
         }
     }
