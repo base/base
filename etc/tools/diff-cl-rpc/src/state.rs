@@ -256,7 +256,10 @@ impl SafeDbDump {
     /// caught up by execution-layer sync), so keys below the later join point of a pair are
     /// classified `pre-join`. A join point never moves up, so a node that later loses entries
     /// above it is still caught.
-    pub fn compare_live(nodes: &[Node], joins: &mut BTreeMap<String, u64>) -> eyre::Result<(usize, Vec<Value>)> {
+    pub fn compare_live(
+        nodes: &[Node],
+        joins: &mut BTreeMap<String, u64>,
+    ) -> eyre::Result<(usize, Vec<Value>)> {
         let cfg = JsonRpc::call(&nodes[0].cl, "optimism_rollupConfig", json!([]))?;
         let from = cfg["genesis"]["l1"]["number"].as_u64().unwrap_or(0);
         let mut issues = Vec::new();
@@ -275,7 +278,11 @@ impl SafeDbDump {
             }
             compared += mine.len();
             Self::note_join(joins, &node.name, &theirs);
-            let joined = joins.get(&nodes[0].name).copied().unwrap_or(0).max(joins.get(&node.name).copied().unwrap_or(0));
+            let joined = joins
+                .get(&nodes[0].name)
+                .copied()
+                .unwrap_or(0)
+                .max(joins.get(&node.name).copied().unwrap_or(0));
             let (expected, unexpected) =
                 Self::classify(&nodes[0], (&nodes[0].name, &mine), (&node.name, &theirs), joined);
             for (class, keys) in expected {
@@ -330,8 +337,12 @@ impl SafeDbDump {
             }
             let anchor = [a.1, b.1].iter().any(|m| {
                 m.get(&k).is_some_and(|e| {
-                    JsonRpc::call(&reference.cl, "optimism_outputAtBlock", json!([format!("0x{:x}", e.l2_number)]))
-                        .is_ok_and(|o| o["blockRef"]["l1origin"]["number"].as_u64() == Some(k))
+                    JsonRpc::call(
+                        &reference.cl,
+                        "optimism_outputAtBlock",
+                        json!([format!("0x{:x}", e.l2_number)]),
+                    )
+                    .is_ok_and(|o| o["blockRef"]["l1origin"]["number"].as_u64() == Some(k))
                 })
             });
             if anchor {
@@ -362,7 +373,8 @@ impl SafeDbDump {
                 && let Some(classes) = v["expected"].as_object()
             {
                 for (class, keys) in classes {
-                    let keys: Vec<u64> = keys.as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+                    let keys: Vec<u64> =
+                        keys.as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
                     unexpected.retain(|k| !keys.contains(k));
                     expected.entry(class.clone()).or_default().extend(keys);
                 }

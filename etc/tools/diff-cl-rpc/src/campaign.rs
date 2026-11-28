@@ -289,8 +289,9 @@ impl Campaign {
     fn record(&mut self, case: &Case, answers: &[Answer]) {
         // A failed exchange is a finding only when the node is down afterwards (the request may
         // have crashed it); otherwise it is counted as a transient node error.
-        let failed: Vec<usize> =
-            (0..answers.len()).filter(|i| answers[*i].body == json!({"transportError": true})).collect();
+        let failed: Vec<usize> = (0..answers.len())
+            .filter(|i| answers[*i].body == json!({"transportError": true}))
+            .collect();
         if !failed.is_empty() {
             thread::sleep(Duration::from_secs(2));
             let down: Vec<String> = failed

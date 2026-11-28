@@ -11,7 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_primitives::{U256, keccak256};
+use alloy_primitives::{Address, U256, keccak256};
+use base_common_precompiles::B20Variant;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -1077,7 +1078,9 @@ impl RpcCampaign {
 
     /// [`Self::ACCEPTED_PRECOMPILE_DELEGATION`] with base's index, when the nodes disagree on
     /// an eth\_call, eth\_estimateGas or eth\_createAccessList whose state overrides give a
-    /// precompile address (0x01 to 0x11, or 0x100) code `0xef0100` followed by an address.
+    /// precompile address (0x01 to 0x11, or 0x100) code `0xef0100` followed by an address, or
+    /// give a Base native precompile address (see [`Self::is_native_precompile`]) code while
+    /// that address is the call's target or the target of a delegation in the overrides.
     pub fn precompile_delegation(
         case: &RpcCase,
         normalized: &[(String, Value)],
@@ -1105,7 +1108,30 @@ impl RpcCampaign {
             let code = o["code"].as_str().unwrap_or_default().to_lowercase();
             precompile && code.len() == 2 + 46 && code.starts_with("0xef0100")
         });
-        delegated.then_some((Self::ACCEPTED_PRECOMPILE_DELEGATION, base))
+        let overrides = body["params"][2].as_object()?;
+        let lower = |v: &Value| v.as_str().unwrap_or_default().to_lowercase();
+        let reached: Vec<String> = std::iter::once(lower(&body["params"][0]["to"]))
+            .chain(overrides.values().filter_map(|o| {
+                let code = lower(&o["code"]);
+                (code.len() == 2 + 46 && code.starts_with("0xef0100"))
+                    .then(|| format!("0x{}", &code[8..]))
+            }))
+            .collect();
+        let native = overrides.iter().any(|(address, o)| {
+            let address = address.to_lowercase();
+            address.parse::<Address>().is_ok_and(Self::is_native_precompile)
+                && lower(&o["code"]).len() > 2
+                && reached.contains(&address)
+        });
+        (delegated || native).then_some((Self::ACCEPTED_PRECOMPILE_DELEGATION, base))
+    }
+
+    /// Whether `address` is a Base native precompile: the `0x8453…` and `0x8130…` system
+    /// precompiles (two prefix bytes, zeros, two index bytes) or the B-20 token range.
+    pub fn is_native_precompile(address: Address) -> bool {
+        let bytes = address.as_slice();
+        (matches!(bytes[..2], [0x84, 0x53] | [0x81, 0x30]) && bytes[2..18].iter().all(|b| *b == 0))
+            || B20Variant::has_b20_prefix(address)
     }
 
     /// [`Self::ACCEPTED_OVERFLOWING_BALANCE`] with base's index, when the nodes disagree on an
@@ -2002,6 +2028,41 @@ mod tests {
         assert_eq!(RpcCampaign::precompile_delegation(&case(past, &delegation), &ok), None);
         let high = "0x1000000000000000000000000000000000000004";
         assert_eq!(RpcCampaign::precompile_delegation(&case(high, &delegation), &ok), None);
+        // Base native precompiles: any code the override gives one, when the call reaches it
+        // directly or through a delegation in the overrides.
+        for native in [
+            "0x8453000000000000000000000000000000000002",
+            "0x813000000000000000000000000000000000aa01",
+            "0xb2000000000000000000016fec4ff1be66643835",
+        ] {
+            assert!(RpcCampaign::precompile_delegation(&case(native, &delegation), &ok).is_some());
+            assert!(RpcCampaign::precompile_delegation(&case(native, "0x602a"), &ok).is_some());
+            let via = RpcCase::new(
+                "call",
+                "eth_call",
+                json!([{"to": plain}, "latest", {
+                    plain: {"code": format!("0xef0100{}", &native[2..])},
+                    native: {"code": "0x602a"},
+                }]),
+            );
+            assert!(RpcCampaign::precompile_delegation(&via, &ok).is_some());
+            // Not accepted: the override gives the native precompile no code, or the call never
+            // reaches it.
+            let unreached = RpcCase::new(
+                "call",
+                "eth_call",
+                json!([{"to": plain}, "latest", {native: {"code": "0x602a"}}]),
+            );
+            assert_eq!(RpcCampaign::precompile_delegation(&unreached, &ok), None);
+            let no_code = RpcCase::new(
+                "call",
+                "eth_call",
+                json!([{"to": native}, "latest", {native: {"balance": "0x1"}}]),
+            );
+            assert_eq!(RpcCampaign::precompile_delegation(&no_code, &ok), None);
+        }
+        let near = "0x8453000000000000000000000000000000010002";
+        assert_eq!(RpcCampaign::precompile_delegation(&case(near, "0x602a"), &ok), None);
     }
 
     #[test]
