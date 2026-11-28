@@ -130,3 +130,11 @@ impl Node {
         }
     }
 }
+
+/// The embedded consensus layer's view of the node: what the auth port answers, without JWT.
+impl base_tiger_cl::Engine for Node {
+    fn call(&self, method: &str, params: &Value) -> Result<Value, base_tiger_cl::EngineError> {
+        Self::call(self, method, params, true)
+            .map_err(|error| base_tiger_cl::EngineError { code: error.code, message: error.message })
+    }
+}

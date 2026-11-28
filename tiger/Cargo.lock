@@ -1122,6 +1122,7 @@ dependencies = [
  "base-common-l1-fees",
  "base-common-rpc-types",
  "base-common-rpc-types-engine",
+ "base-tiger-cl",
  "base-tiger-evm",
  "base-tiger-net",
  "base-tiger-p2p",
