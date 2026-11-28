@@ -25,6 +25,8 @@ const USAGE: &str = "usage:
              [--tp2p.listen <ip:port>] [--tp2p.advertise <ip:port>] [--tp2p.bootnodes <tp2p://key@host:port,...>]
              [--tp2p.trusted <tp2p://...>] [--tp2p.serve-witness] [--tp2p.only]   (built with --features tp2p)
   tiger diff-adapter
+  tiger cl-diff-adapter   (built with --features cl-diff-adapter)
+  tiger cl-gossip <flags> (see cl/src/gossip)
   tiger bench fetch|replay (see node/src/bench.rs)";
 
 /// `tiger node` options, named as base-reth names them.
@@ -331,11 +333,25 @@ fn diff_adapter() -> Result<(), String> {
     Err("diff-adapter: build tiger with `--features diff-adapter`".to_owned())
 }
 
+/// `tiger cl-diff-adapter`: the consensus-layer fuzz harness's adapter.
+#[cfg(feature = "cl-diff-adapter")]
+fn cl_diff_adapter() -> Result<(), String> {
+    base_tiger_cl::Adapter::run().map_err(|error| error.to_string())
+}
+
+/// `tiger cl-diff-adapter` in a build without it.
+#[cfg(not(feature = "cl-diff-adapter"))]
+fn cl_diff_adapter() -> Result<(), String> {
+    Err("cl-diff-adapter: build tiger with `--features cl-diff-adapter`".to_owned())
+}
+
 fn main() -> ExitCode {
     base_tiger_evm::install_ecrecover_cache();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("diff-adapter") => diff_adapter(),
+        Some("cl-diff-adapter") => cl_diff_adapter(),
+        Some("cl-gossip") => base_tiger_cl::GossipNode::run(args[1..].iter().cloned()),
         Some("node") => NodeArgs::parse(&args[1..]).and_then(NodeArgs::run),
         Some("bench") => base_tiger::bench(&args[1..]),
         _ => Err(USAGE.to_owned()),
