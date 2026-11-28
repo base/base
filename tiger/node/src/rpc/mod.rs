@@ -108,12 +108,18 @@ fn param<T: serde::de::DeserializeOwned>(params: &Value, index: usize) -> Result
 
 impl Node {
     /// Answers one non-Engine JSON-RPC method, again when a reorg dropped the block whose state
-    /// it read (see [`RpcError::REORGED`]). A block that stays dropped, as one named by a hash
-    /// does, ends in that read's error.
+    /// it read (see [`RpcError::REORGED`]), or when it failed while the datadir unwound: a read
+    /// of history from before the unwind can find its static files cut (`StateView` fails such
+    /// reads), and the next attempt reads the unwound datadir. A block that stays dropped, as
+    /// one named by a hash does, ends in that read's error.
     pub fn rpc(&self, method: &str, p: &Value) -> Result<Value, RpcError> {
         for _ in 1..STATE_ATTEMPTS {
+            let heals = self.chain.read().expect("chain lock").db.datadir.heals();
             match self.rpc_once(method, p) {
                 Err(error) if error.code == RpcError::REORGED => {}
+                Err(error)
+                    if error.code == -32603
+                        && self.chain.read().expect("chain lock").db.datadir.heals() != heals => {}
                 answer => return answer,
             }
         }

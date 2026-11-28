@@ -13,7 +13,7 @@ use std::{
     collections::BTreeMap,
     io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use alloy_eips::eip2718::Encodable2718;
@@ -110,6 +110,8 @@ pub struct Datadir {
     pub rocks: Rocks,
     /// A failed commit's heal failed too (such as on a full disk): the next write heals first.
     unhealed: AtomicBool,
+    /// Heals started, counted before each cuts or reloads anything (see [`Self::heals`]).
+    heals: AtomicU64,
     /// Held by the one [`WriteTxn`] from before its heal through its commit's heals. Static
     /// files hold the open transaction's pending rows in memory, and a heal reloads them from
     /// disk and rewrites their `.conf` files, so a heal must not run beside another heal or an
@@ -131,6 +133,7 @@ impl Datadir {
             static_files,
             rocks,
             unhealed: AtomicBool::new(false),
+            heals: AtomicU64::new(0),
             writer: std::sync::Mutex::new(()),
         };
         let settings = datadir.db.read()?.get(datadir.db.dbi(Table::Metadata), STORAGE_SETTINGS_KEY)?.map(<[u8]>::to_vec);
@@ -193,6 +196,7 @@ impl Datadir {
     pub fn write(&self) -> Result<WriteTxn<'_>, StoreError> {
         let writer = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.unhealed.load(Ordering::SeqCst) {
+            self.heals.fetch_add(1, Ordering::SeqCst);
             self.static_files.reopen()?;
             self.heal()?;
             self.unhealed.store(false, Ordering::SeqCst);
@@ -208,8 +212,17 @@ impl Datadir {
         })
     }
 
+    /// How many heals have started. Static files and RocksDB are outside MDBX's read snapshots,
+    /// and a heal cuts them back to a lower tip (an unwind) before later commits append other
+    /// blocks under the same numbers. A reader of history that loads this before its MDBX read
+    /// transaction and finds it unchanged after reading saw the files its snapshot names.
+    pub fn heals(&self) -> u64 {
+        self.heals.load(Ordering::SeqCst)
+    }
+
     /// Cuts RocksDB history and static files back to the MDBX tip.
     pub fn heal(&self) -> Result<(), StoreError> {
+        self.heals.fetch_add(1, Ordering::SeqCst);
         let tip = self.tip()?;
         let keep = |last: Option<u64>| match (last, tip) {
             (Some(last), Some(tip)) => last > tip,
@@ -367,6 +380,7 @@ impl WriteTxn<'_> {
             // this): reload the static files from disk and cut them back now, as a restart would,
             // so the next write starts from the MDBX tip.
             drop(self.txn.take());
+            datadir.heals.fetch_add(1, Ordering::SeqCst);
             if let Err(heal) = datadir.static_files.reopen().map_err(StoreError::from).and_then(|()| datadir.heal()) {
                 datadir.unhealed.store(true, Ordering::SeqCst);
                 return Err(StoreError::Corrupt(format!("{error}; healing after it: {heal}")));

@@ -645,6 +645,7 @@ impl StateDb {
     /// A read view of the state after stored block `block` with `overlays` (blocks after it,
     /// oldest first) applied in memory.
     pub fn view(&self, block: u64, overlays: Vec<BlockChanges>) -> Result<StateView<'_>, TrieError> {
+        let heals = self.datadir.heals();
         let txn = self.datadir.db.read()?;
         let tip = Datadir::tip_in(&txn, &self.datadir.db)?.ok_or_else(|| TrieError::Corrupt("empty datadir".into()))?;
         if block > tip {
@@ -663,17 +664,18 @@ impl StateDb {
             return Err(TrieError::Corrupt(format!("view at {block} below the history pruned up to block {pruned}")));
         }
         let overlays = overlays.into_iter().map(|c| (c.normalized(), c)).collect();
-        Ok(StateView { db: self, txn, block, tip, mem: None, mem_reverts: None, overlays, state: std::cell::OnceCell::new() })
+        Ok(StateView { db: self, txn, block, tip, heals, mem: None, mem_reverts: None, overlays, state: std::cell::OnceCell::new() })
     }
 
     /// A read view of the state after the canonical blocks merged in `mem` (over the stored tip)
     /// with `overlays` (blocks after them, oldest first) on top. Full states only.
     pub fn view_mem(&self, mem: std::sync::Arc<MemState>, overlays: Vec<BlockChanges>) -> Result<StateView<'_>, TrieError> {
         assert!(!self.partial, "a partial state keeps no in-memory layer");
+        let heals = self.datadir.heals();
         let txn = self.datadir.db.read()?;
         let tip = Datadir::tip_in(&txn, &self.datadir.db)?.ok_or_else(|| TrieError::Corrupt("empty datadir".into()))?;
         let overlays = overlays.into_iter().map(|c| (c.normalized(), c)).collect();
-        Ok(StateView { db: self, txn, block: tip, tip, mem: Some(mem), mem_reverts: None, overlays, state: std::cell::OnceCell::new() })
+        Ok(StateView { db: self, txn, block: tip, tip, heals, mem: Some(mem), mem_reverts: None, overlays, state: std::cell::OnceCell::new() })
     }
 
     /// A read view of the state after an in-memory canonical block below the head of `mem`, as
@@ -695,6 +697,7 @@ impl StateDb {
         if newer.iter().any(|state| state.storages.values().any(|storage| storage.wiped)) {
             return Err(TrieError::Corrupt("a reverted block wipes a storage".into()));
         }
+        let heals = self.datadir.heals();
         let txn = self.datadir.db.read()?;
         let tip = Datadir::tip_in(&txn, &self.datadir.db)?.ok_or_else(|| TrieError::Corrupt("empty datadir".into()))?;
         let reverts = match from {
@@ -726,6 +729,7 @@ impl StateDb {
             txn,
             block: tip,
             tip,
+            heals,
             mem: Some(mem),
             mem_reverts: Some(reverts),
             overlays,
@@ -841,6 +845,8 @@ pub struct StateView<'d> {
     txn: Txn<Ro>,
     block: u64,
     tip: u64,
+    /// [`Datadir::heals`] before `txn` opened.
+    heals: u64,
     /// The in-memory canonical blocks between the stored tip and the overlays.
     mem: Option<std::sync::Arc<MemState>>,
     /// The values, at an in-memory block below `mem`'s head, of the keys the blocks after it
@@ -867,7 +873,9 @@ impl StateView<'_> {
             return Ok(state);
         }
         let mut state = if self.block < self.tip {
-            self.db.reverts(&self.txn, self.block + 1, self.tip)?
+            let reverts = self.db.reverts(&self.txn, self.block + 1, self.tip);
+            self.check_heals()?;
+            reverts?
         } else {
             self.mem_reverts.clone().unwrap_or_default()
         };
@@ -890,18 +898,10 @@ impl StateView<'_> {
             return Ok(account.map(AccountInfo::from_account));
         }
         if self.block < self.tip {
-            let rocks = &self.db.datadir.rocks;
-            let change = History::first_change_after(rocks, RocksTable::AccountsHistory, address.as_slice(), self.block)
-                .map_err(TrieError::Corrupt)?;
-            if let Some(change) = change.filter(|c| *c <= self.tip) {
-                let rows = self.db.datadir.static_files.changeset(Segment::AccountChangeSets, change)?.unwrap_or_default();
-                for row in rows {
-                    let row = AccountBeforeTx::from_bytes(&row)?;
-                    if row.address == address {
-                        return Ok(row.info.map(AccountInfo::from_account));
-                    }
-                }
-                return Err(TrieError::Corrupt(format!("history names block {change} for {address}, its changeset does not")));
+            let found = self.account_history(address);
+            self.check_heals()?;
+            if let Some(account) = found? {
+                return Ok(account);
             }
         }
         Ok(self.db.tip_account(&self.txn, key)?.map(AccountInfo::from_account))
@@ -937,28 +937,64 @@ impl StateView<'_> {
             }
         }
         if self.block < self.tip {
-            let rocks = &self.db.datadir.rocks;
-            let prefix = [address.as_slice(), slot.as_slice()].concat();
-            let change = History::first_change_after(rocks, RocksTable::StoragesHistory, &prefix, self.block)
-                .map_err(TrieError::Corrupt)?
-                .filter(|c| *c <= self.tip);
-            let wipe = self.first_wipe_after(key)?;
-            match (change, wipe) {
-                (_, Some(wipe)) if change.is_none_or(|c| wipe <= c) => return self.wiped_value(wipe, key, hashed_slot),
-                (Some(change), _) => {
-                    let rows = self.db.datadir.static_files.changeset(Segment::StorageChangeSets, change)?.unwrap_or_default();
-                    for row in rows {
-                        let row = StorageBeforeTx::from_bytes(&row)?;
-                        if row.address == address && row.slot == slot {
-                            return Ok(row.value);
-                        }
-                    }
-                    return Err(TrieError::Corrupt(format!("history names block {change} for a slot of {address}")));
-                }
-                _ => {}
+            let found = self.storage_history(address, slot, key, hashed_slot);
+            self.check_heals()?;
+            if let Some(value) = found? {
+                return Ok(value);
             }
         }
         self.db.tip_slot(&self.txn, key, hashed_slot)
+    }
+
+    /// The account at `address` from the history after this view's block: `None` when no block
+    /// up to the tip changed it.
+    fn account_history(&self, address: Address) -> Result<Option<Option<AccountInfo>>, TrieError> {
+        let rocks = &self.db.datadir.rocks;
+        let change = History::first_change_after(rocks, RocksTable::AccountsHistory, address.as_slice(), self.block)
+            .map_err(TrieError::Corrupt)?;
+        let Some(change) = change.filter(|c| *c <= self.tip) else { return Ok(None) };
+        let rows = self.db.datadir.static_files.changeset(Segment::AccountChangeSets, change)?.unwrap_or_default();
+        for row in rows {
+            let row = AccountBeforeTx::from_bytes(&row)?;
+            if row.address == address {
+                return Ok(Some(row.info.map(AccountInfo::from_account)));
+            }
+        }
+        Err(TrieError::Corrupt(format!("history names block {change} for {address}, its changeset does not")))
+    }
+
+    /// The value of a slot from the history after this view's block: `None` when no block up to
+    /// the tip changed or wiped it.
+    fn storage_history(&self, address: Address, slot: B256, key: B256, hashed_slot: B256) -> Result<Option<U256>, TrieError> {
+        let rocks = &self.db.datadir.rocks;
+        let prefix = [address.as_slice(), slot.as_slice()].concat();
+        let change = History::first_change_after(rocks, RocksTable::StoragesHistory, &prefix, self.block)
+            .map_err(TrieError::Corrupt)?
+            .filter(|c| *c <= self.tip);
+        let wipe = self.first_wipe_after(key)?;
+        match (change, wipe) {
+            (_, Some(wipe)) if change.is_none_or(|c| wipe <= c) => Ok(Some(self.wiped_value(wipe, key, hashed_slot)?)),
+            (Some(change), _) => {
+                let rows = self.db.datadir.static_files.changeset(Segment::StorageChangeSets, change)?.unwrap_or_default();
+                for row in rows {
+                    let row = StorageBeforeTx::from_bytes(&row)?;
+                    if row.address == address && row.slot == slot {
+                        return Ok(Some(row.value));
+                    }
+                }
+                Err(TrieError::Corrupt(format!("history names block {change} for a slot of {address}")))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// An error when a heal started since the view opened: the static files and RocksDB it
+    /// read may hold another branch's blocks, or none, above the datadir's new tip.
+    fn check_heals(&self) -> Result<(), TrieError> {
+        if self.db.datadir.heals() != self.heals {
+            return Err(TrieError::Store("the datadir unwound during the read".into()));
+        }
+        Ok(())
     }
 
     /// The first block after this view's block that wiped `key`'s storage.

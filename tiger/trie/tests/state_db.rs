@@ -444,3 +444,46 @@ fn in_memory_layer_reads_roots_and_batched_commits() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// A view of a past block opened before an unwind reads history from static files and RocksDB,
+/// which are outside its MDBX snapshot: after the unwind cuts them and another branch commits
+/// under the same numbers, its reads fail instead of answering from the other branch.
+#[test]
+fn views_opened_before_an_unwind_fail_their_history_reads() {
+    let dir = temp("unwind-view");
+    let db = StateDb::open(&dir).unwrap();
+    let address = Address::with_last_byte(7);
+    let block = |nonce: u64, value: u64| BlockChanges {
+        accounts: vec![(address, Some(AccountInfo { nonce, balance: U256::from(1), code_hash: KECCAK_EMPTY }))],
+        storage: vec![(address, U256::from(1), U256::from(value))],
+        ..Default::default()
+    };
+    let commit = |number: u64, changes: &BlockChanges| {
+        let mut w = db.write().unwrap();
+        db.commit_block(&mut w, number, changes).unwrap();
+        w.commit().unwrap();
+    };
+    for (number, value) in [(0, 10), (1, 11), (2, 12), (3, 13)] {
+        commit(number, &block(number, value));
+    }
+    // Opened on the old branch: the state after block 2 is nonce 2, slot 12.
+    let accounts = db.view(2, Vec::new()).unwrap();
+    let slots = db.view(2, Vec::new()).unwrap();
+    let root = db.view(2, Vec::new()).unwrap();
+    db.unwind_to(1).unwrap();
+    for (number, value) in [(2, 22), (3, 23)] {
+        commit(number, &block(number + 20, value));
+    }
+    let unwound = |error: base_tiger_trie::TrieError| error.to_string().contains("unwound");
+    // Block 3' records what block 2' left (nonce 22, slot 22), not what block 2 left.
+    assert!(accounts.account(address).is_err_and(unwound));
+    assert!(slots.storage(address, U256::from(1)).is_err_and(unwound));
+    assert!(root.state_root(None).is_err_and(unwound));
+    // A view opened after the unwind reads the new branch.
+    let view = db.view(2, Vec::new()).unwrap();
+    assert_eq!(view.account(address).unwrap().unwrap().nonce, 22);
+    assert_eq!(view.storage(address, U256::from(1)).unwrap(), U256::from(22));
+    drop((accounts, slots, root, view));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
