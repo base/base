@@ -140,7 +140,14 @@ impl HttpClient {
         Some(end + len)
     }
 
-    fn parse(buf: &[u8]) -> RawResponse {
+    fn parse(mut buf: &[u8]) -> RawResponse {
+        // Skip interim responses (`100 Continue`) before the final one.
+        while buf.starts_with(b"HTTP/1.1 1") || buf.starts_with(b"HTTP/1.0 1") {
+            match buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                Some(end) if end + 4 < buf.len() => buf = &buf[end + 4..],
+                _ => break,
+            }
+        }
         let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
             return RawResponse {
                 status: 0,

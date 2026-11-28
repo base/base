@@ -341,7 +341,7 @@ impl SafeDbDump {
         };
         let differing: Vec<u64> = keys.into_iter().filter(|k| a.1.get(k) != b.1.get(k)).collect();
         let mut anchors: [Vec<(u64, u64)>; 2] = [Vec::new(), Vec::new()];
-        for &k in differing.iter().filter(|k| **k >= joined) {
+        for &k in &differing {
             for (side, m) in [a.1, b.1].iter().enumerate() {
                 if let Some(e) = m.get(&k)
                     && is_anchor(k, e)
@@ -351,7 +351,7 @@ impl SafeDbDump {
             }
         }
         for k in differing {
-            if k < joined {
+            if k < joined && !anchors.iter().flatten().any(|(ak, _)| *ak == k) {
                 expected.entry("pre-join".into()).or_default().push(k);
             } else if anchors.iter().flatten().any(|(ak, _)| *ak == k) {
                 expected.entry("reset-anchor".into()).or_default().push(k);
