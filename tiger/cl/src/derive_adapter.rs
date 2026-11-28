@@ -143,11 +143,13 @@ impl Session {
             std::mem::take(&mut self.driver.resets).into_iter().map(|head| json!({ "safeHead": head })).collect();
         json!({
             "ok": true,
-            "safe": heads.sync.safe_head,
-            "finalized": heads.sync.finalized_head,
-            "unsafe": heads.sync.unsafe_head,
-            "origin": heads.derivation_origin,
-            "resets": resets,
+            "report": {
+                "safe": heads.sync.safe_head,
+                "finalized": heads.sync.finalized_head,
+                "unsafe": heads.sync.unsafe_head,
+                "origin": heads.derivation_origin,
+                "resets": resets,
+            },
         })
     }
 }
