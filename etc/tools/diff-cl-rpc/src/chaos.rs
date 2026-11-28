@@ -20,11 +20,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use base_tiger_chaos::{SmallDisk, StoreFault};
 use eyre::{Context, bail};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::Serialize;
 use serde_json::{Value, json};
+
+use base_tiger_chaos::{SmallDisk, StoreFault};
 
 use crate::{JsonRpc, Node, SafeDbDump, SafeHeadEntry, SyncCheck};
 
@@ -466,9 +467,7 @@ impl Chaos {
         // Right after opening, heads not yet loaded read as zero; wait for the safe head.
         let mut reopened = reopened;
         let start = Instant::now();
-        while reopened["safe_l2"]["number"].as_u64().unwrap_or(0) == 0
-            && start.elapsed() < Duration::from_secs(120)
-        {
+        while reopened["safe_l2"]["number"].as_u64().unwrap_or(0) == 0 && start.elapsed() < Duration::from_secs(120) {
             thread::sleep(Duration::from_millis(200));
             if let Ok(s) = JsonRpc::sync_status(&self.target) {
                 reopened = s;

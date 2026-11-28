@@ -70,9 +70,7 @@ impl Normalizer {
                     }
                 }
                 // Block lists come from hash sets, so their order is arbitrary.
-                "opp2p_listBlockedPeers"
-                | "opp2p_listBlockedAddrs"
-                | "opp2p_listBlockedSubnets" => {
+                "opp2p_listBlockedPeers" | "opp2p_listBlockedAddrs" | "opp2p_listBlockedSubnets" => {
                     if let Some(a) = result.as_array_mut() {
                         a.sort_by_key(|v| v.to_string());
                     }
