@@ -11,7 +11,10 @@ use alloy_rpc_types_eth::{BlockOverrides, TransactionRequest, state::StateOverri
 use base_common_genesis::BaseFeature;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_common_consensus::Predeploys;
-use base_tiger_evm::{BaseEvmTypes, BaseForkActivations, BaseSpecId, BaseTime, BaseTxEnvelope, BaseTxHandlerHooks, BlockRules};
+use base_tiger_evm::{
+    BaseEvmTypes, BaseForkActivations, BaseSpecId, BaseTime, BaseTxEnvelope, BaseTxHandlerHooks, BlockRules,
+    TxBaseSimulation,
+};
 use evm2::{
     AccountInfo, BlockStateAccumulator, Evm, EvmFeatures, SpecId, TxResult,
     bytecode::Bytecode,
@@ -569,21 +572,6 @@ impl Node {
         Ok(((balance - tx.value) / U256::from(tx.gas_price)).saturating_to())
     }
 
-    /// Parses a request and rejects what base-reth routes elsewhere: Base transaction requests
-    /// (`0x79` or account-abstraction fields).
-    pub(super) fn plain_request(&self, p: &Value, block: Option<&Value>, method: &str) -> Result<TransactionRequest, RpcError> {
-        let request: BaseTransactionRequest = param(p, 0)?;
-        if request.as_base_tx().is_some() {
-            if method == "eth_createAccessList" {
-                return Err(RpcError::invalid_params(
-                    "Base transaction requests are supported only by eth_call and eth_estimateGas".into(),
-                ));
-            }
-            return Err(self.base_tx_unsupported(block));
-        }
-        Ok(request.into())
-    }
-
     /// base-reth's `TxBaseEverestGate`: the block `tag` names (`pending` is the head), which must
     /// exist and be at or after Everest, or `-32602`.
     pub(super) fn everest_gate(&self, tag: Option<&Value>) -> Result<Arc<StoredBlock>, RpcError> {
@@ -595,15 +583,6 @@ impl Node {
             return Err(RpcError::invalid_params(BASE_TX_PRE_EVEREST_RPC_ERROR.into()));
         }
         Ok(block)
-    }
-
-    /// The error for a Base transaction request: before Everest base-reth rejects it with
-    /// `-32602`; simulating one after Everest is not wired into tiger's RPC yet.
-    fn base_tx_unsupported(&self, block: Option<&Value>) -> RpcError {
-        match self.everest_gate(block) {
-            Ok(_) => RpcError::internal("Base transaction simulation is not supported yet".into()),
-            Err(error) => error,
-        }
     }
 
     /// Prepares an `eth_call`-style execution: the EVM with overrides applied, the transaction
@@ -790,7 +769,11 @@ impl Node {
     }
 
     fn eth_call(&self, p: &Value) -> Result<Value, RpcError> {
-        let request = self.plain_request(p, p.get(1), "eth_call")?;
+        let request: BaseTransactionRequest = param(p, 0)?;
+        if request.as_base_tx().is_some() {
+            return self.base_tx_simulate(p, &request, TxBaseSimulation::Call);
+        }
+        let request: TransactionRequest = request.into();
         let state_overrides: Option<StateOverride> = param(p, 2)?;
         let block_overrides: Option<BlockOverrides> = param(p, 3)?;
         let mut block = self.call_block(p.get(1), true)?;
@@ -808,7 +791,11 @@ impl Node {
     }
 
     fn estimate_gas(&self, p: &Value) -> Result<Value, RpcError> {
-        let request = self.plain_request(p, p.get(1), "eth_estimateGas")?;
+        let request: BaseTransactionRequest = param(p, 0)?;
+        if request.as_base_tx().is_some() {
+            return self.base_tx_simulate(p, &request, TxBaseSimulation::Estimate);
+        }
+        let request: TransactionRequest = request.into();
         let state_overrides: Option<StateOverride> = param(p, 2)?;
         let block_overrides: Option<BlockOverrides> = param(p, 3)?;
         let mut block = self.call_block(p.get(1), true)?;
@@ -930,7 +917,8 @@ impl Node {
     fn create_access_list(&self, p: &Value) -> Result<Value, RpcError> {
         // reth resolves the block and applies the state overrides before the request turns
         // into a transaction environment, which is where a Base transaction is rejected.
-        let base_tx = param::<BaseTransactionRequest>(p, 0)?.as_base_tx().is_some();
+        let request: BaseTransactionRequest = param(p, 0)?;
+        let base_tx = request.as_base_tx().is_some();
         let state_overrides: Option<StateOverride> = param(p, 2)?;
         let mut block = self.call_block(p.get(1), false)?;
         if let (true, Some(overrides)) = (base_tx, &state_overrides) {
@@ -939,7 +927,12 @@ impl Node {
             let mut evm = self.call_evm(&chain, &state, &block, CallKind::Call);
             Self::apply_state_overrides(&mut evm, overrides).map_err(|error| state.read_error(error))?;
         }
-        let request = self.plain_request(p, p.get(1), "eth_createAccessList")?;
+        if base_tx {
+            return Err(RpcError::invalid_params(
+                "Base transaction requests are supported only by eth_call and eth_estimateGas".into(),
+            ));
+        }
+        let request: TransactionRequest = request.into();
         let initial = request.access_list.clone().unwrap_or_default();
         let chain = self.chain.read().expect("chain lock");
         let state = self.rpc_state(&chain, &block.parent)?;
@@ -1119,6 +1112,49 @@ mod tests {
         assert_eq!(call(&node, "eth_call", starved)["error"]["message"], json!("out of gas: gas required exceeds: 21001"));
         // Revert output that is UTF-8 is the reason.
         assert_eq!(message("eth_call", "0x6468656c6c6f5f526005601bfd"), json!("execution reverted: hello"));
+    }
+
+    /// Base transaction requests after Everest are simulated with base-reth's answers: the
+    /// request's conversion errors, the pipeline's rejections and a phase revert.
+    #[test]
+    fn base_transactions_are_simulated_as_base_reth() {
+        let mut config = super::super::test_utils::genesis()["config"].clone();
+        config["base"] = json!({ "azul": 0, "beryl": 0, "cobalt": 0, "denim": 0, "everest": 0 });
+        config["activationAdminAddress"] = json!("0x00000000000000000000000000000000000000ad");
+        // A linked `BaseTime` stand-in that returns slot 0.
+        let base_time = "0x4200000000000000000000000000000000000030";
+        let alloc = json!({ base_time: { "balance": "0x0", "code": "0x5f545f5260205ff3", "storage": {
+            "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc": "0x01"
+        } } });
+        let node = node_with(0, json!({ "config": config, "alloc": alloc }));
+        let sender = "0xbc2b51da87156094b1f40db03e131db92bc73c1f";
+        let base_tx = json!({ "from": sender, "type": "0x79" });
+        assert_eq!(call(&node, "eth_call", json!([base_tx]))["result"], json!("0x"));
+        // At `pending` the calls see the forecast millisecond part (block 1 is at 200 ms).
+        let read = json!({ "from": sender, "to": base_time, "type": "0x79" });
+        assert_eq!(call(&node, "eth_call", json!([read, "pending"]))["result"], json!(format!("0x{:064x}", 200)));
+        assert_eq!(call(&node, "eth_estimateGas", json!([base_tx]))["result"], json!("0x4344"));
+        let error = |method: &str, request: Value| {
+            let reply = call(&node, method, json!([request]));
+            (reply["error"]["code"].clone(), reply["error"]["message"].clone(), reply["error"]["data"].clone())
+        };
+        let no_sender = (
+            json!(-32602),
+            json!("invalid Base transaction estimate request: no sender account: set `sender` or `from`"),
+            Value::Null,
+        );
+        assert_eq!(error("eth_call", json!({ "type": "0x79" })), no_sender);
+        assert_eq!(error("eth_estimateGas", json!({ "type": "0x79" })), no_sender);
+        let starved = json!({ "from": sender, "gas": "0x4344", "to": format!("0x{}", "00".repeat(20)), "type": "0x79" });
+        let floor = json!("Base transaction rejected: Base transaction gas limit is below the EIP-7623 calldata floor");
+        assert_eq!(error("eth_estimateGas", starved), (json!(-32003), floor, Value::Null));
+        // A zero sender cannot be published to the transaction context.
+        let zero = json!({ "from": format!("0x{}", "00".repeat(20)), "type": "0x79" });
+        assert_eq!(error("eth_call", zero), (json!(-32003), json!("Base transaction rejected: Panic(Assert)"), Value::Null));
+        let reverted = json!({ "from": sender, "to": REVERTER, "type": "0x79" });
+        assert_eq!(error("eth_estimateGas", reverted), (json!(3), json!("execution reverted"), json!("0xaa")));
+        // createAccessList still rejects them.
+        assert_eq!(error("eth_createAccessList", base_tx).0, json!(-32602));
     }
 
     #[test]

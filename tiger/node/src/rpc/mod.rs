@@ -84,6 +84,7 @@ impl RpcConfig {
     }
 }
 
+mod base_tx;
 mod blocks;
 mod call;
 mod config;

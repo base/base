@@ -134,6 +134,9 @@ pub enum TxBaseError {
     FeeOverflow,
     /// A Base transaction reached the simulation path before Everest.
     NotActive,
+    /// The sender or payer published to the transaction context is zero, which would read as
+    /// unset. Only a simulation can name a zero sender.
+    ZeroContextIdentity,
 }
 
 impl core::fmt::Display for TxBaseError {
@@ -182,6 +185,8 @@ impl core::fmt::Display for TxBaseError {
             Self::FeeCapBelowBaseFee => f.write_str("max_fee_per_gas is below the base fee"),
             Self::FeeOverflow => f.write_str("Base transaction fee overflow"),
             Self::NotActive => f.write_str("Base transactions are not active before Everest"),
+            // The reference's precompile-storage assertion failure, `Panic(PanicKind::Assert)`.
+            Self::ZeroContextIdentity => f.write_str("Panic(Assert)"),
         }
     }
 }
@@ -515,7 +520,7 @@ impl TxBaseExecutor {
         if !tx.nonce_key.is_zero() && tx.nonce_key != TxBaseConstants::NONCE_KEY_MAX {
             let _ = NonceManager::increment_nonce(evm, sender, tx.nonce_key)?;
         }
-        Self::set_tx_context(evm, sender, payer);
+        Self::set_tx_context(evm, sender, payer)?;
         Ok(outcome)
     }
 
@@ -613,7 +618,7 @@ impl TxBaseExecutor {
         }
 
         // 7. Publish the transaction context.
-        Self::set_tx_context(evm, sender, payer);
+        Self::set_tx_context(evm, sender, payer)?;
         Ok(outcome)
     }
 
@@ -720,9 +725,15 @@ impl TxBaseExecutor {
     }
 
     /// Writes the sender, payer and sender actor id to the transaction-context precompile's
-    /// transient storage. All three are non-zero, so a zero slot keeps meaning "unset".
-    fn set_tx_context(evm: &mut Evm<'_, BaseEvmTypes>, sender: Address, payer: Address) {
-        assert!(!sender.is_zero() && !payer.is_zero(), "Base tx sender and payer are non-zero");
+    /// transient storage. All three must be non-zero, so a zero slot keeps meaning "unset".
+    fn set_tx_context(
+        evm: &mut Evm<'_, BaseEvmTypes>,
+        sender: Address,
+        payer: Address,
+    ) -> HandlerResult<()> {
+        if sender.is_zero() || payer.is_zero() {
+            return Err(HandlerError::external(TxBaseError::ZeroContextIdentity));
+        }
         let sender_word = U256::from_be_bytes(sender.into_word().0);
         let payer_word = U256::from_be_bytes(payer.into_word().0);
         let state = evm.state_mut();
@@ -730,6 +741,7 @@ impl TxBaseExecutor {
         state.tstore(&TX_CONTEXT_ADDRESS, &U256::from(1), &payer_word);
         // The sender actor id is the sender address right-aligned in a word.
         state.tstore(&TX_CONTEXT_ADDRESS, &U256::from(2), &sender_word);
+        Ok(())
     }
 
     /// Bumps the sender's protocol nonce when the transaction uses it, and makes the sender
@@ -740,12 +752,13 @@ impl TxBaseExecutor {
     ) -> HandlerResult<()> {
         evm.ext_mut().tx_origin = outcome.sender;
         if outcome.bump_protocol_nonce {
-            let bumped = evm
+            // Execution's nonce validation rejects a `u64::MAX` protocol nonce; a simulation does
+            // not validate it and, as the reference, leaves it unchanged.
+            let _ = evm
                 .state_mut()
                 .account(&outcome.sender, false)
                 .map_err(HandlerError::Fatal)?
                 .bump_nonce();
-            assert!(bumped, "nonce validation rejects a u64::MAX protocol nonce");
         }
         Ok(())
     }
