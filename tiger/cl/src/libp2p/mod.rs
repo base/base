@@ -22,6 +22,17 @@ mod args;
 pub use args::{Libp2pArgs, ScoreLevel};
 
 mod bootnodes;
+mod driver;
+mod enr;
+mod identity;
+mod multistream;
+mod noise;
+mod protobuf;
+mod router;
+mod rpc;
+mod score;
+mod x25519;
+mod yamux;
 
 /// A resolved libp2p configuration (see [`Libp2pArgs::config`]).
 #[derive(Debug, Clone)]
@@ -148,7 +159,9 @@ enum Command {
 /// A handle to the running libp2p transport.
 #[derive(Debug, Clone)]
 pub struct Libp2p {
-    commands: mpsc::Sender<Command>,
+    events: mpsc::SyncSender<driver::Event>,
+    local_addr: std::net::SocketAddr,
+    local_peer: Libp2pPeerId,
 }
 
 impl Libp2p {
@@ -157,42 +170,41 @@ impl Libp2p {
         config: Libp2pConfig,
         topics: Vec<String>,
     ) -> std::io::Result<(Self, mpsc::Receiver<Libp2pMessage>)> {
-        let (commands, command_rx) = mpsc::channel();
-        let (_messages, message_rx) = mpsc::sync_channel(1024);
-        let _ = (config, topics);
-        std::thread::Builder::new().name("tiger-libp2p".into()).spawn(move || {
-            // Skeleton: the gossipsub core thread replaces this loop.
-            while let Ok(command) = command_rx.recv() {
-                match command {
-                    Command::Shutdown => break,
-                    Command::Validated(id, verdict) => {
-                        let _ = (id, verdict);
-                    }
-                    Command::Publish(topic, data) => drop((topic, data)),
-                    Command::SetTopics(topics) => drop(topics),
-                }
-            }
-        })?;
-        Ok((Self { commands }, message_rx))
+        let (events, messages, local_addr, local_peer) = driver::start(config, topics)?;
+        Ok((Self { events, local_addr, local_peer }, messages))
+    }
+
+    fn send(&self, command: Command) -> Result<(), ()> {
+        self.events.send(driver::Event::Command(command)).map_err(drop)
+    }
+
+    /// The bound TCP listen address.
+    pub fn local_addr(&self) -> std::net::SocketAddr {
+        self.local_addr
+    }
+
+    /// This node's peer id.
+    pub fn local_peer(&self) -> &Libp2pPeerId {
+        &self.local_peer
     }
 
     /// Reports the verdict on a message received from this transport.
     pub fn validated(&self, id: MessageId, verdict: Verdict) {
-        let _ = self.commands.send(Command::Validated(id, verdict));
+        let _ = self.send(Command::Validated(id, verdict));
     }
 
     /// Publishes `data` exactly as given on `topic`.
     pub fn publish(&self, topic: &str, data: Vec<u8>) {
-        let _ = self.commands.send(Command::Publish(topic.to_string(), data));
+        let _ = self.send(Command::Publish(topic.to_string(), data));
     }
 
     /// Replaces the subscribed topics.
     pub fn set_topics(&self, topics: Vec<String>) {
-        let _ = self.commands.send(Command::SetTopics(topics));
+        let _ = self.send(Command::SetTopics(topics));
     }
 
     /// Stops the transport's threads.
     pub fn shutdown(&self) {
-        let _ = self.commands.send(Command::Shutdown);
+        let _ = self.send(Command::Shutdown);
     }
 }

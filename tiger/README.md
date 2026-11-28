@@ -283,7 +283,7 @@ for malloc) made exec p90 slower in every round.
 | `precompiles/` | `base-tiger-precompiles` | Base native precompiles (activation and policy registries, B-20 tokens and factory, transaction context, nonce manager), ported from `base-common-precompiles`, with their storage module: the `PrecompileStorageProvider` boundary, the fixed gas schedule, and the slot and string/array helpers the hand-written storage layouts use. |
 | `net/` | `base-tiger-net` | Peer-to-peer networking and EL sync: discv5, RLPx, eth/69 (client and server), peers, header and body downloader. |
 | `p2p/` | `base-tiger-p2p` | Experimental tp2p protocol (feature `tp2p`, off by default): Noise XK transport, peer exchange, EL block and witness sync, and the CL gossip transport `base-consensus` can use. |
-| `cl/` | `base-tiger-cl` | The embedded consensus layer (`tiger node --cl`): base-consensus's engine driver, derivation actor and L1 watcher over the in-process EL, the L1 and beacon clients, the safe-head database, unsafe block gossip over libp2p and tp2p with its bridge, the node RPC, and (feature `diff-adapter`) the CL fuzz adapter. |
+| `cl/` | `base-tiger-cl` | The embedded consensus layer (`tiger node --cl`): base-consensus's engine driver, derivation actor and L1 watcher over the in-process EL, the L1 and beacon clients, the safe-head database, unsafe block gossip over libp2p (an in-tree subset: discv5 from `base-tiger-net` with the `opstack` ENR, noise, yamux, gossipsub v1.2 with base-consensus's scoring) and tp2p with its bridge, the node RPC, and (feature `diff-adapter`) the CL fuzz adapter. |
 | `node/` | `base-tiger` | The `tiger` binary: node, Engine API, JSON-RPC, and (feature `diff-adapter`) the differential fuzz adapter. |
 
 ## Dependencies
@@ -308,10 +308,10 @@ Every direct dependency and why it is here. Anything not listed is pulled in by 
 | `alloy-rpc-types-engine`, `base-common-rpc-types-engine` | Engine API payload, attribute, forkchoice and envelope wire types, and base-reth's payload id. |
 | `alloy-rpc-types-eth`, `base-common-rpc-types` | JSON-RPC block, transaction and receipt shapes, so responses serialize as base-reth's do. |
 | `serde`, `serde_json` | JSON-RPC and the diff adapter protocol. |
-| `secp256k1` | Node keys, ECDH and signatures for RLPx, discv5 and ENRs (libsecp256k1, already in evm2's tree). |
+| `secp256k1` | Node keys, ECDH and signatures for RLPx, discv5 and ENRs, and (cl) the libp2p identity key: peer ids, noise handshake signatures (libsecp256k1, already in evm2's tree). |
 | `aes`, `ctr` | AES-256-CTR for RLPx ECIES and frame encryption, and AES-128-CTR for discv5 packet headers (`ring` has no CTR mode). |
-| `ring` | SHA-256 and HMAC for the RLPx ECIES KDF and MAC, discv5's HKDF, and HS256 Engine API JWTs; AES-128-GCM for discv5 messages (already in the tree as rustls's provider). |
-| `getrandom` | Random node keys, nonces and ephemeral keys from the OS. |
+| `ring` | SHA-256 and HMAC for the RLPx ECIES KDF and MAC, discv5's HKDF, and HS256 Engine API JWTs; AES-128-GCM for discv5 messages (already in the tree as rustls's provider). In the CL's libp2p transport: SHA-256 for noise and peer ids, ChaCha20-Poly1305 for noise, Ed25519 verification of peers' identity keys. Its X25519 is not used: ring's agreement keys are single-use and noise XX uses each ephemeral key twice, so `cl/src/libp2p/x25519.rs` is a hand-written RFC 7748 ladder. |
+| `getrandom` | Random node keys, nonces and ephemeral keys from the OS (also the CL's noise keys). |
 | `rustls` | TLS for an `https://` stateless upstream (operators' proof endpoints are https) and, in the consensus layer, for `https://` L1 RPC and beacon endpoints; `ring` provider, no aws-lc. |
 | `webpki-roots` | The Mozilla root certificates rustls verifies the upstream's certificate against. |
 | `base-protocol`, `base-consensus-derive`, `base-consensus-upgrades` (cl) | The derivation specification, reused unchanged as the EL reuses `base-common-*`: frames, channels, singular and span batches and their validity rules, the pipeline stages (Holocene and later), the attributes builder and the upgrade transactions. No reth or revm in their trees; they bring `brotli` and `miniz_oxide` (channel decompression, which tiger would otherwise have to write) and `unsigned-varint`. |
@@ -336,6 +336,8 @@ Every direct dependency and why it is here. Anything not listed is pulled in by 
 | `store/src/rocks.rs` | options from reth `crates/storage/provider/src/providers/rocksdb/provider.rs`; roaring treemap format of the `roaring` crate 0.11 as reth's `IntegerList` uses it | same | Hand-written roaring serializer (array and bitmap containers) and history sharding as reth's. |
 | `store/src/block_codec.rs` | hand-written after reth-codecs 0.8.2 (`alloy/transaction/*`, `alloy/{signature,access_list,authorization_list,log}.rs`, the `Compact`/`CompactZstd` derives) and base/base `crates/common/consensus/src/reth_compat.rs` (MIT/Apache-2.0) | reth-codecs 0.8.2 at base/reth `2b20e42` | Byte-identical against a base-reth datadir (Base native transactions: round-trip tested only). |
 | `store/zstd/*_dictionary.bin` | `reth-zstd-compressors` 0.8.2 (MIT OR Apache-2.0) | same | Unchanged. |
+| `cl/src/libp2p/router.rs`, `cl/src/libp2p/score.rs` | hand-written after rust-libp2p `protocols/gossipsub/src/{behaviour,peer_score,mcache,gossip_promises}.rs` (MIT) | libp2p-gossipsub 0.49.5 | Sans-IO port of the behaviour and peer score base-consensus runs, with base-consensus's parameters; backoffs expire by time instead of heartbeat buckets. |
+| `cl/src/libp2p/{protobuf,rpc,noise,yamux,multistream}.rs` | hand-written after quick-protobuf 0.8, libp2p-noise 0.46, yamux 0.13.10 and multistream-select 0.13 (MIT) | as named | Wire formats and their decoders' quirks (varint rules, field order, empty payloads), not code. |
 | `store/src/codec.rs` (header) | reth-codecs 0.8.2 `alloy/header.rs` | same | Hand-written, byte-identical against a base-reth datadir. |
 | `store/src/datadir.rs` | commit order and heal after reth's static file and RocksDB consistency checks | same | Hand-written. |
 | `store/build.rs` | reth `crates/storage/libmdbx-rs/mdbx-sys/build.rs` | same | Without bindgen. |

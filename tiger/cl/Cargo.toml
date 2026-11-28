@@ -47,6 +47,7 @@ snap.workspace = true
 # libp2p transport (src/libp2p)
 secp256k1 = { workspace = true, features = ["std", "global-context"] }
 getrandom = { workspace = true, features = ["std"] }
+base-tiger-net.workspace = true
 
 [dev-dependencies]
 k256.workspace = true

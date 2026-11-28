@@ -1262,6 +1262,7 @@ dependencies = [
  "base-consensus-derive",
  "base-consensus-upgrades",
  "base-protocol",
+ "base-tiger-net",
  "base-tiger-p2p",
  "c-kzg",
  "getrandom 0.3.4",
