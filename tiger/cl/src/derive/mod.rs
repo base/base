@@ -305,4 +305,8 @@ impl crate::Pipeline for Derivation {
     fn origin(&self) -> Option<BlockInfo> {
         Self::origin(self)
     }
+
+    fn seed_l2_block(&self, block: &RpcBlock) {
+        Self::seed_l2_block(self, block);
+    }
 }

@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Engine, EngineError, attributes_match,
-    l2::{self, L2BlockId},
+    l2::{self, L2BlockId, RpcBlock},
 };
 
 /// `INVALID_FORK_CHOICE_STATE_ERROR` (-38002).
@@ -221,6 +221,9 @@ pub struct EngineDriver {
     pub engine: Arc<dyn Engine>,
     /// The engine state.
     pub state: EngineState,
+    /// Blocks consolidation found matching and made safe, for the caller to seed derivation's
+    /// system config cache with; the caller drains it.
+    pub consolidated: Vec<RpcBlock>,
     tasks: BinaryHeap<Queued>,
     next_sequence: u64,
 }
@@ -241,7 +244,7 @@ fn engine_error(error: &EngineError) -> String {
 impl EngineDriver {
     /// A driver with an empty queue.
     pub fn new(rollup: Arc<RollupConfig>, engine: Arc<dyn Engine>) -> Self {
-        Self { rollup, engine, state: EngineState::default(), tasks: BinaryHeap::new(), next_sequence: 0 }
+        Self { rollup, engine, state: EngineState::default(), consolidated: Vec::new(), tasks: BinaryHeap::new(), next_sequence: 0 }
     }
 
     /// Queues a task.
@@ -643,6 +646,7 @@ impl EngineDriver {
         if sync.unsafe_head != info || sync.local_safe_head != info || sync.safe_head != info {
             return Err(TaskError::new(Severity::Deferred, "forkchoice update did not apply"));
         }
+        self.consolidated.push(block);
         Ok(true)
     }
 
@@ -670,6 +674,7 @@ impl EngineDriver {
             } else {
                 self.state.sync = self.state.sync.updated(update);
             }
+            self.consolidated.push(block);
             return Ok(());
         }
         self.build_and_seal(attributes)

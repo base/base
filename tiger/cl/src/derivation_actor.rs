@@ -12,7 +12,7 @@ use base_consensus_derive::{
 };
 use base_protocol::{AttributesWithParent, BlockInfo, L2BlockInfo};
 
-use crate::SafeDb;
+use crate::{RpcBlock, SafeDb};
 
 /// The derivation pipeline, driven synchronously.
 pub trait Pipeline {
@@ -24,6 +24,8 @@ pub trait Pipeline {
     fn signal(&mut self, signal: Signal) -> PipelineResult<()>;
     /// The pipeline's L1 origin.
     fn origin(&self) -> Option<BlockInfo>;
+    /// Offers an L2 block the engine already read, so the pipeline need not read it again.
+    fn seed_l2_block(&self, _block: &RpcBlock) {}
 }
 
 /// The derivation state machine's states.

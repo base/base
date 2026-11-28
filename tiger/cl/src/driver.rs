@@ -217,7 +217,11 @@ impl<P: Pipeline> Driver<P> {
     /// The engine processor's `drain`: runs the queue, handles a failure by severity, reports a
     /// new safe head, and finishes EL sync.
     fn drain_engine(&mut self) -> Result<(), String> {
-        if let Err(error) = self.engine.drain() {
+        let result = self.engine.drain();
+        for block in std::mem::take(&mut self.engine.consolidated) {
+            self.derivation.pipeline.seed_l2_block(&block);
+        }
+        if let Err(error) = result {
             self.handle_task_error(error)?;
         }
         self.send_safe_head_if_updated();
