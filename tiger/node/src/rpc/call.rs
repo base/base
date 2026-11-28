@@ -403,8 +403,9 @@ impl Node {
         if !self.spec.is_feature_active_at_timestamp(BaseFeature::SubsecondBlocks, block.spec_timestamp) {
             return Ok(());
         }
+        // base-reth reports a failed transition as an internal error (`RethError::other`).
         BaseTime::ensure_predeploy(&self.spec, block.spec_timestamp, evm, &mut BlockStateAccumulator::default())
-            .map_err(Self::handler_error)?;
+            .map_err(|error| RpcError::internal(error.to_string()))?;
         let packed = evm
             .state_mut()
             .storage_slot_untracked(&Predeploys::BASE_TIME, &BASE_TIME_MILLIS_SLOT)
@@ -1083,6 +1084,15 @@ mod tests {
         assert_eq!(call(&node, "eth_call", json!([read, "pending"]))["result"], json!(format!("0x{:064x}", 0x10000 | u32::from(millis))));
         let diff = json!({ base_time: { "stateDiff": { format!("0x{:064x}", 0): format!("0x{:064x}", 7) } } });
         assert_eq!(call(&node, "eth_call", json!([read, "pending", diff]))["result"], json!(format!("0x{:064x}", 7)));
+        // Full user state takes none of the forecast's slots.
+        let full = json!({ base_time: { "state": {} } });
+        assert_eq!(call(&node, "eth_call", json!([read, "pending", full]))["result"], json!(format!("0x{:064x}", 0)));
+        // An unlinked proxy takes the Denim transition, whose failed admin check is internal.
+        genesis["alloc"][base_time]["storage"] = json!({});
+        let unlinked = node_with(0, json!({ "config": genesis["config"], "alloc": genesis["alloc"] }));
+        let error = call(&unlinked, "eth_call", json!([read, "pending"]))["error"].clone();
+        assert_eq!(error["code"], json!(-32603));
+        assert_eq!(error["message"], json!("BaseTime activation requires the canonical proxy admin, found 0x0"));
     }
 
     #[test]
