@@ -976,7 +976,12 @@ impl ChaosRun {
             match result {
                 Ok(status) => match status["status"].as_str() {
                     Some("VALID" | "ACCEPTED") => return Ok(()),
-                    Some("SYNCING") => self.ensure_chain(block.parent)?,
+                    Some("SYNCING") => {
+                        self.ensure_chain(block.parent)?;
+                        // A stateless tiger answers SYNCING until its upstream's witness arrives,
+                        // which takes seconds right after a restart: give it 20 s in all.
+                        thread::sleep(Duration::from_millis(100));
+                    }
                     _ => {
                         self.violation(
                             "payload",
