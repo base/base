@@ -161,6 +161,11 @@ pub fn run(config: Config, engine: Arc<dyn Engine>, faults: FileFaults) -> Resul
     let (events, event_rx) = mpsc::sync_channel::<Event>(EVENT_BUFFER);
     let mut threads = Vec::new();
 
+    // Gossip starts first so the RPC can report on it.
+    let (gossip, payloads) = Gossip::start(Arc::clone(&config.rollup), signer, &gossip_args)
+        .map_err(|error| format!("gossip: {error}"))?;
+    let gossip = Arc::new(gossip);
+
     let rpc = if rpc_args.disabled {
         None
     } else {
@@ -190,9 +195,6 @@ pub fn run(config: Config, engine: Arc<dyn Engine>, faults: FileFaults) -> Resul
         );
         Some(rpc)
     };
-    let (gossip, payloads) = Gossip::start(Arc::clone(&config.rollup), signer, &gossip_args)
-        .map_err(|error| format!("gossip: {error}"))?;
-    let gossip = Arc::new(gossip);
 
     let forward = events.clone();
     threads.push(
