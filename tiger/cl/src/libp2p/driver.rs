@@ -99,6 +99,8 @@ pub(super) enum Event {
     Closed {
         conn: ConnId,
         outbound_dial: Option<Libp2pPeerId>,
+        /// Why, for the debug log.
+        reason: String,
     },
     /// The gossipsub protocol the peer negotiated.
     Kind {
@@ -595,7 +597,9 @@ impl Reader {
                 }
                 return Ok(());
             }
-            yamux::TYPE_GO_AWAY => return Err(invalid("go away")),
+            yamux::TYPE_GO_AWAY => {
+                return Err(io::Error::other(format!("go away (code {})", header.length)));
+            }
             _ => {}
         }
         let id = header.stream;
@@ -664,7 +668,7 @@ impl Reader {
     }
 }
 
-fn run_reader(mut reader: Reader, mut secure: SecureReader, outbound: bool) {
+fn run_reader(mut reader: Reader, mut secure: SecureReader, outbound: bool) -> io::Error {
     // Our gossipsub stream: odd ids as the dialer, even as the listener.
     let gossip_id = if outbound { 1 } else { 2 };
     reader.streams.insert(
@@ -683,17 +687,19 @@ fn run_reader(mut reader: Reader, mut secure: SecureReader, outbound: bool) {
     reader.data(gossip_id, hello, false);
     let mut header = [0u8; HEADER_LEN];
     loop {
-        if secure.read_exact(&mut header).is_err() {
-            break;
+        if let Err(error) = secure.read_exact(&mut header) {
+            return error;
         }
-        let Some(header) = Header::decode(&header) else { break };
+        let Some(header) = Header::decode(&header) else { return invalid("bad yamux header") };
         let body_len = if header.kind == yamux::TYPE_DATA { header.length as usize } else { 0 };
         if body_len > INITIAL_WINDOW as usize * 4 {
-            break;
+            return invalid("yamux frame too large");
         }
         let mut body = vec![0u8; body_len];
-        if secure.read_exact(&mut body).is_err() || reader.on_frame(header, body).is_err() {
-            break;
+        if let Err(error) =
+            secure.read_exact(&mut body).and_then(|()| reader.on_frame(header, body))
+        {
+            return error;
         }
     }
 }
@@ -763,15 +769,20 @@ fn run_connection(
     }
     let (addr, (secure, writer, remote)) = match upgraded {
         Ok(upgraded) => upgraded,
-        Err(_) => {
-            let _ = events.send(Event::Closed { conn, outbound_dial: outbound });
+        Err(error) => {
+            let reason = format!("upgrade: {error}");
+            let _ = events.send(Event::Closed { conn, outbound_dial: outbound, reason });
             return;
         }
     };
     let peer = remote.peer_id();
     if outbound.as_ref().is_some_and(|expected| *expected != peer) {
         let _ = writer.tcp.shutdown(Shutdown::Both);
-        let _ = events.send(Event::Closed { conn, outbound_dial: outbound });
+        let reason = format!(
+            "dialed {} but reached {peer}",
+            outbound.as_ref().map(ToString::to_string).unwrap_or_default()
+        );
+        let _ = events.send(Event::Closed { conn, outbound_dial: outbound, reason });
         return;
     }
     let (tx, rx) = mpsc::channel();
@@ -814,9 +825,9 @@ fn run_connection(
         handle.close();
         return;
     }
-    run_reader(reader, secure, outbound.is_some());
+    let reason = run_reader(reader, secure, outbound.is_some()).to_string();
     handle.close();
-    let _ = events.send(Event::Closed { conn, outbound_dial: None });
+    let _ = events.send(Event::Closed { conn, outbound_dial: None, reason });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -854,6 +865,8 @@ struct Core {
     candidates: VecDeque<Target>,
     discovery: Option<Discv5>,
     score_log: bool,
+    /// `TIGER_LIBP2P_DEBUG`: connection events on stderr.
+    debug: bool,
     last_reports: HashMap<Libp2pPeerId, (f64, f64, f64, f64, f64)>,
 }
 
@@ -883,14 +896,22 @@ impl Core {
         entry.0 += 1;
         entry.1 = now;
         self.pending_dials.insert(target.peer.clone(), now);
+        if self.debug {
+            eprintln!("tiger-cl: libp2p: dialing {} {}", target.peer, target.addr);
+        }
         let shared = self.shared.clone();
         let events = self.events_tx.clone();
         let conn = shared.next_conn.fetch_add(1, Ordering::Relaxed);
         let spawned = thread::Builder::new().name("tiger-libp2p-c".into()).spawn(move || {
             match TcpStream::connect_timeout(&target.addr, DIAL_TIMEOUT) {
                 Ok(tcp) => run_connection(shared, events, tcp, conn, Some(target.peer)),
-                Err(_) => {
-                    let _ = events.send(Event::Closed { conn, outbound_dial: Some(target.peer) });
+                Err(error) => {
+                    let reason = format!("dial: {error}");
+                    let _ = events.send(Event::Closed {
+                        conn,
+                        outbound_dial: Some(target.peer),
+                        reason,
+                    });
                 }
             }
         });
@@ -916,6 +937,11 @@ impl Core {
             || self.banned.get(&peer).is_some_and(|until| *until > now)
             || (!protected && self.established() >= self.config.peers_hi as usize)
             || self.shared.shutdown.load(Ordering::Relaxed);
+        if self.debug {
+            eprintln!(
+                "tiger-cl: libp2p: connected {peer} {addr} outbound={outbound} refused={refuse}"
+            );
+        }
         if refuse {
             writer.close();
             return;
@@ -942,6 +968,12 @@ impl Core {
         for output in self.router.take_outputs() {
             match output {
                 Output::Send(peer, rpc, class) => {
+                    if self.debug && !(rpc.subscriptions.is_empty() && rpc.control.is_empty()) {
+                        eprintln!(
+                            "tiger-cl: libp2p: to {peer}: subscriptions {:?} control {:?}",
+                            rpc.subscriptions, rpc.control
+                        );
+                    }
                     let Some(conn) = self.peers.get(&peer).and_then(|id| self.conns.get(id)) else {
                         continue;
                     };
@@ -1016,7 +1048,7 @@ impl Core {
                 let r = score.report(peer);
                 let key = (r.score, r.topic, r.ip_colocation, r.behaviour, r.slow);
                 if self.last_reports.get(peer) != Some(&key) {
-                    println!(
+                    eprintln!(
                         "{{\"event\":\"libp2p_score\",\"peer\":\"{peer}\",\"score\":{},\"topic\":{},\"ip_colocation\":{},\"behaviour\":{},\"slow\":{}}}",
                         r.score, r.topic, r.ip_colocation, r.behaviour, r.slow
                     );
@@ -1228,7 +1260,8 @@ pub(super) fn start(
         trusted,
         candidates,
         discovery,
-        score_log: std::env::var_os("TIGER_LIBP2P_SCORE_LOG").is_some(),
+        score_log: std::env::var_os("TIGER_LIBP2P_SCORE_LOG").is_some_and(|v| !v.is_empty()),
+        debug: std::env::var_os("TIGER_LIBP2P_DEBUG").is_some_and(|v| !v.is_empty()),
         last_reports: HashMap::new(),
     };
     core.on_command(Command::SetTopics(topics), Instant::now());
@@ -1263,17 +1296,41 @@ fn run_core(mut core: Core, events: mpsc::Receiver<Event>) {
                     Event::Established { conn, peer, addr, outbound, writer } => {
                         core.on_established(conn, peer, addr, outbound, writer, now)
                     }
-                    Event::Closed { conn, outbound_dial } => {
+                    Event::Closed { conn, outbound_dial, reason } => {
+                        if core.debug {
+                            let peer = core.conns.get(&conn).map(|c| c.peer.to_string());
+                            eprintln!(
+                                "tiger-cl: libp2p: closed {} {reason}",
+                                peer.or(outbound_dial.as_ref().map(ToString::to_string))
+                                    .unwrap_or_default()
+                            );
+                        }
                         core.on_closed(conn, outbound_dial, now)
                     }
                     Event::Kind { conn, kind } => {
                         if let Some(c) = core.conns.get(&conn) {
+                            if core.debug {
+                                eprintln!("tiger-cl: libp2p: {} speaks {kind:?}", c.peer);
+                            }
                             let peer = c.peer.clone();
                             core.router.peer_kind(&peer, kind);
                         }
                     }
                     Event::Rpc { conn, rpc } => {
                         if let Some(c) = core.conns.get(&conn) {
+                            if core.debug
+                                && !(rpc.subscriptions.is_empty() && rpc.control.is_empty())
+                            {
+                                eprintln!(
+                                    "tiger-cl: libp2p: from {}: subscriptions {:?} control {:?}",
+                                    c.peer,
+                                    rpc.subscriptions,
+                                    rpc.control
+                                        .iter()
+                                        .map(|c| format!("{c:.60?}"))
+                                        .collect::<Vec<_>>()
+                                );
+                            }
                             let peer = c.peer.clone();
                             core.router.handle_rpc(&peer, rpc, now);
                             core.flush(now);
@@ -1319,7 +1376,7 @@ fn run_core(mut core: Core, events: mpsc::Receiver<Event>) {
             let mesh: Vec<String> =
                 core.router.mesh_sizes().iter().map(|(t, n)| format!("{t}={n}")).collect();
             eprintln!("tiger-cl: libp2p: {} peers, mesh {}", core.established(), mesh.join(" "));
-            next_status = now + Duration::from_secs(60);
+            next_status = now + Duration::from_secs(if core.debug { 10 } else { 60 });
         }
     }
     core.shared.shutdown.store(true, Ordering::Relaxed);

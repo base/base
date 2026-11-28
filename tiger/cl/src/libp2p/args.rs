@@ -69,6 +69,8 @@ pub struct Libp2pArgs {
     pub ban_duration_minutes: u64,
     /// `--p2p.bootnodes`: ENRs or enodes, comma separated; the chain's defaults when empty.
     pub bootnodes: Vec<String>,
+    /// `--p2p.bootnodes-file`: more bootnodes, separated by newlines or commas.
+    pub bootnodes_file: Option<PathBuf>,
     /// `--p2p.trusted-peers`: multiaddrs with `/p2p/<id>`, or ENRs.
     pub trusted_peers: Vec<String>,
 }
@@ -98,6 +100,7 @@ impl Default for Libp2pArgs {
             ban_threshold: -100,
             ban_duration_minutes: 60,
             bootnodes: Vec::new(),
+            bootnodes_file: None,
             trusted_peers: Vec::new(),
         }
     }
@@ -188,6 +191,7 @@ impl Libp2pArgs {
                     | "p2p.ban.threshold"
                     | "p2p.ban.duration"
                     | "p2p.bootnodes"
+                    | "p2p.bootnodes-file"
                     | "p2p.trusted-peers"
             );
         if !known {
@@ -235,6 +239,7 @@ impl Libp2pArgs {
             "p2p.ban.threshold" => self.ban_threshold = parse(name, &value)?,
             "p2p.ban.duration" => self.ban_duration_minutes = parse(name, &value)?,
             "p2p.bootnodes" => self.bootnodes.extend(list(&value)),
+            "p2p.bootnodes-file" => self.bootnodes_file = Some(PathBuf::from(value)),
             _ => self.trusted_peers.extend(list(&value)),
         }
         Ok(true)
@@ -267,11 +272,17 @@ impl Libp2pArgs {
             return Err("--p2p.gossip.mesh: expected lo <= d <= dhi".into());
         }
         let listen_udp = if self.listen_udp == 0 { self.listen_tcp } else { self.listen_udp };
-        let bootnodes = if self.bootnodes.is_empty() {
-            default_bootnodes(chain_id).iter().map(|s| s.to_string()).collect()
-        } else {
-            self.bootnodes.clone()
-        };
+        let mut bootnodes = self.bootnodes.clone();
+        if let Some(path) = &self.bootnodes_file {
+            let text = fs::read_to_string(path)
+                .map_err(|e| format!("--p2p.bootnodes-file {}: {e}", path.display()))?;
+            bootnodes.extend(
+                text.split([',', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(String::from),
+            );
+        }
+        if bootnodes.is_empty() {
+            bootnodes = default_bootnodes(chain_id).iter().map(|s| s.to_string()).collect();
+        }
         Ok(Libp2pConfig {
             secret_key: self.secret_key()?,
             chain_id,
@@ -343,6 +354,20 @@ mod tests {
         assert!(args.no_discovery);
         assert!(!args.ban_peers);
         assert_eq!(args.bootnodes, ["enr:a", "enr:b"]);
+        let path = std::env::temp_dir().join(format!("tiger-bootnodes-{}", std::process::id()));
+        fs::write(&path, "enode://c\n enr:d,\n\n").unwrap();
+        let mut iter = std::iter::empty();
+        let mut with_file = args.clone();
+        assert!(
+            with_file
+                .parse_flag(&format!("--p2p.bootnodes-file={}", path.display()), &mut iter)
+                .unwrap()
+        );
+        assert_eq!(
+            with_file.config(8453, 2).unwrap().bootnodes,
+            ["enr:a", "enr:b", "enode://c", "enr:d"]
+        );
+        fs::remove_file(path).unwrap();
         assert_eq!(args.scoring, ScoreLevel::Off);
         let config = args.config(8453, 2).unwrap();
         assert_eq!(config.secret_key.secret_bytes(), [1; 32]);
