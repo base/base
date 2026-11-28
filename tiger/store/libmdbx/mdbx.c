@@ -28575,9 +28575,10 @@ void osal_ioring_walk(osal_ioring_t *ior, iov_ctx_t *ctx,
  * about 250k of them in a row: half its wall time waiting on the file system. The items cover
  * disjoint ranges and the caller syncs and writes the meta page only after this returns, so the
  * file's bytes and the commit order are unchanged. Writers: TIGER_MDBX_WRITERS (1 = the serial
- * loop), default 8. Fault injection (tiger_hook_pwrite) keeps the serial loop, whose write order
+ * loop), default 4: on ZFS more writers raise each write's latency in proportion and slow the
+ * following fdatasync. Fault injection (tiger_hook_pwrite) keeps the serial loop, whose write order
  * its crash points count. */
-#define TIGER_IOR_WRITERS_DEFAULT 8
+#define TIGER_IOR_WRITERS_DEFAULT 4
 #define TIGER_IOR_WRITERS_MAX 64
 #define TIGER_IOR_PARALLEL_MIN_ITEMS 64
 
