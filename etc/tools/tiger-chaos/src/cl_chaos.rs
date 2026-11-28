@@ -1,0 +1,565 @@
+//! EL+CL crash mode: tiger with its embedded consensus layer (`tiger node --cl`, launch name
+//! `tigercl`) follows a live devnet while the driver kills it mid-derivation (SIGKILL, SIGTERM
+//! then SIGKILL, a kill while it reopens) or restarts it with a `TIGER_FAULT` store fault armed,
+//! which reaches the CL's safe-head database through its file hooks. A reader thread checks
+//! every forkchoice tag tiger serves against a base-consensus + base-reth reference node of the
+//! same devnet; after every crash the safe-head database left on disk must agree with the
+//! reference, and once tiger is back it must catch up and its database must agree with its own
+//! EL.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use alloy_primitives::B256;
+use base_diff_fuzz::{NodeClient, NodeProcess, Rng};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{NodeProcs, StoreFault};
+
+/// Settings of an EL+CL crash campaign.
+#[derive(Debug, Clone)]
+pub struct ClChaosConfig {
+    /// Directory of the campaign: tiger's datadir (`tigercl/`), its log, kept datadirs and the
+    /// report.
+    pub root: PathBuf,
+    /// Launch script (`<launch> tigercl <datadir>` runs `tiger node --cl` on the devnet).
+    pub launch: PathBuf,
+    /// tiger as `name=http_url,auth_url`.
+    pub tiger: String,
+    /// The reference node's EL JSON-RPC URL (base-reth of a base-consensus + base-reth pair).
+    pub reference_el: String,
+    /// The reference node's CL JSON-RPC URL (base-consensus).
+    pub reference_cl: String,
+    /// Path of tiger's safe-head database (`--safedb.path`).
+    pub safedb: PathBuf,
+    /// Campaign seed.
+    pub seed: u64,
+    /// How long the campaign runs.
+    pub hours: f64,
+    /// Seconds tiger runs between chaos actions, as `min..max`.
+    pub interval: (u64, u64),
+    /// Percentage of restarts with a store fault armed.
+    pub fault_percent: u64,
+    /// Fault modes to arm.
+    pub fault_modes: Vec<String>,
+    /// How long tiger may take after a reopen to reach the safe block it had before.
+    pub catch_up: Duration,
+}
+
+/// A violation of the EL+CL crash mode.
+#[derive(Debug, Clone, Serialize)]
+pub struct ClViolation {
+    /// What broke.
+    pub kind: String,
+    /// The process lifetime it happened in.
+    pub epoch: u64,
+    /// Seconds since the campaign started.
+    pub at: f64,
+    /// What was expected and what tiger did.
+    pub detail: Value,
+}
+
+/// One entry of tiger's safe-head database: the L2 safe head derived up to an L1 block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SafeDbEntry {
+    /// The L1 block hash.
+    pub l1_hash: B256,
+    /// The L2 safe head's number.
+    pub l2_number: u64,
+    /// The L2 safe head's hash.
+    pub l2_hash: B256,
+}
+
+/// tiger's safe-head database file (`tiger/cl/src/safedb.rs`): an append-only log of 89-byte
+/// records (kind, L1 number, L1 hash, L2 hash, L2 number, all big-endian, then the first 8 bytes
+/// of the body's SHA-256), replayed until the first torn or corrupt record.
+#[derive(Debug, Clone, Copy)]
+pub struct SafeDbFile;
+
+impl SafeDbFile {
+    const BODY: usize = 81;
+    const RECORD: usize = Self::BODY + 8;
+
+    /// The entries `path` holds, keyed by L1 number, as tiger replays them on open.
+    pub fn entries(path: &Path) -> BTreeMap<u64, SafeDbEntry> {
+        let mut entries = BTreeMap::new();
+        let Ok(bytes) = fs::read(path) else { return entries };
+        for record in bytes.chunks_exact(Self::RECORD) {
+            let (body, sum) = record.split_at(Self::BODY);
+            if &Sha256::digest(body)[..8] != sum {
+                break;
+            }
+            let l1_number = u64::from_be_bytes(body[1..9].try_into().expect("8 bytes"));
+            let entry = SafeDbEntry {
+                l1_hash: B256::from_slice(&body[9..41]),
+                l2_hash: B256::from_slice(&body[41..73]),
+                l2_number: u64::from_be_bytes(body[73..81].try_into().expect("8 bytes")),
+            };
+            match body[0] {
+                1 => {
+                    entries.insert(l1_number, entry);
+                }
+                2 => {
+                    // base-consensus's reset: drop from the first entry at or after the origin
+                    // whose L2 head reaches the reset head, and record the head at the origin.
+                    let first = entries
+                        .range(l1_number..)
+                        .find(|(_, e)| e.l2_number >= entry.l2_number)
+                        .map(|(&n, _)| n);
+                    if let Some(first) = first {
+                        entries.split_off(&first);
+                        entries.insert(l1_number, entry);
+                    }
+                }
+                _ => break,
+            }
+        }
+        entries
+    }
+}
+
+/// A forkchoice tag's block as a node serves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+struct Tagged {
+    number: u64,
+    hash: B256,
+}
+
+/// State the driver shares with the reader thread.
+#[derive(Debug, Default)]
+struct ClShared {
+    started: Mutex<Option<Instant>>,
+    /// Readers check only while set (tiger is up and its reopen was checked).
+    open: AtomicBool,
+    stop: AtomicBool,
+    epoch: AtomicU64,
+    /// The highest safe and finalized blocks tiger served in the current epoch.
+    safe: Mutex<Option<Tagged>>,
+    finalized: Mutex<Option<Tagged>>,
+    /// The highest safe block tiger served in any epoch.
+    max_safe: AtomicU64,
+    reads: AtomicU64,
+    violations: Mutex<Vec<ClViolation>>,
+    events: Mutex<BTreeMap<String, u64>>,
+}
+
+impl ClShared {
+    fn now(&self) -> f64 {
+        self.started.lock().expect("started").map_or(0.0, |s| s.elapsed().as_secs_f64())
+    }
+
+    fn violation(&self, kind: &str, detail: Value) {
+        let violation = ClViolation {
+            kind: kind.to_owned(),
+            epoch: self.epoch.load(Ordering::SeqCst),
+            at: self.now(),
+            detail,
+        };
+        eprintln!("VIOLATION {}", serde_json::to_string(&violation).unwrap_or_default());
+        self.violations.lock().expect("violations").push(violation);
+    }
+
+    fn event(&self, kind: &str) {
+        *self.events.lock().expect("events").entry(kind.to_owned()).or_default() += 1;
+    }
+}
+
+/// The EL+CL crash campaign.
+#[derive(Debug)]
+pub struct ClChaos {
+    config: ClChaosConfig,
+    rng: Rng,
+    proc: NodeProcess,
+    tiger: NodeClient,
+    reference: NodeClient,
+    reference_cl: NodeClient,
+    shared: Arc<ClShared>,
+    /// Set just before the driver kills tiger on purpose.
+    expected_death: Arc<AtomicBool>,
+}
+
+impl ClChaos {
+    /// Starts tiger (on its existing datadir, if any) and runs the campaign until `hours` pass,
+    /// writing `report.json` in the root after every action. Returns the violations.
+    pub fn run(config: ClChaosConfig) -> eyre::Result<Vec<ClViolation>> {
+        fs::create_dir_all(&config.root)?;
+        let jwt = config.root.join("jwt.hex");
+        let tiger = NodeClient::parse(&config.tiger, &jwt)?;
+        let reference =
+            NodeClient::parse(&format!("reference={0},{0}", config.reference_el), &jwt)?;
+        let reference_cl =
+            NodeClient::parse(&format!("reference-cl={0},{0}", config.reference_cl), &jwt)?;
+        let proc = NodeProcess::new("tigercl".into(), config.launch.clone(), config.root.clone());
+        let mut this = Self {
+            rng: Rng::new(&[config.seed, 0xc1c4a05]),
+            config,
+            proc,
+            tiger,
+            reference,
+            reference_cl,
+            shared: Arc::new(ClShared::default()),
+            expected_death: Arc::new(AtomicBool::new(false)),
+        };
+        *this.shared.started.lock().expect("started") = Some(Instant::now());
+        let reader = {
+            let (shared, tiger, reference) =
+                (Arc::clone(&this.shared), this.tiger.clone(), this.reference.clone());
+            thread::spawn(move || Self::read_loop(&shared, &tiger, &reference))
+        };
+        let result = this.drive();
+        this.shared.stop.store(true, Ordering::SeqCst);
+        let _ = reader.join();
+        this.proc.stop(false);
+        this.write_report()?;
+        result?;
+        Ok(this.shared.violations.lock().expect("violations").clone())
+    }
+
+    fn drive(&mut self) -> eyre::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs_f64(self.config.hours * 3600.0);
+        self.spawn()?;
+        self.proc.wait_ready(&self.tiger)?;
+        self.reopened(None)?;
+        while Instant::now() < deadline {
+            let (min, max) = self.config.interval;
+            let live = Duration::from_secs(self.rng.range(min, max.max(min + 1)));
+            if !self.live_for(live) {
+                // tiger died without being killed: an armed fault, or a crash.
+                self.recover()?;
+                continue;
+            }
+            match self.rng.below(100) {
+                0..40 => {
+                    self.shared.event("kill");
+                    self.kill(Duration::ZERO, false);
+                }
+                40..60 => {
+                    self.shared.event("killDuring");
+                    let delay = Duration::from_millis(self.rng.below(2000));
+                    self.kill(delay, false);
+                }
+                60..75 => {
+                    self.shared.event("termThenKill");
+                    let delay = Duration::from_millis(self.rng.below(1500));
+                    self.kill(delay, true);
+                }
+                _ => {
+                    self.shared.event("restart");
+                    self.close();
+                    if !self.proc.stop(false) {
+                        self.shared
+                            .violation("stop", json!({ "log": self.log_tail(), "clean": false }));
+                    }
+                }
+            }
+            self.recover()?;
+            self.write_report()?;
+        }
+        Ok(())
+    }
+
+    /// Lets tiger run for `duration`; false when it died on its own meanwhile.
+    fn live_for(&mut self, duration: Duration) -> bool {
+        let until = Instant::now() + duration;
+        while Instant::now() < until {
+            if !self.proc.alive() {
+                self.close();
+                return false;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        true
+    }
+
+    fn close(&self) {
+        self.shared.open.store(false, Ordering::SeqCst);
+    }
+
+    /// Kills tiger after `delay` (with `term`, SIGTERM first) and waits for it to exit.
+    fn kill(&mut self, delay: Duration, term: bool) {
+        self.close();
+        let expected = Arc::clone(&self.expected_death);
+        let killer = NodeProcs::kill_after(self.proc.datadir(), delay, term, move || {
+            expected.store(true, Ordering::SeqCst);
+        });
+        let _ = killer.join();
+        self.proc.stop(true);
+    }
+
+    /// After tiger stopped (killed, crashed, or stopped cleanly): checks the safe-head database
+    /// it left, restarts it (maybe with a fault armed, maybe killing it again while it reopens),
+    /// and checks the reopened node.
+    fn recover(&mut self) -> eyre::Result<()> {
+        self.proc.stop(true);
+        let log = self.log_since_start();
+        let expected = self.expected_death.swap(false, Ordering::SeqCst);
+        if log.contains("tiger-fault:") {
+            self.shared.event("faultCrash");
+        } else if !expected && !log.contains("shutting down") {
+            self.shared.violation("died", json!({ "log": self.log_tail() }));
+            self.keep("died")?;
+        }
+        let crashed = SafeDbFile::entries(&self.config.safedb);
+        self.check_safedb_against_reference(&crashed, "crashed");
+        let before = self.shared.max_safe.load(Ordering::SeqCst);
+        self.proc.fault = self
+            .rng
+            .chance(self.config.fault_percent)
+            .then(|| StoreFault::random(&mut self.rng, &self.config.fault_modes));
+        if let Some(spec) = &self.proc.fault {
+            self.shared.event(&format!("fault:{}", spec.split("mode=").nth(1).unwrap_or("?")));
+        }
+        for attempt in 0..3 {
+            self.spawn()?;
+            if attempt < 2 && self.rng.chance(20) {
+                self.shared.event("killDuringReopen");
+                let delay = Duration::from_millis(self.rng.below(1500));
+                self.kill(delay, false);
+                self.expected_death.store(false, Ordering::SeqCst);
+                continue;
+            }
+            break;
+        }
+        if let Err(error) = self.proc.wait_ready(&self.tiger) {
+            if self.log_since_start().contains("tiger-fault:") {
+                // The armed fault crashed it while it opened: reopen unarmed.
+                self.shared.event("faultCrashOnOpen");
+            } else {
+                self.shared.violation(
+                    "reopen",
+                    json!({ "error": format!("{error:#}"), "log": self.log_tail() }),
+                );
+                self.keep("reopen")?;
+            }
+            self.proc.stop(true);
+            self.proc.fault = None;
+            self.spawn()?;
+            self.proc.wait_ready(&self.tiger)?;
+        }
+        self.reopened(Some(before))
+    }
+
+    /// Checks a freshly (re)opened tiger: its tags are canonical on the reference, it catches up
+    /// to the safe block it served before within `catch_up`, and its safe-head database agrees
+    /// with its own EL. Then lets the reader in for a new epoch.
+    fn reopened(&mut self, before: Option<u64>) -> eyre::Result<()> {
+        let epoch = self.shared.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        *self.shared.safe.lock().expect("safe") = None;
+        *self.shared.finalized.lock().expect("finalized") = None;
+        for tag in ["safe", "finalized"] {
+            if let Some(block) = Self::tagged(&self.tiger, tag) {
+                Self::check_canonical(
+                    &self.shared,
+                    &self.reference,
+                    &format!("reopen-{tag}"),
+                    block,
+                );
+            }
+        }
+        self.shared.open.store(true, Ordering::SeqCst);
+        if let Some(before) = before {
+            let started = Instant::now();
+            loop {
+                let safe = Self::tagged(&self.tiger, "safe").map_or(0, |b| b.number);
+                if safe >= before {
+                    self.shared.event("caughtUp");
+                    break;
+                }
+                if !self.proc.alive() {
+                    // An armed fault crashed it; the main loop recovers.
+                    return Ok(());
+                }
+                if started.elapsed() > self.config.catch_up {
+                    self.shared.violation(
+                        "catch-up",
+                        json!({ "safeBefore": before, "safeNow": safe, "epoch": epoch, "log": self.log_tail() }),
+                    );
+                    self.keep("catch-up")?;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
+        let entries = SafeDbFile::entries(&self.config.safedb);
+        self.check_safedb_against_reference(&entries, "reopened");
+        // Every entry's L2 block must be tiger's own canonical block at that height.
+        for entry in entries.values().rev().take(16) {
+            let got = self
+                .tiger
+                .result("eth_getBlockByNumber", &json!([format!("{:#x}", entry.l2_number), false]))
+                .ok()
+                .and_then(|b| b["hash"].as_str().and_then(|h| h.parse::<B256>().ok()));
+            if got.is_some_and(|h| h != entry.l2_hash) {
+                self.shared.violation("safedb-vs-el", json!({ "entry": entry, "tigerBlock": got }));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every entry of tiger's safe-head database names the reference's canonical block at its
+    /// L2 number, and where the reference keeps an entry at the same L1 block, the same safe
+    /// head.
+    fn check_safedb_against_reference(&self, entries: &BTreeMap<u64, SafeDbEntry>, when: &str) {
+        self.shared.event(&format!("safedbChecked:{when}"));
+        let mut canonical: HashMap<u64, Option<B256>> = HashMap::new();
+        for (&l1_number, entry) in entries.iter().rev().take(32) {
+            let reference_hash = *canonical.entry(entry.l2_number).or_insert_with(|| {
+                Self::block_hash(&self.reference, &format!("{:#x}", entry.l2_number))
+            });
+            if reference_hash.is_some_and(|h| h != entry.l2_hash) {
+                self.shared.violation(
+                    &format!("safedb-noncanonical-{when}"),
+                    json!({ "l1": l1_number, "entry": entry, "reference": reference_hash }),
+                );
+                continue;
+            }
+            let Ok(answer) = self
+                .reference_cl
+                .result("optimism_safeHeadAtL1Block", &json!([format!("{l1_number:#x}")]))
+            else {
+                continue;
+            };
+            let keyed = answer["l1Block"]["number"].as_u64();
+            let head = answer["safeHead"]["hash"].as_str().and_then(|h| h.parse::<B256>().ok());
+            if keyed == Some(l1_number) && head.is_some_and(|h| h != entry.l2_hash) {
+                self.shared.violation(
+                    &format!("safedb-mismatch-{when}"),
+                    json!({ "l1": l1_number, "entry": entry, "reference": answer }),
+                );
+            }
+        }
+    }
+
+    fn read_loop(shared: &ClShared, tiger: &NodeClient, reference: &NodeClient) {
+        while !shared.stop.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(250));
+            if !shared.open.load(Ordering::SeqCst) {
+                continue;
+            }
+            let epoch = shared.epoch.load(Ordering::SeqCst);
+            let latest = Self::tagged(tiger, "latest");
+            let safe = Self::tagged(tiger, "safe");
+            let finalized = Self::tagged(tiger, "finalized");
+            // A read that straddled a kill belongs to no epoch.
+            if !shared.open.load(Ordering::SeqCst) || shared.epoch.load(Ordering::SeqCst) != epoch {
+                continue;
+            }
+            shared.reads.fetch_add(1, Ordering::SeqCst);
+            for (tag, block, last) in
+                [("safe", safe, &shared.safe), ("finalized", finalized, &shared.finalized)]
+            {
+                let Some(block) = block else { continue };
+                let mut last = last.lock().expect("tag");
+                if let Some(prev) = *last
+                    && block.number < prev.number
+                {
+                    shared.violation(
+                        &format!("{tag}-backwards"),
+                        json!({ "before": prev, "now": block }),
+                    );
+                }
+                if last.is_none_or(|prev| block.number > prev.number) {
+                    *last = Some(block);
+                    Self::check_canonical(shared, reference, tag, block);
+                }
+            }
+            if let Some(safe) = safe {
+                shared.max_safe.fetch_max(safe.number, Ordering::SeqCst);
+            }
+            if let (Some(latest), Some(safe), Some(finalized)) = (latest, safe, finalized)
+                && !(finalized.number <= safe.number && safe.number <= latest.number)
+            {
+                shared.violation(
+                    "tag-order",
+                    json!({ "latest": latest, "safe": safe, "finalized": finalized }),
+                );
+            }
+        }
+    }
+
+    /// `block` (served as `tag`) must be the reference's block at its height, when the
+    /// reference has one.
+    fn check_canonical(shared: &ClShared, reference: &NodeClient, tag: &str, block: Tagged) {
+        let reference_hash = Self::block_hash(reference, &format!("{:#x}", block.number));
+        if reference_hash.is_some_and(|h| h != block.hash) {
+            shared.violation(
+                &format!("{tag}-noncanonical"),
+                json!({ "tiger": block, "reference": reference_hash }),
+            );
+        }
+    }
+
+    fn tagged(node: &NodeClient, tag: &str) -> Option<Tagged> {
+        let block = node.result("eth_getBlockByNumber", &json!([tag, false])).ok()?;
+        Some(Tagged {
+            number: u64::from_str_radix(block["number"].as_str()?.trim_start_matches("0x"), 16)
+                .ok()?,
+            hash: block["hash"].as_str()?.parse().ok()?,
+        })
+    }
+
+    fn block_hash(node: &NodeClient, number: &str) -> Option<B256> {
+        let block = node.result("eth_getBlockByNumber", &json!([number, false])).ok()?;
+        block["hash"].as_str()?.parse().ok()
+    }
+
+    /// Starts tiger, marking the start in its log.
+    fn spawn(&mut self) -> eyre::Result<()> {
+        let mut log =
+            fs::OpenOptions::new().create(true).append(true).open(self.proc.log_path())?;
+        std::io::Write::write_all(&mut log, b"launch: start\n")?;
+        self.proc.spawn(false)
+    }
+
+    /// The current process's part of tiger's log.
+    fn log_since_start(&self) -> String {
+        let text = fs::read(self.proc.log_path()).unwrap_or_default();
+        let text = String::from_utf8_lossy(&text).into_owned();
+        match text.rfind("launch: start") {
+            Some(at) => text[at..].to_owned(),
+            None => text,
+        }
+    }
+
+    fn log_tail(&self) -> Vec<String> {
+        let log = self.log_since_start();
+        let lines: Vec<&str> = log.lines().collect();
+        lines[lines.len().saturating_sub(30)..].iter().map(|l| (*l).to_owned()).collect()
+    }
+
+    /// Copies tiger's datadir (stopped or not) for a repro.
+    fn keep(&self, kind: &str) -> eyre::Result<()> {
+        let kept = self
+            .config
+            .root
+            .join(format!("kept-{kind}-{}", self.shared.epoch.load(Ordering::SeqCst)));
+        if !kept.exists() {
+            crate::copy_dir(&self.proc.datadir(), &kept)?;
+        }
+        Ok(())
+    }
+
+    fn write_report(&self) -> eyre::Result<()> {
+        let report = json!({
+            "seconds": self.shared.now(),
+            "epochs": self.shared.epoch.load(Ordering::SeqCst),
+            "reads": self.shared.reads.load(Ordering::SeqCst),
+            "maxSafe": self.shared.max_safe.load(Ordering::SeqCst),
+            "events": *self.shared.events.lock().expect("events"),
+            "violations": *self.shared.violations.lock().expect("violations"),
+        });
+        fs::write(self.config.root.join("report.json"), serde_json::to_vec_pretty(&report)?)?;
+        Ok(())
+    }
+}

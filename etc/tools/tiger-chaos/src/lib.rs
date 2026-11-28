@@ -11,5 +11,8 @@ pub use history::{
 mod faults;
 pub use faults::{NodeProcs, SmallDisk, StoreFault};
 
+mod cl_chaos;
+pub use cl_chaos::{ClChaos, ClChaosConfig, ClViolation, SafeDbEntry, SafeDbFile};
+
 mod chaos;
 pub use chaos::{ChaosConfig, ChaosRun, RunReport, fault_window_open};

@@ -1,8 +1,14 @@
 //! `base-tiger-chaos`: records chains with base-reth and replays them into tiger under chaos.
 
-use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use base_tiger_chaos::{ChaosConfig, ChaosRun, Recording};
+use base_tiger_chaos::{ChaosConfig, ChaosRun, ClChaos, ClChaosConfig, Recording};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 
@@ -111,6 +117,54 @@ enum Command {
         #[arg(long)]
         keep_datadirs: bool,
     },
+    /// EL+CL crash mode: kills tiger with its embedded consensus layer (`--cl`) while it
+    /// follows a live devnet, and checks its forkchoice tags and safe-head database against a
+    /// base-consensus + base-reth reference node.
+    ClChaos {
+        /// Directory of the campaign (tiger's datadir is `tigercl/` in it).
+        #[arg(long)]
+        root: PathBuf,
+        /// Launch script; `<launch> tigercl <datadir>` runs `tiger node --cl` on the devnet.
+        #[arg(long)]
+        launch: PathBuf,
+        /// tiger as `name=http_url,auth_url`.
+        #[arg(long)]
+        tiger: String,
+        /// The reference node's EL JSON-RPC URL.
+        #[arg(long)]
+        reference_el: String,
+        /// The reference node's CL JSON-RPC URL.
+        #[arg(long)]
+        reference_cl: String,
+        /// tiger's safe-head database (its `--safedb.path`).
+        #[arg(long)]
+        safedb: PathBuf,
+        /// Campaign seed.
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// How long to run.
+        #[arg(long, default_value_t = 1000.0)]
+        hours: f64,
+        /// Fewest seconds tiger runs between chaos actions.
+        #[arg(long, default_value_t = 5)]
+        min_interval: u64,
+        /// Most seconds tiger runs between chaos actions.
+        #[arg(long, default_value_t = 60)]
+        max_interval: u64,
+        /// Percentage of restarts with a store fault armed.
+        #[arg(long, default_value_t = 30)]
+        fault_percent: u64,
+        /// Store fault modes to arm.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "torn,lose_unsynced,enospc,eio,fsync_eio"
+        )]
+        fault_modes: Vec<String>,
+        /// Seconds tiger may take after a reopen to reach the safe block it had before.
+        #[arg(long, default_value_t = 300)]
+        catch_up_secs: u64,
+    },
 }
 
 fn main() -> eyre::Result<()> {
@@ -121,6 +175,37 @@ fn main() -> eyre::Result<()> {
                 "{}",
                 json!({ "steps": recording.steps.len(), "blocks": recording.blocks.len(), "height": recording.oracle.len() })
             );
+        }
+        Command::ClChaos {
+            root,
+            launch,
+            tiger,
+            reference_el,
+            reference_cl,
+            safedb,
+            seed,
+            hours,
+            min_interval,
+            max_interval,
+            fault_percent,
+            fault_modes,
+            catch_up_secs,
+        } => {
+            let violations = ClChaos::run(ClChaosConfig {
+                root,
+                launch,
+                tiger,
+                reference_el,
+                reference_cl,
+                safedb,
+                seed,
+                hours,
+                interval: (min_interval, max_interval),
+                fault_percent,
+                fault_modes,
+                catch_up: Duration::from_secs(catch_up_secs),
+            })?;
+            println!("{}", json!({ "violations": violations.len() }));
         }
         Command::Chaos {
             recordings,
