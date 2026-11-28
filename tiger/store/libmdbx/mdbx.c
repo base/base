@@ -19346,7 +19346,7 @@ __hot __noinline dpl_t *dpl_sort_slowpath(const MDBX_txn *txn) {
 #define DP_SEARCH_CMP(dp, id) ((dp).pgno < (id))
 SEARCH_IMPL(dp_bsearch, dp_t, pgno_t, DP_SEARCH_CMP)
 
-#define TIGER_DPL_UNSORTED_BACKLOG 256
+#define TIGER_DPL_UNSORTED_BACKLOG 128
 
 __hot __noinline size_t dpl_search(const MDBX_txn *txn, pgno_t pgno) {
   tASSERT(txn, (txn->flags & MDBX_TXN_RDONLY) == 0);
@@ -28569,6 +28569,92 @@ void osal_ioring_walk(osal_ioring_t *ior, iov_ctx_t *ctx,
   }
 }
 
+#if !(defined(_WIN32) || defined(_WIN64)) && MDBX_HAVE_PWRITEV
+/* tiger: write the ring's items from several threads. A commit's dirty pages are mostly not
+ * adjacent, so each item is one page and one blocking pwrite, and a persistence batch issues
+ * about 250k of them in a row: half its wall time waiting on the file system. The items cover
+ * disjoint ranges and the caller syncs and writes the meta page only after this returns, so the
+ * file's bytes and the commit order are unchanged. Writers: TIGER_MDBX_WRITERS (1 = the serial
+ * loop), default 8. Fault injection (tiger_hook_pwrite) keeps the serial loop, whose write order
+ * its crash points count. */
+#define TIGER_IOR_WRITERS_DEFAULT 8
+#define TIGER_IOR_WRITERS_MAX 64
+#define TIGER_IOR_PARALLEL_MIN_ITEMS 64
+
+extern int (*tiger_hook_pwrite)(mdbx_filehandle_t fd, const void *buf, size_t bytes, uint64_t offset);
+
+typedef struct tiger_ior_job {
+  ior_item_t **items;
+  size_t count;
+  size_t next;
+  int err;
+  unsigned wops;
+  mdbx_filehandle_t fd;
+} tiger_ior_job_t;
+
+static void *tiger_ior_writer(void *arg) {
+  tiger_ior_job_t *job = arg;
+  unsigned wops = 0;
+  while (__atomic_load_n(&job->err, __ATOMIC_RELAXED) == MDBX_SUCCESS) {
+    const size_t i = __atomic_fetch_add(&job->next, 1, __ATOMIC_RELAXED);
+    if (i >= job->count)
+      break;
+    ior_item_t *item = job->items[i];
+    const int err = (item->sgvcnt == 1) ? osal_pwrite(job->fd, item->sgv[0].iov_base, item->sgv[0].iov_len, item->offset)
+                                        : osal_pwritev(job->fd, item->sgv, item->sgvcnt, item->offset);
+    wops += 1;
+    if (unlikely(err != MDBX_SUCCESS)) {
+      int expected = MDBX_SUCCESS;
+      __atomic_compare_exchange_n(&job->err, &expected, err, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    }
+  }
+  __atomic_fetch_add(&job->wops, wops, __ATOMIC_RELAXED);
+  return NULL;
+}
+
+static unsigned tiger_ior_writers(void) {
+  static unsigned writers;
+  unsigned n = __atomic_load_n(&writers, __ATOMIC_RELAXED);
+  if (n == 0) {
+    const char *env = getenv("TIGER_MDBX_WRITERS");
+    const long parsed = env ? strtol(env, NULL, 10) : TIGER_IOR_WRITERS_DEFAULT;
+    n = (parsed < 1) ? 1 : (parsed > TIGER_IOR_WRITERS_MAX) ? TIGER_IOR_WRITERS_MAX : (unsigned)parsed;
+    __atomic_store_n(&writers, n, __ATOMIC_RELAXED);
+  }
+  return n;
+}
+
+/* Returns false when the caller should write serially instead. */
+static bool tiger_ioring_write_parallel(osal_ioring_t *ior, mdbx_filehandle_t fd, osal_ioring_write_result_t *r) {
+  const unsigned writers = tiger_ior_writers();
+  if (writers < 2 || tiger_hook_pwrite != NULL || ior->last == NULL)
+    return false;
+  size_t count = 0;
+  for (ior_item_t *item = ior->pool; item <= ior->last; item = ior_next(item, item->sgvcnt))
+    count += 1;
+  if (count < TIGER_IOR_PARALLEL_MIN_ITEMS)
+    return false;
+  ior_item_t **items = osal_malloc(count * sizeof(ior_item_t *));
+  if (items == NULL)
+    return false;
+  size_t i = 0;
+  for (ior_item_t *item = ior->pool; item <= ior->last; item = ior_next(item, item->sgvcnt))
+    items[i++] = item;
+  tiger_ior_job_t job = {items, count, 0, MDBX_SUCCESS, 0, fd};
+  pthread_t threads[TIGER_IOR_WRITERS_MAX];
+  unsigned started = 0;
+  while (started + 1 < writers && pthread_create(&threads[started], NULL, tiger_ior_writer, &job) == 0)
+    started += 1;
+  tiger_ior_writer(&job);
+  for (unsigned t = 0; t < started; ++t)
+    pthread_join(threads[t], NULL);
+  osal_free(items);
+  r->err = job.err;
+  r->wops = job.wops;
+  return true;
+}
+#endif /* tiger parallel ioring write */
+
 osal_ioring_write_result_t osal_ioring_write(osal_ioring_t *ior, mdbx_filehandle_t fd) {
   osal_ioring_write_result_t r = {MDBX_SUCCESS, 0};
 
@@ -28762,6 +28848,10 @@ osal_ioring_write_result_t osal_ioring_write(osal_ioring_t *ior, mdbx_filehandle
 
 #else
   STATIC_ASSERT_MSG(sizeof(off_t) >= sizeof(size_t), "libmdbx requires 64-bit file I/O on 64-bit systems");
+#if MDBX_HAVE_PWRITEV
+  if (tiger_ioring_write_parallel(ior, fd, &r))
+    return r;
+#endif
   for (ior_item_t *item = ior->pool; item <= ior->last;) {
 #if MDBX_HAVE_PWRITEV
     assert(item->sgvcnt > 0);

@@ -463,4 +463,34 @@ mod tests {
         assert_eq!(txn.entries(dups).unwrap(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A commit of thousands of scattered dirty pages, which the patched libmdbx writes from
+    /// several threads, reads back whole after a reopen.
+    #[test]
+    fn large_scattered_commits_survive_reopen() {
+        let dir = temp_dir("scattered");
+        let key = |i: u32| alloy_primitives::keccak256(i.to_be_bytes());
+        let value = |i: u32, round: u32| [i.to_be_bytes(), round.to_be_bytes()].concat().repeat(16);
+        {
+            let env = Env::open(&dir).unwrap();
+            for round in 0..3u32 {
+                let mut txn = env.begin_rw().unwrap();
+                let table = txn.create_table("Scattered", false).unwrap();
+                // Round 0 fills the table; later rounds rewrite every third key, dirtying pages
+                // spread over the file and reusing freed ones.
+                for i in (0..60_000u32).filter(|i| round == 0 || i % 3 == round % 3) {
+                    txn.put(table, key(i).as_slice(), &value(i, round)).unwrap();
+                }
+                txn.commit().unwrap();
+            }
+        }
+        let env = Env::open(&dir).unwrap();
+        let txn = env.begin_ro().unwrap();
+        let table = txn.open_table("Scattered").unwrap().unwrap();
+        for i in 0..60_000u32 {
+            let round = if i % 3 == 0 { 0 } else { i % 3 };
+            assert_eq!(txn.get(table, key(i).as_slice()).unwrap(), Some(&value(i, round)[..]), "key {i}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
