@@ -3,6 +3,7 @@
 //! layer, behind synchronous wrappers.
 
 mod providers;
+use providers::SystemConfigs;
 #[cfg(test)]
 mod replay;
 pub use providers::{BeaconBlobProvider, EngineL2Provider, L1ChainProvider, L2ProviderError};
@@ -28,8 +29,10 @@ use base_consensus_derive::{
 };
 use base_protocol::{AttributesWithParent, BlockInfo, L2BlockInfo};
 
+use base_common_consensus::BaseBlock;
+
 use crate::{
-    Engine,
+    Engine, RpcBlock,
     l1::{BlobSchedule, L1Client, Prefetcher},
 };
 
@@ -145,6 +148,7 @@ pub struct Derivation {
     pipeline: Inner,
     prefetch: Option<Arc<Prefetcher>>,
     l1_head: Arc<AtomicU64>,
+    system_configs: SystemConfigs,
     stats: Arc<Stats>,
 }
 
@@ -178,7 +182,8 @@ impl Derivation {
             l1_config.verifier_l1_confs,
             Arc::clone(&stats),
         );
-        let l2 = EngineL2Provider::new(engine, Arc::clone(&rollup), Arc::clone(&stats));
+        let system_configs = SystemConfigs::new();
+        let l2 = EngineL2Provider::new(engine, Arc::clone(&rollup), system_configs.clone(), Arc::clone(&stats));
         let blobs =
             BeaconBlobProvider::new(l1, prefetch.clone(), genesis_time, seconds_per_slot, Arc::clone(&stats));
         let attributes = StatefulAttributesBuilder::new(
@@ -197,7 +202,7 @@ impl Derivation {
             .origin(BlockInfo::default())
             .da_batcher_sender_override(l1_config.da_batcher_sender_override)
             .build_polled();
-        Ok(Self { pipeline, prefetch, l1_head, stats })
+        Ok(Self { pipeline, prefetch, l1_head, system_configs, stats })
     }
 
     /// Steps the pipeline once from the safe head `cursor`.
@@ -236,6 +241,17 @@ impl Derivation {
     #[expect(clippy::result_large_err, reason = "the pipeline's own error type, passed through")]
     pub fn system_config_by_l2_hash(&mut self, hash: B256) -> Result<SystemConfig, PipelineErrorKind> {
         block_on(self.pipeline.system_config_by_l2_hash(hash))
+    }
+
+    /// Hands over an L2 block the driver read from the EL (with full transactions, as
+    /// [`crate::l2_block`] returns it), so the attributes built on it take its system config from
+    /// here instead of reading it again. Only the header and the first transaction (the L1 info
+    /// deposit) are used, keyed by the block's hash.
+    pub fn seed_l2_block(&self, block: &RpcBlock) {
+        let first = block.transactions.as_transactions().and_then(|txs| txs.first());
+        let body = first.map(|tx| tx.inner.inner.inner().clone()).into_iter().collect();
+        let partial = BaseBlock::new(block.header.inner.clone(), alloy_consensus::BlockBody { transactions: body, ommers: Vec::new(), withdrawals: None });
+        self.system_configs.seed(block.header.hash, &partial, self.pipeline.rollup_config());
     }
 
     /// Records the L1 head the L1 watcher saw, for the confirmation depth

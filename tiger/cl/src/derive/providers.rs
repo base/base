@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     hash::Hash,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Instant,
@@ -377,7 +377,35 @@ pub struct EngineL2Provider {
     rollup: Arc<RollupConfig>,
     by_number: Lru<u64, Arc<BaseBlock>>,
     by_hash: Lru<B256, Arc<BaseBlock>>,
+    /// System configs by L2 block hash, shared by every clone and seeded by the driver with the
+    /// blocks it already read (see [`SystemConfigs`]).
+    system_configs: SystemConfigs,
     stats: Arc<Stats>,
+}
+
+/// The system configs of L2 blocks, by block hash. base-consensus decodes a block's system
+/// config from the block it reads by hash for every attributes; a block's system config is a
+/// function of its hash (any change to the block changes the hash), so keeping it by hash, or
+/// taking it from a block the driver already read, gives the same config.
+#[derive(Debug, Clone)]
+pub(crate) struct SystemConfigs(Arc<Mutex<Lru<B256, SystemConfig>>>);
+
+impl SystemConfigs {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(Mutex::new(Lru::new(CACHE_SIZE))))
+    }
+
+    fn get(&self, hash: &B256) -> Option<SystemConfig> {
+        self.0.lock().expect("system configs").get(hash).copied()
+    }
+
+    /// Records the system config of `block`, whose hash is `hash`, unless it has none (the
+    /// provider then fails on it as base-consensus does).
+    pub(crate) fn seed(&self, hash: B256, block: &BaseBlock, rollup: &RollupConfig) {
+        if let Ok(config) = to_system_config(block, rollup) {
+            self.0.lock().expect("system configs").put(hash, config);
+        }
+    }
 }
 
 impl std::fmt::Debug for EngineL2Provider {
@@ -387,8 +415,20 @@ impl std::fmt::Debug for EngineL2Provider {
 }
 
 impl EngineL2Provider {
-    pub(crate) fn new(engine: Arc<dyn Engine>, rollup: Arc<RollupConfig>, stats: Arc<Stats>) -> Self {
-        Self { engine, rollup, by_number: Lru::new(CACHE_SIZE), by_hash: Lru::new(CACHE_SIZE), stats }
+    pub(crate) fn new(
+        engine: Arc<dyn Engine>,
+        rollup: Arc<RollupConfig>,
+        system_configs: SystemConfigs,
+        stats: Arc<Stats>,
+    ) -> Self {
+        Self {
+            engine,
+            rollup,
+            by_number: Lru::new(CACHE_SIZE),
+            by_hash: Lru::new(CACHE_SIZE),
+            system_configs,
+            stats,
+        }
     }
 
     /// Reads a block with full transactions, with the hash the EL gives it; `None` when the EL
@@ -461,8 +501,14 @@ impl L2ChainProvider for EngineL2Provider {
         hash: B256,
         rollup_config: Arc<RollupConfig>,
     ) -> Result<SystemConfig, L2ProviderError> {
+        if let Some(config) = self.system_configs.get(&hash) {
+            return Ok(config);
+        }
         let block = self.block_by_hash(hash)?;
-        to_system_config(&block, &rollup_config).map_err(|_| L2ProviderError::SystemConfigConversion(hash))
+        let config =
+            to_system_config(&block, &rollup_config).map_err(|_| L2ProviderError::SystemConfigConversion(hash))?;
+        self.system_configs.0.lock().expect("system configs").put(hash, config);
+        Ok(config)
     }
 }
 

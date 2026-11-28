@@ -228,6 +228,7 @@ fn mainnet_replay() {
     l1_config.prefetch = env("TIGER_REPLAY_PREFETCH", "1") == "1";
     let mut derivation = Derivation::new(Arc::clone(&rollup), l1_config, l1, engine.clone()).unwrap();
 
+    let seed = env("TIGER_REPLAY_SEED", "1") == "1";
     let mut cursor = engine.info(&rollup, start);
     eprintln!("safe head {} (L1 origin {})", cursor.block_info.number, cursor.l1_origin.number);
     let started = Instant::now();
@@ -264,6 +265,14 @@ fn mainnet_replay() {
                 panic!("block {number} differs: {diff}");
             }
             cursor = engine.info(&rollup, number);
+            if seed {
+                // As the driver does after consolidation: the block it read, by hash. The config
+                // served from the seed must be the one decoded from the whole block.
+                let rpc_block = serde_json::from_value(engine.by_number(number)).unwrap();
+                derivation.seed_l2_block(&rpc_block);
+                let seeded = derivation.system_config_by_l2_hash(cursor.block_info.hash).unwrap();
+                assert_eq!(seeded, base_protocol::to_system_config(&engine.block(number), &rollup).unwrap());
+            }
             derived += 1;
             if first.is_none() {
                 first = Some((Instant::now(), derivation.stats()));
