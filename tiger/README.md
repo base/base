@@ -238,8 +238,9 @@ through `tiger diff-adapter` and `tiger cl-diff-adapter`, built with
 - **base-reth's datadir format:** MDBX, static files and RocksDB, byte-identical, with crash
   recovery in the same order base-reth uses.
 - **JSON-RPC:** the `eth_*` methods Base nodes serve, including proofs, state overrides and
-  sequencer forwarding, and `debug_getRaw*`, matching base-reth's responses. `debug_executionWitness`
-  for recent blocks. Tracing (`debug_trace*`, `trace_*`) is not served yet.
+  sequencer forwarding, `debug_getRaw*` and `debug_traceBlockByNumber/ByHash` with every built-in
+  tracer, matching base-reth's responses. `debug_executionWitness` for recent blocks. The other
+  tracing methods (`debug_traceTransaction`, `debug_traceCall`, `trace_*`) are not served yet.
 - **Fault injection:** `TIGER_FAULT` crashes, tears writes, fails fsyncs or fills the disk at
   chosen writes, so the harnesses can test recovery.
 - **Experimental `tp2p`:** a compact p2p protocol that can replace both the EL and CL p2p
@@ -369,7 +370,7 @@ Every direct dependency and why it is here. Anything not listed is pulled in by 
 | Dependency | Reason |
 | --- | --- |
 | `evm2` | The EVM interpreter, gas schedule, and standard precompiles. |
-| `evm2-inspectors` | The access list inspector for `eth_createAccessList`. |
+| `evm2-inspectors` | The access list inspector for `eth_createAccessList`, and the geth and parity tracers (`DebugInspector`, revm-inspectors' port) for `debug_trace*`. |
 | `alloy-primitives` | Addresses, hashes, U256, keccak. `map-foldhash`: alloy maps (B256Map, AddressMap) hash with foldhash instead of std SipHash, about 0.2% of import. |
 | `alloy-rlp` | RLP encoding of headers, transactions, receipts and trie nodes. |
 | `alloy-consensus`, `alloy-eips` | Ethereum header, transaction, receipt and EIP types that Base types build on. |
@@ -383,6 +384,7 @@ Every direct dependency and why it is here. Anything not listed is pulled in by 
 | `alloy-genesis` | Parsing geth-style genesis files, the format base-reth takes as `--chain`. |
 | `alloy-rpc-types-engine`, `base-common-rpc-types-engine` | Engine API payload, attribute, forkchoice and envelope wire types, and base-reth's payload id. |
 | `alloy-rpc-types-eth`, `base-common-rpc-types` | JSON-RPC block, transaction and receipt shapes, so responses serialize as base-reth's do. |
+| `alloy-rpc-types-trace` | The tracing options and trace result types, so traces parse and serialize as base-reth's do (already in the tree through `evm2-inspectors`). |
 | `serde`, `serde_json` | JSON-RPC and the diff adapter protocol. |
 | `secp256k1` | Node keys, ECDH and signatures for RLPx, discv5 and ENRs, and (cl) the libp2p identity key: peer ids, noise handshake signatures (libsecp256k1, already in evm2's tree). |
 | `aes`, `ctr` | AES-256-CTR for RLPx ECIES and frame encryption, and AES-128-CTR for discv5 packet headers (`ring` has no CTR mode). |

@@ -116,6 +116,72 @@ impl From<TxDeposit> for BaseTxEnvelope {
     }
 }
 
+impl BaseTxEnvelope {
+    /// The transaction inside, as the alloy fields the tracers read.
+    fn inner(&self) -> &dyn Transaction {
+        match self {
+            Self::Deposit(tx) => tx,
+            Self::Standard { tx, .. } => tx,
+            Self::Base { tx, .. } => tx,
+        }
+    }
+}
+
+/// The inner transaction's fields, which the RPC tracers (evm2-inspectors) read.
+impl Transaction for BaseTxEnvelope {
+    fn chain_id(&self) -> Option<alloy_primitives::ChainId> {
+        self.inner().chain_id()
+    }
+    fn nonce(&self) -> u64 {
+        self.inner().nonce()
+    }
+    fn gas_limit(&self) -> u64 {
+        self.inner().gas_limit()
+    }
+    fn gas_price(&self) -> Option<u128> {
+        self.inner().gas_price()
+    }
+    fn max_fee_per_gas(&self) -> u128 {
+        self.inner().max_fee_per_gas()
+    }
+    fn max_priority_fee_per_gas(&self) -> Option<u128> {
+        self.inner().max_priority_fee_per_gas()
+    }
+    fn max_fee_per_blob_gas(&self) -> Option<u128> {
+        self.inner().max_fee_per_blob_gas()
+    }
+    fn priority_fee_or_price(&self) -> u128 {
+        self.inner().priority_fee_or_price()
+    }
+    fn effective_gas_price(&self, base_fee: Option<u64>) -> u128 {
+        self.inner().effective_gas_price(base_fee)
+    }
+    fn is_dynamic_fee(&self) -> bool {
+        self.inner().is_dynamic_fee()
+    }
+    fn kind(&self) -> alloy_primitives::TxKind {
+        self.inner().kind()
+    }
+    fn is_create(&self) -> bool {
+        self.inner().is_create()
+    }
+    fn value(&self) -> alloy_primitives::U256 {
+        self.inner().value()
+    }
+    fn input(&self) -> &Bytes {
+        self.inner().input()
+    }
+    fn access_list(&self) -> Option<&alloy_eips::eip2930::AccessList> {
+        self.inner().access_list()
+    }
+    fn blob_versioned_hashes(&self) -> Option<&[alloy_primitives::B256]> {
+        self.inner().blob_versioned_hashes()
+    }
+    fn authorization_list(&self) -> Option<&[alloy_eips::eip7702::SignedAuthorization]> {
+        self.inner().authorization_list()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{Address, TxKind};

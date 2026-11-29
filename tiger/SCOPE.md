@@ -137,15 +137,16 @@ The methods the RPC and state fuzzers compare, with base-reth's answers:
   transactions, `payer_getTerms`, `payer_sendTransaction` (forwarded).
 - Base fields in responses: receipt `l1Fee`/`l1GasPrice`/`l1GasUsed`/scalars/operator fee
   fields/`daFootprintGasScalar`, deposit fields, Denim `timestampMs`.
-- `debug_`: `getRawHeader`, `getRawBlock`, `getRawTransaction`, `getRawReceipts`.
+- `debug_`: `getRawHeader`, `getRawBlock`, `getRawTransaction`, `getRawReceipts`,
+  `traceBlockByNumber/ByHash` with every built-in geth tracer (the struct logger, `callTracer`,
+  `prestateTracer`, `4byteTracer`, `noopTracer`, `flatCallTracer`, `muxTracer`).
 - `debug_executionWitness` and `debug_executionWitnessByBlockHash` (legacy mode) for the last
   `--rpc.witness-blocks` blocks imported (default 128, while `debug` is selected): the witness is
   built in the background from the keys each block's validation read. Older blocks will come
   from the proofs-history index (`--proofs-history`); without it they fail -32603.
 - Not served yet (planned here from the start, never built): `debug_traceTransaction`,
-  `debug_traceCall`, `debug_traceBlockByNumber/ByHash`, `trace_block` and `trace_transaction`.
-  tiger answers them "Method not found", so the RPC fuzzer leaves them out of its comparison,
-  and a tiger node cannot yet be another tiger's stateless upstream.
+  `debug_traceCall`, `trace_block` and `trace_transaction`. tiger answers them "Method not
+  found", so the RPC fuzzer leaves them out of its comparison.
 - `net_version`, `web3_clientVersion`, `rpc_modules`.
 
 Tiger-only error: on a stateless node, a state read it cannot serve answers code **-32020**
@@ -256,7 +257,7 @@ transaction gossip, and NAT traversal (UPnP). The external IP comes from configu
 
 ## Dependencies
 
-evm2 (with evm2-inspectors for the access-list inspector), alloy types, RLP and trie primitives, serde/serde_json
+evm2 (with evm2-inspectors for the access-list inspector and the RPC tracers), alloy types, RLP and trie primitives, serde/serde_json
 for JSON-RPC, and the engine-neutral base crates whose trees hold no reth or revm
 (`base-common-consensus`, `-genesis`, `-l1-fees`, `-flz`, `-base-tx`, `-evm2`, `-rpc-types`,
 `-rpc-types-engine`), small crypto crates for networking, and reth code copied (not depended

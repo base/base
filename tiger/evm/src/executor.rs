@@ -7,8 +7,8 @@ use base_common_consensus::{BASE_TX_TYPE_ID, BaseReceiptEnvelope, DepositReceipt
 use base_common_genesis::BaseFeature;
 use base_common_l1_fees::L1FeeParams;
 use evm2::{
-    BlockStateAccumulator, Evm, SpecId,
-    evm::{DynDatabase, NoopChangeSink, StateChangeSink, Tee},
+    BlockStateAccumulator, Evm, ExecutedTx, SpecId, TxResultWithState,
+    evm::{DynDatabase, NoopChangeSink, StateChangeSink, StateChangeSource, Tee},
     env::BlockEnv,
     evm::{BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS, SystemTx},
     interpreter::InstrStop,
@@ -222,6 +222,38 @@ impl<'a> BaseBlockExecutor<'a> {
         tx: &Recovered<BaseTxEnvelope>,
         observer: &mut impl StateChangeSink<Error = core::convert::Infallible>,
     ) -> HandlerResult<()> {
+        self.execute_with(tx, |executed, block_state| {
+            let Ok(_) = executed.commit_with(&mut Tee::new(block_state, observer));
+        })
+    }
+
+    /// [`Self::execute_transaction`] without committing the transaction: its result and state
+    /// changes, while the EVM still holds the state before it, as the RPC tracers read them.
+    /// [`Self::commit_detached`] commits it.
+    pub fn execute_transaction_detached(
+        &mut self,
+        tx: &Recovered<BaseTxEnvelope>,
+    ) -> HandlerResult<TxResultWithState<BaseEvmTypes>> {
+        self.execute_with(tx, |executed, _| executed.detach())
+    }
+
+    /// Commits a transaction [`Self::execute_transaction_detached`] ran.
+    pub fn commit_detached(&mut self, detached: &TxResultWithState<BaseEvmTypes>) {
+        let Ok(()) = detached.pending_state.visit(&mut self.block_state);
+        self.evm.commit_source(&detached.pending_state);
+    }
+
+    /// Returns the EVM, to install an inspector on it.
+    pub const fn evm_mut(&mut self) -> &mut Evm<'a, BaseEvmTypes> {
+        &mut self.evm
+    }
+
+    /// Runs `tx` with the block's checks and receipt bookkeeping, resolving its state with `finish`.
+    fn execute_with<R>(
+        &mut self,
+        tx: &Recovered<BaseTxEnvelope>,
+        finish: impl FnOnce(ExecutedTx<'_, 'a, BaseEvmTypes>, &mut BlockStateAccumulator) -> R,
+    ) -> HandlerResult<R> {
         let ty = tx.ty();
         let is_deposit = tx.is_deposit();
         let signer = tx.signer();
@@ -313,7 +345,7 @@ impl<'a> BaseBlockExecutor<'a> {
         let cumulative_gas_used = self.gas_used;
         // Accumulate the DA footprint metered above (zero for deposits and before Jovian).
         self.da_footprint_used = self.da_footprint_used.saturating_add(tx_da_footprint);
-        let Ok(_) = executed.commit_with(&mut Tee::new(&mut self.block_state, observer));
+        let finished = finish(executed, &mut self.block_state);
 
         let receipt = Receipt { status: Eip658Value::Eip658(success), cumulative_gas_used, logs };
         let envelope = if is_deposit {
@@ -347,7 +379,7 @@ impl<'a> BaseBlockExecutor<'a> {
         };
         self.receipts.push(envelope);
         self.outputs.push(output);
-        Ok(())
+        Ok(finished)
     }
 
     /// Finalizes the block, returning the EVM, the execution result (receipts + gas used), and

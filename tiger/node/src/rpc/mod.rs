@@ -108,6 +108,7 @@ mod receipts;
 mod sequencer;
 mod shared;
 mod state;
+mod trace;
 
 /// Most times a request takes a state's parts again after the datadir changed under them.
 const STATE_ATTEMPTS: usize = 3;
@@ -137,7 +138,7 @@ impl Node {
     }
 
     fn rpc_once(&self, method: &str, p: &Value) -> Result<Value, RpcError> {
-        if let Some(result) = self.rpc_blocks(method, p).or_else(|| self.rpc_call(method, p)).or_else(|| self.rpc_filters(method, p)).or_else(|| self.rpc_fees(method, p)).or_else(|| self.rpc_sequencer(method, p)).or_else(|| self.rpc_config_method(method)) {
+        if let Some(result) = self.rpc_blocks(method, p).or_else(|| self.rpc_call(method, p)).or_else(|| self.rpc_filters(method, p)).or_else(|| self.rpc_fees(method, p)).or_else(|| self.rpc_sequencer(method, p)).or_else(|| self.rpc_config_method(method)).or_else(|| self.rpc_trace(method, p)) {
             return result;
         }
         match method {

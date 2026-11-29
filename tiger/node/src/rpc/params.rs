@@ -136,6 +136,7 @@ impl crate::Node {
         use alloy_eips::{BlockId, BlockNumberOrTag};
         use alloy_primitives::{Address, B256, Bytes, U64, U256};
         use alloy_rpc_types_eth::{BlockOverrides, Filter, FilterId, Index, state::StateOverride};
+        use alloy_rpc_types_trace::geth::GethDebugTracingOptions;
         use alloy_serde::JsonStorageKey;
         use base_common_rpc_types::BaseTransactionRequest;
 
@@ -212,6 +213,12 @@ impl crate::Node {
             "eth_getFilterChanges" | "eth_getFilterLogs" | "eth_uninstallFilter" => {
                 signature!(raw; id "id" "id": req FilterId)
             }
+            "debug_traceBlockByNumber" => signature!(raw;
+                block "block" "block": req BlockNumberOrTag,
+                opts "opts" "opts": opt GethDebugTracingOptions),
+            "debug_traceBlockByHash" => signature!(raw;
+                block "block" "block": req B256,
+                opts "opts" "opts": opt GethDebugTracingOptions),
             "eth_sendRawTransaction" => signature!(raw; bytes "bytes" "bytes": req Bytes),
             "base_transactionStatus" => signature!(raw; tx_hash "tx_hash" "txHash": req B256),
             _ => return Ok(None),
