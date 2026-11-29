@@ -208,11 +208,11 @@ pub struct RpcSummary {
     /// The chain's first block (its genesis), the lowest block every node holds.
     #[serde(skip)]
     pub first_block: u64,
-    /// debug\_codeByHash cases base answered null while the other nodes agreed on code, with
-    /// that answer, the head at which base is asked again, and how many more times base may
-    /// still answer null (see [`RpcCampaign::code_before_persistence`]).
+    /// Cases base may have answered from a block it had not persisted yet, with the other nodes'
+    /// answer, the head at which base is asked again, how many more times it may be asked, and
+    /// the known cause it counts under (see [`RpcCampaign::before_persistence`]).
     #[serde(skip)]
-    pub rechecks: Vec<(RpcCase, Value, u64, u32)>,
+    pub rechecks: Vec<(RpcCase, Value, u64, u32, &'static str)>,
 }
 
 /// The campaign driver.
@@ -706,7 +706,7 @@ impl RpcCampaign {
                 return verdict;
             }
         }
-        if let Some(expected) = Self::code_before_persistence(case, &normalized) {
+        if let Some((cause, expected)) = Self::before_persistence(case, &normalized) {
             let mut s = summary.lock().expect("lock");
             s.requests += 1;
             s.rechecks.push((
@@ -714,6 +714,7 @@ impl RpcCampaign {
                 expected,
                 head + Self::RECHECK_AFTER_BLOCKS,
                 Self::RECHECK_TRIES - 1,
+                cause,
             ));
             return RpcVerdict::compare(&normalized);
         }
@@ -957,11 +958,19 @@ impl RpcCampaign {
     /// did; otherwise it is a finding.
     pub const KNOWN_BASE_CODE_BEFORE_PERSISTENCE: &str =
         "base: codeByHash null until the block persists";
-    /// Blocks after which a [`Self::code_before_persistence`] case is asked again: base/base
+    /// base/base's debug\_traceCallMany at a block still in its memory runs on the wrong state
+    /// (an SSTORE priced as on a dirty slot, an EIP-2935 call missing) and answers correctly
+    /// once the block persists (B14). A case where base alone disagrees is asked again
+    /// [`Self::RECHECK_AFTER_BLOCKS`] blocks later, up to [`Self::RECHECK_TRIES`] times while
+    /// base still disagrees, and counts here only when base then answers what the other nodes
+    /// did; tiger differing from base's persisted answer is a finding.
+    pub const KNOWN_BASE_TRACE_BEFORE_PERSISTENCE: &str =
+        "base: traceCallMany on an unpersisted block (B14)";
+    /// Blocks after which a [`Self::before_persistence`] case is asked again: base/base
     /// persists blocks a few behind its head.
     pub const RECHECK_AFTER_BLOCKS: u64 = 16;
-    /// How many times a [`Self::code_before_persistence`] case is asked again while base still
-    /// answers null: base/base's persistence falls well over 16 blocks behind while the chain
+    /// How many times a [`Self::before_persistence`] case is asked again while base still
+    /// differs: base/base's persistence falls well over 16 blocks behind while the chain
     /// follower loads blocks fast (over 128 blocks seen).
     pub const RECHECK_TRIES: u32 = 32;
     /// Shape suffix of a case asked again after persistence, which is compared as it stands.
@@ -1317,56 +1326,66 @@ impl RpcCampaign {
         below.then_some((Self::KNOWN_BASE_TRACE_FILTER_BELOW_FIRST, base))
     }
 
-    /// The other nodes' answer, when base answered a debug\_codeByHash `case` with null and
-    /// every other node with the same code: base may not have persisted the block that set it
-    /// (see [`Self::KNOWN_BASE_CODE_BEFORE_PERSISTENCE`]). A case already asked again is not
-    /// set aside twice.
-    pub fn code_before_persistence(
+    /// The known cause and the other nodes' answer, when base alone disagrees in a way that its
+    /// not having persisted the block yet explains: a debug\_codeByHash `case` base answered
+    /// with null while every other node answered the same code
+    /// ([`Self::KNOWN_BASE_CODE_BEFORE_PERSISTENCE`]), or a debug\_traceCallMany case every other
+    /// node answered the same way ([`Self::KNOWN_BASE_TRACE_BEFORE_PERSISTENCE`]). A case
+    /// already asked again is not set aside twice.
+    pub fn before_persistence(
         case: &RpcCase,
         normalized: &[(String, Value)],
-    ) -> Option<Value> {
-        if case.method != "debug_codeByHash" || case.shape.ends_with(Self::AFTER_PERSISTENCE) {
+    ) -> Option<(&'static str, Value)> {
+        if case.shape.ends_with(Self::AFTER_PERSISTENCE) {
             return None;
         }
+        let cause = match case.method.as_str() {
+            "debug_codeByHash" => Self::KNOWN_BASE_CODE_BEFORE_PERSISTENCE,
+            "debug_traceCallMany" => Self::KNOWN_BASE_TRACE_BEFORE_PERSISTENCE,
+            _ => return None,
+        };
         let base = normalized.iter().position(|(n, _)| n == "base")?;
-        if normalized[base].1.get("result") != Some(&Value::Null) {
-            return None;
-        }
         let mut others =
             normalized.iter().enumerate().filter(|(i, _)| *i != base).map(|(_, (_, v))| v);
         let first = others.next()?;
-        (first["result"].is_string() && others.all(|v| v == first)).then(|| first.clone())
+        if !others.all(|v| v == first) || *first == normalized[base].1 {
+            return None;
+        }
+        let explained = if cause == Self::KNOWN_BASE_CODE_BEFORE_PERSISTENCE {
+            normalized[base].1.get("result") == Some(&Value::Null) && first["result"].is_string()
+        } else {
+            true
+        };
+        explained.then(|| (cause, first.clone()))
     }
 
-    /// Asks base again for every [`Self::code_before_persistence`] case now due. Base answering
-    /// what the other nodes answered counts as
-    /// [`Self::KNOWN_BASE_CODE_BEFORE_PERSISTENCE`]; base still answering null is asked again
-    /// later while tries remain; anything else is recorded as the case stands now on every node.
+    /// Asks base again for every [`Self::before_persistence`] case now due. Base answering what
+    /// the other nodes answered counts under the case's known cause; base still answering
+    /// otherwise (null, for debug\_codeByHash) is asked again later while tries remain; anything
+    /// else is recorded as the case stands now on every node.
     pub fn run_rechecks(follower: &ChainFollower, summary: &Mutex<RpcSummary>, config: &RpcConfig) {
         let head = follower.index.head().number;
-        let due: Vec<(RpcCase, Value, u64, u32)> = {
+        let due: Vec<(RpcCase, Value, u64, u32, &'static str)> = {
             let mut s = summary.lock().expect("lock");
-            let (due, later) =
-                std::mem::take(&mut s.rechecks).into_iter().partition(|(_, _, at, _)| *at <= head);
+            let (due, later) = std::mem::take(&mut s.rechecks)
+                .into_iter()
+                .partition(|(_, _, at, _, _)| *at <= head);
             s.rechecks = later;
             due
         };
         let Some(base) = follower.nodes.iter().find(|node| node.name == "base") else { return };
-        for (mut case, expected, _, tries) in due {
+        for (mut case, expected, _, tries, cause) in due {
             let again =
                 RpcCompare::normalize(&case.method, &base.send(&case.body), config.strict_errors);
             if again == expected {
-                *summary
-                    .lock()
-                    .expect("lock")
-                    .known
-                    .entry(Self::KNOWN_BASE_CODE_BEFORE_PERSISTENCE.into())
-                    .or_default() += 1;
+                *summary.lock().expect("lock").known.entry(cause.into()).or_default() += 1;
                 continue;
             }
-            if tries > 0 && again.get("result") == Some(&Value::Null) {
+            let pending = cause != Self::KNOWN_BASE_CODE_BEFORE_PERSISTENCE
+                || again.get("result") == Some(&Value::Null);
+            if tries > 0 && pending {
                 let at = head + Self::RECHECK_AFTER_BLOCKS;
-                summary.lock().expect("lock").rechecks.push((case, expected, at, tries - 1));
+                summary.lock().expect("lock").rechecks.push((case, expected, at, tries - 1, cause));
                 continue;
             }
             case.shape = format!("{}{}", case.shape, Self::AFTER_PERSISTENCE);
@@ -2486,7 +2505,7 @@ mod tests {
     }
 
     #[test]
-    fn code_before_persistence_needs_every_other_node_to_answer_the_same_code() {
+    fn before_persistence_needs_every_other_node_to_answer_the_same() {
         let case = RpcCase::new("state", "debug_codeByHash", json!(["0x01"]));
         let reply = |v: Value| json!({"id": 1, "result": v});
         let nodes = |base: Value, mem: Value, other: Value| {
@@ -2497,34 +2516,63 @@ mod tests {
             ]
         };
         let code = json!("0x6000");
+        let code_cause = RpcCampaign::KNOWN_BASE_CODE_BEFORE_PERSISTENCE;
         assert_eq!(
-            RpcCampaign::code_before_persistence(
-                &case,
-                &nodes(Value::Null, code.clone(), code.clone())
-            ),
-            Some(reply(code.clone()))
+            RpcCampaign::before_persistence(&case, &nodes(Value::Null, code.clone(), code.clone())),
+            Some((code_cause, reply(code.clone())))
         );
         // A tiger node without the code is a difference, not base's timing.
         assert_eq!(
-            RpcCampaign::code_before_persistence(
-                &case,
-                &nodes(Value::Null, Value::Null, code.clone())
-            ),
+            RpcCampaign::before_persistence(&case, &nodes(Value::Null, Value::Null, code.clone())),
             None
         );
-        // Base answering code is compared as usual.
+        // Base answering code is compared as usual, whether or not it matches.
         assert_eq!(
-            RpcCampaign::code_before_persistence(
+            RpcCampaign::before_persistence(
                 &case,
                 &nodes(code.clone(), code.clone(), code.clone())
             ),
             None
         );
+        assert_eq!(
+            RpcCampaign::before_persistence(
+                &case,
+                &nodes(json!("0x01"), code.clone(), code)
+            ),
+            None
+        );
+        // B14: any answer of base's to debug_traceCallMany the tiger nodes agree against.
+        let trace = RpcCase::new("trace", "debug_traceCallMany", json!([[], {}]));
+        let (ours, theirs) = (json!([[{"gasUsed": "0x234ef"}]]), json!([[{"gasUsed": "0x282ab"}]]));
+        assert_eq!(
+            RpcCampaign::before_persistence(
+                &trace,
+                &nodes(ours.clone(), theirs.clone(), theirs.clone())
+            ),
+            Some((RpcCampaign::KNOWN_BASE_TRACE_BEFORE_PERSISTENCE, reply(theirs.clone())))
+        );
+        // The tiger nodes disagreeing with each other is not explained by base's state.
+        assert_eq!(
+            RpcCampaign::before_persistence(
+                &trace,
+                &nodes(ours.clone(), theirs.clone(), ours.clone())
+            ),
+            None
+        );
+        // Another method with the same replies is compared as usual.
+        let call = RpcCase::new("call", "eth_call", json!([{}, "latest"]));
+        assert_eq!(
+            RpcCampaign::before_persistence(
+                &call,
+                &nodes(ours.clone(), theirs.clone(), theirs.clone())
+            ),
+            None
+        );
         // A case already asked again after persistence is compared as it stands.
-        let mut again = case;
+        let mut again = trace;
         again.shape = format!("{}{}", again.shape, RpcCampaign::AFTER_PERSISTENCE);
         assert_eq!(
-            RpcCampaign::code_before_persistence(&again, &nodes(Value::Null, code.clone(), code)),
+            RpcCampaign::before_persistence(&again, &nodes(ours, theirs.clone(), theirs)),
             None
         );
     }
