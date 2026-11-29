@@ -4,7 +4,10 @@
 //!
 //! A block read by number is kept by its computed hash, so what the providers serve from here is
 //! exactly what the RPC would answer for the same question: a hash names one block, and lookups
-//! by number are answered only for finalized blocks, which cannot reorg. At the chain tip the
+//! by number are answered only for finalized blocks, which cannot reorg. A block read by number
+//! counts as finalized when its number is at or below the finalized label's, unless the same read
+//! returned another block than the label's at the label's number; a new label that disagrees
+//! with the block held at its number drops the finalized blocks at or below it. At the chain tip the
 //! L1 head (`set_l1_head`) extends the window past finalized: those blocks are served by hash
 //! only, and a lookup by hash waits for a read in flight, so the block, its receipts and its
 //! blobs arrive in one batch and one beacon call while the pipeline reads the header. Memory is bounded by a
@@ -23,7 +26,7 @@ use std::{
 };
 
 use alloy_consensus::{Header, Receipt, Transaction, TxEnvelope};
-use alloy_eips::eip4844::Blob;
+use alloy_eips::{BlockNumHash, eip4844::Blob};
 use alloy_primitives::{Address, B256};
 use base_protocol::BlockInfo;
 use serde_json::json;
@@ -70,6 +73,8 @@ struct State {
     next: u64,
     /// The latest finalized block number seen, and when it was read.
     finalized: u64,
+    /// The hash of the finalized block at `finalized` (zero: none read yet).
+    finalized_hash: B256,
     /// The L1 head the watcher last reported (0: none yet).
     head: u64,
     finalized_at: Option<Instant>,
@@ -79,6 +84,32 @@ struct State {
     by_hash: HashMap<B256, u64>,
     claimed: BTreeSet<u64>,
     stopped: bool,
+}
+
+impl State {
+    /// The finalized label.
+    const fn finalized_label(&self) -> BlockNumHash {
+        BlockNumHash { number: self.finalized, hash: self.finalized_hash }
+    }
+
+    /// Takes a finalized label read from the L1 node. When the block held at its number is
+    /// another block, the finalized blocks at or below it came from a by-number view the label
+    /// contradicts, so they are dropped and read again.
+    fn apply_finalized(&mut self, label: BlockNumHash) {
+        if label.number < self.finalized {
+            return;
+        }
+        if self.blocks.get(&label.number).is_some_and(|block| block.info.hash != label.hash) {
+            let dropped: Vec<u64> =
+                self.blocks.range(..=label.number).filter(|(_, block)| block.finalized).map(|(n, _)| *n).collect();
+            for number in dropped {
+                let block = self.blocks.remove(&number).expect("listed");
+                self.by_hash.remove(&block.info.hash);
+            }
+        }
+        self.finalized = label.number;
+        self.finalized_hash = label.hash;
+    }
 }
 
 #[derive(Debug, Default)]
@@ -219,7 +250,7 @@ fn work(l1: &L1Client, shared: &Shared, schedule: BlobSchedule) {
                 if !state.finalized_known {
                     if state.finalized_at.is_none() && state.next > 0 {
                         state.finalized_at = Some(Instant::now());
-                        break (Vec::new(), 0, true);
+                        break (Vec::new(), BlockNumHash::default(), true);
                     }
                     state = shared.wake.wait_timeout(state, FINALIZED_POLL).expect("prefetch state").0;
                     continue;
@@ -232,13 +263,13 @@ fn work(l1: &L1Client, shared: &Shared, schedule: BlobSchedule) {
                     #[cfg(test)]
                     numbers.iter().for_each(|number| crate::derive::trace("prefetch.claim", *number));
                     state.claimed.extend(&numbers);
-                    break (numbers, state.finalized, false);
+                    break (numbers, state.finalized_label(), false);
                 }
                 // The window is full, or waits on finalization: read the finalized block again
                 // when it is due (one thread at a time), else wait for the pipeline to advance.
                 if state.next > 0 && state.next + AHEAD > state.finalized.max(state.head) && refresh_due {
                     state.finalized_at = Some(Instant::now());
-                    break (Vec::new(), 0, true);
+                    break (Vec::new(), BlockNumHash::default(), true);
                 }
                 state = shared.wake.wait_timeout(state, FINALIZED_POLL).expect("prefetch state").0;
             }
@@ -247,7 +278,7 @@ fn work(l1: &L1Client, shared: &Shared, schedule: BlobSchedule) {
             let finalized = l1.block(BlockTag::Finalized, false);
             let mut state = shared.state.lock().expect("prefetch state");
             if let Ok(Some(block)) = finalized {
-                state.finalized = state.finalized.max(block.header.number);
+                state.apply_finalized(BlockNumHash { number: block.header.number, hash: block.hash });
             }
             state.finalized_known = true;
             drop(state);
@@ -261,7 +292,12 @@ fn work(l1: &L1Client, shared: &Shared, schedule: BlobSchedule) {
             state.claimed.remove(number);
         }
         match fetched {
-            Ok(blocks) => {
+            Ok(mut blocks) => {
+                // A label read since the claim may contradict this read as well.
+                let label = state.finalized_label();
+                if !consistent(&blocks, label) {
+                    blocks.iter_mut().for_each(|block| block.finalized = false);
+                }
                 let low = state.next.saturating_sub(BEHIND);
                 let high = state.next + AHEAD;
                 for block in blocks {
@@ -280,12 +316,18 @@ fn work(l1: &L1Client, shared: &Shared, schedule: BlobSchedule) {
     }
 }
 
-/// Reads blocks `numbers` with their receipts in one batch, then their inbox blobs.
-/// `finalized` is the finalized block number when they were claimed.
+/// Whether a read agrees with the finalized label: it holds no other block at its number.
+fn consistent(blocks: &[Prefetched], label: BlockNumHash) -> bool {
+    blocks.iter().all(|block| block.info.number != label.number || block.info.hash == label.hash)
+}
+
+/// Reads blocks `numbers` with their receipts in one batch, then their inbox blobs. They count
+/// as finalized at or below `finalized`, the label when they were claimed, unless the read holds
+/// another block at the label's number.
 fn fetch(
     l1: &L1Client,
     numbers: &[u64],
-    finalized: u64,
+    finalized: BlockNumHash,
     schedule: BlobSchedule,
 ) -> Result<Vec<Prefetched>, String> {
     let mut calls = Vec::with_capacity(numbers.len() * 2);
@@ -319,7 +361,17 @@ fn fetch(
         if !blobs.is_empty() {
             crate::derive::trace("prefetch.blobs", info.number);
         }
-        blocks.push(Prefetched { info, finalized: *number <= finalized, header: block.header, transactions: Some(block.transactions), receipts, blobs });
+        blocks.push(Prefetched {
+            info,
+            finalized: *number <= finalized.number,
+            header: block.header,
+            transactions: Some(block.transactions),
+            receipts,
+            blobs,
+        });
+    }
+    if !consistent(&blocks, finalized) {
+        blocks.iter_mut().for_each(|block| block.finalized = false);
     }
     Ok(blocks)
 }
@@ -353,6 +405,7 @@ pub(crate) mod tests {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
+        sync::atomic::{AtomicU64, Ordering},
     };
 
     use serde_json::Value;
@@ -362,9 +415,25 @@ pub(crate) mod tests {
 
     /// The header at `number` of a chain of empty blocks.
     pub(crate) fn header(number: u64) -> Header {
+        header_on(number, NO_FORK)
+    }
+
+    /// No fork: [`header_on`] gives [`header`]'s chain.
+    pub(crate) const NO_FORK: u64 = u64::MAX;
+
+    /// The header at `number` of the chain that branches off [`header`]'s at block `fork`: its
+    /// blocks from `fork` on carry one byte of extra data.
+    pub(crate) fn header_on(number: u64, fork: u64) -> Header {
         let mut chain = Header { timestamp: 1_000, ..Default::default() };
         for n in 1..=number {
-            chain = Header { parent_hash: chain.hash_slow(), number: n, timestamp: 1_000 + n * 12, ..Default::default() };
+            let extra_data = if n >= fork { vec![1].into() } else { Default::default() };
+            chain = Header {
+                parent_hash: chain.hash_slow(),
+                number: n,
+                timestamp: 1_000 + n * 12,
+                extra_data,
+                ..Default::default()
+            };
         }
         chain
     }
@@ -373,9 +442,29 @@ pub(crate) mod tests {
         header(number).hash_slow()
     }
 
-    /// The JSON of the block at `number`.
-    fn block_json(number: u64) -> Value {
-        let chain = header(number);
+    /// What a test L1 node serves: blocks by number from the chain branching at `fork`, and the
+    /// finalized label at `finalized` on the chain branching at `finalized_fork`. Tests change
+    /// them to reorg the node.
+    #[derive(Debug)]
+    pub(crate) struct TestL1 {
+        pub(crate) fork: AtomicU64,
+        pub(crate) finalized: AtomicU64,
+        pub(crate) finalized_fork: AtomicU64,
+    }
+
+    impl TestL1 {
+        pub(crate) fn new(fork: u64, finalized: u64, finalized_fork: u64) -> Arc<Self> {
+            Arc::new(Self {
+                fork: AtomicU64::new(fork),
+                finalized: AtomicU64::new(finalized),
+                finalized_fork: AtomicU64::new(finalized_fork),
+            })
+        }
+    }
+
+    /// The JSON of the block at `number` of the chain branching at `fork`.
+    fn block_json(number: u64, fork: u64) -> Value {
+        let chain = header_on(number, fork);
         let block = alloy_rpc_types_eth::Block::<TxEnvelope>::from_consensus(
             alloy_consensus::Block { header: chain, body: Default::default() },
             None,
@@ -385,11 +474,17 @@ pub(crate) mod tests {
 
     /// An L1 node whose finalized block is 5, answering blocks by number and empty receipts.
     pub(crate) fn serve_l1() -> String {
+        serve_test_l1(TestL1::new(NO_FORK, 5, NO_FORK))
+    }
+
+    /// An L1 node serving `l1`'s chain and finalized label, with empty receipts.
+    pub(crate) fn serve_test_l1(l1: Arc<TestL1>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let stream = stream.unwrap();
+                let l1 = Arc::clone(&l1);
                 thread::spawn(move || {
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut writer = stream;
@@ -412,10 +507,14 @@ pub(crate) mod tests {
                         let request: Value = serde_json::from_slice(&body).unwrap();
                         let answer = |call: &Value| {
                             let result = match (call["method"].as_str().unwrap(), call["params"][0].as_str().unwrap()) {
-                                ("eth_getBlockByNumber", "finalized") => block_json(5),
-                                ("eth_getBlockByNumber", number) => {
-                                    block_json(u64::from_str_radix(number.trim_start_matches("0x"), 16).unwrap())
-                                }
+                                ("eth_getBlockByNumber", "finalized") => block_json(
+                                    l1.finalized.load(Ordering::SeqCst),
+                                    l1.finalized_fork.load(Ordering::SeqCst),
+                                ),
+                                ("eth_getBlockByNumber", number) => block_json(
+                                    u64::from_str_radix(number.trim_start_matches("0x"), 16).unwrap(),
+                                    l1.fork.load(Ordering::SeqCst),
+                                ),
                                 ("eth_getBlockReceipts", _) => json!([]),
                                 _ => Value::Null,
                             };
@@ -452,5 +551,31 @@ pub(crate) mod tests {
         assert!(prefetcher.by_number(6).is_none(), "block 6 is not finalized");
         assert_eq!(prefetcher.by_hash(&header_hash(6)).map(|block| block.info.number), Some(6));
         assert!(prefetcher.by_number(9).is_none() && prefetcher.by_hash(&header_hash(9)).is_none(), "past the head");
+    }
+
+    /// A finalized label that disagrees with the block held at its number drops the finalized
+    /// blocks at or below it, which came from the by-number view the label contradicts.
+    #[test]
+    fn a_contradicting_finalized_label_drops_the_finalized_blocks_below_it() {
+        let held = |number: u64, fork: u64, finalized: bool| {
+            let header = header_on(number, fork);
+            let info = BlockInfo::new(header.hash_slow(), number, header.parent_hash, header.timestamp);
+            Prefetched { info, finalized, header, transactions: None, receipts: Vec::new(), blobs: HashMap::new() }
+        };
+        let mut state = State::default();
+        for block in [held(26, NO_FORK, true), held(27, 27, true), held(28, 27, true), held(29, 27, false)] {
+            state.by_hash.insert(block.info.hash, block.info.number);
+            state.blocks.insert(block.info.number, Arc::new(block));
+        }
+        state.apply_finalized(BlockNumHash { number: 28, hash: header_hash(28) });
+        assert_eq!(state.blocks.keys().copied().collect::<Vec<_>>(), vec![29]);
+        assert_eq!(state.by_hash.len(), 1);
+        assert_eq!(state.finalized_label(), BlockNumHash { number: 28, hash: header_hash(28) });
+        // A label that agrees keeps what is held.
+        let mut state = State::default();
+        let block = held(28, NO_FORK, true);
+        state.blocks.insert(28, Arc::new(block));
+        state.apply_finalized(BlockNumHash { number: 28, hash: header_hash(28) });
+        assert!(state.blocks.contains_key(&28));
     }
 }

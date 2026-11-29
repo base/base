@@ -536,11 +536,97 @@ impl L2ChainProvider for EngineL2Provider {
 
 #[cfg(test)]
 mod tests {
+    use alloy_eips::BlockNumHash;
+    use base_consensus_derive::{OriginAdvancer, OriginProvider, PollingTraversal, StageReset};
+
     use super::{super::block_on, *};
     use crate::l1::{
-        Prefetched,
-        prefetch_tests::{header, serve_l1},
+        BlobSchedule, Prefetched,
+        prefetch_tests::{NO_FORK, TestL1, header, header_on, serve_l1, serve_test_l1},
     };
+
+    fn info_on(number: u64, fork: u64) -> BlockInfo {
+        let header = header_on(number, fork);
+        BlockInfo::new(header.hash_slow(), number, header.parent_hash, header.timestamp)
+    }
+
+    /// The L1 traversal stage over the providers and a prefetcher on `l1`, at origin `origin`.
+    fn traversal(l1: &L1Client, prefetch: &Arc<Prefetcher>, origin: u64) -> PollingTraversal<L1ChainProvider> {
+        let chain = L1ChainProvider::new(
+            l1.clone(),
+            Some(Arc::clone(prefetch)),
+            true,
+            Arc::new(AtomicU64::new(0)),
+            0,
+            Arc::default(),
+        );
+        let mut traversal = PollingTraversal::new(chain, Arc::new(RollupConfig::default()));
+        block_on(traversal.reset(BlockNumHash { number: origin, hash: B256::ZERO }, SystemConfig::default()))
+            .unwrap();
+        traversal
+    }
+
+    /// Waits until the prefetcher holds the block with hash `hash`.
+    fn wait_read(prefetch: &Prefetcher, hash: B256) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while prefetch.by_hash(&hash).is_none() {
+            assert!(Instant::now() < deadline, "block {hash} never read");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    const SCHEDULE: BlobSchedule =
+        BlobSchedule { genesis_time: 0, seconds_per_slot: 12, batch_inbox: alloy_primitives::Address::ZERO };
+
+    /// The derivation fuzzer's trigger: L1's head is a 3-deep side branch (from #27) while the
+    /// finalized label is the main chain's #28, the node restarts, and L1's heads go back to the
+    /// main chain. The side branch's #27 and #28 were read by number at or below the finalized
+    /// number, but they are never served as finalized: traversal moves onto the main chain.
+    #[test]
+    fn a_finalized_label_off_the_side_branch_is_not_trusted() {
+        let node = TestL1::new(27, 28, NO_FORK);
+        let l1 = L1Client::new(&serve_test_l1(Arc::clone(&node)), "http://127.0.0.1:1").unwrap();
+        // The restarted node's prefetcher reads the label and the side branch by number.
+        let prefetch = Arc::new(Prefetcher::start(l1.clone(), SCHEDULE));
+        prefetch.advance(26);
+        prefetch.set_head(29);
+        wait_read(&prefetch, info_on(29, 27).hash);
+        for number in [27, 28] {
+            assert!(prefetch.by_number(number).is_none(), "side branch #{number} served by number");
+        }
+        // L1 is back on the main chain.
+        node.fork.store(NO_FORK, std::sync::atomic::Ordering::SeqCst);
+        prefetch.set_head(30);
+        let mut traversal = traversal(&l1, &prefetch, 26);
+        for number in [27, 28] {
+            block_on(traversal.advance_origin()).unwrap();
+            assert_eq!(traversal.origin().map(|origin| origin.hash), Some(header(number).hash_slow()));
+        }
+    }
+
+    /// A 3-deep L1 reorg above finalized: the first read after it sees the new branch, and
+    /// traversal reports the reorg, as base-consensus's would.
+    #[test]
+    fn a_reorg_above_finalized_resets_at_the_first_read() {
+        let node = TestL1::new(NO_FORK, 5, NO_FORK);
+        let l1 = L1Client::new(&serve_test_l1(Arc::clone(&node)), "http://127.0.0.1:1").unwrap();
+        let prefetch = Arc::new(Prefetcher::start(l1.clone(), SCHEDULE));
+        prefetch.advance(8);
+        prefetch.set_head(10);
+        wait_read(&prefetch, header(10).hash_slow());
+        let mut traversal = traversal(&l1, &prefetch, 7);
+        block_on(traversal.advance_origin()).unwrap();
+        assert_eq!(traversal.origin().map(|origin| origin.hash), Some(header(8).hash_slow()));
+        // L1 reorgs #8 to #10 and grows to #11 on the new branch.
+        node.fork.store(8, std::sync::atomic::Ordering::SeqCst);
+        prefetch.set_head(11);
+        let error = block_on(traversal.advance_origin()).unwrap_err();
+        assert_eq!(
+            error,
+            ResetError::ReorgDetected(header(8).hash_slow(), info_on(9, 8).parent_hash).reset(),
+            "{error:?}"
+        );
+    }
 
     #[test]
     fn lru_evicts_the_least_recently_used() {
