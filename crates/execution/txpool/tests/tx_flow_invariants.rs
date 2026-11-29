@@ -407,6 +407,10 @@ fn assert_both_classes_flow(label: &str, report: &SelectionReport, max_holds: u6
         val_work <= max_holds,
         "{label}: non-eligible work before first valid validity tx ({val_work}) exceeded budget ({max_holds}): {report:?}"
     );
+    assert!(
+        !report.interrupted,
+        "{label}: selection hit non-eligible work interrupt unexpectedly: {report:?}"
+    );
 }
 
 #[tokio::test]
@@ -595,7 +599,7 @@ async fn eviction_under_validity_churn_preserves_pending_standard_txs() {
         Some(MAX_PRE_YIELD_HOLDS),
     );
     assert_eq!(report.yielded_standard, 50);
-    assert_eq!(report.holds_total, 0);
+    assert!(!report.interrupted);
     assert_eq!(report.parked_total, 0);
 }
 

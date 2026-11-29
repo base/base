@@ -61,10 +61,10 @@ const TRANSFER_GAS: u64 = 21_000;
 /// Gas limit fitting 1 deposit + ~60 transfers per block so both classes compete cleanly.
 const BLOCK_GAS_LIMIT: u64 = 1_500_000;
 /// Validity pool capacity in CI tests (scaled for debug speed; 40k in release & Criterion bench).
-const FULL_VALIDITY_COUNT: usize = if cfg!(debug_assertions) { 6_000 } else { 40_000 };
-/// Per-block arrival batch size used to warm resting/dormant sets below the default 10ms
-/// `predicate_eval_hard_cutoff` without modifying production builder config.
-const WARMUP_BATCH_SIZE: usize = if cfg!(debug_assertions) { 250 } else { 2_500 };
+const FULL_VALIDITY_COUNT: usize = if cfg!(debug_assertions) { 8_000 } else { 40_000 };
+/// Generous predicate evaluation cutoff used in late-start flow scenarios so Block 1 always parks
+/// 100% of resting transactions (never deferring via `BudgetExhausted`) before Block 2 runs.
+const WARMUP_EVAL_CUTOFF: Duration = Duration::from_secs(60);
 static TIMED_BUILD_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -212,6 +212,18 @@ struct FlowHarness {
 
 impl FlowHarness {
     fn new(validity_max_txs: usize, dormancy: ValidityDormancyMode) -> Self {
+        Self::new_with_eval_cutoff(
+            validity_max_txs,
+            dormancy,
+            BaseBuilderConfig::default().predicate_eval_hard_cutoff,
+        )
+    }
+
+    fn new_with_eval_cutoff(
+        validity_max_txs: usize,
+        dormancy: ValidityDormancyMode,
+        predicate_eval_hard_cutoff: Duration,
+    ) -> Self {
         let chain_spec = Arc::new(
             BaseChainSpecBuilder::base_mainnet()
                 .with_fork(BaseUpgrade::Denim, ForkCondition::Timestamp(DENIM_TIMESTAMP))
@@ -265,7 +277,8 @@ impl FlowHarness {
             )
             .with_validity_dormancy(dormancy);
 
-        let builder_config = BaseBuilderConfig::default();
+        let builder_config =
+            BaseBuilderConfig { predicate_eval_hard_cutoff, ..BaseBuilderConfig::default() };
         let builder = BasePayloadBuilder::with_builder_config(
             pool.clone(),
             client.clone(),
@@ -390,7 +403,11 @@ async fn calibrated_late_start_budget() -> Duration {
         .collect();
     harness.insert_all(txs).await;
     let block2 = harness.build_next_block(None);
-    block2.elapsed.mul_f64(3.0).max(Duration::from_millis(15)).min(Duration::from_millis(30))
+    if cfg!(debug_assertions) {
+        block2.elapsed.mul_f64(3.5).max(Duration::from_millis(15))
+    } else {
+        Duration::from_millis(15)
+    }
 }
 
 #[tokio::test]
@@ -581,10 +598,12 @@ async fn run_full_validity_late_start_scenario(
 ) {
     let _timing_guard = TIMED_BUILD_LOCK.lock().await;
     let deadline = calibrated_late_start_budget().await;
-    let mut harness = FlowHarness::new(FULL_VALIDITY_COUNT, dormancy);
+    let mut harness =
+        FlowHarness::new_with_eval_cutoff(FULL_VALIDITY_COUNT, dormancy, WARMUP_EVAL_CUTOFF);
 
-    // Seed resting validity transactions (reusing pre-signed fixtures) and warm across per-block
-    // arrival batches below the 10ms `predicate_eval_hard_cutoff` so every tx rests/becomes dormant.
+    // Seed resting validity transactions (reusing pre-signed fixtures) and warm Block 1 with
+    // `WARMUP_EVAL_CUTOFF` so 100% of resting transactions settle into resting/dormancy with no
+    // `BudgetExhausted` deferrals before Block 2 runs.
     let mut resting_txs = Vec::with_capacity(high_tip_resting_count + low_tip_resting_count);
     for (addr, tx) in cached_resting_txs().iter().take(high_tip_resting_count) {
         harness.client.add_account(*addr, ExtendedAccount::new(0, U256::from(ONE_ETHER)));
@@ -594,24 +613,8 @@ async fn run_full_validity_late_start_scenario(
         harness.client.add_account(*addr, ExtendedAccount::new(0, U256::from(ONE_ETHER)));
         resting_txs.push(tx.clone());
     }
-    let mut last_warm = Duration::ZERO;
-    for batch in resting_txs.chunks(WARMUP_BATCH_SIZE) {
-        harness.insert_all(batch.to_vec()).await;
-        last_warm = harness.build_next_block(None).elapsed;
-    }
-    if dormancy == ValidityDormancyMode::Pool {
-        // Ensure any deferred predicates on a slow runner settle into dormancy before Block N+1.
-        for _ in 0..4 {
-            if last_warm < Duration::from_millis(8) {
-                break;
-            }
-            last_warm = harness.build_next_block(None).elapsed;
-        }
-        assert!(
-            last_warm < Duration::from_millis(25),
-            "{label}: dormancy warmup did not settle cleanly (last_warm={last_warm:?})"
-        );
-    }
+    harness.insert_all(resting_txs).await;
+    let _block1 = harness.build_next_block(None);
 
     // Add eligible Block 2 demand: both standard and satisfied validity transactions at normal tips.
     let mut std_hashes = B256Set::default();

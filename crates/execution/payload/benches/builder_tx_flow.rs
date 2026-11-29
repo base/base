@@ -263,11 +263,18 @@ impl SteadyStateBench {
                 }
             }
 
+            // Ensure Block 1 evaluates and parks 100% of seeded resting txs without hitting the
+            // 10ms `predicate_eval_hard_cutoff` so steady-state measurements never see un-parked
+            // leftovers.
+            let builder_config = BaseBuilderConfig {
+                predicate_eval_hard_cutoff: Duration::from_secs(60),
+                ..BaseBuilderConfig::default()
+            };
             let builder = BasePayloadBuilder::with_builder_config(
                 pool.clone(),
                 client.clone(),
                 evm_config,
-                BaseBuilderConfig::default(),
+                builder_config,
             );
             (pool, builder, resting_txs)
         });
@@ -283,29 +290,14 @@ impl SteadyStateBench {
 
         // Warm the resting set / pool dormancy index across realistic per-block arrival batches
         // so all resting txs are evaluated and parked without hitting the 10ms eval cutoff.
-        if resting_txs.is_empty() {
-            let _ = bench.build_one(None);
-        } else {
-            let mut last_elapsed = Duration::ZERO;
-            for batch in resting_txs.chunks(2_500) {
-                bench.runtime.block_on(async {
-                    for res in
-                        pool.add_transactions(TransactionOrigin::External, batch.to_vec()).await
-                    {
-                        res.expect("resting admission must succeed");
-                    }
-                });
-                last_elapsed = bench.build_one(None).0;
-            }
-            if dormancy == ValidityDormancyMode::Pool {
-                for _ in 0..4 {
-                    if last_elapsed < Duration::from_millis(8) {
-                        break;
-                    }
-                    last_elapsed = bench.build_one(None).0;
+        if !resting_txs.is_empty() {
+            bench.runtime.block_on(async {
+                for res in pool.add_transactions(TransactionOrigin::External, resting_txs).await {
+                    res.expect("resting admission must succeed");
                 }
-            }
+            });
         }
+        let _ = bench.build_one(None);
 
         // Now add eligible steady-state demand for Block 2+ iterations.
         bench.runtime.block_on(async {
