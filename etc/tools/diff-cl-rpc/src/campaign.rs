@@ -462,21 +462,21 @@ impl Campaign {
         }
     }
 
-    /// Whether the safe-head entries both sides answered with are keys a fresh safe-head
-    /// database comparison classifies as expected for that node (such as a reset anchor or gap),
-    /// so the answers differ for the same reason the databases do.
+    /// Whether the two answers differ because of a safe-head key a fresh safe-head database
+    /// comparison classifies as expected for that node (such as a reset anchor or gap). Each side
+    /// answers its latest entry at or below the queried L1 block, so the higher of the two
+    /// answered keys is the one whose entry the nodes disagree on.
     fn safedb_class_explains(&mut self, idx: usize, answers: &[Answer]) -> bool {
         let keys: Vec<Option<u64>> = [&answers[0], &answers[idx]]
             .iter()
             .map(|a| a.body["result"]["l1Block"]["number"].as_u64())
             .collect();
-        if keys.iter().any(Option::is_none) {
+        let Some(key) = keys.iter().copied().collect::<Option<Vec<u64>>>().and_then(|k| k.into_iter().max())
+        else {
             return false;
-        }
+        };
         self.safedb_check();
-        self.safedb_expected
-            .get(&self.nodes[idx].name)
-            .is_some_and(|set| keys.iter().flatten().all(|k| set.contains(k)))
+        self.safedb_expected.get(&self.nodes[idx].name).is_some_and(|set| set.contains(&key))
     }
 
     fn safedb_check(&mut self) {
