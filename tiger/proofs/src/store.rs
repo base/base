@@ -178,12 +178,11 @@ impl ProofsStore {
     /// Appends `blocks` (ascending, the first one a child of `base`, the datadir tip they commit
     /// on) in one synced write. Blocks above `base` left by a failed or interrupted datadir
     /// commit are unwound first. Returns `false`, writing nothing, when the history cannot follow
-    /// `base`: a reorg below its earliest block left it on another branch, or it missed blocks.
-    /// It then stays as it is, as base-reth's ExEx leaves it, and serves nothing while its latest
-    /// block is not canonical.
+    /// `base`: a reorg cleared it, or it does not end at `base`. It then waits, serving nothing,
+    /// for the next start to initialize it again.
     pub fn append(&self, base: (u64, B256), blocks: &[BlockDiff<'_>]) -> Result<bool, String> {
         let _writer = self.writer.lock().expect("proofs writer");
-        let window = self.window()?.ok_or("the proofs history is not initialized")?;
+        let Some(window) = self.window()? else { return Ok(false) };
         if window.earliest.0 > base.0 || (window.latest.0 <= base.0 && window.latest != base) {
             return Ok(false);
         }

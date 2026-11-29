@@ -1255,6 +1255,8 @@ impl Chain {
         let mut canon: Vec<Arc<StoredBlock>> =
             self.canon.iter().filter(|block| block.number() > tip && block.number() <= fork_number).cloned().collect();
         if tip > fork_number {
+            // Before the datadir unwind, so a crash in between leaves the history ahead or empty.
+            Self::clear_stale_proofs(&self.proofs, self.disk, fork_number);
             self.db
                 .unwind_in(&mut w, fork_number)
                 .map_err(|error| format!("unwinding from block {tip} to {fork_number}: {error}"))?;
@@ -1262,8 +1264,7 @@ impl Chain {
             w.commit().map_err(|error| error.to_string())?;
             self.disk = (fork_number, fork_block.hash);
             // After the datadir: a crash in between leaves the history ahead, which startup unwinds.
-            // A failure (a fork below its earliest block) leaves it on the old branch, as base-reth
-            // does: it serves nothing while its latest block is not canonical, and appends skip it.
+            // A failure leaves it ahead, appended on this branch: the next append unwinds it.
             if let Some(Err(error)) = self.proofs.as_ref().map(|proofs| proofs.unwind(self.disk)) {
                 eprintln!("tiger: unwinding the proofs history to block {fork_number}: {error}");
             }

@@ -4,16 +4,16 @@
 //!
 //! The history is appended before each persistence commit and unwound after each datadir unwind
 //! ([`crate::PersistBatch`], [`Chain`]'s reorg), so after a crash it can only be ahead of the
-//! datadir; opening unwinds it to the datadir tip. A history behind the datadir (a base-reth
-//! snapshot whose proofs lag its database) unwinds the datadir to the history's tip instead, and
-//! the consensus node sends those blocks again.
+//! datadir; opening unwinds it to the datadir tip. The history never changes the datadir: one
+//! that cannot follow it (behind it, as a base-reth snapshot whose proofs lag its database, or
+//! on another branch after a reorg below its earliest block) starts over at the datadir tip.
 
 use std::{path::Path, sync::Arc, time::Duration};
 
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_trie::EMPTY_ROOT_HASH;
-use base_tiger_proofs::{HistoricalState, ProofsStore};
+use base_tiger_proofs::{HistoricalState, ProofsStore, Window};
 use base_tiger_trie::AccountProof;
 use evm2::{BlockStateAccumulator, evm::DynDatabase};
 
@@ -24,9 +24,6 @@ use crate::{
 
 /// base-reth's `--proofs-history.window` default: 15 days of 200 ms blocks.
 pub const PROOFS_HISTORY_WINDOW: u64 = 6_480_000;
-/// The most blocks opening unwinds the datadir by to meet a lagging history; more needs an
-/// operator (delete the history to initialize it again).
-const MAX_DATADIR_UNWIND: u64 = 10_000;
 /// Blocks pruned per step, so a step holds up a persistence append only briefly.
 const PRUNE_STEP_BLOCKS: u64 = 64;
 /// How often the pruner checks the window.
@@ -39,21 +36,20 @@ pub fn no_state(number: u64) -> RpcError {
 }
 
 impl Chain {
-    /// Opens the proofs history at `dir` in step with the datadir, initializing an empty one from
-    /// the datadir's state. Returns `false` when it unwound the datadir to the history's tip: the
-    /// caller opens the chain again.
-    pub fn open_proofs(&mut self, dir: &Path) -> Result<bool, String> {
+    /// Opens the proofs history at `dir` in step with the datadir, which it never changes. A
+    /// history ahead of the datadir tip (appended before a commit a crash lost) unwinds to it; any
+    /// other that does not end at the tip (empty, lagging, on another branch, or starting above
+    /// the tip) is initialized from the datadir's state at the tip.
+    pub fn open_proofs(&mut self, dir: &Path) -> Result<(), String> {
         if self.db.is_partial() {
             return Err("--proofs-history needs a full datadir, not a stateless one".into());
         }
         let store = ProofsStore::open(dir)?;
         let tip = self.db.tip().map_err(|error| error.to_string())?.ok_or("empty datadir")?;
         let hash = |number| Self::datadir_hash(&self.db.datadir, number);
-        // A history that cannot follow the datadir: a reorg below its earliest block left it on
-        // another branch (base-reth keeps serving nothing from it until an operator initializes it
-        // again), or the datadir lost commits below it. It starts over at the datadir tip.
+        // Ahead, it was appended on the tip (reorgs clear a history off the datadir's branch).
         if let Some(window) = store.window()?
-            && (window.earliest.0 > tip || (window.latest.0 < tip && hash(window.latest.0)? != window.latest.1))
+            && (window.earliest.0 > tip || (window.latest.0 <= tip && window.latest != (tip, hash(tip)?)))
         {
             eprintln!("tiger: the proofs history (blocks {} to {}) does not follow the datadir tip {tip}; initializing it again", window.earliest.0, window.latest.0);
             store.clear()?;
@@ -64,21 +60,28 @@ impl Chain {
                 let txn = self.db.datadir.db.read().map_err(|error| error.to_string())?;
                 store.init(&txn, &self.db.datadir.db, (tip, hash(tip)?))?;
             }
-            Some(window) if window.latest.0 >= tip => store.unwind((tip, hash(tip)?))?,
-            Some(window) => {
-                if tip - window.latest.0 > MAX_DATADIR_UNWIND {
-                    let behind = tip - window.latest.0;
-                    return Err(format!("the proofs history ends at block {}, {behind} blocks behind the datadir; delete {} to initialize it again", window.latest.0, dir.display()));
-                }
-                eprintln!("tiger: unwinding the datadir from block {tip} to the proofs history's tip {}", window.latest.0);
-                self.db.unwind_to(window.latest.0).map_err(|error| error.to_string())?;
-                return Ok(false);
-            }
+            Some(_) => store.unwind((tip, hash(tip)?))?,
         }
         let window = store.window()?.expect("opened above");
         eprintln!("tiger: proofs history holds blocks {} to {}", window.earliest.0, window.latest.0);
         self.proofs = Some(Arc::new(store));
-        Ok(true)
+        Ok(())
+    }
+
+    /// Before a reorg unwinds the datadir from `disk` to `fork`: clears the proofs history unless
+    /// it can unwind to `fork` on the datadir's branch, which it can when it follows the datadir
+    /// (ends at `disk`, or above it appended on it) and holds `fork`. A cleared history answers
+    /// `no state found` until the next start initializes it; a stale one is never unwound onto a
+    /// branch it was not built on. base-reth's leaves it uncleared, serving nothing.
+    pub fn clear_stale_proofs(proofs: &Option<Arc<ProofsStore>>, disk: (u64, B256), fork: u64) {
+        let Some(store) = proofs else { return };
+        let follows = |window: Window| (window.latest == disk || window.latest.0 > disk.0) && window.earliest.0 <= fork;
+        if let Ok(Some(window)) = store.window()
+            && !follows(window)
+        {
+            let result = store.clear();
+            eprintln!("tiger: the proofs history (blocks {} to {}) cannot follow a reorg to block {fork}; cleared until restart: {result:?}", window.earliest.0, window.latest.0);
+        }
     }
 
     /// The hash of the datadir's block `number`.
@@ -267,7 +270,7 @@ const EXTRA_DATA: &str = "0x0100000032000000060000000000000000";
         let datadir = node.chain.read().unwrap().db.datadir.path.clone();
         drop(node);
         let node = open(&datadir, 0, &genesis());
-        assert!(node.chain.write().unwrap().open_proofs(dir).unwrap());
+        node.chain.write().unwrap().open_proofs(dir).unwrap();
         node
     }
 
@@ -329,7 +332,7 @@ const EXTRA_DATA: &str = "0x0100000032000000060000000000000000";
     fn history_proofs_match_the_state_through_reorgs_restarts_and_pruning() {
         let node = node_with(0, genesis());
         let dir = node.chain.read().unwrap().db.datadir.path.join("proofs");
-        assert!(node.chain.write().unwrap().open_proofs(&dir).unwrap());
+        node.chain.write().unwrap().open_proofs(&dir).unwrap();
         for n in 1..=8u64 {
             let txs = match n {
                 3 => vec![call(CLEARER, n, 0), call(EMPTY, n + 100, 0)],
@@ -379,45 +382,93 @@ const EXTRA_DATA: &str = "0x0100000032000000060000000000000000";
         assert_eq!((after.earliest, after.latest.0), (window.earliest, window.latest.0 - 1));
     }
 
-    /// A reorg below the history's earliest block, which it cannot unwind to, succeeds and leaves
-    /// the history on the old branch, as base-reth does: it serves nothing and appends skip it.
-    /// Opening then initializes it again at the datadir tip, whether the datadir ends below its
-    /// earliest block (killed after the reorg) or past its latest block off its branch (chaos T15).
+    /// A reorg below the history's earliest block, which it cannot unwind to, succeeds and clears
+    /// the history: it answers `no state found`, appends skip it, and a later reorg onto blocks
+    /// it held does not relabel its rows as the new branch's (chaos T15, T16). The next start
+    /// initializes it at the datadir tip.
     #[test]
-    fn reorg_below_the_history_leaves_it_stale_until_it_starts_over() {
-        for persisted_past in [false, true] {
-            let node = node_with(0, genesis());
-            let dir = node.chain.read().unwrap().db.datadir.path.join("proofs");
-            assert!(node.chain.write().unwrap().open_proofs(&dir).unwrap());
-            for n in 1..=6u64 {
-                advance(&node, &[call(WRITER, n, 0)]);
-            }
-            persist(&node);
-            let store = node.chain.read().unwrap().proofs.clone().unwrap();
-            let db = std::sync::Arc::clone(&node.chain.read().unwrap().db);
-            assert_eq!(store.prune(4, 64, |n| Ok(db.datadir.header(n).unwrap().unwrap().1)).unwrap(), 4);
-            let window = store.window().unwrap().unwrap();
-
-            let sibling = sibling(&node, 3);
-            node.chain.write().unwrap().set_canonical(sibling).unwrap();
-            assert_eq!((node.chain.read().unwrap().head().hash, db.tip().unwrap()), (sibling, Some(2)));
-            let top = if persisted_past { 7 } else { 3 };
-            for n in 4..=top {
-                advance(&node, &[call(CLEARER, n, 0)]);
-            }
-            persist(&node);
-            assert_eq!((store.window().unwrap().unwrap(), db.tip().unwrap()), (window, Some(top)), "left as it was");
-            let at = |n: u64| node.rpc("eth_getProof", &json!([WRITER, [], format!("{n:#x}")]));
-            assert_eq!(at(top.min(5)).unwrap_err(), super::no_state(top.min(5)));
-            drop((store, db, at));
-
-            let node = reopen(node, &dir);
-            let window = node.chain.read().unwrap().proofs.as_ref().unwrap().window().unwrap().unwrap();
-            assert_eq!((window.earliest.0, window.latest.0), (top, top), "initialized again at the datadir tip");
-            advance(&node, &[call(WRITER, 8, 0)]);
-            persist(&node);
-            assert_history_matches(&node);
+    fn reorg_below_the_history_clears_it_until_restart() {
+        let node = node_with(0, genesis());
+        let dir = node.chain.read().unwrap().db.datadir.path.join("proofs");
+        node.chain.write().unwrap().open_proofs(&dir).unwrap();
+        for n in 1..=6u64 {
+            advance(&node, &[call(WRITER, n, 0)]);
         }
+        persist(&node);
+        let store = node.chain.read().unwrap().proofs.clone().unwrap();
+        let db = std::sync::Arc::clone(&node.chain.read().unwrap().db);
+        assert_eq!(store.prune(4, 64, |n| Ok(db.datadir.header(n).unwrap().unwrap().1)).unwrap(), 4);
+
+        let sibling_3 = sibling(&node, 3);
+        node.chain.write().unwrap().set_canonical(sibling_3).unwrap();
+        assert_eq!((node.chain.read().unwrap().head().hash, db.tip().unwrap(), store.window().unwrap()), (sibling_3, Some(2), None));
+        for n in 4..=7u64 {
+            advance(&node, &[call(CLEARER, n, 0)]);
+        }
+        persist(&node);
+        // A reorg onto block 4, inside the blocks the history held on the old branch.
+        let sibling_5 = sibling(&node, 5);
+        node.chain.write().unwrap().set_canonical(sibling_5).unwrap();
+        advance(&node, &[call(CLEARER, 9, 0)]);
+        persist(&node);
+        assert_eq!((db.tip().unwrap(), store.window().unwrap()), (Some(6), None), "nothing relabeled");
+        let at = |n: u64| node.rpc("eth_getProof", &json!([WRITER, [], format!("{n:#x}")]));
+        assert_eq!(at(5).unwrap_err(), super::no_state(5));
+        drop((store, db, at));
+
+        let node = reopen(node, &dir);
+        let window = node.chain.read().unwrap().proofs.as_ref().unwrap().window().unwrap().unwrap();
+        assert_eq!((window.earliest.0, window.latest.0), (6, 6), "initialized again at the datadir tip");
+        advance(&node, &[call(WRITER, 8, 0)]);
+        persist(&node);
+        assert_history_matches(&node);
+    }
+
+    /// Opening never changes the datadir: a history behind it (the node ran without
+    /// `--proofs-history` meanwhile, chaos T17) or starting above it (the datadir lost commits)
+    /// starts over at the datadir tip, and the datadir opens again with and without the history.
+    #[test]
+    fn opening_keeps_the_datadir_and_starts_a_history_that_cannot_follow_it_over() {
+        let copy = |from: &std::path::Path, to: &std::path::Path| {
+            let status = std::process::Command::new("cp").args(["-a", "--no-target-directory"]).arg(from).arg(to).status().unwrap();
+            assert!(status.success());
+        };
+        let node = node_with(0, genesis());
+        let datadir = node.chain.read().unwrap().db.datadir.path.clone();
+        let dir = datadir.with_extension("proofs");
+        node.chain.write().unwrap().open_proofs(&dir).unwrap();
+        for n in 1..=3u64 {
+            advance(&node, &[call(WRITER, n, 0)]);
+        }
+        persist(&node);
+        drop(node);
+        let older = datadir.with_extension("older");
+        copy(&datadir, &older);
+
+        // Without the history to block 8, then with it again: behind the datadir.
+        let node = open(&datadir, 0, &genesis());
+        for n in 4..=8u64 {
+            advance(&node, &[call(WRITER, n, 0)]);
+        }
+        persist(&node);
+        let node = reopen(node, &dir);
+        let window = node.chain.read().unwrap().proofs.as_ref().unwrap().window().unwrap().unwrap();
+        assert_eq!((node.chain.read().unwrap().db.tip().unwrap(), window.earliest.0, window.latest.0), (Some(8), 8, 8));
+        advance(&node, &[call(CLEARER, 9, 0)]);
+        persist(&node);
+        assert_history_matches(&node);
+        drop(node);
+
+        // The datadir from block 3 under the history from 8 to 9: it starts above the datadir.
+        std::fs::remove_dir_all(&datadir).unwrap();
+        copy(&older, &datadir);
+        let node = open(&datadir, 0, &genesis());
+        node.chain.write().unwrap().open_proofs(&dir).unwrap();
+        let window = node.chain.read().unwrap().proofs.as_ref().unwrap().window().unwrap().unwrap();
+        assert_eq!((node.chain.read().unwrap().db.tip().unwrap(), window.earliest.0, window.latest.0), (Some(3), 3, 3));
+        advance(&node, &[call(CLEARER, 4, 0)]);
+        persist(&node);
+        assert_history_matches(&node);
     }
 
     /// The witness of a stored block, built from the history at its parent, validates the block
@@ -426,7 +477,7 @@ const EXTRA_DATA: &str = "0x0100000032000000060000000000000000";
     fn historical_witness_validates_its_block() {
         let node = node_with(0, genesis());
         let dir = node.chain.read().unwrap().db.datadir.path.join("proofs");
-        assert!(node.chain.write().unwrap().open_proofs(&dir).unwrap());
+        node.chain.write().unwrap().open_proofs(&dir).unwrap();
         let txs = [call(CLEARER, 1, 0), call(EMPTY, 2, 0)];
         advance(&node, &[call("0x0000000000000000000000000000000000000021", 0, 1)]);
         advance(&node, &txs);

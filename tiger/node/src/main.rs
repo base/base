@@ -291,13 +291,8 @@ impl NodeArgs {
         let jwt_path = self.jwt_secret.unwrap_or_else(|| self.datadir.join("jwt.hex"));
         let jwt = JwtSecret::load_or_create(&jwt_path)?;
         let mut node = Node::open(&self.datadir, genesis.clone(), self.stateless)?;
-        if let Some((path, _)) = &self.proofs
-            && !node.chain.get_mut().expect("chain lock").open_proofs(path)?
-        {
-            // The datadir was unwound to meet the proofs history: open it again.
-            drop(node);
-            node = Node::open(&self.datadir, genesis, None)?;
-            assert!(node.chain.get_mut().expect("chain lock").open_proofs(path)?, "the proofs history meets the unwound datadir");
+        if let Some((path, _)) = &self.proofs {
+            node.chain.get_mut().expect("chain lock").open_proofs(path)?;
         }
         // Witnesses of recent blocks, built from what their import read, for
         // `debug_executionWitness` and tp2p peers.

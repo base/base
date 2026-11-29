@@ -164,12 +164,14 @@ datadir's state, as base-reth's `proofs init`. As in base-reth: `eth_getProof` r
 `debug_proofsSyncStatus` reports the window. Accepted difference: base-reth's history can lag
 its head and then refuses the newest blocks; tiger's ends at the persisted tip and the blocks
 above it, in memory, are proven from the node's state. Wipes of stored storage are not recorded,
-as in base-reth (none can happen on Base since Cancun). A reorg to below the history's earliest
-block succeeds and leaves the history on the old branch, as in base-reth: it answers `no state
-found` while its latest block is not canonical, and appends skip it. Tiger-only, so that no reorg
-or crash keeps the node from starting: opening re-initializes a history that does not follow the
-datadir tip (it starts above the tip, or ends below it off the canonical chain) from the
-datadir's state, where base-reth needs an operator to run `proofs init` again.
+as in base-reth (none can happen on Base since Cancun). The history never changes the datadir.
+A reorg it cannot follow (one forking below its earliest block) clears it, and it answers `no
+state found` until the next start; base-reth leaves such a history in place and refuses it while
+its head is not canonical. Tiger-only, so that no reorg or crash keeps the node from starting:
+opening initializes a history that does not end at the datadir tip (behind it, off its branch,
+or starting above it) from the datadir's state at the tip, where base-reth needs an operator to
+run `proofs init` again; base-reth's ExEx instead re-executes the blocks a lagging history
+misses.
 
 Tiger-only error: on a stateless node, a state read it cannot serve answers code **-32020**
 with a message starting `state not local` (then `: ` and the detail). It means the state is not
