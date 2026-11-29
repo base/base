@@ -236,8 +236,8 @@ through `tiger diff-adapter` and `tiger cl-diff-adapter`, built with
 - **base-reth's datadir format:** MDBX, static files and RocksDB, byte-identical, with crash
   recovery in the same order base-reth uses.
 - **JSON-RPC:** the `eth_*` methods Base nodes serve, including proofs, state overrides and
-  sequencer forwarding, and `debug_getRaw*`, matching base-reth's responses. Tracing
-  (`debug_trace*`, `trace_*`) and `debug_executionWitness` are not served yet.
+  sequencer forwarding, and `debug_getRaw*`, matching base-reth's responses. `debug_executionWitness`
+  for recent blocks. Tracing (`debug_trace*`, `trace_*`) is not served yet.
 - **Fault injection:** `TIGER_FAULT` crashes, tears writes, fails fsyncs or fills the disk at
   chosen writes, so the harnesses can test recovery.
 - **Experimental `tp2p`:** a compact p2p protocol that can replace both the EL and CL p2p

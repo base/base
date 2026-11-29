@@ -551,7 +551,7 @@ impl Node {
             GET_WITNESS if body.len() == 40 => {
                 let hash = B256::from_slice(&body[..32]);
                 match self.witness_cache.as_ref().and_then(|cache| cache.get(&hash, WITNESS_WAIT)) {
-                    Some(witness) => (ResponseCode::Ok, witness.as_ref().clone()),
+                    Some(witness) => (ResponseCode::Ok, crate::encode_witness(&witness)),
                     None => (ResponseCode::NotFound, Vec::new()),
                 }
             }

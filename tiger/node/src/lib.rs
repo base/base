@@ -32,10 +32,8 @@ pub use chain::{
     StoredBlock, Validation,
 };
 
-#[cfg(feature = "tp2p")]
 mod witness_build;
-#[cfg(feature = "tp2p")]
-pub use witness_build::{Reads, WitnessCache, build_witness, decode_witness, encode_witness};
+pub use witness_build::{Reads, WitnessCache, WitnessMode, WitnessProofs, build_witness, build_witness_with, decode_witness, encode_witness};
 
 mod upstream;
 pub use upstream::{BlockKeys, ExecutionWitness, Upstream, Witnesses};

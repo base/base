@@ -81,8 +81,7 @@ pub struct Node {
     pub prewarm: OnceLock<crate::Prewarm>,
     /// The persistence thread of a full state, once started.
     pub persistence: crate::Persistence,
-    /// Witnesses of recent blocks for peers, when the node serves them (feature `tp2p`).
-    #[cfg(feature = "tp2p")]
+    /// Witnesses of recent blocks for the RPC and tp2p peers, when the node keeps them.
     pub witness_cache: Option<crate::WitnessCache>,
     /// tp2p, once started (feature `tp2p`).
     #[cfg(feature = "tp2p")]
@@ -131,7 +130,6 @@ impl Node {
             rpc_config: crate::RpcConfig::default(),
             prewarm: OnceLock::new(),
             persistence: crate::Persistence::default(),
-            #[cfg(feature = "tp2p")]
             witness_cache: None,
             #[cfg(feature = "tp2p")]
             witnesses: upstream.is_some().then(|| crate::Witnesses::new(&source)),

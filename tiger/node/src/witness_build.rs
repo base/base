@@ -1,7 +1,6 @@
-//! Builds a block's execution witness on a full node for tp2p peers (feature `tp2p`), in the
-//! shape of base-reth's `debug_executionWitness` without key preimages (state nodes, codes,
-//! headers), from the keys the block's
-//! validation read ([`crate::Reads`], recorded by [`crate::NodeState::recording`]). No
+//! Builds a block's execution witness on a full node, in the shape of base-reth's
+//! `debug_executionWitness` (state nodes, codes, key preimages, headers), for the RPC and for tp2p
+//! peers, from the keys the block's validation read ([`crate::Reads`], recorded by [`crate::NodeState::recording`]). No
 //! execution: only proofs at the parent state.
 //!
 //! The witness holds:
@@ -11,7 +10,8 @@
 //!   the siblings a branch on its path may collapse into, since the post-state root needs those
 //!   nodes and no read loads them;
 //! - the code of every code hash read;
-//! - the headers from the oldest block `BLOCKHASH` read up to the parent.
+//! - the headers from the oldest block `BLOCKHASH` read up to the parent;
+//! - the preimages of the accounts that exist after the block and of the slots read of them.
 //!
 //! A stateless node checks every node by hash against its own parent state root, so a witness
 //! from a peer can be incomplete but never wrong.
@@ -26,7 +26,50 @@ use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
 use alloy_rlp::Decodable;
 use alloy_trie::{Nibbles, nodes::TrieNode};
 
-use crate::{Chain, ExecutionWitness, Node, StoredBlock};
+use base_tiger_trie::AccountProof;
+
+use crate::{Chain, ExecutionWitness, Node, NodeState, RpcError, StoredBlock};
+
+/// The parent state a witness takes its proofs and code from: the node's state
+/// ([`NodeState`]), or the proofs-history index for a block deeper than the datadir can revert
+/// to cheaply.
+pub trait WitnessProofs {
+    /// The proof of `address` and its `slots`.
+    fn proof(&self, address: Address, slots: &[U256]) -> Result<AccountProof, String>;
+    /// The proof of the account with hashed address `key` and its hashed `slots`.
+    fn proof_hashed(&self, key: B256, slots: &[B256]) -> Result<AccountProof, String>;
+    /// The code with hash `hash`.
+    fn code(&self, hash: &B256) -> Result<Bytes, String>;
+}
+
+impl WitnessProofs for NodeState<'_> {
+    fn proof(&self, address: Address, slots: &[U256]) -> Result<AccountProof, String> {
+        NodeState::proof(self, address, slots)
+    }
+
+    fn proof_hashed(&self, key: B256, slots: &[B256]) -> Result<AccountProof, String> {
+        NodeState::proof_hashed(self, key, slots)
+    }
+
+    fn code(&self, hash: &B256) -> Result<Bytes, String> {
+        NodeState::code(self, hash)
+    }
+}
+
+/// base-reth's `ExecutionWitnessMode`, the optional second parameter of `debug_executionWitness`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WitnessMode {
+    /// The default, the shape tiger builds.
+    Legacy,
+    /// The zkEVM execution-specs shape, which tiger does not build.
+    Canonical,
+}
+
+/// How long `debug_executionWitness` waits for the witness of a block imported moments ago.
+const RPC_WITNESS_WAIT: Duration = Duration::from_secs(2);
+/// Blocks below the head whose witness may still be building.
+const RPC_WITNESS_BUILDING: u64 = 2;
 
 /// Every account, storage slot, code hash and ancestor block hash a block's execution read: what
 /// its execution witness must prove ([`crate::NodeState::recording`]).
@@ -54,10 +97,10 @@ pub struct WitnessCache {
     capacity: usize,
 }
 
-/// Built witnesses (RLP-encoded, see [`encode_witness`]) by block hash, oldest first.
+/// Built witnesses by block hash, oldest first.
 #[derive(Debug, Default)]
 struct Built {
-    witnesses: HashMap<B256, (u64, Arc<Vec<u8>>)>,
+    witnesses: HashMap<B256, (u64, Arc<ExecutionWitness>)>,
     order: VecDeque<B256>,
     listeners: Vec<mpsc::Sender<(B256, u64)>>,
 }
@@ -93,8 +136,8 @@ impl WitnessCache {
         }
     }
 
-    /// The RLP-encoded witness of block `hash`, waiting up to `wait` for it to be built.
-    pub fn get(&self, hash: &B256, wait: Duration) -> Option<Arc<Vec<u8>>> {
+    /// The witness of block `hash`, waiting up to `wait` for it to be built.
+    pub fn get(&self, hash: &B256, wait: Duration) -> Option<Arc<ExecutionWitness>> {
         let built = self.built.lock().expect("witness cache");
         let (built, _) = self
             .ready
@@ -110,7 +153,7 @@ impl WitnessCache {
         receiver
     }
 
-    fn insert(&self, hash: B256, number: u64, witness: Vec<u8>) {
+    fn insert(&self, hash: B256, number: u64, witness: ExecutionWitness) {
         let mut built = self.built.lock().expect("witness cache");
         built.witnesses.insert(hash, (number, Arc::new(witness)));
         built.order.push_back(hash);
@@ -144,18 +187,18 @@ impl Node {
                     drop(chain);
                     match built {
                         Ok(witness) => {
-                            let encoded = encode_witness(&witness);
                             if std::env::var_os("TIGER_VALIDATION_LOG").is_some() {
                                 crate::Log::line(format!(
-                                    "tiger: built witness of block {} in {:.1}ms: {} nodes, {} codes, {} bytes",
+                                    "tiger: built witness of block {} in {:.1}ms: {} nodes, {} codes, {} keys, {} bytes",
                                     block.number(),
                                     started.elapsed().as_secs_f64() * 1e3,
                                     witness.state.len(),
                                     witness.codes.len(),
-                                    encoded.len()
+                                    witness.keys.len(),
+                                    witness.size()
                                 ));
                             }
-                            cache.insert(hash, block.number(), encoded);
+                            cache.insert(hash, block.number(), witness);
                         }
                         Err(error) => eprintln!("tiger: building the witness of block {} {hash}: {error}", block.number()),
                     }
@@ -166,7 +209,32 @@ impl Node {
     }
 }
 
-/// A witness as RLP: `[state, codes, headers]`, each a list of byte strings.
+impl Node {
+    /// `debug_executionWitness` of `block`, with the mode parameter `mode`: the witness its import
+    /// recorded, while it is one of the last `--rpc.witness-blocks` imported.
+    pub fn execution_witness(&self, block: &StoredBlock, mode: Option<&serde_json::Value>) -> Result<ExecutionWitness, RpcError> {
+        let mode = match mode.filter(|mode| !mode.is_null()) {
+            Some(mode) => serde_json::from_value(mode.clone()).map_err(|error| RpcError::invalid_params(error.to_string()))?,
+            None => WitnessMode::Legacy,
+        };
+        if mode != WitnessMode::Legacy {
+            return Err(RpcError::invalid_params("tiger builds only the legacy execution witness".into()));
+        }
+        let head = self.chain.read().expect("chain lock").head().number();
+        let wait = if head.saturating_sub(block.number()) <= RPC_WITNESS_BUILDING { RPC_WITNESS_WAIT } else { Duration::ZERO };
+        match self.witness_cache.as_ref().and_then(|cache| cache.get(&block.hash, wait)) {
+            Some(witness) => Ok(ExecutionWitness::clone(&witness)),
+            None => Err(RpcError::internal(format!(
+                "the execution witness of block {} is not held: tiger keeps those of the last {} blocks it imported",
+                block.number(),
+                self.witness_cache.as_ref().map_or(0, |cache| cache.capacity)
+            ))),
+        }
+    }
+}
+
+/// A witness as RLP: `[state, codes, headers]`, each a list of byte strings (tp2p carries no
+/// key preimages).
 pub fn encode_witness(witness: &ExecutionWitness) -> Vec<u8> {
     use alloy_rlp::Encodable;
     let lists = [&witness.state, &witness.codes, &witness.headers];
@@ -186,7 +254,7 @@ pub fn decode_witness(mut bytes: &[u8]) -> Result<ExecutionWitness, String> {
         return Err("witness is not one RLP list".into());
     }
     let mut list = || Vec::<Bytes>::decode(&mut bytes).map_err(|error| error.to_string());
-    let witness = ExecutionWitness { state: list()?, codes: list()?, headers: list()? };
+    let witness = ExecutionWitness { state: list()?, codes: list()?, headers: list()?, keys: Vec::new() };
     if !bytes.is_empty() {
         return Err("trailing bytes after the witness".into());
     }
@@ -198,12 +266,23 @@ pub fn build_witness(chain: &Chain, block: &StoredBlock, reads: &Reads) -> Resul
     let parent = chain
         .block(&block.header.parent_hash)
         .ok_or_else(|| format!("parent of block {} {} is not held", block.number(), block.hash))?;
-    let state = chain.state_after(&parent)?;
+    build_witness_with(chain, block, reads, &chain.state_after(&parent)?)
+}
+
+/// [`build_witness`] with the proofs and code from `state`, which must be `block`'s parent state.
+/// The headers come from `chain`. Deleted keys come from `block.changes`, so a block read back
+/// from disk needs them set (from executing it again) for the collapse siblings.
+pub fn build_witness_with(chain: &Chain, block: &StoredBlock, reads: &Reads, state: &dyn WitnessProofs) -> Result<ExecutionWitness, String> {
+    let parent = chain
+        .block(&block.header.parent_hash)
+        .ok_or_else(|| format!("parent of block {} {} is not held", block.number(), block.hash))?;
 
     let mut keys: BTreeMap<Address, BTreeSet<U256>> = reads.accounts.iter().map(|a| (*a, BTreeSet::new())).collect();
     for (address, slots) in &reads.storage {
         keys.entry(*address).or_default().extend(slots.iter().copied());
     }
+    // Accounts after the block, for the key preimages (`None` deleted).
+    let mut after: HashMap<Address, bool> = HashMap::new();
     // Deleted keys: the block's in-memory changes (absent for a block read back from disk, whose
     // witness then may lack collapse siblings).
     let mut deleted_accounts = Vec::new();
@@ -211,6 +290,7 @@ pub fn build_witness(chain: &Chain, block: &StoredBlock, reads: &Reads) -> Resul
     if let Some(changes) = &block.changes {
         for (address, account) in &changes.accounts {
             keys.entry(*address).or_default();
+            after.insert(*address, account.is_some());
             if account.is_none() {
                 deleted_accounts.push(*address);
             }
@@ -226,9 +306,17 @@ pub fn build_witness(chain: &Chain, block: &StoredBlock, reads: &Reads) -> Resul
     let mut nodes = NodeSet::default();
     let mut account_proofs: BTreeMap<Address, Vec<Bytes>> = BTreeMap::new();
     let mut storage_proofs: BTreeMap<(Address, U256), Vec<Bytes>> = BTreeMap::new();
+    let mut preimages = Vec::new();
     for (address, slots) in &keys {
         let slots: Vec<U256> = slots.iter().copied().collect();
         let proof = state.proof(*address, &slots)?;
+        // As base-reth: each account that exists after the block, then the slots read of it.
+        if after.get(address).copied().unwrap_or(proof.account.is_some()) {
+            preimages.push(Bytes::copy_from_slice(address.as_slice()));
+            for slot in reads.storage.get(address).into_iter().flatten() {
+                preimages.push(Bytes::copy_from_slice(B256::from(*slot).as_slice()));
+            }
+        }
         nodes.extend(&proof.proof);
         for (slot, storage) in slots.iter().zip(&proof.storage) {
             nodes.extend(&storage.proof);
@@ -266,7 +354,6 @@ pub fn build_witness(chain: &Chain, block: &StoredBlock, reads: &Reads) -> Resul
             codes.push(state.code(hash)?);
         }
     }
-    drop(state);
 
     // Headers from the oldest block hash read up to the parent, as base-reth includes them.
     let hashes = chain.block_hashes(&parent);
@@ -279,7 +366,7 @@ pub fn build_witness(chain: &Chain, block: &StoredBlock, reads: &Reads) -> Resul
         }
     }
 
-    Ok(ExecutionWitness { state: nodes.into_vec(), codes, headers })
+    Ok(ExecutionWitness { state: nodes.into_vec(), codes, keys: preimages, headers })
 }
 
 /// Trie nodes, each once, in first-seen order.
@@ -476,5 +563,70 @@ mod tests {
         };
         let error = verify(&node, &block, bare_witness, &transactions).expect_err("siblings are needed");
         assert!(error.contains("incomplete"), "{error}");
+    }
+
+    /// `debug_executionWitness` serves the witness an import recorded: it validates the block
+    /// statelessly and names the accounts and slots read, as base-reth's key preimages. Blocks
+    /// it does not hold, unknown blocks and the canonical mode fail with base-reth's codes.
+    #[test]
+    fn rpc_serves_the_witness_import_recorded() {
+        let mut node = node_with(
+            0,
+            json!({ "extraData": "0x0100000032000000060000000000000000", "alloc": {
+                CLEARER: { "balance": "0x0", "code": "0x6000600155", "storage": {
+                    "0x0000000000000000000000000000000000000000000000000000000000000001": "0x01",
+                    "0x0000000000000000000000000000000000000000000000000000000000000002": "0x02"
+                } },
+                EMPTY: { "balance": "0x0" }
+            } }),
+        );
+        node.witness_cache = Some(super::WitnessCache::new(4));
+        let node = Arc::new(node);
+        node.start_witness_builder().unwrap();
+        let transactions = [call(CLEARER.parse().unwrap(), 1), call(EMPTY.parse().unwrap(), 2)];
+        let header = {
+            let chain = node.chain.read().unwrap();
+            let parent = chain.head();
+            let template = Header {
+                parent_hash: parent.hash,
+                number: 1,
+                timestamp: parent.header.timestamp + 2,
+                gas_limit: parent.header.gas_limit,
+                base_fee_per_gas: parent.header.base_fee_per_gas,
+                beneficiary: parent.header.beneficiary,
+                parent_beacon_block_root: Some(B256::ZERO),
+                ..Header::default()
+            };
+            let state = chain.state_after(&parent).unwrap();
+            let built = BlockExecution { chain: &node.spec }
+                .build(&BlockExecution::env(&template), jovian_extra_data(), Some(0), &transactions, false, &state)
+                .unwrap();
+            built.executed.expect("the block builds").header
+        };
+        let hash = header.hash_slow();
+        let validated = node.validate_block(&header, hash, &transactions).unwrap().unwrap();
+        let mut engine = node.engine.lock().unwrap();
+        assert!(matches!(node.store_validated(&mut engine, header, hash, validated).unwrap(), crate::Imported::Valid));
+        drop(engine);
+        node.chain.write().unwrap().set_canonical(hash).unwrap();
+
+        let by_number = node.rpc("debug_executionWitness", &json!(["0x1"])).unwrap();
+        let by_hash = node.rpc("debug_executionWitnessByBlockHash", &json!([hash, "legacy"])).unwrap();
+        assert_eq!(by_number, by_hash);
+        let witness: ExecutionWitness = serde_json::from_value(by_number).unwrap();
+        let clearer: Address = CLEARER.parse().unwrap();
+        assert!(witness.keys.contains(&Bytes::copy_from_slice(clearer.as_slice())));
+        assert!(witness.keys.contains(&Bytes::copy_from_slice(B256::with_last_byte(1).as_slice())));
+        let empty: Address = EMPTY.parse().unwrap();
+        assert!(!witness.keys.contains(&Bytes::copy_from_slice(empty.as_slice())), "deleted by the block");
+        let block = node.chain.read().unwrap().block(&hash).unwrap();
+        verify(&node, &block, witness, &transactions).expect("the served witness verifies");
+
+        let unknown = node.rpc("debug_executionWitness", &json!(["0x9"])).unwrap_err();
+        assert_eq!(unknown.code, -32001, "{}", unknown.message);
+        let not_held = node.rpc("debug_executionWitness", &json!(["0x0"])).unwrap_err();
+        assert_eq!(not_held.code, -32603, "{}", not_held.message);
+        let canonical = node.rpc("debug_executionWitness", &json!(["0x1", "canonical"])).unwrap_err();
+        assert_eq!(canonical.code, -32602, "{}", canonical.message);
     }
 }

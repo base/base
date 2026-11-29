@@ -24,11 +24,19 @@ pub struct RpcConfig {
     /// `--rollup.sequencer` (or `-http`, `-ws`): where `eth_sendRawTransaction` and
     /// `base_transactionStatus` go.
     pub sequencer: Option<String>,
+    /// `--rpc.witness-blocks` (tiger's): how many recent blocks keep the witness built from
+    /// their import, which `debug_executionWitness` serves while `debug` is selected.
+    pub witness_blocks: usize,
 }
 
 impl Default for RpcConfig {
     fn default() -> Self {
-        Self { eth_proof_window: 0, http_api: ["eth", "net", "web3"].map(str::to_owned).to_vec(), sequencer: None }
+        Self {
+            eth_proof_window: 0,
+            http_api: ["eth", "net", "web3"].map(str::to_owned).to_vec(),
+            sequencer: None,
+            witness_blocks: Self::WITNESS_BLOCKS,
+        }
     }
 }
 
@@ -68,6 +76,9 @@ impl RpcConfig {
         let namespace = method.split_once('_').map_or(method, |(namespace, _)| namespace);
         matches!(namespace, "base" | "fuzz") || self.http_api.iter().any(|module| module == namespace)
     }
+
+    /// The default `--rpc.witness-blocks`.
+    pub const WITNESS_BLOCKS: usize = 128;
 
     /// reth's `MAX_ETH_PROOF_WINDOW`: 28 days of 2-second blocks.
     pub const MAX_ETH_PROOF_WINDOW: u64 = 28 * 24 * 60 * 60 / 2;

@@ -473,7 +473,6 @@ impl Node {
                     return Ok(Imported::MissingParent);
                 }
                 chain.insert(hash, &stored, prepared).map_err(RpcError::internal)?;
-                #[cfg(feature = "tp2p")]
                 if let Some(cache) = &self.witness_cache {
                     drop(chain);
                     cache.stored(hash);
@@ -522,9 +521,7 @@ impl Node {
             let state = chain.state_after(parent).map_err(RpcError::internal)?;
             let state = if stateless { state.collecting() } else { state };
             // A full node serving witnesses records the block's reads to build it from proofs.
-            #[cfg(feature = "tp2p")]
             let recording = self.witness_cache.is_some() && !chain.db.is_partial();
-            #[cfg(feature = "tp2p")]
             let state = if recording { state.recording() } else { state };
             let validate =
                 || (BlockExecution { chain: &self.spec }).validate(header, transactions, &parent.header, &state);
@@ -547,7 +544,6 @@ impl Node {
             }
             let missing = match validated {
                 Ok(validated) => {
-                    #[cfg(feature = "tp2p")]
                     if let Some(cache) = self.witness_cache.as_ref().filter(|_| recording) {
                         cache.put_reads(header.hash_slow(), state.take_reads());
                     }

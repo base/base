@@ -14,7 +14,9 @@
 //!   counts only them. `--full-cache` first fills the execution cache to its caps with entries
 //!   no block reads, so every block's cache fills evict, as on a node that has run for a while
 //!   (a replay alone does not fill it). It never persists: the datadir is opened but not written, so the
-//!   same datadir replays the same blocks again (with a warmer page cache).
+//!   same datadir replays the same blocks again (with a warmer page cache). `--witness` records
+//!   each block's reads during validation and builds its execution witness after the insert, as
+//!   a node serving `debug_executionWitness` does, and reports the build time and witness size.
 
 use std::{
     io::{Read, Write},
@@ -53,6 +55,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             prewarm: !flag("--no-prewarm"),
             cache: !flag("--no-cache"),
             full_cache: flag("--full-cache"),
+            witness: flag("--witness"),
         }),
         _ => Err("usage: tiger bench fetch|replay (see node/src/bench.rs)".into()),
     }
@@ -87,6 +90,7 @@ struct Replay {
     prewarm: bool,
     cache: bool,
     full_cache: bool,
+    witness: bool,
 }
 
 /// One replayed block's timings.
@@ -98,6 +102,10 @@ struct Timing {
     root: Duration,
     /// Storing the block and making it canonical in memory.
     canonical: Duration,
+    /// Building the execution witness (`--witness`).
+    witness: Duration,
+    /// The witness's bytes (`--witness`).
+    witness_bytes: usize,
     gas: u64,
 }
 
@@ -184,6 +192,7 @@ fn replay(options: &Replay) -> Result<(), String> {
         let chain = node.chain.read().expect("chain lock");
         let parent = chain.block(&header.parent_hash).ok_or_else(|| format!("block {} has no parent", header.number))?;
         let state = chain.state_after(&parent)?;
+        let state = if options.witness { state.recording() } else { state };
         let validate = || BlockExecution { chain: &node.spec }.validate(&header, &transactions, &parent.header, &state);
         let validation_started = Instant::now();
         let validated = if options.prewarm {
@@ -197,6 +206,7 @@ fn replay(options: &Replay) -> Result<(), String> {
         }
         let mut executed = validated.executed.ok_or("a valid block executed")?;
         let prepared = state.take_prepared().map(|prepared| Validation::Prepared(Box::new(prepared)));
+        let reads = state.take_reads();
         drop(state);
         drop(chain);
         let canonical_started = Instant::now();
@@ -206,10 +216,19 @@ fn replay(options: &Replay) -> Result<(), String> {
         chain.insert(hash, &executed, prepared)?;
         chain.set_canonical(hash)?;
         drop(chain);
+        let canonical = canonical_started.elapsed();
+        let (mut witness, mut witness_bytes) = (Duration::ZERO, 0);
+        if options.witness {
+            let witness_started = Instant::now();
+            let chain = node.chain.read().expect("chain lock");
+            let block = chain.block(&hash).ok_or("the inserted block is held")?;
+            witness_bytes = crate::build_witness(&chain, &block, &reads)?.size();
+            witness = witness_started.elapsed();
+        }
         if index < options.skip {
             continue;
         }
-        timings.push(Timing { exec: validation - root, root, canonical: canonical_started.elapsed(), gas });
+        timings.push(Timing { exec: validation - root, root, canonical, witness, witness_bytes, gas });
     }
     let elapsed = started.elapsed();
     perf_control("disable")?;
@@ -226,13 +245,19 @@ fn replay(options: &Replay) -> Result<(), String> {
         ("exec", |t: &Timing| t.exec),
         ("root", |t: &Timing| t.root),
         ("canonical", |t: &Timing| t.canonical),
+        ("witness", |t: &Timing| t.witness),
+        ("witness size", |t: &Timing| Duration::from_secs_f64(t.witness_bytes as f64 / 1e9)),
     ] {
+        if name.starts_with("witness") && !options.witness {
+            continue;
+        }
         let mut values: Vec<f64> = timings.iter().map(|t| pick(t).as_secs_f64() * 1e3).collect();
         values.sort_by(f64::total_cmp);
         let at = |p: f64| values[((values.len() as f64 * p) as usize).min(values.len() - 1)];
         let mean = values.iter().sum::<f64>() / values.len() as f64;
         println!(
-            "{name:>9} ms: mean {mean:7.2}  p50 {:7.2}  p90 {:7.2}  p99 {:7.2}  max {:7.2}",
+            "{name:>9} {}: mean {mean:7.2}  p50 {:7.2}  p90 {:7.2}  p99 {:7.2}  max {:7.2}",
+            if name == "witness size" { "MB" } else { "ms" },
             at(0.5),
             at(0.9),
             at(0.99),

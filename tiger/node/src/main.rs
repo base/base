@@ -16,6 +16,7 @@ const USAGE: &str = "usage:
              [--http] [--http.addr <ip>] [--http.port <port>]
              [--authrpc.addr <ip>] [--authrpc.port <port>] [--authrpc.jwtsecret <file>]
              [--http.api <modules>] [--rpc.eth-proof-window <blocks>] [--rollup.sequencer-http <url>]
+             [--rpc.witness-blocks <blocks>]
              [--stateless.upstream <http-url>] [--stateless.start <block|tag>]
              [--engine.persistence-threshold <blocks>] [--engine.memory-block-buffer-target <blocks>]
              [--engine.persistence-backpressure-threshold <blocks>]
@@ -150,6 +151,7 @@ impl NodeArgs {
                     let blocks = text.parse::<u64>().map_err(|error| format!("--rpc.eth-proof-window {text}: {error}"))?;
                     rpc = rpc.with_eth_proof_window(blocks)?;
                 }
+                "--rpc.witness-blocks" => rpc.witness_blocks = number(&flag, value()?)?,
                 "--engine.persistence-threshold" => persistence.0 = number(&flag, value()?)?,
                 "--engine.memory-block-buffer-target" => persistence.1 = number(&flag, value()?)?,
                 "--engine.persistence-backpressure-threshold" => persistence.2 = Some(number(&flag, value()?)?),
@@ -263,13 +265,18 @@ impl NodeArgs {
         let jwt_path = self.jwt_secret.unwrap_or_else(|| self.datadir.join("jwt.hex"));
         let jwt = JwtSecret::load_or_create(&jwt_path)?;
         let mut node = Node::open(&self.datadir, genesis, self.stateless)?;
-        node.rpc_config = self.rpc;
+        // Witnesses of recent blocks, built from what their import read, for
+        // `debug_executionWitness` and tp2p peers.
+        let witness_blocks = if self.rpc.serves("debug_executionWitness") { self.rpc.witness_blocks } else { 0 };
         #[cfg(feature = "tp2p")]
-        if self.tp2p.serve_witness {
-            node.witness_cache = Some(base_tiger::WitnessCache::new(64));
+        let witness_blocks = if self.tp2p.serve_witness { witness_blocks.max(64) } else { witness_blocks };
+        if witness_blocks > 0 {
+            node.witness_cache = Some(base_tiger::WitnessCache::new(witness_blocks));
         }
+        node.rpc_config = self.rpc;
         node.chain.get_mut().expect("chain lock").set_persistence(self.persistence.0, self.persistence.1, self.persistence.2)?;
         let node = Arc::new(node);
+        node.start_witness_builder()?;
         {
             let chain = node.chain.read().expect("chain lock");
             let head = chain.head();
@@ -283,7 +290,6 @@ impl NodeArgs {
         #[cfg(feature = "tp2p")]
         if let Some(listen) = self.tp2p.listen {
             let parse = |list: &[String]| list.iter().map(|text| base_tiger::parse_peer(text)).collect::<Result<Vec<_>, _>>();
-            node.start_witness_builder()?;
             let tp2p = node.start_tp2p(base_tiger::Tp2pArgs {
                 listen,
                 advertise: self.tp2p.advertise,

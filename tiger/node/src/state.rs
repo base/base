@@ -146,7 +146,6 @@ pub struct NodeState<'d> {
     /// When collecting ([`Self::collecting`]): the state reads that were not local.
     misses: Option<RefCell<Misses>>,
     /// When recording ([`Self::recording`]): every key the execution read, cache hits included.
-    #[cfg(feature = "tp2p")]
     reads: Option<RefCell<crate::Reads>>,
     /// The cross-block execution cache, when this is the state at the cache's head.
     cache: Option<(std::sync::Arc<crate::ExecCache>, u64)>,
@@ -200,7 +199,6 @@ impl<'d> NodeState<'d> {
             unknown: Cell::new(false),
             prepared: RefCell::new(None),
             misses: None,
-            #[cfg(feature = "tp2p")]
             reads: None,
             cache: None,
             ahead: None,
@@ -227,15 +225,13 @@ impl<'d> NodeState<'d> {
 
     /// This state recording every key read (cache hits included) for [`Self::take_reads`], so a
     /// full node can build the block's execution witness from proofs alone, without executing it
-    /// again (feature `tp2p`; not compiled otherwise).
-    #[cfg(feature = "tp2p")]
+    /// again.
     pub fn recording(mut self) -> Self {
         self.reads = Some(RefCell::new(crate::Reads::default()));
         self
     }
 
     /// The keys recorded so far (empty when not recording).
-    #[cfg(feature = "tp2p")]
     pub fn take_reads(&self) -> crate::Reads {
         self.reads.as_ref().map(|reads| std::mem::take(&mut *reads.borrow_mut())).unwrap_or_default()
     }
@@ -332,7 +328,6 @@ impl<'d> NodeState<'d> {
 
     /// The account at `address`.
     pub fn account(&self, address: &Address) -> Result<Option<AccountInfo>, String> {
-        #[cfg(feature = "tp2p")]
         if let Some(reads) = &self.reads {
             reads.borrow_mut().accounts.insert(*address);
         }
@@ -360,7 +355,6 @@ impl<'d> NodeState<'d> {
 
     /// The value of storage `slot` of `address`.
     pub fn storage(&self, address: &Address, slot: &U256) -> Result<U256, String> {
-        #[cfg(feature = "tp2p")]
         if let Some(reads) = &self.reads {
             reads.borrow_mut().storage.entry(*address).or_default().insert(*slot);
         }
@@ -406,7 +400,6 @@ impl<'d> NodeState<'d> {
     /// The code with hash `hash`, analyzed for execution. The execution cache keeps it analyzed
     /// across blocks (evm2 keeps it within one).
     pub fn bytecode(&self, hash: &B256) -> Result<Bytecode, String> {
-        #[cfg(feature = "tp2p")]
         if let Some(reads) = &self.reads {
             reads.borrow_mut().codes.insert(*hash);
         }
@@ -450,7 +443,6 @@ impl<'d> NodeState<'d> {
 
     /// The proof of the account with hashed address `key` and its hashed `slots`: any path, so a
     /// witness can include the nodes along a deleted key's siblings.
-    #[cfg(feature = "tp2p")]
     pub fn proof_hashed(&self, key: B256, slots: &[B256]) -> Result<AccountProof, String> {
         self.check_stop()?;
         self.view.proof_hashed(key, slots).map_err(|error| self.record_trie(error))
@@ -475,7 +467,6 @@ impl<'d> NodeState<'d> {
 
     /// The hash of ancestor block `number`.
     pub fn block_hash(&self, number: u64) -> Result<B256, String> {
-        #[cfg(feature = "tp2p")]
         if let Some(reads) = &self.reads {
             reads.borrow_mut().block_numbers.insert(number);
         }
@@ -525,7 +516,6 @@ impl ParentState for NodeState<'_> {
         changes: &BlockStateAccumulator,
     ) -> Result<B256, String> {
         // The message passer's account is read only for its storage root, not by execution.
-        #[cfg(feature = "tp2p")]
         if let Some(reads) = &self.reads {
             reads.borrow_mut().accounts.insert(address);
         }

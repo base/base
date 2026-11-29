@@ -16,7 +16,7 @@ use std::{
 
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_rlp::Decodable;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 #[cfg(feature = "tp2p")]
@@ -39,15 +39,25 @@ const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_HEADER_LINE: usize = 8 * 1024;
 
 /// An execution witness as base-reth's `debug_executionWitness` returns it.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ExecutionWitness {
     /// Trie nodes (RLP) the block reads and its root computation needs.
     pub state: Vec<Bytes>,
     /// Bytecodes the block runs.
     pub codes: Vec<Bytes>,
+    /// Preimages of the accounts (20 bytes) and storage slots (32 bytes) the block read.
+    #[serde(default)]
+    pub keys: Vec<Bytes>,
     /// Ancestor headers (RLP) back to the oldest block hash the block reads.
     #[serde(default)]
     pub headers: Vec<Bytes>,
+}
+
+impl ExecutionWitness {
+    /// The bytes its nodes, codes, keys and headers hold.
+    pub fn size(&self) -> usize {
+        [&self.state, &self.codes, &self.keys, &self.headers].iter().flat_map(|list| list.iter()).map(|bytes| bytes.len()).sum()
+    }
 }
 
 /// An upstream JSON-RPC endpoint (`http://` or `https://host:port/path`).

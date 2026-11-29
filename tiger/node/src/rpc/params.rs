@@ -155,6 +155,12 @@ impl crate::Node {
             "eth_getBlockReceipts" | "debug_getRawHeader" | "debug_getRawBlock" | "debug_getRawReceipts" => {
                 signature!(raw; block_id "block_id" "blockId": req BlockId)
             }
+            "debug_executionWitness" => {
+                signature!(raw; block "block" "block": req BlockId, mode "mode" "mode": opt crate::WitnessMode)
+            }
+            "debug_executionWitnessByBlockHash" => {
+                signature!(raw; hash "hash" "hash": req B256, mode "mode" "mode": opt crate::WitnessMode)
+            }
             "eth_getBlockTransactionCountByHash"
             | "eth_getUncleCountByBlockHash"
             | "eth_getTransactionByHash"
