@@ -73,6 +73,8 @@ struct SyncStats {
     bodies: (u64, Duration),
     validate_ms: Vec<u64>,
     commits: (u64, Duration),
+    /// Of the commits' time, nanoseconds in the static files, RocksDB and MDBX commits.
+    commit_phases: [u64; 3],
 }
 
 /// The current interval's [`SyncStats`] (one sync thread per node).
@@ -84,6 +86,7 @@ static SYNC_STATS: Mutex<SyncStats> =
     bodies: (0, Duration::ZERO),
     validate_ms: Vec::new(),
     commits: (0, Duration::ZERO),
+    commit_phases: [0; 3],
 });
 
 impl SyncStats {
@@ -103,13 +106,16 @@ impl SyncStats {
         let (waits, wait_p50, wait_p90, wait_max) = quantiles(&mut stats.witness_waits_ms);
         let (validated, validate_p50, validate_p90, validate_max) = quantiles(&mut stats.validate_ms);
         crate::Log::line(format!(
-            "tiger: sync {:.0}s: imported {} blocks, witness waits {waits} p50 {wait_p50}ms p90 {wait_p90}ms max {wait_max}ms, bodies {} blocks in {}ms, validated {validated} p50 {validate_p50}ms p90 {validate_p90}ms max {validate_max}ms, commits {} in {}ms",
+            "tiger: sync {:.0}s: imported {} blocks, witness waits {waits} p50 {wait_p50}ms p90 {wait_p90}ms max {wait_max}ms, bodies {} blocks in {}ms, validated {validated} p50 {validate_p50}ms p90 {validate_p90}ms max {validate_max}ms, commits {} in {}ms (static files {}ms, rocksdb {}ms, mdbx {}ms)",
             since.elapsed().as_secs_f64(),
             stats.imported,
             stats.bodies.0,
             stats.bodies.1.as_millis(),
             stats.commits.0,
             stats.commits.1.as_millis(),
+            stats.commit_phases[0] / 1_000_000,
+            stats.commit_phases[1] / 1_000_000,
+            stats.commit_phases[2] / 1_000_000,
         ));
         *stats = Self {
             since: Some(Instant::now()),
@@ -118,6 +124,7 @@ impl SyncStats {
             bodies: (0, Duration::ZERO),
             validate_ms: Vec::new(),
             commits: (0, Duration::ZERO),
+            commit_phases: [0; 3],
         };
     }
 }
@@ -494,9 +501,18 @@ impl Node {
     fn commit_batch(&self, batch: &mut CommitBatch) -> Result<(), String> {
         let Some(last) = batch.last.take() else { return Ok(()) };
         let started = Instant::now();
-        self.chain.write().expect("chain lock").set_canonical(last)?;
+        let mut chain = self.chain.write().expect("chain lock");
+        let before = chain.db.datadir.commit_nanos();
+        chain.set_canonical(last)?;
+        let after = chain.db.datadir.commit_nanos();
+        drop(chain);
         let blocks = std::mem::take(&mut batch.blocks);
-        SyncStats::record(|stats| stats.commits = (stats.commits.0 + blocks, stats.commits.1 + started.elapsed()));
+        SyncStats::record(|stats| {
+            stats.commits = (stats.commits.0 + blocks, stats.commits.1 + started.elapsed());
+            for (total, (after, before)) in stats.commit_phases.iter_mut().zip(after.iter().zip(before)) {
+                *total += after - before;
+            }
+        });
         Ok(())
     }
 }

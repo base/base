@@ -112,6 +112,8 @@ pub struct Datadir {
     unhealed: AtomicBool,
     /// Heals started, counted before each cuts or reloads anything (see [`Self::heals`]).
     heals: AtomicU64,
+    /// Time commits spent in each phase, in nanoseconds (see [`Self::commit_nanos`]).
+    commit_nanos: [AtomicU64; 3],
     /// Held by the one [`WriteTxn`] from before its heal through its commit's heals. Static
     /// files hold the open transaction's pending rows in memory, and a heal reloads them from
     /// disk and rewrites their `.conf` files, so a heal must not run beside another heal or an
@@ -121,6 +123,13 @@ pub struct Datadir {
 }
 
 impl Datadir {
+    /// The time all commits so far spent writing and syncing the static files, writing RocksDB,
+    /// and committing MDBX (its page writes and sync), in nanoseconds: what a durable commit
+    /// costs, by phase.
+    pub fn commit_nanos(&self) -> [u64; 3] {
+        self.commit_nanos.each_ref().map(|nanos| nanos.load(Ordering::Relaxed))
+    }
+
     /// Opens (creating if needed) a storage v2 datadir and heals what a crash left ahead of the
     /// MDBX commit.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
@@ -134,6 +143,7 @@ impl Datadir {
             rocks,
             unhealed: AtomicBool::new(false),
             heals: AtomicU64::new(0),
+            commit_nanos: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             writer: std::sync::Mutex::new(()),
         };
         let settings = datadir.db.read()?.get(datadir.db.dbi(Table::Metadata), STORAGE_SETTINGS_KEY)?.map(<[u8]>::to_vec);
@@ -367,13 +377,24 @@ impl WriteTxn<'_> {
     /// Commits: static files, RocksDB, then MDBX (the commit point), then the heal if asked.
     pub fn commit(mut self) -> Result<(), StoreError> {
         let datadir = self.datadir;
+        let timed = |phase: usize, started: std::time::Instant| {
+            let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            datadir.commit_nanos[phase].fetch_add(nanos, Ordering::Relaxed);
+        };
         let committed = (|| {
             Fault::phase(self.label, "static-files");
+            let started = std::time::Instant::now();
             datadir.static_files.commit()?;
+            timed(0, started);
             Fault::phase(self.label, "rocksdb");
+            let started = std::time::Instant::now();
             self.write_rocks()?;
+            timed(1, started);
             Fault::phase(self.label, "mdbx");
-            Ok(self.txn.take().expect("open transaction").commit()?)
+            let started = std::time::Instant::now();
+            self.txn.take().expect("open transaction").commit()?;
+            timed(2, started);
+            Ok(())
         })();
         if let Err(error) = committed {
             // Static files and RocksDB may be ahead of MDBX, as after a crash (a full disk does
