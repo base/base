@@ -66,7 +66,7 @@ impl Node {
         let node = Arc::clone(self);
         thread::Builder::new()
             .name("sync".into())
-            .spawn(move || node.sync_loop(&downloader, &receiver))
+            .spawn(Node::essential("sync", move || node.sync_loop(&downloader, &receiver)))
             .map_err(|error| error.to_string())?;
         Ok(())
     }

@@ -53,7 +53,7 @@ impl Node {
         let node = Arc::clone(self);
         thread::Builder::new()
             .name("persistence".into())
-            .spawn(move || {
+            .spawn(Node::essential("persistence", move || {
                 loop {
                     if SHUTDOWN.load(Ordering::SeqCst) {
                         node.persist_and_exit();
@@ -70,7 +70,7 @@ impl Node {
                         }
                     }
                 }
-            })
+            }))
             .map_err(|error| error.to_string())?;
         for signum in SHUTDOWN_SIGNALS {
             // SAFETY: the handler only stores to an atomic, which is async-signal-safe.

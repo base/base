@@ -92,6 +92,24 @@ pub struct Node {
 const UNWIND_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Node {
+    /// The body of a thread the node cannot run without, run so that a panic in it exits the
+    /// process (TigerStyle: crash, then crash recovery on restart) instead of leaving the node up
+    /// without the thread. The panic hook has printed the panic by then.
+    pub fn essential(name: &'static str, body: impl FnOnce() + Send + 'static) -> impl FnOnce() + Send + 'static {
+        move || {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).is_err() {
+                eprintln!("tiger: fatal: thread {name} panicked; exiting for crash recovery");
+                std::process::exit(101);
+            }
+        }
+    }
+
+    /// Whether a panic left the chain, the Engine API state or the filters poisoned: state a
+    /// panicking writer may have left half changed, which no later call can trust.
+    pub fn poisoned(&self) -> bool {
+        self.chain.is_poisoned() || self.engine.is_poisoned() || self.filters.is_poisoned()
+    }
+
     /// Runs `read` again while it fails with an internal error and `db` healed since that run
     /// started, for up to [`UNWIND_RETRY_WINDOW`]. A state view reading history from before an
     /// unwind fails rather than answer from the cut files (`StateView::check_heals`); the next

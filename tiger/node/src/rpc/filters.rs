@@ -59,6 +59,13 @@ struct Range {
     to: u64,
 }
 
+impl RpcFilters {
+    /// Whether a panic while a filter call held the filters left them poisoned.
+    pub fn is_poisoned(&self) -> bool {
+        self.filters.is_poisoned()
+    }
+}
+
 impl Node {
     /// Answers the log and filter methods; `None` for other methods.
     pub(super) fn rpc_filters(&self, method: &str, p: &Value) -> Option<Result<Value, RpcError>> {

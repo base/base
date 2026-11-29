@@ -176,7 +176,7 @@ impl Node {
         let node = Arc::clone(self);
         std::thread::Builder::new()
             .name("witness-build".into())
-            .spawn(move || {
+            .spawn(Node::essential("witness-build", move || {
                 let cache = node.witness_cache.as_ref().expect("checked above");
                 while let Ok(hash) = receiver.recv() {
                     let Some(reads) = cache.reads.lock().expect("witness reads").remove(&hash) else { continue };
@@ -200,7 +200,7 @@ impl Node {
                         Err(error) => eprintln!("tiger: building the witness of block {} {hash}: {error}", block.number()),
                     }
                 }
-            })
+            }))
             .map_err(|error| error.to_string())?;
         Ok(())
     }

@@ -233,9 +233,19 @@ pub fn run(config: Config, engine: Arc<dyn Engine>, faults: FileFaults) -> Resul
         thread::Builder::new()
             .name("cl-driver".into())
             .spawn(move || {
-                if let Err(error) = drive(&mut driver, &event_rx, &driver_stop) {
-                    eprintln!("tiger-cl: fatal: {error}");
-                    std::process::exit(1);
+                // A panic would leave the node up without its consensus layer: exit for crash
+                // recovery instead, as on an error.
+                let driven = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drive(&mut driver, &event_rx, &driver_stop)));
+                match driven {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        eprintln!("tiger-cl: fatal: {error}");
+                        std::process::exit(1);
+                    }
+                    Err(_) => {
+                        eprintln!("tiger-cl: fatal: the driver panicked; exiting for crash recovery");
+                        std::process::exit(101);
+                    }
                 }
             })
             .map_err(|error| error.to_string())?,

@@ -128,6 +128,12 @@ impl Node {
                     .or_else(|| panic.downcast_ref::<String>().cloned())
                     .unwrap_or_default();
                 eprintln!("tiger: panic in {method}: {message}");
+                // A panic under a write lock poisons it, and every later call would fail on it:
+                // exit for crash recovery rather than stay up half dead.
+                if self.poisoned() {
+                    eprintln!("tiger: fatal: the panic in {method} poisoned the node's state; exiting for crash recovery");
+                    std::process::exit(101);
+                }
                 Err(RpcError::internal(format!("internal error: {message}")))
             })
     }

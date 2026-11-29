@@ -111,7 +111,7 @@ impl Node {
         let hash = move |number| Chain::datadir_hash(&db.datadir, number);
         std::thread::Builder::new()
             .name("proofs-prune".into())
-            .spawn(move || {
+            .spawn(Node::essential("proofs-prune", move || {
                 loop {
                     let step = store.window().and_then(|window| {
                         let Some(window) = window else { return Ok(false) };
@@ -125,7 +125,7 @@ impl Node {
                     }
                     std::thread::sleep(PRUNE_INTERVAL);
                 }
-            })
+            }))
             .map_err(|error| error.to_string())?;
         Ok(())
     }
