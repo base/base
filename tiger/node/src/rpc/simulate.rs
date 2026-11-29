@@ -15,7 +15,7 @@ use base_common_consensus::BaseTxEnvelope as SignedTx;
 use base_common_genesis::BaseUpgrade;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_tiger_evm::{
-    BaseBlockExecutionCtx, BaseBlockExecutor, DaFootprintAboveGasLimit, BaseEvmTypes, BasePrecompiles, BaseTxEnvelope, BlockEnvInput, BlockRules,
+    BaseBlockExecutionCtx, BaseBlockExecutor, DaFootprintAboveGasLimit, PayerCannotPay, BaseEvmTypes, BasePrecompiles, BaseTxEnvelope, BlockEnvInput, BlockRules,
     assemble_header, computed_header,
 };
 use evm2::{
@@ -437,15 +437,24 @@ impl Node {
             }
             HandlerError::RejectCallerWithCode => RpcError::new(-38024, "sender is not an EOA"),
             HandlerError::CreateInitCodeSizeLimit { .. } => RpcError::new(-38025, "max initcode size exceeded"),
-            HandlerError::External(error) => match error.downcast_ref::<DaFootprintAboveGasLimit>() {
-                // base-reth's `BaseBlockExecutionError::TransactionDaFootprintAboveGasLimit`.
-                Some(footprint) => RpcError::internal(format!(
-                    "transaction DA footprint exceeds available block DA footprint. transaction_da_footprint: {}, \
-                     available_block_da_footprint: {}",
-                    footprint.transaction_da_footprint, footprint.available_block_da_footprint
-                )),
-                None => RpcError::internal(error.to_string()),
-            },
+            HandlerError::External(error) => {
+                if let Some(short) = error.downcast_ref::<PayerCannotPay>() {
+                    // A Base transaction's payer: revm's `LackOfFundForMaxFee`, as the simulate code.
+                    return RpcError::new(
+                        -38014,
+                        format!("insufficient funds for gas * price + value: have {} want {}", short.balance, short.required),
+                    );
+                }
+                match error.downcast_ref::<DaFootprintAboveGasLimit>() {
+                    // base-reth's `BaseBlockExecutionError::TransactionDaFootprintAboveGasLimit`.
+                    Some(footprint) => RpcError::internal(format!(
+                        "transaction DA footprint exceeds available block DA footprint. transaction_da_footprint: {}, \
+                         available_block_da_footprint: {}",
+                        footprint.transaction_da_footprint, footprint.available_block_da_footprint
+                    )),
+                    None => RpcError::internal(error.to_string()),
+                }
+            }
             error => Self::handler_error(error),
         }
     }

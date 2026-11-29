@@ -70,6 +70,26 @@ const POOL_SEARCH_TOLERANCE_PER_MILLE: u64 = 15;
 /// Slot of the `BaseTime` predeploy that packs the block's millisecond part.
 const BASE_TIME_MILLIS_SLOT: U256 = U256::ZERO;
 
+/// A Base transaction's payer cannot cover its worst-case fee: `balance` is below `required`,
+/// the gas pre-check's maximum gas cost or the prepay with the L1 data and operator fees. The
+/// reference reports it as revm's `LackOfFundForMaxFee`, like any transaction that cannot pay,
+/// not as a Base transaction error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PayerCannotPay {
+    /// The payer's balance.
+    pub balance: U256,
+    /// What the payer must hold.
+    pub required: U256,
+}
+
+impl core::fmt::Display for PayerCannotPay {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "lack of funds ({}) for max fee ({})", self.balance, self.required)
+    }
+}
+
+impl core::error::Error for PayerCannotPay {}
+
 /// Why a Base transaction is invalid. Every variant makes the transaction non-includable: a
 /// block that carries it is invalid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -613,7 +633,7 @@ impl TxBaseExecutor {
             };
             let required = U256::from(outcome.max_chargeable_gas()).saturating_mul(U256::from(tx.max_fee_per_gas));
             if balance < required {
-                return Err(HandlerError::InsufficientFunds);
+                return Err(HandlerError::external(PayerCannotPay { balance, required }));
             }
         }
 
@@ -784,8 +804,11 @@ impl TxBaseExecutor {
             .ok_or(HandlerError::external(TxBaseError::FeeOverflow))?;
         let mut payer =
             evm.state_mut().account(&outcome.payer, false).map_err(HandlerError::Fatal)?;
-        let balance = payer.balance().checked_sub(prepay).ok_or(HandlerError::InsufficientFunds)?;
-        payer.set_balance(balance);
+        let balance = payer.balance();
+        let debited = balance
+            .checked_sub(prepay)
+            .ok_or(HandlerError::external(PayerCannotPay { balance, required: prepay }))?;
+        payer.set_balance(debited);
         Ok(prepay)
     }
 
@@ -2249,10 +2272,8 @@ mod tests {
         };
         let signed = eoa_signed(tx, &key);
         let mut fixture = Fixture::new(sender, value, &[(target, bytes!("00"))]);
-        assert_eq!(
-            transact(&mut fixture.evm(), &signed).unwrap_err(),
-            HandlerError::InsufficientFunds
-        );
+        let error = transact(&mut fixture.evm(), &signed).unwrap_err();
+        assert!(error.external_ref::<PayerCannotPay>().is_some(), "{error:?}");
         fixture.fee_charge = false;
         let metered = metered_call(&mut fixture.evm(), &signed, sender).tx_gas_used();
         let mut evm = fixture.evm();
@@ -2380,7 +2401,10 @@ mod tests {
         let sender = eoa_address(&key);
         let signed = eoa_signed(base_tx(), &key);
         let mut evm = Fixture::new(sender, U256::from(1_000u64), &[]).evm();
-        assert_eq!(transact(&mut evm, &signed).unwrap_err(), HandlerError::InsufficientFunds);
+        let error = transact(&mut evm, &signed).unwrap_err();
+        let short = error.external_ref::<PayerCannotPay>().copied().unwrap_or_else(|| panic!("{error:?}"));
+        assert_eq!(short.balance, U256::from(1_000u64));
+        assert!(short.required > short.balance);
         assert_eq!(info(&mut evm, sender).nonce, 0, "an invalid tx leaves no state");
     }
 

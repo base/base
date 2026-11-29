@@ -12,7 +12,7 @@ use base_common_genesis::BaseFeature;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_common_consensus::Predeploys;
 use base_tiger_evm::{
-    BaseEvmTypes, BaseForkActivations, BaseSpecId, BaseTime, BaseTxEnvelope, BaseTxHandlerHooks, BlockRules,
+    BaseEvmTypes, BaseForkActivations, BaseSpecId, BaseTime, BaseTxEnvelope, BaseTxHandlerHooks, BlockRules, PayerCannotPay,
     TxBaseSimulation,
 };
 use evm2::{
@@ -706,6 +706,14 @@ impl Node {
             }
             HandlerError::BlobVersionNotSupported => (-32003, "blob hash version mismatch".to_owned()),
             HandlerError::Fatal(_) => (-32603, error.to_string()),
+            // A Base transaction's payer short of its fee: reth reports revm's `LackOfFundForMaxFee`.
+            HandlerError::External(external) => match external.downcast_ref::<PayerCannotPay>() {
+                Some(short) => (
+                    -32003,
+                    format!("insufficient funds for gas * price + value: have {} want {}", short.balance, short.required),
+                ),
+                None => (-32003, error.to_string()),
+            },
             _ => (-32003, error.to_string()),
         };
         RpcError::new(code, message)

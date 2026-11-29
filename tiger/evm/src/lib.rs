@@ -46,7 +46,7 @@ mod nonce_manager;
 pub use nonce_manager::{ExpiringNonceError, NonceManager, NonceOverflow};
 
 mod base_tx;
-pub use base_tx::{TX_CONTEXT_ADDRESS, TxBaseError, TxBaseExecutor, TxBaseSimulation};
+pub use base_tx::{PayerCannotPay, TX_CONTEXT_ADDRESS, TxBaseError, TxBaseExecutor, TxBaseSimulation};
 
 
 mod types;
