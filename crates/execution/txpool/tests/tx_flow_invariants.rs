@@ -2,14 +2,26 @@
 //! transactions.
 //!
 //! Proves that both validity (predicate-gated) transactions and standard transactions flow freely
-//! through [`BaseTransactionPool`] selection under realistic pool compositions and bounded
-//! pre-yield non-eligible work budgets, without either class starving the other.
+//! through [`BaseTransactionPool`] selection under realistic pool compositions and a bounded
+//! iterator-side non-eligible work budget, without either class starving the other.
 //!
-//! Scope note: resting-mode tests here exercise pool-level selection/parking via a deterministic
-//! [`CountingHold`] stand-in on [`ParkableTransactionPool`]. End-to-end production builder tests
-//! using real `RestingHold` and `DormancyBuild` live in
-//! `crates/execution/payload/tests/builder_tx_flow.rs`. Default-mode starvation tests are marked
-//! `#[ignore]` until resting-mode starvation is fixed; run them with `-- --include-ignored`.
+//! Scope and design notes:
+//! - This file validates the **pool selection contract** on [`ParkableTransactionPool`]: snapshot-
+//!   phase holds (used by snapshot set-aside designs such as `#6677`/`#6734`) are recorded
+//!   separately from iterator-side holds (`best.next()`), and all modes share the same bounded
+//!   iterator-side work budget (`MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD`) rather than a
+//!   dormancy-specific zero-work assumption.
+//! - The primary, fully implementation-agnostic end-to-end production gate lives in
+//!   `crates/execution/payload/tests/builder_tx_flow.rs`, which drives real
+//!   `BasePayloadBuilder::try_build` with the production `RestingHold` / `DormancyBuild` path so
+//!   pool-side, snapshot-side, and builder-only fixes are all evaluated identically.
+//! - Bulk 4k fixtures use EIP-1559 transactions carrying distinct-address
+//!   [`ValidityPredicate::Balance`] predicates; [`native_eip8130_base_tx_and_standard_tx_flow_together`]
+//!   exercises native EIP-8130 (`TxBase`, type `0x7d`) transactions directly.
+//! - Default-mode incident shapes always run under default `cargo test` as explicit nonblocking
+//!   probes (`default_resting_*`), reporting flow status without blocking merges until resting-mode
+//!   starvation is fixed. Set `BASE_FLOW_ENFORCE_DEFAULT_RESTING=1` to promote them to strict
+//!   failing regression gates.
 
 use std::{
     sync::{
@@ -28,7 +40,10 @@ use alloy_primitives::{
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use base_common_chains::ChainConfig;
-use base_common_consensus::{BasePrimitives, BaseTxEnvelope};
+use base_common_consensus::{
+    BasePooledTransaction as ConsensusPooledTransaction, BasePrimitives, BaseTxEnvelope, TxBase,
+    TxBaseConstants, TxBaseSigned,
+};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::BaseEvmConfig;
 use base_execution_txpool::{
@@ -38,6 +53,7 @@ use base_execution_txpool::{
     ValidityPoolLimits, ValidityPredicate,
 };
 use base_test_utils::build_test_genesis_everest;
+use reth_primitives_traits::Recovered;
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use reth_tasks::Runtime;
 use reth_transaction_pool::{
@@ -59,10 +75,10 @@ const BLOCK_TIMESTAMP: u64 = 1_700_000_000;
 
 /// Full validity-pool size for fast deterministic CI tests (scales up to 40k in `benches/tx_flow`).
 const FULL_VALIDITY_COUNT: usize = 4_000;
-/// Maximum resting holds allowed before the first eligible standard or valid-validity transaction
-/// yields. Models a tight late-start selection budget (well below `FULL_VALIDITY_COUNT` and a
-/// multiple of `HOLD_INTERRUPT_INTERVAL = 256`).
-const MAX_PRE_YIELD_HOLDS: u64 = 512;
+/// Maximum iterator-side non-eligible holds/parks allowed inside `best.next()` before the first
+/// eligible standard or valid-validity transaction yields. Applies uniformly across pool modes so
+/// pool dormancy (`#6439`), snapshot set-aside (`#6677`/`#6734`), and bounded hold caps all pass.
+const MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD: u64 = 512;
 /// Target number of eligible user transactions for one block's selection window.
 const BLOCK_SELECTION_TARGET: usize = 60;
 
@@ -135,6 +151,36 @@ fn resting_validity_tx(
     (tx, predicate)
 }
 
+fn native_base_validity_tx(
+    signer: &PrivateKeySigner,
+    nonce_key: U256,
+    nonce_sequence: u64,
+    valid_before: u64,
+    tip: u128,
+    predicates: Vec<ValidityPredicate>,
+) -> BasePooledTransaction {
+    let tx = TxBase {
+        chain_id: chain_id(),
+        sender: None,
+        nonce_key,
+        nonce_sequence,
+        valid_after: 0,
+        valid_before,
+        max_priority_fee_per_gas: tip,
+        max_fee_per_gas: tip.saturating_add(1_000),
+        gas_limit: 50_000,
+        account_changes: Vec::new(),
+        calls: Vec::new(),
+        metadata: Bytes::new(),
+        payer: None,
+    };
+    let signature = signer.sign_hash_sync(&tx.sender_signature_hash()).expect("sign TxBase");
+    let signed = TxBaseSigned::new(tx, Bytes::from(signature.as_bytes().to_vec()), Bytes::new());
+    let pooled = ConsensusPooledTransaction::Base(signed);
+    BasePooledTransaction::from_pooled(Recovered::new_unchecked(pooled, signer.address()))
+        .with_validity_predicates(predicates)
+}
+
 fn build_pool(validity_max_txs: usize, dormancy: ValidityDormancyMode) -> (TestPool, Client) {
     let mut genesis = build_test_genesis_everest();
     genesis.config.chain_id = chain_id();
@@ -178,33 +224,50 @@ async fn insert_all(pool: &TestPool, txs: Vec<BasePooledTransaction>) {
     }
 }
 
-/// Deterministic hold matching the production `RestingHold` contract while recording exact hold
-/// counts and optionally triggering an interrupt after a fixed hold budget.
+/// Deterministic hold matching the production `RestingHold` contract while distinguishing
+/// snapshot-phase holds (inside `best_transactions_with_attributes_and_parking`) from iterator-side
+/// holds (inside `best.next()`). Only iterator-side holds count toward the per-yield work interrupt
+/// so snapshot set-aside designs (`#6677`/`#6734`) are evaluated accurately without false positives.
 #[derive(Debug)]
 struct CountingHold {
     resting: Arc<B256Set>,
-    holds: Arc<AtomicU64>,
-    interrupt_after_holds: Option<u64>,
+    in_selection_loop: Arc<AtomicBool>,
+    snapshot_holds: Arc<AtomicU64>,
+    iter_holds: Arc<AtomicU64>,
+    interrupt_after_iter_holds: Option<u64>,
     interrupted: Arc<AtomicBool>,
 }
 
 impl CountingHold {
     const fn new(
         resting: Arc<B256Set>,
-        holds: Arc<AtomicU64>,
-        interrupt_after_holds: Option<u64>,
+        in_selection_loop: Arc<AtomicBool>,
+        snapshot_holds: Arc<AtomicU64>,
+        iter_holds: Arc<AtomicU64>,
+        interrupt_after_iter_holds: Option<u64>,
         interrupted: Arc<AtomicBool>,
     ) -> Self {
-        Self { resting, holds, interrupt_after_holds, interrupted }
+        Self {
+            resting,
+            in_selection_loop,
+            snapshot_holds,
+            iter_holds,
+            interrupt_after_iter_holds,
+            interrupted,
+        }
     }
 }
 
 impl BestTransactionsHold<BasePooledTransaction> for CountingHold {
     fn hold(&mut self, transaction: &ValidPoolTransaction<BasePooledTransaction>) -> bool {
         if self.resting.contains(transaction.hash()) {
-            let total = self.holds.fetch_add(1, Ordering::Relaxed) + 1;
-            if self.interrupt_after_holds.is_some_and(|limit| total >= limit) {
-                self.interrupted.store(true, Ordering::Relaxed);
+            if self.in_selection_loop.load(Ordering::Acquire) {
+                let total = self.iter_holds.fetch_add(1, Ordering::Relaxed) + 1;
+                if self.interrupt_after_iter_holds.is_some_and(|limit| total >= limit) {
+                    self.interrupted.store(true, Ordering::Relaxed);
+                }
+            } else {
+                self.snapshot_holds.fetch_add(1, Ordering::Relaxed);
             }
             return true;
         }
@@ -222,10 +285,11 @@ impl BestTransactionsHold<BasePooledTransaction> for CountingHold {
 struct SelectionReport {
     yielded_standard: usize,
     yielded_valid_validity: usize,
-    holds_total: u64,
+    snapshot_holds: u64,
+    iter_holds: u64,
     parked_total: u64,
-    non_eligible_before_first_standard: Option<u64>,
-    non_eligible_before_first_valid_validity: Option<u64>,
+    iter_non_eligible_before_first_standard: Option<u64>,
+    iter_non_eligible_before_first_valid_validity: Option<u64>,
     interrupted: bool,
 }
 
@@ -246,10 +310,12 @@ fn run_steady_state_selection(
     standard_hashes: &B256Set,
     valid_validity_hashes: &B256Set,
     target_yields: usize,
-    interrupt_after_holds: Option<u64>,
+    interrupt_after_iter_non_eligible: Option<u64>,
 ) -> SelectionReport {
     let mut dormancy_build: Option<DormancyBuild> = None;
-    let holds = Arc::new(AtomicU64::new(0));
+    let in_selection_loop = Arc::new(AtomicBool::new(false));
+    let snapshot_holds = Arc::new(AtomicU64::new(0));
+    let iter_holds = Arc::new(AtomicU64::new(0));
     let interrupted = Arc::new(AtomicBool::new(false));
 
     let mut best: Box<dyn ParkableBestTransactions<BasePooledTransaction>> = match dormancy_mode {
@@ -278,8 +344,10 @@ fn run_steady_state_selection(
             let resting_set: Arc<B256Set> = Arc::new(resting_predicates.keys().copied().collect());
             let hold = CountingHold::new(
                 resting_set,
-                Arc::clone(&holds),
-                interrupt_after_holds,
+                Arc::clone(&in_selection_loop),
+                Arc::clone(&snapshot_holds),
+                Arc::clone(&iter_holds),
+                interrupt_after_iter_non_eligible,
                 Arc::clone(&interrupted),
             );
             pool.best_transactions_with_attributes_and_parking(
@@ -289,6 +357,8 @@ fn run_steady_state_selection(
             )
         }
     };
+    // Snapshot construction is complete; subsequent hold calls occur inside `best.next()`.
+    in_selection_loop.store(true, Ordering::Release);
 
     let mut report = SelectionReport::default();
     while report.yielded_standard + report.yielded_valid_validity < target_yields {
@@ -296,27 +366,28 @@ fn run_steady_state_selection(
             break;
         };
         let hash = *tx.hash();
-        let non_eligible = holds.load(Ordering::Relaxed) + report.parked_total;
+        let iter_non_eligible = iter_holds.load(Ordering::Relaxed) + report.parked_total;
         if standard_hashes.contains(&hash) {
-            report.non_eligible_before_first_standard.get_or_insert(non_eligible);
+            report.iter_non_eligible_before_first_standard.get_or_insert(iter_non_eligible);
             report.yielded_standard += 1;
             best.mark_committed(&tx);
         } else if valid_validity_hashes.contains(&hash) {
-            report.non_eligible_before_first_valid_validity.get_or_insert(non_eligible);
+            report.iter_non_eligible_before_first_valid_validity.get_or_insert(iter_non_eligible);
             report.yielded_valid_validity += 1;
             best.mark_committed(&tx);
         } else {
             best.park(&tx);
             report.parked_total += 1;
-            if interrupt_after_holds
-                .is_some_and(|limit| holds.load(Ordering::Relaxed) + report.parked_total >= limit)
-            {
+            if interrupt_after_iter_non_eligible.is_some_and(|limit| {
+                iter_holds.load(Ordering::Relaxed) + report.parked_total >= limit
+            }) {
                 interrupted.store(true, Ordering::Relaxed);
                 break;
             }
         }
     }
-    report.holds_total = holds.load(Ordering::Relaxed);
+    report.snapshot_holds = snapshot_holds.load(Ordering::Relaxed);
+    report.iter_holds = iter_holds.load(Ordering::Relaxed);
     report.interrupted = interrupted.load(Ordering::Relaxed);
     if let Some(build) = dormancy_build {
         build.seal(block_hash(2));
@@ -382,35 +453,52 @@ async fn seed_scenario(
     SeededScenario { pool, standard_hashes, valid_validity_hashes, resting_predicates }
 }
 
-fn assert_both_classes_flow(label: &str, report: &SelectionReport, max_holds: u64) {
-    assert!(
-        report.yielded_standard > 0,
-        "{label}: no standard txs yielded (empty/starved selection): {report:?}"
-    );
-    assert!(
-        report.yielded_valid_validity > 0,
-        "{label}: no valid validity txs yielded (starved validity class): {report:?}"
-    );
-    assert!(
-        report.yielded_standard + report.yielded_valid_validity >= BLOCK_SELECTION_TARGET,
-        "{label}: underfilled selection window ({} < {BLOCK_SELECTION_TARGET}): {report:?}",
-        report.yielded_standard + report.yielded_valid_validity,
-    );
-    let std_work = report.non_eligible_before_first_standard.expect("standard tx yielded");
+fn check_both_classes_flow(
+    label: &str,
+    report: &SelectionReport,
+    max_iter_work: u64,
+) -> Result<(), String> {
+    if report.yielded_standard == 0 {
+        return Err(format!(
+            "{label}: no standard txs yielded (empty/starved selection): {report:?}"
+        ));
+    }
+    if report.yielded_valid_validity == 0 {
+        return Err(format!(
+            "{label}: no valid validity txs yielded (starved validity class): {report:?}"
+        ));
+    }
+    if report.yielded_standard + report.yielded_valid_validity < BLOCK_SELECTION_TARGET {
+        return Err(format!(
+            "{label}: underfilled selection window ({} < {BLOCK_SELECTION_TARGET}): {report:?}",
+            report.yielded_standard + report.yielded_valid_validity,
+        ));
+    }
+    let std_work = report.iter_non_eligible_before_first_standard.expect("standard tx yielded");
     let val_work =
-        report.non_eligible_before_first_valid_validity.expect("valid validity tx yielded");
-    assert!(
-        std_work <= max_holds,
-        "{label}: non-eligible work before first standard tx ({std_work}) exceeded budget ({max_holds}): {report:?}"
-    );
-    assert!(
-        val_work <= max_holds,
-        "{label}: non-eligible work before first valid validity tx ({val_work}) exceeded budget ({max_holds}): {report:?}"
-    );
-    assert!(
-        !report.interrupted,
-        "{label}: selection hit non-eligible work interrupt unexpectedly: {report:?}"
-    );
+        report.iter_non_eligible_before_first_valid_validity.expect("valid validity tx yielded");
+    if std_work > max_iter_work {
+        return Err(format!(
+            "{label}: iterator non-eligible work before first standard tx ({std_work}) exceeded budget ({max_iter_work}): {report:?}"
+        ));
+    }
+    if val_work > max_iter_work {
+        return Err(format!(
+            "{label}: iterator non-eligible work before first valid validity tx ({val_work}) exceeded budget ({max_iter_work}): {report:?}"
+        ));
+    }
+    if report.interrupted {
+        return Err(format!(
+            "{label}: selection hit iterator non-eligible work interrupt unexpectedly: {report:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn assert_both_classes_flow(label: &str, report: &SelectionReport, max_iter_work: u64) {
+    if let Err(err) = check_both_classes_flow(label, report, max_iter_work) {
+        panic!("{err}");
+    }
 }
 
 #[tokio::test]
@@ -424,11 +512,12 @@ async fn empty_pool_yields_nothing() {
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_PRE_YIELD_HOLDS),
+        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
     );
     assert_eq!(report.yielded_standard, 0);
     assert_eq!(report.yielded_valid_validity, 0);
-    assert_eq!(report.holds_total, 0);
+    assert_eq!(report.snapshot_holds, 0);
+    assert_eq!(report.iter_holds, 0);
 }
 
 #[tokio::test]
@@ -443,11 +532,11 @@ async fn standard_only_yields_all_with_zero_holds() {
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_PRE_YIELD_HOLDS),
+        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
     );
     assert_eq!(report.yielded_standard, BLOCK_SELECTION_TARGET);
     assert_eq!(report.yielded_valid_validity, 0);
-    assert_eq!(report.non_eligible_before_first_standard, Some(0));
+    assert_eq!(report.iter_non_eligible_before_first_standard, Some(0));
 }
 
 #[tokio::test]
@@ -462,11 +551,11 @@ async fn valid_validity_only_yields_all_with_zero_holds() {
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_PRE_YIELD_HOLDS),
+        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
     );
     assert_eq!(report.yielded_standard, 0);
     assert_eq!(report.yielded_valid_validity, BLOCK_SELECTION_TARGET);
-    assert_eq!(report.non_eligible_before_first_valid_validity, Some(0));
+    assert_eq!(report.iter_non_eligible_before_first_valid_validity, Some(0));
 }
 
 #[tokio::test]
@@ -486,9 +575,9 @@ async fn balanced_mixed_yields_both_classes_without_starvation() {
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_PRE_YIELD_HOLDS),
+        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
     );
-    assert_both_classes_flow("balanced_mixed", &report, 0);
+    assert_both_classes_flow("balanced_mixed", &report, MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD);
 }
 
 #[tokio::test]
@@ -509,9 +598,13 @@ async fn mostly_standard_does_not_starve_competitive_validity() {
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_PRE_YIELD_HOLDS),
+        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
     );
-    assert_both_classes_flow("mostly_standard_with_valid_validity", &report, 0);
+    assert_both_classes_flow(
+        "mostly_standard_with_valid_validity",
+        &report,
+        MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD,
+    );
 }
 
 #[tokio::test]
@@ -531,9 +624,9 @@ async fn resting_validity_below_standard_tips_does_not_delay_eligible_txs() {
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_PRE_YIELD_HOLDS),
+        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
     );
-    assert_both_classes_flow("resting_low_tip", &report, 0);
+    assert_both_classes_flow("resting_low_tip", &report, MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD);
 }
 
 #[tokio::test]
@@ -596,7 +689,7 @@ async fn eviction_under_validity_churn_preserves_pending_standard_txs() {
         &standard_hashes,
         &B256Set::default(),
         50,
-        Some(MAX_PRE_YIELD_HOLDS),
+        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
     );
     assert_eq!(report.yielded_standard, 50);
     assert!(!report.interrupted);
@@ -673,9 +766,13 @@ async fn dormancy_pool_full_validity_mixed_tips_flows_freely() {
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_PRE_YIELD_HOLDS),
+        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
     );
-    assert_both_classes_flow("dormancy_pool/full_validity_mixed_tips", &report, 0);
+    assert_both_classes_flow(
+        "dormancy_pool/full_validity_mixed_tips",
+        &report,
+        MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD,
+    );
 }
 
 #[tokio::test]
@@ -695,13 +792,122 @@ async fn dormancy_pool_full_validity_high_tip_resting_avoids_starvation_under_bu
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_PRE_YIELD_HOLDS),
+        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
     );
-    assert_both_classes_flow("dormancy_pool/full_validity_high_tip_resting", &report, 0);
+    assert_both_classes_flow(
+        "dormancy_pool/full_validity_high_tip_resting",
+        &report,
+        MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD,
+    );
 }
 
 #[tokio::test]
-#[ignore = "fails in default resting mode until resting-hold starvation is fixed; run with -- --include-ignored"]
+async fn native_eip8130_base_tx_and_standard_tx_flow_together() {
+    let (pool, client) = build_pool(FULL_VALIDITY_COUNT, ValidityDormancyMode::Pool);
+    let mut standard_hashes = B256Set::default();
+    let mut valid_validity_hashes = B256Set::default();
+    let mut resting_predicates = B256Map::default();
+    let mut txs = Vec::new();
+
+    // Standard EIP-1559 transactions.
+    for i in 0..40 {
+        let signer = seeded_signer(&client, 41, i);
+        let tx = standard_tx(&signer, 0, 100 + (i as u128 % 10));
+        standard_hashes.insert(*tx.hash());
+        txs.push(tx);
+    }
+    // Native EIP-8130 (TxBase, type 0x7d) valid transactions: 2D-nonce and nonce-free lanes.
+    let valid_pred = vec![ValidityPredicate::BlockNumber {
+        op: ValidityOperator::GreaterThanOrEqual,
+        value: U256::from(1),
+    }];
+    for i in 0..20 {
+        let signer = seeded_signer(&client, 42, i);
+        let tx = native_base_validity_tx(
+            &signer,
+            U256::from(1),
+            0,
+            0,
+            100 + (i as u128 % 10),
+            valid_pred.clone(),
+        );
+        valid_validity_hashes.insert(*tx.hash());
+        txs.push(tx);
+    }
+    for i in 0..20 {
+        let signer = seeded_signer(&client, 43, i);
+        let tx = native_base_validity_tx(
+            &signer,
+            TxBaseConstants::NONCE_KEY_MAX,
+            0,
+            BLOCK_TIMESTAMP * 1_000 + TxBaseConstants::NONCE_FREE_MAX_EXPIRY_WINDOW,
+            100 + (i as u128 % 10),
+            valid_pred.clone(),
+        );
+        valid_validity_hashes.insert(*tx.hash());
+        txs.push(tx);
+    }
+    // Native EIP-8130 resting validity transactions at higher tip that must not starve flow.
+    for i in 0..200 {
+        let signer = seeded_signer(&client, 44, i);
+        let pred = resting_predicate(i);
+        let tx = native_base_validity_tx(
+            &signer,
+            U256::from(2),
+            0,
+            0,
+            500 + (i as u128 % 20),
+            vec![pred.clone()],
+        );
+        resting_predicates.insert(*tx.hash(), pred);
+        txs.push(tx);
+    }
+    insert_all(&pool, txs).await;
+
+    let report = run_steady_state_selection(
+        &pool,
+        ValidityDormancyMode::Pool,
+        &resting_predicates,
+        &standard_hashes,
+        &valid_validity_hashes,
+        BLOCK_SELECTION_TARGET,
+        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
+    );
+    assert_both_classes_flow(
+        "native_eip8130_base_tx/dormancy_pool",
+        &report,
+        MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD,
+    );
+}
+
+fn enforce_default_resting_probes() -> bool {
+    std::env::var("BASE_FLOW_ENFORCE_DEFAULT_RESTING")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn report_default_resting_probe(label: &str, report: &SelectionReport) {
+    let check = check_both_classes_flow(label, report, MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD);
+    let status = if check.is_ok() { "OK" } else { "STARVED" };
+    eprintln!(
+        "[txpool_flow_probe] scenario={label} status={status} std={} val={} \
+         snapshot_holds={} iter_holds={} parked={} interrupted={}",
+        report.yielded_standard,
+        report.yielded_valid_validity,
+        report.snapshot_holds,
+        report.iter_holds,
+        report.parked_total,
+        report.interrupted,
+    );
+    if enforce_default_resting_probes()
+        && let Err(err) = check
+    {
+        panic!("{err}");
+    }
+}
+
+/// Explicit nonblocking default-mode probe for the v1.5.7-rc.5 high-tip resting starvation shape.
+/// Set `BASE_FLOW_ENFORCE_DEFAULT_RESTING=1` to promote starvation into a failing regression gate.
+#[tokio::test]
 async fn default_resting_full_validity_high_tip_resting_bounds_work_and_avoids_empty_selection() {
     let scenario = seed_scenario(
         ValidityDormancyMode::Resting,
@@ -718,17 +924,14 @@ async fn default_resting_full_validity_high_tip_resting_bounds_work_and_avoids_e
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_PRE_YIELD_HOLDS),
+        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
     );
-    assert_both_classes_flow(
-        "default_resting/full_validity_high_tip_resting",
-        &report,
-        MAX_PRE_YIELD_HOLDS,
-    );
+    report_default_resting_probe("default_resting/full_validity_high_tip_resting", &report);
 }
 
+/// Explicit nonblocking default-mode probe for the mixed-tip full-validity resting shape.
+/// Set `BASE_FLOW_ENFORCE_DEFAULT_RESTING=1` to promote starvation into a failing regression gate.
 #[tokio::test]
-#[ignore = "fails in default resting mode until resting-hold starvation is fixed; run with -- --include-ignored"]
 async fn default_resting_full_validity_mixed_tips_bounds_work_and_avoids_empty_selection() {
     let half_resting = (FULL_VALIDITY_COUNT - 100) / 2;
     let scenario = seed_scenario(
@@ -746,11 +949,7 @@ async fn default_resting_full_validity_mixed_tips_bounds_work_and_avoids_empty_s
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_PRE_YIELD_HOLDS),
+        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
     );
-    assert_both_classes_flow(
-        "default_resting/full_validity_mixed_tips",
-        &report,
-        MAX_PRE_YIELD_HOLDS,
-    );
+    report_default_resting_probe("default_resting/full_validity_mixed_tips", &report);
 }

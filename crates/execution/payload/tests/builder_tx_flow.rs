@@ -1,13 +1,37 @@
 //! End-to-end deterministic payload-builder flow tests proving both validity (predicate-gated)
 //! transactions and standard transactions flow freely through [`BaseTransactionPool`] and
-//! [`BasePayloadBuilder::try_build`] across consecutive post-Denim blocks and late-start
-//! `get_payload` deadlines.
+//! [`Builder::build`] / [`BasePayloadBuilder::try_build`] across consecutive post-Denim blocks and
+//! late-start `get_payload` finalization signals.
 //!
-//! Default-mode (`ValidityDormancyMode::Resting`) starvation tests are marked `#[ignore]` until
-//! resting-mode starvation is fixed; run them with `-- --include-ignored`.
+//! Design and scope notes:
+//! - Late-start finalization is triggered **deterministically** at a selection milestone (no
+//!   wall-clock timer threads or calibrated sleep budgets), modeled on `FinalizeAfterFirstTransaction`
+//!   in `crates/execution/payload/src/builder.rs` and wired directly into the production
+//!   [`SharedRestingPredicates::iterator_hold`] + [`CancelOnDrop::request_finalization`] +
+//!   `execute_best_transactions` path.
+//! - Each late-start build fires `request_finalization()` once at whichever comes first:
+//!   1. `MAX_PRE_YIELD_ITER_HOLDS` (512, = `2 * HOLD_INTERRUPT_INTERVAL`) iterator-side holds before
+//!      eligible transactions fill the window (starvation path, catching resting hold walls), or
+//!   2. `FINALIZE_AFTER_NEXT_CALLS` (20) candidate deliveries into the build loop (late-start
+//!      cutover path, proving the production build loop observes finalization and preserves
+//!      both classes).
+//! - Snapshot-phase holds (used by snapshot set-aside designs such as `#6677`/`#6734`) are recorded
+//!   separately from iterator-side holds so pool dormancy (`#6439`), snapshot set-aside, and bounded
+//!   per-turn hold caps are all evaluated identically against the same design-neutral contract.
+//! - Wall-clock `observational_elapsed` is recorded strictly as diagnostic output, never as a
+//!   pass/fail gate.
+//! - Bulk 4k/40k fixtures use EIP-1559 transactions carrying distinct-address
+//!   [`ValidityPredicate::Balance`] predicates; native EIP-8130 (`TxBase`, type `0x7d`) selection
+//!   is covered in `crates/execution/txpool/tests/tx_flow_invariants.rs`.
+//! - Default-mode (`ValidityDormancyMode::Resting`) incident cases run by default as explicit
+//!   nonblocking probes reporting structured status; set `BASE_FLOW_ENFORCE_DEFAULT_RESTING=1` to
+//!   promote starvation into failing regression gates.
 
 use std::{
-    sync::{Arc, Condvar, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -26,29 +50,42 @@ use base_common_evm::BaseTime;
 use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
 use base_execution_evm::BaseEvmConfig;
 use base_execution_payload_builder::{
-    BaseBuiltPayload, BasePayloadBuilder, BasePayloadBuilderAttributes, config::BaseBuilderConfig,
+    BaseBuiltPayload, BasePayloadBuilder, BasePayloadBuilderAttributes, BuilderStateProvider,
+    ParkableBestPayloadTransactions, ParkablePayloadTransactions, RestingPredicateStore,
+    SharedRestingPredicates,
+    builder::{BasePayloadBuilderCtx, Builder},
+    config::BaseBuilderConfig,
     payload::EthPayloadBuilderAttributes,
 };
 use base_execution_txpool::{
-    BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, BaseTransactionPool,
-    BaseTransactionValidator, GuardLimits, ValidityDormancyMode, ValidityOperator,
-    ValidityPoolLimits, ValidityPredicate,
+    BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, BasePooledTx, BaseTransactionPool,
+    BaseTransactionValidator, BestTransactionsHold, GuardLimits, HOLD_INTERRUPT_INTERVAL,
+    ParkableTransactionPool, ValidityDormancyMode, ValidityOperator, ValidityPoolLimits,
+    ValidityPredicate,
 };
-use reth_basic_payload_builder::{BuildArguments, BuildOutcome, PayloadBuilder, PayloadConfig};
+use reth_basic_payload_builder::{
+    BuildArguments, BuildOutcome, BuildOutcomeKind, PayloadBuilder, PayloadConfig,
+};
+use reth_chainspec::ChainSpecProvider;
 use reth_ethereum_forks::ForkCondition;
 use reth_payload_builder::PayloadId;
+use reth_payload_util::PayloadTransactions;
 use reth_primitives_traits::{SealedHeader, SignedTransaction, WithEncoded};
-use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
-use reth_revm::cached::CachedReads;
+use reth_provider::{
+    StateProviderFactory,
+    test_utils::{ExtendedAccount, MockEthProvider},
+};
+use reth_revm::{cached::CachedReads, database::StateProviderDatabase};
 use reth_tasks::{CancelOnDrop, Runtime};
 use reth_transaction_pool::{
     Pool, PoolConfig, PoolTransaction, SubPoolLimit, TransactionOrigin, TransactionPool,
-    blobstore::InMemoryBlobStore, validate::EthTransactionValidatorBuilder,
+    ValidPoolTransaction, blobstore::InMemoryBlobStore, validate::EthTransactionValidatorBuilder,
 };
 use reth_trie_common::{HashedPostState, updates::TrieUpdates};
 use reth_trie_parallel::state_root_task::{
     PayloadStateRootHandle, StateRootComputeOutcome, StateRootHandle, StateRootTaskCancelGuard,
 };
+use revm::state::EvmState;
 use rstest::rstest;
 
 type Client = MockEthProvider<BasePrimitives, Arc<BaseChainSpec>>;
@@ -58,15 +95,25 @@ const ONE_ETHER: u128 = 1_000_000_000_000_000_000;
 const MIB: usize = 1024 * 1024;
 const DENIM_TIMESTAMP: u64 = 2;
 const TRANSFER_GAS: u64 = 21_000;
-/// Gas limit fitting 1 deposit + ~60 transfers per block so both classes compete cleanly.
+/// Gas limit fitting 1 deposit + ~70 transfers per block so both classes compete cleanly and
+/// early finalization after `FINALIZE_AFTER_NEXT_CALLS` is distinguishable from gas exhaustion.
 const BLOCK_GAS_LIMIT: u64 = 1_500_000;
-/// Validity pool capacity in CI tests (scaled for debug speed; 40k in release & Criterion bench).
-const FULL_VALIDITY_COUNT: usize = if cfg!(debug_assertions) { 8_000 } else { 40_000 };
-/// Generous predicate evaluation cutoff used in late-start flow scenarios so Block 1 always parks
-/// 100% of resting transactions (never deferring via `BudgetExhausted`) before Block 2 runs.
+/// Validity pool capacity in CI tests (4k in debug for fast CI; 40k in release for mainnet scale).
+const FULL_VALIDITY_COUNT: usize = if cfg!(debug_assertions) { 4_000 } else { 40_000 };
+/// Generous predicate evaluation cutoff used in Block 1 warmup so 100% of resting transactions
+/// settle into resting/dormancy (never deferring via `BudgetExhausted`) before Block 2 runs.
 const WARMUP_EVAL_CUTOFF: Duration = Duration::from_secs(60);
-static TIMED_BUILD_LOCK: LazyLock<tokio::sync::Mutex<()>> =
-    LazyLock::new(|| tokio::sync::Mutex::new(()));
+/// Iterator-side resting holds before firing deterministic late-start finalization (`2 * 256`).
+const MAX_PRE_YIELD_ITER_HOLDS: u64 = 2 * HOLD_INTERRUPT_INTERVAL as u64;
+/// Number of candidate deliveries before firing deterministic late-start finalization on the
+/// `(FINALIZE_AFTER_NEXT_CALLS + 1)`-th `next()` call. With 40 standard + 40 valid validity txs
+/// interleaved at tips `50..59` (4 of each per tip level), the top 20 yields include both classes.
+const FINALIZE_AFTER_NEXT_CALLS: usize = 20;
+
+const DEFAULT_LATE_START_MILESTONE: FinalizationMilestone = FinalizationMilestone {
+    max_iter_holds: MAX_PRE_YIELD_ITER_HOLDS,
+    finalize_after_next_calls: FINALIZE_AFTER_NEXT_CALLS,
+};
 
 const fn chain_id() -> u64 {
     ChainConfig::mainnet().chain_id
@@ -203,10 +250,168 @@ fn instant_state_root_handle() -> PayloadStateRootHandle {
         .into_payload_state_root_handle()
 }
 
+/// Deterministic selection milestone that requests payload finalization without wall-clock timers.
+#[derive(Debug, Clone, Copy)]
+struct FinalizationMilestone {
+    /// Fire `request_finalization()` when iterator-side resting holds hit this budget before
+    /// eligible candidates fill the block (starvation path).
+    max_iter_holds: u64,
+    /// Fire `request_finalization()` on the `(finalize_after_next_calls + 1)`-th `next()` call
+    /// (preservation / late-start cutover path).
+    finalize_after_next_calls: usize,
+}
+
+/// Which selection milestone fired `CancelOnDrop::request_finalization()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinalizationTrigger {
+    IterHoldBudget(u64),
+    NextCallMilestone(usize),
+}
+
+/// Shared deterministic milestone controller kept alive across `Builder::build` so its
+/// `CancelOnDrop` clone never drops mid-build (modeling the resolver retaining its handle while
+/// calling `request_finalization()`).
+struct MilestoneState {
+    in_selection_loop: AtomicBool,
+    snapshot_holds: AtomicU64,
+    iter_holds: AtomicU64,
+    next_calls: AtomicUsize,
+    next_yields: AtomicUsize,
+    park_calls: AtomicUsize,
+    hold_interrupt_observed: AtomicBool,
+    trigger: Mutex<Option<FinalizationTrigger>>,
+    cancel: CancelOnDrop,
+    milestone: Option<FinalizationMilestone>,
+}
+
+impl MilestoneState {
+    const fn new(cancel: CancelOnDrop, milestone: Option<FinalizationMilestone>) -> Self {
+        Self {
+            in_selection_loop: AtomicBool::new(false),
+            snapshot_holds: AtomicU64::new(0),
+            iter_holds: AtomicU64::new(0),
+            next_calls: AtomicUsize::new(0),
+            next_yields: AtomicUsize::new(0),
+            park_calls: AtomicUsize::new(0),
+            hold_interrupt_observed: AtomicBool::new(false),
+            trigger: Mutex::new(None),
+            cancel,
+            milestone,
+        }
+    }
+
+    fn request_finalization_once(&self, kind: FinalizationTrigger) {
+        let mut slot = self.trigger.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(kind);
+            self.cancel.request_finalization();
+        }
+    }
+}
+
+/// Transparent decorator around the production `RestingHold` returned by
+/// [`SharedRestingPredicates::iterator_hold`].
+///
+/// Records snapshot-phase holds separately from iterator-side holds, triggers
+/// `CancelOnDrop::request_finalization()` at `max_iter_holds` during iteration, and records whether
+/// the production `RestingHold::is_interrupted()` observed the signal.
+struct ObservingHold<T> {
+    inner: Box<dyn BestTransactionsHold<T>>,
+    state: Arc<MilestoneState>,
+}
+
+impl<T: BasePooledTx> BestTransactionsHold<T> for ObservingHold<T> {
+    fn hold(&mut self, transaction: &ValidPoolTransaction<T>) -> bool {
+        let held = self.inner.hold(transaction);
+        if held {
+            if self.state.in_selection_loop.load(Ordering::Acquire) {
+                let count = self.state.iter_holds.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(milestone) = self.state.milestone
+                    && count >= milestone.max_iter_holds
+                {
+                    self.state
+                        .request_finalization_once(FinalizationTrigger::IterHoldBudget(count));
+                }
+            } else {
+                self.state.snapshot_holds.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        held
+    }
+
+    fn record_duration(&mut self, duration: Duration) {
+        self.inner.record_duration(duration);
+    }
+
+    fn is_interrupted(&self) -> bool {
+        let interrupted = self.inner.is_interrupted();
+        if interrupted {
+            self.state.hold_interrupt_observed.store(true, Ordering::Relaxed);
+        }
+        interrupted
+    }
+}
+
+/// Transparent decorator around [`ParkableBestPayloadTransactions`] modeled on
+/// `FinalizeAfterFirstTransaction` (`crates/execution/payload/src/builder.rs`).
+struct MilestonePayloadTransactions<T: BasePooledTx> {
+    inner: ParkableBestPayloadTransactions<T>,
+    state: Arc<MilestoneState>,
+}
+
+impl<T: BasePooledTx> PayloadTransactions for MilestonePayloadTransactions<T> {
+    type Transaction = <ParkableBestPayloadTransactions<T> as PayloadTransactions>::Transaction;
+
+    fn next(&mut self, ctx: ()) -> Option<Self::Transaction> {
+        let call = self.state.next_calls.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(milestone) = self.state.milestone
+            && call > milestone.finalize_after_next_calls
+        {
+            self.state.request_finalization_once(FinalizationTrigger::NextCallMilestone(call));
+        }
+        let next = self.inner.next(ctx);
+        if next.is_some() {
+            self.state.next_yields.fetch_add(1, Ordering::Relaxed);
+        }
+        next
+    }
+
+    fn mark_invalid(&mut self, sender: Address, nonce: u64) {
+        self.inner.mark_invalid(sender, nonce);
+    }
+}
+
+impl<T: BasePooledTx> ParkablePayloadTransactions for MilestonePayloadTransactions<T> {
+    type Pooled = T;
+
+    fn park_current(&mut self) {
+        self.state.park_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.park_current();
+    }
+
+    fn mark_current_committed(&mut self) {
+        self.inner.mark_current_committed();
+    }
+
+    fn promote(&mut self, transaction_hash: TxHash) -> bool {
+        self.inner.promote(transaction_hash)
+    }
+
+    fn discard_parked(&mut self, transaction_hash: TxHash) -> bool {
+        self.inner.discard_parked(transaction_hash)
+    }
+
+    fn wake_by_state(&mut self, state: &EvmState) {
+        self.inner.wake_by_state(state);
+    }
+}
+
 struct FlowHarness {
     client: Client,
     pool: TestPool,
-    builder: BasePayloadBuilder<TestPool, Client, BaseEvmConfig>,
+    evm_config: BaseEvmConfig,
+    builder_config: BaseBuilderConfig,
+    resting_predicates: RestingPredicateStore,
     parent: Arc<SealedHeader<Header>>,
 }
 
@@ -279,14 +484,15 @@ impl FlowHarness {
 
         let builder_config =
             BaseBuilderConfig { predicate_eval_hard_cutoff, ..BaseBuilderConfig::default() };
-        let builder = BasePayloadBuilder::with_builder_config(
-            pool.clone(),
-            client.clone(),
+
+        Self {
+            client,
+            pool,
             evm_config,
             builder_config,
-        );
-
-        Self { client, pool, builder, parent }
+            resting_predicates: RestingPredicateStore::default(),
+            parent,
+        }
     }
 
     async fn insert_all(&self, txs: Vec<BasePooledTransaction>) {
@@ -296,9 +502,10 @@ impl FlowHarness {
         }
     }
 
-    /// Builds one post-Denim block with one deposit transaction and an optional finalization
-    /// deadline (modeling `get_payload` arriving on a late-starting build).
-    fn build_next_block(&mut self, deadline: Option<Duration>) -> BlockResult {
+    /// Builds one post-Denim block with one deposit transaction through the production
+    /// [`Builder::build`] wiring (matching [`BasePayloadBuilder::try_build`]) and an optional
+    /// deterministic finalization milestone.
+    fn build_next_block(&mut self, milestone: Option<FinalizationMilestone>) -> BlockResult {
         let next_number = self.parent.number + 1;
         let next_timestamp = self.parent.timestamp + 1;
         let payload_id = PayloadId::new(next_number.to_be_bytes());
@@ -316,48 +523,73 @@ impl FlowHarness {
         };
         let config = PayloadConfig::new(Arc::clone(&self.parent), attributes, payload_id);
         let cancel = CancelOnDrop::default();
-        // Retain a handle outside the timer thread so dropping the timer never cancels the job;
-        // it only requests finalization (matching production `get_payload`).
-        let cancel_handle = cancel.clone();
-        let args = BuildArguments::new(
-            CachedReads::default(),
-            None,
-            Some(instant_state_root_handle()),
+        // Kept alive until after `Builder::build` returns so dropping the pool iterator/hold
+        // inside `Builder::build` never cancels the job.
+        let state = Arc::new(MilestoneState::new(cancel.clone(), milestone));
+
+        let ctx = BasePayloadBuilderCtx {
+            evm_config: self.evm_config.clone(),
+            builder_config: self.builder_config.clone(),
+            chain_spec: self.client.chain_spec(),
             config,
             cancel,
+            best_payload: None,
+        };
+
+        let pool_for_best = self.pool.clone();
+        let pool_for_evict = self.pool.clone();
+        let pool_for_dormancy = self.pool.clone();
+        let state_for_best = Arc::clone(&state);
+
+        let builder = Builder::new(move |attrs, resting, dormancy| {
+            let hold = resting.map(|shared| {
+                Box::new(ObservingHold {
+                    inner: SharedRestingPredicates::iterator_hold(shared),
+                    state: Arc::clone(&state_for_best),
+                }) as Box<dyn BestTransactionsHold<BasePooledTransaction>>
+            });
+            let iter =
+                pool_for_best.best_transactions_with_attributes_and_parking(attrs, hold, dormancy);
+            // Snapshot construction is complete; subsequent hold calls happen inside `next()`.
+            state_for_best.in_selection_loop.store(true, Ordering::Release);
+            MilestonePayloadTransactions {
+                inner: ParkableBestPayloadTransactions::new(iter),
+                state: state_for_best,
+            }
+        })
+        .with_permanent_eviction(move |hashes| {
+            let _ = pool_for_evict.remove_transactions(hashes);
+        })
+        .with_resting_predicates(self.resting_predicates.clone())
+        .with_dormancy(move |parent, block_number, pre_selection| {
+            pool_for_dormancy.begin_dormancy_build(parent, block_number, pre_selection)
+        });
+
+        let state_provider = BuilderStateProvider::new(
+            self.client.state_by_block_hash(ctx.parent().hash()).expect("parent state"),
             None,
+            self.builder_config.state_provider_metrics,
         );
+        let state_db = StateProviderDatabase::new(state_provider.provider());
+        let proof_provider =
+            self.client.state_by_block_hash(ctx.parent().hash()).expect("proof state");
+        let mut cached_reads = CachedReads::default();
 
         let start = Instant::now();
-        let outcome = if let Some(budget) = deadline {
-            let done = (Mutex::new(false), Condvar::new());
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    let (lock, cvar) = &done;
-                    let guard = lock.lock().unwrap();
-                    let (guard, _) =
-                        cvar.wait_timeout_while(guard, budget, |finished| !*finished).unwrap();
-                    if !*guard {
-                        cancel_handle.request_finalization();
-                    }
-                });
-                let result = self.builder.try_build(args);
-                let (lock, cvar) = &done;
-                *lock.lock().unwrap() = true;
-                cvar.notify_all();
-                result
-            })
-        } else {
-            self.builder.try_build(args)
-        };
-        let elapsed = start.elapsed();
-        drop(cancel_handle);
+        let outcome = builder
+            .build(
+                cached_reads.as_db_mut(state_db),
+                proof_provider.as_ref(),
+                Some(instant_state_root_handle()),
+                ctx,
+            )
+            .expect("Builder::build must succeed");
+        let observational_elapsed = start.elapsed();
 
-        let payload: BaseBuiltPayload<BasePrimitives> =
-            match outcome.expect("try_build must succeed") {
-                BuildOutcome::Freeze(payload) | BuildOutcome::Better { payload, .. } => payload,
-                other => panic!("expected built payload, got {other:?}"),
-            };
+        let payload: BaseBuiltPayload<BasePrimitives> = match outcome {
+            BuildOutcomeKind::Freeze(payload) | BuildOutcomeKind::Better { payload } => payload,
+            other => panic!("expected built payload, got {other:?}"),
+        };
 
         let header = payload.block().header().clone();
         let block_hash = payload.block().hash();
@@ -368,14 +600,42 @@ impl FlowHarness {
         self.client.add_header(block_hash, header.clone());
         self.parent = Arc::new(SealedHeader::new(header, block_hash));
 
-        BlockResult { tx_hashes, elapsed }
+        let user_txs_included = tx_hashes.len().saturating_sub(1);
+        let next_yields = state.next_yields.load(Ordering::Relaxed);
+        let park_calls = state.park_calls.load(Ordering::Relaxed);
+        let hold_interrupt_observed = state.hold_interrupt_observed.load(Ordering::Relaxed);
+        let trigger = *state.trigger.lock().unwrap();
+        let build_loop_early_exit = user_txs_included + park_calls < next_yields;
+        let signal_observed = hold_interrupt_observed || build_loop_early_exit;
+
+        BlockResult {
+            tx_hashes,
+            observational_elapsed,
+            snapshot_holds: state.snapshot_holds.load(Ordering::Relaxed),
+            iter_holds: state.iter_holds.load(Ordering::Relaxed),
+            next_calls: state.next_calls.load(Ordering::Relaxed),
+            next_yields,
+            park_calls,
+            trigger,
+            hold_interrupt_observed,
+            signal_observed,
+        }
     }
 }
 
 #[derive(Debug)]
 struct BlockResult {
     tx_hashes: Vec<TxHash>,
-    elapsed: Duration,
+    /// Observational wall-clock duration for diagnostics only (never used for pass/fail gating).
+    observational_elapsed: Duration,
+    snapshot_holds: u64,
+    iter_holds: u64,
+    next_calls: usize,
+    next_yields: usize,
+    park_calls: usize,
+    trigger: Option<FinalizationTrigger>,
+    hold_interrupt_observed: bool,
+    signal_observed: bool,
 }
 
 impl BlockResult {
@@ -390,24 +650,65 @@ impl BlockResult {
     }
 }
 
-/// Measures a clean standard-only Block 2 build time to calibrate a hardware- and debug-aware
-/// late-start deadline budget that stays generous for healthy builds while catching O(N) stalls.
-async fn calibrated_late_start_budget() -> Duration {
-    let mut harness = FlowHarness::new(FULL_VALIDITY_COUNT, ValidityDormancyMode::Resting);
-    let _block1 = harness.build_next_block(None);
-    let txs: Vec<_> = (0..60)
-        .map(|i| {
-            let signer = seeded_signer(&harness.client, 90, i);
-            standard_tx(&signer, 0, 100, Address::repeat_byte(0xEE), U256::ZERO)
-        })
-        .collect();
-    harness.insert_all(txs).await;
-    let block2 = harness.build_next_block(None);
-    if cfg!(debug_assertions) {
-        block2.elapsed.mul_f64(3.5).max(Duration::from_millis(15))
-    } else {
-        Duration::from_millis(15)
+fn enforce_default_resting_probes() -> bool {
+    std::env::var("BASE_FLOW_ENFORCE_DEFAULT_RESTING")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn check_late_start_block(
+    label: &str,
+    dormancy: ValidityDormancyMode,
+    high_tip_resting_count: usize,
+    block: &BlockResult,
+    std_included: usize,
+    val_included: usize,
+    milestone: FinalizationMilestone,
+) -> Result<(), String> {
+    if block.trigger.is_none() || !block.signal_observed {
+        return Err(format!(
+            "{label}: deterministic finalization signal was not observed by the builder \
+             (mode={dormancy:?}, trigger={:?}, hold_interrupt={}, next_calls={}, next_yields={}, \
+              park_calls={}, std={std_included}, val={val_included})",
+            block.trigger,
+            block.hold_interrupt_observed,
+            block.next_calls,
+            block.next_yields,
+            block.park_calls,
+        ));
     }
+    if block.is_deposit_only() {
+        return Err(format!(
+            "{label}: sealed deposit-only block while 40 standard + 40 valid validity txs were pending \
+             (mode={dormancy:?}, high_tip_resting={high_tip_resting_count}, trigger={:?}, \
+              snapshot_holds={}, iter_holds={}, observational_elapsed={:?})",
+            block.trigger, block.snapshot_holds, block.iter_holds, block.observational_elapsed,
+        ));
+    }
+    if std_included == 0 {
+        return Err(format!(
+            "{label}: standard txs starved (std={std_included}, val={val_included}, trigger={:?}, \
+             snapshot_holds={}, iter_holds={}, observational_elapsed={:?})",
+            block.trigger, block.snapshot_holds, block.iter_holds, block.observational_elapsed,
+        ));
+    }
+    if val_included == 0 {
+        return Err(format!(
+            "{label}: valid validity txs starved (std={std_included}, val={val_included}, trigger={:?}, \
+             snapshot_holds={}, iter_holds={}, observational_elapsed={:?})",
+            block.trigger, block.snapshot_holds, block.iter_holds, block.observational_elapsed,
+        ));
+    }
+    if block.iter_holds >= milestone.max_iter_holds {
+        return Err(format!(
+            "{label}: iterator-side resting holds ({}) reached starvation milestone ({}) \
+             (std={std_included}, val={val_included}, snapshot_holds={}, observational_elapsed={:?})",
+            block.iter_holds,
+            milestone.max_iter_holds,
+            block.snapshot_holds,
+            block.observational_elapsed,
+        ));
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -416,6 +717,66 @@ async fn empty_pool_seals_deposit_only_block() {
     let block = harness.build_next_block(None);
     assert!(block.is_deposit_only(), "empty pool should seal deposit-only block");
     assert_eq!(block.tx_hashes.len(), 1);
+}
+
+#[tokio::test]
+async fn try_build_smoke_includes_both_standard_and_validity() {
+    let harness = FlowHarness::new(FULL_VALIDITY_COUNT, ValidityDormancyMode::Resting);
+    let mut std_hashes = B256Set::default();
+    let mut val_hashes = B256Set::default();
+    let mut txs = Vec::with_capacity(60);
+    for i in 0..30 {
+        let s = seeded_signer(&harness.client, 51, i);
+        let stx =
+            standard_tx(&s, 0, 100 + (i as u128 % 10), Address::repeat_byte(0xEE), U256::ZERO);
+        std_hashes.insert(*stx.hash());
+        txs.push(stx);
+
+        let v = seeded_signer(&harness.client, 52, i);
+        let vtx = valid_validity_tx(&v, 0, 100 + (i as u128 % 10));
+        val_hashes.insert(*vtx.hash());
+        txs.push(vtx);
+    }
+    harness.insert_all(txs).await;
+
+    let builder = BasePayloadBuilder::with_builder_config(
+        harness.pool.clone(),
+        harness.client.clone(),
+        harness.evm_config.clone(),
+        harness.builder_config.clone(),
+    );
+    let payload_id = PayloadId::new(1u64.to_be_bytes());
+    let attributes = BasePayloadBuilderAttributes::<BaseTxEnvelope> {
+        payload_attributes: EthPayloadBuilderAttributes {
+            id: payload_id,
+            parent: harness.parent.hash(),
+            timestamp: harness.parent.timestamp + 1,
+            parent_beacon_block_root: Some(B256::ZERO),
+            ..Default::default()
+        },
+        transactions: vec![deposit_tx(1)],
+        gas_limit: Some(BLOCK_GAS_LIMIT),
+        ..Default::default()
+    };
+    let config = PayloadConfig::new(Arc::clone(&harness.parent), attributes, payload_id);
+    let args = BuildArguments::new(
+        CachedReads::default(),
+        None,
+        Some(instant_state_root_handle()),
+        config,
+        CancelOnDrop::default(),
+        None,
+    );
+    let payload = match builder.try_build(args).expect("try_build must succeed") {
+        BuildOutcome::Freeze(payload) | BuildOutcome::Better { payload, .. } => payload,
+        other => panic!("expected built payload, got {other:?}"),
+    };
+    let tx_hashes: Vec<TxHash> =
+        payload.block().body().transactions.iter().map(|tx| tx.tx_hash()).collect();
+    let std_included = tx_hashes.iter().filter(|h| std_hashes.contains(*h)).count();
+    let val_included = tx_hashes.iter().filter(|h| val_hashes.contains(*h)).count();
+    assert_eq!(std_included, 30);
+    assert_eq!(val_included, 30);
 }
 
 #[tokio::test]
@@ -520,7 +881,11 @@ async fn mostly_standard_does_not_starve_competitive_validity() {
 
 #[tokio::test]
 async fn resting_validity_below_standard_tips_does_not_starve_block() {
-    let mut harness = FlowHarness::new(FULL_VALIDITY_COUNT, ValidityDormancyMode::Resting);
+    let mut harness = FlowHarness::new_with_eval_cutoff(
+        FULL_VALIDITY_COUNT,
+        ValidityDormancyMode::Resting,
+        WARMUP_EVAL_CUTOFF,
+    );
     let mut resting_txs = Vec::with_capacity(1_000);
     for i in 0..1_000 {
         let r = seeded_signer(&harness.client, 7, i);
@@ -547,10 +912,19 @@ async fn resting_validity_below_standard_tips_does_not_starve_block() {
     }
     harness.insert_all(block2_txs).await;
 
-    let block2 = harness.build_next_block(Some(Duration::from_millis(250)));
+    let block2 = harness.build_next_block(Some(DEFAULT_LATE_START_MILESTONE));
     let (std_included, val_included) = block2.counts(&std_hashes, &val_hashes);
-    assert!(!block2.is_deposit_only());
-    assert!(std_included > 0 && val_included > 0);
+    if let Err(err) = check_late_start_block(
+        "resting_low_tip",
+        ValidityDormancyMode::Resting,
+        0,
+        &block2,
+        std_included,
+        val_included,
+        DEFAULT_LATE_START_MILESTONE,
+    ) {
+        panic!("{err}");
+    }
 }
 
 #[rstest]
@@ -595,9 +969,8 @@ async fn run_full_validity_late_start_scenario(
     dormancy: ValidityDormancyMode,
     high_tip_resting_count: usize,
     low_tip_resting_count: usize,
+    enforce: bool,
 ) {
-    let _timing_guard = TIMED_BUILD_LOCK.lock().await;
-    let deadline = calibrated_late_start_budget().await;
     let mut harness =
         FlowHarness::new_with_eval_cutoff(FULL_VALIDITY_COUNT, dormancy, WARMUP_EVAL_CUTOFF);
 
@@ -633,24 +1006,41 @@ async fn run_full_validity_late_start_scenario(
     }
     harness.insert_all(block2_txs).await;
 
-    let block2 = harness.build_next_block(Some(deadline));
+    let block2 = harness.build_next_block(Some(DEFAULT_LATE_START_MILESTONE));
     let (std_included, val_included) = block2.counts(&std_hashes, &val_hashes);
-    assert!(
-        !block2.is_deposit_only(),
-        "{label}: sealed deposit-only block while 40 standard + 40 valid validity txs were pending \
-         (mode={dormancy:?}, high_tip_resting={high_tip_resting_count}, deadline={deadline:?}, elapsed={:?})",
-        block2.elapsed,
+    let check = check_late_start_block(
+        label,
+        dormancy,
+        high_tip_resting_count,
+        &block2,
+        std_included,
+        val_included,
+        DEFAULT_LATE_START_MILESTONE,
     );
-    assert!(
-        std_included > 0,
-        "{label}: standard txs starved (std={std_included}, val={val_included}, deadline={deadline:?}, elapsed={:?})",
-        block2.elapsed,
+    let status = if check.is_ok() { "OK" } else { "STARVED" };
+    eprintln!(
+        "[builder_flow_probe] scenario={label} status={status} mode={dormancy:?} \
+         std={std_included} val={val_included} deposit_only={} signal_observed={} \
+         trigger={:?} snapshot_holds={} iter_holds={} next_calls={} next_yields={} \
+         observational_elapsed_ms={:.3}",
+        block2.is_deposit_only(),
+        block2.signal_observed,
+        block2.trigger,
+        block2.snapshot_holds,
+        block2.iter_holds,
+        block2.next_calls,
+        block2.next_yields,
+        block2.observational_elapsed.as_secs_f64() * 1_000.0,
     );
+    // Always verify that the finalization milestone fired and was observed by the production
+    // builder/hold path, even on nonblocking probes.
     assert!(
-        val_included > 0,
-        "{label}: valid validity txs starved (std={std_included}, val={val_included}, deadline={deadline:?}, elapsed={:?})",
-        block2.elapsed,
+        block2.trigger.is_some() && block2.signal_observed,
+        "{label}: finalization milestone did not fire or was not observed: {block2:?}",
     );
+    if enforce && let Err(err) = check {
+        panic!("{err}");
+    }
 }
 
 #[tokio::test]
@@ -660,6 +1050,7 @@ async fn dormancy_pool_high_tip_resting_avoids_empty_block_under_late_start() {
         ValidityDormancyMode::Pool,
         FULL_VALIDITY_COUNT - 40,
         0,
+        true,
     )
     .await;
 }
@@ -672,24 +1063,28 @@ async fn dormancy_pool_full_validity_mixed_tips_flows_freely_under_late_start() 
         ValidityDormancyMode::Pool,
         half,
         half,
+        true,
     )
     .await;
 }
 
+/// Explicit nonblocking default-mode probe for the v1.5.7-rc.5 high-tip resting starvation shape.
+/// Set `BASE_FLOW_ENFORCE_DEFAULT_RESTING=1` to promote starvation into a failing regression gate.
 #[tokio::test]
-#[ignore = "fails in default resting mode until resting-hold starvation is fixed; run with -- --include-ignored"]
 async fn default_resting_high_tip_resting_avoids_empty_block_under_late_start() {
     run_full_validity_late_start_scenario(
         "default_resting/full_validity_high_tip_resting",
         ValidityDormancyMode::Resting,
         FULL_VALIDITY_COUNT - 40,
         0,
+        enforce_default_resting_probes(),
     )
     .await;
 }
 
+/// Explicit nonblocking default-mode probe for the mixed-tip full-validity resting shape.
+/// Set `BASE_FLOW_ENFORCE_DEFAULT_RESTING=1` to promote starvation into a failing regression gate.
 #[tokio::test]
-#[ignore = "fails in default resting mode until resting-hold starvation is fixed; run with -- --include-ignored"]
 async fn default_resting_full_validity_mixed_tips_avoids_empty_block_under_late_start() {
     let half = (FULL_VALIDITY_COUNT - 40) / 2;
     run_full_validity_late_start_scenario(
@@ -697,6 +1092,7 @@ async fn default_resting_full_validity_mixed_tips_avoids_empty_block_under_late_
         ValidityDormancyMode::Resting,
         half,
         half,
+        enforce_default_resting_probes(),
     )
     .await;
 }

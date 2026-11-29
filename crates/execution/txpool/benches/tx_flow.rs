@@ -1,12 +1,15 @@
 //! Criterion benchmarks measuring txpool selection latency for both validity and standard
 //! transactions across a general matrix of pool compositions.
 //!
-//! Measures:
+//! Measures (observational wall-clock latency; deterministic correctness gating lives in
+//! `crates/execution/txpool/tests/tx_flow_invariants.rs` and
+//! `crates/execution/payload/tests/builder_tx_flow.rs`):
 //! - `first_standard`: snapshot + selection work until the first eligible standard tx yields.
 //! - `first_valid_validity`: snapshot + selection work until the first satisfied validity tx yields.
 //! - `block_selection`: snapshot + yielding one block's worth of eligible transactions.
 //!
-//! Run at mainnet validity-pool scale (`40_000` by default; override with
+//! Fixtures use EIP-1559 transactions carrying distinct-address [`ValidityPredicate::Balance`]
+//! predicates at mainnet validity-pool scale (`40_000` by default; override with
 //! `TX_FLOW_BENCH_VALIDITY_COUNT`):
 //! ```sh
 //! cargo bench -p base-execution-txpool --bench tx_flow

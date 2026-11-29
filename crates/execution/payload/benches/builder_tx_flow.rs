@@ -2,9 +2,15 @@
 //! validity (predicate-gated) and standard transactions through [`BaseTransactionPool`] and
 //! [`BasePayloadBuilder::try_build`].
 //!
-//! Defaults to mainnet validity-pool scale (`40_000`) and a realistic late-start deadline
-//! (`20 ms`). Override via `BUILDER_FLOW_BENCH_VALIDITY_COUNT` and
-//! `BUILDER_FLOW_BENCH_DEADLINE_MS`.
+//! Point timings and the late-start deadline probe are **observational** performance measurements;
+//! deterministic milestone-gated correctness checks live in
+//! `crates/execution/payload/tests/builder_tx_flow.rs`. Block 1 warmup uses a generous 60s
+//! `predicate_eval_hard_cutoff` so 100% of resting transactions settle before Block 2 is measured.
+//! Fixtures use EIP-1559 transactions carrying distinct-address [`ValidityPredicate::Balance`]
+//! predicates.
+//!
+//! Defaults to mainnet validity-pool scale (`40_000`) and a `20 ms` observational late-start probe.
+//! Override via `BUILDER_FLOW_BENCH_VALIDITY_COUNT` and `BUILDER_FLOW_BENCH_DEADLINE_MS`.
 //!
 //! ```sh
 //! cargo bench -p base-execution-payload-builder --bench builder_tx_flow
