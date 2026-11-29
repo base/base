@@ -34,6 +34,9 @@ const BATCH: u64 = 1024;
 const MAX_BACKWARD: u64 = 4 * BATCH;
 /// Longest wait for one block's execution witness from the upstream.
 const WITNESS_TIMEOUT: Duration = Duration::from_secs(120);
+/// Blocks below the forkchoice head under which a catch-up commits a block of another branch as
+/// it imports it (see [`Node::advance_canonical`]).
+const REORG_COMMIT_GAP: u64 = 64;
 /// Waits for one block's witness before its import fails (and with it the sync round).
 const WITNESS_WAITS: usize = 3;
 
@@ -216,6 +219,7 @@ impl Node {
         let Some(block) = chain.block(&hash) else { return Ok(()) };
         // Walk back from the forkchoice head, through buffered payloads and stored blocks.
         let mut at = head;
+        let mut head_number = None;
         loop {
             let (number, parent) = match engine.pending.get(&at) {
                 Some((header, _)) => (header.number, header.parent_hash),
@@ -232,8 +236,14 @@ impl Node {
                     }
                 },
             };
+            let head_number = *head_number.get_or_insert(number);
             if number <= block.number() {
-                if at == hash {
+                // A block on another branch than the canonical tip is committed (unwinding the
+                // tip) only far below the head: a short reorg waits for the forkchoice update to
+                // its head, as base-reth's keeps the old chain canonical until the new one is
+                // in, so readers never see the canonical chain cut short mid-reorg.
+                let extends = block.header.parent_hash == chain.head().hash;
+                if at == hash && (extends || hash == head || head_number - block.number() > REORG_COMMIT_GAP) {
                     chain.set_canonical(hash)?;
                 }
                 return Ok(());
