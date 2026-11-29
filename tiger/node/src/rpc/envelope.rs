@@ -14,6 +14,49 @@ use crate::{Node, RpcError};
 /// jsonrpsee checks as it writes a call's response.
 pub(super) const MAX_RESPONSE_SIZE: usize = 160 * 1024 * 1024;
 
+/// Calls that execute blocks or transactions to trace them, which share base-reth's tracing
+/// permits ([`TracePermits`]).
+fn traces(method: &str) -> bool {
+    method.starts_with("debug_trace") || method.starts_with("trace_") || method.starts_with("debug_executionWitness")
+}
+
+/// base-reth's `--rpc.max-tracing-requests`: how many tracing calls run at once, each holding a
+/// replayed block and its trace in memory; the rest wait for a permit.
+#[derive(Debug)]
+pub struct TracePermits {
+    free: std::sync::Mutex<usize>,
+    freed: std::sync::Condvar,
+}
+
+impl Default for TracePermits {
+    /// reth's default: the cores less 2 reserved for the rest of the node, at least 2.
+    fn default() -> Self {
+        let permits = std::thread::available_parallelism().map_or(25, |cpus| cpus.get().saturating_sub(2).max(2));
+        Self { free: std::sync::Mutex::new(permits), freed: std::sync::Condvar::new() }
+    }
+}
+
+impl TracePermits {
+    /// Runs `call` holding a permit, waiting for one.
+    fn with<T>(&self, call: impl FnOnce() -> T) -> T {
+        {
+            let free = self.free.lock().expect("trace permits");
+            let mut free = self.freed.wait_while(free, |free| *free == 0).expect("trace permits");
+            *free -= 1;
+        }
+        // Released on a panic too, which the caller catches.
+        struct Release<'p>(&'p TracePermits);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                *self.0.free.lock().expect("trace permits") += 1;
+                self.0.freed.notify_one();
+            }
+        }
+        let _release = Release(self);
+        call()
+    }
+}
+
 /// The raw text of a request's `params`, which jsonrpsee decodes parameters from.
 #[derive(Deserialize)]
 struct RawParams<'a> {
@@ -67,13 +110,24 @@ impl Node {
         match request {
             Value::Array(batch) if batch.is_empty() => Some(Self::invalid_request(Value::Null).into()),
             Value::Array(batch) => {
-                let responses: Vec<Box<RawValue>> = batch
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, one)| answer(index, one, Self::invalid_request(Value::Null)))
-                    .collect();
-                let texts: Vec<&str> = responses.iter().map(|response| response.get()).collect();
-                (!texts.is_empty()).then(|| format!("[{}]", texts.join(",")).into_boxed_str())
+                // As jsonrpsee's batch builder: the whole batch is capped too, and once it would
+                // pass the cap the batch stops and answers only the batch-too-big error.
+                let mut out = String::from("[");
+                for (index, one) in batch.iter().enumerate() {
+                    let Some(response) = answer(index, one, Self::invalid_request(Value::Null)) else { continue };
+                    if response.get().len() + out.len() + 1 > MAX_RESPONSE_SIZE {
+                        let mut error = RpcError::new(-32011, "The batch response was too large");
+                        error.data = Some(json!(format!("Exceeded max limit of {MAX_RESPONSE_SIZE}")));
+                        return Some(Self::response(Value::Null, Err(error)).get().into());
+                    }
+                    out.push_str(response.get());
+                    out.push(',');
+                }
+                (out.len() > 1).then(|| {
+                    out.pop();
+                    out.push(']');
+                    out.into_boxed_str()
+                })
             }
             one => answer(0, &one, Self::response(Value::Null, Err(RpcError::new(-32700, "Parse error"))))
                 .map(Into::into),
@@ -144,7 +198,9 @@ impl Node {
             Some(decoded) => Value::Array(decoded?),
             None => params.clone(),
         };
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.call(method, &params, authenticated)))
+        let call = || self.call(method, &params, authenticated);
+        let call = || if traces(method) { self.trace_permits.with(call) } else { call() };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
             .unwrap_or_else(|panic| {
                 let message = panic
                     .downcast_ref::<&str>()

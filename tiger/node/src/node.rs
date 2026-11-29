@@ -72,6 +72,8 @@ pub struct Node {
     pub filters: crate::RpcFilters,
     /// JSON-RPC options from the command line.
     pub rpc_config: crate::RpcConfig,
+    /// How many tracing calls may run at once.
+    pub trace_permits: crate::TracePermits,
     /// The upstream RPC a stateless node reads witnesses (and RPC answers for state it does not
     /// hold) from.
     pub upstream: Option<crate::Upstream>,
@@ -146,6 +148,7 @@ impl Node {
             sync: OnceLock::new(),
             filters: crate::RpcFilters::default(),
             rpc_config: crate::RpcConfig::default(),
+            trace_permits: crate::TracePermits::default(),
             prewarm: OnceLock::new(),
             persistence: crate::Persistence::default(),
             witness_cache: None,

@@ -71,7 +71,7 @@ mod node;
 pub use node::{Node, RpcError};
 
 mod rpc;
-pub use rpc::{RpcConfig, RpcFilters};
+pub use rpc::{RpcConfig, RpcFilters, TracePermits};
 
 #[cfg(feature = "diff-adapter")]
 mod trie_mode;

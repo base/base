@@ -100,6 +100,7 @@ mod blocks;
 mod call;
 mod config;
 mod envelope;
+pub use envelope::TracePermits;
 mod fees;
 mod filters;
 pub use filters::RpcFilters;
