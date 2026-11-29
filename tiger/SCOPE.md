@@ -306,7 +306,13 @@ base-reth serves these (except where noted); tiger answers -32601 "Method not fo
   precompile at the call's original address first, so the precompile runs; tiger keeps evm2's
   behavior, which resolves the delegation first and runs the delegate's code, in every call path.
   No account can carry a delegation at a precompile address on chain, so only RPC state
-  overrides (`eth_call`, `eth_estimateGas`, `eth_createAccessList`) reach it.
+  overrides (`eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`) reach it.
+  Simulate findings 0acf85961b2c, 73ac127045ed, 7d8f0a3aa6ad and a288ae70320b are this case.
+- **A CREATE onto an account that has storage but no code and nonce 0** (simulate finding
+  3ae7155fe7fe), which only a state override can set up. base-reth (revm) reads every slot of an
+  account created in the transaction as zero and wipes its storage on commit; evm2 keeps the
+  existing slots, so gas and results can differ. No real Base chain can reach this state: an
+  account with storage always has code or a nonce, and either makes the CREATE collide.
 - **`trace_filter` from below the datadir's first block** (a non-zero genesis or first block):
   tiger traces the requested blocks it holds and skips the rest, while base-reth drops blocks
   inconsistently there, sometimes all of them.
