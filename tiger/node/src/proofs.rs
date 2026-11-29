@@ -1,0 +1,384 @@
+//! The proofs history (`--proofs-history`, crate `base-tiger-proofs`) in the node: opening it in
+//! step with the datadir, pruning it to the window, and execution witnesses of blocks older than
+//! the witness cache, as base-reth's proofs-history extension serves them.
+//!
+//! The history is appended before each persistence commit and unwound after each datadir unwind
+//! ([`crate::PersistBatch`], [`Chain`]'s reorg), so after a crash it can only be ahead of the
+//! datadir; opening unwinds it to the datadir tip. A history behind the datadir (a base-reth
+//! snapshot whose proofs lag its database) unwinds the datadir to the history's tip instead, and
+//! the consensus node sends those blocks again.
+
+use std::{path::Path, sync::Arc, time::Duration};
+
+use alloy_eips::eip2718::Encodable2718;
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
+use alloy_trie::EMPTY_ROOT_HASH;
+use base_tiger_proofs::{HistoricalState, ProofsStore};
+use base_tiger_trie::AccountProof;
+use evm2::{BlockStateAccumulator, evm::DynDatabase};
+
+use crate::{
+    BlockExecution, Chain, ExecutionWitness, Node, NodeState, ParentState, RpcError, StoredBlock, WitnessProofs,
+    block_changes, build_witness_with,
+};
+
+/// base-reth's `--proofs-history.window` default: 15 days of 200 ms blocks.
+pub const PROOFS_HISTORY_WINDOW: u64 = 6_480_000;
+/// The most blocks opening unwinds the datadir by to meet a lagging history; more needs an
+/// operator (delete the history to initialize it again).
+const MAX_DATADIR_UNWIND: u64 = 10_000;
+/// Blocks pruned per step, so a step holds up a persistence append only briefly.
+const PRUNE_STEP_BLOCKS: u64 = 64;
+/// How often the pruner checks the window.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// base-reth's answer for a block outside the proofs window: `ProviderError::StateForNumberNotFound`
+/// as an internal error.
+pub fn no_state(number: u64) -> RpcError {
+    RpcError::internal(format!("no state found for block number {number}"))
+}
+
+impl Chain {
+    /// Opens the proofs history at `dir` in step with the datadir, initializing an empty one from
+    /// the datadir's state. Returns `false` when it unwound the datadir to the history's tip: the
+    /// caller opens the chain again.
+    pub fn open_proofs(&mut self, dir: &Path) -> Result<bool, String> {
+        if self.db.is_partial() {
+            return Err("--proofs-history needs a full datadir, not a stateless one".into());
+        }
+        let store = ProofsStore::open(dir)?;
+        let tip = self.db.tip().map_err(|error| error.to_string())?.ok_or("empty datadir")?;
+        let hash = |number: u64| -> Result<B256, String> {
+            let header = self.db.datadir.header(number).map_err(|error| error.to_string())?;
+            Ok(header.ok_or_else(|| format!("the datadir has no header {number}"))?.1)
+        };
+        match store.window()? {
+            None => {
+                eprintln!("tiger: initializing the proofs history at {} from the state at block {tip}", dir.display());
+                let txn = self.db.datadir.db.read().map_err(|error| error.to_string())?;
+                store.init(&txn, &self.db.datadir.db, (tip, hash(tip)?))?;
+            }
+            Some(window) if window.latest.0 >= tip => store.unwind((tip, hash(tip)?))?,
+            Some(window) => {
+                if hash(window.latest.0)? != window.latest.1 {
+                    return Err(format!("the proofs history ends at block {:?}, which the datadir does not hold", window.latest));
+                }
+                if tip - window.latest.0 > MAX_DATADIR_UNWIND {
+                    return Err(format!(
+                        "the proofs history ends at block {}, {} blocks behind the datadir; delete {} to initialize it again",
+                        window.latest.0,
+                        tip - window.latest.0,
+                        dir.display()
+                    ));
+                }
+                eprintln!("tiger: unwinding the datadir from block {tip} to the proofs history's tip {}", window.latest.0);
+                self.db.unwind_to(window.latest.0).map_err(|error| error.to_string())?;
+                return Ok(false);
+            }
+        }
+        let window = store.window()?.expect("opened above");
+        eprintln!("tiger: proofs history holds blocks {} to {}", window.earliest.0, window.latest.0);
+        self.proofs = Some(Arc::new(store));
+        Ok(true)
+    }
+}
+
+impl Node {
+    /// Starts the thread that prunes the proofs history to the last `blocks` blocks.
+    pub fn start_proofs_pruner(self: &Arc<Self>, blocks: u64) -> Result<(), String> {
+        let Some(store) = self.chain.read().expect("chain lock").proofs.clone() else { return Ok(()) };
+        let db = Arc::clone(&self.chain.read().expect("chain lock").db);
+        let hash = move |number: u64| -> Result<B256, String> {
+            let header = db.datadir.header(number).map_err(|error| error.to_string())?;
+            Ok(header.ok_or_else(|| format!("the datadir has no header {number}"))?.1)
+        };
+        std::thread::Builder::new()
+            .name("proofs-prune".into())
+            .spawn(move || {
+                loop {
+                    let step = store.window().and_then(|window| {
+                        let Some(window) = window else { return Ok(false) };
+                        let target = window.latest.0.saturating_sub(blocks);
+                        Ok(store.prune(target, PRUNE_STEP_BLOCKS, &hash)? < target)
+                    });
+                    match step {
+                        Ok(true) => {}
+                        Ok(false) => std::thread::sleep(PRUNE_INTERVAL),
+                        Err(error) => {
+                            eprintln!("tiger: pruning the proofs history: {error}");
+                            std::thread::sleep(PRUNE_INTERVAL);
+                        }
+                    }
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// `debug_executionWitness` of a block the witness cache does not hold, as base-reth's proofs
+    /// history serves it: the block executed again on its parent's state, with every proof at the
+    /// parent from the history. A parent above the history (in memory) is proven from the
+    /// node's state; one below its window fails as in base-reth.
+    pub fn historical_witness(&self, block: &StoredBlock) -> Result<ExecutionWitness, RpcError> {
+        let parent_number = block.number().checked_sub(1).ok_or_else(|| no_state(0))?;
+        let (store, parent, parts) = {
+            let chain = self.chain.read().expect("chain lock");
+            let store = chain.proofs.clone().ok_or_else(|| no_state(parent_number))?;
+            let parent = chain.block(&block.header.parent_hash).ok_or_else(|| no_state(parent_number))?;
+            let parts = chain.state_parts(&parent).map_err(RpcError::internal)?;
+            (store, parent, parts)
+        };
+        let history = store.reader().map_err(RpcError::internal)?.ok_or_else(|| no_state(parent_number))?;
+        if parent_number < history.window.earliest.0 {
+            return Err(no_state(parent_number));
+        }
+        let state = parts.open().map_err(RpcError::internal)?.ok_or_else(|| RpcError::internal("the datadir changed under debug_executionWitness".into()))?.recording();
+        let transactions: Vec<Bytes> = block.transactions.iter().map(|tx| tx.encoded_2718().into()).collect();
+        let validated = BlockExecution { chain: &self.spec }
+            .validate(&block.header, &transactions, &parent.header, &Replay { state: &state, header: &block.header })
+            .map_err(RpcError::internal)?;
+        let executed = match validated {
+            crate::Validated { invalid: None, executed: Some(executed) } => executed,
+            crate::Validated { invalid, .. } => {
+                return Err(RpcError::internal(format!("executing block {} again: {invalid:?}", block.number())));
+            }
+        };
+        let reads = state.take_reads();
+        let replayed = StoredBlock { changes: Some(Arc::new(block_changes(&executed.changes))), ..block.clone() };
+        let chain = self.chain.read().expect("chain lock");
+        let latest = history.window.latest;
+        let built = if parent_number <= latest.0 && chain.canonical_hash(latest.0) == Some(latest.1) {
+            build_witness_with(&chain, &replayed, &reads, &HistoryProofs { history: &history, block: parent_number, state: &state })
+        } else if parent_number > latest.0 {
+            build_witness_with(&chain, &replayed, &reads, &state)
+        } else {
+            return Err(no_state(parent_number));
+        };
+        built.map_err(RpcError::internal)
+    }
+}
+
+/// A block's parent state for executing the block again: reads from the node's state, and the
+/// roots the block's header already commits to (it was validated when imported).
+struct Replay<'a, 'd> {
+    state: &'a NodeState<'d>,
+    header: &'a alloy_consensus::Header,
+}
+
+impl ParentState for Replay<'_, '_> {
+    fn database(&self) -> Box<dyn DynDatabase + '_> {
+        self.state.database()
+    }
+
+    fn state_root_after(&self, _: &BlockStateAccumulator) -> Result<B256, String> {
+        Ok(self.header.state_root)
+    }
+
+    fn storage_root_after(&self, _: Address, _: &BlockStateAccumulator) -> Result<B256, String> {
+        Ok(self.header.withdrawals_root.unwrap_or(EMPTY_ROOT_HASH))
+    }
+
+    fn missing(&self) -> Option<String> {
+        self.state.missing()
+    }
+}
+
+/// Proofs at block `block` from the proofs history; code from the node's state.
+struct HistoryProofs<'a, 'd> {
+    history: &'a HistoricalState<'a>,
+    block: u64,
+    state: &'a NodeState<'d>,
+}
+
+impl WitnessProofs for HistoryProofs<'_, '_> {
+    fn proof(&self, address: Address, slots: &[U256]) -> Result<AccountProof, String> {
+        let slots: Vec<B256> = slots.iter().map(|slot| keccak256(slot.to_be_bytes::<32>())).collect();
+        self.proof_hashed(keccak256(address), &slots)
+    }
+
+    fn proof_hashed(&self, key: B256, slots: &[B256]) -> Result<AccountProof, String> {
+        self.history.proof(self.block, key, slots).map_err(|error| error.to_string())
+    }
+
+    fn code(&self, hash: &B256) -> Result<Bytes, String> {
+        self.state.code(hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_eips::eip2718::Encodable2718;
+    use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
+    use base_common_consensus::{BaseTxEnvelope, TxDeposit};
+    use evm2::evm::BEACON_ROOTS_ADDRESS;
+    use serde_json::json;
+
+    use crate::{
+        BlockExecution, Node,
+        rpc::test_utils::{advance, node_with, open},
+    };
+
+    /// Clears storage slot 1 of itself (slot 2 stays).
+    const CLEARER: &str = "0x00000000000000000000000000000000000000c0";
+    /// An empty account, deleted when a call touches it (EIP-161).
+    const EMPTY: &str = "0x00000000000000000000000000000000000000ee";
+    /// Writes slots `timestamp..timestamp + 12`, each to the timestamp plus its offset, so its
+/// storage trie stores branch nodes.
+const WRITER: &str = "0x00000000000000000000000000000000000000c1";
+const WRITER_CODE: &str = "0x42805542600101805542600201805542600301805542600401805542600501805542600601805542600701805542600801805542600901805542600a01805542600b018055";
+const EXTRA_DATA: &str = "0x0100000032000000060000000000000000";
+
+    fn call(to: &str, nonce: u64, mint: u128) -> Bytes {
+        let tx = TxDeposit {
+            source_hash: B256::left_padding_from(&nonce.to_be_bytes()),
+            from: Address::with_last_byte(0x10),
+            to: TxKind::Call(to.parse().unwrap()),
+            mint,
+            value: U256::from(mint),
+            gas_limit: 1_000_000,
+            is_system_transaction: false,
+            input: Bytes::new(),
+        };
+        BaseTxEnvelope::Deposit(alloy_consensus::Sealed::new(tx)).encoded_2718().into()
+    }
+
+    fn genesis() -> serde_json::Value {
+        json!({ "extraData": EXTRA_DATA, "alloc": {
+            CLEARER: { "balance": "0x0", "code": "0x6000600155", "storage": {
+                "0x0000000000000000000000000000000000000000000000000000000000000001": "0x01",
+                "0x0000000000000000000000000000000000000000000000000000000000000002": "0x02"
+            } },
+            EMPTY: { "balance": "0x0" },
+            WRITER: { "balance": "0x0", "code": WRITER_CODE }
+        } })
+    }
+
+    /// `node` restarted, with its proofs history at `dir` opened again.
+    fn reopen(node: Node, dir: &std::path::Path) -> Node {
+        let datadir = node.chain.read().unwrap().db.datadir.path.clone();
+        drop(node);
+        let node = open(&datadir, 0, &genesis());
+        assert!(node.chain.write().unwrap().open_proofs(dir).unwrap());
+        node
+    }
+
+    fn persist(node: &Node) {
+        node.chain.write().unwrap().set_persistence(0, 0, None).unwrap();
+        while node.persist_once().unwrap() {}
+    }
+
+    /// Every proof the history gives at every block it holds equals the node's own proof at that
+    /// block (its state reverted from the change sets), for accounts created, paid, deleted and
+    /// absent, and for slots set, cleared and never set.
+    fn assert_history_matches(node: &Node) {
+        let chain = node.chain.read().unwrap();
+        let store = chain.proofs.clone().unwrap();
+        let history = store.reader().unwrap().unwrap();
+        assert_eq!(history.window.latest, (chain.db.tip().unwrap().unwrap(), chain.head().hash), "in step with the datadir");
+        let accounts: Vec<(Address, Vec<U256>)> = vec![
+            (CLEARER.parse().unwrap(), vec![U256::from(1), U256::from(2), U256::from(3)]),
+            (EMPTY.parse().unwrap(), vec![]),
+            (WRITER.parse().unwrap(), (0..32u64).map(U256::from).collect()),
+            (Address::with_last_byte(0x10), vec![]),
+            (Address::left_padding_from(&[0x01, 0x07]), vec![]),
+            (Address::left_padding_from(&[0x01, 0x20]), vec![]),
+            (Address::left_padding_from(&[0x01, 0x31]), vec![]),
+            (Address::with_last_byte(0x99), vec![U256::from(7)]),
+            (BEACON_ROOTS_ADDRESS, (0..8u64).map(|t| U256::from(t * 2)).chain([U256::from(8193)]).collect()),
+        ];
+        for number in history.window.earliest.0..=history.window.latest.0 {
+            let view = chain.db.view(number, Vec::new()).unwrap();
+            for (address, slots) in &accounts {
+                let hashed: Vec<B256> = slots.iter().map(|slot| keccak256(slot.to_be_bytes::<32>())).collect();
+                let expected = view.proof(*address, slots).unwrap();
+                assert_eq!(history.proof(number, keccak256(address), &hashed).unwrap(), expected, "{address} at block {number}");
+            }
+        }
+    }
+
+    /// The history follows imports, persistence batches, a reorg below the datadir tip, a restart
+    /// and pruning, and proves every block it holds as the node's state does.
+    #[test]
+    fn history_proofs_match_the_state_through_reorgs_restarts_and_pruning() {
+        let node = node_with(0, genesis());
+        let dir = node.chain.read().unwrap().db.datadir.path.join("proofs");
+        assert!(node.chain.write().unwrap().open_proofs(&dir).unwrap());
+        for n in 1..=8u64 {
+            let txs = match n {
+                3 => vec![call(CLEARER, n, 0), call(EMPTY, n + 100, 0)],
+                // Enough accounts that the account trie stores branch nodes.
+                _ => (0..6).map(|i| call(&format!("{:#042x}", 0x100 + n * 6 + i), n * 6 + i, 1)).chain([call(WRITER, n + 300, 0)]).collect(),
+            };
+            advance(&node, &txs);
+            if n % 3 == 0 {
+                persist(&node);
+            }
+        }
+        persist(&node);
+        let store = node.chain.read().unwrap().proofs.clone().unwrap();
+        for table in ["AccountTrieHistory", "StorageTrieHistory"] {
+            assert!(store.db.iterator_cf(store.cf(table), rocksdb::IteratorMode::Start).count() > 0, "{table} holds nodes");
+        }
+        drop(store);
+        assert_history_matches(&node);
+
+        // A sibling of block 5 becomes canonical: the datadir and then the history unwind to 4.
+        let sibling = {
+            let mut chain = node.chain.write().unwrap();
+            let parent = chain.canonical_block(4).unwrap();
+            let mut header = chain.canonical_block(5).unwrap().header.clone();
+            header.timestamp += 1;
+            let state = chain.state_after(&parent).unwrap();
+            let txs = [call("0x0000000000000000000000000000000000000099", 99, 5)];
+            let built = BlockExecution { chain: &node.spec }
+                .build(&BlockExecution::env(&header), header.extra_data.clone(), Some(0), &txs, false, &state)
+                .unwrap();
+            drop(state);
+            let executed = built.executed.unwrap();
+            let hash = executed.header.hash_slow();
+            chain.insert(hash, &executed, None).unwrap();
+            hash
+        };
+        node.chain.write().unwrap().set_canonical(sibling).unwrap();
+        assert_eq!(node.chain.read().unwrap().proofs.as_ref().unwrap().window().unwrap().unwrap().latest.0, 4);
+        advance(&node, &[call(CLEARER, 200, 3)]);
+        persist(&node);
+        assert_history_matches(&node);
+
+        // A restart reopens in step; pruning keeps proving the blocks it keeps.
+        let node = reopen(node, &dir);
+        let store = node.chain.read().unwrap().proofs.clone().unwrap();
+        let db = std::sync::Arc::clone(&node.chain.read().unwrap().db);
+        let hash = |n: u64| Ok(db.datadir.header(n).unwrap().unwrap().1);
+        assert_eq!(store.prune(3, 2, hash).unwrap(), 2);
+        assert_eq!(store.prune(3, 64, hash).unwrap(), 3);
+        assert_history_matches(&node);
+    }
+
+    /// The witness of a stored block, built from the history at its parent, validates the block
+    /// statelessly, deletions included.
+    #[test]
+    fn historical_witness_validates_its_block() {
+        let node = node_with(0, genesis());
+        let dir = node.chain.read().unwrap().db.datadir.path.join("proofs");
+        assert!(node.chain.write().unwrap().open_proofs(&dir).unwrap());
+        let txs = [call(CLEARER, 1, 0), call(EMPTY, 2, 0)];
+        advance(&node, &[call("0x0000000000000000000000000000000000000021", 0, 1)]);
+        advance(&node, &txs);
+        advance(&node, &[]);
+        persist(&node);
+        let node = reopen(node, &dir);
+        let chain = node.chain.read().unwrap();
+        let block = chain.canonical_block(2).unwrap();
+        assert!(block.changes.is_none(), "read back from the datadir");
+        drop(chain);
+        let witness = node.historical_witness(&block).unwrap();
+        assert!(!witness.keys.is_empty());
+        let chain = node.chain.read().unwrap();
+        let parent = chain.canonical_block(1).unwrap();
+        let raw: Vec<Bytes> = block.transactions.iter().map(|tx| tx.encoded_2718().into()).collect();
+        let (validated, _) = node.validate_with_witness(&chain, witness, &block.header, block.hash, &raw, &parent).unwrap();
+        assert!(validated.invalid.is_none(), "{:?}", validated.invalid);
+        assert_eq!(node.historical_witness(&chain.canonical_block(0).unwrap()).unwrap_err(), super::no_state(0));
+    }
+}

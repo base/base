@@ -144,9 +144,25 @@ The methods the RPC and state fuzzers compare, with base-reth's answers:
 - `trace_`: `block` and `transaction` (parity traces).
 - `debug_executionWitness` and `debug_executionWitnessByBlockHash` (legacy mode) for the last
   `--rpc.witness-blocks` blocks imported (default 128, while `debug` is selected): the witness is
-  built in the background from the keys each block's validation read. Older blocks will come
-  from the proofs-history index (`--proofs-history`); without it they fail -32603.
+  built in the background from the keys each block's validation read. With `--proofs-history`,
+  older blocks are executed again on their parent's state and proven from the proofs history
+  (see below); without it they fail -32603.
 - `net_version`, `web3_clientVersion`, `rpc_modules`.
+
+### Proofs history (`--proofs-history`)
+
+base-reth's proofs-history extension: every version of the trie nodes and hashed state over a
+retention window (`--proofs-history.window`, default 6,480,000 blocks), so `eth_getProof` and
+`debug_executionWitness` answer for past blocks without reverting the state. Tiger keeps it in
+base-reth's RocksDB format (`--proofs-history.db=rocksdb`, the backend of Base's "Archive +
+Proofs" snapshots) at `--proofs-history.storage-path`, so either client opens the other's
+directory; base-reth's MDBX backend is refused. An empty directory is initialized from the
+datadir's state, as base-reth's `proofs init`. As in base-reth: `eth_getProof` refuses more than
+1,024 keys and answers -32603 `no state found for block number N` below the window, and
+`debug_proofsSyncStatus` reports the window. Accepted difference: base-reth's history can lag
+its head and then refuses the newest blocks; tiger's ends at the persisted tip and the blocks
+above it, in memory, are proven from the node's state. Wipes of stored storage are not recorded,
+as in base-reth (none can happen on Base since Cancun).
 
 Tiger-only error: on a stateless node, a state read it cannot serve answers code **-32020**
 with a message starting `state not local` (then `: ` and the detail). It means the state is not
@@ -214,8 +230,8 @@ transaction gossip, and NAT traversal (UPnP). The external IP comes from configu
   pending-block contents from local transactions, and builder forwarding
   (`--enable-tx-forwarding`, `base_insertValidatedTransaction`) are out.
 - **Sequencer-side building from a pool**, `miner_*`, flashblocks (removed from base/base).
-- **Optional base-reth extensions**: metering (`base_meter*`), proofs-history ExEx (tiger serves
-  `eth_getProof` from its own archive state instead), shadow
+- **Optional base-reth extensions**: metering (`base_meter*`), `debug_executePayload` of the
+  proofs-history extension, shadow
   indexer, transaction event journal, upgrade-signal contract reading, validity
   (`base_sendRawTransactionValidity`), `base_transactionStatus` (proxied to the sequencer in
   base-reth; can be added as a proxy).

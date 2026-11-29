@@ -31,6 +31,7 @@ use alloy_eips::eip2718::{Decodable2718, Encodable2718};
 use alloy_primitives::{Address, B256, map::HashMap};
 use alloy_rlp::{RlpDecodable, RlpEncodable};
 use base_common_consensus::{BaseReceipt, BaseReceiptEnvelope, BaseTxEnvelope as SignedTx};
+use base_tiger_proofs::{BlockDiff, ProofsStore};
 use base_tiger_store::{Fault, Segment, Table, WriteTxn};
 use base_tiger_trie::{BlockChanges, HashedState, MemState, PreparedRoot, RevertFrom, StateDb, TrieError};
 use serde_json::json;
@@ -290,6 +291,8 @@ pub struct Chain {
     pub genesis: Genesis,
     /// The state database, shared with the persistence thread.
     pub db: Arc<StateDb>,
+    /// The proofs history (`--proofs-history`), kept in step with the datadir.
+    pub proofs: Option<Arc<ProofsStore>>,
     /// Executed blocks within `MEMORY_DEPTH` of the head, canonical or not, with their changes.
     blocks: HashMap<B256, Arc<StoredBlock>>,
     /// What validating in-memory blocks left for their commit.
@@ -390,6 +393,7 @@ impl MemRebuild {
 #[derive(Debug)]
 pub struct PersistBatch {
     db: Arc<StateDb>,
+    proofs: Option<Arc<ProofsStore>>,
     epoch: Arc<AtomicU64>,
     started: u64,
     /// The datadir tip the batch commits on.
@@ -453,11 +457,13 @@ impl PersistBatch {
         if tip != Some(self.disk.0) {
             return Err(format!("persisting on block {}, but the datadir tip is {tip:?}", self.disk.0));
         }
+        let mut diffs = Vec::new();
         for (index, ((block, _), (changes, prepared))) in self.blocks.iter().zip(blocks).enumerate() {
-            let root = self
+            let (root, diff) = self
                 .db
-                .commit_prepared(&mut w, block.number(), changes, *prepared)
+                .commit_indexed(&mut w, block.number(), changes, *prepared, self.proofs.is_some())
                 .map_err(|error| format!("committing block {} {}: {error}", block.number(), block.hash))?;
+            diffs.extend(diff.map(|diff| (block, diff)));
             if root != block.header.state_root {
                 return Err(format!(
                     "committing block {} {} gave state root {root}, not {}",
@@ -471,6 +477,22 @@ impl PersistBatch {
         }
         w.set_chain_state(self.chain_state.0, self.chain_state.1).map_err(|error| error.to_string())?;
         Chain::put_forkchoice(&mut w, self.forkchoice)?;
+        // The proofs history goes first: a crash before the datadir commit leaves it ahead, and
+        // the next append or startup unwinds it to the datadir tip.
+        if let Some(proofs) = &self.proofs {
+            let diffs: Vec<BlockDiff<'_>> = diffs
+                .iter()
+                .map(|(block, (state, trie))| BlockDiff {
+                    number: block.number(),
+                    hash: block.hash,
+                    parent: block.header.parent_hash,
+                    state,
+                    trie,
+                })
+                .collect();
+            Fault::phase(self.last().0, "proofs-history");
+            proofs.append(self.disk, &diffs)?;
+        }
         w.commit().map_err(|error| error.to_string())?;
         Ok(true)
     }
@@ -530,6 +552,7 @@ impl Chain {
             cache_head: genesis.hash,
             exec_cache_enabled: true,
             recent_block_hashes: Mutex::new(Vec::new()),
+            proofs: None,
             genesis,
         };
         let genesis_number = chain.genesis.header.number;
@@ -1231,6 +1254,10 @@ impl Chain {
             Self::put_forkchoice(&mut w, Forkchoice { head: fork_block.hash, ..self.forkchoice })?;
             w.commit().map_err(|error| error.to_string())?;
             self.disk = (fork_number, fork_block.hash);
+            // After the datadir: a crash in between leaves the history ahead, which startup unwinds.
+            if let Some(proofs) = &self.proofs {
+                proofs.unwind(self.disk)?;
+            }
         } else {
             drop(w);
             let hash = self.db.datadir.header(tip).map_err(|error| error.to_string())?.ok_or("datadir tip has no header")?.1;
@@ -1260,6 +1287,7 @@ impl Chain {
         let chain_state = (number(&forkchoice.finalized), number(&forkchoice.safe));
         Some(PersistBatch {
             db: Arc::clone(&self.db),
+            proofs: self.proofs.clone(),
             epoch: Arc::clone(&self.epoch),
             started: self.epoch.load(Ordering::SeqCst),
             disk: self.disk,

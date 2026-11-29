@@ -25,6 +25,7 @@ base-tiger-evm.workspace = true
 base-tiger-store.workspace = true
 base-tiger-net.workspace = true
 base-tiger-trie.workspace = true
+base-tiger-proofs.workspace = true
 
 # base
 base-common-flz = { workspace = true, features = ["std"] }
@@ -66,6 +67,9 @@ base-tiger-p2p = { workspace = true, optional = true }
 # serialization
 serde = { workspace = true, features = ["std", "derive"] }
 serde_json = { workspace = true, features = ["std", "raw_value", "preserve_order"] }
+
+[dev-dependencies]
+rocksdb.workspace = true
 
 [features]
 # The differential fuzz harness's adapter (`tiger diff-adapter`, etc/tools/diff-fuzz/PROTOCOL.md)

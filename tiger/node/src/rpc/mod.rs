@@ -193,10 +193,19 @@ impl Node {
                 let value = state.storage(&address, &slot)?;
                 Ok(json!(B256::from(value)))
             }
+            // Served with the proofs history only, as base-reth registers it.
+            "debug_proofsSyncStatus" if self.chain.read().expect("chain lock").proofs.is_some() => {
+                let store = self.chain.read().expect("chain lock").proofs.clone().expect("checked above");
+                let window = store.window().map_err(RpcError::internal)?;
+                Ok(json!({ "earliest": window.map(|w| w.earliest.0), "latest": window.map(|w| w.latest.0) }))
+            }
             "eth_getProof" => {
                 let address: Address = param(p, 0)?;
                 // Keys echo back in the form given: a 32-byte hash or a number.
                 let keys: Vec<JsonStorageKey> = param(p, 1)?;
+                if let Some(store) = self.chain.read().expect("chain lock").proofs.clone() {
+                    return self.history_proof(&store, p.get(2), address, &keys);
+                }
                 // reth checks the window on the block's number before looking a numbered block up.
                 let target = match p.get(2).map(|tag| serde_json::from_value::<BlockId>(tag.clone())) {
                     Some(Ok(BlockId::Number(BlockNumberOrTag::Number(number)))) => number,
@@ -506,7 +515,7 @@ pub(super) mod test_utils {
         open(&dir, number, &json!({}))
     }
 
-    fn open(dir: &std::path::Path, number: u64, overrides: &Value) -> Node {
+    pub(crate) fn open(dir: &std::path::Path, number: u64, overrides: &Value) -> Node {
         let mut genesis = genesis();
         genesis["number"] = json!(format!("{number:#x}"));
         for (field, value) in overrides.as_object().expect("overrides are an object") {

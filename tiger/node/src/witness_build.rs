@@ -224,6 +224,7 @@ impl Node {
         let wait = if head.saturating_sub(block.number()) <= RPC_WITNESS_BUILDING { RPC_WITNESS_WAIT } else { Duration::ZERO };
         match self.witness_cache.as_ref().and_then(|cache| cache.get(&block.hash, wait)) {
             Some(witness) => Ok(ExecutionWitness::clone(&witness)),
+            None if self.chain.read().expect("chain lock").proofs.is_some() => self.historical_witness(block),
             None => Err(RpcError::internal(format!(
                 "the execution witness of block {} is not held: tiger keeps those of the last {} blocks it imported",
                 block.number(),

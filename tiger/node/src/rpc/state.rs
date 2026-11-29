@@ -148,6 +148,11 @@ impl RpcState<'_> {
                 });
             }
         };
+        Ok(Self::proof_value(address, keys, &proof))
+    }
+
+    /// The `eth_getProof` response of `proof`, for `address` and `keys` as requested.
+    pub(super) fn proof_value(address: Address, keys: &[JsonStorageKey], proof: &AccountProof) -> Value {
         let storage_proof: Vec<Value> = keys
             .iter()
             .zip(&proof.storage)
@@ -157,7 +162,7 @@ impl RpcState<'_> {
             })
             .collect();
         let account = proof.account;
-        Ok(json!({
+        json!({
             "address": address,
             "accountProof": proof.proof,
             "balance": account.map_or(U256::ZERO, |account| account.balance),
@@ -165,7 +170,7 @@ impl RpcState<'_> {
             "nonce": alloy_primitives::U64::from(account.map_or(0, |account| account.nonce)),
             "storageHash": proof.storage_root,
             "storageProof": storage_proof,
-        }))
+        })
     }
 
     /// Maps a call failure caused by a state read to the read's error.
@@ -330,5 +335,41 @@ impl Database for RpcDb<'_, '_> {
 
     fn get_block_hash(&mut self, number: &U256) -> Result<B256, StateReadError> {
         self.0.local.block_hash(number.saturating_to()).map_err(StateReadError)
+    }
+}
+
+/// base-reth's `MAX_PROOF_KEYS` for `eth_getProof` with the proofs history (go-ethereum's limit).
+const MAX_PROOF_KEYS: usize = 1024;
+
+impl Node {
+    /// `eth_getProof` with the proofs history on, as base-reth's `EthApiExt` answers it: a block
+    /// the history holds is proven from it, one above it (in memory, where base-reth's history
+    /// may lag too) from the node's state, and one below it fails.
+    pub(super) fn history_proof(
+        &self,
+        store: &base_tiger_proofs::ProofsStore,
+        tag: Option<&Value>,
+        address: Address,
+        keys: &[JsonStorageKey],
+    ) -> Result<Value, RpcError> {
+        if keys.len() > MAX_PROOF_KEYS {
+            return Err(RpcError::invalid_params(format!("too many storage keys: max {MAX_PROOF_KEYS}, got {}", keys.len())));
+        }
+        let block = self.state_block(tag)?;
+        let history = store.reader().map_err(RpcError::internal)?.ok_or_else(|| crate::no_state(block.number()))?;
+        let latest = history.window.latest;
+        let (canonical, history_canonical) = {
+            let chain = self.chain.read().expect("chain lock");
+            (chain.canonical_hash(block.number()) == Some(block.hash), chain.canonical_hash(latest.0) == Some(latest.1))
+        };
+        if block.number() > latest.0 || !canonical {
+            return self.proof(&block, address, keys);
+        }
+        if block.number() < history.window.earliest.0 || !history_canonical {
+            return Err(crate::no_state(block.number()));
+        }
+        let slots: Vec<B256> = keys.iter().map(|key| keccak256(key.as_b256())).collect();
+        let proof = history.proof(block.number(), keccak256(address), &slots).map_err(|error| RpcError::internal(error.to_string()))?;
+        Ok(RpcState::proof_value(address, keys, &proof))
     }
 }

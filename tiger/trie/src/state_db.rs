@@ -404,15 +404,25 @@ impl StateDb {
     /// The new state root after hashed `state`, writing the trie changes into `txn`.
     /// A partial state journals the node rows it replaces under block `journal`.
     fn write_trie(&self, txn: &mut Txn<Rw>, state: &HashedState, journal: Option<u64>) -> Result<B256, TrieError> {
+        Ok(self.write_trie_updates(txn, state, journal)?.0)
+    }
+
+    /// [`Self::write_trie`], returning the node changes it wrote (`None` for a partial state).
+    fn write_trie_updates(
+        &self,
+        txn: &mut Txn<Rw>,
+        state: &HashedState,
+        journal: Option<u64>,
+    ) -> Result<(B256, Option<TrieUpdates>), TrieError> {
         let db = &self.datadir.db;
         if let Some(root) = self.partial_root(txn)? {
             let tries = StateTries::apply(&DbNodes { txn, db }, root, state)?;
             tries.write(txn, db, journal)?;
-            return Ok(tries.root);
+            return Ok((tries.root, None));
         }
         let (root, updates) = TrieView::new(txn, db, state).state_root(true)?;
         StateWriter::write_trie_updates(txn, db, &updates)?;
-        Ok(root)
+        Ok((root, Some(updates)))
     }
 
     /// The last committed block, `None` before genesis.
@@ -523,6 +533,19 @@ impl StateDb {
         changes: &BlockChanges,
         prepared: Option<&PreparedRoot>,
     ) -> Result<B256, TrieError> {
+        Ok(self.commit_indexed(w, number, changes, prepared, false)?.0)
+    }
+
+    /// [`Self::commit_prepared`], also returning, with `keep`, the block's hashed state and the
+    /// trie node changes it wrote (a full state), for the proofs history.
+    pub fn commit_indexed(
+        &self,
+        w: &mut WriteTxn<'_>,
+        number: u64,
+        changes: &BlockChanges,
+        prepared: Option<&PreparedRoot>,
+        keep: bool,
+    ) -> Result<(B256, Option<(HashedState, TrieUpdates)>), TrieError> {
         let datadir = w.datadir;
         let db = &datadir.db;
         // The first block (genesis) may have any number; later blocks follow the tip.
@@ -597,16 +620,16 @@ impl StateDb {
             }
             _ => None,
         };
-        let root = match reusable {
+        let (root, trie) = match reusable {
             Some(PreparedTrie::Full(root, updates)) => {
                 StateWriter::write_trie_updates(txn, db, updates)?;
-                *root
+                (*root, keep.then(|| updates.clone()))
             }
             Some(PreparedTrie::Partial(tries)) => {
                 tries.write(txn, db, Some(number))?;
-                tries.root
+                (tries.root, None)
             }
-            None => self.write_trie(txn, &state, Some(number))?,
+            None => self.write_trie_updates(txn, &state, Some(number))?,
         };
         StateWriter::write_hashed_state(txn, db, &state)?;
         for (hash, code) in &changes.codes {
@@ -624,7 +647,7 @@ impl StateDb {
         for row in &storage_rows {
             w.add_history(RocksTable::StoragesHistory, [row.address.as_slice(), row.slot.as_slice()].concat(), number);
         }
-        Ok(root)
+        Ok((root, trie.filter(|_| keep).map(|trie| (state, trie))))
     }
 
     /// Writes hashed state changes as block `number` without changesets or history, for callers

@@ -242,6 +242,9 @@ through `tiger diff-adapter` and `tiger cl-diff-adapter`, built with
   `debug_traceTransaction` and `debug_traceCall` with every built-in tracer, `trace_block` and
   `trace_transaction`), matching base-reth's responses, and `debug_executionWitness` for recent
   blocks.
+- **Proofs history** (`--proofs-history`): `eth_getProof` and `debug_executionWitness` for past
+  blocks over a retention window, in base-reth's proofs-history format, so a node starts from
+  Base's "Archive + Proofs" snapshot as it is.
 - **Fault injection:** `TIGER_FAULT` crashes, tears writes, fails fsyncs or fills the disk at
   chosen writes, so the harnesses can test recovery.
 - **Experimental `tp2p`:** a compact p2p protocol that can replace both the EL and CL p2p
@@ -362,6 +365,7 @@ for malloc) made exec p90 slower in every round.
 | `net/` | `base-tiger-net` | Peer-to-peer networking and EL sync: discv5, RLPx, eth/69 (client and server), peers, header and body downloader. |
 | `p2p/` | `base-tiger-p2p` | Experimental tp2p protocol (feature `tp2p`, off by default): Noise XK transport, peer exchange, EL block and witness sync, and the CL gossip transport `base-consensus` can use. |
 | `cl/` | `base-tiger-cl` | The embedded consensus layer (`tiger node --cl`): base-consensus's engine driver, derivation actor and L1 watcher over the in-process EL, the L1 and beacon clients, the safe-head database, unsafe block gossip over libp2p (an in-tree subset: discv5 from `base-tiger-net` with the `opstack` ENR, noise, yamux, gossipsub v1.2 with base-consensus's scoring) and tp2p with its bridge, the node RPC, and (feature `diff-adapter`) the CL fuzz adapter. |
+| `proofs/` | `base-tiger-proofs` | The proofs history: trie nodes and hashed state over a retention window in base-reth's proofs-history RocksDB format, versioned cursors and proofs over it. |
 | `node/` | `base-tiger` | The `tiger` binary: node, Engine API, JSON-RPC, and (feature `diff-adapter`) the differential fuzz adapter. |
 
 ## Dependencies
@@ -397,7 +401,7 @@ Every direct dependency and why it is here. Anything not listed is pulled in by 
 | `c-kzg` (cl) | KZG commitments of L1 blobs, checked against their versioned hashes as base-consensus's beacon client does, with the Ethereum trusted setup it embeds (brings `blst`). About 50 ms per blob, computed on the prefetch threads during sync. |
 | `async-trait` (cl) | The derivation pipeline's provider traits are `async_trait`s; tiger implements them with synchronous bodies and polls the pipeline to completion without a runtime. |
 | `cc` (build) | Compiles the vendored libmdbx C sources. |
-| `rocksdb` | base-reth storage v2 keeps five tables (history indices, transaction hash numbers, block access lists) in RocksDB; tiger must read and write the same files. Features `lz4`, `zstd` (reth's column family compression), `bindgen-runtime`. |
+| `rocksdb` | base-reth storage v2 keeps five tables (history indices, transaction hash numbers, block access lists) in RocksDB; tiger must read and write the same files. base-reth's proofs history (`--proofs-history.db=rocksdb`) is RocksDB too. Features `lz4`, `zstd` (reth's column family compression), `bindgen-runtime`. |
 | `zstd` | base-reth's compact transaction and receipt encodings in static files are zstd-compressed with reth's dictionaries. |
 | `base-common-consensus` (store) | The Base transaction and receipt types the static-file codecs encode. |
 | `alloy-sol-types` | Solidity ABI encoding and decoding of the native precompile interfaces (`sol!`), and the node's decoding of revert reasons into RPC error messages as reth does. |

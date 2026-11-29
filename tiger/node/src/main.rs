@@ -17,6 +17,7 @@ const USAGE: &str = "usage:
              [--authrpc.addr <ip>] [--authrpc.port <port>] [--authrpc.jwtsecret <file>]
              [--http.api <modules>] [--rpc.eth-proof-window <blocks>] [--rollup.sequencer-http <url>]
              [--rpc.witness-blocks <blocks>]
+             [--proofs-history --proofs-history.storage-path <dir>] [--proofs-history.window <blocks>]
              [--stateless.upstream <http-url>] [--stateless.start <block|tag>]
              [--engine.persistence-threshold <blocks>] [--engine.memory-block-buffer-target <blocks>]
              [--engine.persistence-backpressure-threshold <blocks>]
@@ -47,6 +48,8 @@ struct NodeArgs {
     /// `--engine.persistence-threshold`, `--engine.memory-block-buffer-target` and
     /// `--engine.persistence-backpressure-threshold`.
     persistence: (u64, u64, Option<u64>),
+    /// `--proofs-history.storage-path` and `--proofs-history.window`, with `--proofs-history`.
+    proofs: Option<(PathBuf, u64)>,
     /// `--tp2p.*` (feature `tp2p`).
     #[cfg(feature = "tp2p")]
     tp2p: Tp2pFlags,
@@ -109,6 +112,7 @@ impl NodeArgs {
         let (mut http_addr, mut http_port) = (localhost, 8545u16);
         let (mut auth_addr, mut auth_port) = (localhost, 8551u16);
         let mut net = NetArgs { port: 30303, ..NetArgs::default() };
+        let (mut proofs, mut proofs_path, mut proofs_window) = (false, None, base_tiger::PROOFS_HISTORY_WINDOW);
         #[cfg(feature = "tp2p")]
         let mut tp2p = Tp2pFlags::default();
         let list = |text: String| -> Vec<String> {
@@ -155,6 +159,20 @@ impl NodeArgs {
                 "--engine.persistence-threshold" => persistence.0 = number(&flag, value()?)?,
                 "--engine.memory-block-buffer-target" => persistence.1 = number(&flag, value()?)?,
                 "--engine.persistence-backpressure-threshold" => persistence.2 = Some(number(&flag, value()?)?),
+                "--proofs-history" => proofs = true,
+                "--proofs-history.storage-path" => proofs_path = Some(PathBuf::from(value()?)),
+                "--proofs-history.window" => proofs_window = number(&flag, value()?)?,
+                "--proofs-history.db" => {
+                    let backend = value()?;
+                    if backend != "rocksdb" && backend != "v2" {
+                        return Err(format!("--proofs-history.db {backend}: tiger supports only rocksdb"));
+                    }
+                }
+                // base-reth's pruner period and state root re-checks; tiger prunes on its own period.
+                "--proofs-history.prune-interval" | "--proofs-history.verification-interval" => {
+                    let ignored = value()?;
+                    eprintln!("tiger: ignoring {flag} {ignored}");
+                }
                 "--stateless.upstream" => upstream = Some(base_tiger::Upstream::new(&value()?)?),
                 // A decimal number goes to the upstream as a hex quantity, as the RPC takes it.
                 "--stateless.start" => start = value().map(|block| block.parse::<u64>().map_or(block, |n| format!("{n:#x}")))?,
@@ -202,6 +220,12 @@ impl NodeArgs {
             index += 1;
         }
         let chain = chain.ok_or("--chain is required")?;
+        let proofs = match (proofs, proofs_path) {
+            (true, Some(path)) if upstream.is_none() => Some((path, proofs_window)),
+            (true, Some(_)) => return Err("--proofs-history needs a full datadir, not --stateless.upstream".into()),
+            (true, None) => return Err("--proofs-history requires --proofs-history.storage-path".into()),
+            (false, _) => None,
+        };
         let cl = if cl { Some(Self::cl_config(&chain, cl_args)?) } else { None };
         #[cfg(feature = "tp2p")]
         if tp2p.listen.is_none() && (tp2p.only || tp2p.serve_witness || !tp2p.bootnodes.is_empty()) {
@@ -217,6 +241,7 @@ impl NodeArgs {
             net,
             stateless: upstream.map(|upstream| (upstream, start)),
             persistence,
+            proofs,
             #[cfg(feature = "tp2p")]
             tp2p,
             cl,
@@ -264,7 +289,15 @@ impl NodeArgs {
         );
         let jwt_path = self.jwt_secret.unwrap_or_else(|| self.datadir.join("jwt.hex"));
         let jwt = JwtSecret::load_or_create(&jwt_path)?;
-        let mut node = Node::open(&self.datadir, genesis, self.stateless)?;
+        let mut node = Node::open(&self.datadir, genesis.clone(), self.stateless)?;
+        if let Some((path, _)) = &self.proofs
+            && !node.chain.get_mut().expect("chain lock").open_proofs(path)?
+        {
+            // The datadir was unwound to meet the proofs history: open it again.
+            drop(node);
+            node = Node::open(&self.datadir, genesis, None)?;
+            assert!(node.chain.get_mut().expect("chain lock").open_proofs(path)?, "the proofs history meets the unwound datadir");
+        }
         // Witnesses of recent blocks, built from what their import read, for
         // `debug_executionWitness` and tp2p peers.
         let witness_blocks = if self.rpc.serves("debug_executionWitness") { self.rpc.witness_blocks } else { 0 };
@@ -311,6 +344,9 @@ impl NodeArgs {
         }
         node.start_prewarm();
         node.start_persistence()?;
+        if let Some((_, window)) = self.proofs {
+            node.start_proofs_pruner(window)?;
+        }
         base_tiger::serve(Arc::clone(&node), self.auth, Some(jwt))?;
         base_tiger::serve(Arc::clone(&node), self.http, None)?;
         eprintln!("tiger: serving http on {} and the Engine API on {}", self.http, self.auth);

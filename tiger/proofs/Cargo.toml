@@ -1,0 +1,21 @@
+[package]
+name = "base-tiger-proofs"
+description = "The tiger client's proofs history: trie nodes and hashed state over a retention window, in base-reth's proofs-history RocksDB format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base-tiger-store.workspace = true
+base-tiger-trie.workspace = true
+
+alloy-trie = { workspace = true, features = ["std"] }
+alloy-primitives = { workspace = true, features = ["std"] }
+
+rocksdb.workspace = true

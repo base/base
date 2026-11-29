@@ -1233,11 +1233,13 @@ dependencies = [
  "base-tiger-evm",
  "base-tiger-net",
  "base-tiger-p2p",
+ "base-tiger-proofs",
  "base-tiger-store",
  "base-tiger-trie",
  "evm2",
  "evm2-inspectors",
  "ring",
+ "rocksdb",
  "rustls",
  "secp256k1 0.31.1",
  "serde",
@@ -1331,6 +1333,17 @@ dependencies = [
  "base-common-base-tx",
  "base-common-genesis",
  "k256 0.13.4",
+]
+
+[[package]]
+name = "base-tiger-proofs"
+version = "0.0.0"
+dependencies = [
+ "alloy-primitives",
+ "alloy-trie",
+ "base-tiger-store",
+ "base-tiger-trie",
+ "rocksdb",
 ]
 
 [[package]]

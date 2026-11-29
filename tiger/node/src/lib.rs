@@ -44,6 +44,9 @@ pub use engine::{EngineState, Imported, Proofs, Version as EngineVersion};
 mod prewarm;
 pub use prewarm::Prewarm;
 
+mod proofs;
+pub use proofs::{PROOFS_HISTORY_WINDOW, no_state};
+
 mod persist;
 pub use persist::Persistence;
 
