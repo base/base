@@ -106,6 +106,10 @@ impl BaseEvmTypes {
         if tx.gas_limit < intrinsic || tx.gas_limit < floor {
             return Ok(Self::failed_deposit(tx));
         }
+        // A deposit past those checks has base-reth load its sender with its code (a delegated
+        // sender's designator), a read of the block for its execution witness though a deposit
+        // never runs it. A failed deposit loads the sender without code.
+        host.state_mut().account(&tx.from, false).map_err(HandlerError::Fatal)?.load_code().map_err(HandlerError::Fatal)?;
         // base-reth parity (known base-reth bug #4, from revm): a create deposit whose sender is
         // at nonce u64::MAX cannot bump the nonce, and revm's create frame then returns success
         // with all its gas left and no account created. The deposit succeeds, uses only its
@@ -199,9 +203,6 @@ impl BaseEvmTypes {
     /// bumps automatically for nested creates).
     pub fn prepare_deposit_sender(host: &mut Evm<'_, Self>, tx: &TxDeposit) -> HandlerResult<u64> {
         let mut account = host.state_mut().account(&tx.from, false).map_err(HandlerError::Fatal)?;
-        // base-reth loads the sender with its code (a delegated sender's designator), so the read
-        // belongs in the block's execution witness even though a deposit never runs it.
-        account.load_code().map_err(HandlerError::Fatal)?;
         account.add_balance(U256::from(tx.mint));
         let nonce = account.nonce();
         account.bump_nonce();

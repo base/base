@@ -378,11 +378,16 @@ pub fn build_witness_with(
     let mut preimages = Vec::new();
     // Code hashes at the parent, of the accounts the block changed.
     let mut code_before: HashMap<Address, Option<B256>> = HashMap::new();
+    // Code hashes of the accounts read, at the parent.
+    let mut parent_codes: BTreeSet<B256> = BTreeSet::new();
     for (address, slots) in &keys {
         let slots: Vec<U256> = slots.iter().copied().collect();
         let proof = state.proof(*address, &slots)?;
         if after.contains_key(address) {
             code_before.insert(*address, proof.account.map(|account| account.bytecode_hash.unwrap_or(KECCAK256_EMPTY)));
+        }
+        if let Some(hash) = proof.account.as_ref().and_then(|account| account.bytecode_hash) {
+            parent_codes.insert(hash);
         }
         // As base-reth: each account that exists after the block, then the slots read or written
         // of it (a new contract's writes load nothing, but base-reth's cache holds them).
@@ -478,6 +483,15 @@ pub fn build_witness_with(
             codes.push(state.code(hash)?);
         }
     }
+    // A code the block set on some account is cached by evm2 from then on, so a later load of
+    // another account holding the same code (a designator re-set to a common target) reads
+    // nothing, where base-reth reads that account's code from the database: include the code of
+    // every account read whose parent code the block also set.
+    for (hash, _) in block.changes.iter().flat_map(|changes| &changes.codes) {
+        if parent_codes.contains(hash) && !reads.codes.contains(hash) {
+            codes.push(state.code(hash)?);
+        }
+    }
     // As base-reth's legacy witness (its bundle's new contracts): the code an account ends the
     // block with when that differs from the code it started with, the empty code too (a new
     // account, a cleared delegation). Code set and replaced within the block is not included.
@@ -486,7 +500,7 @@ pub fn build_witness_with(
         let Some(account) = account else { continue };
         let hash = account.code_hash;
         let changed = code_before.get(address).copied().flatten() != Some(hash);
-        if changed && !reads.codes.contains(&hash) && ended.insert(hash) {
+        if changed && !reads.codes.contains(&hash) && !parent_codes.contains(&hash) && ended.insert(hash) {
             if hash == KECCAK256_EMPTY {
                 codes.push(Bytes::new());
             } else if let Some((_, code)) = block.changes.iter().flat_map(|changes| &changes.codes).find(|(code_hash, _)| *code_hash == hash) {
@@ -789,6 +803,27 @@ mod tests {
         assert!(witness.state.contains(&sibling), "slot 0x0e's leaf");
         assert!(witness.codes.contains(&DESIGNATOR.parse::<Bytes>().unwrap()), "the sender's designator");
         verify(&node, &block, witness, &transactions).expect("the witness verifies");
+
+        // A deposit that fails before execution (a system transaction, rejected since Regolith)
+        // loads its sender without code, as base-reth's failed-deposit path does.
+        let system = TxDeposit {
+            source_hash: B256::with_last_byte(2),
+            from: Address::with_last_byte(0x10),
+            to: TxKind::Call(reader),
+            mint: 0,
+            value: U256::ZERO,
+            gas_limit: 200_000,
+            is_system_transaction: true,
+            input: Bytes::new(),
+        };
+        let transactions = [BaseTxEnvelope::Deposit(alloy_consensus::Sealed::new(system)).encoded_2718().into()];
+        let (block, reads) = block_with_reads(&node, &transactions);
+        let witness = {
+            let chain = node.chain.read().unwrap();
+            build_witness(&chain, &block, &reads).unwrap()
+        };
+        assert!(!witness.codes.contains(&DESIGNATOR.parse::<Bytes>().unwrap()), "no designator for a failed deposit");
+        verify(&node, &block, witness, &transactions).expect("the failed deposit's witness verifies");
     }
 
     /// A contract the block creates: its code and the slots its constructor writes (which load
