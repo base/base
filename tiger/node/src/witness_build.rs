@@ -324,25 +324,25 @@ pub fn build_witness_with(
     }
     // Accounts after the block, for the key preimages (`None` deleted).
     let mut after: HashMap<Address, bool> = HashMap::new();
-    // Deleted keys: the block's in-memory changes (absent for a block read back from disk, whose
-    // witness then may lack collapse siblings).
+    // Keys base-reth removes from the trie before its upserts: every account read or changed that
+    // is absent or empty after the block, and every slot of a kept account that is zero after it
+    // (read as zero or cleared), whether or not the key existed at the parent. The block's
+    // in-memory changes give the values after it (absent for a block read back from disk, whose
+    // witness then may lack collapse siblings of cleared keys).
     let mut deleted_accounts = Vec::new();
     let mut deleted_slots: BTreeMap<Address, Vec<U256>> = BTreeMap::new();
+    let mut slots_after: HashMap<(Address, U256), U256> = HashMap::new();
     // Keys the block set to a value (accounts it keeps, slots it sets nonzero), for inserts.
     let mut written_slots: BTreeMap<Address, Vec<U256>> = BTreeMap::new();
     if let Some(changes) = &block.changes {
         for (address, account) in &changes.accounts {
             keys.entry(*address).or_default();
             after.insert(*address, account.is_some());
-            if account.is_none() {
-                deleted_accounts.push(*address);
-            }
         }
         for (address, slot, value) in &changes.storage {
             keys.entry(*address).or_default().insert(*slot);
-            if value.is_zero() {
-                deleted_slots.entry(*address).or_default().push(*slot);
-            } else {
+            slots_after.insert((*address, *slot), *value);
+            if !value.is_zero() {
                 written_slots.entry(*address).or_default().push(*slot);
             }
         }
@@ -352,15 +352,33 @@ pub fn build_witness_with(
     let mut account_proofs: BTreeMap<Address, Vec<Bytes>> = BTreeMap::new();
     let mut storage_proofs: BTreeMap<(Address, U256), Vec<Bytes>> = BTreeMap::new();
     let mut preimages = Vec::new();
+    // Code hashes at the parent, of the accounts the block changed.
+    let mut code_before: HashMap<Address, Option<B256>> = HashMap::new();
     for (address, slots) in &keys {
         let slots: Vec<U256> = slots.iter().copied().collect();
         let proof = state.proof(*address, &slots)?;
+        if after.contains_key(address) {
+            code_before.insert(*address, proof.account.map(|account| account.bytecode_hash.unwrap_or(KECCAK256_EMPTY)));
+        }
         // As base-reth: each account that exists after the block, then the slots read or written
         // of it (a new contract's writes load nothing, but base-reth's cache holds them).
         if after.get(address).copied().unwrap_or(proof.account.is_some()) {
             preimages.push(Bytes::copy_from_slice(address.as_slice()));
             for slot in &slots {
                 preimages.push(Bytes::copy_from_slice(B256::from(*slot).as_slice()));
+            }
+        }
+        let kept = after.get(address).copied().unwrap_or(proof.account.is_some());
+        let empty_at_parent = proof.account.as_ref().is_none_or(|account| {
+            account.nonce == 0 && account.balance.is_zero() && account.bytecode_hash.is_none()
+        }) && proof.storage_root == alloy_trie::EMPTY_ROOT_HASH;
+        if !kept || (!after.contains_key(address) && empty_at_parent) {
+            deleted_accounts.push(*address);
+        } else {
+            for (slot, storage) in slots.iter().zip(&proof.storage) {
+                if slots_after.get(&(*address, *slot)).copied().unwrap_or(storage.value).is_zero() {
+                    deleted_slots.entry(*address).or_default().push(*slot);
+                }
             }
         }
         nodes.extend(&proof.proof);
@@ -436,10 +454,20 @@ pub fn build_witness_with(
             codes.push(state.code(hash)?);
         }
     }
-    // As base-reth's legacy witness: the code of every contract the block created, too.
-    for (hash, code) in block.changes.iter().flat_map(|changes| &changes.codes) {
-        if !reads.codes.contains(hash) && *hash != KECCAK256_EMPTY {
-            codes.push(code.clone());
+    // As base-reth's legacy witness (its bundle's new contracts): the code an account ends the
+    // block with when that differs from the code it started with, the empty code too (a new
+    // account, a cleared delegation). Code set and replaced within the block is not included.
+    let mut ended: BTreeSet<B256> = BTreeSet::new();
+    for (address, account) in block.changes.iter().flat_map(|changes| &changes.accounts) {
+        let Some(account) = account else { continue };
+        let hash = account.code_hash;
+        let changed = code_before.get(address).copied().flatten() != Some(hash);
+        if changed && !reads.codes.contains(&hash) && ended.insert(hash) {
+            if hash == KECCAK256_EMPTY {
+                codes.push(Bytes::new());
+            } else if let Some((_, code)) = block.changes.iter().flat_map(|changes| &changes.codes).find(|(code_hash, _)| *code_hash == hash) {
+                codes.push(code.clone());
+            }
         }
     }
 
@@ -527,22 +555,38 @@ fn split_extensions(targets: &[(Nibbles, &[Bytes])]) -> Vec<Nibbles> {
 }
 
 /// The paths of the children that deleting `targets` may collapse a branch into. Each target is
-/// a hashed key's path with its parent-state proof (root first). For every branch on those paths,
-/// if at most one of its children is left once the children the targets pass through are
-/// discounted, every other child's path is returned: the post-state root merges the branch into
-/// that child, so the witness needs the child's node.
+/// a hashed key's path with its parent-state proof (root first). A target removes the leaf its
+/// path ends at, whatever that leaf's key, as base-reth's sparse trie reveals for a removal (a
+/// path ending at an empty child removes nothing). For every branch that loses children so, if
+/// at most one child is left, every other child's path is returned: the post-state root merges
+/// the branch into that child, so the witness needs the child's node.
 fn collapse_siblings(targets: &[(Nibbles, &[Bytes])]) -> Vec<Nibbles> {
-    // Branch path -> (children present, children a target passes through).
+    // Branch path -> (children present, children whose leaf a target removes).
     let mut branches: BTreeMap<Vec<u8>, (u16, u16)> = BTreeMap::new();
     for (target, proof) in targets {
         let mut depth = 0;
+        // The last branch passed (its path and mask) and the child the target took from it.
+        let mut last: Option<(usize, u16)> = None;
         for rlp in *proof {
             let Ok(node) = TrieNode::decode(&mut &rlp[..]) else { break };
             match node {
+                TrieNode::Leaf(_) => {
+                    if let Some((at, mask)) = last.take() {
+                        let entry = branches.entry(target.slice(..at).to_vec()).or_insert((mask, 0));
+                        entry.1 |= 1 << target.get_unchecked(at);
+                    }
+                    break;
+                }
                 TrieNode::Branch(branch) if depth < target.len() => {
-                    let entry = branches.entry(target.slice(..depth).to_vec()).or_insert((branch.state_mask.get(), 0));
-                    entry.1 |= 1 << target.get_unchecked(depth);
+                    last = Some((depth, branch.state_mask.get()));
                     depth += 1;
+                    // An embedded child (no node of its own follows) is a short leaf.
+                    if branch.state_mask.is_bit_set(target.get_unchecked(depth - 1))
+                        && rlp == proof.last().expect("the proof holds this node")
+                    {
+                        let entry = branches.entry(target.slice(..depth - 1).to_vec()).or_insert((branch.state_mask.get(), 0));
+                        entry.1 |= 1 << target.get_unchecked(depth - 1);
+                    }
                 }
                 TrieNode::Extension(extension) if target.slice(depth..).starts_with(&extension.key) => {
                     depth += extension.key.len();
@@ -686,6 +730,41 @@ mod tests {
         };
         let error = verify(&node, &block, bare_witness, &transactions).expect_err("siblings are needed");
         assert!(error.contains("incomplete"), "{error}");
+    }
+
+    /// A slot read as zero is a removal for base-reth's witness, which reveals the sibling of the
+    /// leaf the slot's path ends at as if that leaf went: slot 0x18 (hashed b13…) ends at slot 1's
+    /// leaf (b10…) in a branch whose other child is slot 0x0e's leaf (bb7…), which no read loads.
+    /// The deposit's sender is delegated: base-reth loads a sender with its code, so the
+    /// designator is in the witness although the deposit never runs it.
+    #[test]
+    fn built_witness_reveals_the_sibling_of_the_leaf_a_zero_read_ends_at() {
+        const DESIGNATOR: &str = "0xef010000000000000000000000000000000000000000c1";
+        let reader: Address = "0x00000000000000000000000000000000000000c1".parse().unwrap();
+        let node = node_with(
+            0,
+            json!({ "extraData": "0x0100000032000000060000000000000000", "alloc": {
+                // SLOAD(0x18), POP, STOP.
+                "0x00000000000000000000000000000000000000c1": { "balance": "0x0", "code": "0x6018545000", "storage": {
+                    "0x0000000000000000000000000000000000000000000000000000000000000001": "0x01",
+                    "0x0000000000000000000000000000000000000000000000000000000000000002": "0x02",
+                    "0x000000000000000000000000000000000000000000000000000000000000000e": "0x0e"
+                } },
+                "0x0000000000000000000000000000000000000010": { "balance": "0x0", "code": DESIGNATOR }
+            } }),
+        );
+        let transactions = [call(reader, 1)];
+        let (block, reads) = block_with_reads(&node, &transactions);
+        assert!(reads.storage[&reader].contains(&U256::from(0x18)));
+        let (witness, sibling) = {
+            let chain = node.chain.read().unwrap();
+            let parent = chain.block(&block.header.parent_hash).unwrap();
+            let proof = chain.state_after(&parent).unwrap().proof(reader, &[U256::from(0x0e)]).unwrap();
+            (build_witness(&chain, &block, &reads).unwrap(), proof.storage[0].proof.last().unwrap().clone())
+        };
+        assert!(witness.state.contains(&sibling), "slot 0x0e's leaf");
+        assert!(witness.codes.contains(&DESIGNATOR.parse::<Bytes>().unwrap()), "the sender's designator");
+        verify(&node, &block, witness, &transactions).expect("the witness verifies");
     }
 
     /// A contract the block creates: its code and the slots its constructor writes (which load

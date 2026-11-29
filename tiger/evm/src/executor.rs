@@ -148,6 +148,11 @@ impl<'a> BaseBlockExecutor<'a> {
 
         // EIP-2935 block-hashes call (Prague onwards), skipped at genesis.
         self.evm.ext_mut().tx_origin = SYSTEM_ADDRESS;
+        // base-reth's system calls load their caller, so the system address (absent) is a read
+        // of the block: its proof is in the execution witness and its root computation.
+        if (spec as u8) >= (SpecId::CANCUN as u8) && !is_genesis {
+            self.evm.state_mut().account_info_untracked(&SYSTEM_ADDRESS).map_err(HandlerError::Fatal)?;
+        }
         if (spec as u8) >= (SpecId::PRAGUE as u8) && !is_genesis {
             let data = Bytes::copy_from_slice(self.ctx.parent_hash.as_slice());
             let executed = self.evm.system_call(SystemTx::new(HISTORY_STORAGE_ADDRESS, data))?;

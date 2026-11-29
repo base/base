@@ -199,6 +199,9 @@ impl BaseEvmTypes {
     /// bumps automatically for nested creates).
     pub fn prepare_deposit_sender(host: &mut Evm<'_, Self>, tx: &TxDeposit) -> HandlerResult<u64> {
         let mut account = host.state_mut().account(&tx.from, false).map_err(HandlerError::Fatal)?;
+        // base-reth loads the sender with its code (a delegated sender's designator), so the read
+        // belongs in the block's execution witness even though a deposit never runs it.
+        account.load_code().map_err(HandlerError::Fatal)?;
         account.add_balance(U256::from(tx.mint));
         let nonce = account.nonce();
         account.bump_nonce();
