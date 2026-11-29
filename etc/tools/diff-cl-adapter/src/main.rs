@@ -82,7 +82,7 @@ struct Observed {
     events: AtomicU64,
     busy: AtomicI64,
     drops: Mutex<Vec<Value>>,
-    /// Errors and other warnings, reported for triage but not compared.
+    /// Errors, warnings and the actors' info logs, reported for triage but not compared.
     errors: Mutex<Vec<Value>>,
 }
 
@@ -92,6 +92,8 @@ struct ObserveLayer(Arc<Observed>);
 struct Fields {
     message: String,
     reason: Option<String>,
+    /// Other fields as `name=value`, cut short.
+    rest: String,
 }
 
 impl tracing::field::Visit for Fields {
@@ -99,6 +101,9 @@ impl tracing::field::Visit for Fields {
         match field.name() {
             "message" => self.message = format!("{value:?}"),
             "reason" => self.reason = Some(format!("{value:?}")),
+            name if self.rest.len() < 300 => {
+                self.rest.push_str(&format!("{name}={value:?} "));
+            }
             _ => {}
         }
     }
@@ -119,12 +124,19 @@ impl<S: Subscriber> Layer<S> for ObserveLayer {
             return;
         }
         self.0.events.fetch_add(1, Ordering::Relaxed);
-        if *meta.level() <= Level::WARN && !DROP_TARGETS.contains(&meta.target()) {
+        let actor_info =
+            *meta.level() <= Level::INFO && matches!(meta.target(), "engine" | "derivation");
+        if (actor_info || *meta.level() <= Level::WARN) && !DROP_TARGETS.contains(&meta.target()) {
             let mut fields = Fields::default();
             event.record(&mut fields);
             let mut errors = self.0.errors.lock().expect("errors");
-            if errors.len() < 50 {
-                errors.push(json!({"target": meta.target(), "message": fields.message}));
+            if errors.len() < 40 {
+                errors.push(json!({
+                    "level": meta.level().as_str(),
+                    "target": meta.target(),
+                    "message": fields.message,
+                    "fields": fields.rest,
+                }));
             }
         }
         if *meta.level() == Level::WARN && DROP_TARGETS.contains(&meta.target()) {
