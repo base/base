@@ -236,6 +236,22 @@ impl Node {
         }
     }
 
+    /// Makes downloaded block `hash` canonical when it extends the canonical tip, as base-reth's
+    /// backfill commits what it downloads toward its target: the next block then validates on
+    /// the head's own state (execution cache, prepared root) instead of on a growing chain of
+    /// side-branch overlays, whatever forkchoice head the consensus node last named (a block
+    /// below, which leaves the head behind, or one far ahead). Anything else (a reorg below the
+    /// head) waits for [`Self::advance_canonical`]'s forkchoice walk.
+    fn commit_downloaded(&self, hash: B256) -> Result<(), String> {
+        let mut chain = self.chain.write().expect("chain lock");
+        let extends = chain.block(&hash).is_some_and(|block| block.header.parent_hash == chain.head().hash);
+        if extends {
+            return chain.set_canonical(hash);
+        }
+        drop(chain);
+        self.advance_canonical(hash)
+    }
+
     /// Imports one block whose parent is stored, waiting (without holding the Engine API lock)
     /// for its execution witness when it needs one. Returns 1 when it was imported now.
     fn import_one(
@@ -300,7 +316,7 @@ impl Node {
         let mut imported = 0;
         for (header, body) in headers.iter().zip(bodies) {
             imported += self.import_one(header.header.clone(), header.hash, &body.transactions)?;
-            self.advance_canonical(header.hash)?;
+            self.commit_downloaded(header.hash)?;
             self.persistence_backpressure();
         }
         Ok(imported)
