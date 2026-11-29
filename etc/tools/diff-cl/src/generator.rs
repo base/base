@@ -314,6 +314,10 @@ pub struct Generator {
     notes: Vec<String>,
     /// The sequencer hit an error it cannot build past (an undecodable deposit).
     halted: bool,
+    /// Batcher chaos has likely made the derived chain leave the sequencer's. A real sequencer
+    /// then follows the derived chain; this one keeps its own, so its unsafe payloads would make
+    /// every CL reset and re-derive on each one. Gossip ahead becomes rare after that.
+    diverged: bool,
     clean: bool,
 }
 
@@ -538,6 +542,7 @@ impl Generator {
             kzg_cache: HashMap::new(),
             notes: vec![],
             halted: false,
+            diverged: false,
             clean: false,
         }
     }
@@ -713,6 +718,7 @@ impl Generator {
                 let mut single = self.single_batch(s);
                 if self.rng.random_bool(self.chaos.skip_batch * scale) {
                     self.notes.push(format!("skipped batch for L2 #{}", s.info.block_info.number));
+                    self.diverged = true;
                     continue;
                 }
                 if self.rng.random_bool(self.chaos.bad_batch * scale) {
@@ -727,6 +733,7 @@ impl Generator {
                         _ => single.transactions.push(Bytes::new()),
                     }
                     self.notes.push(format!("bad batch for L2 #{}", s.info.block_info.number));
+                    self.diverged = true;
                 }
                 let dup = self.rng.random_bool(self.chaos.dup_batch * scale);
                 batches.push(Batch::Single(single.clone()));
@@ -765,6 +772,7 @@ impl Generator {
         for frame in frames {
             if self.rng.random_bool(self.chaos.drop_frame) {
                 self.notes.push("dropped frame".into());
+                self.diverged = true;
                 continue;
             }
             let delay = if self.rng.random_bool(self.chaos.delay_frame) {
@@ -995,6 +1003,7 @@ impl Generator {
                 }
                 let signer = if self.rng.random_bool(self.chaos.wrong_signer) {
                     self.notes.push("wrong batcher signer".into());
+                    self.diverged = true;
                     key(424242)
                 } else {
                     self.batcher.clone()
@@ -1180,9 +1189,9 @@ impl Generator {
                     block.number() - self.rng.random_range(1..=(block.number() - finalized).min(6));
                 self.steps.push(Step::L1Finalized { hash: self.main[finalized as usize].hash });
             }
-            if self.rng.random_bool(self.chaos.unsafe_ahead)
-                && (unsafe_sent as usize) < self.l2.len() - 1
-            {
+            let unsafe_ahead =
+                if self.diverged { self.chaos.unsafe_ahead * 0.1 } else { self.chaos.unsafe_ahead };
+            if self.rng.random_bool(unsafe_ahead) && (unsafe_sent as usize) < self.l2.len() - 1 {
                 let to = self.rng.random_range(unsafe_sent as usize + 1..self.l2.len());
                 for i in unsafe_sent as usize + 1..=to {
                     let block = Arc::clone(&self.l2[i].block);
