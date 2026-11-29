@@ -131,9 +131,12 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
             upfront_fee.saturating_add(l1_fee).saturating_add(operator_fee),
         )?;
         // revm bumps a create's nonce only once its frame finds the value affordable
-        // (`make_create_frame`), where evm2 has bumped it already. Only a fee-free call
-        // (`eth_call`, `debug_traceCall`) reaches a create it cannot fund: its nonce stays.
-        if envelope.kind().is_create() {
+        // (`make_create_frame`), where evm2 has bumped it already, so a fee-free call (`eth_call`,
+        // `debug_traceCall`; revm returns the balance untouched) creating with more value than its
+        // sender holds leaves the nonce. Block import never gets here: deposits run
+        // `handle_deposit`, not these hooks, and with fees charged `ensure_can_pay_fees` leaves
+        // the caller at least `value` after the charge.
+        if !host.feature(EvmFeatures::FEE_CHARGE) && envelope.kind().is_create() {
             let mut account = host.state_mut().account(&caller, false).map_err(HandlerError::Fatal)?;
             if account.balance() < envelope.value() {
                 let nonce = account.nonce();
