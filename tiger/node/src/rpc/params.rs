@@ -209,6 +209,9 @@ impl crate::Node {
                 block_number "block_number" "blockNumber": opt BlockId,
                 state_overrides "state_overrides" "stateOverrides": opt StateOverride,
                 block_overrides "block_overrides" "blockOverrides": opt Box<BlockOverrides>),
+            "eth_simulateV1" => signature!(raw;
+                opts "opts" "opts": req alloy_rpc_types_eth::simulate::SimulatePayload<BaseTransactionRequest>,
+                block_number "block_number" "blockNumber": opt BlockId),
             "eth_createAccessList" => signature!(raw;
                 request "request" "request": req BaseTransactionRequest,
                 block_number "block_number" "blockNumber": opt BlockId,

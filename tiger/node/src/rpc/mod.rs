@@ -108,6 +108,7 @@ mod params;
 mod receipts;
 mod sequencer;
 mod shared;
+mod simulate;
 mod state;
 mod trace;
 
@@ -144,7 +145,7 @@ impl Node {
     }
 
     fn rpc_once(&self, method: &str, p: &Value) -> Result<Value, RpcError> {
-        if let Some(result) = self.rpc_blocks(method, p).or_else(|| self.rpc_call(method, p)).or_else(|| self.rpc_filters(method, p)).or_else(|| self.rpc_fees(method, p)).or_else(|| self.rpc_sequencer(method, p)).or_else(|| self.rpc_config_method(method)).or_else(|| self.rpc_trace(method, p)) {
+        if let Some(result) = self.rpc_blocks(method, p).or_else(|| self.rpc_call(method, p)).or_else(|| self.rpc_filters(method, p)).or_else(|| self.rpc_fees(method, p)).or_else(|| self.rpc_sequencer(method, p)).or_else(|| self.rpc_config_method(method)).or_else(|| self.rpc_trace(method, p)).or_else(|| self.rpc_simulate(method, p)) {
             return result;
         }
         match method {
