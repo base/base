@@ -205,6 +205,10 @@ impl Node {
             }
             (Some(error), _) => error.to_string(),
             (None, Some(_)) => "Revert".to_owned(),
+            // Before Everest the registry has no 0x79 handler; the reference rejects it by name.
+            (None, None) if error == HandlerError::UnsupportedTransactionType(TxBaseConstants::BASE_TX_TYPE) => {
+                TxBaseError::NotActive.to_string()
+            }
             (None, None) => return Self::handler_error(error),
         };
         RpcError::new(-32003, format!("Base transaction rejected: {reason}"))

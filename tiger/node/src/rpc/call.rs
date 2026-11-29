@@ -408,17 +408,27 @@ impl Node {
         state_block: u64,
     ) {
         if let Some(number) = overrides.number {
-            let number = number.saturating_to::<u64>();
-            let head = chain.head().number();
-            for at in number.saturating_sub(BLOCK_HASH_WINDOW)..number {
-                let persisted = at.saturating_add(RETH_MAX_UNPERSISTED_BLOCKS) <= head;
-                let hash = if at <= state_block || persisted { chain.canonical_hash(at).unwrap_or_default() } else { B256::ZERO };
+            for (at, hash) in Self::moved_block_hashes(chain, number.saturating_to(), state_block) {
                 evm.overlay_db_mut().insert_block_hash(&U256::from(at), &hash);
             }
         }
         for (number, hash) in overrides.block_hash.iter().flatten() {
             evm.overlay_db_mut().insert_block_hash(&U256::from(*number), hash);
         }
+    }
+
+    /// The `BLOCKHASH` window of a block numbered `number` over the state after `state_block`,
+    /// as [`Self::apply_block_hash_overrides`] explains: canonical hashes up to `state_block` and
+    /// for blocks taken as persisted, zero for the rest.
+    pub(super) fn moved_block_hashes(chain: &Chain, number: u64, state_block: u64) -> Vec<(u64, B256)> {
+        let head = chain.head().number();
+        (number.saturating_sub(BLOCK_HASH_WINDOW)..number)
+            .map(|at| {
+                let persisted = at.saturating_add(RETH_MAX_UNPERSISTED_BLOCKS) <= head;
+                let hash = if at <= state_block || persisted { chain.canonical_hash(at).unwrap_or_default() } else { B256::ZERO };
+                (at, hash)
+            })
+            .collect()
     }
 
     /// Writes a forecast `pending` block's `BaseTime` transition into the EVM's overlay, as

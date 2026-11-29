@@ -1671,17 +1671,30 @@ impl Node {
         while std::time::Instant::now() < deadline {
             // The state opens after the chain lock is released, as `eth_getProof`'s does: a
             // replay can take long, and holding the lock would hold up block imports.
-            let parts = {
+            // A block (such as a raw one) not numbered after its parent moves the `BLOCKHASH`
+            // window off the parent's ancestry: reth answers it by number, zero for unknown ones.
+            let (parts, moved) = {
                 let chain = self.chain.read().expect("chain lock");
                 Self::check_state_held(&chain, &parent)?;
-                chain.state_parts(&parent).map_err(|error| Self::state_error(&chain, &parent, error))?
+                let parts = chain.state_parts(&parent).map_err(|error| Self::state_error(&chain, &parent, error))?;
+                let moved = if block.number() == parent.number() + 1 {
+                    Vec::new()
+                } else {
+                    Self::moved_block_hashes(&chain, block.number(), parent.number())
+                };
+                (parts, moved)
             };
             let Some(local) = parts.open().map_err(RpcError::internal)? else { continue };
             let state = self.rpc_state_of(local, &parent);
             let trace = trace.take().expect("the replay runs once");
             let replayed = BaseBlockExecutor::for_block(&self.spec, &env, Db::new(RpcDb(&state)))
                 .map_err(Self::handler_error)
-                .and_then(|mut executor| trace(&mut executor, &transactions, &parent));
+                .and_then(|mut executor| {
+                    for (at, hash) in &moved {
+                        executor.evm_mut().overlay_db_mut().insert_block_hash(&U256::from(*at), hash);
+                    }
+                    trace(&mut executor, &transactions, &parent)
+                });
             return replayed.map_err(|error| state.read_error(error));
         }
         Err(RpcError::internal("the datadir kept changing under the trace".into()))
@@ -2409,6 +2422,14 @@ fa5000";
         assert_eq!(want, (u128::from(funds) + 100_000 * 10).to_string());
         let have: u64 = have.parse().unwrap();
         assert!(have < funds && have > funds - 10_000, "the L1 fee comes off the balance: {message}");
+        // A raw block numbered 3 over block 0: its `BLOCKHASH(1)` is outside block 0's ancestry,
+        // and block 1 is still in base-reth's memory, so it reads zero instead of failing.
+        let hasher = deposit("0x00000000000000000000000000000000000000c3", 2, 0, Bytes::new());
+        block.body.transactions[2] = <BaseTxEnvelope as alloy_eips::Decodable2718>::decode_2718(&mut hasher.as_ref()).unwrap();
+        block.header.number = 3;
+        let raw = Bytes::from(alloy_rlp::encode(&block));
+        let traces = call(&node, "debug_traceBlock", json!([raw, { "tracer": "callTracer" }]));
+        assert_eq!(traces["result"][2]["result"]["output"], json!(format!("0x{:064x}", 0)), "{traces}");
         assert_eq!(
             error("debug_traceBlock", json!(["0x01"])),
             json!({ "code": -32603, "message": "failed to decode raw block unexpected string" })
