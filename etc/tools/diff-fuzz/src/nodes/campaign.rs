@@ -976,8 +976,10 @@ impl RpcCampaign {
     pub const RECHECK_TRIES: u32 = 32;
     /// Shape suffix of a case asked again after persistence, which is compared as it stands.
     pub const AFTER_PERSISTENCE: &str = ":after-persistence";
-    /// When several state-override accounts set both `state` and `stateDiff`, base/base names a
-    /// random one of them: it checks them in the order of a randomly seeded map.
+    /// When several state-override accounts of one call or simulated block are invalid in the
+    /// same way (both `state` and `stateDiff`, or a `movePrecompileToAddress` source that is not
+    /// a precompile), base/base names a random one of them: it checks them in the order of a
+    /// randomly seeded map.
     pub const KNOWN_BASE_OVERRIDE_ORDER: &str = "base: names a random invalid override account";
     /// A state override giving a precompile address code (a fixed precompile or a Base native
     /// one): base/base (revm) and tiger (evm2) disagree on whether the precompile or the code
@@ -1439,8 +1441,8 @@ impl RpcCampaign {
     }
 
     /// [`Self::KNOWN_BASE_OVERRIDE_ORDER`] with base's index, when every node refused `case` by
-    /// naming an account that sets both `state` and `stateDiff` in its overrides, and the names
-    /// differ. In a batch, each reply that differs must be explained this way (matched by `id`),
+    /// naming an invalid override account of the same override map (see [`Self::names_differ`]),
+    /// and the names differ. In a batch, each reply that differs must be explained this way (matched by `id`),
     /// and every other reply must be identical.
     pub fn override_order(
         case: &RpcCase,
@@ -1488,24 +1490,37 @@ impl RpcCampaign {
     }
 
     /// For one request and each node's reply to it: `Some(whether the named accounts differ)`
-    /// when every reply names an account that sets both `state` and `stateDiff` in the
-    /// request's overrides, else `None`.
+    /// when every reply names an account of the same override map (one call's, or one simulated
+    /// block's) that sets both `state` and `stateDiff` ("account X has both 'state' and
+    /// 'stateDiff'") or whose `movePrecompileToAddress` source is not a precompile ("account X
+    /// is not a precompile"), else `None`.
     fn names_differ(request: &Value, replies: &[&Value], base: usize) -> Option<bool> {
         let overrides = Self::state_overrides(request);
-        let named = |reply: &Value| -> Option<String> {
-            let message = reply["error"]["message"].as_str()?;
-            let account = message
-                .strip_prefix("account ")?
-                .strip_suffix(" has both 'state' and 'stateDiff'")?;
-            let invalid = overrides.iter().flat_map(|m| m.iter()).any(|(address, o)| {
-                address.eq_ignore_ascii_case(account)
-                    && o.get("state").is_some()
-                    && o.get("stateDiff").is_some()
-            });
-            invalid.then(|| account.to_lowercase())
+        // The override map (one per simulated block) whose entry for the named account is invalid
+        // in the way the message says, with the account.
+        let named = |reply: &Value| -> Option<(usize, String)> {
+            let message = reply["error"]["message"].as_str()?.strip_prefix("account ")?;
+            let (account, key) = match message.strip_suffix(" has both 'state' and 'stateDiff'") {
+                Some(account) => (account, "state"),
+                None => (message.strip_suffix(" is not a precompile")?, "movePrecompileToAddress"),
+            };
+            let map = overrides.iter().position(|m| {
+                m.iter().any(|(address, o)| {
+                    address.eq_ignore_ascii_case(account)
+                        && o.get(key).is_some()
+                        && (key != "state" || o.get("stateDiff").is_some())
+                })
+            })?;
+            Some((map, account.to_lowercase()))
         };
-        let names: Vec<String> = replies.iter().map(|reply| named(reply)).collect::<Option<_>>()?;
-        Some(names.iter().any(|n| *n != names[base]))
+        let names: Vec<(usize, String)> =
+            replies.iter().map(|reply| named(reply)).collect::<Option<_>>()?;
+        // Overrides of different simulated blocks are checked in block order, so only accounts of
+        // one block's map can be named at random.
+        if names.iter().any(|(map, _)| *map != names[base].0) {
+            return None;
+        }
+        Some(names.iter().any(|n| n.1 != names[base].1))
     }
 
     /// [`Self::ACCEPTED_PRECOMPILE_CODE`] with base's index, when the nodes disagree on a
@@ -2664,6 +2679,40 @@ mod tests {
         assert!(RpcCampaign::override_order(&batch, &batch_replies(a, b, ok.clone())).is_some());
         let other = json!({"id":2,"result":"0x01"});
         assert_eq!(RpcCampaign::override_order(&batch, &batch_replies(a, b, other)), None);
+
+        // eth_simulateV1: several movePrecompileToAddress sources that are not precompiles in
+        // one block's overrides.
+        let to = "0x00000000000000000000000000000000000000dd";
+        let moving = json!({"movePrecompileToAddress": to});
+        let simulate = |blocks: Value| {
+            RpcCase::new("simulate", "eth_simulateV1", json!([{"blockStateCalls": blocks}, "safe"]))
+        };
+        let not_precompile = |account: &str| {
+            Reply::Body(json!({"id":1,"error":{"code":-32000,
+                "message": format!("account {account} is not a precompile")}}))
+        };
+        let moves = |base: &str, tiger: &str| {
+            vec![
+                ("base".to_owned(), not_precompile(base)),
+                ("tiger".to_owned(), not_precompile(tiger)),
+            ]
+        };
+        let one_block = simulate(json!([
+            {"calls": []},
+            {"stateOverrides": {a: moving, b: moving, c: {"nonce": "0x1"}}, "calls": []},
+        ]));
+        assert_eq!(
+            RpcCampaign::override_order(&one_block, &moves(a, b)),
+            Some((RpcCampaign::KNOWN_BASE_OVERRIDE_ORDER, 0))
+        );
+        // An account whose override moves nothing is a real difference.
+        assert_eq!(RpcCampaign::override_order(&one_block, &moves(a, c)), None);
+        // Blocks are checked in order, so sources in different blocks have one right answer.
+        let two_blocks = simulate(json!([
+            {"stateOverrides": {a: moving}, "calls": []},
+            {"stateOverrides": {b: moving}, "calls": []},
+        ]));
+        assert_eq!(RpcCampaign::override_order(&two_blocks, &moves(a, b)), None);
     }
 
     #[test]
