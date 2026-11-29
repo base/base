@@ -249,6 +249,9 @@ struct Chaos {
     span: f64,
     brotli: f64,
     batcher_idle: f64,
+    /// The served L1 switches to a short side branch, replacing a batcher block with blobs,
+    /// before the CL is told; the head report follows some ops later.
+    silent_reorg: f64,
 }
 
 impl Chaos {
@@ -280,6 +283,7 @@ impl Chaos {
             span: rng.random_range(0.0..1.0),
             brotli: rng.random_range(0.0..1.0),
             batcher_idle: rng.random_range(0.0..0.7),
+            silent_reorg: if rng.random_bool(0.3) { rng.random_range(0.0..0.3) } else { 0.0 },
         };
         // A third of cases keep at most one knob that loses or corrupts batcher data, so the
         // derived chain follows the sequencer's for long stretches instead of splitting early.
@@ -1163,6 +1167,12 @@ impl Generator {
         self.main.push(block);
     }
 
+    /// Makes silent reorgs (see `Chaos::silent_reorg`) likely, for targeted cases.
+    pub const fn with_silent_reorgs(mut self) -> Self {
+        self.chaos.silent_reorg = 0.5;
+        self
+    }
+
     /// Checks that every finalized label is an ancestor of the L1 head the CLs were last shown,
     /// as on a real L1.
     fn check_finality(&self) -> eyre::Result<()> {
@@ -1170,7 +1180,7 @@ impl Generator {
         let mut head = self.main[0].hash;
         for step in &self.steps {
             match step {
-                Step::L1Head { hash } => head = *hash,
+                Step::L1Head { hash } | Step::L1Silent { hash } => head = *hash,
                 Step::L1Finalized { hash } => {
                     let mut cursor = head;
                     while cursor != *hash {
@@ -1231,7 +1241,42 @@ impl Generator {
                 self.notes.push(format!("reorg depth {depth} at L1 #{}", block.number()));
             }
 
-            if self.rng.random_bool(0.85) {
+            if !block.data.blobs.is_empty()
+                && block.number() > 3
+                && self.rng.random_bool(self.chaos.silent_reorg)
+            {
+                // Silent reorg: the RPC serves a side branch that replaces this batcher block
+                // (and up to two before it) before the CLs hear of it. They saw the main block
+                // first, or it was served without a report. A later head report shows the side
+                // tip; the next main block reorgs back.
+                if self.rng.random_bool(0.5) {
+                    self.steps.push(Step::L1Head { hash: block.hash });
+                } else {
+                    self.steps.push(Step::L1Silent { hash: block.hash });
+                }
+                let depth = self.rng.random_range(1..=3usize);
+                let mut tip = Arc::clone(&self.main[self.main.len() - 1 - depth]);
+                for _ in 0..depth {
+                    let alt = self.build_l1(&tip, false, true)?;
+                    self.side.push(Arc::clone(&alt));
+                    self.l1.blocks.lock().expect("lock").insert(alt.hash, Arc::clone(&alt));
+                    tip = alt;
+                }
+                self.steps.push(Step::L1Silent { hash: tip.hash });
+                for _ in 0..self.rng.random_range(1..=2) {
+                    if self.rng.random_bool(0.3) && (unsafe_sent as usize) + 1 < self.l2.len() {
+                        self.steps.push(Step::Restart);
+                    }
+                    if (unsafe_sent as usize) + 1 < self.l2.len() {
+                        unsafe_sent += 1;
+                        let block = Arc::clone(&self.l2[unsafe_sent as usize].block);
+                        self.steps.push(Step::Unsafe { envelope: Box::new(block.envelope()) });
+                    }
+                }
+                self.steps.push(Step::L1Head { hash: tip.hash });
+                shown = tip.hash;
+                self.notes.push(format!("silent reorg depth {depth} at L1 #{}", block.number()));
+            } else if self.rng.random_bool(0.85) {
                 self.steps.push(Step::L1Head { hash: block.hash });
                 shown = block.hash;
             }

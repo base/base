@@ -196,6 +196,7 @@ pub async fn run_case(
     })];
     ops.extend(s.steps.iter().map(|step| match step {
         Step::L1Head { hash } => json!({"op": "l1Head", "hash": hash}),
+        Step::L1Silent { hash } => json!({"op": "l1Silent", "hash": hash}),
         Step::L1Finalized { hash } => json!({"op": "l1Finalized", "hash": hash}),
         // `payload` is an alias some adapters read.
         Step::Unsafe { envelope } => {
@@ -210,11 +211,17 @@ pub async fn run_case(
             "{CASE_DEADLINE_ERROR} ({CASE_DEADLINE:?}) after {} ops",
             records.len()
         );
-        if name == "l1Head" || name == "l1Finalized" {
+        if name == "l1Head" || name == "l1Finalized" || name == "l1Silent" {
             let hash: B256 = serde_json::from_value(op["hash"].clone())?;
             let mut v = view.write().expect("l1 lock");
             let block =
                 Arc::clone(v.blocks.get(&hash).ok_or_else(|| eyre::eyre!("unknown L1 {hash}"))?);
+            if name == "l1Silent" {
+                // The CL is not told and makes no record.
+                v.set_head(hash)?;
+                v.safe = Some(hash);
+                continue;
+            }
             if name == "l1Head" {
                 v.set_head(hash)?;
                 v.safe = Some(hash);

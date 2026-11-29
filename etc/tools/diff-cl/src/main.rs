@@ -58,6 +58,9 @@ enum Command {
         /// Nothing goes wrong in the case.
         #[arg(long)]
         clean: bool,
+        /// Make silent L1 reorgs (the RPC switches branch before the head report) likely.
+        #[arg(long)]
+        silent_reorg: bool,
     },
     /// Runs saved cases.
     Run {
@@ -269,10 +272,15 @@ fn summarize(outcome: &Outcome) -> String {
 async fn main() -> eyre::Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Gen { seed, l1_blocks, profile, out, clean } => {
+        Command::Gen { seed, l1_blocks, profile, out, clean, silent_reorg } => {
             let profile = parse_profile(&profile)?;
             let scenario = tokio::task::spawn_blocking(move || {
-                if clean { Generator::clean(seed, profile) } else { Generator::new(seed, profile) }
+                let generator = if clean {
+                    Generator::clean(seed, profile)
+                } else {
+                    Generator::new(seed, profile)
+                };
+                if silent_reorg { generator.with_silent_reorgs() } else { generator }
                     .generate(l1_blocks)
             })
             .await??;

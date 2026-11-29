@@ -19,6 +19,12 @@ pub enum Step {
         /// The new head.
         hash: B256,
     },
+    /// Move the L1 head (and `safe`) to this block without telling the CL, as when the RPC
+    /// switches branch before the L1 watcher reports it.
+    L1Silent {
+        /// The new head.
+        hash: B256,
+    },
     /// Move the L1 finalized label to this block and tell the CL.
     L1Finalized {
         /// The new finalized block.
