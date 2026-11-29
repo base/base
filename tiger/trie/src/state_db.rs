@@ -806,7 +806,7 @@ impl StateDb {
             return Err(TrieError::Corrupt(format!("view at {block} below the history pruned up to block {pruned}")));
         }
         let overlays = overlays.into_iter().map(|c| (c.normalized(), c)).collect();
-        Ok(StateView { db: self, txn, block, tip, heals, mem: None, mem_reverts: None, overlays, state: std::cell::OnceCell::new() })
+        Ok(StateView { db: self, txn, block, tip, heals, mem: None, mem_reverts: None, overlays, state: std::cell::OnceCell::new(), nodes: std::cell::OnceCell::new() })
     }
 
     /// A read view of the state after the canonical blocks merged in `mem` (over the stored tip)
@@ -817,7 +817,7 @@ impl StateDb {
         let txn = self.datadir.db.read()?;
         let tip = Datadir::tip_in(&txn, &self.datadir.db)?.ok_or_else(|| TrieError::Corrupt("empty datadir".into()))?;
         let overlays = overlays.into_iter().map(|c| (c.normalized(), c)).collect();
-        Ok(StateView { db: self, txn, block: tip, tip, heals, mem: Some(mem), mem_reverts: None, overlays, state: std::cell::OnceCell::new() })
+        Ok(StateView { db: self, txn, block: tip, tip, heals, mem: Some(mem), mem_reverts: None, overlays, state: std::cell::OnceCell::new(), nodes: std::cell::OnceCell::new() })
     }
 
     /// A read view of the state after an in-memory canonical block below the head of `mem`, as
@@ -876,6 +876,7 @@ impl StateDb {
             mem_reverts: Some(reverts),
             overlays,
             state: std::cell::OnceCell::new(),
+            nodes: std::cell::OnceCell::new(),
         })
     }
 }
@@ -997,6 +998,11 @@ pub struct StateView<'d> {
     overlays: Vec<(Normalized, BlockChanges)>,
     /// Reverts to `block` plus the overlays, in hashed space, built on first use.
     state: std::cell::OnceCell<HashedState>,
+    /// The trie node changes of `state` over the tables and `mem`, computed on the first proof
+    /// so later proofs walk only their own paths: a view far below the in-memory head reverts
+    /// every key the blocks above it change, and hashing those on each proof made a witness
+    /// build of hundreds of proofs take seconds to minutes.
+    nodes: std::cell::OnceCell<TrieUpdates>,
 }
 
 impl StateView<'_> {
@@ -1303,7 +1309,18 @@ impl StateView<'_> {
         if let Some(root) = self.db.partial_root(&self.txn)? {
             return StateTries::apply(&self.nodes(), root, self.hashed()?)?.proof(&self.nodes(), key, slots);
         }
-        self.trie_view(self.hashed()?).proof(key, slots)
+        let state = self.hashed()?;
+        if state.is_empty() {
+            return self.trie_view(state).proof(key, slots);
+        }
+        let nodes = match self.nodes.get() {
+            Some(nodes) => nodes,
+            None => {
+                let (_, nodes) = self.trie_view(state).state_root_parallel()?;
+                self.nodes.get_or_init(|| nodes)
+            }
+        };
+        self.trie_view(state).with_nodes(Some(nodes)).proof(key, slots)
     }
 
     /// The `eth_getProof` proof of `address` and `slots`.

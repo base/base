@@ -59,6 +59,9 @@ pub struct TrieView<'t, K> {
     pub state: &'t HashedState,
     /// The in-memory canonical blocks between the tables and `state`.
     pub mem: Option<&'t Arc<MemState>>,
+    /// The trie node changes that bring the tables and `mem` to `state`, when computed: with
+    /// them, a proof walks only its own key's path instead of hashing every key `state` changes.
+    pub nodes: Option<&'t TrieUpdates>,
 }
 
 /// An account overlay entry as the hashed cursor reads it (`None` deletes).
@@ -77,15 +80,27 @@ type AccountCursor<'t, K> = OverlayCursor<'t, OverlayCursor<'t, HashedAccountCur
 /// The hashed storage cursor of a view.
 type StorageCursor<'t, K> = OverlayCursor<'t, OverlayCursor<'t, HashedStorageCursor<'t, K>, U256>, U256>;
 
+/// The account trie cursor of a view: the table, the in-memory nodes, the view's nodes.
+type AccountNodeCursor<'t, K> = TrieOverlayCursor<'t, TrieOverlayCursor<'t, AccountTrieCursor<'t, K>>>;
+
+/// The storage trie cursor of a view.
+type StorageNodeCursor<'t, K> = TrieOverlayCursor<'t, TrieOverlayCursor<'t, StorageTrieCursor<'t, K>>>;
+
 impl<'t, K> TrieView<'t, K> {
     /// A view of `txn` with `state` on top.
     pub const fn new(txn: &'t Txn<K>, db: &'t Db, state: &'t HashedState) -> Self {
-        Self { txn, db, state, mem: None }
+        Self { txn, db, state, mem: None, nodes: None }
     }
 
     /// This view with the in-memory layer `mem` between the tables and its state.
     pub const fn with_mem(self, mem: Option<&'t Arc<MemState>>) -> Self {
         Self { mem, ..self }
+    }
+
+    /// This view with `nodes`, the trie node changes of its state (as [`Self::state_root`] or
+    /// [`Self::state_root_parallel`] retain them), for its proofs.
+    pub const fn with_nodes(self, nodes: Option<&'t TrieUpdates>) -> Self {
+        Self { nodes, ..self }
     }
 
     fn account_cursor(&self) -> Result<AccountCursor<'t, K>, TrieError> {
@@ -108,13 +123,23 @@ impl<'t, K> TrieView<'t, K> {
 
     /// The trie nodes of `address`'s storage: the stored ones (unless a wipe in memory or in the
     /// view's state dropped them) with the in-memory changes on top.
-    fn storage_trie_cursor(&self, address: B256, wiped: bool) -> Result<TrieOverlayCursor<'t, StorageTrieCursor<'t, K>>, TrieError> {
+    fn storage_trie_cursor(&self, address: B256, wiped: bool) -> Result<StorageNodeCursor<'t, K>, TrieError> {
         let mem = self.mem.and_then(|m| m.trie.storage_tries.get(&address)).filter(|_| !wiped);
         let empty = wiped || mem.is_some_and(|m| m.wiped);
-        Ok(TrieOverlayCursor::new(StorageTrieCursor::new(self.txn, self.db, address, empty)?, mem.map(|m| &m.nodes)))
+        let base = TrieOverlayCursor::new(StorageTrieCursor::new(self.txn, self.db, address, empty)?, mem.map(|m| &m.nodes));
+        Ok(TrieOverlayCursor::new(base, self.nodes.and_then(|n| n.storage_tries.get(&address)).map(|s| &s.nodes)))
+    }
+
+    /// The account trie nodes: the stored ones, the in-memory changes, then [`Self::nodes`].
+    fn account_trie_cursor(&self) -> Result<AccountNodeCursor<'t, K>, TrieError> {
+        let base = TrieOverlayCursor::new(AccountTrieCursor::new(self.txn, self.db)?, self.mem.map(|m| &m.trie.account_nodes));
+        Ok(TrieOverlayCursor::new(base, self.nodes.map(|n| &n.account_nodes)))
     }
 
     fn storage_prefix_set(&self, address: B256, extra: &[B256]) -> PrefixSet {
+        if self.nodes.is_some() {
+            return PrefixSet::new(nibble_keys(extra));
+        }
         match self.state.storages.get(&address) {
             Some(HashedStorage { wiped: true, .. }) => PrefixSet::all(),
             Some(storage) => PrefixSet::new(nibble_keys(storage.slots.keys().chain(extra))),
@@ -213,12 +238,14 @@ impl<'t, K> TrieView<'t, K> {
         target: Option<(B256, &[B256])>,
     ) -> Result<(B256, TrieUpdates, Option<AccountProof>), TrieError> {
         let mut updates = TrieUpdates::default();
-        let mut changed: Vec<&B256> = self.state.accounts.keys().chain(self.state.storages.keys()).collect();
+        let mut changed: Vec<&B256> = Vec::new();
+        if self.nodes.is_none() {
+            changed.extend(self.state.accounts.keys().chain(self.state.storages.keys()));
+        }
         if let Some((key, _)) = &target {
             changed.push(key);
         }
-        let mem = self.mem.map(|m| &m.trie.account_nodes);
-        let cursor = TrieOverlayCursor::new(AccountTrieCursor::new(self.txn, self.db)?, mem);
+        let cursor = self.account_trie_cursor()?;
         let walker = TrieWalker::new(cursor, PrefixSet::new(nibble_keys(changed)), retain)?;
         let mut builder = HashBuilder::default().with_updates(retain);
         if let Some((key, _)) = &target {
@@ -607,7 +634,7 @@ impl<'t> TrieView<'t, Ro> {
         };
         let results = WorkerPool::global().run(jobs, threads - 1, open, move |txn: &mut Option<Txn<Ro>>, index| {
             let Some(txn) = txn else { return Ok(None) };
-            let view = TrieView { txn, db: &db, state: &state, mem: mem.as_ref() };
+            let view = TrieView { txn, db: &db, state: &state, mem: mem.as_ref(), nodes: None };
             job(&view, index).map(Some)
         })?;
         Ok(results.into_iter().collect())
@@ -1033,6 +1060,18 @@ mod tests {
                 let view = TrieView::new(&ro, &db, &state).with_mem(Some(&mem));
                 let sequential = view.state_root(true).unwrap();
                 assert_eq!(view.state_root_parallel().unwrap(), sequential, "seed {seed} block {block}");
+                // A proof over the state's node changes matches one that hashes the state.
+                let with_nodes = TrieView::new(&ro, &db, &state).with_mem(Some(&mem)).with_nodes(Some(&sequential.1));
+                let changed: Vec<B256> = state.storages.keys().chain(state.accounts.keys()).copied().collect();
+                for _ in 0..4 {
+                    let key = if rng.below(4) > 0 {
+                        changed[rng.below(changed.len() as u64) as usize]
+                    } else {
+                        keys[rng.below(keys.len() as u64) as usize]
+                    };
+                    let slots = [rng.key(1), state.storages.get(&key).and_then(|s| s.slots.keys().next().copied()).unwrap_or(B256::ZERO)];
+                    assert_eq!(with_nodes.proof(key, &slots).unwrap(), view.proof(key, &slots).unwrap(), "seed {seed} block {block}");
+                }
                 Arc::make_mut(&mut mem).extend(block, &state, &sequential.1, &[]);
             }
             assert!(persisted > 0);
