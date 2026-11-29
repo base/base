@@ -9,7 +9,7 @@
 use std::{
     sync::{Arc, Mutex, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use alloy_primitives::{B256, Bytes};
@@ -42,6 +42,50 @@ const REORG_COMMIT_GAP: u64 = 64;
 const WITNESS_LOOKAHEAD: usize = 256;
 /// Waits for one block's witness before its import fails (and with it the sync round).
 const WITNESS_WAITS: usize = 3;
+/// How often sync logs where its import time went ([`SyncStats`]).
+const STATS_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Where a sync's import time went since the last summary line: the waits for witnesses, body
+/// downloads and block validation, logged every [`STATS_INTERVAL`] while blocks import.
+#[derive(Debug)]
+struct SyncStats {
+    since: Option<Instant>,
+    imported: u64,
+    witness_waits_ms: Vec<u64>,
+    bodies: (u64, Duration),
+    validate_ms: Vec<u64>,
+}
+
+/// The current interval's [`SyncStats`] (one sync thread per node).
+static SYNC_STATS: Mutex<SyncStats> =
+    Mutex::new(SyncStats { since: None, imported: 0, witness_waits_ms: Vec::new(), bodies: (0, Duration::ZERO), validate_ms: Vec::new() });
+
+impl SyncStats {
+    /// Updates the current interval with `update`, then logs and restarts it when it is due.
+    fn record(update: impl FnOnce(&mut Self)) {
+        let mut stats = SYNC_STATS.lock().expect("sync stats lock");
+        let since = *stats.since.get_or_insert_with(Instant::now);
+        update(&mut stats);
+        if since.elapsed() < STATS_INTERVAL {
+            return;
+        }
+        let quantiles = |values: &mut Vec<u64>| {
+            values.sort_unstable();
+            let at = |q: usize| values.get((values.len() * q / 100).min(values.len().saturating_sub(1))).copied().unwrap_or(0);
+            (values.len(), at(50), at(90), values.last().copied().unwrap_or(0))
+        };
+        let (waits, wait_p50, wait_p90, wait_max) = quantiles(&mut stats.witness_waits_ms);
+        let (validated, validate_p50, validate_p90, validate_max) = quantiles(&mut stats.validate_ms);
+        crate::Log::line(format!(
+            "tiger: sync {:.0}s: imported {} blocks, witness waits {waits} p50 {wait_p50}ms p90 {wait_p90}ms max {wait_max}ms, bodies {} blocks in {}ms, validated {validated} p50 {validate_p50}ms p90 {validate_p90}ms max {validate_max}ms",
+            since.elapsed().as_secs_f64(),
+            stats.imported,
+            stats.bodies.0,
+            stats.bodies.1.as_millis(),
+        ));
+        *stats = Self { since: Some(Instant::now()), imported: 0, witness_waits_ms: Vec::new(), bodies: (0, Duration::ZERO), validate_ms: Vec::new() };
+    }
+}
 
 /// The node's network and sync requests.
 #[derive(Debug)]
@@ -308,7 +352,9 @@ impl Node {
         // load on an upstream whose historical witnesses take seconds (eagle's mainnet catch-up:
         // 1,549 eth_getProof among 2,285 witnesses).
         if let Some(witnesses) = self.witnesses.as_ref().filter(|_| self.upstream_witnesses()) {
+            let started = Instant::now();
             witnesses.wait(hash, number, WITNESS_TIMEOUT);
+            SyncStats::record(|stats| stats.witness_waits_ms.push(started.elapsed().as_millis() as u64));
         }
         loop {
             // Validation runs without the Engine API lock, so newPayload and forkchoiceUpdated
@@ -320,10 +366,12 @@ impl Node {
             );
             let outcome = match checked {
                 Some(outcome) => outcome,
-                None => match self
-                    .validate_block(&header, hash, transactions)
-                    .map_err(|error| error.message)?
-                {
+                None => match {
+                    let started = Instant::now();
+                    let validated = self.validate_block(&header, hash, transactions).map_err(|error| error.message)?;
+                    SyncStats::record(|stats| stats.validate_ms.push(started.elapsed().as_millis() as u64));
+                    validated
+                } {
                     Ok(validated) => {
                         let mut engine = self.engine.lock().expect("engine lock");
                         self.store_validated(&mut engine, header.clone(), hash, validated)
@@ -336,13 +384,19 @@ impl Node {
                 self.engine.lock().expect("engine lock").pending.remove(&hash);
             }
             match outcome {
-                Imported::Valid => return Ok(1),
+                Imported::Valid => {
+                    SyncStats::record(|stats| stats.imported += 1);
+                    return Ok(1);
+                }
                 Imported::Known => return Ok(0),
                 Imported::AwaitingWitness => {
                     *awaited = true;
                     let witnesses = self.witnesses.as_ref().expect("only a stateless node awaits witnesses");
                     waits += 1;
-                    if !witnesses.wait(hash, number, WITNESS_TIMEOUT) && waits >= WITNESS_WAITS {
+                    let started = Instant::now();
+                    let arrived = witnesses.wait(hash, number, WITNESS_TIMEOUT);
+                    SyncStats::record(|stats| stats.witness_waits_ms.push(started.elapsed().as_millis() as u64));
+                    if !arrived && waits >= WITNESS_WAITS {
                         return Err(format!("no execution witness of block {number} {hash} from the upstream"));
                     }
                 }
@@ -360,7 +414,9 @@ impl Node {
         downloader: &Fetcher,
         headers: &[SealedHeader],
     ) -> Result<u64, String> {
+        let started = Instant::now();
         let bodies = downloader.bodies(headers, &mut |_| {}).map_err(|error| error.to_string())?;
+        SyncStats::record(|stats| stats.bodies = (stats.bodies.0 + headers.len() as u64, stats.bodies.1 + started.elapsed()));
         for header in headers {
             self.prewarm(&header.header, header.hash);
         }
