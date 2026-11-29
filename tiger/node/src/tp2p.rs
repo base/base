@@ -18,9 +18,9 @@
 use std::{
     collections::HashMap,
     net::{SocketAddr, ToSocketAddrs},
-    sync::{Arc, Mutex, OnceLock, mpsc},
+    sync::{Arc, Mutex, OnceLock, atomic::Ordering, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use alloy_consensus::Header;
@@ -107,11 +107,23 @@ struct Waiting {
     early: HashMap<RequestId, Answer>,
 }
 
+/// How often a node that fetches witnesses over tp2p prints their statistics.
+const WITNESS_STATS_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Witnesses fetched since the last statistics line: (bytes, latency) of each.
+#[derive(Debug)]
+struct WitnessStats {
+    since: Instant,
+    samples: Vec<(usize, Duration)>,
+    traffic: (u64, u64),
+}
+
 /// The running tp2p network of a tiger node.
 #[derive(Debug)]
 pub struct Tp2p {
     handle: Handle,
     waiting: Mutex<Waiting>,
+    witness_stats: Mutex<WitnessStats>,
 }
 
 impl Tp2p {
@@ -158,10 +170,14 @@ impl Tp2p {
         body.extend_from_slice(&number.to_be_bytes());
         let mut tried = Vec::new();
         let mut last = String::from("no peer serves witnesses");
+        let started = Instant::now();
         for _ in 0..WITNESS_ATTEMPTS {
             match self.request(GET_WITNESS, body.clone(), Target::AnyExcept(tried.clone())) {
                 Ok((peer, bytes)) => match crate::decode_witness(&bytes) {
-                    Ok(witness) => return Ok(witness),
+                    Ok(witness) => {
+                        self.record_witness(bytes.len(), started.elapsed());
+                        return Ok(witness);
+                    }
                     Err(error) => {
                         self.handle.report(peer, Penalty::BadResponse);
                         tried.push(peer);
@@ -176,6 +192,37 @@ impl Tp2p {
             }
         }
         Err(format!("tp2p witness of block {number} {hash}: {last}"))
+    }
+
+    /// Records a fetched witness; once a minute prints the count, size and latency percentiles of
+    /// the witnesses fetched since the last line, and the tp2p traffic in that time.
+    fn record_witness(&self, bytes: usize, latency: Duration) {
+        let mut stats = self.witness_stats.lock().expect("witness stats");
+        stats.samples.push((bytes, latency));
+        if stats.since.elapsed() < WITNESS_STATS_INTERVAL {
+            return;
+        }
+        let traffic = self.handle.traffic();
+        let now = (traffic.bytes_in.load(Ordering::Relaxed), traffic.bytes_out.load(Ordering::Relaxed));
+        let mut sizes: Vec<usize> = stats.samples.iter().map(|s| s.0).collect();
+        let mut latencies: Vec<Duration> = stats.samples.iter().map(|s| s.1).collect();
+        sizes.sort_unstable();
+        latencies.sort_unstable();
+        let at = |n: usize, p: usize| (n * p / 100).min(n - 1);
+        let n = sizes.len();
+        let seconds = stats.since.elapsed().as_secs_f64();
+        eprintln!(
+            "tiger: tp2p witnesses {n} in {seconds:.0}s, size p50 {} p99 {} max {} bytes, latency p50 {:.1} p99 {:.1} max {:.1} ms, tp2p in {:.0} out {:.0} KiB/s",
+            sizes[at(n, 50)],
+            sizes[at(n, 99)],
+            sizes[n - 1],
+            latencies[at(n, 50)].as_secs_f64() * 1e3,
+            latencies[at(n, 99)].as_secs_f64() * 1e3,
+            latencies[n - 1].as_secs_f64() * 1e3,
+            (now.0 - stats.traffic.0) as f64 / 1024.0 / seconds,
+            (now.1 - stats.traffic.1) as f64 / 1024.0 / seconds,
+        );
+        *stats = WitnessStats { since: Instant::now(), samples: Vec::new(), traffic: now };
     }
 
     /// Headers as eth's `GetBlockHeaders` answers them, from one peer, checked: the first one is
@@ -394,7 +441,8 @@ impl Node {
         let public = PublicKey::from_secret_key(secp256k1::SECP256K1, &args.secret);
         let addr = args.advertise.or(handle.local_addr()).expect("listening");
         eprintln!("tiger: tp2p://{}@{addr}", alloy_primitives::hex::encode(public.serialize()));
-        let tp2p = Arc::new(Tp2p { handle, waiting: Mutex::new(Waiting::default()) });
+        let witness_stats = WitnessStats { since: Instant::now(), samples: Vec::new(), traffic: (0, 0) };
+        let tp2p = Arc::new(Tp2p { handle, waiting: Mutex::new(Waiting::default()), witness_stats: Mutex::new(witness_stats) });
         assert!(self.tp2p.set(Arc::clone(&tp2p)).is_ok(), "tp2p starts once");
 
         // Requests go to a bounded pool; a full pool answers Busy.
