@@ -406,10 +406,12 @@ impl<I: Inspector<BaseEvmTypes>> Inspector<BaseEvmTypes> for RevmTracer<I> {
             }
             _ => None,
         };
-        // revm runs no interpreter for a frame without code, so it records no `STOP` for it.
+        // revm runs no interpreter for a call without code, so it records no `STOP` for it, but
+        // does for a create with empty initcode.
+        let message = interp.message();
         self.recording = self.step_limit.is_none_or(|limit| self.steps < limit)
             && !self.too_big()
-            && !interp.message().code.is_empty();
+            && (!message.code.is_empty() || message.kind.is_create());
         if self.recording {
             let bytes = self.step_bytes(interp);
             self.print(bytes);
@@ -877,7 +879,7 @@ impl Node {
         }
         self.replay(&block, |executor, transactions, parent| {
             for tx in &transactions[..tx_index] {
-                executor.execute_transaction(tx).map_err(Self::handler_error)?;
+                executor.execute_transaction(tx).map_err(|error| Self::base_tx_rejected(error, tx.signer()))?;
             }
             let evm = executor.evm_mut();
             let mut call = CallBlock {
@@ -941,7 +943,7 @@ impl Node {
         evm.set_inspector(inspector.handle());
         let detached = evm.transact(tx).map(ExecutedTx::detach);
         evm.clear_inspector();
-        let detached = detached.map_err(Self::handler_error)?;
+        let detached = detached.map_err(|error| Self::base_tx_rejected(error, tx.signer()))?;
         let trace = Self::geth_trace(inspector.into_inner(), opts, None, tx, &detached, evm)?;
         Ok((trace, detached))
     }
@@ -964,7 +966,7 @@ impl Node {
         if target.is_pending() || replayed != block.transactions.len() {
             return self.replay(&block, |executor, transactions, parent| {
                 for tx in transactions.iter().take(replayed) {
-                    executor.execute_transaction(tx).map_err(Self::handler_error)?;
+                    executor.execute_transaction(tx).map_err(|error| Self::base_tx_rejected(error, tx.signer()))?;
                 }
                 let evm = executor.evm_mut();
                 let call = CallBlock {
@@ -1435,7 +1437,7 @@ impl Node {
         evm.set_inspector(inspector.handle());
         let detached = evm.transact(tx).map(ExecutedTx::detach);
         evm.clear_inspector();
-        let detached = detached.map_err(Self::handler_error)?;
+        let detached = detached.map_err(|error| Self::base_tx_rejected(error, tx.signer()))?;
         let results = Self::trace_results(inspector.into_inner(), types, &detached, evm)?;
         Ok((results, detached))
     }
@@ -1594,7 +1596,7 @@ impl Node {
             let mut traces = Vec::with_capacity(traced.len());
             for (index, tx) in transactions[..traced.end].iter().enumerate() {
                 if index < traced.start {
-                    executor.execute_transaction(tx).map_err(Self::handler_error)?;
+                    executor.execute_transaction(tx).map_err(|error| Self::base_tx_rejected(error, tx.signer()))?;
                     continue;
                 }
                 let shared = Shared::new(match first.take() {
@@ -1604,7 +1606,7 @@ impl Node {
                 executor.evm_mut().set_inspector(shared.handle());
                 let detached = executor.execute_transaction_detached(tx);
                 executor.evm_mut().clear_inspector();
-                let detached = detached.map_err(Self::handler_error)?;
+                let detached = detached.map_err(|error| Self::base_tx_rejected(error, tx.signer()))?;
                 traces.push(read(index, tx, shared.into_inner(), &detached, executor.evm_mut())?);
                 executor.commit_detached(&detached);
             }
@@ -2101,6 +2103,8 @@ fa5000";
             "0x00000000000000000000000000000000000000f8": {
                 "balance": "0x0", "code": "0xef01000000000000000000000000000000000000000002"
             },
+            // Creates with empty initcode.
+            "0x00000000000000000000000000000000000000fa": { "balance": "0x0", "code": "0x5f5f5ff05000" },
             // Copies 64 bytes of calldata to 1 MiB, an expansion its gas cannot pay.
             "0x00000000000000000000000000000000000000f9": { "balance": "0x0", "code": "0x60406000621000003700" },
         }));
@@ -2164,6 +2168,12 @@ fa5000";
         let logs = call(&node, "debug_traceCall", json!([starved, "latest"]))["result"]["structLogs"].clone();
         let last = logs.as_array().unwrap().last().unwrap().clone();
         assert_eq!((last["op"].clone(), last["gasCost"].clone()), (json!("SSTORE"), last["gas"].clone()));
+        // revm runs empty initcode, so its implicit `STOP` is a step.
+        let empty_create = json!({ "from": sender, "to": "0x00000000000000000000000000000000000000fa" });
+        let logs = call(&node, "debug_traceCall", json!([empty_create, "latest"]))["result"]["structLogs"].clone();
+        let ops: Vec<(Value, Value)> = logs.as_array().unwrap().iter().map(|log| (log["op"].clone(), log["depth"].clone())).collect();
+        let step = |op: &str, depth: u64| (json!(op), json!(depth));
+        assert_eq!(ops, vec![step("PUSH0", 1), step("PUSH0", 1), step("PUSH0", 1), step("CREATE", 1), step("STOP", 2), step("POP", 1), step("STOP", 1)]);
         // A copy whose memory expansion fails costs its static and copy gas (3 + 3 × 2 words),
         // as revm charges them before the expansion; vmTrace keeps it without effects.
         let copier = json!({ "from": sender, "to": "0x00000000000000000000000000000000000000f9", "gas": format!("{:#x}", 21_000 + 100) });

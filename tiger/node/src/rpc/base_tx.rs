@@ -194,11 +194,11 @@ impl Node {
         RpcError::invalid_params(format!("invalid Base transaction estimate request: {reason}"))
     }
 
-    /// base-reth's `-32003 Base transaction rejected: <reason>` for a simulation the pipeline
-    /// rejected, with the reference's reasons where tiger's executor words them differently:
+    /// base-reth's `-32003 Base transaction rejected: <reason>` for a simulation or a replayed
+    /// Base transaction the pipeline rejected, with the reference's reasons where tiger's executor words them differently:
     /// the delegation error names the account, and a channel nonce overflow is the Nonce
     /// Manager's revert. Other errors (state reads) map as for any transaction.
-    fn base_tx_rejected(error: HandlerError, sender: Address) -> RpcError {
+    pub(super) fn base_tx_rejected(error: HandlerError, sender: Address) -> RpcError {
         let reason = match (error.external_ref::<TxBaseError>(), error.external_ref::<NonceOverflow>()) {
             (Some(TxBaseError::NonDelegatableCode), _) => {
                 format!("delegation cannot replace non-delegation code at account {sender}")
