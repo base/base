@@ -251,7 +251,13 @@ impl Libp2pArgs {
         if let Some(raw) = &self.priv_raw {
             return parse_secret_key(raw);
         }
-        let Some(path) = &self.priv_path else { return Ok(random_secret_key()) };
+        let Some(path) = &self.priv_path else {
+            eprintln!(
+                "tiger-cl: libp2p: no P2P key configured, generated an ephemeral key; set \
+                 --p2p.priv.path or --p2p.priv.raw for a persistent peer ID"
+            );
+            return Ok(random_secret_key());
+        };
         match fs::read_to_string(path) {
             Ok(text) => parse_secret_key(&text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
