@@ -3,22 +3,22 @@
 //! evm2-inspectors' ports of revm-inspectors' `DebugInspector` and parity `TracingInspector`
 //! reading the traced ones before they commit.
 
-use std::{ops::Range, sync::Arc};
+use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::{BlockId, BlockNumberOrTag, eip2718::Encodable2718};
 use alloy_primitives::{Address, B256, Log, U256};
 use alloy_rpc_types_eth::{TransactionInfo, TransactionRequest};
 use alloy_rpc_types_trace::geth::{
-    CallFrame, GethDebugTracerConfig, GethDebugTracingCallOptions, GethDebugTracingOptions, GethDefaultTracingOptions,
-    GethTrace, PreStateFrame, PreStateMode, TraceResult,
+    CallFrame, GethDebugBuiltInTracerType, GethDebugTracerConfig, GethDebugTracerType, GethDebugTracingCallOptions, GethDebugTracingOptions, GethDefaultTracingOptions,
+    AccountState, GethTrace, PreStateFrame, PreStateMode, TraceResult,
 };
 use base_common_rpc_types::BaseTransactionRequest;
 use base_tiger_evm::{BaseBlockExecutor, BaseEvmTypes, BaseTxEnvelope, Transactions};
 use evm2::{
     Evm, EvmTypesHost, ExecutedTx, Inspector, TxResultWithState,
     evm::{Db, DynDatabase},
-    interpreter::{InstrStop, Interpreter, Message, MessageResult, op},
+    interpreter::{InstrStop, Interpreter, Message, MessageResult, op, opcode::OpCode},
 };
 use evm2_inspectors::tracing::{
     DebugInspector, DebugInspectorError, TracingInspector, TracingInspectorConfig, TransactionContext,
@@ -38,7 +38,7 @@ use crate::{BlockExecution, Node, RpcError, chain::StoredBlock};
 /// base-reth's rejection of a Base transaction request outside `eth_call` and `eth_estimateGas`.
 const BASE_TX_UNSUPPORTED: &str = "Base transaction requests are supported only by eth_call and eth_estimateGas";
 
-/// The halt [`RevmHalts`] gives a frame that revm halts with `InvalidFEOpcode`, which evm2 lacks:
+/// The halt [`RevmTracer`] gives a frame that revm halts with `InvalidFEOpcode`, which evm2 lacks:
 /// a halt evm2 never returns, so the tracers print its name, which [`REVM_HALTS`] renames. evm2
 /// declares `OverflowPayment` (a halt, not a revert) but no instruction, message or handler
 /// returns it at the pinned rev; re-check that on an evm2 bump (see the pin in Cargo.toml).
@@ -61,6 +61,31 @@ const REVM_HALTS: [(&str, &str, &str); 12] = [
     ("OverflowPayment", "invalid opcode: INVALID", "Bad instruction"),
 ];
 
+/// The bytes a struct log prints besides its numbers, op name, stack, memory, storage and return
+/// data: `{"pc":,"op":"","gas":,"gasCost":,"depth":}` (its gas cost is one digit at least).
+const STRUCT_LOG_BYTES: usize = 41 + 1;
+
+/// The bytes a call frame prints at least without its input, output and logs: its addresses,
+/// gas, value and type.
+const FRAME_BYTES: usize = 120;
+
+/// The bytes one storage entry of a struct log prints: two quoted 32-byte hex words, `:` and `,`.
+const STORAGE_ENTRY_BYTES: usize = 137;
+
+/// What a tracer prints that grows with the execution, which [`RevmTracer`] counts as it records.
+#[derive(Clone, Copy, Debug, Default)]
+enum Printed {
+    /// Nothing counted while recording: 4byte and noop entries are few, and a prestate is counted
+    /// from its frame once built.
+    #[default]
+    Nothing,
+    /// Each recorded step and the parts the options print (the struct logger).
+    Steps { stack: bool, memory: bool, storage: bool, return_data: bool },
+    /// Each call frame's input and output, and its logs when `logs` (callTracer, flatCallTracer,
+    /// parity traces, a `muxTracer` with one of them); only the root's for `only_top_call`.
+    Frames { logs: bool, only_top_call: bool },
+}
+
 /// A tracer under which evm2's halts that depend on the opcode stop the frame as revm's do, so
 /// the tracer records revm's halt: `INVALID` (0xfe) is revm's `InvalidFEOpcode`, another opcode
 /// revm defines on some fork is `NotActivated` once revm has charged its static gas, `DUPn` on a
@@ -68,62 +93,182 @@ const REVM_HALTS: [(&str, &str, &str); 12] = [
 /// [`LastStep::revm_create2_halt`]. Every halt ends the frame with all its gas, so only the
 /// traces change.
 ///
-/// It also bounds the struct logger's work: past `limit` steps the tracer records none, as
-/// revm-inspectors 0.44.3's `step_limit` does, and once the memory the recorded steps print
-/// alone exceeds base-reth's response size cap it records none and the trace is too big.
+/// It also bounds what the tracer records. Past `limit` steps the struct logger records none, as
+/// revm-inspectors 0.44.3's `step_limit` does. Frames whose input and output the tracer never
+/// prints (struct logger, prestate, `onlyTopCall` subcalls) reach it without them. Every step or
+/// frame recorded adds a lower bound on the bytes it prints to `printed`, which the request's
+/// tracers share (all of a block's transactions): past base-reth's response size cap the tracer
+/// records no more steps, frame data or logs, and the request answers response-too-big.
 #[derive(Debug)]
-pub(super) struct RevmHalts<I> {
+pub(super) struct RevmTracer<I> {
     pub(super) inner: I,
     last: LastStep,
+    printed: Printed,
+    /// Whether to withhold every frame's input and output from `inner`.
+    strip_frames: bool,
     /// The struct logger's nonzero `limit`.
     step_limit: Option<u64>,
-    /// Whether the struct logger prints each step's memory.
-    memory: bool,
     /// The steps recorded so far.
     steps: u64,
-    /// A lower bound on the bytes the recorded steps' memory prints as: two hex digits a byte.
-    memory_bytes: usize,
-    /// Whether the tracer records the current step.
+    /// Whether `inner` records the current step.
     recording: bool,
+    /// The frames open now: the root's depth is 0.
+    open: usize,
+    /// The storage slots each address's struct logs print, which geth prints whole at each
+    /// `SLOAD` and `SSTORE`.
+    slots: std::collections::HashMap<Address, std::collections::HashSet<U256>>,
+    /// The bytes the request's traces print at least so far.
+    budget: Rc<Cell<usize>>,
 }
 
-impl<I> RevmHalts<I> {
-    /// Wraps `inner`.
-    pub(super) fn new(inner: I) -> Self {
-        Self { inner, last: LastStep::default(), step_limit: None, memory: false, steps: 0, memory_bytes: 0, recording: false }
-    }
-
-    /// Whether the steps' memory alone prints past base-reth's response size cap.
-    pub(super) fn too_big(&self) -> bool {
-        self.memory_bytes > MAX_RESPONSE_SIZE
-    }
-}
-
-impl RevmHalts<DebugInspector> {
-    /// Wraps the tracer for `opts`, bounding the struct logger's steps by its options.
-    pub(super) fn geth(inner: DebugInspector, opts: &GethDebugTracingOptions) -> Self {
-        let struct_logger = matches!(inner, DebugInspector::Default(..));
+impl<I> RevmTracer<I> {
+    /// Wraps `inner`, a parity tracer, counting toward `budget`.
+    pub(super) fn parity(inner: I, budget: &Rc<Cell<usize>>) -> Self {
         Self {
-            step_limit: opts.config.limit.filter(|limit| struct_logger && *limit != 0),
-            memory: struct_logger && opts.config.enable_memory.unwrap_or_default(),
-            ..Self::new(inner)
+            inner,
+            last: LastStep::default(),
+            printed: Printed::Frames { logs: false, only_top_call: false },
+            strip_frames: false,
+            step_limit: None,
+            steps: 0,
+            recording: false,
+            open: 0,
+            slots: Default::default(),
+            budget: Rc::clone(budget),
         }
     }
+
+    /// Whether the request's traces print past base-reth's response size cap.
+    pub(super) fn too_big(&self) -> bool {
+        self.budget.get() > MAX_RESPONSE_SIZE
+    }
+
+    /// Counts `bytes` more printed.
+    fn print(&self, bytes: usize) {
+        self.budget.set(self.budget.get().saturating_add(bytes));
+    }
+
+    /// Whether `inner` gets the input and output of the frame at depth `depth`.
+    fn frame_data(&self, depth: usize) -> bool {
+        let only_top_call = matches!(self.printed, Printed::Frames { only_top_call: true, .. });
+        !(self.strip_frames || self.too_big() || (only_top_call && depth > 0))
+    }
+
+    /// Counts `bytes` more printed by the frame at depth `depth`, if the tracer prints it.
+    fn print_frame(&self, depth: usize, bytes: usize) {
+        if let Printed::Frames { only_top_call, .. } = self.printed
+            && !(only_top_call && depth > 0)
+        {
+            self.print(bytes);
+        }
+    }
+
+    /// Opens a frame with `input` bytes of input: whether `inner` gets them.
+    fn open_frame(&mut self, input: usize) -> bool {
+        let depth = self.open;
+        self.open += 1;
+        self.print_frame(depth, FRAME_BYTES + 2 * input);
+        self.frame_data(depth)
+    }
+
+    /// Closes the innermost frame with `output` bytes of output: whether `inner` gets them.
+    fn close_frame(&mut self, output: usize) -> bool {
+        self.open -= 1;
+        self.print_frame(self.open, 2 * output);
+        self.frame_data(self.open)
+    }
+
+    /// The bytes the struct log of the step `interp` is about to run prints at least.
+    fn step_bytes<T: EvmTypesHost>(&mut self, interp: &Interpreter<'_, '_, T>) -> usize {
+        let Printed::Steps { stack, memory, storage, return_data } = self.printed else { return 0 };
+        let digits = |n: u64| n.checked_ilog10().map_or(1, |log| log as usize + 1);
+        let mut bytes = STRUCT_LOG_BYTES
+            + digits(interp.pc() as u64)
+            + OpCode::new_or_unknown(interp.opcode()).as_str().len()
+            + digits(interp.gas().remaining())
+            + digits(u64::from(interp.message().depth) + 1);
+        if stack {
+            // `,"stack":[]`, and each word quoted in minimal hex with a comma.
+            bytes += 11 + interp.stack().as_slice().iter().map(|word| 6 + (word.bit_len().max(1) - 1) / 4).sum::<usize>();
+        }
+        if memory {
+            // `,"memory":[]`, and each word quoted in hex with a comma.
+            bytes += 12 + interp.memory().len() / 32 * 69;
+        }
+        if return_data {
+            bytes += 2 * interp.return_data().len();
+        }
+        if storage && matches!(interp.opcode(), op::SLOAD | op::SSTORE) {
+            let slots = self.slots.entry(interp.message().destination).or_default();
+            if let Some(key) = interp.stack().peek(0) {
+                slots.insert(key);
+            }
+            bytes += STORAGE_ENTRY_BYTES * slots.len();
+        }
+        bytes
+    }
 }
 
-impl<T: EvmTypesHost, I: Inspector<T>> Inspector<T> for RevmHalts<I> {
+impl RevmTracer<DebugInspector> {
+    /// Wraps the tracer for `opts`, counting toward `budget` what it prints.
+    pub(super) fn geth(inner: DebugInspector, opts: &GethDebugTracingOptions, budget: &Rc<Cell<usize>>) -> Self {
+        let default = &opts.config;
+        let (printed, strip_frames, step_limit) = match &inner {
+            DebugInspector::Default(..) => (
+                Printed::Steps {
+                    stack: !default.disable_stack.unwrap_or_default(),
+                    memory: default.enable_memory.unwrap_or_default(),
+                    storage: !default.disable_storage.unwrap_or_default(),
+                    return_data: default.is_return_data_enabled(),
+                },
+                true,
+                default.limit.filter(|limit| *limit != 0),
+            ),
+            // It records every step's memory and stack, which it prints in part.
+            DebugInspector::Erc7562Tracer(..) => {
+                (Printed::Steps { stack: true, memory: true, storage: false, return_data: false }, false, None)
+            }
+            DebugInspector::CallTracer(_, config) => (
+                Printed::Frames {
+                    logs: config.with_log.unwrap_or_default(),
+                    only_top_call: config.only_top_call.unwrap_or_default(),
+                },
+                false,
+                None,
+            ),
+            DebugInspector::FlatCallTracer(_) => (Printed::Frames { logs: false, only_top_call: false }, false, None),
+            DebugInspector::PreStateTracer(..) => (Printed::Nothing, true, None),
+            DebugInspector::Mux(_, config) => {
+                let call = config.0.get(&GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer));
+                let frames = call.is_some() || config.0.contains_key(&GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::FlatCallTracer));
+                let logs = call
+                    .cloned()
+                    .flatten()
+                    .and_then(|config| config.into_call_config().ok())
+                    .is_some_and(|config| config.with_log.unwrap_or_default());
+                let printed =
+                    if frames { Printed::Frames { logs, only_top_call: false } } else { Printed::Nothing };
+                // A 4byte tracer reads the frames' input.
+                let fourbyte = config.0.contains_key(&GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::FourByteTracer));
+                (printed, !frames && !fourbyte, None)
+            }
+            _ => (Printed::Nothing, false, None),
+        };
+        Self { printed, strip_frames, step_limit, ..Self::parity(inner, budget) }
+    }
+}
+
+impl<T: EvmTypesHost, I: Inspector<T>> Inspector<T> for RevmTracer<I> {
     fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         self.inner.initialize_interp(interp);
     }
 
     fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         self.last.step(interp);
-        let within_limit = self.step_limit.is_none_or(|limit| self.steps < limit);
-        if within_limit && self.memory {
-            self.memory_bytes = self.memory_bytes.saturating_add(2 * interp.memory().len());
-        }
-        self.recording = within_limit && !self.too_big();
+        self.recording = self.step_limit.is_none_or(|limit| self.steps < limit) && !self.too_big();
         if self.recording {
+            let bytes = self.step_bytes(interp);
+            self.print(bytes);
             self.steps += 1;
             self.inner.step(interp);
         }
@@ -156,23 +301,50 @@ impl<T: EvmTypesHost, I: Inspector<T>> Inspector<T> for RevmHalts<I> {
     }
 
     fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {
-        self.inner.log(log, host);
+        if let Printed::Frames { logs: true, .. } = self.printed {
+            self.print(60 + 2 * log.data.data.len() + 69 * log.data.topics().len());
+        }
+        if !self.too_big() {
+            self.inner.log(log, host);
+        }
     }
 
     fn call(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &mut Message<T>) -> Option<MessageResult<T>> {
-        self.inner.call(interp, message)
+        if self.open_frame(message.input.len()) {
+            return self.inner.call(interp, message);
+        }
+        let input = std::mem::take(&mut message.input);
+        let result = self.inner.call(interp, message);
+        message.input = input;
+        result
     }
 
     fn call_end(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &Message<T>, result: &mut MessageResult<T>) {
+        if self.close_frame(result.output.len()) {
+            return self.inner.call_end(interp, message, result);
+        }
+        let output = std::mem::take(&mut result.output);
         self.inner.call_end(interp, message, result);
+        result.output = output;
     }
 
     fn create(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &mut Message<T>) -> Option<MessageResult<T>> {
-        self.inner.create(interp, message)
+        if self.open_frame(message.input.len()) {
+            return self.inner.create(interp, message);
+        }
+        let input = std::mem::take(&mut message.input);
+        let result = self.inner.create(interp, message);
+        message.input = input;
+        result
     }
 
     fn create_end(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &Message<T>, result: &mut MessageResult<T>) {
+        if self.close_frame(result.output.len()) {
+            return self.inner.create_end(interp, message, result);
+        }
+        let output = std::mem::take(&mut result.output);
         self.inner.create_end(interp, message, result);
+        result.output = output;
     }
 
     fn selfdestruct(&mut self, contract: &Address, target: &Address, value: &U256, host: &mut T::Host<'_>) {
@@ -210,10 +382,11 @@ impl Node {
         }
         // reth makes the inspector once, before the first transaction, and fuses it after each.
         let inspector = DebugInspector::new(opts.clone()).map_err(Self::inspector_error)?;
+        let budget = Rc::default();
         let traces = self.trace_transactions(
             &block,
             0..block.transactions.len(),
-            || Ok(RevmHalts::geth(inspector.try_clone().map_err(Self::inspector_error)?, &opts)),
+            || Ok(RevmTracer::geth(inspector.try_clone().map_err(Self::inspector_error)?, &opts, &budget)),
             |index, tx, inspector, detached, evm| {
                 let hash = block.tx_hashes[index];
                 let context = TransactionContext { block_hash: Some(block.hash), tx_index: Some(index), tx_hash: Some(hash) };
@@ -234,7 +407,7 @@ impl Node {
         let mut traces = self.trace_transactions(
             &block,
             index..index + 1,
-            || Ok(RevmHalts::geth(DebugInspector::new(opts.clone()).map_err(Self::inspector_error)?, &opts)),
+            || Ok(RevmTracer::geth(DebugInspector::new(opts.clone()).map_err(Self::inspector_error)?, &opts, &Rc::default())),
             |index, tx, inspector, detached, evm| {
                 let context = TransactionContext { block_hash: Some(block.hash), tx_index: Some(index), tx_hash: Some(hash) };
                 Self::geth_trace(inspector, &opts, Some(context), tx, detached, evm)
@@ -343,7 +516,7 @@ impl Node {
         opts: &GethDebugTracingOptions,
     ) -> Result<Value, RpcError> {
         let inspector = DebugInspector::new(opts.clone()).map_err(Self::inspector_error)?;
-        let inspector = Shared::new(RevmHalts::geth(inspector, opts));
+        let inspector = Shared::new(RevmTracer::geth(inspector, opts, &Rc::default()));
         evm.set_inspector(inspector.handle());
         let detached = evm.transact(tx).map(ExecutedTx::detach);
         evm.clear_inspector();
@@ -355,10 +528,10 @@ impl Node {
     /// rules of revm-inspectors 0.44.3 (base-reth's) that the evm2 port lacks (see
     /// [`Self::revm_geth_trace`]), and the prestate one: the default (non-diff) prestate leaves out
     /// accounts that were empty before the transaction, as geth does even when fees fund them,
-    /// also inside a `muxTracer`. A struct log whose memory alone passes base-reth's response size
-    /// cap is base-reth's response-too-big error.
+    /// also inside a `muxTracer`. A trace that, with the request's earlier ones, prints past
+    /// base-reth's response size cap is base-reth's response-too-big error.
     fn geth_trace(
-        inspector: RevmHalts<DebugInspector>,
+        inspector: RevmTracer<DebugInspector>,
         opts: &GethDebugTracingOptions,
         context: Option<TransactionContext>,
         tx: &Recovered<BaseTxEnvelope>,
@@ -368,6 +541,7 @@ impl Node {
         if inspector.too_big() {
             return Err(Self::response_too_big());
         }
+        let budget = Rc::clone(&inspector.budget);
         let mut inspector = inspector.inner;
         let env = *evm.block();
         let db = evm.overlay_db_mut();
@@ -397,6 +571,31 @@ impl Node {
                 }
             }
             prestate.0 = kept;
+        }
+        // A prestate prints what the transaction touched, counted once built.
+        let accounts = |accounts: &std::collections::BTreeMap<Address, AccountState>| -> usize {
+            accounts
+                .values()
+                .map(|account| {
+                    let code = account.code.as_ref().map_or(0, |code| 2 * code.len());
+                    FRAME_BYTES + code + STORAGE_ENTRY_BYTES * account.storage.len()
+                })
+                .sum()
+        };
+        let printed: usize = std::iter::once(&trace)
+            .chain(match &trace {
+                GethTrace::MuxTracer(mux) => mux.0.values().collect(),
+                _ => Vec::new(),
+            })
+            .map(|trace| match trace {
+                GethTrace::PreStateTracer(PreStateFrame::Default(prestate)) => accounts(&prestate.0),
+                GethTrace::PreStateTracer(PreStateFrame::Diff(diff)) => accounts(&diff.pre) + accounts(&diff.post),
+                _ => 0,
+            })
+            .sum();
+        budget.set(budget.get().saturating_add(printed));
+        if budget.get() > MAX_RESPONSE_SIZE {
+            return Err(Self::response_too_big());
         }
         Ok(trace)
     }
@@ -480,10 +679,11 @@ impl Node {
     /// The localized parity traces of `block`'s transactions in `traced`, with reth's
     /// `TracingInspectorConfig::default_parity`.
     fn parity_traces(&self, block: &StoredBlock, traced: Range<usize>) -> Result<Vec<Vec<Value>>, RpcError> {
+        let budget = Rc::default();
         self.trace_transactions(
             block,
             traced,
-            || Ok(RevmHalts::new(TracingInspector::new(TracingInspectorConfig::default_parity()))),
+            || Ok(RevmTracer::parity(TracingInspector::new(TracingInspectorConfig::default_parity()), &budget)),
             |index, _, inspector, _, _| {
                 let info = TransactionInfo {
                     hash: Some(block.tx_hashes[index]),
@@ -493,6 +693,9 @@ impl Node {
                     block_timestamp: Some(block.header.timestamp),
                     base_fee: block.header.base_fee_per_gas,
                 };
+                if inspector.too_big() {
+                    return Err(Self::response_too_big());
+                }
                 let mut traces = inspector.inner.into_parity_builder().into_localized_transaction_traces(info);
                 for trace in &mut traces {
                     Self::revm_halt(&mut trace.trace.error, true);
@@ -517,11 +720,11 @@ impl Node {
         &self,
         block: &StoredBlock,
         traced: Range<usize>,
-        inspector: impl Fn() -> Result<RevmHalts<I>, RpcError>,
+        inspector: impl Fn() -> Result<RevmTracer<I>, RpcError>,
         mut read: impl FnMut(
             usize,
             &Recovered<BaseTxEnvelope>,
-            RevmHalts<I>,
+            RevmTracer<I>,
             &TxResultWithState<BaseEvmTypes>,
             &mut Evm<'_, BaseEvmTypes>,
         ) -> Result<T, RpcError>,
@@ -939,5 +1142,66 @@ fa5000";
             trace(json!({ "enableMemory": true }))["error"],
             json!({ "code": -32008, "message": "Response is too big", "data": "Exceeded max limit of 167772160" })
         );
+    }
+
+    /// Loops on `JUMPDEST; PUSH1 0; JUMP` until out of gas.
+    const STEP_LOOP: &str = "0x5b600056";
+
+    /// Calls the empty `0x…ef` with 64 KiB of input until out of gas.
+    const CALL_LOOP: &str = "0x5b60006000620100006000600060ef6000f150600056";
+
+    /// Calls the empty `0x…ef` with 64 KiB of input 700 times: about 92 MB of callTracer or
+    /// parity trace, under the 160 MiB cap alone and over it twice.
+    const CALLS_700: &str = "0x6102bc5b60006000620100006000600060ef6000f150600190038060035700";
+
+    /// A deposit to `to` with gas for [`CALLS_700`].
+    fn heavy_deposit(to: &str, nonce: u8) -> Bytes {
+        let tx = TxDeposit {
+            source_hash: B256::with_last_byte(nonce),
+            from: Address::with_last_byte(0x10),
+            to: TxKind::Call(to.parse().unwrap()),
+            gas_limit: 400_000,
+            ..Default::default()
+        };
+        BaseTxEnvelope::Deposit(alloy_consensus::Sealed::new(tx)).encoded_2718().into()
+    }
+
+    /// Every tracer family stops recording once its trace prints past the 160 MiB response cap,
+    /// counted across a block's transactions: a gas-capped loop of steps or of 64 KiB calls is
+    /// response-too-big, while one transaction of two whose traces together pass the cap is not.
+    #[test]
+    fn traces_stop_at_the_response_cap() {
+        let (_, sender) = signed(0, Address::ZERO, 0, Bytes::new());
+        let (steps, calls, calls_700) = (
+            "0x00000000000000000000000000000000000000e1",
+            "0x00000000000000000000000000000000000000e2",
+            "0x00000000000000000000000000000000000000e3",
+        );
+        let node = traced_node(sender, json!({
+            steps: { "balance": "0x0", "code": STEP_LOOP },
+            calls: { "balance": "0x0", "code": CALL_LOOP },
+            calls_700: { "balance": "0x0", "code": CALLS_700 },
+        }));
+        advance(&node, &[l1_info(), heavy_deposit(calls_700, 1), heavy_deposit(calls_700, 2)]);
+        let too_big = json!({ "code": -32008, "message": "Response is too big", "data": "Exceeded max limit of 167772160" });
+        let trace_call = |to: &str, options: Value| {
+            let request = json!({ "from": sender, "to": to, "gas": "0x1c9c380" });
+            call(&node, "debug_traceCall", json!([request, "latest", options]))["error"].clone()
+        };
+        assert_eq!(trace_call(steps, json!({})), too_big, "struct logger");
+        assert_eq!(trace_call(calls, json!({ "tracer": "callTracer" })), too_big, "callTracer");
+        assert_eq!(trace_call(calls, json!({ "tracer": "flatCallTracer" })), too_big, "flatCallTracer");
+        let mux = json!({ "tracer": "muxTracer", "tracerConfig": { "callTracer": {}, "4byteTracer": null } });
+        assert_eq!(trace_call(calls, mux), too_big, "muxTracer");
+        // Tracers that do not print the frames answer.
+        assert_eq!(trace_call(calls, json!({ "tracer": "prestateTracer" })), Value::Null);
+        assert_eq!(trace_call(calls, json!({ "tracer": "callTracer", "tracerConfig": { "onlyTopCall": true } })), Value::Null);
+        let hash = call(&node, "eth_getBlockByNumber", json!(["0x1", false]))["result"]["transactions"][1].clone();
+        let one = call(&node, "debug_traceTransaction", json!([hash, { "tracer": "callTracer" }]))["result"]["calls"].clone();
+        assert_eq!(one.as_array().unwrap().len(), 700);
+        assert_eq!(call(&node, "trace_transaction", json!([hash]))["result"].as_array().unwrap().len(), 701);
+        let block = call(&node, "debug_traceBlockByNumber", json!(["0x1", { "tracer": "callTracer" }]));
+        assert_eq!(block["error"], too_big, "debug_traceBlockByNumber");
+        assert_eq!(call(&node, "trace_block", json!(["0x1"]))["error"], too_big, "trace_block");
     }
 }
