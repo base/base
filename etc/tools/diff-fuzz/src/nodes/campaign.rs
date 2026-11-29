@@ -962,8 +962,8 @@ impl RpcCampaign {
     pub const RECHECK_AFTER_BLOCKS: u64 = 16;
     /// How many times a [`Self::code_before_persistence`] case is asked again while base still
     /// answers null: base/base's persistence falls well over 16 blocks behind while the chain
-    /// follower loads blocks fast.
-    pub const RECHECK_TRIES: u32 = 8;
+    /// follower loads blocks fast (over 128 blocks seen).
+    pub const RECHECK_TRIES: u32 = 32;
     /// Shape suffix of a case asked again after persistence, which is compared as it stands.
     pub const AFTER_PERSISTENCE: &str = ":after-persistence";
     /// When several state-override accounts set both `state` and `stateDiff`, base/base names a
