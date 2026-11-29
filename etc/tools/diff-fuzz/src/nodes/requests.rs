@@ -1,9 +1,12 @@
 //! Generated JSON-RPC requests over what a followed chain holds.
 
-use alloy_consensus::Transaction;
-use alloy_eips::Typed2718;
+use alloy_consensus::{Header, Transaction};
+use alloy_eips::{Encodable2718, Typed2718};
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
-use base_common_consensus::BaseTxEnvelope;
+use alloy_rlp::Decodable;
+use alloy_signer::SignerSync;
+use base_common_base_tx::IntrinsicGas;
+use base_common_consensus::{BaseTxEnvelope, TxBase, TxBaseConstants, TxBaseSigned};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -1480,6 +1483,11 @@ impl<'a> RpcGen<'a> {
                 RpcCase::new("trace", "debug_traceCallMany", Value::Array(params))
             }
             9 => {
+                if self.rng.chance(20)
+                    && let Some(case) = self.underfunded_payer_block()
+                {
+                    return case;
+                }
                 let index = self.index;
                 let block = &index.blocks[self.rng.index(index.blocks.len())];
                 let raw = if self.rng.chance(90) {
@@ -1528,6 +1536,112 @@ impl<'a> RpcGen<'a> {
                 RpcCase::new("trace", "debug_traceBlockByHash", json!([self.block_hash(), config]))
             }
         }
+    }
+
+    /// debug\_traceBlock of a sibling of the head block (same header, so the same base fee and
+    /// parent) holding the head's leading deposits and then a Base transaction (type `0x79`)
+    /// whose fee payer has a nonzero balance that cannot pay: either the max-fee check
+    /// ((gas limit + payer auth gas) × max fee above the balance; a separate or the sender's
+    /// own payer) or, for a self-paid transaction that passes it, the prepay (gas at the
+    /// effective price plus the L1 data fee and the operator fee above the balance). Base-reth
+    /// rejects it with "insufficient funds … have B want R" (finding R22). The block is invalid,
+    /// so the same raw block also serves as an import check (`engine_newPayload`). The payer's
+    /// balance is read at the head, a block above the sibling's parent, so a payer the head block
+    /// touched may land outside the window; every node is still compared. `None` when no funded
+    /// key can be priced into either window.
+    pub fn underfunded_payer_block(&mut self) -> Option<RpcCase> {
+        let head = self.index.head();
+        let mut raw = head.raw.as_ref();
+        alloy_rlp::Header::decode(&mut raw).ok()?;
+        let mut header = Header::decode(&mut raw).ok()?;
+        let base_fee = u128::from(header.base_fee_per_gas?);
+        let keys = Keys::get();
+        let funded: Vec<usize> = (0..Keys::COUNT)
+            .filter(|k| {
+                self.state
+                    .account(&keys.address(*k))
+                    .is_some_and(|a| !a.balance.is_zero() && a.code_hash == KECCAK256_EMPTY)
+            })
+            .collect();
+        if funded.is_empty() {
+            return None;
+        }
+        let key = funded[self.rng.index(funded.len())];
+        let sender = keys.address(key);
+        let others: Vec<usize> = funded.iter().copied().filter(|k| *k != key).collect();
+        let payer_key = (!others.is_empty() && self.rng.chance(30))
+            .then(|| others[self.rng.index(others.len())]);
+        // Self-paid transactions pay no payer auth gas, so only they can pass the max-fee check
+        // and still fail the prepay.
+        let prepay = payer_key.is_none() && self.rng.chance(70);
+        let mut tx = TxBase {
+            chain_id: 8453,
+            sender: None,
+            // A fresh 2D nonce channel starts at sequence 0 whatever the head did.
+            nonce_key: U256::from(self.rng.range(1_000, 1_000_000)),
+            nonce_sequence: 0,
+            valid_after: 0,
+            valid_before: 0,
+            max_priority_fee_per_gas: 0,
+            max_fee_per_gas: 0,
+            gas_limit: 0,
+            account_changes: Vec::new(),
+            calls: Vec::new(),
+            metadata: Bytes::new(),
+            payer: payer_key.map(|k| keys.address(k)),
+        };
+        let sign = |tx: TxBase| -> TxBaseSigned {
+            let signature = keys.signers[key]
+                .sign_hash_sync(&tx.sender_signature_hash())
+                .expect("signing never fails");
+            let mut payer_auth = Vec::new();
+            if let Some(payer_key) = payer_key {
+                let signature = keys.signers[payer_key]
+                    .sign_hash_sync(&tx.payer_signature_hash(sender))
+                    .expect("signing never fails");
+                payer_auth.extend_from_slice(TxBaseConstants::K1_AUTHENTICATOR.as_slice());
+                payer_auth.extend_from_slice(&signature.as_bytes());
+            }
+            TxBaseSigned::new(tx, signature.as_bytes().to_vec().into(), payer_auth.into())
+        };
+        let intrinsic = IntrinsicGas::compute(&sign(tx.clone()), sender);
+        tx.gas_limit =
+            intrinsic.sender_intrinsic().max(intrinsic.sender_floor()) + self.rng.below(20_000);
+        let payer = payer_key.map_or(sender, |k| keys.address(k));
+        let balance = self.state.balance(&payer);
+        let charged = U256::from(tx.gas_limit + intrinsic.payer_auth_cost);
+        // The highest max fee the balance covers leaves less than `charged` wei over, which
+        // the L1 data fee alone exceeds; one more wei per gas (or a few) fails the max-fee check.
+        let covered = balance / charged;
+        let max_fee =
+            if prepay { covered } else { covered + U256::from(1 + self.rng.below(1_000)) };
+        let max_fee = u128::try_from(max_fee).ok().filter(|fee| *fee >= base_fee)?;
+        tx.max_fee_per_gas = max_fee;
+        tx.max_priority_fee_per_gas = max_fee - base_fee;
+        let mut txs: Vec<Bytes> = head
+            .txs
+            .iter()
+            .map(|i| &self.index.txs[*i])
+            .take_while(|tx| tx.tx_type == 0x7e)
+            .map(|tx| tx.raw.clone())
+            .collect();
+        txs.push(sign(tx).encoded_2718().into());
+        header.transactions_root =
+            alloy_trie::root::ordered_trie_root_with_encoder(&txs, |tx, buf| {
+                buf.extend_from_slice(tx)
+            });
+        let config = self.block_tracer_config("callTracer");
+        let block = ChainIndex::block_rlp(&header, &txs);
+        let mut case = RpcCase::new("trace", "debug_traceBlock", json!([block, config]));
+        let label = if prepay {
+            "prepay"
+        } else if payer_key.is_some() {
+            "maxFee:payer"
+        } else {
+            "maxFee"
+        };
+        case.shape = format!("{}:underfundedPayer:{label}", case.shape);
+        Some(case)
     }
 
     /// The `trace_` namespace (Parity-style traces).
