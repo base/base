@@ -96,6 +96,7 @@ impl RpcConfig {
 }
 
 mod base_tx;
+mod account;
 mod blocks;
 mod call;
 mod config;
@@ -146,7 +147,7 @@ impl Node {
     }
 
     fn rpc_once(&self, method: &str, p: &Value) -> Result<Value, RpcError> {
-        if let Some(result) = self.rpc_blocks(method, p).or_else(|| self.rpc_call(method, p)).or_else(|| self.rpc_filters(method, p)).or_else(|| self.rpc_fees(method, p)).or_else(|| self.rpc_sequencer(method, p)).or_else(|| self.rpc_config_method(method)).or_else(|| self.rpc_trace(method, p)).or_else(|| self.rpc_simulate(method, p)).or_else(|| self.rpc_misc(method, p)) {
+        if let Some(result) = self.rpc_blocks(method, p).or_else(|| self.rpc_call(method, p)).or_else(|| self.rpc_filters(method, p)).or_else(|| self.rpc_fees(method, p)).or_else(|| self.rpc_sequencer(method, p)).or_else(|| self.rpc_config_method(method)).or_else(|| self.rpc_trace(method, p)).or_else(|| self.rpc_simulate(method, p)).or_else(|| self.rpc_misc(method, p)).or_else(|| self.rpc_account(method, p)) {
             return result;
         }
         match method {
@@ -160,14 +161,25 @@ impl Node {
             "eth_blockNumber" => {
                 Ok(json!(U64::from(self.chain.read().expect("chain lock").head().number())))
             }
-            "eth_getBlockByNumber" | "eth_getBlockByHash" => {
+            "eth_getBlockByNumber" | "eth_getBlockByHash" | "eth_getHeaderByNumber" | "eth_getHeaderByHash" => {
+                let header = method.starts_with("eth_getHeader");
                 // reth parses every parameter before it resolves the block.
-                let full: bool = param(p, 1)?;
+                let full: bool = if header { false } else { param(p, 1)? };
                 let block = match self.block_by_hash_or_tag(method.ends_with("ByHash"), p.get(0))? {
                     Some(block) => Some(block),
                     None => self.block_below_start(p.get(0))?,
                 };
-                Ok(block.map_or(Value::Null, |block| self.block_json(&block, full)))
+                Ok(block.map_or(Value::Null, |block| {
+                    let mut json = self.block_json(&block, full);
+                    if header {
+                        // The block's RPC form without its body; `size` stays the block's.
+                        let object = json.as_object_mut().expect("blocks serialize to objects");
+                        for body in ["uncles", "transactions", "withdrawals"] {
+                            object.remove(body);
+                        }
+                    }
+                    json
+                }))
             }
             "eth_getTransactionCount" if param::<Option<U256>>(p, 2)?.is_some_and(|key| !key.is_zero()) => {
                 let address: Address = param(p, 0)?;
@@ -217,23 +229,7 @@ impl Node {
                 if let Some(store) = store {
                     return self.history_proof(&store, p.get(2), address, &keys);
                 }
-                // reth checks the window on the block's number before looking a numbered block up.
-                let target = match p.get(2).map(|tag| serde_json::from_value::<BlockId>(tag.clone())) {
-                    Some(Ok(BlockId::Number(BlockNumberOrTag::Number(number)))) => number,
-                    Some(Ok(BlockId::Number(BlockNumberOrTag::Earliest))) => 0,
-                    // The provider has no pending block.
-                    Some(Ok(BlockId::Number(BlockNumberOrTag::Pending))) => {
-                        return Err(RpcError::new(-32001, "block not found: pending"));
-                    }
-                    // A hash is looked up as given, so an unknown one keeps `canonical`.
-                    _ => self.find_block(p.get(2))?.ok_or_else(|| Self::block_not_found(p.get(2)))?.number(),
-                };
-                let head = self.chain.read().expect("chain lock").head().number();
-                if head.saturating_sub(target) > self.rpc_config.eth_proof_window {
-                    return Err(RpcError::invalid_params(
-                        "distance to target block exceeds maximum proof window".into(),
-                    ));
-                }
+                self.ensure_within_proof_window(p.get(2))?;
                 let block = self.state_block(p.get(2))?;
                 self.proof(&block, address, &keys)
             }
@@ -406,10 +402,31 @@ impl Node {
         Ok(json!(word & U256::from(u64::MAX)))
     }
 
+    /// reth's `ensure_within_proof_window`: the block `tag` names is at most
+    /// `--rpc.eth-proof-window` blocks below the head. It checks a number before looking the
+    /// block up.
+    fn ensure_within_proof_window(&self, tag: Option<&Value>) -> Result<(), RpcError> {
+        let target = match tag.map(|tag| serde_json::from_value::<BlockId>(tag.clone())) {
+            Some(Ok(BlockId::Number(BlockNumberOrTag::Number(number)))) => number,
+            Some(Ok(BlockId::Number(BlockNumberOrTag::Earliest))) => 0,
+            // The provider has no pending block.
+            Some(Ok(BlockId::Number(BlockNumberOrTag::Pending))) => {
+                return Err(RpcError::new(-32001, "block not found: pending"));
+            }
+            // A hash is looked up as given, so an unknown one keeps `canonical`.
+            _ => self.find_block(tag)?.ok_or_else(|| Self::block_not_found(tag))?.number(),
+        };
+        let head = self.chain.read().expect("chain lock").head().number();
+        if head.saturating_sub(target) > self.rpc_config.eth_proof_window {
+            return Err(RpcError::invalid_params("distance to target block exceeds maximum proof window".into()));
+        }
+        Ok(())
+    }
+
     /// `eth_getProof` at the post-state of `block`.
     /// The state is opened after the chain lock is released: a proof below the head walks the
     /// in-memory blocks it reverts or overlays, many at a deep in-memory layer.
-    fn proof(&self, block: &StoredBlock, address: Address, keys: &[JsonStorageKey]) -> Result<Value, RpcError> {
+    pub(super) fn proof(&self, block: &StoredBlock, address: Address, keys: &[JsonStorageKey]) -> Result<Value, RpcError> {
         let deadline = std::time::Instant::now() + STATE_OPEN_WINDOW;
         while std::time::Instant::now() < deadline {
             let parts = {

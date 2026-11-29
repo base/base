@@ -216,6 +216,14 @@ impl crate::Node {
                 block_number "block_number" "blockNumber": opt BlockId,
                 state_overrides "state_overrides" "stateOverrides": opt StateOverride,
                 block_overrides "block_overrides" "blockOverrides": opt Box<BlockOverrides>),
+            "eth_getHeaderByNumber" => signature!(raw; hash "hash" "hash": req BlockNumberOrTag),
+            "eth_getHeaderByHash" => signature!(raw; hash "hash" "hash": req B256),
+            "eth_getAccount" | "eth_getAccountInfo" => {
+                signature!(raw; address "address" "address": req Address, block "block" "block": req BlockId)
+            }
+            "eth_getStorageValues" => signature!(raw;
+                requests "requests" "requests": req std::collections::HashMap<Address, Vec<JsonStorageKey>>,
+                block_number "block_number" "blockNumber": opt BlockId),
             "eth_simulateV1" => signature!(raw;
                 opts "opts" "opts": req alloy_rpc_types_eth::simulate::SimulatePayload<BaseTransactionRequest>,
                 block_number "block_number" "blockNumber": opt BlockId),
