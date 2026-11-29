@@ -9,10 +9,15 @@ use alloy_consensus::transaction::Recovered;
 use alloy_eips::{BlockId, BlockNumberOrTag, eip2718::Encodable2718};
 use alloy_primitives::B256;
 use alloy_rpc_types_eth::{TransactionInfo, TransactionRequest};
-use alloy_rpc_types_trace::geth::{GethDebugTracingCallOptions, GethDebugTracingOptions, TraceResult};
+use alloy_rpc_types_trace::geth::{
+    GethDebugTracingCallOptions, GethDebugTracingOptions, GethTrace, PreStateFrame, PreStateMode, TraceResult,
+};
 use base_common_rpc_types::BaseTransactionRequest;
 use base_tiger_evm::{BaseBlockExecutor, BaseEvmTypes, BaseTxEnvelope, Transactions};
-use evm2::{Evm, ExecutedTx, Inspector, TxResultWithState, evm::Db};
+use evm2::{
+    Evm, ExecutedTx, Inspector, TxResultWithState,
+    evm::{Db, DynDatabase},
+};
 use evm2_inspectors::tracing::{
     DebugInspector, DebugInspectorError, TracingInspector, TracingInspectorConfig, TransactionContext,
 };
@@ -58,13 +63,10 @@ impl Node {
             &block,
             0..block.transactions.len(),
             || inspector.try_clone().map_err(Self::inspector_error),
-            |index, tx, mut inspector, detached, evm| {
+            |index, tx, inspector, detached, evm| {
                 let hash = block.tx_hashes[index];
                 let context = TransactionContext { block_hash: Some(block.hash), tx_index: Some(index), tx_hash: Some(hash) };
-                let env = *evm.block();
-                let result = inspector
-                    .get_result(Some(context), tx, &env, detached, evm.overlay_db_mut())
-                    .map_err(Self::inspector_error)?;
+                let result = Self::geth_trace(inspector, Some(context), tx, detached, evm)?;
                 Ok(TraceResult::Success { result, tx_hash: Some(hash) })
             },
         )?;
@@ -82,10 +84,9 @@ impl Node {
             &block,
             index..index + 1,
             || DebugInspector::new(opts.clone()).map_err(Self::inspector_error),
-            |index, tx, mut inspector, detached, evm| {
+            |index, tx, inspector, detached, evm| {
                 let context = TransactionContext { block_hash: Some(block.hash), tx_index: Some(index), tx_hash: Some(hash) };
-                let env = *evm.block();
-                inspector.get_result(Some(context), tx, &env, detached, evm.overlay_db_mut()).map_err(Self::inspector_error)
+                Self::geth_trace(inspector, Some(context), tx, detached, evm)
             },
         )?;
         Ok(json!(traces.pop().expect("one transaction is traced")))
@@ -195,12 +196,49 @@ impl Node {
         let detached = evm.transact(tx).map(ExecutedTx::detach);
         evm.clear_inspector();
         let detached = detached.map_err(Self::handler_error)?;
+        Ok(json!(Self::geth_trace(inspector.into_inner(), None, tx, &detached, evm)?))
+    }
+
+    /// `DebugInspector::get_result` for a transaction `evm` ran but did not commit, with the
+    /// prestate rule of revm-inspectors 0.44.3 (base-reth's) that the evm2 port lacks: the default
+    /// (non-diff) prestate leaves out accounts that were empty before the transaction, as geth
+    /// does even when fees fund them, also inside a `muxTracer`.
+    fn geth_trace(
+        mut inspector: DebugInspector,
+        context: Option<TransactionContext>,
+        tx: &Recovered<BaseTxEnvelope>,
+        detached: &TxResultWithState<BaseEvmTypes>,
+        evm: &mut Evm<'_, BaseEvmTypes>,
+    ) -> Result<GethTrace, RpcError> {
         let env = *evm.block();
-        let trace = inspector
-            .into_inner()
-            .get_result(None, tx, &env, &detached, evm.overlay_db_mut())
-            .map_err(Self::inspector_error)?;
-        Ok(json!(trace))
+        let db = evm.overlay_db_mut();
+        let mut trace = inspector.get_result(context, tx, &env, detached, db).map_err(Self::inspector_error)?;
+        let prestates: Vec<&mut PreStateMode> = match &mut trace {
+            GethTrace::PreStateTracer(PreStateFrame::Default(prestate)) => vec![prestate],
+            GethTrace::MuxTracer(mux) => mux
+                .0
+                .values_mut()
+                .filter_map(|trace| match trace {
+                    GethTrace::PreStateTracer(PreStateFrame::Default(prestate)) => Some(prestate),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        for prestate in prestates {
+            let mut kept = std::collections::BTreeMap::new();
+            for (address, account) in std::mem::take(&mut prestate.0) {
+                let before = db
+                    .get_account(&address)
+                    .map_err(|code| RpcError::internal(format!("database error {code:?}")))?
+                    .unwrap_or_default();
+                if !before.is_empty() {
+                    kept.insert(address, account);
+                }
+            }
+            prestate.0 = kept;
+        }
+        Ok(trace)
     }
 
     /// reth's `trace_block`: the parity traces of every transaction, in order; `[]` for a block
@@ -408,15 +446,15 @@ mod tests {
         reply(node, &body.to_string()).expect("a request is answered")
     }
 
-    /// A node whose genesis holds [`COUNTER`], the fee vaults with one wei each, `funded` with
-    /// 1 ETH and the `L1Block` fee parameters (base fee 1000, base fee scalar 1000), serving `debug_`.
+    /// A node whose genesis holds [`COUNTER`], the fee vaults but the (empty) operator fee vault
+    /// with one wei each, `funded` with 1 ETH and the `L1Block` fee parameters (base fee 1000,
+    /// base fee scalar 1000), serving `debug_`.
     fn traced_node(funded: Address, alloc: Value) -> crate::Node {
         let mut genesis_alloc = json!({
             COUNTER: { "balance": "0x0", "code": "0x60005460010160005500" },
             "0x4200000000000000000000000000000000000011": { "balance": "0x1" },
             "0x4200000000000000000000000000000000000019": { "balance": "0x1" },
             "0x420000000000000000000000000000000000001a": { "balance": "0x1" },
-            "0x420000000000000000000000000000000000001b": { "balance": "0x1" },
             "0x4200000000000000000000000000000000000015": { "balance": "0x1", "storage": {
                 "0x0000000000000000000000000000000000000000000000000000000000000001": "0x00000000000000000000000000000000000000000000000000000000000003e8",
                 "0x0000000000000000000000000000000000000000000000000000000000000003": "0x00000000000000000000000000000000000003e8000000000000000000000000"
@@ -458,19 +496,17 @@ mod tests {
         assert_eq!(
             pre,
             json!([
-                { "txHash": hashes[0], "result": {
-                    depositor: { "balance": "0x0" },
-                    "0x4200000000000000000000000000000000000015": { "balance": "0x1" },
-                } },
+                // The depositor is empty before its first deposit.
+                { "txHash": hashes[0], "result": { "0x4200000000000000000000000000000000000015": { "balance": "0x1" } } },
                 { "txHash": hashes[1], "result": { depositor: { "balance": "0x0", "nonce": 1 }, COUNTER: counter(0) } },
                 { "txHash": hashes[2], "result": { depositor: { "balance": "0x0", "nonce": 2 }, COUNTER: counter(1) } },
+                // The recipient and the operator fee vault (an operator fee of 0) were empty before
+                // it: base-reth leaves them out, as geth does.
                 { "txHash": hashes[3], "result": {
                     sender.as_str(): { "balance": "0xde0b6b3a7640000" },
-                    "0x0202020202020202020202020202020202020202": { "balance": "0x0" },
                     "0x4200000000000000000000000000000000000011": { "balance": "0x1" },
                     "0x4200000000000000000000000000000000000019": { "balance": "0x1" },
                     "0x420000000000000000000000000000000000001a": { "balance": "0x1" },
-                    "0x420000000000000000000000000000000000001b": { "balance": "0x1" },
                 } },
             ])
         );
