@@ -82,6 +82,8 @@ struct Observed {
     events: AtomicU64,
     busy: AtomicI64,
     drops: Mutex<Vec<Value>>,
+    /// Errors and other warnings, reported for triage but not compared.
+    errors: Mutex<Vec<Value>>,
 }
 
 struct ObserveLayer(Arc<Observed>);
@@ -117,6 +119,14 @@ impl<S: Subscriber> Layer<S> for ObserveLayer {
             return;
         }
         self.0.events.fetch_add(1, Ordering::Relaxed);
+        if *meta.level() <= Level::WARN && !DROP_TARGETS.contains(&meta.target()) {
+            let mut fields = Fields::default();
+            event.record(&mut fields);
+            let mut errors = self.0.errors.lock().expect("errors");
+            if errors.len() < 50 {
+                errors.push(json!({"target": meta.target(), "message": fields.message}));
+            }
+        }
         if *meta.level() == Level::WARN && DROP_TARGETS.contains(&meta.target()) {
             let mut fields = Fields::default();
             event.record(&mut fields);
@@ -452,6 +462,7 @@ impl Adapter {
         let state = *node.engine_state.borrow();
         let resets = std::mem::take(&mut *self.shared.resets.lock().expect("resets"));
         let drops = std::mem::take(&mut *self.observed.drops.lock().expect("drops"));
+        let errors = std::mem::take(&mut *self.observed.errors.lock().expect("errors"));
         json!({
             "safe": state.sync_state.safe_head(),
             "finalized": state.sync_state.finalized_head(),
@@ -459,6 +470,7 @@ impl Adapter {
             "origin": *node.origin.borrow(),
             "resets": resets.iter().map(|r| json!({"safeHead": r})).collect::<Vec<_>>(),
             "drops": drops,
+            "errors": errors,
         })
     }
 
@@ -475,6 +487,7 @@ impl Adapter {
                 // What the previous node logged while shutting down is not this op's.
                 self.shared.resets.lock().expect("resets").clear();
                 self.observed.drops.lock().expect("drops").clear();
+                self.observed.errors.lock().expect("errors").clear();
                 let start =
                     self.start.as_ref().ok_or_else(|| eyre::eyre!("restart before start"))?;
                 *shared.failure.lock().expect("failure") = None;
