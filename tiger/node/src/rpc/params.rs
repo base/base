@@ -165,7 +165,11 @@ impl crate::Node {
             "eth_getBlockByNumber" => {
                 signature!(raw; number "number" "number": req BlockNumberOrTag, full "full" "full": req bool)
             }
-            "debug_chainConfig" => Vec::new(),
+            "debug_chainConfig" | "admin_nodeInfo" | "admin_peers" => Vec::new(),
+            "admin_addPeer" => signature!(raw; record "record" "record": req super::admin::Enode),
+            "admin_removePeer" | "admin_addTrustedPeer" | "admin_removeTrustedPeer" => {
+                signature!(raw; record "record" "record": req super::admin::AnyNode)
+            }
             "debug_codeByHash" => {
                 signature!(raw; hash "hash" "hash": req B256, block_id "block_id" "blockId": opt BlockId)
             }

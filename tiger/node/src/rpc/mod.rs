@@ -95,6 +95,7 @@ impl RpcConfig {
     }
 }
 
+mod admin;
 mod base_tx;
 mod account;
 mod blocks;
@@ -149,7 +150,7 @@ impl Node {
     }
 
     fn rpc_once(&self, method: &str, p: &Value) -> Result<Value, RpcError> {
-        if let Some(result) = self.rpc_blocks(method, p).or_else(|| self.rpc_call(method, p)).or_else(|| self.rpc_filters(method, p)).or_else(|| self.rpc_fees(method, p)).or_else(|| self.rpc_sequencer(method, p)).or_else(|| self.rpc_config_method(method)).or_else(|| self.rpc_trace(method, p)).or_else(|| self.rpc_simulate(method, p)).or_else(|| self.rpc_misc(method, p)).or_else(|| self.rpc_account(method, p)).or_else(|| self.rpc_debug(method, p)) {
+        if let Some(result) = self.rpc_blocks(method, p).or_else(|| self.rpc_call(method, p)).or_else(|| self.rpc_filters(method, p)).or_else(|| self.rpc_fees(method, p)).or_else(|| self.rpc_sequencer(method, p)).or_else(|| self.rpc_config_method(method)).or_else(|| self.rpc_trace(method, p)).or_else(|| self.rpc_simulate(method, p)).or_else(|| self.rpc_misc(method, p)).or_else(|| self.rpc_account(method, p)).or_else(|| self.rpc_debug(method, p)).or_else(|| self.rpc_admin(method, p)) {
             return result;
         }
         match method {
