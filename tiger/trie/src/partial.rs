@@ -389,8 +389,14 @@ impl PartialState {
                 }
             }
         }
+        // Code is keyed by its hash, so a stored one is the same: a witness names every code its
+        // block runs, and analyzing and rewriting each again was a large part of a commit.
+        let bytecodes = db.dbi(Table::Bytecodes);
         for code in codes {
-            txn.put(db.dbi(Table::Bytecodes), keccak256(code).as_slice(), &BytecodeCodec::encode(code))?;
+            let hash = keccak256(code);
+            if txn.get(bytecodes, hash.as_slice())?.is_none() {
+                txn.put(bytecodes, hash.as_slice(), &BytecodeCodec::encode(code))?;
+            }
         }
         Ok(())
     }
