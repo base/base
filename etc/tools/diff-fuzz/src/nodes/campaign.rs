@@ -734,6 +734,7 @@ impl RpcCampaign {
             .or_else(|| Self::persisted_blockhash(case, head, &normalized))
             .or_else(|| Self::trace_filter_below_first(case, first_block, &normalized))
             .or_else(|| Self::precompile_code(case, &normalized))
+            .or_else(|| Self::native_precompile_move(case, &normalized))
             .or_else(|| Self::overflowing_balance(case, &normalized))
             .or_else(|| Self::proofs_history_lag(&normalized))
             .or_else(|| {
@@ -984,6 +985,13 @@ impl RpcCampaign {
     /// accepted as won't-fix (tiger/SCOPE.md, d02834f60).
     pub const ACCEPTED_PRECOMPILE_CODE: &str =
         "accepted: code override on a precompile (R7, won't fix)";
+    /// An eth\_simulateV1 `movePrecompileToAddress` override whose source is a Base native
+    /// precompile at a fixed address (`0x8453…`, `0x8130…`): base/base moves it, tiger answers
+    /// "account … is not a precompile" (finding R21). No transaction can move a precompile;
+    /// accepted (tiger/SCOPE.md). Whatever base answers after the move, such as its error
+    /// rendering a simulated 0x79 transaction, falls under it too.
+    pub const ACCEPTED_NATIVE_PRECOMPILE_MOVE: &str =
+        "accepted: movePrecompileToAddress of a native precompile (R21)";
     /// A `state` or `stateDiff` override on an account without code and with nonce 0: a later
     /// CREATE onto it reads the slots as zero in revm and keeps them in evm2 (simulate finding
     /// 3ae7155fe7fe). Only overrides reach it: on chain an account with storage has code or a
@@ -1530,6 +1538,31 @@ impl RpcCampaign {
             .then_some((Self::ACCEPTED_PRECOMPILE_CODE, base))
     }
 
+    /// [`Self::ACCEPTED_NATIVE_PRECOMPILE_MOVE`] with base's index, when the nodes disagree on an
+    /// eth\_simulateV1 request with a `movePrecompileToAddress` override (see
+    /// [`Self::state_overrides`]) on a fixed-address native precompile (see
+    /// [`Self::is_fixed_native_precompile`]).
+    pub fn native_precompile_move(
+        case: &RpcCase,
+        normalized: &[(String, Value)],
+    ) -> Option<(&'static str, usize)> {
+        let base = normalized.iter().position(|(n, _)| n == "base")?;
+        if case.method != "eth_simulateV1"
+            || normalized.iter().all(|(_, v)| *v == normalized[base].1)
+        {
+            return None;
+        }
+        let body: Value = serde_json::from_str(&case.body).ok()?;
+        Self::state_overrides(&body)
+            .iter()
+            .flat_map(|m| m.iter())
+            .any(|(address, o)| {
+                o.get("movePrecompileToAddress").is_some()
+                    && address.parse::<Address>().is_ok_and(Self::is_fixed_native_precompile)
+            })
+            .then_some((Self::ACCEPTED_NATIVE_PRECOMPILE_MOVE, base))
+    }
+
     /// Addresses whose state override sets `state` or `stateDiff` and neither non-empty code nor
     /// a nonzero nonce: candidates for [`Self::ACCEPTED_STORAGE_ONLY_OVERRIDE`], which applies
     /// when the account has no code and nonce 0 on chain either.
@@ -1620,9 +1653,14 @@ impl RpcCampaign {
     /// Whether `address` is a Base native precompile: the `0x8453…` and `0x8130…` system
     /// precompiles (two prefix bytes, zeros, two index bytes) or the B-20 token range.
     pub fn is_native_precompile(address: Address) -> bool {
+        Self::is_fixed_native_precompile(address) || B20Variant::has_b20_prefix(address)
+    }
+
+    /// Whether `address` is a Base native precompile at a fixed address: the `0x8453…` and
+    /// `0x8130…` system precompiles (two prefix bytes, zeros, two index bytes).
+    pub fn is_fixed_native_precompile(address: Address) -> bool {
         let bytes = address.as_slice();
-        (matches!(bytes[..2], [0x84, 0x53] | [0x81, 0x30]) && bytes[2..18].iter().all(|b| *b == 0))
-            || B20Variant::has_b20_prefix(address)
+        matches!(bytes[..2], [0x84, 0x53] | [0x81, 0x30]) && bytes[2..18].iter().all(|b| *b == 0)
     }
 
     /// [`Self::ACCEPTED_OVERFLOWING_BALANCE`] with base's index, when the nodes disagree on an
@@ -2535,10 +2573,7 @@ mod tests {
             None
         );
         assert_eq!(
-            RpcCampaign::before_persistence(
-                &case,
-                &nodes(json!("0x01"), code.clone(), code)
-            ),
+            RpcCampaign::before_persistence(&case, &nodes(json!("0x01"), code.clone(), code)),
             None
         );
         // B14: any answer of base's to debug_traceCallMany the tiger nodes agree against.
@@ -2716,6 +2751,54 @@ mod tests {
         ] {
             assert!(RpcCampaign::storage_only_overrides(&case(o)).is_empty());
         }
+    }
+
+    #[test]
+    fn native_precompile_move_needs_a_fixed_native_source() {
+        let differ = vec![
+            ("base".to_owned(), json!({"id": 1, "result": []})),
+            ("tiger".to_owned(), json!({"id": 1, "error": {"code": -32000, "message": "x"}})),
+        ];
+        let same = vec![differ[0].clone(), ("tiger".to_owned(), differ[0].1.clone())];
+        let to = "0xb6ef2cb0462a74b3f02fcf431db9a826ab6c5792";
+        let simulate = |source: &str, key: &str| {
+            let blocks =
+                json!([{"calls": []}, {"stateOverrides": {source: {key: to}}, "calls": []}]);
+            RpcCase::new(
+                "simulate",
+                "eth_simulateV1",
+                json!([{"blockStateCalls": blocks}, "latest"]),
+            )
+        };
+        let move_of = |source: &str| simulate(source, "movePrecompileToAddress");
+        for source in [
+            "0x8453000000000000000000000000000000000002",
+            "0x813000000000000000000000000000000000aa01",
+        ] {
+            assert_eq!(
+                RpcCampaign::native_precompile_move(&move_of(source), &differ),
+                Some((RpcCampaign::ACCEPTED_NATIVE_PRECOMPILE_MOVE, 0))
+            );
+            // Agreeing nodes need no explanation.
+            assert_eq!(RpcCampaign::native_precompile_move(&move_of(source), &same), None);
+        }
+        // Not accepted: moving a fixed precompile, a B-20 token or an ordinary account, another
+        // override on a native precompile, or the same override outside eth_simulateV1.
+        for source in [
+            "0x0000000000000000000000000000000000000004",
+            "0xb2000000000000000000016fec4ff1be66643835",
+            "0x8453000000000000000000000000000000100002",
+        ] {
+            assert_eq!(RpcCampaign::native_precompile_move(&move_of(source), &differ), None);
+        }
+        let native = "0x8453000000000000000000000000000000000002";
+        assert_eq!(RpcCampaign::native_precompile_move(&simulate(native, "nonce"), &differ), None);
+        let call = RpcCase::new(
+            "call",
+            "eth_call",
+            json!([{"to": native}, "latest", {native: {"movePrecompileToAddress": to}}]),
+        );
+        assert_eq!(RpcCampaign::native_precompile_move(&call, &differ), None);
     }
 
     #[test]
