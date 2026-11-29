@@ -145,6 +145,10 @@ fn params<T: serde::de::DeserializeOwned>(params: &Value, index: usize) -> Resul
     serde_json::from_value(value).map_err(|error| RpcError::invalid_params(error.to_string()))
 }
 
+/// How long a stateless node's validation waits for a witness it prefers before it falls back
+/// to proofs.
+const WITNESS_BEFORE_PROOFS: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl Node {
     /// Answers one `engine_*` method.
     pub fn engine(&self, method: &str, params_value: &Value) -> Result<Value, RpcError> {
@@ -401,6 +405,17 @@ impl Node {
         transactions: &[Bytes],
     ) -> Result<Result<(crate::Validated, Option<Validation>), Imported>, RpcError> {
         let db = std::sync::Arc::clone(&self.chain.read().expect("chain lock").db);
+        // A stateless node waits briefly, holding no chain lock, for a witness it takes over
+        // proofs (near a tiger upstream's head, or prefetched): a tip block's newPayload usually
+        // reaches the upstream at the same moment, and it builds the witness once it imported
+        // the block. Without it in time the block falls back to proofs at its parent, which the
+        // upstream has, rather than answering SYNCING while its consensus node waits.
+        if let Some(witnesses) = &self.witnesses
+            && db.is_partial()
+            && (self.upstream_witness(header.number) || witnesses.pending(&hash))
+        {
+            witnesses.wait(hash, header.number, WITNESS_BEFORE_PROOFS);
+        }
         Self::across_unwinds(&db, || self.validate_block_once(header, hash, transactions))
     }
 
@@ -517,9 +532,8 @@ impl Node {
         let stateless = chain.db.is_partial()
             && self.upstream.is_some()
             && parent.hash == chain.head().hash
-            && !self.upstream_witness(header.number)
-            // A witness on its way (prefetched for a pipelined stretch) beats rounds of proofs.
-            && !self.witnesses.as_ref().is_some_and(|witnesses| witnesses.pending(&hash));
+            // A witness that arrived (see `validate_block`) beats rounds of proofs.
+            && !self.witnesses.as_ref().is_some_and(|witnesses| witnesses.ready(&hash));
         // With witnesses from tiger peers (tp2p), one witness beats rounds of upstream proofs.
         #[cfg(feature = "tp2p")]
         let stateless = stateless && self.tp2p.get().is_none();

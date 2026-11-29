@@ -31,9 +31,9 @@ pub const WITNESS_WORKERS: usize = 64;
 /// A witness fetch slower than this is logged.
 const SLOW_WITNESS: Duration = Duration::from_secs(10);
 /// How often, and how many times, a witness is asked again while the upstream does not have its
-/// block yet (10 s in all).
-const UNKNOWN_BLOCK_POLL: Duration = Duration::from_millis(250);
-const UNKNOWN_BLOCK_POLLS: usize = 40;
+/// block yet (10 s in all): a tip block reaches the upstream about when it reaches this node.
+const UNKNOWN_BLOCK_POLL: Duration = Duration::from_millis(50);
+const UNKNOWN_BLOCK_POLLS: usize = 200;
 /// Fetches of one block's witness before its import fails.
 const MAX_WITNESS_ATTEMPTS: usize = 3;
 /// Fetched witnesses kept until taken; older ones (of blocks that never came) are dropped.
@@ -528,6 +528,11 @@ impl Witnesses {
     pub fn pending(&self, hash: &B256) -> bool {
         let slots = self.shared.0.lock().expect("witness slots");
         slots.ready.contains_key(hash) || slots.inflight.contains(hash)
+    }
+
+    /// Whether the witness of block `hash` has arrived (not a failed fetch).
+    pub fn ready(&self, hash: &B256) -> bool {
+        self.shared.0.lock().expect("witness slots").ready.get(hash).is_some_and(Result::is_ok)
     }
 
     /// The fetched witness of block `hash`, removed, if it has arrived.
