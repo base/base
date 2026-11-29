@@ -194,6 +194,9 @@ enum Command {
         /// Percentage of fresh stateless starts at `latest`.
         #[arg(long, default_value_t = 30)]
         latest_percent: u64,
+        /// Percentage of chaos actions that hold the safe-head database's own tmpfs full.
+        #[arg(long, default_value_t = 0)]
+        safedb_hold_percent: u64,
     },
 }
 
@@ -225,6 +228,7 @@ fn main() -> eyre::Result<()> {
             stateless_behind,
             fresh_percent,
             latest_percent,
+            safedb_hold_percent,
         } => {
             let violations = ClChaos::run(ClChaosConfig {
                 root,
@@ -244,6 +248,7 @@ fn main() -> eyre::Result<()> {
                 stateless_behind,
                 fresh_percent,
                 latest_percent,
+                safedb_hold_percent,
             })?;
             println!("{}", json!({ "violations": violations.len() }));
         }

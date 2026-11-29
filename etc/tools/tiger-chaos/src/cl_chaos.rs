@@ -25,7 +25,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{NodeProcs, StoreFault};
+use crate::{NodeProcs, SmallDisk, StoreFault};
 
 /// Settings of an EL+CL crash campaign.
 #[derive(Debug, Clone)]
@@ -66,6 +66,9 @@ pub struct ClChaosConfig {
     pub fresh_percent: u64,
     /// Percentage of fresh starts at `latest`, which must land on the upstream's finalized block.
     pub latest_percent: u64,
+    /// Percentage of chaos actions that hold the safe-head database's file system full (it is
+    /// mounted as a tmpfs of its own, filled with a ballast) for 5 to 60 seconds while tiger runs.
+    pub safedb_hold_percent: u64,
 }
 
 /// A violation of the EL+CL crash mode.
@@ -206,6 +209,9 @@ pub struct ClChaos {
     /// The start block of a fresh stateless datadir whose CL has not reset onto the backfilled
     /// chain yet.
     backfill: Option<u64>,
+    /// The newest L1 block the safe-head database held after a full-disk hold: every later
+    /// replay of the file must still reach it.
+    hold_mark: Option<u64>,
 }
 
 impl ClChaos {
@@ -232,7 +238,21 @@ impl ClChaos {
             shared: Arc::new(ClShared::default()),
             expected_death: Arc::new(AtomicBool::new(false)),
             backfill: None,
+            hold_mark: None,
         };
+        if this.config.safedb_hold_percent > 0
+            && let Some(dir) = this.config.safedb.parent()
+        {
+            // The safe-head database gets a file system of its own to fill (kept across the
+            // campaign's datadir wipes).
+            fs::create_dir_all(dir)?;
+            let mounted = fs::read_to_string("/proc/mounts")?
+                .lines()
+                .any(|l| l.split_whitespace().nth(1) == dir.to_str());
+            if !mounted && !SmallDisk::mount(dir)? {
+                eyre::bail!("could not mount a tmpfs on {}", dir.display());
+            }
+        }
         *this.shared.started.lock().expect("started") = Some(Instant::now());
         let reader = {
             let (shared, tiger, tiger_cl, reference) = (
@@ -275,6 +295,11 @@ impl ClChaos {
                 self.kill(Duration::ZERO, false);
                 self.expected_death.store(false, Ordering::SeqCst);
                 self.fresh_start()?;
+                self.write_report()?;
+                continue;
+            }
+            if self.rng.chance(self.config.safedb_hold_percent) {
+                self.hold_safedb_disk()?;
                 self.write_report()?;
                 continue;
             }
@@ -351,6 +376,14 @@ impl ClChaos {
         }
         let crashed = SafeDbFile::entries(&self.config.safedb);
         self.check_safedb_against_reference(&crashed, "crashed");
+        if let Some(mark) = self.hold_mark
+            && crashed.keys().next_back().is_none_or(|last| *last < mark)
+        {
+            self.shared.violation(
+                "safedb-lost-after-hold",
+                json!({ "mark": mark, "replayed": crashed.keys().next_back(), "fileLen": fs::metadata(&self.config.safedb).map(|m| m.len()).ok() }),
+            );
+        }
         let before = self.shared.max_safe.load(Ordering::SeqCst);
         self.proc.fault = self
             .rng
@@ -459,6 +492,53 @@ impl ClChaos {
         Ok(())
     }
 
+    /// Holds the safe-head database's file system full while tiger runs, then frees it: tiger
+    /// must keep running, the database must append again (its replay must pass the newest L1
+    /// block it held before the hold) and agree with the reference, and later replays must keep
+    /// what it held after the hold.
+    fn hold_safedb_disk(&mut self) -> eyre::Result<()> {
+        let Some(dir) = self.config.safedb.parent().map(Path::to_path_buf) else { return Ok(()) };
+        let last = |path: &Path| SafeDbFile::entries(path).keys().next_back().copied();
+        let before = last(&self.config.safedb);
+        let leave = self.rng.below(400);
+        let (avail, ok) = SmallDisk::fill(&dir, leave)?;
+        self.shared.event(if ok { "safedbDiskFull" } else { "safedbDiskFillFailed" });
+        let hold = Duration::from_secs(self.rng.range(5, 61));
+        let alive = self.live_for(hold);
+        SmallDisk::release(&dir);
+        if !alive {
+            // It died under the full disk: the main loop's recovery reports how.
+            self.shared.violation(
+                "died-on-full-safedb",
+                json!({ "avail": avail, "leave": leave, "log": self.log_tail() }),
+            );
+            self.keep("died-on-full-safedb")?;
+            return self.recover();
+        }
+        let started = Instant::now();
+        loop {
+            let now = last(&self.config.safedb);
+            if now > before {
+                self.shared.event("safedbAppendedAfterHold");
+                break;
+            }
+            if started.elapsed() > Duration::from_secs(120) {
+                let len = fs::metadata(&self.config.safedb).map(|m| m.len()).ok();
+                self.shared.violation(
+                    "safedb-stuck-after-hold",
+                    json!({ "before": before, "now": now, "fileLen": len, "holdSecs": hold.as_secs(), "log": self.log_tail() }),
+                );
+                self.keep("safedb-stuck-after-hold")?;
+                break;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+        let entries = SafeDbFile::entries(&self.config.safedb);
+        self.check_safedb_against_reference(&entries, "afterHold");
+        self.hold_mark = entries.keys().next_back().copied();
+        Ok(())
+    }
+
     /// Wipes tiger's datadir and starts a stateless node `stateless_behind` blocks behind the
     /// upstream's tip, or at `latest`, sometimes killing it while it backfills. The start must be
     /// the requested block when the upstream has finalized it, and the upstream's finalized block
@@ -484,6 +564,9 @@ impl ClChaos {
         if datadir.exists() {
             fs::remove_dir_all(&datadir)?;
         }
+        // A safe-head database outside the datadir (on its own file system) goes with it.
+        let _ = fs::remove_file(&self.config.safedb);
+        self.hold_mark = None;
         fs::write(
             self.config.root.join("stateless.env"),
             format!(
@@ -702,9 +785,11 @@ impl ClChaos {
             }
             let epoch = shared.epoch.load(Ordering::SeqCst);
             let before = Self::sync_status(tiger_cl);
-            let latest = Self::tagged(tiger, "latest");
-            let safe = Self::tagged(tiger, "safe");
+            // Read in the order the tags move past each other (finalized, safe, latest), so a
+            // forkchoice update between two reads cannot make them look out of order.
             let finalized = Self::tagged(tiger, "finalized");
+            let safe = Self::tagged(tiger, "safe");
+            let latest = Self::tagged(tiger, "latest");
             let after = Self::sync_status(tiger_cl);
             // A read that straddled a kill belongs to no epoch.
             if !shared.open.load(Ordering::SeqCst) || shared.epoch.load(Ordering::SeqCst) != epoch {

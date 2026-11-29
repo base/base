@@ -35,7 +35,8 @@ case $name in
     # devnet configs, L1 endpoints and peers; the safe-head database lives in the datadir.
     if [ -n "${BASE_DIFF_FAULT:-}" ]; then export TIGER_FAULT=$BASE_DIFF_FAULT; echo "launch: TIGER_FAULT=$TIGER_FAULT" >&2; fi
     # stateless.env (written by cl-chaos --stateless-upstream) makes it stateless: CL_STATELESS.
+    # SAFEDB_PATH (launch.env) moves the safe-head database, e.g. onto its own tmpfs.
     [ -f "$root/stateless.env" ] && . "$root/stateless.env"
-    exec "$TIGER_BIN" node --datadir "$dir" --safedb.path "$dir/cl/safedb" $CL_ARGS ${CL_STATELESS:-} ;;
+    exec "$TIGER_BIN" node --datadir "$dir" --safedb.path "${SAFEDB_PATH:-$dir/cl/safedb}" $CL_ARGS ${CL_STATELESS:-} ;;
   *) echo "unknown node $name" >&2; exit 1 ;;
 esac
