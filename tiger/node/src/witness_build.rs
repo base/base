@@ -356,8 +356,6 @@ pub fn build_witness_with(
     let mut deleted_accounts = Vec::new();
     let mut deleted_slots: BTreeMap<Address, Vec<U256>> = BTreeMap::new();
     let mut slots_after: HashMap<(Address, U256), U256> = HashMap::new();
-    // Keys the block set to a value (accounts it keeps, slots it sets nonzero), for inserts.
-    let mut written_slots: BTreeMap<Address, Vec<U256>> = BTreeMap::new();
     if let Some(changes) = &block.changes {
         for (address, account) in &changes.accounts {
             keys.entry(*address).or_default();
@@ -366,9 +364,6 @@ pub fn build_witness_with(
         for (address, slot, value) in &changes.storage {
             keys.entry(*address).or_default().insert(*slot);
             slots_after.insert((*address, *slot), *value);
-            if !value.is_zero() {
-                written_slots.entry(*address).or_default().push(*slot);
-            }
         }
     }
 
@@ -378,6 +373,8 @@ pub fn build_witness_with(
     let mut preimages = Vec::new();
     // Code hashes at the parent, of the accounts the block changed.
     let mut code_before: HashMap<Address, Option<B256>> = HashMap::new();
+    // Accounts that exist and are not empty after the block (whose slots base-reth updates).
+    let mut kept_accounts: BTreeSet<Address> = BTreeSet::new();
     // Code hashes of the accounts read, at the parent.
     let mut parent_codes: BTreeSet<B256> = BTreeSet::new();
     for (address, slots) in &keys {
@@ -404,6 +401,7 @@ pub fn build_witness_with(
         if !kept || (!after.contains_key(address) && empty_at_parent) {
             deleted_accounts.push(*address);
         } else {
+            kept_accounts.insert(*address);
             for (slot, storage) in slots.iter().zip(&proof.storage) {
                 if slots_after.get(&(*address, *slot)).copied().unwrap_or(storage.value).is_zero() {
                     deleted_slots.entry(*address).or_default().push(*slot);
@@ -428,17 +426,16 @@ pub fn build_witness_with(
         account_proofs.insert(*address, proof.proof);
     }
 
-    // As base-reth: a key inserted (absent at the parent) whose path leaves an extension splits
-    // it, and base-reth reveals the extension's child node, which the root only needs by hash.
-    let targets: Vec<(Nibbles, &[Bytes])> = after
+    // As base-reth: an updated key (every key read or written is one) absent at the parent whose
+    // path leaves an extension makes base-reth reveal the extension's child node.
+    let targets: Vec<(Nibbles, &[Bytes])> = account_proofs
         .iter()
-        .filter(|(address, kept)| **kept && account_proofs.get(*address).is_some())
-        .map(|(address, _)| (Nibbles::unpack(keccak256(address)), account_proofs[address].as_slice()))
+        .map(|(address, proof)| (Nibbles::unpack(keccak256(address)), proof.as_slice()))
         .collect();
     for path in split_extensions(&targets) {
         nodes.extend(through(&state.proof_hashed(path_key(&path), &[])?.proof, &path));
     }
-    for (address, slots) in &written_slots {
+    for (address, slots) in keys.iter().filter(|(address, _)| kept_accounts.contains(*address)) {
         let targets: Vec<(Nibbles, &[Bytes])> = slots
             .iter()
             .map(|slot| (Nibbles::unpack(keccak256(B256::from(*slot))), storage_proofs[&(*address, *slot)].as_slice()))
@@ -458,7 +455,12 @@ pub fn build_witness_with(
         .iter()
         .map(|address| (Nibbles::unpack(keccak256(address)), account_proofs[address].as_slice()))
         .collect();
-    for path in collapse_siblings(&targets) {
+    let upserts: Vec<Nibbles> = account_proofs
+        .keys()
+        .filter(|address| !deleted_accounts.contains(address))
+        .map(|address| Nibbles::unpack(keccak256(address)))
+        .collect();
+    for path in collapse_siblings(&targets, &upserts) {
         nodes.extend(through(&state.proof_hashed(path_key(&path), &[])?.proof, &path));
     }
     // Storage trie siblings of zeroed slots, per account.
@@ -467,7 +469,12 @@ pub fn build_witness_with(
             .iter()
             .map(|slot| (Nibbles::unpack(keccak256(B256::from(*slot))), storage_proofs[&(*address, *slot)].as_slice()))
             .collect();
-        let siblings = collapse_siblings(&targets);
+        let upserts: Vec<Nibbles> = keys[address]
+            .iter()
+            .filter(|slot| !slots.contains(slot))
+            .map(|slot| Nibbles::unpack(keccak256(B256::from(*slot))))
+            .collect();
+        let siblings = collapse_siblings(&targets, &upserts);
         if siblings.is_empty() {
             continue;
         }
@@ -573,10 +580,15 @@ fn through<'p>(proof: &'p [Bytes], path: &Nibbles) -> &'p [Bytes] {
     proof
 }
 
-/// The paths of the extension children that inserting `targets` splits off. Each target is a
-/// hashed key's path with its parent-state proof (root first); a proof that ends at an extension
-/// the path leaves is an absent key whose insert splits that extension. Present keys and other
-/// absent keys (ending at an empty branch slot or another leaf) give nothing.
+/// Path length of base-reth's sparse-trie subtrie roots (its `UPPER_TRIE_MAX_DEPTH`).
+const UPPER_TRIE_DEPTH: usize = 2;
+
+/// The paths of the extension children that updating `targets` reveals. Each target is a hashed
+/// key's path with its parent-state proof (root first); a proof that ends at an extension the
+/// path leaves is an absent key, and base-reth's sparse trie reveals the extension's child for
+/// any update there (an insert splits it; a removal or a rewrite of the same absent value still
+/// seeks into it). Present keys and other absent keys (ending at an empty branch slot or another
+/// leaf) give nothing.
 fn split_extensions(targets: &[(Nibbles, &[Bytes])]) -> Vec<Nibbles> {
     let mut out = Vec::new();
     for (target, proof) in targets {
@@ -602,12 +614,12 @@ fn split_extensions(targets: &[(Nibbles, &[Bytes])]) -> Vec<Nibbles> {
 }
 
 /// The paths of the children that deleting `targets` may collapse a branch into. Each target is
-/// a hashed key's path with its parent-state proof (root first). A target removes the leaf its
-/// path ends at, whatever that leaf's key, as base-reth's sparse trie reveals for a removal (a
-/// path ending at an empty child removes nothing). For every branch that loses children so, if
-/// at most one child is left, every other child's path is returned: the post-state root merges
-/// the branch into that child, so the witness needs the child's node.
-fn collapse_siblings(targets: &[(Nibbles, &[Bytes])]) -> Vec<Nibbles> {
+/// a hashed key's path with its parent-state proof (root first); `upserts` are the trie's other
+/// updated keys (set to a value). A target removes the leaf its path ends at (see below for an
+/// absent key's). For every branch that loses children so, if at most one child is left, every
+/// other child's path is returned: the post-state root merges the branch into that child, so the
+/// witness needs the child's node.
+fn collapse_siblings(targets: &[(Nibbles, &[Bytes])], upserts: &[Nibbles]) -> Vec<Nibbles> {
     // Branch path -> (children present, children whose leaf a target removes).
     let mut branches: BTreeMap<Vec<u8>, (u16, u16)> = BTreeMap::new();
     for (target, proof) in targets {
@@ -617,8 +629,17 @@ fn collapse_siblings(targets: &[(Nibbles, &[Bytes])]) -> Vec<Nibbles> {
         for rlp in *proof {
             let Ok(node) = TrieNode::decode(&mut &rlp[..]) else { break };
             match node {
-                TrieNode::Leaf(_) => {
-                    if let Some((at, mask)) = last.take() {
+                TrieNode::Leaf(leaf) => {
+                    // An absent key removes nothing, except that base-reth's sparse trie, whose
+                    // nodes at paths of two nibbles root its subtries, reveals the sibling when
+                    // the leaf it ends at roots a subtrie that only removals reach (they could
+                    // empty it).
+                    let present = target.slice(depth..) == leaf.key;
+                    let subtrie_root = depth == UPPER_TRIE_DEPTH;
+                    let only_removals = || !upserts.iter().any(|key| key.starts_with(&target.slice(..UPPER_TRIE_DEPTH)));
+                    if let Some((at, mask)) = last.take()
+                        && (present || (subtrie_root && only_removals()))
+                    {
                         let entry = branches.entry(target.slice(..at).to_vec()).or_insert((mask, 0));
                         entry.1 |= 1 << target.get_unchecked(at);
                     }
@@ -878,7 +899,10 @@ mod tests {
         let b = (2..).find(|slot| nibbles(*slot) == nibbles(a)).unwrap();
         let c = (2..).find(|slot| nibbles(*slot).0 == nibbles(a).0 && nibbles(*slot).1 != nibbles(a).1).unwrap();
         let writer = "0x00000000000000000000000000000000000000d0";
-        let code = format!("0x60017f{}55", alloy_primitives::hex::encode(B256::from(U256::from(c))));
+        let slot = alloy_primitives::hex::encode(B256::from(U256::from(c)));
+        // The new slot written (an insert) or only read (an update to its absent value, which
+        // base-reth's sparse trie also seeks).
+        for code in [format!("0x60017f{slot}55"), format!("0x7f{slot}5450")] {
         let node = node_with(
             0,
             json!({ "extraData": "0x0100000032000000060000000000000000", "alloc": {
@@ -907,6 +931,7 @@ mod tests {
         // Only the child: the leaves under it, which no key of the block reaches, are not.
         assert!(leaves.iter().all(|leaf| !witness.state.contains(leaf)), "no leaf below the child");
         verify(&node, &block, witness, &transactions).expect("the witness verifies");
+        }
     }
 
     /// `debug_executionWitness` serves the witness an import recorded: it validates the block
