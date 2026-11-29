@@ -23,6 +23,15 @@ receipts, deposits (some malformed), system config updates of every kind (batche
 gas limit, EIP-1559 parameters, operator fee, minimum base fee, DA footprint), slot gaps, L1
 reorgs, unsafe payloads ahead of the safe head and conflicting ones, and restarts.
 
+Two kinds of L1 reorg reach a CL before it is told. In a silent reorg (`l1Silent`), the RPC
+serves a side branch that replaces a blob batcher block, and the head report comes some ops
+later. In a read switch (`l1SwitchOnRead`), the server switches to a twin of a blob batcher
+block (same slot, unrelated blobs) right after the CL's Nth header read of it, so the blob fetch
+that follows sees the twin's blobs. Each CL has its own count. The server can hold the answer to
+the firing read for `hold_ms` while it serves other requests from the old branch, so read-ahead
+that runs alongside the read still sees the block. The run records each CL's requests about the
+block and its slot as `l1Trace`. `gen --silent-reorg` and `gen --read-switch` make these likely.
+
 Profiles: `tip` (everything through Everest from genesis, 200ms blocks), `denim-transition`
 (Denim and Everest activating mid-case), `holocene` (strict ordering, span batches),
 `pre-holocene` (Granite/Fjord).

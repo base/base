@@ -18,7 +18,8 @@ use tokio::{
 };
 
 use crate::{
-    Activity, ElEvent, KnownL2Block, L1Block, L1View, L2Block, MockEl, Scenario, Server, Step,
+    Activity, ElEvent, KnownL2Block, L1Block, L1View, L2Block, MockEl, ReadSwitch, Scenario,
+    Server, Step,
 };
 
 /// Longest one adapter may take for a whole case. A CL that keeps working without settling, but
@@ -113,6 +114,9 @@ pub struct OpRecord {
     /// L1, beacon and EL requests the CL made during the op, by method.
     #[serde(default)]
     pub requests: BTreeMap<String, u64>,
+    /// The CL's requests about an armed read switch's blocks and slot during the op.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub l1_trace: Vec<String>,
 }
 
 /// The decoded L1 blocks of a scenario, shared by every adapter's servers.
@@ -197,6 +201,9 @@ pub async fn run_case(
     ops.extend(s.steps.iter().map(|step| match step {
         Step::L1Head { hash } => json!({"op": "l1Head", "hash": hash}),
         Step::L1Silent { hash } => json!({"op": "l1Silent", "hash": hash}),
+        Step::L1SwitchOnRead { block, reads, to, hold_ms } => json!({
+            "op": "l1SwitchOnRead", "block": block, "reads": reads, "to": to, "holdMs": hold_ms,
+        }),
         Step::L1Finalized { hash } => json!({"op": "l1Finalized", "hash": hash}),
         // `payload` is an alias some adapters read.
         Step::Unsafe { envelope } => {
@@ -211,6 +218,28 @@ pub async fn run_case(
             "{CASE_DEADLINE_ERROR} ({CASE_DEADLINE:?}) after {} ops",
             records.len()
         );
+        if name == "l1SwitchOnRead" {
+            // Armed on this CL's own view; the CL is not told and makes no record.
+            let mut v = view.write().expect("l1 lock");
+            let block = |key: &str| -> eyre::Result<Arc<L1Block>> {
+                let hash: B256 = serde_json::from_value(op[key].clone())?;
+                Ok(Arc::clone(v.blocks.get(&hash).ok_or_else(|| eyre::eyre!("unknown L1 {hash}"))?))
+            };
+            let (block, to) = (block("block")?, block("to")?);
+            let reads = op["reads"].as_u64().unwrap_or(1) as u32;
+            let hold = Duration::from_millis(op["holdMs"].as_u64().unwrap_or_default());
+            v.switch = Some(ReadSwitch {
+                block,
+                reads,
+                to,
+                hold,
+                seen: 0,
+                fired: false,
+                pending: false,
+                armed: Instant::now(),
+            });
+            continue;
+        }
         if name == "l1Head" || name == "l1Finalized" || name == "l1Silent" {
             let hash: B256 = serde_json::from_value(op["hash"].clone())?;
             let mut v = view.write().expect("l1 lock");
@@ -257,7 +286,8 @@ pub async fn run_case(
         };
         let failed = response.get("ok") != Some(&Value::Bool(true));
         let requests = activity.take_methods();
-        records.push(OpRecord { op: name, response, el: events, forkchoice, requests });
+        let l1_trace = std::mem::take(&mut view.write().expect("l1 lock").trace);
+        records.push(OpRecord { op: name, response, el: events, forkchoice, requests, l1_trace });
         if failed {
             break;
         }

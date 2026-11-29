@@ -2,7 +2,7 @@
 
 mod l1;
 pub use l1::{
-    L1Block, L1BlockData, L1View, SECONDS_PER_SLOT, blob_bytes, encode_tx, parse_hash,
+    L1Block, L1BlockData, L1View, ReadSwitch, SECONDS_PER_SLOT, blob_bytes, encode_tx, parse_hash,
     parse_quantity,
 };
 

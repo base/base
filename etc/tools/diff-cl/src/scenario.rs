@@ -25,6 +25,20 @@ pub enum Step {
         /// The new head.
         hash: B256,
     },
+    /// Serve `to`'s branch right after the CL's `reads`th by-number read that returns `block`,
+    /// without telling it: the switch falls between a block's header read and its blob fetch.
+    L1SwitchOnRead {
+        /// The block whose by-number reads are counted.
+        block: B256,
+        /// The read that fires the switch, from 1.
+        reads: u32,
+        /// The head of the branch served after it.
+        to: B256,
+        /// Milliseconds the server holds the firing read's answer, serving other requests from
+        /// the old branch, before it switches and answers.
+        #[serde(default)]
+        hold_ms: u64,
+    },
     /// Move the L1 finalized label to this block and tell the CL.
     L1Finalized {
         /// The new finalized block.

@@ -52,15 +52,29 @@ pub trait RpcHandler: Send + Sync + 'static {
     fn get(&self, _path: &str, _query: Option<&str>) -> Option<(u16, Value)> {
         None
     }
+    /// The hold of a branch switch the last call fired, if any (see `ReadSwitch`).
+    fn take_pending_switch(&self) -> Option<std::time::Duration> {
+        None
+    }
+    /// Applies the switch whose hold `take_pending_switch` returned.
+    fn apply_switch(&self) {}
 }
 
 impl RpcHandler for RwLock<L1View> {
     fn call(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
-        self.read().expect("l1 lock").handle(method, params)
+        self.write().expect("l1 lock").serve(method, params)
     }
 
     fn get(&self, path: &str, query: Option<&str>) -> Option<(u16, Value)> {
-        Some(self.read().expect("l1 lock").beacon(path, query))
+        Some(self.write().expect("l1 lock").serve_beacon(path, query))
+    }
+
+    fn take_pending_switch(&self) -> Option<std::time::Duration> {
+        self.write().expect("l1 lock").take_pending_switch()
+    }
+
+    fn apply_switch(&self) {
+        self.write().expect("l1 lock").apply_switch();
     }
 }
 
@@ -151,6 +165,11 @@ async fn rpc(State(state): State<AppState>, body: Bytes) -> Response {
         }
         call => answer(&*handler, &state.activity, call),
     };
+    // The read that fired a held switch answers only after the hold, then the branch switches.
+    if let Some(hold) = handler.take_pending_switch() {
+        tokio::time::sleep(hold).await;
+        handler.apply_switch();
+    }
     Json(response).into_response()
 }
 

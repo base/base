@@ -176,6 +176,36 @@ pub struct L1View {
     pub beacon_genesis: u64,
     /// L1 chain id.
     pub chain_id: u64,
+    /// A pending branch switch on a by-number read (see `ReadSwitch`).
+    pub switch: Option<ReadSwitch>,
+    /// This client's requests about the switch's blocks and slot, once a switch is armed.
+    pub trace: Vec<String>,
+}
+
+/// Switches the canonical chain to `to` right after the `reads`th header read of `block` (an
+/// `eth_getBlockByNumber` by quantity, not tag, without full transactions): the client got
+/// `block`'s header and its next read, such as the blob fetch, already sees the other branch.
+/// Each client has its own count.
+#[derive(Clone, Debug)]
+pub struct ReadSwitch {
+    /// The block whose reads are counted.
+    pub block: Arc<L1Block>,
+    /// The by-number read that fires the switch, from 1.
+    pub reads: u32,
+    /// The head of the branch served after it.
+    pub to: Arc<L1Block>,
+    /// Reads of `block` so far.
+    pub seen: u32,
+    /// How long the server holds the answer to the read that fires the switch, serving other
+    /// requests from the old branch meanwhile, before it switches and answers. Zero switches
+    /// at once.
+    pub hold: std::time::Duration,
+    /// Whether the switch fired.
+    pub fired: bool,
+    /// The switch fired with a hold and waits for the server to apply it.
+    pub pending: bool,
+    /// When the switch was armed, for the trace.
+    pub armed: std::time::Instant,
 }
 
 /// Seconds per beacon slot.
@@ -206,6 +236,98 @@ impl L1View {
         self.first = self.blocks[&chain[0]].number();
         self.canonical = chain;
         Ok(())
+    }
+
+    /// Answers one L1 JSON-RPC call, counting and tracing it for an armed `ReadSwitch`.
+    pub fn serve(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        let result = self.handle(method, params);
+        let Some(switch) = self.switch.as_mut() else { return result };
+        let number = format!("{:#x}", switch.block.number());
+        let block = format!("{:#x}", switch.block.hash);
+        let side = format!("{:#x}", switch.to.hash);
+        let text = params.to_string();
+        let by_number = params.get(0).and_then(Value::as_str) == Some(number.as_str());
+        if !by_number && !text.contains(&block) && !text.contains(&side) {
+            return result;
+        }
+        let answer = match &result {
+            Ok(Value::Array(items)) => format!("{} items", items.len()),
+            Ok(v) => v.get("hash").and_then(Value::as_str).map_or_else(
+                || if v.is_null() { "null".into() } else { "ok".into() },
+                |h| match h {
+                    h if h == block => "X".into(),
+                    h if h == side => "side tip".into(),
+                    h => h[..10].to_string(),
+                },
+            ),
+            Err(e) => format!("error {e:?}"),
+        };
+        // Header reads only: a prefetcher's full-block read is not the traversal's header read.
+        let fire = method == "eth_getBlockByNumber"
+            && by_number
+            && params.get(1).and_then(Value::as_bool) != Some(true)
+            && !switch.fired
+            && answer == "X"
+            && {
+                switch.seen += 1;
+                switch.seen == switch.reads
+            };
+        self.trace.push(format!(
+            "{:>6}ms {method} {text} -> {answer}{}",
+            switch.armed.elapsed().as_millis(),
+            if fire { "  [switch]" } else { "" }
+        ));
+        if fire {
+            switch.fired = true;
+            if switch.hold.is_zero() {
+                self.apply_switch();
+            } else {
+                switch.pending = true;
+            }
+        }
+        result
+    }
+
+    /// Takes a fired switch's hold, leaving the switch for `apply_switch`.
+    pub fn take_pending_switch(&mut self) -> Option<std::time::Duration> {
+        let switch = self.switch.as_mut().filter(|s| s.pending)?;
+        switch.pending = false;
+        Some(switch.hold)
+    }
+
+    /// Serves the switch's branch.
+    pub fn apply_switch(&mut self) {
+        let Some(switch) = &self.switch else { return };
+        let to = switch.to.hash;
+        let elapsed = switch.armed.elapsed().as_millis();
+        self.set_head(to).expect("side branch is known");
+        self.safe = Some(to);
+        self.trace.push(format!("{elapsed:>6}ms (switched to the side branch)"));
+    }
+
+    /// Answers one beacon API GET, tracing requests for the slot of an armed `ReadSwitch`.
+    pub fn serve_beacon(&mut self, path: &str, query: Option<&str>) -> (u16, Value) {
+        let answer = self.beacon(path, query);
+        if let Some(switch) = &self.switch {
+            let slot =
+                (switch.block.data.header.timestamp - self.beacon_genesis) / SECONDS_PER_SLOT;
+            if path.trim_end_matches('/').ends_with(&format!("/{slot}")) {
+                let blobs = answer.1.get("data").and_then(Value::as_array).map_or(0, Vec::len);
+                self.trace.push(format!(
+                    "{:>6}ms GET {path}{} -> {} with {blobs} blobs (canonical at #{}: {})",
+                    switch.armed.elapsed().as_millis(),
+                    query.map(|q| format!("?{q}")).unwrap_or_default(),
+                    answer.0,
+                    switch.block.number(),
+                    match self.by_number(switch.block.number()) {
+                        Some(b) if b.hash == switch.block.hash => "X",
+                        Some(_) => "side",
+                        None => "none",
+                    },
+                ));
+            }
+        }
+        answer
     }
 
     /// The head block.

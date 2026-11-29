@@ -252,6 +252,9 @@ struct Chaos {
     /// The served L1 switches to a short side branch, replacing a batcher block with blobs,
     /// before the CL is told; the head report follows some ops later.
     silent_reorg: f64,
+    /// The served L1 switches to a twin of a batcher block with blobs (same slot, unrelated
+    /// blobs) right after each CL's first by-number read of it, before its blob fetch.
+    read_switch: f64,
 }
 
 impl Chaos {
@@ -284,6 +287,7 @@ impl Chaos {
             brotli: rng.random_range(0.0..1.0),
             batcher_idle: rng.random_range(0.0..0.7),
             silent_reorg: if rng.random_bool(0.3) { rng.random_range(0.0..0.3) } else { 0.0 },
+            read_switch: if rng.random_bool(0.3) { rng.random_range(0.0..0.3) } else { 0.0 },
         };
         // A third of cases keep at most one knob that loses or corrupts batcher data, so the
         // derived chain follows the sequencer's for long stretches instead of splitting early.
@@ -344,6 +348,9 @@ pub struct Generator {
     /// then follows the derived chain; this one keeps its own, so its unsafe payloads would make
     /// every CL reset and re-derive on each one. Gossip ahead becomes rare after that.
     diverged: bool,
+    /// The timestamp of the block the next `build_l1` twins: it takes that slot and carries one
+    /// blob no batcher sent, so the beacon serves other blobs there.
+    twin: Option<u64>,
     clean: bool,
 }
 
@@ -569,6 +576,7 @@ impl Generator {
             notes: vec![],
             halted: false,
             diverged: false,
+            twin: None,
             clean: false,
         }
     }
@@ -860,7 +868,8 @@ impl Generator {
         } else {
             0
         };
-        let timestamp = parent.data.header.timestamp + 12 + skip;
+        let twin = self.twin.take();
+        let timestamp = twin.unwrap_or(parent.data.header.timestamp + 12 + skip);
         let mut txs: Vec<TxEnvelope> = vec![];
         let mut statuses: Vec<bool> = vec![];
         let mut logs: Vec<Vec<Log>> = vec![];
@@ -1082,6 +1091,31 @@ impl Generator {
             }
         }
 
+        if twin.is_some() {
+            let data: Vec<u8> = (0..64).map(|_| self.rng.random()).collect();
+            let blob = *base_common_blobs::BlobEncoder::encode(&data).expect("blob encodes");
+            let hash = self.kzg_hash(&blob);
+            blobs.push(blob);
+            versioned.push(hash);
+            let tx = TxEip4844 {
+                chain_id: L1_CHAIN_ID,
+                nonce: noise_nonce,
+                gas_limit: 21_000,
+                max_fee_per_gas: 100_000_000_000,
+                max_priority_fee_per_gas: 1,
+                to: Address::from(self.rng.random::<[u8; 20]>()),
+                value: U256::ZERO,
+                access_list: Default::default(),
+                blob_versioned_hashes: vec![hash],
+                max_fee_per_blob_gas: 1_000_000_000,
+                input: Bytes::new(),
+            };
+            noise_nonce += 1;
+            txs.push(self.sign_l1(&noise, TxEip1559OrBlob::Blob(tx)));
+            statuses.push(true);
+            logs.push(vec![]);
+        }
+
         // Noise.
         for _ in 0..self.rng.random_range(0..3) {
             let tx = TxEip1559 {
@@ -1165,6 +1199,12 @@ impl Generator {
         self.l1.blocks.lock().expect("lock").insert(block.hash, Arc::clone(&block));
         self.l1.canonical.lock().expect("lock").push(block.hash);
         self.main.push(block);
+    }
+
+    /// Makes read switches (see `Chaos::read_switch`) likely, for targeted cases.
+    pub const fn with_read_switches(mut self) -> Self {
+        self.chaos.read_switch = 0.5;
+        self
     }
 
     /// Makes silent reorgs (see `Chaos::silent_reorg`) likely, for targeted cases.
@@ -1276,6 +1316,39 @@ impl Generator {
                 self.steps.push(Step::L1Head { hash: tip.hash });
                 shown = tip.hash;
                 self.notes.push(format!("silent reorg depth {depth} at L1 #{}", block.number()));
+            } else if !block.data.blobs.is_empty()
+                && block.number() > 3
+                && self.rng.random_bool(self.chaos.read_switch)
+            {
+                // Read switch: each CL's first by-number read of this batcher block returns it,
+                // and every read after that sees its twin, so the CL fetches the blobs of a
+                // block the RPC no longer serves. The twin is reported a few ops later; the next
+                // main block reorgs back.
+                let parent = Arc::clone(&self.main[self.main.len() - 2]);
+                self.twin = Some(block.data.header.timestamp);
+                let alt = self.build_l1(&parent, false, true)?;
+                self.side.push(Arc::clone(&alt));
+                self.l1.blocks.lock().expect("lock").insert(alt.hash, Arc::clone(&alt));
+                // Half hold the firing read, so read-ahead running alongside it still sees
+                // the block.
+                let hold_ms = if self.rng.random_bool(0.5) { 300 } else { 0 };
+                self.steps.push(Step::L1SwitchOnRead {
+                    block: block.hash,
+                    reads: 1,
+                    to: alt.hash,
+                    hold_ms,
+                });
+                self.steps.push(Step::L1Head { hash: block.hash });
+                for _ in 0..self.rng.random_range(0..=2) {
+                    if (unsafe_sent as usize) + 1 < self.l2.len() {
+                        unsafe_sent += 1;
+                        let block = Arc::clone(&self.l2[unsafe_sent as usize].block);
+                        self.steps.push(Step::Unsafe { envelope: Box::new(block.envelope()) });
+                    }
+                }
+                self.steps.push(Step::L1Head { hash: alt.hash });
+                shown = alt.hash;
+                self.notes.push(format!("read switch at L1 #{}", block.number()));
             } else if self.rng.random_bool(0.85) {
                 self.steps.push(Step::L1Head { hash: block.hash });
                 shown = block.hash;

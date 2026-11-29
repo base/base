@@ -61,6 +61,10 @@ enum Command {
         /// Make silent L1 reorgs (the RPC switches branch before the head report) likely.
         #[arg(long)]
         silent_reorg: bool,
+        /// Make read switches (the RPC switches to a twin of a blob batcher block right after
+        /// each CL's first by-number read of it) likely.
+        #[arg(long)]
+        read_switch: bool,
     },
     /// Runs saved cases.
     Run {
@@ -272,7 +276,7 @@ fn summarize(outcome: &Outcome) -> String {
 async fn main() -> eyre::Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Gen { seed, l1_blocks, profile, out, clean, silent_reorg } => {
+        Command::Gen { seed, l1_blocks, profile, out, clean, silent_reorg, read_switch } => {
             let profile = parse_profile(&profile)?;
             let scenario = tokio::task::spawn_blocking(move || {
                 let generator = if clean {
@@ -280,7 +284,9 @@ async fn main() -> eyre::Result<()> {
                 } else {
                     Generator::new(seed, profile)
                 };
-                if silent_reorg { generator.with_silent_reorgs() } else { generator }
+                let generator =
+                    if silent_reorg { generator.with_silent_reorgs() } else { generator };
+                if read_switch { generator.with_read_switches() } else { generator }
                     .generate(l1_blocks)
             })
             .await??;
