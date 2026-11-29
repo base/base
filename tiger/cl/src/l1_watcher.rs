@@ -1,5 +1,6 @@
 //! The L1 watcher: base-consensus's `L1WatcherActor` (crates/consensus/service/src/actors/
-//! l1_watcher) on a thread. It polls the L1 head every 4 s and the safe and finalized blocks at
+//! l1_watcher) on a thread. It polls the L1 head every 4 s, phased to the head's timestamp (see
+//! [`next_head_poll`]), and the safe and finalized blocks at
 //! the finalized poll interval, reports each change to the driver, delays derivation heads by
 //! the verifier confirmations, and reads the system config's logs at each derivation head for
 //! unsafe block signer updates.
@@ -11,7 +12,7 @@ use std::{
         mpsc::SyncSender,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use alloy_primitives::Address;
@@ -26,6 +27,30 @@ use crate::{Event, HEAD_POLL_INTERVAL, L1Blocks, L1Label};
 const LOG_BACKOFF: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(5));
 /// How often a stuck log fetch checks whether its block was reorged out.
 const REORG_CHECK_INTERVAL: Duration = Duration::from_secs(12);
+
+/// How long after a slot's start a head poll is placed: the new block has usually propagated by
+/// then.
+pub const HEAD_POLL_OFFSET: Duration = Duration::from_secs(1);
+
+/// The wait until the next L1 head poll. Polls keep the [`HEAD_POLL_INTERVAL`] cadence but are
+/// placed at `head_timestamp + HEAD_POLL_OFFSET + k * HEAD_POLL_INTERVAL`, so with 12 s slots
+/// one poll lands about a second after each new block instead of at a phase fixed by the start
+/// time. Without a head yet, the wait is the plain interval. `now` is unix time.
+pub fn next_head_poll(now: Duration, head_timestamp: Option<u64>) -> Duration {
+    let Some(head_timestamp) = head_timestamp else { return HEAD_POLL_INTERVAL };
+    let anchor = Duration::from_secs(head_timestamp) + HEAD_POLL_OFFSET;
+    if now < anchor {
+        return (anchor - now).min(HEAD_POLL_INTERVAL);
+    }
+    let interval = HEAD_POLL_INTERVAL.as_millis();
+    let since = (now - anchor).as_millis();
+    let wait = interval - since % interval;
+    Duration::from_millis(u64::try_from(wait).expect("below the interval"))
+}
+
+fn unix_now() -> Duration {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
+}
 
 /// The watcher's settings.
 #[derive(Debug, Clone, Copy)]
@@ -76,10 +101,11 @@ impl Watcher {
                 }
             }
             if now >= next_head {
-                next_head = now + HEAD_POLL_INTERVAL;
                 if self.poll(L1Label::Latest).is_err() {
                     return;
                 }
+                let head_timestamp = self.last[L1Label::Latest as usize].map(|head| head.timestamp);
+                next_head = Instant::now() + next_head_poll(unix_now(), head_timestamp);
             }
             let wake = next_head.min(next_finality);
             thread::sleep(wake.saturating_duration_since(Instant::now()).min(Duration::from_millis(250)));
@@ -158,5 +184,24 @@ impl Watcher {
                 (self.on_signer)(unsafe_block_signer);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn head_polls_are_phased_to_the_head_timestamp() {
+        let s = Duration::from_secs;
+        let ms = Duration::from_millis;
+        assert_eq!(next_head_poll(s(1000), None), HEAD_POLL_INTERVAL);
+        // Head at 1000: polls at 1001, 1005, 1009, 1013, ...
+        assert_eq!(next_head_poll(ms(1_000_200), Some(1000)), ms(800));
+        assert_eq!(next_head_poll(s(1001), Some(1000)), s(4));
+        assert_eq!(next_head_poll(ms(1_004_900), Some(1000)), ms(100));
+        assert_eq!(next_head_poll(ms(1_009_500), Some(1000)), ms(3_500));
+        // A head timestamp ahead of the local clock never waits longer than the interval.
+        assert_eq!(next_head_poll(s(990), Some(1000)), HEAD_POLL_INTERVAL);
     }
 }

@@ -73,7 +73,7 @@ mod config;
 pub use config::{Config, HEAD_POLL_INTERVAL, L1_1, L1_11155111, ROLLUP_8453, ROLLUP_84532, default_finalized_poll_interval};
 
 mod l1_watcher;
-pub use l1_watcher::{WatcherConfig, spawn as spawn_l1_watcher};
+pub use l1_watcher::{HEAD_POLL_OFFSET, WatcherConfig, next_head_poll, spawn as spawn_l1_watcher};
 
 mod node;
 pub use node::{
