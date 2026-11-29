@@ -136,7 +136,7 @@ impl crate::Node {
         use alloy_eips::{BlockId, BlockNumberOrTag};
         use alloy_primitives::{Address, B256, Bytes, U64, U256};
         use alloy_rpc_types_eth::{BlockOverrides, Filter, FilterId, Index, state::StateOverride};
-        use alloy_rpc_types_trace::geth::GethDebugTracingOptions;
+        use alloy_rpc_types_trace::geth::{GethDebugTracingCallOptions, GethDebugTracingOptions};
         use alloy_serde::JsonStorageKey;
         use base_common_rpc_types::BaseTransactionRequest;
 
@@ -219,6 +219,15 @@ impl crate::Node {
             "debug_traceBlockByHash" => signature!(raw;
                 block "block" "block": req B256,
                 opts "opts" "opts": opt GethDebugTracingOptions),
+            "debug_traceTransaction" => signature!(raw;
+                tx_hash "tx_hash" "txHash": req B256,
+                opts "opts" "opts": opt GethDebugTracingOptions),
+            "debug_traceCall" => signature!(raw;
+                request "request" "request": req BaseTransactionRequest,
+                block_id "block_id" "blockId": opt BlockId,
+                opts "opts" "opts": opt GethDebugTracingCallOptions),
+            "trace_block" => signature!(raw; block_id "block_id" "blockId": req BlockId),
+            "trace_transaction" => signature!(raw; hash "hash" "hash": req B256),
             "eth_sendRawTransaction" => signature!(raw; bytes "bytes" "bytes": req Bytes),
             "base_transactionStatus" => signature!(raw; tx_hash "tx_hash" "txHash": req B256),
             _ => return Ok(None),

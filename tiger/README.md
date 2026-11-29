@@ -238,9 +238,10 @@ through `tiger diff-adapter` and `tiger cl-diff-adapter`, built with
 - **base-reth's datadir format:** MDBX, static files and RocksDB, byte-identical, with crash
   recovery in the same order base-reth uses.
 - **JSON-RPC:** the `eth_*` methods Base nodes serve, including proofs, state overrides and
-  sequencer forwarding, `debug_getRaw*` and `debug_traceBlockByNumber/ByHash` with every built-in
-  tracer, matching base-reth's responses. `debug_executionWitness` for recent blocks. The other
-  tracing methods (`debug_traceTransaction`, `debug_traceCall`, `trace_*`) are not served yet.
+  sequencer forwarding, `debug_getRaw*`, tracing (`debug_traceBlockByNumber/ByHash`,
+  `debug_traceTransaction` and `debug_traceCall` with every built-in tracer, `trace_block` and
+  `trace_transaction`), matching base-reth's responses, and `debug_executionWitness` for recent
+  blocks.
 - **Fault injection:** `TIGER_FAULT` crashes, tears writes, fails fsyncs or fills the disk at
   chosen writes, so the harnesses can test recovery.
 - **Experimental `tp2p`:** a compact p2p protocol that can replace both the EL and CL p2p
@@ -370,7 +371,7 @@ Every direct dependency and why it is here. Anything not listed is pulled in by 
 | Dependency | Reason |
 | --- | --- |
 | `evm2` | The EVM interpreter, gas schedule, and standard precompiles. |
-| `evm2-inspectors` | The access list inspector for `eth_createAccessList`, and the geth and parity tracers (`DebugInspector`, revm-inspectors' port) for `debug_trace*`. |
+| `evm2-inspectors` | The access list inspector for `eth_createAccessList`, and the geth and parity tracers (`DebugInspector`, `TracingInspector`: revm-inspectors' ports) for `debug_trace*` and `trace_*`. |
 | `alloy-primitives` | Addresses, hashes, U256, keccak. `map-foldhash`: alloy maps (B256Map, AddressMap) hash with foldhash instead of std SipHash, about 0.2% of import. |
 | `alloy-rlp` | RLP encoding of headers, transactions, receipts and trie nodes. |
 | `alloy-consensus`, `alloy-eips` | Ethereum header, transaction, receipt and EIP types that Base types build on. |

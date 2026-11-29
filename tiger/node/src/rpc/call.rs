@@ -296,6 +296,40 @@ impl Node {
         kind: CallKind,
     ) -> Evm<'a, BaseEvmTypes> {
         let spec = self.spec.spec_at(block.spec_timestamp);
+        let mut evm = Evm::new_with_execution_config(
+            self.call_config(spec, kind),
+            spec,
+            block.env,
+            Self::call_registry(spec),
+            Db::new(RpcDb(state)),
+            BaseEvmTypes::precompiles(spec, &self.spec),
+        );
+        // The state's `BLOCKHASH` window is the one for the block after `parent`; a call at
+        // `parent`'s own number also sees the block 256 below it.
+        let number = block.parent.number();
+        if block.env.number == U256::from(number) && number >= BLOCK_HASH_WINDOW {
+            let at = number - BLOCK_HASH_WINDOW;
+            evm.overlay_db_mut().insert_block_hash(&U256::from(at), &chain.canonical_hash(at).unwrap_or_default());
+        }
+        evm
+    }
+
+    /// Turns `evm`, positioned inside a replayed block, into a call EVM on `block`'s environment
+    /// (`debug_traceCall` at a transaction index).
+    pub(super) fn reconfigure_for_call(&self, evm: &mut Evm<'_, BaseEvmTypes>, block: &CallBlock) {
+        let spec = self.spec.spec_at(block.spec_timestamp);
+        evm.set_block_and_execution_config(
+            block.env,
+            self.call_config(spec, CallKind::Call),
+            spec,
+            Self::call_registry(spec),
+            BaseEvmTypes::precompiles(spec, &self.spec),
+        );
+    }
+
+    /// reth's call configuration (`prepare_call_env`): EIP-3607, the base fee check and fee
+    /// charging off, and for calls the block gas limit check and the EIP-7825 cap.
+    fn call_config(&self, spec: BaseSpecId, kind: CallKind) -> evm2::config::ExecutionConfig<BaseEvmTypes> {
         let config = BaseEvmTypes::execution_config(spec, self.spec.chain_id);
         let mut version = *config.version();
         for feature in [
@@ -311,22 +345,7 @@ impl Node {
             version.features.remove(EvmFeatures::BLOCK_GAS_LIMIT_CHECK);
             version.tx_gas_limit_cap = u64::MAX;
         }
-        let mut evm = Evm::new_with_execution_config(
-            config.with_version(version),
-            spec,
-            block.env,
-            Self::call_registry(spec),
-            Db::new(RpcDb(state)),
-            BaseEvmTypes::precompiles(spec, &self.spec),
-        );
-        // The state's `BLOCKHASH` window is the one for the block after `parent`; a call at
-        // `parent`'s own number also sees the block 256 below it.
-        let number = block.parent.number();
-        if block.env.number == U256::from(number) && number >= BLOCK_HASH_WINDOW {
-            let at = number - BLOCK_HASH_WINDOW;
-            evm.overlay_db_mut().insert_block_hash(&U256::from(at), &chain.canonical_hash(at).unwrap_or_default());
-        }
-        evm
+        config.with_version(version)
     }
 
     /// The transaction types calls run: blocks reject EIP-4844 on Base, but base-reth's call
@@ -600,15 +619,30 @@ impl Node {
             Self::apply_block_overrides(&mut block.env, overrides);
         }
         let mut evm = self.call_evm(chain, state, block, CallKind::Call);
+        let (tx, gas, nonce) = self.prepare_call_on(chain, &mut evm, request, block, state_overrides, block_overrides)?;
+        Ok((evm, tx, gas, nonce))
+    }
+
+    /// [`Self::prepare_call`] on a call EVM already on `block`'s environment, block overrides
+    /// included.
+    pub(super) fn prepare_call_on(
+        &self,
+        chain: &Chain,
+        evm: &mut Evm<'_, BaseEvmTypes>,
+        request: &TransactionRequest,
+        block: &CallBlock,
+        state_overrides: Option<&StateOverride>,
+        block_overrides: Option<&BlockOverrides>,
+    ) -> Result<(CallTx, u64, u64), RpcError> {
         if let Some(overrides) = block_overrides {
-            Self::apply_block_hash_overrides(chain, &mut evm, overrides, block.parent.number());
+            Self::apply_block_hash_overrides(chain, evm, overrides, block.parent.number());
         }
-        self.apply_forecast(&mut evm, block)?;
+        self.apply_forecast(evm, block)?;
         if let Some(overrides) = state_overrides {
-            Self::apply_state_overrides(&mut evm, overrides)?;
+            Self::apply_state_overrides(evm, overrides)?;
         }
         let from = request.from.unwrap_or_default();
-        let nonce = Self::account_now(&mut evm, &from)?.nonce;
+        let nonce = Self::account_now(evm, &from)?.nonce;
         let max_blobs = self.blob_params(block.spec_timestamp).map(|params| params.max_blobs_per_tx);
         let tx = self.call_tx(request, block.env.basefee.saturating_to(), evm.block().blob_basefee.saturating_to(), max_blobs, from)?;
         let mut gas = tx.gas.map_or(RPC_GAS_CAP, |gas| gas.min(RPC_GAS_CAP));
@@ -618,10 +652,10 @@ impl Node {
             evm.set_block(env);
         }
         if tx.gas.is_none() && tx.gas_price > 0 {
-            let allowance = Self::caller_allowance(&mut evm, &tx)?;
+            let allowance = Self::caller_allowance(evm, &tx)?;
             gas = allowance.min(gas).min(evm.block().gas_limit.saturating_to());
         }
-        Ok((evm, tx, gas, nonce))
+        Ok((tx, gas, nonce))
     }
 
     /// Runs `tx` at `gas`, discarding its state.
