@@ -19,7 +19,7 @@ use base_tiger_evm::{BaseBlockExecutor, BaseEvmTypes, BaseTxEnvelope, Transactio
 use evm2::{
     Evm, EvmFeatures, EvmTypesHost, ExecutedTx, Inspector, TxResultWithState,
     evm::{Db, DynDatabase},
-    interpreter::{InstrStop, Interpreter, Message, MessageResult, op, opcode::OpCode},
+    interpreter::{InstrStop, Interpreter, Message, MessageKind, MessageResult, op, opcode::OpCode},
 };
 use evm2_inspectors::tracing::{
     DebugInspector, DebugInspectorError, TracingInspector, TracingInspectorConfig, TransactionContext,
@@ -124,6 +124,11 @@ pub(super) struct RevmTracer<I> {
     fourbyte: bool,
     /// The 4byte keys (`0x<selector>-<size>`) of the precompile calls `inner` counted.
     precompile_selectors: Vec<String>,
+    /// The address the last call instruction named, before EIP-7702 resolution: revm's tracer
+    /// reads it as the callee (`bytecode_address`), where evm2's message has the delegate.
+    called: Option<Address>,
+    /// The precompiles revm's journal knows (the fixed addresses, not the B-20 tokens), lazily.
+    precompiles: Option<std::collections::HashSet<Address>>,
     /// The open frame count and remaining gas at each call or create a frame's instruction made,
     /// which revm's tracer reads at that instruction's end: after the call cost and the gas the
     /// callee gets, before the callee runs.
@@ -146,6 +151,8 @@ impl<I> RevmTracer<I> {
             budget: Rc::clone(budget),
             fourbyte: false,
             precompile_selectors: Vec::new(),
+            called: None,
+            precompiles: None,
             call_gas: Vec::new(),
         }
     }
@@ -326,6 +333,12 @@ impl<I: Inspector<BaseEvmTypes>> Inspector<BaseEvmTypes> for RevmTracer<I> {
 
     fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
         self.last.step(interp);
+        self.called = match interp.opcode() {
+            op::CALL | op::CALLCODE | op::DELEGATECALL | op::STATICCALL => {
+                interp.stack().peek(1).map(|to| Address::from_word(to.to_be_bytes::<32>().into()))
+            }
+            _ => None,
+        };
         // revm runs no interpreter for a frame without code, so it records no `STOP` for it.
         self.recording = self.step_limit.is_none_or(|limit| self.steps < limit)
             && !self.too_big()
@@ -350,8 +363,12 @@ impl<I: Inspector<BaseEvmTypes>> Inspector<BaseEvmTypes> for RevmTracer<I> {
                 (_, op::INVALID) => Some(INVALID_FE_OPCODE),
                 (_, opcode) if Node::revm_defines(opcode) => {
                     let gas = Node::gated_static_gas(opcode);
-                    interp.gas_mut().set_remaining(remaining.wrapping_sub(gas));
-                    Some(if remaining < gas { InstrStop::OutOfGas } else { InstrStop::NotActivated })
+                    if remaining < gas {
+                        Some(InstrStop::OutOfGas)
+                    } else {
+                        interp.gas_mut().set_remaining(remaining - gas);
+                        Some(InstrStop::NotActivated)
+                    }
                 }
                 _ => None,
             };
@@ -367,7 +384,9 @@ impl<I: Inspector<BaseEvmTypes>> Inspector<BaseEvmTypes> for RevmTracer<I> {
         if !self.recording {
             return;
         }
-        match called {
+        // revm spends all of a frame's gas at an out-of-gas step, so the step costs all it had.
+        let remaining_seen = if interp.result() == Err(InstrStop::OutOfGas) { Some(0) } else { called };
+        match remaining_seen {
             Some(gas) => {
                 let remaining = interp.gas().remaining();
                 interp.gas_mut().set_remaining(gas);
@@ -392,11 +411,27 @@ impl<I: Inspector<BaseEvmTypes>> Inspector<BaseEvmTypes> for RevmTracer<I> {
         interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
         message: &mut Message<BaseEvmTypes>,
     ) -> Option<MessageResult<BaseEvmTypes>> {
-        if self.fourbyte && message.input.len() >= 4 && interp.host().precompiles().contains(&message.code_address) {
+        // revm's tracer sees the address the instruction named: for `DELEGATECALL` and `CALLCODE`
+        // to an EIP-7702 account that is the account, not its delegate. Its precompiles are the
+        // fixed ones its journal warms, not the B-20 tokens evm2 also dispatches.
+        let delegated = matches!(message.kind, MessageKind::DelegateCall | MessageKind::CallCode);
+        let named = if delegated { self.called.take().unwrap_or(message.code_address) } else { message.destination };
+        let fixed = self
+            .precompiles
+            .get_or_insert_with(|| interp.host().precompiles().addresses().into_iter().collect())
+            .contains(&named);
+        if self.fourbyte && message.input.len() >= 4 && fixed {
             let key = format!("0x{}-{}", alloy_primitives::hex::encode(&message.input[..4]), message.input.len() - 4);
             self.precompile_selectors.push(key);
         }
-        self.open_on(interp, message, |inner, interp, message| inner.call(interp, message))
+        let seen = if delegated { named } else { message.code_address };
+        let code_address = std::mem::replace(&mut message.code_address, seen);
+        let disable_precompiles = message.disable_precompiles;
+        message.disable_precompiles |= !fixed;
+        let result = self.open_on(interp, message, |inner, interp, message| inner.call(interp, message));
+        message.code_address = code_address;
+        message.disable_precompiles = disable_precompiles;
+        result
     }
 
     fn call_end(
@@ -472,13 +507,11 @@ impl Node {
         if block.number() == 0 {
             return Err(RpcError::new(-32000, "genesis is not traceable"));
         }
-        // reth makes the inspector once, before the first transaction, and fuses it after each.
-        let inspector = DebugInspector::new(opts.clone()).map_err(Self::inspector_error)?;
         let budget = Rc::default();
         let traces = self.trace_transactions(
             &block,
             0..block.transactions.len(),
-            || Ok(RevmTracer::geth(inspector.try_clone().map_err(Self::inspector_error)?, &opts, &budget)),
+            || Ok(RevmTracer::geth(DebugInspector::new(opts.clone()).map_err(Self::inspector_error)?, &opts, &budget)),
             |index, tx, inspector, detached, evm| {
                 let hash = block.tx_hashes[index];
                 let context = TransactionContext { block_hash: Some(block.hash), tx_index: Some(index), tx_hash: Some(hash) };
@@ -861,13 +894,19 @@ impl Node {
         ) -> Result<T, RpcError>,
     ) -> Result<Vec<T>, RpcError> {
         self.replay(block, |executor, transactions, _| {
+            // reth makes the tracer once the parent's state is open, so a bad tracer config
+            // answers after a missing parent, even for a block without transactions.
+            let mut first = Some(inspector()?);
             let mut traces = Vec::with_capacity(traced.len());
             for (index, tx) in transactions[..traced.end].iter().enumerate() {
                 if index < traced.start {
                     executor.execute_transaction(tx).map_err(Self::handler_error)?;
                     continue;
                 }
-                let shared = Shared::new(inspector()?);
+                let shared = Shared::new(match first.take() {
+                    Some(inspector) => inspector,
+                    None => inspector()?,
+                });
                 executor.evm_mut().set_inspector(shared.handle());
                 let detached = executor.execute_transaction_detached(tx);
                 executor.evm_mut().clear_inspector();
@@ -1360,6 +1399,14 @@ fa5000";
             frames: { "balance": "0x0", "code": FRAMES },
             creator: { "balance": "0x0", "nonce": "0xffffffffffffffff", "code": "0x600060006000f05000" },
             destructor: { "balance": "0x0", "code": "0x30ff" },
+            // `STATICCALL`s and `DELEGATECALL`s `0x…f8`, an EIP-7702 account delegated to the
+            // `SHA256` precompile, with 4 bytes of input.
+            "0x00000000000000000000000000000000000000f7": {
+                "balance": "0x0", "code": "0x600060006004600060f861fffffa50600060006004600060f861fffff45000"
+            },
+            "0x00000000000000000000000000000000000000f8": {
+                "balance": "0x0", "code": "0xef01000000000000000000000000000000000000000002"
+            },
         }));
         advance(&node, &[l1_info(), heavy_deposit(frames, 1)]);
         let hash = call(&node, "eth_getBlockByNumber", json!(["0x1", false]))["result"]["transactions"][1].clone();
@@ -1395,6 +1442,18 @@ fa5000";
         assert_eq!(parity[6]["action"], json!({ "address": Address::ZERO, "refundAddress": Address::ZERO, "balance": "0x0" }));
         let fourbyte = call(&node, "debug_traceTransaction", json!([hash, { "tracer": "4byteTracer" }]))["result"].clone();
         assert_eq!(fourbyte, json!({ "0x00000000-4": 1 }));
+        // A call to an account delegated to a precompile names the account, which revm's tracers
+        // do not take for a precompile.
+        let delegated = json!({ "from": sender, "to": "0x00000000000000000000000000000000000000f7" });
+        let fourbyte = call(&node, "debug_traceCall", json!([delegated, "latest", { "tracer": "4byteTracer" }]))["result"].clone();
+        assert_eq!(fourbyte, json!({ "0x00000000-0": 2 }));
+        let calls = call(&node, "debug_traceCall", json!([delegated, "latest", { "tracer": "callTracer" }]))["result"]["calls"].clone();
+        assert_eq!((calls[1]["type"].clone(), calls[1]["to"].clone()), (json!("DELEGATECALL"), json!("0x00000000000000000000000000000000000000f8")));
+        // An out-of-gas step costs all the gas it had: the counter's `SSTORE` (22100) with 3000 left.
+        let starved = json!({ "from": sender, "to": COUNTER, "gas": format!("{:#x}", 21_000 + 5_200) });
+        let logs = call(&node, "debug_traceCall", json!([starved, "latest"]))["result"]["structLogs"].clone();
+        let last = logs.as_array().unwrap().last().unwrap().clone();
+        assert_eq!((last["op"].clone(), last["gasCost"].clone()), (json!("SSTORE"), last["gas"].clone()));
         // debug_traceCall: no step for a call to an account without code, and no nonce change for
         // a create its sender cannot fund.
         let empty = json!({ "from": sender, "to": "0x00000000000000000000000000000000000000ef" });
