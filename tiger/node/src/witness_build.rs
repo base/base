@@ -1046,6 +1046,28 @@ mod tests {
         verify(&node, &block, witness, &transactions).expect("the witness verifies");
     }
 
+    /// A constructor's read of its own storage loads nothing, for base-reth as for evm2, whether
+    /// its creation succeeds or reverts: the reverted creation keeps the slot in the
+    /// transaction's loaded state, which names no slot of an account the block never wiped.
+    #[test]
+    fn reads_name_no_slot_a_reverted_constructor_read() {
+        let node = node_with(0, json!({ "extraData": "0x0100000032000000060000000000000000" }));
+        let tx = TxDeposit {
+            source_hash: B256::with_last_byte(1),
+            from: Address::with_last_byte(0x10),
+            to: TxKind::Create,
+            mint: 0,
+            value: U256::ZERO,
+            gas_limit: 200_000,
+            is_system_transaction: false,
+            // SLOAD(5), INVALID.
+            input: Bytes::from_static(&hex!("600554fe")),
+        };
+        let create: Bytes = BaseTxEnvelope::Deposit(alloy_consensus::Sealed::new(tx)).encoded_2718().into();
+        let (_, reads) = block_with_reads(&node, &[create]);
+        assert!(reads.storage.values().all(|slots| !slots.contains(&U256::from(5))), "{reads:?}");
+    }
+
     /// A slot read as zero is a removal for base-reth's witness, which reveals the sibling of the
     /// leaf the slot's path ends at as if that leaf went: slot 0x18 (hashed b13…) ends at slot 1's
     /// leaf (b10…) in a branch whose other child is slot 0x0e's leaf (bb7…), which no read loads.

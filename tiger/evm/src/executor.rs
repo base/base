@@ -74,6 +74,9 @@ pub struct BaseBlockExecutor<'a> {
     evm: Evm<'a, BaseEvmTypes>,
     ctx: BaseBlockExecutionCtx,
     block_state: BlockStateAccumulator,
+    /// Accounts whose storage a transaction run by [`Self::execute_transaction_reading`] wiped
+    /// or deleted, whose slots evm2 then serves as zero without reading the database.
+    wiped: Vec<Address>,
     receipts: Vec<BaseReceiptEnvelope>,
     outputs: Vec<Bytes>,
     gas_used: u64,
@@ -89,6 +92,7 @@ impl<'a> BaseBlockExecutor<'a> {
             evm,
             ctx,
             block_state: BlockStateAccumulator::new(),
+            wiped: Vec::new(),
             receipts: Vec::new(),
             outputs: Vec::new(),
             gas_used: 0,
@@ -242,17 +246,21 @@ impl<'a> BaseBlockExecutor<'a> {
         self.execute_with(tx, |executed, _| executed.detach())
     }
 
-    /// [`Self::execute_transaction`], also streaming every storage slot the transaction loaded,
-    /// in reverted frames too, into `reads` (as changes or reads). evm2 serves some loads, such
-    /// as slots of an account wiped earlier in the block, without asking the database, and
-    /// base-reth's execution witness still names them.
+    /// [`Self::execute_transaction`], also streaming into `reads` the storage slots the
+    /// transaction loaded (in reverted frames too) of accounts an earlier transaction of the block
+    /// run this way wiped or deleted, with every account change. evm2 serves those slots as zero
+    /// from its block cache without asking the database, and base-reth's execution witness still
+    /// names them; every other slot the transaction loads, the database read already shows.
     pub fn execute_transaction_reading(
         &mut self,
         tx: &Recovered<BaseTxEnvelope>,
         reads: &mut impl StateChangeSink<Error = core::convert::Infallible>,
     ) -> HandlerResult<()> {
         let detached = self.execute_with(tx, |executed, _| executed.detach())?;
-        let Ok(()) = detached.pending_state.visit(&mut Tee::new(&mut Committed(&mut self.block_state), reads));
+        let mut slots = WipedSlots { wiped: &self.wiped, wipes: Vec::new(), inner: reads };
+        let Ok(()) = detached.pending_state.visit(&mut Tee::new(&mut Committed(&mut self.block_state), &mut slots));
+        let wipes = slots.wipes;
+        self.wiped.extend(wipes);
         self.evm.overlay_db_mut().commit_pending(&detached.pending_state);
         Ok(())
     }
@@ -441,5 +449,47 @@ impl<S: StateChangeSink> StateChangeSink for Committed<S> {
 
     fn storage(&mut self, change: evm2::evm::StorageChange) -> Result<(), Self::Error> {
         self.0.storage(change)
+    }
+}
+
+/// The storage slots of the accounts in `wiped` streamed to `inner`, with every account change,
+/// collecting the accounts a transaction wipes or deletes in `wipes`.
+#[derive(Debug)]
+pub struct WipedSlots<'w, S> {
+    /// Accounts whose storage the block wiped before the transaction.
+    pub wiped: &'w [Address],
+    /// Accounts whose storage the transaction wiped or deleted.
+    pub wipes: Vec<Address>,
+    /// The sink.
+    pub inner: S,
+}
+
+impl<S: StateChangeSink> StateChangeSink for WipedSlots<'_, S> {
+    type Error = S::Error;
+
+    fn account(&mut self, change: evm2::evm::AccountChangeRef<'_>) -> Result<(), Self::Error> {
+        if change.current.is_none() {
+            self.wipes.push(change.address);
+        }
+        self.inner.account(change)
+    }
+
+    fn storage_wipe(&mut self, address: Address) -> Result<(), Self::Error> {
+        self.wipes.push(address);
+        Ok(())
+    }
+
+    fn storage(&mut self, change: evm2::evm::StorageChange) -> Result<(), Self::Error> {
+        if !self.wiped.contains(&change.address) {
+            return Ok(());
+        }
+        self.inner.storage(change)
+    }
+
+    fn storage_read(&mut self, address: Address, key: U256, value: U256) -> Result<(), Self::Error> {
+        if !self.wiped.contains(&address) {
+            return Ok(());
+        }
+        self.inner.storage_read(address, key, value)
     }
 }

@@ -39,10 +39,11 @@ pub trait ParentState {
     }
 }
 
-/// The storage slots one transaction loaded, for the loads evm2 serves without reading the state
-/// ([`base_tiger_evm::BaseBlockExecutor::execute_transaction_reading`]), such as slots of an
-/// account deleted earlier in the block, which base-reth's witness names. Slots of an account
-/// the transaction created are left out: base-reth loads none of them.
+/// The storage slots one transaction loaded that evm2 serves without reading the state, slots of
+/// an account the block deleted or wiped before it
+/// ([`base_tiger_evm::BaseBlockExecutor::execute_transaction_reading`]), which base-reth's
+/// witness names. Slots of an account the transaction created are left out: base-reth loads none
+/// of them.
 #[derive(Debug, Default)]
 pub struct SlotReads {
     slots: Vec<(Address, U256)>,
