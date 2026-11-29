@@ -300,6 +300,15 @@ impl Txn<Rw> {
         Ok(Cursor { ptr: cursor, txn: PhantomData })
     }
 
+    /// The bytes of the pages this transaction dirtied so far: what its commit writes and syncs.
+    pub fn dirty_bytes(&self) -> Result<u64, MdbxError> {
+        // SAFETY: plain C struct the call fills.
+        let mut info: ffi::MDBX_txn_info = unsafe { std::mem::zeroed() };
+        // SAFETY: valid transaction and output pointer.
+        MdbxError::check(unsafe { ffi::mdbx_txn_info(self.ptr, &mut info, false) })?;
+        Ok(info.txn_space_dirty)
+    }
+
     /// Commits, durably (fsync) before returning.
     pub fn commit(mut self) -> Result<(), MdbxError> {
         let txn = std::mem::replace(&mut self.ptr, ptr::null_mut());

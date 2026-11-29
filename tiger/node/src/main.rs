@@ -20,6 +20,7 @@ const USAGE: &str = "usage:
              [--proofs-history --proofs-history.storage-path <dir>] [--proofs-history.window <blocks>]
              [--proofs-history.block-cache <MiB>]
              [--stateless.upstream <http-url>] [--stateless.start <block|tag>] [--stateless.witness-window <blocks>]
+             [--stateless.commit-blocks <blocks>]
              [--engine.persistence-threshold <blocks>] [--engine.memory-block-buffer-target <blocks>]
              [--engine.persistence-backpressure-threshold <blocks>]
              [--port <port>] [--discovery.port <port>] [--disable-discovery]
@@ -49,6 +50,8 @@ struct NodeArgs {
     stateless: Option<(base_tiger::Upstream, String)>,
     /// `--stateless.witness-window`.
     witness_window: usize,
+    /// `--stateless.commit-blocks`.
+    commit_blocks: u64,
     /// `--engine.persistence-threshold`, `--engine.memory-block-buffer-target` and
     /// `--engine.persistence-backpressure-threshold`.
     persistence: (u64, u64, Option<u64>),
@@ -113,6 +116,7 @@ impl NodeArgs {
         let (mut chain, mut datadir, mut jwt_secret) = (None, None, None);
         let (mut upstream, mut start) = (None, "finalized".to_owned());
         let mut witness_window = base_tiger::Node::WITNESS_WINDOW;
+        let mut commit_blocks = base_tiger::STATELESS_COMMIT_BLOCKS;
         let mut rpc = base_tiger::RpcConfig::default();
         let mut persistence = (base_tiger::PERSISTENCE_THRESHOLD, base_tiger::MEMORY_BLOCK_BUFFER_TARGET, None);
         let (mut http_addr, mut http_port) = (localhost, 8545u16);
@@ -194,6 +198,12 @@ impl NodeArgs {
                         return Err(format!("{flag}: between 1 and {}", base_tiger::WITNESS_WORKERS));
                     }
                 }
+                "--stateless.commit-blocks" => {
+                    commit_blocks = number(&flag, value()?)?;
+                    if !(1..=base_tiger::MAX_STATELESS_COMMIT_BLOCKS).contains(&commit_blocks) {
+                        return Err(format!("{flag}: between 1 and {}", base_tiger::MAX_STATELESS_COMMIT_BLOCKS));
+                    }
+                }
                 "--stateless.upstream" => upstream = Some(base_tiger::Upstream::new(&value()?)?),
                 // A decimal number goes to the upstream as a hex quantity, as the RPC takes it.
                 "--stateless.start" => start = value().map(|block| block.parse::<u64>().map_or(block, |n| format!("{n:#x}")))?,
@@ -262,6 +272,7 @@ impl NodeArgs {
             net,
             stateless: upstream.map(|upstream| (upstream, start)),
             witness_window,
+            commit_blocks,
             persistence,
             proofs,
             #[cfg(feature = "tp2p")]
@@ -328,6 +339,7 @@ impl NodeArgs {
             node.witness_cache = Some(if lag == 0 { cache } else { cache.live_only(std::time::Duration::from_secs(lag)) });
         }
         node.rpc_config = self.rpc;
+        node.stateless_commit_blocks = self.commit_blocks;
         if let Some(witnesses) = &node.witnesses {
             witnesses.set_window(self.witness_window);
         }

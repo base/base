@@ -44,14 +44,16 @@ const WITNESS_LOOKAHEAD: usize = 256;
 const WITNESS_WAITS: usize = 3;
 /// How often sync logs where its import time went ([`SyncStats`]).
 const STATS_INTERVAL: Duration = Duration::from_secs(30);
-/// Most downloaded blocks a stateless node imports before it commits them, in one durable
-/// commit (see [`CommitBatch`]).
-const STATELESS_COMMIT_BLOCKS: u64 = 32;
+/// The default most downloaded blocks a stateless node imports before it commits them, in one
+/// durable commit (see [`CommitBatch`], `--stateless.commit-blocks`).
+pub const STATELESS_COMMIT_BLOCKS: u64 = 32;
+/// The most `--stateless.commit-blocks` takes: each block in a batch holds its witness in memory.
+pub const MAX_STATELESS_COMMIT_BLOCKS: u64 = 256;
 
 /// Downloaded blocks extending a stateless datadir's tip, imported but not committed yet. A
 /// stateless datadir commits a block only with its state (no persistence thread keeps it in
 /// memory), and each commit syncs the database and the static files, which held eagle's
-/// catch-up near 2.4 blocks/s; batching them commits up to [`STATELESS_COMMIT_BLOCKS`] in one
+/// catch-up near 2.4 blocks/s; batching them commits up to [`Node::stateless_commit_blocks`] in one
 /// transaction, as base-reth persists in batches. Blocks import from their witnesses meanwhile,
 /// which need no stored parent state; a crash loses only the uncommitted blocks, which sync
 /// fetches again from the tip the datadir reopens at.
@@ -75,6 +77,8 @@ struct SyncStats {
     commits: (u64, Duration),
     /// Of the commits' time, nanoseconds in the static files, RocksDB and MDBX commits.
     commit_phases: [u64; 3],
+    /// The pages the commits' MDBX transactions dirtied, in bytes: what MDBX writes and syncs.
+    commit_dirty: u64,
 }
 
 /// The current interval's [`SyncStats`] (one sync thread per node).
@@ -87,6 +91,7 @@ static SYNC_STATS: Mutex<SyncStats> =
     validate_ms: Vec::new(),
     commits: (0, Duration::ZERO),
     commit_phases: [0; 3],
+    commit_dirty: 0,
 });
 
 impl SyncStats {
@@ -106,7 +111,7 @@ impl SyncStats {
         let (waits, wait_p50, wait_p90, wait_max) = quantiles(&mut stats.witness_waits_ms);
         let (validated, validate_p50, validate_p90, validate_max) = quantiles(&mut stats.validate_ms);
         crate::Log::line(format!(
-            "tiger: sync {:.0}s: imported {} blocks, witness waits {waits} p50 {wait_p50}ms p90 {wait_p90}ms max {wait_max}ms, bodies {} blocks in {}ms, validated {validated} p50 {validate_p50}ms p90 {validate_p90}ms max {validate_max}ms, commits {} in {}ms (static files {}ms, rocksdb {}ms, mdbx {}ms)",
+            "tiger: sync {:.0}s: imported {} blocks, witness waits {waits} p50 {wait_p50}ms p90 {wait_p90}ms max {wait_max}ms, bodies {} blocks in {}ms, validated {validated} p50 {validate_p50}ms p90 {validate_p90}ms max {validate_max}ms, commits {} in {}ms (static files {}ms, rocksdb {}ms, mdbx {}ms, mdbx dirty {}MB)",
             since.elapsed().as_secs_f64(),
             stats.imported,
             stats.bodies.0,
@@ -116,6 +121,7 @@ impl SyncStats {
             stats.commit_phases[0] / 1_000_000,
             stats.commit_phases[1] / 1_000_000,
             stats.commit_phases[2] / 1_000_000,
+            stats.commit_dirty >> 20,
         ));
         *stats = Self {
             since: Some(Instant::now()),
@@ -125,6 +131,7 @@ impl SyncStats {
             validate_ms: Vec::new(),
             commits: (0, Duration::ZERO),
             commit_phases: [0; 3],
+            commit_dirty: 0,
         };
     }
 }
@@ -482,7 +489,7 @@ impl Node {
             if batching && header.header.parent_hash == tip {
                 batch.last = Some(header.hash);
                 batch.blocks += 1;
-                if batch.blocks >= STATELESS_COMMIT_BLOCKS {
+                if batch.blocks >= self.stateless_commit_blocks {
                     self.commit_batch(&mut batch)?;
                 }
             } else {
@@ -502,16 +509,17 @@ impl Node {
         let Some(last) = batch.last.take() else { return Ok(()) };
         let started = Instant::now();
         let mut chain = self.chain.write().expect("chain lock");
-        let before = chain.db.datadir.commit_nanos();
+        let before = (chain.db.datadir.commit_nanos(), chain.db.datadir.commit_dirty_bytes());
         chain.set_canonical(last)?;
-        let after = chain.db.datadir.commit_nanos();
+        let after = (chain.db.datadir.commit_nanos(), chain.db.datadir.commit_dirty_bytes());
         drop(chain);
         let blocks = std::mem::take(&mut batch.blocks);
         SyncStats::record(|stats| {
             stats.commits = (stats.commits.0 + blocks, stats.commits.1 + started.elapsed());
-            for (total, (after, before)) in stats.commit_phases.iter_mut().zip(after.iter().zip(before)) {
+            for (total, (after, before)) in stats.commit_phases.iter_mut().zip(after.0.iter().zip(before.0)) {
                 *total += after - before;
             }
+            stats.commit_dirty += after.1 - before.1;
         });
         Ok(())
     }

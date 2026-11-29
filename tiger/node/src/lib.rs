@@ -61,7 +61,7 @@ mod persist;
 pub use persist::Persistence;
 
 mod sync;
-pub use sync::{BACKFILL_THRESHOLD, Sync};
+pub use sync::{BACKFILL_THRESHOLD, MAX_STATELESS_COMMIT_BLOCKS, STATELESS_COMMIT_BLOCKS, Sync};
 
 #[cfg(feature = "tp2p")]
 mod tp2p;

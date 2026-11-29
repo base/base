@@ -114,6 +114,8 @@ pub struct Datadir {
     heals: AtomicU64,
     /// Time commits spent in each phase, in nanoseconds (see [`Self::commit_nanos`]).
     commit_nanos: [AtomicU64; 3],
+    /// Bytes of MDBX pages commits wrote (see [`Self::commit_dirty_bytes`]).
+    commit_dirty: AtomicU64,
     /// Held by the one [`WriteTxn`] from before its heal through its commit's heals. Static
     /// files hold the open transaction's pending rows in memory, and a heal reloads them from
     /// disk and rewrites their `.conf` files, so a heal must not run beside another heal or an
@@ -130,6 +132,11 @@ impl Datadir {
         self.commit_nanos.each_ref().map(|nanos| nanos.load(Ordering::Relaxed))
     }
 
+    /// The bytes of the MDBX pages all commits so far dirtied, which each commit writes and syncs.
+    pub fn commit_dirty_bytes(&self) -> u64 {
+        self.commit_dirty.load(Ordering::Relaxed)
+    }
+
     /// Opens (creating if needed) a storage v2 datadir and heals what a crash left ahead of the
     /// MDBX commit.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
@@ -144,6 +151,7 @@ impl Datadir {
             unhealed: AtomicBool::new(false),
             heals: AtomicU64::new(0),
             commit_nanos: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            commit_dirty: AtomicU64::new(0),
             writer: std::sync::Mutex::new(()),
         };
         let settings = datadir.db.read()?.get(datadir.db.dbi(Table::Metadata), STORAGE_SETTINGS_KEY)?.map(<[u8]>::to_vec);
@@ -392,7 +400,9 @@ impl WriteTxn<'_> {
             timed(1, started);
             Fault::phase(self.label, "mdbx");
             let started = std::time::Instant::now();
-            self.txn.take().expect("open transaction").commit()?;
+            let txn = self.txn.take().expect("open transaction");
+            datadir.commit_dirty.fetch_add(txn.dirty_bytes().unwrap_or(0), Ordering::Relaxed);
+            txn.commit()?;
             timed(2, started);
             Ok(())
         })();
