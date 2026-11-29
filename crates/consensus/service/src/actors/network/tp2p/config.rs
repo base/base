@@ -16,7 +16,8 @@ pub enum Tp2pMode {
     /// libp2p only, as without tp2p.
     #[default]
     Off,
-    /// libp2p and tp2p side by side: payloads are published on both and taken from both.
+    /// libp2p and tp2p side by side: payloads are published on both and taken from both, and the
+    /// first accepted copy of a payload from one is relayed to the other.
     Both,
     /// tp2p only: neither libp2p nor discv5 is started.
     Only,

@@ -11,8 +11,8 @@ use libp2p::identity::Keypair;
 #[derive(Args, Clone, Debug, PartialEq, Eq)]
 pub struct Tp2pArgs {
     /// Which gossip transports carry unsafe payloads: `off` (libp2p only), `both` (libp2p and
-    /// tp2p; payloads are published on both and taken from both), or `only` (tp2p only; neither
-    /// libp2p nor discv5 is started).
+    /// tp2p; payloads are published on both, taken from both, and the first accepted copy from
+    /// one is relayed to the other), or `only` (tp2p only; neither libp2p nor discv5 is started).
     #[arg(
         id = "tp2p_mode",
         value_name = "MODE",

@@ -49,7 +49,9 @@ pub enum SelectedGossipTransport {
     Libp2p(NetworkHandler),
     /// tp2p only ([`Tp2pMode::Only`]).
     Tp2p(Tp2pTransport),
-    /// Both, each with its own handler and seen-block state ([`Tp2pMode::Both`]).
+    /// Both, each with its own handler and seen-block state ([`Tp2pMode::Both`]). The node
+    /// bridges them: the first copy of a payload that one side's handler accepts is relayed to the
+    /// other, so tp2p-only peers get the payloads libp2p peers gossip and the other way around.
     Both {
         /// The libp2p transport; its signer signs payloads for both.
         libp2p: NetworkHandler,
@@ -132,6 +134,13 @@ impl GossipTransport for SelectedGossipTransport {
                 let block_hash = payload.payload.block_hash();
                 if delivered.insert(block_hash) {
                     debug!(target: "net", block_hash = %block_hash, transport, "Unsafe payload arrived first");
+                    // Only accepted payloads come out of either handler, and only the first copy
+                    // of each block is relayed, so a block crosses the bridge at most once per node.
+                    if transport == "libp2p" {
+                        tp2p.publish_signed(payload.clone()).await;
+                    } else {
+                        libp2p.publish_signed(payload.clone());
+                    }
                     return Some(payload);
                 }
                 debug!(target: "net", block_hash = %block_hash, transport, "Unsafe payload already delivered");
