@@ -245,8 +245,14 @@ impl Node {
                 // tip) only far below the head: a short reorg waits for the forkchoice update to
                 // its head, as base-reth's keeps the old chain canonical until the new one is
                 // in, so readers never see the canonical chain cut short mid-reorg.
+                // A block extending the canonical tip above a canonical forkchoice head is
+                // committed too: the consensus node's head can trail blocks a backfill committed,
+                // and leaving one such block out makes every later block's parent non-canonical.
                 let extends = block.header.parent_hash == chain.head().hash;
-                if at == hash && (extends || hash == head || head_number - block.number() > REORG_COMMIT_GAP) {
+                let above_head = head_number < block.number() && chain.is_canonical(&head);
+                if (at == hash || above_head) && extends
+                    || at == hash && (hash == head || head_number - block.number() > REORG_COMMIT_GAP)
+                {
                     chain.set_canonical(hash)?;
                 }
                 return Ok(());
