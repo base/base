@@ -3,7 +3,7 @@
 //! layer, behind synchronous wrappers.
 
 mod providers;
-use providers::{LiveReads, SystemConfigs};
+use providers::SystemConfigs;
 #[cfg(test)]
 mod replay;
 pub use providers::{BeaconBlobProvider, EngineL2Provider, L1ChainProvider, L2ProviderError};
@@ -158,11 +158,7 @@ pub struct Derivation {
     pipeline: Inner,
     prefetch: Option<Arc<Prefetcher>>,
     l1_head: Arc<AtomicU64>,
-    /// The hash of that head, so the blob provider can serve its read-ahead blobs unchecked.
-    l1_head_hash: Arc<std::sync::Mutex<B256>>,
     system_configs: SystemConfigs,
-    /// The chain provider's live by-number answers, cleared on reset and on a new L1 head.
-    live_reads: LiveReads,
     stats: Arc<Stats>,
 }
 
@@ -183,20 +179,17 @@ impl Derivation {
         };
         let stats = Arc::new(Stats::default());
         let l1_head = Arc::new(AtomicU64::new(0));
-        let l1_head_hash = Arc::new(std::sync::Mutex::new(B256::ZERO));
         let prefetch = l1_config.prefetch.then(|| {
             let schedule =
                 BlobSchedule { genesis_time, seconds_per_slot, batch_inbox: rollup.batch_inbox_address };
             Arc::new(Prefetcher::start(l1.clone(), schedule))
         });
-        let live_reads = LiveReads::new();
         let chain = L1ChainProvider::new(
             l1.clone(),
             prefetch.clone(),
             l1_config.trust_rpc,
             Arc::clone(&l1_head),
             l1_config.verifier_l1_confs,
-            live_reads.clone(),
             Arc::clone(&stats),
         );
         let system_configs = SystemConfigs::new();
@@ -204,8 +197,6 @@ impl Derivation {
         let blobs = BeaconBlobProvider::new(
             l1,
             prefetch.clone(),
-            live_reads.clone(),
-            Arc::clone(&l1_head_hash),
             genesis_time,
             seconds_per_slot,
             Arc::clone(&stats),
@@ -226,7 +217,7 @@ impl Derivation {
             .origin(BlockInfo::default())
             .da_batcher_sender_override(l1_config.da_batcher_sender_override)
             .build_polled();
-        Ok(Self { pipeline, prefetch, l1_head, l1_head_hash, system_configs, live_reads, stats })
+        Ok(Self { pipeline, prefetch, l1_head, system_configs, stats })
     }
 
     /// Steps the pipeline once from the safe head `cursor`.
@@ -246,9 +237,6 @@ impl Derivation {
     /// Sends the pipeline a reset, activation or flush signal.
     #[expect(clippy::result_large_err, reason = "the pipeline's own error type, passed through")]
     pub fn signal(&mut self, signal: Signal) -> PipelineResult<()> {
-        if matches!(signal, Signal::Reset(_)) {
-            self.live_reads.clear();
-        }
         let result = block_on(self.pipeline.signal(signal));
         self.advance_prefetch();
         result
@@ -285,13 +273,8 @@ impl Derivation {
     /// (`verifier_l1_confs`); base-consensus's `L1HeadNumber`.
     /// The prefetcher also reads up to this head, so at the chain tip a new L1 block's
     /// receipts, transactions and blobs are fetched while the pipeline reads its header.
-    /// A new head forgets the live by-number answers, which may predate an L1 reorg it reports.
     pub fn set_l1_head(&self, head: BlockInfo) {
         self.l1_head.store(head.number, Ordering::Relaxed);
-        let previous = std::mem::replace(&mut *self.l1_head_hash.lock().expect("L1 head hash"), head.hash);
-        if previous != head.hash {
-            self.live_reads.clear();
-        }
         if let Some(prefetch) = &self.prefetch {
             prefetch.set_head(head.number);
         }

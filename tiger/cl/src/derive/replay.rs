@@ -496,7 +496,7 @@ fn tip_blob_latency() {
     use alloy_consensus::Transaction;
     use base_consensus_derive::{BlobProvider, ChainProvider};
 
-    use super::{BeaconBlobProvider, L1ChainProvider, LiveReads, Stats, block_on};
+    use super::{BeaconBlobProvider, L1ChainProvider, Stats, block_on};
     use crate::l1::{BlobSchedule, Prefetcher};
 
     let rollup: RollupConfig = serde_json::from_str(include_str!("../../testdata/base-mainnet-rollup.json")).unwrap();
@@ -531,11 +531,8 @@ fn tip_blob_latency() {
             let stats = Arc::new(Stats::default());
             let prefetch = prefetching.then(|| Arc::new(Prefetcher::start(l1.clone(), schedule)));
             let head = Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let live_reads = LiveReads::new();
-            let mut chain =
-                L1ChainProvider::new(l1.clone(), prefetch.clone(), true, head, 0, live_reads.clone(), Arc::clone(&stats));
-            let mut blob_provider =
-                BeaconBlobProvider::new(l1.clone(), prefetch.clone(), live_reads, Arc::default(), genesis, 12, stats);
+            let mut chain = L1ChainProvider::new(l1.clone(), prefetch.clone(), true, head, 0, Arc::clone(&stats));
+            let mut blob_provider = BeaconBlobProvider::new(l1.clone(), prefetch.clone(), genesis, 12, stats);
             if let Some(prefetch) = &prefetch {
                 // A running node knows the finalized block already.
                 prefetch.advance(number);
