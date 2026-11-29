@@ -432,7 +432,14 @@ impl Node {
             witnesses.request(hash, header.number);
             return Ok(Err(Imported::AwaitingWitness));
         };
-        let witness = witness.map_err(RpcError::internal)?;
+        let witness = match witness {
+            Ok(witness) => witness,
+            Err(_) if witnesses.retry_failed(hash, header.number) => return Ok(Err(Imported::AwaitingWitness)),
+            Err(error) => {
+                witnesses.forget(&hash);
+                return Err(RpcError::internal(error));
+            }
+        };
         match self.validate_with_witness(&chain, witness, header, hash, transactions, &parent) {
             Ok(validated) => {
                 witnesses.forget(&hash);
@@ -506,7 +513,10 @@ impl Node {
     ) -> Result<Result<(crate::Validated, Option<Validation>), String>, RpcError> {
         // Proofs are fetched at the stored tip, so they serve a block on the tip. A block on a side
         // branch uses its witness, which is stored at commit, after the unwind to its fork point.
-        let stateless = chain.db.is_partial() && self.upstream.is_some() && parent.hash == chain.head().hash;
+        let stateless = chain.db.is_partial()
+            && self.upstream.is_some()
+            && parent.hash == chain.head().hash
+            && !self.upstream_witness(header.number);
         // With witnesses from tiger peers (tp2p), one witness beats rounds of upstream proofs.
         #[cfg(feature = "tp2p")]
         let stateless = stateless && self.tp2p.get().is_none();

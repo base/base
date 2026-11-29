@@ -107,6 +107,8 @@ struct Built {
     listeners: Vec<mpsc::Sender<(B256, u64)>>,
 }
 
+/// Threads building witnesses at once.
+const WITNESS_BUILDERS: usize = 4;
 /// Recorded reads kept for blocks not built yet; more are dropped.
 const MAX_PENDING_READS: usize = 256;
 
@@ -187,42 +189,52 @@ impl WitnessCache {
 }
 
 impl Node {
-    /// Starts the thread that builds the witness of each block stored valid (no-op without a
-    /// witness cache).
+    /// Starts the threads that build the witness of each block stored valid (no-op without a
+    /// witness cache). Several build at once: a full mainnet block's witness takes one about a
+    /// block time, and each build only reads the state.
     pub fn start_witness_builder(self: &Arc<Self>) -> Result<(), String> {
         let Some(cache) = &self.witness_cache else { return Ok(()) };
         let (sender, receiver) = mpsc::sync_channel::<B256>(64);
         *cache.jobs.lock().expect("witness jobs") = Some(sender);
-        let node = Arc::clone(self);
-        std::thread::Builder::new()
-            .name("witness-build".into())
-            .spawn(Node::essential("witness-build", move || {
-                let cache = node.witness_cache.as_ref().expect("checked above");
-                while let Ok(hash) = receiver.recv() {
-                    let Some(reads) = cache.reads.lock().expect("witness reads").remove(&hash) else { continue };
-                    let started = Instant::now();
-                    let Some((block, built)) = node.build_cached_witness(&hash, &reads, cache.capacity) else { continue };
-                    match built {
-                        Ok(witness) => {
-                            if std::env::var_os("TIGER_VALIDATION_LOG").is_some() {
-                                crate::Log::line(format!(
-                                    "tiger: built witness of block {} in {:.1}ms: {} nodes, {} codes, {} keys, {} bytes",
-                                    block.number(),
-                                    started.elapsed().as_secs_f64() * 1e3,
-                                    witness.state.len(),
-                                    witness.codes.len(),
-                                    witness.keys.len(),
-                                    witness.size()
-                                ));
-                            }
-                            cache.insert(hash, block.number(), witness);
-                        }
-                        Err(error) => eprintln!("tiger: building the witness of block {} {hash}: {error}", block.number()),
+        let receiver = Arc::new(Mutex::new(receiver));
+        for _ in 0..WITNESS_BUILDERS {
+            let (node, receiver) = (Arc::clone(self), Arc::clone(&receiver));
+            std::thread::Builder::new()
+                .name("witness-build".into())
+                .spawn(Node::essential("witness-build", move || {
+                    let cache = node.witness_cache.as_ref().expect("checked above");
+                    loop {
+                        let job = receiver.lock().expect("witness jobs").recv();
+                        let Ok(hash) = job else { return };
+                        node.build_into_cache(cache, hash);
                     }
-                }
-            }))
-            .map_err(|error| error.to_string())?;
+                }))
+                .map_err(|error| error.to_string())?;
+        }
         Ok(())
+    }
+
+    fn build_into_cache(&self, cache: &WitnessCache, hash: B256) {
+        let Some(reads) = cache.reads.lock().expect("witness reads").remove(&hash) else { return };
+        let started = Instant::now();
+        let Some((block, built)) = self.build_cached_witness(&hash, &reads, cache.capacity) else { return };
+        match built {
+            Ok(witness) => {
+                if std::env::var_os("TIGER_VALIDATION_LOG").is_some() {
+                    crate::Log::line(format!(
+                        "tiger: built witness of block {} in {:.1}ms: {} nodes, {} codes, {} keys, {} bytes",
+                        block.number(),
+                        started.elapsed().as_secs_f64() * 1e3,
+                        witness.state.len(),
+                        witness.codes.len(),
+                        witness.keys.len(),
+                        witness.size()
+                    ));
+                }
+                cache.insert(hash, block.number(), witness);
+            }
+            Err(error) => eprintln!("tiger: building the witness of block {} {hash}: {error}", block.number()),
+        }
     }
 }
 

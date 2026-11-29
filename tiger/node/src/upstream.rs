@@ -30,6 +30,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const WITNESS_WORKERS: usize = 16;
 /// A witness fetch slower than this is logged.
 const SLOW_WITNESS: Duration = Duration::from_secs(10);
+/// Fetches of one block's witness before its import fails.
+const MAX_WITNESS_ATTEMPTS: usize = 3;
 /// Fetched witnesses kept until taken; older ones (of blocks that never came) are dropped.
 const MAX_READY_WITNESSES: usize = 512;
 
@@ -427,6 +429,8 @@ struct WitnessSlots {
     inflight: HashSet<B256>,
     /// Blocks whose witness by number did not verify: fetched by hash instead.
     by_hash: HashSet<B256>,
+    /// Failed fetches by block (a timeout under load), for [`Witnesses::retry_failed`].
+    failures: HashMap<B256, usize>,
 }
 
 /// Where witnesses come from: the upstream RPC, or with feature `tp2p` tiger peers first.
@@ -491,6 +495,21 @@ impl Witnesses {
         true
     }
 
+    /// Fetches the witness of block `hash` again after a fetch failed, unless it failed
+    /// [`MAX_WITNESS_ATTEMPTS`] times: one slow witness then costs one block's wait, not the
+    /// sync round. Returns whether it is fetched again.
+    pub fn retry_failed(&self, hash: B256, number: u64) -> bool {
+        let mut slots = self.shared.0.lock().expect("witness slots");
+        let failures = slots.failures.entry(hash).or_default();
+        *failures += 1;
+        if *failures >= MAX_WITNESS_ATTEMPTS {
+            return false;
+        }
+        drop(slots);
+        self.request(hash, number);
+        true
+    }
+
     /// The fetched witness of block `hash`, removed, if it has arrived.
     pub fn take(&self, hash: &B256) -> Option<Result<ExecutionWitness, String>> {
         let mut slots = self.shared.0.lock().expect("witness slots");
@@ -501,7 +520,9 @@ impl Witnesses {
 
     /// Forgets that block `hash` is fetched by hash (once its block is imported or rejected).
     pub fn forget(&self, hash: &B256) {
-        self.shared.0.lock().expect("witness slots").by_hash.remove(hash);
+        let mut slots = self.shared.0.lock().expect("witness slots");
+        slots.by_hash.remove(hash);
+        slots.failures.remove(hash);
     }
 
     /// Requests the witness of block `hash` and waits until it has arrived (it stays for

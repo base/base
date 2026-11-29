@@ -54,7 +54,16 @@ const IDLE_POLL: Duration = Duration::from_millis(200);
 pub struct Prewarm {
     queue: Mutex<BTreeMap<u64, (u64, B256)>>,
     queued: Condvar,
+    /// Whether the upstream is a tiger full node, which keeps the witnesses of its latest blocks
+    /// built (`web3_clientVersion` `tiger/…`).
+    tiger_upstream: bool,
+    /// The highest block number queued so far: about the upstream's head.
+    highest: std::sync::atomic::AtomicU64,
 }
+
+/// Blocks below the highest known one whose witness a tiger upstream still holds built: under its
+/// `--rpc.witness-blocks` (128) and the 60 s it builds witnesses for (300 blocks).
+const UPSTREAM_WITNESS_WINDOW: u64 = 96;
 
 impl Node {
     /// Starts the prewarm workers (a stateless node only).
@@ -62,7 +71,15 @@ impl Node {
         if self.upstream.is_none() {
             return;
         }
-        assert!(self.prewarm.set(Prewarm::default()).is_ok(), "prewarm starts once");
+        let tiger_upstream = self.upstream.as_ref().is_some_and(|upstream| {
+            upstream.call("web3_clientVersion", serde_json::json!([])).is_ok_and(|version| version.as_str().is_some_and(|version| version.starts_with("tiger/")))
+                && upstream.call("debug_executionWitness", serde_json::json!(["latest"])).is_ok()
+        });
+        if tiger_upstream {
+            eprintln!("tiger: the upstream is tiger: blocks near its head import from its witnesses");
+        }
+        let prewarm = Prewarm { tiger_upstream, ..Prewarm::default() };
+        assert!(self.prewarm.set(prewarm).is_ok(), "prewarm starts once");
         for _ in 0..PREWARM_WORKERS {
             let node = Arc::clone(self);
             thread::spawn(move || {
@@ -77,12 +94,23 @@ impl Node {
     /// Queues block `header` (hash `hash`) for prewarming (no-op unless prewarming runs).
     pub fn prewarm(&self, header: &Header, hash: B256) {
         let Some(prewarm) = self.prewarm.get() else { return };
+        prewarm.highest.fetch_max(header.number, Ordering::Relaxed);
         let mut queue = prewarm.queue.lock().expect("prewarm queue");
         queue.entry(header.number).or_insert((header.timestamp, hash));
         while queue.len() > MAX_QUEUED {
             queue.pop_last();
         }
         prewarm.queued.notify_one();
+    }
+
+    /// Whether block `number` imports from a tiger upstream's witness rather than from proofs
+    /// of the keys its trace names: the upstream builds the witnesses of its latest blocks as it
+    /// imports them, so one call serves the block where proofs cost it two traces (each executing
+    /// the block again) and a batch of proofs.
+    pub fn upstream_witness(&self, number: u64) -> bool {
+        self.prewarm.get().is_some_and(|prewarm| {
+            prewarm.tiger_upstream && prewarm.highest.load(Ordering::Relaxed).saturating_sub(number) < UPSTREAM_WITNESS_WINDOW
+        })
     }
 
     /// The lowest queued block above the head and within [`PREWARM_AHEAD`] of it, waiting for
@@ -107,6 +135,12 @@ impl Node {
 
     fn prewarm_block(&self, number: u64, timestamp: u64, hash: B256) {
         let Some(upstream) = &self.upstream else { return };
+        if self.upstream_witness(number) {
+            if let Some(witnesses) = &self.witnesses {
+                witnesses.request(hash, number);
+            }
+            return;
+        }
         let Ok(mut keys) = upstream.block_keys(number) else { return };
         // The pre-execution system calls (EIP-2935, EIP-4788) write slots no transaction trace
         // shows.
