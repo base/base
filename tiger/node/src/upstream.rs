@@ -436,6 +436,9 @@ struct WitnessSlots {
     by_hash: HashSet<B256>,
     /// Failed fetches by block (a timeout under load), for [`Witnesses::retry_failed`].
     failures: HashMap<B256, usize>,
+    /// Blocks whose witness was taken lately, oldest first: a late prefetch of one (behind the
+    /// import) fetches nothing.
+    taken: VecDeque<B256>,
 }
 
 /// Where witnesses come from: the upstream RPC, or with feature `tp2p` tiger peers first.
@@ -492,6 +495,9 @@ impl Witnesses {
     /// its way, or [`Self::window`] fetches are in flight (a prefetch, asked again as the import
     /// moves on).
     pub fn request(&self, hash: B256, number: u64) {
+        if self.shared.0.lock().expect("witness slots").taken.contains(&hash) {
+            return;
+        }
         self.send(hash, number, self.window());
     }
 
@@ -522,7 +528,7 @@ impl Witnesses {
         if !self.shared.0.lock().expect("witness slots").by_hash.insert(hash) {
             return false;
         }
-        self.request(hash, number);
+        self.send(hash, number, usize::MAX);
         true
     }
 
@@ -537,7 +543,7 @@ impl Witnesses {
             return false;
         }
         drop(slots);
-        self.request(hash, number);
+        self.send(hash, number, usize::MAX);
         true
     }
 
@@ -557,6 +563,10 @@ impl Witnesses {
         let mut slots = self.shared.0.lock().expect("witness slots");
         let witness = slots.ready.remove(hash)?;
         slots.order.retain(|other| other != hash);
+        slots.taken.push_back(*hash);
+        if slots.taken.len() > MAX_READY_WITNESSES {
+            slots.taken.pop_front();
+        }
         Some(witness)
     }
 

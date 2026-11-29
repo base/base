@@ -413,6 +413,9 @@ impl Node {
         if let Some(witnesses) = &self.witnesses
             && db.is_partial()
             && (self.upstream_witnesses() || witnesses.pending(&hash))
+            // A block whose parent is not stored (a gossiped head far above a catch-up) cannot
+            // import yet: fetching its witness now spends the upstream on nothing.
+            && self.chain.read().expect("chain lock").block(&header.parent_hash).is_some()
         {
             witnesses.wait(hash, header.number, WITNESS_BEFORE_PROOFS);
         }
