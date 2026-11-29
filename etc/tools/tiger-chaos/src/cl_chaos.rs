@@ -392,7 +392,7 @@ impl ClChaos {
     /// with its own EL. Then lets the reader in for a new epoch.
     fn reopened(&mut self, before: Option<u64>) -> eyre::Result<()> {
         if let Some(start) = self.backfill {
-            return self.watch_backfill(start, None);
+            return self.watch_backfill(start, false, None);
         }
         let epoch = self.shared.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         *self.shared.safe.lock().expect("safe") = None;
@@ -484,15 +484,20 @@ impl ClChaos {
         self.proc.wait_ready(&self.tiger)?;
         let kill_at =
             self.rng.chance(50).then(|| Duration::from_millis(500 + self.rng.below(15_000)));
-        self.watch_backfill(start, kill_at)
+        self.watch_backfill(start, true, kill_at)
     }
 
     /// Watches a fresh stateless node until its CL resets onto the backfilled chain and derives
-    /// past the start block: until the reset the CL holds its unsafe head at the start block
-    /// (base-consensus: SYNCING never advances it), the reset names the start as safe and
+    /// past the start block: until the reset the CL holds its unsafe head (at the start block on
+    /// a fresh datadir; base-consensus: SYNCING never advances it), the reset names the start as safe and
     /// finalized, and the first safe block above the start is the reference's. `kill_at` kills
     /// it that long into the backfill, before the reset, and recovers.
-    fn watch_backfill(&mut self, start: u64, kill_at: Option<Duration>) -> eyre::Result<()> {
+    fn watch_backfill(
+        &mut self,
+        start: u64,
+        fresh: bool,
+        kill_at: Option<Duration>,
+    ) -> eyre::Result<()> {
         let epoch = self.shared.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         *self.shared.safe.lock().expect("safe") = None;
         *self.shared.finalized.lock().expect("finalized") = None;
@@ -500,6 +505,9 @@ impl ClChaos {
         let started = Instant::now();
         let timeout = self.config.catch_up * 2;
         let mut reset = None;
+        // A fresh datadir holds the start block; one reopened mid-backfill holds the EL head it
+        // reopened at (its first non-zero reading).
+        let mut hold = fresh.then_some(start);
         let mut advanced = false;
         loop {
             if !self.proc.alive() {
@@ -540,14 +548,18 @@ impl ClChaos {
                     .ok()
                     .and_then(|s| s["unsafe_l2"]["number"].as_u64());
                 // The unsafe head may read zero before the CL has a forkchoice state.
+                let unsafe_head = unsafe_head.filter(|n| *n > 0);
+                if hold.is_none() {
+                    hold = unsafe_head;
+                }
                 if !advanced
-                    && unsafe_head.is_some_and(|n| n > start)
-                    && !log.contains("tiger-cl: reset to safe")
+                    && unsafe_head.is_some_and(|n| Some(n) != hold)
+                    && !self.log_since_start().contains("tiger-cl: reset to safe")
                 {
                     advanced = true;
                     self.shared.violation(
                         "stateless-unsafe-advanced",
-                        json!({ "start": start, "unsafe": unsafe_head, "log": self.log_tail() }),
+                        json!({ "start": start, "held": hold, "unsafe": unsafe_head, "log": self.log_tail() }),
                     );
                 }
             } else if let Some(safe) = Self::sync_status(&self.tiger_cl).map(|h| h[0])
