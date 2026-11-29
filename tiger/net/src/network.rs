@@ -162,6 +162,9 @@ struct Table {
     /// Static peers (`admin_addPeer`, reth's `PeerKind::Static`): dialed first and redialed like
     /// trusted peers, kept over the outbound limit, but removable.
     static_peers: HashMap<PeerId, NodeRecord>,
+    /// When a dial to a trusted or static peer last failed: reth backs them off for its low
+    /// backoff ([`DIAL_BACKOFF`]) before redialing.
+    failed_dials: HashMap<PeerId, Instant>,
 }
 
 impl Table {
@@ -296,6 +299,7 @@ impl Network {
         let mut table = self.inner.table.lock().unwrap();
         table.static_peers.insert(record.id, record);
         table.last_dial.remove(&record.id);
+        table.failed_dials.remove(&record.id);
     }
 
     /// Forgets peer `id` as a static peer and dial candidate and disconnects it, unless it is
@@ -307,6 +311,7 @@ impl Network {
                 return;
             }
             table.static_peers.remove(id);
+            table.failed_dials.remove(id);
             table.candidates.retain(|candidate| candidate.id != *id);
             table.peers.get(id).cloned()
         };
@@ -334,6 +339,9 @@ impl Network {
         let mut table = self.inner.table.lock().unwrap();
         if let Some(peer) = table.peers.get(id) {
             peer.trusted.store(false, Ordering::Relaxed);
+        }
+        if !table.static_peers.contains_key(id) {
+            table.failed_dials.remove(id);
         }
         if let Some(Some(record)) = table.trusted.remove(id)
             && !table.candidates.contains(&record)
@@ -561,10 +569,12 @@ fn maintain(inner: Arc<Inner>) {
                     .is_some_and(|t| now - *t < Duration::from_secs(5));
                 // Bans hold static peers, not trusted ones.
                 let banned = table.is_banned(&record.id) && !table.trusted.contains_key(&record.id);
+                let backoff = table.failed_dials.get(&record.id).is_some_and(|t| now - *t < DIAL_BACKOFF);
                 if !table.peers.contains_key(&record.id)
                     && !table.dialing.contains(&record.id)
                     && !recent
                     && !banned
+                    && !backoff
                     && !to_dial.iter().any(|d: &NodeRecord| d.id == record.id)
                 {
                     to_dial.push(*record);
@@ -615,7 +625,15 @@ fn maintain(inner: Arc<Inner>) {
                     Duration::from_secs(10),
                 );
                 inner.dials.fetch_sub(1, Ordering::Relaxed);
-                inner.table.lock().unwrap().dialing.remove(&record.id);
+                {
+                    let mut table = inner.table.lock().unwrap();
+                    table.dialing.remove(&record.id);
+                    let kept = table.trusted.contains_key(&record.id) || table.static_peers.contains_key(&record.id);
+                    match &conn {
+                        Err(_) if kept => _ = table.failed_dials.insert(record.id, Instant::now()),
+                        _ => _ = table.failed_dials.remove(&record.id),
+                    }
+                }
                 if let Ok(conn) = conn {
                     start_session(&inner, conn, false);
                 }
