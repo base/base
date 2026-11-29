@@ -118,6 +118,8 @@ pub(super) enum Event {
     Closed {
         conn: ConnId,
         outbound_dial: Option<Libp2pPeerId>,
+        /// Our dial reached another identity: the record we dialed is stale.
+        wrong_peer: bool,
         /// Why, for the debug log.
         reason: String,
     },
@@ -887,7 +889,12 @@ fn run_connection(
         Ok(upgraded) => upgraded,
         Err(error) => {
             let reason = format!("upgrade: {error}");
-            let _ = events.send(Event::Closed { conn, outbound_dial: outbound, reason });
+            let _ = events.send(Event::Closed {
+                conn,
+                outbound_dial: outbound,
+                wrong_peer: false,
+                reason,
+            });
             return;
         }
     };
@@ -898,7 +905,8 @@ fn run_connection(
             "dialed {} but reached {peer}",
             outbound.as_ref().map(ToString::to_string).unwrap_or_default()
         );
-        let _ = events.send(Event::Closed { conn, outbound_dial: outbound, reason });
+        let _ =
+            events.send(Event::Closed { conn, outbound_dial: outbound, wrong_peer: true, reason });
         return;
     }
     let (tx, rx) = mpsc::channel();
@@ -949,7 +957,7 @@ fn run_connection(
     }
     let reason = run_reader(reader, secure, outbound.is_some()).to_string();
     handle.close();
-    let _ = events.send(Event::Closed { conn, outbound_dial: None, reason });
+    let _ = events.send(Event::Closed { conn, outbound_dial: None, wrong_peer: false, reason });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -963,6 +971,8 @@ struct Conn {
     writer: WriterHandle,
     dropped_seen: u64,
     since: Instant,
+    /// Whether we dialed it.
+    outbound: bool,
 }
 
 /// A peer to dial.
@@ -1177,6 +1187,7 @@ impl Core {
             || self.banned.get(&target.peer).is_some_and(|until| *until > now)
             || (!protected && self.retry.get(&target.peer).is_some_and(|(at, _)| *at > now))
             || self.gate_refuses(&target.peer, target.addr.ip())
+            || Some(target.addr) == self.shared.listen
             || target.peer == self.shared.keypair.public.peer_id()
             || self.pending_dials.len() >= self.config.max_pending_outgoing as usize
             || (!protected && self.established() >= self.config.peers_hi as usize)
@@ -1207,6 +1218,7 @@ impl Core {
                     let _ = events.send(Event::Closed {
                         conn,
                         outbound_dial: Some(target.peer),
+                        wrong_peer: false,
                         reason,
                     });
                 }
@@ -1230,7 +1242,10 @@ impl Core {
             self.pending_dials.remove(&peer);
         }
         let protected = self.protected(&peer);
-        let refuse = self.peers.contains_key(&peer)
+        // A connection that reached ourselves (a dial to a stale record of ours at our own
+        // address, or our own inbound side of it): rust-libp2p's `LocalPeerId` refusal.
+        let refuse = peer == self.shared.keypair.public.peer_id()
+            || self.peers.contains_key(&peer)
             || (!outbound && self.gate_refuses(&peer, addr.ip()))
             || self.banned.get(&peer).is_some_and(|until| *until > now)
             || (!protected && self.established() >= self.config.peers_hi as usize)
@@ -1246,22 +1261,35 @@ impl Core {
         }
         self.router.connected(&peer, Some(addr.ip()), outbound);
         self.peers.insert(peer.clone(), conn);
-        self.conns.insert(conn, Conn { peer, addr, writer, dropped_seen: 0, since: now });
+        self.conns.insert(conn, Conn { peer, addr, writer, dropped_seen: 0, since: now, outbound });
         self.flush(now);
     }
 
-    fn on_closed(&mut self, conn: ConnId, outbound_dial: Option<Libp2pPeerId>, now: Instant) {
+    fn on_closed(
+        &mut self,
+        conn: ConnId,
+        outbound_dial: Option<Libp2pPeerId>,
+        wrong_peer: bool,
+        now: Instant,
+    ) {
+        // Only our own dials back off. An inbound connection that closes says nothing about
+        // dialing that peer: peers dialing a stale record of ours reach us and close at once
+        // (rust-libp2p's WrongPeerId), and counting those once kept live peers backed off for
+        // minutes.
         let failed = match (&outbound_dial, self.conns.get(&conn)) {
-            (_, Some(c)) => {
+            (_, Some(c)) if c.outbound => {
                 Some((c.peer.clone(), now.duration_since(c.since) >= STABLE_CONNECTION))
             }
             (Some(peer), None) => Some((peer.clone(), false)),
-            (None, None) => None,
+            _ => None,
         };
         if let Some((peer, stable)) = failed {
             let entry = self.retry.entry(peer).or_insert((now, 0));
             entry.1 = if stable { 1 } else { entry.1 + 1 };
-            entry.0 = now + (RETRY_BASE * 2u32.pow(entry.1.min(8) - 1)).min(RETRY_MAX);
+            // A record whose address answers with another identity waits the longest.
+            let wait =
+                if wrong_peer { RETRY_MAX } else { RETRY_BASE * 2u32.pow(entry.1.min(8) - 1) };
+            entry.0 = now + wait.min(RETRY_MAX);
         }
         if let Some(peer) = outbound_dial {
             self.pending_dials.remove(&peer);
@@ -1620,7 +1648,7 @@ fn run_core(mut core: Core, events: mpsc::Receiver<Event>) {
                     Event::Established { conn, peer, addr, outbound, writer } => {
                         core.on_established(conn, peer, addr, outbound, writer, now)
                     }
-                    Event::Closed { conn, outbound_dial, reason } => {
+                    Event::Closed { conn, outbound_dial, wrong_peer, reason } => {
                         if core.debug {
                             let peer = core.conns.get(&conn).map(|c| c.peer.to_string());
                             eprintln!(
@@ -1629,7 +1657,7 @@ fn run_core(mut core: Core, events: mpsc::Receiver<Event>) {
                                     .unwrap_or_default()
                             );
                         }
-                        core.on_closed(conn, outbound_dial, now)
+                        core.on_closed(conn, outbound_dial, wrong_peer, now)
                     }
                     Event::Kind { conn, kind } => {
                         if let Some(c) = core.conns.get(&conn) {
@@ -1829,6 +1857,53 @@ mod tests {
         let status = a.status(Duration::from_secs(1)).unwrap();
         assert!(status.blocked_peers.is_empty());
         assert_eq!(status.blocked_subnets, [("127.0.0.0".parse().unwrap(), 8)]);
+        a.shutdown();
+        b.shutdown();
+    }
+
+    /// Peers dialing stale records of ours (old identities at our address) reach us and close
+    /// at once. Those inbound closes must not back off our own dials to them: a reopened node
+    /// on a network full of its past identities otherwise stays without peers for minutes.
+    #[test]
+    fn inbound_closes_from_stale_dials_do_not_back_off_our_dials() {
+        let (a, _a_rx) = node(5, None);
+        let (b, _b_rx) = node(6, None);
+        // b dials five stale identities at a's address: each reaches a, which sees b connect
+        // and close.
+        for n in 1..=5u8 {
+            let stale = Keypair::new(secp256k1::SecretKey::from_byte_array([0x40 + n; 32]).unwrap());
+            b.control(crate::Libp2pControl::Connect(format!(
+                "/ip4/127.0.0.1/tcp/{}/p2p/{}",
+                a.local_addr().port(),
+                stale.public.peer_id()
+            )));
+            thread::sleep(Duration::from_millis(300));
+        }
+        a.control(crate::Libp2pControl::Connect(format!(
+            "/ip4/127.0.0.1/tcp/{}/p2p/{}",
+            b.local_addr().port(),
+            b.local_peer()
+        )));
+        let b_id = b.local_peer().clone();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !a
+            .status(Duration::from_secs(1))
+            .unwrap()
+            .peers
+            .iter()
+            .any(|p| p.peer_id == b_id && p.connected)
+        {
+            assert!(Instant::now() < deadline, "a's dial to b was backed off");
+            thread::sleep(Duration::from_millis(50));
+        }
+        // A stale record of b's own at b's address must not make b its own peer.
+        b.control(crate::Libp2pControl::Connect(format!(
+            "/ip4/127.0.0.1/tcp/{}/p2p/{}",
+            b.local_addr().port(),
+            Keypair::new(secp256k1::SecretKey::from_byte_array([0x50; 32]).unwrap()).public.peer_id()
+        )));
+        thread::sleep(Duration::from_millis(500));
+        assert!(b.status(Duration::from_secs(1)).unwrap().peers.iter().all(|p| p.peer_id != b_id));
         a.shutdown();
         b.shutdown();
     }
