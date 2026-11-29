@@ -24,8 +24,9 @@ use crate::{
 
 /// base-reth's `--proofs-history.window` default: 15 days of 200 ms blocks.
 pub const PROOFS_HISTORY_WINDOW: u64 = 6_480_000;
-/// Blocks pruned per step, so a step holds up a persistence append only briefly.
-const PRUNE_STEP_BLOCKS: u64 = 64;
+/// Blocks pruned per step, base-reth's `PRUNE_BATCH_SIZE`: a key changed in many of them is
+/// scanned once per step, and appends go on while a step scans.
+const PRUNE_STEP_BLOCKS: u64 = 2000;
 /// How often the pruner checks the window.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -496,6 +497,7 @@ const EXTRA_DATA: &str = "0x0100000032000000060000000000000000";
         persist(&node);
         assert_history_matches(&node);
     }
+
 
 
     /// The witness of a stored block, built from the history at its parent, validates the block
