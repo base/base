@@ -73,11 +73,11 @@ mod config;
 pub use config::{Config, HEAD_POLL_INTERVAL, L1_1, L1_11155111, ROLLUP_8453, ROLLUP_84532, default_finalized_poll_interval};
 
 mod l1_watcher;
-pub use l1_watcher::{HEAD_POLL_OFFSET, WatcherConfig, next_head_poll, spawn as spawn_l1_watcher};
+pub use l1_watcher::{HEAD_POLL_OFFSET, HEAD_POLL_RETRY, WatcherConfig, next_head_poll, spawn as spawn_l1_watcher};
 
 mod node;
 pub use node::{
-    BASE_MAINNET_SIGNER, BASE_SEPOLIA_SIGNER, Cl, DEVNET_SIGNER, EVENT_BUFFER, STATUS_INTERVAL, UNSAFE_BLOCK_SIGNER_SLOT, genesis_signer,
+    BASE_MAINNET_SIGNER, BASE_SEPOLIA_SIGNER, Cl, DEVNET_SIGNER, EVENT_BUFFER, L1_SLOT_SECONDS, STATUS_INTERVAL, UNSAFE_BLOCK_SIGNER_SLOT, genesis_signer,
     resolve_unsafe_signer, run,
 };
 

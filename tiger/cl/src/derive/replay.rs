@@ -987,6 +987,7 @@ fn live_tip_latency() {
         WatcherConfig {
             verifier_confs: 0,
             finalized_poll_interval: crate::default_finalized_poll_interval(rollup.l1_chain_id),
+            l1_slot: Duration::from_secs(crate::L1_SLOT_SECONDS),
         },
         watched,
         Box::new(|_| {}),

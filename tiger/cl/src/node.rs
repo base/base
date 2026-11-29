@@ -31,6 +31,9 @@ pub const BASE_SEPOLIA_SIGNER: Address = alloy_primitives::address!("b830b99c95E
 /// The devnet's built-in unsafe block signer (chain config `devnet`, chain id 84538453).
 pub const DEVNET_SIGNER: Address = alloy_primitives::address!("cf17274338d3128f6C96d9af54511a17e8b38a08");
 
+/// The L1 slot duration without `--l1-slot-duration-override`.
+pub const L1_SLOT_SECONDS: u64 = 12;
+
 /// How often the driver logs its heads.
 pub const STATUS_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -220,6 +223,7 @@ pub fn run(config: Config, engine: Arc<dyn Engine>, faults: FileFaults) -> Resul
             WatcherConfig {
                 verifier_confs: config.verifier_confs,
                 finalized_poll_interval: config.finalized_poll_interval,
+                l1_slot: Duration::from_secs(config.l1_slot_duration_override.unwrap_or(L1_SLOT_SECONDS)),
             },
             events,
             Box::new(move |signer| signer_gossip.set_unsafe_signer(signer)),

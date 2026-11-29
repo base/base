@@ -32,11 +32,16 @@ const REORG_CHECK_INTERVAL: Duration = Duration::from_secs(12);
 /// then.
 pub const HEAD_POLL_OFFSET: Duration = Duration::from_secs(1);
 
+/// The head poll interval while the next L1 block is due but the RPC does not serve it yet.
+pub const HEAD_POLL_RETRY: Duration = Duration::from_millis(500);
+
 /// The wait until the next L1 head poll. Polls keep the [`HEAD_POLL_INTERVAL`] cadence but are
-/// placed at `head_timestamp + HEAD_POLL_OFFSET + k * HEAD_POLL_INTERVAL`, so with 12 s slots
-/// one poll lands about a second after each new block instead of at a phase fixed by the start
-/// time. Without a head yet, the wait is the plain interval. `now` is unix time.
-pub fn next_head_poll(now: Duration, head_timestamp: Option<u64>) -> Duration {
+/// placed at `head_timestamp + HEAD_POLL_OFFSET + k * HEAD_POLL_INTERVAL`, so one poll lands
+/// about a second after each new block instead of at a phase fixed by the start time. From one
+/// `slot` after the head until the next phased poll after that, the next block is due and an
+/// RPC that serves it late (a load-balanced provider) is polled every [`HEAD_POLL_RETRY`]
+/// instead. Without a head yet, the wait is the plain interval. `now` is unix time.
+pub fn next_head_poll(now: Duration, head_timestamp: Option<u64>, slot: Duration) -> Duration {
     let Some(head_timestamp) = head_timestamp else { return HEAD_POLL_INTERVAL };
     let anchor = Duration::from_secs(head_timestamp) + HEAD_POLL_OFFSET;
     if now < anchor {
@@ -44,8 +49,9 @@ pub fn next_head_poll(now: Duration, head_timestamp: Option<u64>) -> Duration {
     }
     let interval = HEAD_POLL_INTERVAL.as_millis();
     let since = (now - anchor).as_millis();
-    let wait = interval - since % interval;
-    Duration::from_millis(u64::try_from(wait).expect("below the interval"))
+    let phased = Duration::from_millis(u64::try_from(interval - since % interval).expect("below the interval"));
+    let due = anchor + slot;
+    if now >= due && now < due + HEAD_POLL_INTERVAL { phased.min(HEAD_POLL_RETRY) } else { phased }
 }
 
 fn unix_now() -> Duration {
@@ -59,6 +65,8 @@ pub struct WatcherConfig {
     pub verifier_confs: u64,
     /// The safe and finalized poll interval.
     pub finalized_poll_interval: Duration,
+    /// The L1 slot duration, which sets when the next head is due.
+    pub l1_slot: Duration,
 }
 
 /// Starts the watcher thread. It sends [`Event`]s to the driver and unsafe block signer updates
@@ -105,7 +113,7 @@ impl Watcher {
                     return;
                 }
                 let head_timestamp = self.last[L1Label::Latest as usize].map(|head| head.timestamp);
-                next_head = Instant::now() + next_head_poll(unix_now(), head_timestamp);
+                next_head = Instant::now() + next_head_poll(unix_now(), head_timestamp, self.config.l1_slot);
             }
             let wake = next_head.min(next_finality);
             thread::sleep(wake.saturating_duration_since(Instant::now()).min(Duration::from_millis(250)));
@@ -195,13 +203,18 @@ mod tests {
     fn head_polls_are_phased_to_the_head_timestamp() {
         let s = Duration::from_secs;
         let ms = Duration::from_millis;
-        assert_eq!(next_head_poll(s(1000), None), HEAD_POLL_INTERVAL);
-        // Head at 1000: polls at 1001, 1005, 1009, 1013, ...
-        assert_eq!(next_head_poll(ms(1_000_200), Some(1000)), ms(800));
-        assert_eq!(next_head_poll(s(1001), Some(1000)), s(4));
-        assert_eq!(next_head_poll(ms(1_004_900), Some(1000)), ms(100));
-        assert_eq!(next_head_poll(ms(1_009_500), Some(1000)), ms(3_500));
+        let poll = |now, head| next_head_poll(now, head, s(12));
+        assert_eq!(poll(s(1000), None), HEAD_POLL_INTERVAL);
+        // Head at 1000: polls at 1001, 1005, 1009, then every 0.5 s from 1013 (the next block is
+        // due) until 1017, then 1017, 1021, ...
+        assert_eq!(poll(ms(1_000_200), Some(1000)), ms(800));
+        assert_eq!(poll(s(1001), Some(1000)), s(4));
+        assert_eq!(poll(ms(1_004_900), Some(1000)), ms(100));
+        assert_eq!(poll(ms(1_009_500), Some(1000)), ms(3_500));
+        assert_eq!(poll(s(1013), Some(1000)), HEAD_POLL_RETRY);
+        assert_eq!(poll(ms(1_016_800), Some(1000)), ms(200));
+        assert_eq!(poll(s(1017), Some(1000)), s(4));
         // A head timestamp ahead of the local clock never waits longer than the interval.
-        assert_eq!(next_head_poll(s(990), Some(1000)), HEAD_POLL_INTERVAL);
+        assert_eq!(poll(s(990), Some(1000)), HEAD_POLL_INTERVAL);
     }
 }
