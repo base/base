@@ -44,6 +44,24 @@ const WITNESS_LOOKAHEAD: usize = 256;
 const WITNESS_WAITS: usize = 3;
 /// How often sync logs where its import time went ([`SyncStats`]).
 const STATS_INTERVAL: Duration = Duration::from_secs(30);
+/// Most downloaded blocks a stateless node imports before it commits them, in one durable
+/// commit (see [`CommitBatch`]).
+const STATELESS_COMMIT_BLOCKS: u64 = 32;
+
+/// Downloaded blocks extending a stateless datadir's tip, imported but not committed yet. A
+/// stateless datadir commits a block only with its state (no persistence thread keeps it in
+/// memory), and each commit syncs the database and the static files, which held eagle's
+/// catch-up near 2.4 blocks/s; batching them commits up to [`STATELESS_COMMIT_BLOCKS`] in one
+/// transaction, as base-reth persists in batches. Blocks import from their witnesses meanwhile,
+/// which need no stored parent state; a crash loses only the uncommitted blocks, which sync
+/// fetches again from the tip the datadir reopens at.
+#[derive(Debug, Default)]
+struct CommitBatch {
+    /// The newest block imported and not committed.
+    last: Option<B256>,
+    /// How many blocks are not committed.
+    blocks: u64,
+}
 
 /// Where a sync's import time went since the last summary line: the waits for witnesses, body
 /// downloads and block validation, logged every [`STATS_INTERVAL`] while blocks import.
@@ -54,11 +72,19 @@ struct SyncStats {
     witness_waits_ms: Vec<u64>,
     bodies: (u64, Duration),
     validate_ms: Vec<u64>,
+    commits: (u64, Duration),
 }
 
 /// The current interval's [`SyncStats`] (one sync thread per node).
 static SYNC_STATS: Mutex<SyncStats> =
-    Mutex::new(SyncStats { since: None, imported: 0, witness_waits_ms: Vec::new(), bodies: (0, Duration::ZERO), validate_ms: Vec::new() });
+    Mutex::new(SyncStats {
+    since: None,
+    imported: 0,
+    witness_waits_ms: Vec::new(),
+    bodies: (0, Duration::ZERO),
+    validate_ms: Vec::new(),
+    commits: (0, Duration::ZERO),
+});
 
 impl SyncStats {
     /// Updates the current interval with `update`, then logs and restarts it when it is due.
@@ -77,13 +103,22 @@ impl SyncStats {
         let (waits, wait_p50, wait_p90, wait_max) = quantiles(&mut stats.witness_waits_ms);
         let (validated, validate_p50, validate_p90, validate_max) = quantiles(&mut stats.validate_ms);
         crate::Log::line(format!(
-            "tiger: sync {:.0}s: imported {} blocks, witness waits {waits} p50 {wait_p50}ms p90 {wait_p90}ms max {wait_max}ms, bodies {} blocks in {}ms, validated {validated} p50 {validate_p50}ms p90 {validate_p90}ms max {validate_max}ms",
+            "tiger: sync {:.0}s: imported {} blocks, witness waits {waits} p50 {wait_p50}ms p90 {wait_p90}ms max {wait_max}ms, bodies {} blocks in {}ms, validated {validated} p50 {validate_p50}ms p90 {validate_p90}ms max {validate_max}ms, commits {} in {}ms",
             since.elapsed().as_secs_f64(),
             stats.imported,
             stats.bodies.0,
             stats.bodies.1.as_millis(),
+            stats.commits.0,
+            stats.commits.1.as_millis(),
         ));
-        *stats = Self { since: Some(Instant::now()), imported: 0, witness_waits_ms: Vec::new(), bodies: (0, Duration::ZERO), validate_ms: Vec::new() };
+        *stats = Self {
+            since: Some(Instant::now()),
+            imported: 0,
+            witness_waits_ms: Vec::new(),
+            bodies: (0, Duration::ZERO),
+            validate_ms: Vec::new(),
+            commits: (0, Duration::ZERO),
+        };
     }
 }
 
@@ -422,15 +457,47 @@ impl Node {
         }
         let mut imported = 0;
         let mut pipelined = self.upstream_witnesses();
+        // Only blocks importing from the upstream's witnesses batch: one that falls back to
+        // proofs needs its parent stored as the tip, where the proofs are fetched.
+        let batching = self.upstream_witnesses() && self.chain.read().expect("chain lock").db.is_partial();
+        let mut batch = CommitBatch::default();
         for (index, (header, body)) in headers.iter().zip(bodies).enumerate() {
             if pipelined {
                 self.prefetch_witnesses(headers[index..].iter().map(|header| (header.hash, header.header.number)));
             }
+            if let Some(witnesses) = self.witnesses.as_ref().filter(|_| batch.last.is_some())
+                && !witnesses.wait(header.hash, header.header.number, WITNESS_TIMEOUT)
+            {
+                self.commit_batch(&mut batch)?;
+            }
             imported += self.import_one(header.header.clone(), header.hash, &body.transactions, &mut pipelined)?;
-            self.commit_downloaded(header.hash)?;
+            let tip = batch.last.unwrap_or_else(|| self.chain.read().expect("chain lock").head().hash);
+            if batching && header.header.parent_hash == tip {
+                batch.last = Some(header.hash);
+                batch.blocks += 1;
+                if batch.blocks >= STATELESS_COMMIT_BLOCKS {
+                    self.commit_batch(&mut batch)?;
+                }
+            } else {
+                self.commit_batch(&mut batch)?;
+                let started = Instant::now();
+                self.commit_downloaded(header.hash)?;
+                SyncStats::record(|stats| stats.commits = (stats.commits.0 + 1, stats.commits.1 + started.elapsed()));
+            }
             self.persistence_backpressure();
         }
+        self.commit_batch(&mut batch)?;
         Ok(imported)
+    }
+
+    /// Commits the blocks of `batch` in one transaction, its newest the canonical head.
+    fn commit_batch(&self, batch: &mut CommitBatch) -> Result<(), String> {
+        let Some(last) = batch.last.take() else { return Ok(()) };
+        let started = Instant::now();
+        self.chain.write().expect("chain lock").set_canonical(last)?;
+        let blocks = std::mem::take(&mut batch.blocks);
+        SyncStats::record(|stats| stats.commits = (stats.commits.0 + blocks, stats.commits.1 + started.elapsed()));
+        Ok(())
     }
 }
 
