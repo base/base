@@ -12,6 +12,9 @@ use rocksdb::{DB, DBRawIteratorWithThreadMode, Snapshot};
 
 use crate::{History, ProofsStore, Window, row_block, row_key, total_order};
 
+/// The most threads one multiproof walks storage tries on.
+pub const PROOF_THREADS: usize = 8;
+
 /// A consistent read view of the proofs history: one snapshot and the window it holds.
 pub struct HistoricalState<'a> {
     store: &'a ProofsStore,
@@ -56,20 +59,47 @@ impl HistoricalState<'_> {
         let absent = |slots: &[B256]| slots.iter().map(|slot| StorageProof { slot: *slot, value: U256::ZERO, proof: Vec::new() }).collect();
         let mut proofs: Vec<AccountProof> =
             targets.iter().map(|(key, slots)| AccountProof { key: *key, account: None, storage_root: EMPTY_ROOT_HASH, proof: Vec::new(), storage: absent(slots) }).collect();
-        while let Some(element) = iter.try_next()? {
-            match element {
-                TrieElement::Branch(path, hash, stored) => builder.add_branch(path, hash, stored),
-                TrieElement::Leaf(address, account) => {
-                    let target = targets.iter().position(|(key, _)| *key == address);
-                    let slots = target.map_or(&[][..], |index| &targets[index].1[..]);
-                    let (root, slots) = Self::storage_proof(&mut storage, address, slots)?;
-                    if let Some(index) = target {
-                        proofs[index] = AccountProof { account: Some(account), storage_root: root, storage: slots, ..proofs[index].clone() };
+        // The targets' storage tries are most of a witness's reads: threads walk them over the same
+        // snapshot, in key order, while this one walks the account trie and waits only on a target's root.
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, PROOF_THREADS).min(targets.len().max(1));
+        std::thread::scope(|scope| -> Result<(), TrieError> {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            for worker in 0..workers {
+                let sender = sender.clone();
+                scope.spawn(move || {
+                    let mut cursors = (Versioned::new(self, History::StorageTrie, block), Versioned::new(self, History::Storage, block));
+                    for index in (worker..targets.len()).step_by(workers) {
+                        // A closed channel means the walk failed; its error is the answer.
+                        if sender.send((index, Self::storage_proof(&mut cursors, targets[index].0, &targets[index].1))).is_err() {
+                            return;
+                        }
                     }
-                    builder.add_leaf(Nibbles::unpack(address), &account_leaf(&account, root));
+                });
+            }
+            // A thread that panics drops its sender; with this one dropped, waiting on it fails.
+            drop(sender);
+            let mut ready: Vec<Option<Result<(B256, Vec<StorageProof>), TrieError>>> = targets.iter().map(|_| None).collect();
+            while let Some(element) = iter.try_next()? {
+                match element {
+                    TrieElement::Branch(path, hash, stored) => builder.add_branch(path, hash, stored),
+                    TrieElement::Leaf(address, account) => {
+                        let root = if let Some(index) = targets.iter().position(|(key, _)| *key == address) {
+                            while ready[index].is_none() {
+                                let (done, proven) = receiver.recv().expect("storage proof threads exited early");
+                                ready[done] = Some(proven);
+                            }
+                            let (root, slots) = ready[index].take().expect("received above")?;
+                            proofs[index] = AccountProof { account: Some(account), storage_root: root, storage: slots, ..proofs[index].clone() };
+                            root
+                        } else {
+                            Self::storage_proof(&mut storage, address, &[])?.0
+                        };
+                        builder.add_leaf(Nibbles::unpack(address), &account_leaf(&account, root));
+                    }
                 }
             }
-        }
+            Ok(())
+        })?;
         if builder.root() != EMPTY_ROOT_HASH {
             let retained = builder.take_proof_nodes();
             for (proof, path) in proofs.iter_mut().zip(&paths) {
