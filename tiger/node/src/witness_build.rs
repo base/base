@@ -487,8 +487,17 @@ pub fn build_witness_with(
     // another account holding the same code (a designator re-set to a common target) reads
     // nothing, where base-reth reads that account's code from the database: include the code of
     // every account read whose parent code the block also set.
-    for (hash, _) in block.changes.iter().flat_map(|changes| &changes.codes) {
-        if parent_codes.contains(hash) && !reads.codes.contains(hash) {
+    let set_codes: BTreeSet<B256> = block
+        .changes
+        .iter()
+        .flat_map(|changes| &changes.accounts)
+        .filter_map(|(address, account)| {
+            let hash = account.as_ref()?.code_hash;
+            (code_before.get(address).copied().flatten() != Some(hash)).then_some(hash)
+        })
+        .collect();
+    for hash in set_codes.intersection(&parent_codes) {
+        if !reads.codes.contains(hash) {
             codes.push(state.code(hash)?);
         }
     }

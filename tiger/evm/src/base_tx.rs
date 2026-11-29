@@ -912,8 +912,11 @@ impl TxBaseExecutor {
         };
         let mut gas = if target_prepaid { 0 } else { access_cost(target_cold) };
         if let Some(delegate) = code.eip7702_address() {
-            let was_cold =
-                evm.state_mut().account(&delegate, false).map_err(HandlerError::Fatal)?.warm();
+            // base-reth loads the delegate with its code here, before the call can run out of
+            // gas: the read belongs in the block's execution witness.
+            let mut account = evm.state_mut().account(&delegate, false).map_err(HandlerError::Fatal)?;
+            let was_cold = account.warm();
+            account.load_code().map_err(HandlerError::Fatal)?;
             gas += access_cost(was_cold);
         }
         Ok(gas)
@@ -1695,6 +1698,61 @@ mod tests {
         }
         let (_, result, _) = executor.finish();
         assert!(result.receipts.iter().all(|receipt| receipt.status()));
+    }
+
+    /// A node database that records the code hashes read.
+    #[derive(Debug)]
+    struct CodeReadsDb(InMemoryDB, std::sync::Arc<std::sync::Mutex<Vec<B256>>>);
+
+    impl DynDatabase for CodeReadsDb {
+        fn get_account(&mut self, address: &Address) -> DbResult<Option<AccountInfo>> {
+            let info = DynDatabase::get_account(&mut self.0, address)?;
+            Ok(info.map(|info| AccountInfo { code: None, ..info }))
+        }
+
+        fn get_code_by_hash(&mut self, code_hash: &B256) -> DbResult<Bytecode> {
+            self.1.lock().unwrap().push(*code_hash);
+            DynDatabase::get_code_by_hash(&mut self.0, code_hash)
+        }
+
+        fn get_storage(&mut self, address: &Address, key: &U256) -> DbResult<U256> {
+            DynDatabase::get_storage(&mut self.0, address, key)
+        }
+
+        fn get_block_hash(&mut self, number: &U256) -> DbResult<B256> {
+            DynDatabase::get_block_hash(&mut self.0, number)
+        }
+    }
+
+    /// A root call to a delegated account loads the delegate's code with the access charge, as
+    /// base-reth does, so the read is in the block's witness even when the charge runs the call
+    /// out of gas before it runs.
+    #[test]
+    fn root_call_access_loads_the_delegate_code_before_running_out_of_gas() {
+        use crate::{BaseBlockExecutionCtx, BaseBlockExecutor};
+
+        let target = address!("0x00000000000000000000000000000000000000cc");
+        let delegate = address!("0x00000000000000000000000000000000000000cd");
+        let delegate_code = bytes!("600160015500");
+        let key = signing_key(0x2d);
+        let sender = eoa_address(&key);
+        let mut fixture = Fixture::new(sender, eth(), &[]);
+        fixture.code(target, Bytecode::new_eip7702(delegate).original_bytes());
+        fixture.code(delegate, delegate_code.clone());
+        let probe = TxBase { calls: vec![vec![call(target)]], ..base_tx() };
+        let intrinsic = IntrinsicGas::compute(&eoa_signed(probe.clone(), &key), sender);
+        // Room for the target but not for the cold delegate access.
+        let gas_limit = intrinsic.sender_intrinsic().max(intrinsic.sender_floor()) + 100;
+        let reads = std::sync::Arc::default();
+        let mut executor = BaseBlockExecutor::new(
+            fixture.evm_over(CodeReadsDb(fixture.db.clone(), std::sync::Arc::clone(&reads))),
+            BaseBlockExecutionCtx::default(),
+        );
+        let tx = TxBase { gas_limit, ..probe };
+        executor.execute_transaction(&envelope(&eoa_signed(tx, &key))).expect("tx is included");
+        let (_, result, _) = executor.finish();
+        assert!(!result.receipts[0].status(), "the delegate access runs out of gas");
+        assert!(reads.lock().unwrap().contains(&keccak256(&delegate_code)), "the delegate's code is read");
     }
 
     /// Records the call tree an inspector sees: `(depth, caller, destination, input, gas limit)`
