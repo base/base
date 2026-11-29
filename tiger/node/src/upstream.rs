@@ -15,6 +15,7 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_rlp::Decodable;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -282,11 +283,16 @@ impl Upstream {
         Ok(keys)
     }
 
-    /// The RLP of canonical block `block` (a number or tag) and its receipts (EIP-2718).
+    /// The RLP of canonical block `block` (a number or tag) and its receipts (EIP-2718). The
+    /// receipts are fetched by the block's hash: a tag such as `latest` may move on between the
+    /// two calls.
     pub fn raw_block(&self, block: &str) -> Result<(Bytes, Vec<Bytes>), String> {
         let block_rlp: Bytes = serde_json::from_value(self.call("debug_getRawBlock", json!([block]))?)
             .map_err(|error| format!("upstream debug_getRawBlock: {error}"))?;
-        let receipts: Vec<Bytes> = serde_json::from_value(self.call("debug_getRawReceipts", json!([block]))?)
+        let mut fields = &block_rlp[..];
+        alloy_rlp::Header::decode(&mut fields).map_err(|error| format!("upstream block: {error}"))?;
+        let hash = alloy_consensus::Header::decode(&mut fields).map_err(|error| format!("upstream block header: {error}"))?.hash_slow();
+        let receipts: Vec<Bytes> = serde_json::from_value(self.call("debug_getRawReceipts", json!([hash]))?)
             .map_err(|error| format!("upstream debug_getRawReceipts: {error}"))?;
         Ok((block_rlp, receipts))
     }
@@ -498,5 +504,78 @@ impl Witnesses {
             .wait_timeout_while(slots, timeout, |slots| !slots.ready.contains_key(&hash))
             .expect("witness slots");
         slots.ready.contains_key(&hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+    };
+
+    use alloy_primitives::Bytes;
+    use alloy_rlp::Encodable;
+    use serde_json::{Value, json};
+
+    use super::Upstream;
+
+    /// `latest` moves on between `debug_getRawBlock` and `debug_getRawReceipts` (an upstream
+    /// behind a slow tunnel): the receipts must be those of the block fetched, by its hash.
+    #[test]
+    fn raw_block_fetches_the_receipts_of_the_block_it_fetched() {
+        let header = alloy_consensus::Header { number: 7, ..Default::default() };
+        let hash = header.hash_slow();
+        let mut payload = Vec::new();
+        header.encode(&mut payload);
+        payload.extend_from_slice(&[0xc0, 0xc0]);
+        let mut block = Vec::new();
+        alloy_rlp::Header { list: true, payload_length: payload.len() }.encode(&mut block);
+        block.extend_from_slice(&payload);
+        let block = Bytes::from(block);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = block.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let result = match request["method"].as_str().unwrap() {
+                    "debug_getRawBlock" => json!(served),
+                    // Block 7's receipts by its hash; by `latest`, those of the block after it.
+                    _ if request["params"][0] == json!(hash) => json!(["0x07"]),
+                    _ => json!(["0x08"]),
+                };
+                let response = json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }).to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let upstream = Upstream::new(&format!("http://{address}")).unwrap();
+        let (fetched, receipts) = upstream.raw_block("latest").unwrap();
+        assert_eq!(fetched, block);
+        assert_eq!(receipts, vec![Bytes::from_static(&[0x07])]);
     }
 }
