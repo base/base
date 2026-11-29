@@ -1163,11 +1163,38 @@ impl Generator {
         self.main.push(block);
     }
 
+    /// Checks that every finalized label is an ancestor of the L1 head the CLs were last shown,
+    /// as on a real L1.
+    fn check_finality(&self) -> eyre::Result<()> {
+        let blocks = self.l1.blocks.lock().expect("lock");
+        let mut head = self.main[0].hash;
+        for step in &self.steps {
+            match step {
+                Step::L1Head { hash } => head = *hash,
+                Step::L1Finalized { hash } => {
+                    let mut cursor = head;
+                    while cursor != *hash {
+                        let block = &blocks[&cursor];
+                        eyre::ensure!(
+                            block.number() > 0,
+                            "finalized L1 {hash} is not an ancestor of the shown head {head}"
+                        );
+                        cursor = block.data.header.parent_hash;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Generates a case of about `l1_blocks` L1 blocks.
     pub fn generate(mut self, l1_blocks: u64) -> eyre::Result<Scenario> {
         // Bootstrap: the first unsafe block lets the validator finish EL sync.
         let mut finalized = 0u64;
         let mut unsafe_sent = 0u64;
+        // The last L1 head the CLs were shown.
+        let mut shown = self.main[0].hash;
         for _ in 1..=l1_blocks {
             let parent = Arc::clone(self.main.last().expect("genesis"));
             let next_ts = parent.data.header.timestamp + 12;
@@ -1200,15 +1227,23 @@ impl Generator {
                     tip = alt;
                 }
                 self.steps.push(Step::L1Head { hash: tip.hash });
+                shown = tip.hash;
                 self.notes.push(format!("reorg depth {depth} at L1 #{}", block.number()));
             }
 
             if self.rng.random_bool(0.85) {
                 self.steps.push(Step::L1Head { hash: block.hash });
+                shown = block.hash;
             }
             if self.rng.random_bool(0.3) && block.number() > finalized + 2 {
                 finalized =
                     block.number() - self.rng.random_range(1..=(block.number() - finalized).min(6));
+                // A finalized block is an ancestor of the head, so a head the CLs have not seen
+                // yet, or one on a side branch, gives way to the main head first.
+                if shown != block.hash {
+                    self.steps.push(Step::L1Head { hash: block.hash });
+                    shown = block.hash;
+                }
                 self.steps.push(Step::L1Finalized { hash: self.main[finalized as usize].hash });
             }
             let unsafe_ahead =
@@ -1261,6 +1296,7 @@ impl Generator {
         }
         let last = self.main.len() as u64 - 1;
         self.steps.push(Step::L1Finalized { hash: self.main[last as usize - 1].hash });
+        self.check_finality()?;
 
         let genesis = &self.l2[0].block;
         let name = format!(
