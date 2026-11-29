@@ -205,6 +205,14 @@ pub struct RpcSummary {
     pub open_gaps: BTreeMap<String, u64>,
     /// Seconds run.
     pub elapsed_secs: u64,
+    /// The chain's first block (its genesis), the lowest block every node holds.
+    #[serde(skip)]
+    pub first_block: u64,
+    /// debug\_codeByHash cases base answered null while the other nodes agreed on code, with
+    /// that answer and the head at which base is asked again (see
+    /// [`RpcCampaign::code_before_persistence`]).
+    #[serde(skip)]
+    pub rechecks: Vec<(RpcCase, Value, u64)>,
 }
 
 /// The campaign driver.
@@ -225,6 +233,7 @@ impl RpcCampaign {
         let started = Instant::now();
         let summary = Arc::new(Mutex::new(RpcSummary {
             supported: Self::probe(follower, config.seed, &config.excludes),
+            first_block: follower.index.blocks.first().map_or(0, |block| block.number),
             ..RpcSummary::default()
         }));
         let guide = (!config.coverage_from.is_empty())
@@ -255,6 +264,7 @@ impl RpcCampaign {
                 }
             }
             Self::poll_filters(follower, filters, &summary, config);
+            Self::run_rechecks(follower, &summary, config);
             match &guide {
                 Some(guide) => guide.round(follower, config, round, &summary),
                 None => Self::fuzz_round(follower, config, round, &summary),
@@ -696,6 +706,13 @@ impl RpcCampaign {
                 return verdict;
             }
         }
+        if let Some(expected) = Self::code_before_persistence(case, &normalized) {
+            let mut s = summary.lock().expect("lock");
+            s.requests += 1;
+            s.rechecks.push((case.clone(), expected, head + Self::RECHECK_AFTER_BLOCKS));
+            return RpcVerdict::compare(&normalized);
+        }
+        let first_block = summary.lock().expect("lock").first_block;
         // The base/base causes were found against Nethermind as the reference. Without Nethermind,
         // base is the reference and every node must match it, bugs included.
         let nethermind = normalized.iter().any(|(name, _)| name == "nethermind");
@@ -709,6 +726,7 @@ impl RpcCampaign {
             // Before the BLOCKHASH cause: a request every node refused ran no code.
             .or_else(|| Self::override_order(case, &replies))
             .or_else(|| Self::persisted_blockhash(case, head, &normalized))
+            .or_else(|| Self::trace_filter_below_first(case, first_block, &normalized))
             .or_else(|| Self::precompile_delegation(case, &normalized))
             .or_else(|| Self::overflowing_balance(case, &normalized))
             .or_else(|| Self::proofs_history_lag(&normalized));
@@ -916,6 +934,24 @@ impl RpcCampaign {
     /// grows past 51 (seen at more than 60). Tiger answers the hash up to head−51, zero above.
     pub const KNOWN_BASE_PERSISTED_BLOCKHASH: &str =
         "base: blockhash above the state block depends on persistence";
+    /// base/base's trace\_filter from a block below its first block (a chain with a nonzero
+    /// genesis) drops blocks erratically: from 1 below the first block it answers nothing for a
+    /// range tiger fills, from 11 below only the range's last block. Base mainnet's genesis is
+    /// block 0, so it cannot happen there (B13). Tiger skips only the blocks it lacks; the other
+    /// nodes are still compared.
+    pub const KNOWN_BASE_TRACE_FILTER_BELOW_FIRST: &str =
+        "base: trace_filter from below the first block (B13)";
+    /// base/base answers debug\_codeByHash with null for code a block set until it persists that
+    /// block (like B2); tiger answers from memory at once. The case is asked again
+    /// [`Self::RECHECK_AFTER_BLOCKS`] blocks later and counts here only when base then answers
+    /// what the other nodes did; otherwise it is a finding.
+    pub const KNOWN_BASE_CODE_BEFORE_PERSISTENCE: &str =
+        "base: codeByHash null until the block persists";
+    /// Blocks after which a [`Self::code_before_persistence`] case is asked again: base/base
+    /// persists blocks a few behind its head.
+    pub const RECHECK_AFTER_BLOCKS: u64 = 16;
+    /// Shape suffix of a case asked again after persistence, which is compared as it stands.
+    pub const AFTER_PERSISTENCE: &str = ":after-persistence";
     /// When several state-override accounts set both `state` and `stateDiff`, base/base names a
     /// random one of them: it checks them in the order of a randomly seeded map.
     pub const KNOWN_BASE_OVERRIDE_ORDER: &str = "base: names a random invalid override account";
@@ -1238,6 +1274,84 @@ impl RpcCampaign {
                 .enumerate()
                 .all(|(i, (_, v))| i == base || v.get("result").is_some()))
         .then_some((Self::KNOWN_BASE_PROOFS_HISTORY_LAG, base))
+    }
+
+    /// [`Self::KNOWN_BASE_TRACE_FILTER_BELOW_FIRST`] with base's index, when a trace\_filter
+    /// `case` starts below `first_block` (or at `earliest`) and the nodes disagree.
+    pub fn trace_filter_below_first(
+        case: &RpcCase,
+        first_block: u64,
+        normalized: &[(String, Value)],
+    ) -> Option<(&'static str, usize)> {
+        let base = normalized.iter().position(|(n, _)| n == "base")?;
+        if case.method != "trace_filter" || normalized.iter().all(|(_, v)| *v == normalized[base].1)
+        {
+            return None;
+        }
+        let body: Value = serde_json::from_str(&case.body).ok()?;
+        let below = match body["params"][0]["fromBlock"].as_str()? {
+            "earliest" => true,
+            from => u64::from_str_radix(from.strip_prefix("0x")?, 16).ok()? < first_block,
+        };
+        below.then_some((Self::KNOWN_BASE_TRACE_FILTER_BELOW_FIRST, base))
+    }
+
+    /// The other nodes' answer, when base answered a debug\_codeByHash `case` with null and
+    /// every other node with the same code: base may not have persisted the block that set it
+    /// (see [`Self::KNOWN_BASE_CODE_BEFORE_PERSISTENCE`]). A case already asked again is not
+    /// set aside twice.
+    pub fn code_before_persistence(
+        case: &RpcCase,
+        normalized: &[(String, Value)],
+    ) -> Option<Value> {
+        if case.method != "debug_codeByHash" || case.shape.ends_with(Self::AFTER_PERSISTENCE) {
+            return None;
+        }
+        let base = normalized.iter().position(|(n, _)| n == "base")?;
+        if normalized[base].1.get("result") != Some(&Value::Null) {
+            return None;
+        }
+        let mut others =
+            normalized.iter().enumerate().filter(|(i, _)| *i != base).map(|(_, (_, v))| v);
+        let first = others.next()?;
+        (first["result"].is_string() && others.all(|v| v == first)).then(|| first.clone())
+    }
+
+    /// Asks base again for every [`Self::code_before_persistence`] case now due. Base answering
+    /// what the other nodes answered counts as
+    /// [`Self::KNOWN_BASE_CODE_BEFORE_PERSISTENCE`]; anything else is recorded as the case
+    /// stands now on every node.
+    pub fn run_rechecks(follower: &ChainFollower, summary: &Mutex<RpcSummary>, config: &RpcConfig) {
+        let head = follower.index.head().number;
+        let due: Vec<(RpcCase, Value, u64)> = {
+            let mut s = summary.lock().expect("lock");
+            let (due, later) =
+                std::mem::take(&mut s.rechecks).into_iter().partition(|(_, _, at)| *at <= head);
+            s.rechecks = later;
+            due
+        };
+        let Some(base) = follower.nodes.iter().find(|node| node.name == "base") else { return };
+        for (mut case, expected, _) in due {
+            let again =
+                RpcCompare::normalize(&case.method, &base.send(&case.body), config.strict_errors);
+            if again == expected {
+                *summary
+                    .lock()
+                    .expect("lock")
+                    .known
+                    .entry(Self::KNOWN_BASE_CODE_BEFORE_PERSISTENCE.into())
+                    .or_default() += 1;
+                continue;
+            }
+            case.shape = format!("{}{}", case.shape, Self::AFTER_PERSISTENCE);
+            let replies: Vec<(String, Reply)> = follower
+                .nodes
+                .iter()
+                .map(|node| (node.name.clone(), node.send(&case.body)))
+                .collect();
+            let serving: Vec<&NodeClient> = follower.nodes.iter().collect();
+            Self::record(&case, &replies, &serving, head, summary, config);
+        }
     }
 
     /// [`Self::KNOWN_BASE_PERSISTED_BLOCKHASH`] with base's index, when `case` can reach it: an
@@ -2290,6 +2404,78 @@ mod tests {
         );
         let fewer = counts(json!({"0xa9059cbb-68":2}));
         assert_eq!(classify(&four, counts(json!({})), fewer.clone(), fewer), None);
+    }
+
+    #[test]
+    fn trace_filter_below_first_needs_a_range_starting_below_the_first_block() {
+        let first = 0x0331_339b;
+        let case = |from: &str| {
+            RpcCase::new(
+                "parity",
+                "trace_filter",
+                json!([{"fromBlock": from, "toBlock": "0x33133a0"}]),
+            )
+        };
+        let replies = |base: Value| {
+            vec![
+                ("base".to_owned(), json!({"id": 1, "result": base})),
+                ("tiger".to_owned(), json!({"id": 1, "result": [1, 2]})),
+            ]
+        };
+        let known = Some((RpcCampaign::KNOWN_BASE_TRACE_FILTER_BELOW_FIRST, 0));
+        let check = |from: &str, base: Value| {
+            RpcCampaign::trace_filter_below_first(&case(from), first, &replies(base))
+        };
+        assert_eq!(check("0x331339a", json!([])), known);
+        assert_eq!(check("earliest", json!([2])), known);
+        // From the first block on, base must answer as tiger does.
+        assert_eq!(check("0x331339b", json!([])), None);
+        // Agreeing replies need no cause.
+        assert_eq!(check("0x331339a", json!([1, 2])), None);
+    }
+
+    #[test]
+    fn code_before_persistence_needs_every_other_node_to_answer_the_same_code() {
+        let case = RpcCase::new("state", "debug_codeByHash", json!(["0x01"]));
+        let reply = |v: Value| json!({"id": 1, "result": v});
+        let nodes = |base: Value, mem: Value, other: Value| {
+            vec![
+                ("base".to_owned(), reply(base)),
+                ("tiger-mem".to_owned(), reply(mem)),
+                ("tiger-512".to_owned(), reply(other)),
+            ]
+        };
+        let code = json!("0x6000");
+        assert_eq!(
+            RpcCampaign::code_before_persistence(
+                &case,
+                &nodes(Value::Null, code.clone(), code.clone())
+            ),
+            Some(reply(code.clone()))
+        );
+        // A tiger node without the code is a difference, not base's timing.
+        assert_eq!(
+            RpcCampaign::code_before_persistence(
+                &case,
+                &nodes(Value::Null, Value::Null, code.clone())
+            ),
+            None
+        );
+        // Base answering code is compared as usual.
+        assert_eq!(
+            RpcCampaign::code_before_persistence(
+                &case,
+                &nodes(code.clone(), code.clone(), code.clone())
+            ),
+            None
+        );
+        // A case already asked again after persistence is compared as it stands.
+        let mut again = case;
+        again.shape = format!("{}{}", again.shape, RpcCampaign::AFTER_PERSISTENCE);
+        assert_eq!(
+            RpcCampaign::code_before_persistence(&again, &nodes(Value::Null, code.clone(), code)),
+            None
+        );
     }
 
     #[test]
