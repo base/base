@@ -7,7 +7,7 @@ use alloy_genesis::ChainConfig;
 use alloy_primitives::{B256, Bytes, KECCAK256_EMPTY, U256};
 use serde_json::{Value, json};
 
-use super::{call::RETH_MAX_UNPERSISTED_BLOCKS, param};
+use super::param;
 use crate::{Chain, Node, RpcError, chain::StoredBlock};
 
 impl Node {
@@ -37,23 +37,22 @@ impl Node {
     /// reth reads its in-memory blocks up to that block, then its database, which holds the code
     /// of every persisted block, later ones included. Which blocks base-reth has persisted
     /// depends on its timing, so tiger answers any code it holds, as if its block were
-    /// persisted. The empty code is never persisted (revm leaves it out); an in-memory block
-    /// carries it when it creates an account, see [`Self::creates_empty_code`].
+    /// persisted. The empty code is no exception: a block carries it when it creates an account
+    /// (see [`Self::creates_empty_code`]), and reth's storage v2 persists a block's contracts
+    /// unfiltered, so base-reth holds it from the first such block on. Genesis never writes it.
     fn code_by_hash(&self, hash: B256, tag: Option<&Value>) -> Result<Value, RpcError> {
-        let block = self.state_block(tag)?;
+        self.state_block(tag)?;
         let chain = self.chain.read().expect("chain lock");
+        let head = chain.head();
         if hash == KECCAK256_EMPTY {
-            let head = chain.head().number();
-            let first = head.saturating_sub(RETH_MAX_UNPERSISTED_BLOCKS) + 1;
-            for number in first.max(chain.genesis.header.number + 1)..=block.number() {
-                let Some(in_memory) = chain.canonical_block(number) else { continue };
-                if Self::creates_empty_code(&chain, &in_memory)? {
+            for number in chain.genesis.header.number + 1..=head.number() {
+                let Some(block) = chain.canonical_block(number) else { continue };
+                if Self::creates_empty_code(&chain, &block)? {
                     return Ok(json!(Bytes::new()));
                 }
             }
             return Ok(Value::Null);
         }
-        let head = chain.head();
         let state = self.rpc_state(&chain, &head)?;
         match state.local.code(&hash) {
             Ok(code) => Ok(json!(code)),
@@ -150,13 +149,15 @@ mod tests {
             Bytes::from(BaseTxEnvelope::Deposit(alloy_consensus::Sealed::new(deposit)).encoded_2718())
         };
         advance(&node, &[deposit(0x01, 0, TxKind::Create, &hex!("6160aa6000526002601ef3"))]);
+        let empty = KECCAK256_EMPTY;
+        // No block has created an account with empty code yet.
+        assert_eq!(call(&node, "debug_codeByHash", json!([empty, "0x1"]))["result"], Value::Null);
         advance(&node, &[deposit(0x11, 1, TxKind::Call(Address::with_last_byte(0x12)), &[])]);
         let created = keccak256([0x60u8, 0xaa]);
-        // Code a later block created: base-reth sees it once that block is persisted.
+        // Code a later block created: base-reth sees it once that block is persisted, the empty
+        // code of block 2's new account included.
         assert_eq!(call(&node, "debug_codeByHash", json!([created, "0x0"]))["result"], json!("0x60aa"));
-        let empty = KECCAK256_EMPTY;
-        assert_eq!(call(&node, "debug_codeByHash", json!([empty, "0x1"]))["result"], Value::Null);
-        assert_eq!(call(&node, "debug_codeByHash", json!([empty, "0x2"]))["result"], json!("0x"));
+        assert_eq!(call(&node, "debug_codeByHash", json!([empty, "0x1"]))["result"], json!("0x"));
     }
 
     #[test]

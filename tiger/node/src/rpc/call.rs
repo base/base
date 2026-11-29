@@ -46,7 +46,7 @@ const ESTIMATE_GAS_ERROR_RATIO: f64 = 0.015;
 /// persisting once more than `DEFAULT_PERSISTENCE_THRESHOLD` (50) are, down to 5 below the head,
 /// but a lagging persistence lets the window run past 51: this is a middle guess, and answers
 /// that depend on it can differ from base-reth's.
-pub(super) const RETH_MAX_UNPERSISTED_BLOCKS: u64 = 51;
+const RETH_MAX_UNPERSISTED_BLOCKS: u64 = 51;
 
 /// Gas kept for a callee's stipend in the optimistic estimate.
 const CALL_STIPEND_GAS: u64 = 2_300;
