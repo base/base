@@ -148,7 +148,14 @@ impl crate::Node {
             // Methods without arguments never read their parameters.
             "eth_chainId" | "eth_blockNumber" | "net_version" | "web3_clientVersion" | "eth_syncing"
             | "eth_gasPrice" | "eth_maxPriorityFeePerGas" | "eth_blobBaseFee" | "eth_newBlockFilter"
-            | "eth_config" | "rpc_modules" => Vec::new(),
+            | "eth_config" | "rpc_modules" | "eth_protocolVersion" | "eth_accounts" | "eth_hashrate" | "eth_mining"
+            | "eth_coinbase" | "net_listening" | "net_peerCount" | "txpool_status" | "txpool_content"
+            | "txpool_inspect" => Vec::new(),
+            "eth_sign" => signature!(raw; address "address" "address": req Address, message "message" "message": req Bytes),
+            "eth_signTransaction" => signature!(raw; transaction "transaction" "transaction": req BaseTransactionRequest),
+            "eth_sendTransaction" => signature!(raw; request "request" "request": req BaseTransactionRequest),
+            "web3_sha3" => signature!(raw; input "input" "input": req Bytes),
+            "txpool_contentFrom" => signature!(raw; from "from" "from": req Address),
             "eth_feeHistory" => signature!(raw;
                 block_count "block_count" "blockCount": req U64,
                 newest_block "newest_block" "newestBlock": req BlockNumberOrTag,
