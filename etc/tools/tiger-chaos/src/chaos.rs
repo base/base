@@ -23,8 +23,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Fcu, KillPoint, NodeProcs, Reader, Recording, Shared, SmallDisk, StepKind, StoreFault, Timeline,
-    Violation,
+    Fcu, KillPoint, NodeProcs, Reader, Recording, Shared, SmallDisk, StepKind, StoreFault,
+    Timeline, Violation,
     history::{Epoch, proof_root, verify_account_proof},
     recording::{self, copy_dir},
 };
@@ -284,6 +284,7 @@ impl ChaosRun {
             failed: Mutex::new(BTreeMap::new()),
             proofs_window,
             proofs_floor: AtomicU64::new(u64::MAX),
+            proofs_stale: AtomicBool::new(false),
             max_head: AtomicU64::new(0),
         });
         let mut this = Self {
@@ -1057,6 +1058,7 @@ impl ChaosRun {
                 timeline.fcus.len() - 1
             };
             // tiger may commit the update and die before answering: the head counts from now.
+            self.note_proofs_fork(effective);
             self.saw_head(effective);
             let state = json!({ "headBlockHash": head, "safeBlockHash": safe, "finalizedBlockHash": finalized });
             let params = json!([state, null]);
@@ -1145,8 +1147,10 @@ impl ChaosRun {
             (None, true) => self.event("killed", json!(null)),
             (None, false) => {
                 let tail = self.log_tail();
+                // A panic in an essential thread, or one that poisoned node state, exits 101.
+                let panicked = tail.iter().any(|line| line.contains("panicked at"));
                 self.violation(
-                    "crash",
+                    if panicked { "panic-exit" } else { "crash" },
                     json!("node exited"),
                     json!("no exit without an injected fault"),
                     json!(tail),
@@ -1534,11 +1538,8 @@ impl ChaosRun {
         for (kind, request, expected, got) in mismatches {
             self.violation(&format!("oracle-{kind}"), request, expected, got);
         }
-        let samples = if self.shared.proofs_window.is_some() {
-            self.proof_samples(head)
-        } else {
-            Vec::new()
-        };
+        let samples =
+            if self.shared.proofs_window.is_some() { self.proof_samples(head) } else { Vec::new() };
         self.proc.stop(false);
         if !samples.is_empty() {
             self.compare_without_proofs_history(head, &samples)?;
@@ -1659,18 +1660,56 @@ impl ChaosRun {
         }
     }
 
-    /// After a reopen: the proofs history ends exactly at the reopened head (it may only be
-    /// ahead of the datadir after a crash, and the open unwinds it to the datadir's tip).
+    /// Marks the proofs history stale when moving the head to `head` forks below its earliest
+    /// block.
+    fn note_proofs_fork(&mut self, head: B256) {
+        if self.shared.proofs_window.is_none() || head == self.head {
+            return;
+        }
+        let rec = self.rec();
+        let (mut a, mut b) = (rec.blocks.get(&self.head), rec.blocks.get(&head));
+        while let (Some(x), Some(y)) = (a, b) {
+            if x.hash == y.hash {
+                break;
+            }
+            if x.number >= y.number {
+                a = rec.blocks.get(&x.parent)
+            } else {
+                b = rec.blocks.get(&y.parent)
+            }
+        }
+        let fork = a.zip(b).map_or(0, |(x, _)| x.number);
+        if a.is_some_and(|x| x.hash == self.head) {
+            return;
+        }
+        // The history prunes below a window under its latest block, so its earliest block is
+        // at least the one at the last reopen and the one tiger reports now.
+        let window = self.shared.proofs_window.unwrap_or(u64::MAX);
+        let pruned = (self.shared.max_head.load(Ordering::SeqCst) + 1).saturating_sub(window);
+        let reported = self
+            .tiger
+            .result("debug_proofsSyncStatus", &json!([]))
+            .ok()
+            .and_then(|status| status["earliest"].as_u64())
+            .unwrap_or(0);
+        let earliest = self.shared.proofs_floor.load(Ordering::SeqCst).max(pruned).max(reported);
+        if fork < earliest && !self.shared.proofs_stale.swap(true, Ordering::SeqCst) {
+            self.event("proofsStaleFork", json!({ "fork": fork, "earliest": earliest, "head": head }));
+        }
+    }
+
+    /// After a reopen: the proofs history ends exactly at the reopened head (the open unwinds
+    /// one ahead of the datadir after a crash, and restarts one off the chain at the tip).
     fn check_proofs_window(&mut self, head: B256) {
         let number = self.rec().blocks[&head].number;
-        let _ = self.shared.proofs_floor.compare_exchange(
-            u64::MAX,
-            number,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        );
         match self.tiger.result("debug_proofsSyncStatus", &json!([])) {
             Ok(status) if status["latest"].as_u64() == Some(number) => {
+                let earliest = status["earliest"].as_u64().unwrap_or(number);
+                let floor = self.shared.proofs_floor.swap(earliest, Ordering::SeqCst);
+                if floor != u64::MAX && earliest != floor && earliest == number {
+                    self.event("proofsRestarted", json!({ "earliest": earliest, "was": floor }));
+                }
+                self.shared.proofs_stale.store(false, Ordering::SeqCst);
                 self.event("proofsWindowChecked", status);
             }
             Ok(status) => self.violation(
@@ -1705,6 +1744,22 @@ impl ChaosRun {
                 return Vec::new();
             }
         };
+        if self.shared.proofs_stale.load(Ordering::SeqCst) {
+            // base-reth refuses every proof while the history's latest block is off the chain.
+            let request = json!([Address::random(), [], format!("{:#x}", latest.min(top))]);
+            match self.tiger.result("eth_getProof", &request) {
+                Err(error) if error.to_string().contains("no state found") => {
+                    self.event("proofsStaleRefused", json!(request));
+                }
+                other => self.violation(
+                    "proofs-stale-answered",
+                    request,
+                    json!("no state found (the history is on an old branch)"),
+                    json!(format!("{other:?}")),
+                ),
+            }
+            return Vec::new();
+        }
         let mut samples = Vec::new();
         for _ in 0..12 {
             let number = self.rng.range(earliest, latest.min(top) + 1);
@@ -1733,8 +1788,7 @@ impl ChaosRun {
     /// proofs history does not record such wipes (as in base-reth), so its storage proofs may
     /// differ from the reverted state's there.
     fn wiped_at_or_below(rec: &Recording, head: B256, number: u64) -> bool {
-        (1..=number)
-            .any(|n| rec.ancestor_at(head, n).is_some_and(|h| rec.blocks[&h].wipes_storage))
+        (1..=number).any(|n| rec.ancestor_at(head, n).is_some_and(|h| rec.blocks[&h].wipes_storage))
     }
 
     /// Restarts tiger on the same datadir without `--proofs-history` (proofs then revert change

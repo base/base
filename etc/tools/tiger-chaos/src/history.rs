@@ -153,9 +153,12 @@ pub struct Shared {
     pub failed: Mutex<BTreeMap<String, u64>>,
     /// tiger runs with `--proofs-history` and this retention window (blocks).
     pub proofs_window: Option<u64>,
-    /// The block the proofs history was initialized at (the datadir's tip at the first open);
-    /// `u64::MAX` until then.
+    /// The proofs history's earliest block at the last reopen (an open restarts a history that
+    /// does not follow the datadir's tip at that tip); `u64::MAX` until the first.
     pub proofs_floor: AtomicU64,
+    /// A forkchoice since the last reopen forked below `proofs_floor`: the history stays on the
+    /// old branch, and base-reth refuses every proof from it until it follows the chain again.
+    pub proofs_stale: AtomicBool,
     /// The highest block number tiger had as its head.
     pub max_head: AtomicU64,
 }
@@ -165,7 +168,8 @@ impl Shared {
     /// below the block the history started at, or at least a window below the highest head.
     pub fn proof_refusal_allowed(&self, number: u64) -> bool {
         self.proofs_window.is_some_and(|window| {
-            number < self.proofs_floor.load(Ordering::SeqCst)
+            self.proofs_stale.load(Ordering::SeqCst)
+                || number < self.proofs_floor.load(Ordering::SeqCst)
                 || number + window <= self.max_head.load(Ordering::SeqCst) + 1
         })
     }
@@ -176,7 +180,16 @@ impl Shared {
     }
 
     /// Records a violation.
+    /// Any failure naming a poisoned lock is reported as `poisoned-lock` (tiger exits on a
+    /// panic that poisons its state, so a node that keeps answering with one is half dead).
     pub fn violation(&self, kind: &str, epoch: u64, request: Value, expected: Value, got: Value) {
+        let poisoned =
+            got.to_string().contains("oisonError") || got.to_string().contains("poisoned");
+        let (kind, expected) = if poisoned {
+            ("poisoned-lock", json!({ "check": kind, "expected": expected }))
+        } else {
+            (kind, expected)
+        };
         let violation =
             Violation { kind: kind.to_owned(), epoch, at: self.now(), request, expected, got };
         eprintln!("VIOLATION {}", serde_json::to_string(&violation).unwrap_or_default());
@@ -421,7 +434,9 @@ impl Reader {
         let (inv, cmp, epoch, got) = self.call("eth_getProof", &request);
         let kind = if tag.is_some() { "proofLatest" } else { "proofNumber" };
         self.shared.count(&self.shared.reads, kind);
-        if matches!(got, Got::Error(_)) && tag.is_none() && self.shared.proof_refusal_allowed(number)
+        if matches!(got, Got::Error(_))
+            && (self.shared.proofs_stale.load(Ordering::SeqCst)
+                || tag.is_none() && self.shared.proof_refusal_allowed(number))
         {
             self.shared.count(&self.shared.failed, "proofNumber:outsideProofsHistory");
             return;
