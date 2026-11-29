@@ -446,6 +446,11 @@ impl RpcCampaign {
     /// the retries stop at the first different answer, so only a deterministic divergence pays
     /// for all of them.
     pub const PENDING_REFERENCE_RETRIES: usize = 100;
+    /// Times the reference is asked again when it answered with an error. base-reth picks among
+    /// several invalid inputs in a randomly seeded map's order (overrides, muxTracer sub-configs),
+    /// and the less likely error comes back in about 3 of 10 asks, which three retries miss a
+    /// third of the time. Error replies are small, so the retries cost little.
+    pub const ERROR_REFERENCE_RETRIES: usize = 16;
 
     /// Methods base-reth serves and tiger does not (probed on 2026-11-29 with every reth
     /// namespace enabled; tiger serves the witness from 643f9d263, the block tracers from
@@ -666,7 +671,8 @@ impl RpcCampaign {
     ///
     /// `serving` are the nodes that answered, in `replies` order; with them, a disagreement is
     /// checked and shrunk. The request is sent to the reference again (up to
-    /// [`Self::REFERENCE_RETRIES`] times, [`Self::PENDING_REFERENCE_RETRIES`] at `pending`), and if any answer differs the answer is not
+    /// [`Self::REFERENCE_RETRIES`] times, [`Self::ERROR_REFERENCE_RETRIES`] for an error,
+    /// [`Self::PENDING_REFERENCE_RETRIES`] at `pending`), and if any answer differs the answer is not
     /// deterministic (such as a `pending` block's random `prevRandao`) and the case is counted
     /// in `nondeterministic` instead of becoming a finding. The first case of a new signature
     /// is minimized (see [`Self::minimize`]).
@@ -780,8 +786,13 @@ impl RpcCampaign {
         // A `pending` answer depends on the pending block each node built at that moment, so a
         // divergence there keeps every node's pending and latest blocks, read before the retries.
         let blocks = (!verdict.agree && pending).then(|| Self::pending_blocks(serving));
-        let retries =
-            if pending { Self::PENDING_REFERENCE_RETRIES } else { Self::REFERENCE_RETRIES };
+        let retries = if pending {
+            Self::PENDING_REFERENCE_RETRIES
+        } else if normalized.first().is_some_and(|(_, v)| v.get("error").is_some()) {
+            Self::ERROR_REFERENCE_RETRIES
+        } else {
+            Self::REFERENCE_RETRIES
+        };
         if !verdict.agree
             && failed.is_empty()
             && let Some(reference) = serving.first()
