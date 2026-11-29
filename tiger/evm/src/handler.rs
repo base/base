@@ -129,7 +129,18 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
             host,
             caller,
             upfront_fee.saturating_add(l1_fee).saturating_add(operator_fee),
-        )
+        )?;
+        // revm bumps a create's nonce only once its frame finds the value affordable
+        // (`make_create_frame`), where evm2 has bumped it already. Only a fee-free call
+        // (`eth_call`, `debug_traceCall`) reaches a create it cannot fund: its nonce stays.
+        if envelope.kind().is_create() {
+            let mut account = host.state_mut().account(&caller, false).map_err(HandlerError::Fatal)?;
+            if account.balance() < envelope.value() {
+                let nonce = account.nonce();
+                account.set_nonce(nonce - 1);
+            }
+        }
+        Ok(())
     }
 
     fn settle_transaction(

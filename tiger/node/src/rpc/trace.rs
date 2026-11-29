@@ -7,16 +7,17 @@ use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::{BlockId, BlockNumberOrTag, eip2718::Encodable2718};
-use alloy_primitives::{Address, B256, Log, U256};
+use alloy_primitives::{Address, B256, Bytes, Log, U256};
 use alloy_rpc_types_eth::{TransactionInfo, TransactionRequest};
+use alloy_rpc_types_trace::parity::{CallOutput, TraceOutput, TransactionTrace};
 use alloy_rpc_types_trace::geth::{
     CallFrame, GethDebugBuiltInTracerType, GethDebugTracerConfig, GethDebugTracerType, GethDebugTracingCallOptions, GethDebugTracingOptions, GethDefaultTracingOptions,
-    AccountState, GethTrace, PreStateFrame, PreStateMode, TraceResult,
+    AccountState, FourByteFrame, GethTrace, PreStateFrame, PreStateMode, TraceResult,
 };
 use base_common_rpc_types::BaseTransactionRequest;
 use base_tiger_evm::{BaseBlockExecutor, BaseEvmTypes, BaseTxEnvelope, Transactions};
 use evm2::{
-    Evm, EvmTypesHost, ExecutedTx, Inspector, TxResultWithState,
+    Evm, EvmFeatures, EvmTypesHost, ExecutedTx, Inspector, TxResultWithState,
     evm::{Db, DynDatabase},
     interpreter::{InstrStop, Interpreter, Message, MessageResult, op, opcode::OpCode},
 };
@@ -119,6 +120,14 @@ pub(super) struct RevmTracer<I> {
     slots: std::collections::HashMap<Address, std::collections::HashSet<U256>>,
     /// The bytes the request's traces print at least so far.
     budget: Rc<Cell<usize>>,
+    /// Whether the tracer counts 4byte selectors, which revm-inspectors skips for precompiles.
+    fourbyte: bool,
+    /// The 4byte keys (`0x<selector>-<size>`) of the precompile calls `inner` counted.
+    precompile_selectors: Vec<String>,
+    /// The open frame count and remaining gas at each call or create a frame's instruction made,
+    /// which revm's tracer reads at that instruction's end: after the call cost and the gas the
+    /// callee gets, before the callee runs.
+    call_gas: Vec<(usize, u64)>,
 }
 
 impl<I> RevmTracer<I> {
@@ -135,6 +144,9 @@ impl<I> RevmTracer<I> {
             open: 0,
             slots: Default::default(),
             budget: Rc::clone(budget),
+            fourbyte: false,
+            precompile_selectors: Vec::new(),
+            call_gas: Vec::new(),
         }
     }
 
@@ -254,18 +266,70 @@ impl RevmTracer<DebugInspector> {
             }
             _ => (Printed::Nothing, false, None),
         };
-        Self { printed, strip_frames, step_limit, ..Self::parity(inner, budget) }
+        let fourbyte = match &inner {
+            DebugInspector::FourByte(_) => true,
+            DebugInspector::Mux(_, config) => {
+                config.0.contains_key(&GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::FourByteTracer))
+            }
+            _ => false,
+        };
+        Self { printed, strip_frames, step_limit, fourbyte, ..Self::parity(inner, budget) }
     }
 }
 
-impl<T: EvmTypesHost, I: Inspector<T>> Inspector<T> for RevmTracer<I> {
-    fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+impl<I: Inspector<BaseEvmTypes>> RevmTracer<I> {
+    /// Opens the frame of `message` on `inner` as revm-inspectors sees it: at its journal depth,
+    /// the frames open (a Base transaction's protocol calls run at message depth 0 under its
+    /// synthetic root, where revm's phase checkpoint puts them at 1), without the input unless
+    /// the tracer prints it, and with the caller's gas after the instruction recorded.
+    fn open_on<R>(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+        message: &mut Message<BaseEvmTypes>,
+        hook: impl FnOnce(&mut I, &mut Interpreter<'_, '_, BaseEvmTypes>, &mut Message<BaseEvmTypes>) -> R,
+    ) -> R {
+        if self.open > 0 {
+            self.call_gas.push((self.open, interp.gas().remaining()));
+        }
+        let depth = u16::try_from(self.open).unwrap_or(u16::MAX);
+        let keep = self.open_frame(message.input.len());
+        let input = if keep { Bytes::new() } else { std::mem::take(&mut message.input) };
+        let message_depth = std::mem::replace(&mut message.depth, depth);
+        let result = hook(&mut self.inner, interp, message);
+        message.depth = message_depth;
+        if !keep {
+            message.input = input;
+        }
+        result
+    }
+
+    /// Closes the innermost frame with `result` on `inner`, without the output unless the tracer
+    /// prints it.
+    fn close_on(
+        &mut self,
+        result: &mut MessageResult<BaseEvmTypes>,
+        hook: impl FnOnce(&mut I, &mut MessageResult<BaseEvmTypes>),
+    ) {
+        if self.close_frame(result.output.len()) {
+            return hook(&mut self.inner, result);
+        }
+        let output = std::mem::take(&mut result.output);
+        hook(&mut self.inner, result);
+        result.output = output;
+    }
+}
+
+impl<I: Inspector<BaseEvmTypes>> Inspector<BaseEvmTypes> for RevmTracer<I> {
+    fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
         self.inner.initialize_interp(interp);
     }
 
-    fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+    fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
         self.last.step(interp);
-        self.recording = self.step_limit.is_none_or(|limit| self.steps < limit) && !self.too_big();
+        // revm runs no interpreter for a frame without code, so it records no `STOP` for it.
+        self.recording = self.step_limit.is_none_or(|limit| self.steps < limit)
+            && !self.too_big()
+            && !interp.message().code.is_empty();
         if self.recording {
             let bytes = self.step_bytes(interp);
             self.print(bytes);
@@ -274,7 +338,7 @@ impl<T: EvmTypesHost, I: Inspector<T>> Inspector<T> for RevmTracer<I> {
         }
     }
 
-    fn step_end(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+    fn step_end(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
         debug_assert_ne!(interp.result(), Err(INVALID_FE_OPCODE), "evm2 returned the halt standing in for InvalidFEOpcode");
         if let (Err(stop @ (InstrStop::InvalidOpcode | InstrStop::StackUnderflow)), Some((opcode, remaining))) =
             (interp.result(), self.last.step)
@@ -295,12 +359,26 @@ impl<T: EvmTypesHost, I: Inspector<T>> Inspector<T> for RevmTracer<I> {
                 interp.set_stop(revm);
             }
         }
-        if self.recording {
-            self.inner.step_end(interp);
+        // A call's or create's cost includes the gas its callee got, as revm's tracer reads it.
+        let called = self.call_gas.last().filter(|(open, _)| *open == self.open).map(|(_, gas)| *gas);
+        if called.is_some() {
+            self.call_gas.pop();
+        }
+        if !self.recording {
+            return;
+        }
+        match called {
+            Some(gas) => {
+                let remaining = interp.gas().remaining();
+                interp.gas_mut().set_remaining(gas);
+                self.inner.step_end(interp);
+                interp.gas_mut().set_remaining(remaining);
+            }
+            None => self.inner.step_end(interp),
         }
     }
 
-    fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {
+    fn log(&mut self, log: &Log, host: &mut Evm<'_, BaseEvmTypes>) {
         if let Printed::Frames { logs: true, .. } = self.printed {
             self.print(60 + 2 * log.data.data.len() + 69 * log.data.topics().len());
         }
@@ -309,46 +387,60 @@ impl<T: EvmTypesHost, I: Inspector<T>> Inspector<T> for RevmTracer<I> {
         }
     }
 
-    fn call(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &mut Message<T>) -> Option<MessageResult<T>> {
-        if self.open_frame(message.input.len()) {
-            return self.inner.call(interp, message);
+    fn call(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+        message: &mut Message<BaseEvmTypes>,
+    ) -> Option<MessageResult<BaseEvmTypes>> {
+        if self.fourbyte && message.input.len() >= 4 && interp.host().precompiles().contains(&message.code_address) {
+            let key = format!("0x{}-{}", alloy_primitives::hex::encode(&message.input[..4]), message.input.len() - 4);
+            self.precompile_selectors.push(key);
         }
-        let input = std::mem::take(&mut message.input);
-        let result = self.inner.call(interp, message);
-        message.input = input;
-        result
+        self.open_on(interp, message, |inner, interp, message| inner.call(interp, message))
     }
 
-    fn call_end(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &Message<T>, result: &mut MessageResult<T>) {
-        if self.close_frame(result.output.len()) {
-            return self.inner.call_end(interp, message, result);
-        }
-        let output = std::mem::take(&mut result.output);
-        self.inner.call_end(interp, message, result);
-        result.output = output;
+    fn call_end(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+        message: &Message<BaseEvmTypes>,
+        result: &mut MessageResult<BaseEvmTypes>,
+    ) {
+        self.close_on(result, |inner, result| inner.call_end(interp, message, result));
     }
 
-    fn create(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &mut Message<T>) -> Option<MessageResult<T>> {
-        if self.open_frame(message.input.len()) {
-            return self.inner.create(interp, message);
-        }
-        let input = std::mem::take(&mut message.input);
-        let result = self.inner.create(interp, message);
-        message.input = input;
-        result
+    fn create(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+        message: &mut Message<BaseEvmTypes>,
+    ) -> Option<MessageResult<BaseEvmTypes>> {
+        self.open_on(interp, message, |inner, interp, message| inner.create(interp, message))
     }
 
-    fn create_end(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &Message<T>, result: &mut MessageResult<T>) {
-        if self.close_frame(result.output.len()) {
-            return self.inner.create_end(interp, message, result);
+    fn create_end(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
+        message: &Message<BaseEvmTypes>,
+        result: &mut MessageResult<BaseEvmTypes>,
+    ) {
+        // evm2 returns a create whose creator's nonce is at its maximum as a successful return
+        // without an address; revm-inspectors records it as a `NonceOverflow`.
+        let stop = result.stop;
+        if stop == InstrStop::Return && result.created_address.is_none() {
+            result.stop = InstrStop::NonceOverflow;
         }
-        let output = std::mem::take(&mut result.output);
-        self.inner.create_end(interp, message, result);
-        result.output = output;
+        self.close_on(result, |inner, result| inner.create_end(interp, message, result));
+        result.stop = stop;
     }
 
-    fn selfdestruct(&mut self, contract: &Address, target: &Address, value: &U256, host: &mut T::Host<'_>) {
-        self.inner.selfdestruct(contract, target, value, host);
+    fn selfdestruct(&mut self, contract: &Address, target: &Address, value: &U256, host: &mut Evm<'_, BaseEvmTypes>) {
+        // revm reports a self-destruct only when it journals a transfer or a destruction, so not
+        // a contract older than the transaction destroying itself to itself under EIP-6780.
+        let journaled = contract != target
+            || !host.feature(EvmFeatures::EIP6780)
+            || host.state_mut().account(contract, false).is_ok_and(|account| account.is_created());
+        if journaled {
+            self.inner.selfdestruct(contract, target, value, host);
+        }
     }
 }
 
@@ -447,7 +539,7 @@ impl Node {
                 opts.state_overrides.as_ref(),
                 opts.block_overrides.as_ref(),
             )?;
-            Self::trace_call_on(&mut evm, &tx.recovered(gas, nonce)?, &opts.tracing_options)
+            Self::trace_call_on(&mut evm, || tx.recovered(gas, nonce), &opts.tracing_options)
         };
         trace().map_err(|error| state.read_error(error))
     }
@@ -496,7 +588,7 @@ impl Node {
                 opts.block_overrides.as_ref(),
             )?;
             drop(chain);
-            Self::trace_call_on(evm, &tx.recovered(gas, nonce)?, &opts.tracing_options)
+            Self::trace_call_on(evm, || tx.recovered(gas, nonce), &opts.tracing_options)
         })
     }
 
@@ -512,10 +604,12 @@ impl Node {
     /// Runs the call `tx` on `evm` under a `DebugInspector` for `opts`, and its trace.
     fn trace_call_on(
         evm: &mut Evm<'_, BaseEvmTypes>,
-        tx: &Recovered<BaseTxEnvelope>,
+        tx: impl FnOnce() -> Result<Recovered<BaseTxEnvelope>, RpcError>,
         opts: &GethDebugTracingOptions,
     ) -> Result<Value, RpcError> {
+        // reth makes the tracer before revm validates the transaction (its chain id first).
         let inspector = DebugInspector::new(opts.clone()).map_err(Self::inspector_error)?;
+        let tx = &tx()?;
         let inspector = Shared::new(RevmTracer::geth(inspector, opts, &Rc::default()));
         evm.set_inspector(inspector.handle());
         let detached = evm.transact(tx).map(ExecutedTx::detach);
@@ -542,11 +636,35 @@ impl Node {
             return Err(Self::response_too_big());
         }
         let budget = Rc::clone(&inspector.budget);
+        let precompile_selectors = inspector.precompile_selectors;
         let mut inspector = inspector.inner;
         let env = *evm.block();
         let db = evm.overlay_db_mut();
         let mut trace = inspector.get_result(context, tx, &env, detached, db).map_err(Self::inspector_error)?;
         Self::revm_geth_trace(&mut trace, &opts.tracer_config, &opts.config);
+        // revm-inspectors' 4byte tracer skips calls to precompiles.
+        let fourbytes: Vec<&mut FourByteFrame> = match &mut trace {
+            GethTrace::FourByteTracer(frame) => vec![frame],
+            GethTrace::MuxTracer(mux) => mux
+                .0
+                .values_mut()
+                .filter_map(|trace| match trace {
+                    GethTrace::FourByteTracer(frame) => Some(frame),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        for frame in fourbytes {
+            for key in &precompile_selectors {
+                if let Some(count) = frame.0.get_mut(key) {
+                    *count -= 1;
+                    if *count == 0 {
+                        frame.0.remove(key);
+                    }
+                }
+            }
+        }
         let prestates: Vec<&mut PreStateMode> = match &mut trace {
             GethTrace::PreStateTracer(PreStateFrame::Default(prestate)) => vec![prestate],
             GethTrace::MuxTracer(mux) => mux
@@ -627,7 +745,7 @@ impl Node {
             }
             GethTrace::FlatCallTracer(traces) => {
                 for trace in traces {
-                    Self::revm_halt(&mut trace.trace.error, true);
+                    Self::revm_parity_trace(&mut trace.trace);
                 }
             }
             GethTrace::MuxTracer(mux) => {
@@ -644,8 +762,21 @@ impl Node {
     /// [`Self::revm_halt`] on `frame` and its subcalls.
     fn revm_call_errors(frame: &mut CallFrame) {
         Self::revm_halt(&mut frame.error, false);
+        // revm-inspectors keeps a nonce overflow's unspent gas, as for a revert.
+        if frame.error.as_deref() == Some("nonce uint64 overflow") {
+            frame.gas_used = U256::ZERO;
+        }
         for call in &mut frame.calls {
             Self::revm_call_errors(call);
+        }
+    }
+
+    /// `trace` as revm-inspectors 0.44.3 prints it: its halt (see [`REVM_HALTS`]), and a reverted
+    /// create's result as a call's, gas and revert data, since it created nothing.
+    fn revm_parity_trace(trace: &mut TransactionTrace) {
+        Self::revm_halt(&mut trace.error, true);
+        if let (Some(_), Some(TraceOutput::Create(create))) = (&trace.error, &trace.result) {
+            trace.result = Some(TraceOutput::Call(CallOutput { gas_used: create.gas_used, output: create.code.clone() }));
         }
     }
 
@@ -698,7 +829,7 @@ impl Node {
                 }
                 let mut traces = inspector.inner.into_parity_builder().into_localized_transaction_traces(info);
                 for trace in &mut traces {
-                    Self::revm_halt(&mut trace.trace.error, true);
+                    Self::revm_parity_trace(&mut trace.trace);
                 }
                 Ok(traces.iter().map(|trace| json!(trace)).collect())
             },
@@ -1013,6 +1144,9 @@ mod tests {
         assert_eq!(call(&node, "debug_traceTransaction", json!([hash, top]))["result"]["calls"], Value::Null);
         let logger = call(&node, "debug_traceTransaction", json!([hash]))["result"].clone();
         assert_eq!((logger["failed"].clone(), logger["gas"].clone()), (json!(false), json!(80_979)));
+        // A call's cost includes the gas its callee gets: 2600 (cold) + 0xffff.
+        let first_call = logger["structLogs"].as_array().unwrap().iter().find(|log| log["op"] == "CALL").unwrap().clone();
+        assert_eq!(first_call["gasCost"], json!(68_135));
         // Parity traces: the revert is `Reverted` without a result, the self-destruct a `suicide`.
         let block = call(&node, "trace_block", json!(["0x1"]))["result"].clone();
         let shapes: Vec<_> = block
@@ -1203,5 +1337,72 @@ fa5000";
         let block = call(&node, "debug_traceBlockByNumber", json!(["0x1", { "tracer": "callTracer" }]));
         assert_eq!(block["error"], too_big, "debug_traceBlockByNumber");
         assert_eq!(call(&node, "trace_block", json!(["0x1"]))["error"], too_big, "trace_block");
+    }
+
+    /// Calls `0x…f0` (whose nonce is at its maximum, so its `CREATE` overflows), the `SHA256`
+    /// precompile and the empty `0x…ef` with 4 and 8 bytes of input, creates with initcode that
+    /// reverts, and calls `0x…f6`, which self-destructs to itself.
+    const FRAMES: &str = "0x6000600060006000600060f061fffff15060006000600460006000600261fffff1506000600060086000600060ef61fffff1506460006000fd6000526005601b6000f0506000600060006000600060f661fffff15000";
+
+    /// The frames whose shapes revm-inspectors gives by revm's own rules: a nonce overflow is an
+    /// error that keeps its gas, a reverted create's parity result is a call's, an old contract
+    /// self-destructing to itself has an empty self-destruct, 4byte skips precompiles, a call to
+    /// an account without code steps nothing, and an unfunded create leaves its sender's nonce.
+    #[test]
+    fn frames_trace_by_revm_rules() {
+        let (_, sender) = signed(0, Address::ZERO, 0, Bytes::new());
+        let (frames, creator, destructor) = (
+            "0x00000000000000000000000000000000000000f5",
+            "0x00000000000000000000000000000000000000f0",
+            "0x00000000000000000000000000000000000000f6",
+        );
+        let node = traced_node(sender, json!({
+            frames: { "balance": "0x0", "code": FRAMES },
+            creator: { "balance": "0x0", "nonce": "0xffffffffffffffff", "code": "0x600060006000f05000" },
+            destructor: { "balance": "0x0", "code": "0x30ff" },
+        }));
+        advance(&node, &[l1_info(), heavy_deposit(frames, 1)]);
+        let hash = call(&node, "eth_getBlockByNumber", json!(["0x1", false]))["result"]["transactions"][1].clone();
+        let calls = call(&node, "debug_traceTransaction", json!([hash, { "tracer": "callTracer" }]))["result"]["calls"].clone();
+        let overflow = &calls[0]["calls"][0];
+        assert_eq!(
+            (overflow["type"].clone(), overflow["error"].clone(), overflow["gasUsed"].clone(), overflow.get("to")),
+            (json!("CREATE"), json!("nonce uint64 overflow"), json!("0x0"), None)
+        );
+        assert_eq!(
+            calls[4]["calls"],
+            json!([{ "type": "SELFDESTRUCT", "from": Address::ZERO, "gas": "0x0", "gasUsed": "0x0", "input": "0x" }])
+        );
+        let parity = call(&node, "trace_transaction", json!([hash]))["result"].clone();
+        let shapes: Vec<_> = parity
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|trace| (trace["type"].clone(), trace["error"].clone(), trace["result"].get("address").is_some()))
+            .collect();
+        // The precompile call is left out of parity traces.
+        assert_eq!(shapes, [
+            (json!("call"), Value::Null, false),
+            (json!("call"), Value::Null, false),
+            (json!("create"), json!("Nonce overflow"), false),
+            (json!("call"), Value::Null, false),
+            (json!("create"), json!("Reverted"), false),
+            (json!("call"), Value::Null, false),
+            (json!("suicide"), Value::Null, false),
+        ]);
+        assert_eq!(parity[2]["result"], Value::Null);
+        assert_eq!(parity[4]["result"]["output"], json!("0x"));
+        assert_eq!(parity[6]["action"], json!({ "address": Address::ZERO, "refundAddress": Address::ZERO, "balance": "0x0" }));
+        let fourbyte = call(&node, "debug_traceTransaction", json!([hash, { "tracer": "4byteTracer" }]))["result"].clone();
+        assert_eq!(fourbyte, json!({ "0x00000000-4": 1 }));
+        // debug_traceCall: no step for a call to an account without code, and no nonce change for
+        // a create its sender cannot fund.
+        let empty = json!({ "from": sender, "to": "0x00000000000000000000000000000000000000ef" });
+        assert_eq!(call(&node, "debug_traceCall", json!([empty, "latest"]))["result"]["structLogs"], json!([]));
+        let unfunded = json!({ "from": "0x00000000000000000000000000000000000000dd", "value": "0x1" });
+        let diff = json!({ "tracer": "prestateTracer", "tracerConfig": { "diffMode": true } });
+        let result = call(&node, "debug_traceCall", json!([unfunded, "latest", diff]))["result"].clone();
+        assert_eq!(result["pre"].get("0x00000000000000000000000000000000000000dd"), None, "{result}");
+        assert_eq!(result["post"].get("0x00000000000000000000000000000000000000dd"), None, "{result}");
     }
 }
