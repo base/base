@@ -247,7 +247,8 @@ through `tiger diff-adapter` and `tiger cl-diff-adapter`, built with
   blocks over a retention window, in base-reth's proofs-history format, so a node starts from
   Base's "Archive + Proofs" snapshot as it is. `--proofs-history.block-cache <MiB>` (tiger
   only, default base-reth's 1024) sizes its RocksDB block cache, which bounds historical
-  witness speed on a large store.
+  witness speed on a large store; 4096 is recommended for nodes that serve historical witnesses
+  (see [proofs/README.md](proofs/README.md)).
 - **Fault injection:** `TIGER_FAULT` crashes, tears writes, fails fsyncs or fills the disk at
   chosen writes, so the harnesses can test recovery.
 - **Experimental `tp2p`:** a compact p2p protocol that can replace both the EL and CL p2p
