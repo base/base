@@ -125,6 +125,7 @@ impl Node {
     /// it serves: correct at any depth, slower the deeper.
     pub fn historical_witness(&self, block: &StoredBlock) -> Result<ExecutionWitness, RpcError> {
         let parent_number = block.number().saturating_sub(1);
+        let started = std::time::Instant::now();
         let (store, parent, parts) = {
             let chain = self.chain.read().expect("chain lock");
             let store = chain.proofs.clone();
@@ -159,6 +160,7 @@ impl Node {
             }
         };
         let reads = state.take_reads();
+        let executed_in = started.elapsed();
         let replayed = StoredBlock { changes: Some(Arc::new(block_changes(&executed.changes))), ..block.clone() };
         // The headers under the chain lock; the proofs, up to seconds, after releasing it.
         let (in_history, headers) = {
@@ -185,6 +187,9 @@ impl Node {
             (Some(history), _) if parent_number <= history.window.latest.0 => return Err(no_state(parent_number)),
             _ => build_witness_with(&replayed, &reads, &state, headers),
         };
+        if std::env::var_os("TIGER_VALIDATION_LOG").is_some() {
+            crate::Log::line(format!("tiger: historical witness of block {} executed in {executed_in:?}, proven in {:?}", block.number(), started.elapsed() - executed_in));
+        }
         built.map_err(RpcError::internal)
     }
 }
