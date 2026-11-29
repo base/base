@@ -3,30 +3,16 @@
 //! positional parameters are checked before a method runs.
 
 use serde::Deserialize;
-use serde_json::{Value, json, value::RawValue};
+use serde_json::{
+    Value, json,
+    value::{RawValue, to_raw_value},
+};
 
 use crate::{Node, RpcError};
 
 /// base-reth's response size cap (`--rpc.max-response-size`, 160 MiB by default), which
 /// jsonrpsee checks as it writes a call's response.
 pub(super) const MAX_RESPONSE_SIZE: usize = 160 * 1024 * 1024;
-
-/// A writer that only counts, and fails once more than [`MAX_RESPONSE_SIZE`] bytes are written.
-struct CappedLen(usize);
-
-impl std::io::Write for CappedLen {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
-        if self.0 > MAX_RESPONSE_SIZE {
-            return Err(std::io::ErrorKind::FileTooLarge.into());
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 
 /// The raw text of a request's `params`, which jsonrpsee decodes parameters from.
 #[derive(Deserialize)]
@@ -48,16 +34,16 @@ enum Envelope<'a> {
 }
 
 impl Node {
-    /// Answers one HTTP body: the response, or `None` when there is nothing to answer (a
-    /// notification, or a batch of only notifications), which base-reth sends as `null`.
-    pub fn handle_body(&self, body: &[u8], authenticated: bool) -> Option<Value> {
+    /// Answers one HTTP body: the response's JSON text, or `None` when there is nothing to answer
+    /// (a notification, or a batch of only notifications), which base-reth sends as `null`.
+    pub fn handle_body(&self, body: &[u8], authenticated: bool) -> Option<Box<str>> {
         let first = body.iter().find(|byte| !byte.is_ascii_whitespace());
         let parsed = match first {
             Some(b'{' | b'[') => serde_json::from_slice::<Value>(body).ok(),
             _ => None,
         };
         let Some(request) = parsed else {
-            return Some(Self::response(Value::Null, Err(RpcError::new(-32700, "Parse error"))));
+            return Some(Self::response(Value::Null, Err(RpcError::new(-32700, "Parse error"))).into());
         };
         // The body parsed as JSON, so it is UTF-8.
         let text = std::str::from_utf8(body).expect("JSON is UTF-8");
@@ -70,7 +56,7 @@ impl Node {
             serde_json::from_str::<RawParams<'_>>(object.get()).ok()?.params.map(RawValue::get)
         };
         // An unparsable object is an invalid request in a batch and a parse error on its own.
-        let answer = |index: usize, one: &Value, unparsable: Value| match Self::envelope(one, raw_params(index)) {
+        let answer = |index: usize, one: &Value, unparsable: Box<RawValue>| match Self::envelope(one, raw_params(index)) {
             Envelope::Request { id, method, params, raw } => {
                 Some(Self::response(id, self.dispatch(method, &params, raw, authenticated)))
             }
@@ -79,16 +65,18 @@ impl Node {
             Envelope::Unparsable => Some(unparsable),
         };
         match request {
-            Value::Array(batch) if batch.is_empty() => Some(Self::invalid_request(Value::Null)),
+            Value::Array(batch) if batch.is_empty() => Some(Self::invalid_request(Value::Null).into()),
             Value::Array(batch) => {
-                let responses: Vec<Value> = batch
+                let responses: Vec<Box<RawValue>> = batch
                     .iter()
                     .enumerate()
                     .filter_map(|(index, one)| answer(index, one, Self::invalid_request(Value::Null)))
                     .collect();
-                (!responses.is_empty()).then_some(Value::Array(responses))
+                let texts: Vec<&str> = responses.iter().map(|response| response.get()).collect();
+                (!texts.is_empty()).then(|| format!("[{}]", texts.join(",")).into_boxed_str())
             }
-            one => answer(0, &one, Self::response(Value::Null, Err(RpcError::new(-32700, "Parse error")))),
+            one => answer(0, &one, Self::response(Value::Null, Err(RpcError::new(-32700, "Parse error"))))
+                .map(Into::into),
         }
     }
 
@@ -120,21 +108,23 @@ impl Node {
         }
     }
 
-    fn invalid_request(id: Value) -> Value {
+    fn invalid_request(id: Value) -> Box<RawValue> {
         Self::response(id, Err(RpcError::new(-32600, "Invalid request")))
     }
 
-    /// A call's response, or jsonrpsee's response-too-big error when it would pass
+    /// A call's response, serialized once, or jsonrpsee's response-too-big error when it passes
     /// [`MAX_RESPONSE_SIZE`].
-    fn response(id: Value, result: Result<Value, RpcError>) -> Value {
+    fn response(id: Value, result: Result<Value, RpcError>) -> Box<RawValue> {
         let response = match result {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error.to_json() }),
         };
-        if serde_json::to_writer(CappedLen(0), &response).is_err() {
-            return json!({ "jsonrpc": "2.0", "id": response["id"], "error": Self::response_too_big().to_json() });
+        let raw = to_raw_value(&response).expect("JSON serializes");
+        if raw.get().len() > MAX_RESPONSE_SIZE {
+            let too_big = json!({ "jsonrpc": "2.0", "id": response["id"], "error": Self::response_too_big().to_json() });
+            return to_raw_value(&too_big).expect("JSON serializes");
         }
-        response
+        raw
     }
 
     /// jsonrpsee's error for a response past [`MAX_RESPONSE_SIZE`].

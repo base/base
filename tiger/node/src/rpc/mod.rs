@@ -595,7 +595,7 @@ pub(super) mod test_utils {
 
     /// The node's reply to `body`.
     pub(crate) fn reply(node: &Node, body: &str) -> Option<Value> {
-        node.handle_body(body.as_bytes(), false)
+        node.handle_body(body.as_bytes(), false).map(|text| serde_json::from_str(&text).expect("replies are JSON"))
     }
 }
 

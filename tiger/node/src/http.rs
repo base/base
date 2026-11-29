@@ -199,10 +199,9 @@ fn connection(node: &Node, stream: TcpStream, jwt: Option<&JwtSecret>) -> std::i
         }) {
             respond(&mut writer, 401, "Unauthorized", error.as_bytes(), close)?;
         } else {
-            let response = node.handle_body(&body, jwt.is_some());
             // base-reth answers a notification with the body `null`.
-            let bytes = serde_json::to_vec(&response.unwrap_or(Value::Null)).expect("JSON serializes");
-            respond(&mut writer, 200, "OK", &bytes, close)?;
+            let response = node.handle_body(&body, jwt.is_some()).unwrap_or_else(|| "null".into());
+            respond(&mut writer, 200, "OK", response.as_bytes(), close)?;
         }
         if close {
             return Ok(());
