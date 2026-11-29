@@ -389,19 +389,20 @@ pub fn build_witness_with(
         .map(|(address, _)| (Nibbles::unpack(keccak256(address)), account_proofs[address].as_slice()))
         .collect();
     for path in split_extensions(&targets) {
-        nodes.extend(&state.proof_hashed(path_key(&path), &[])?.proof);
+        nodes.extend(through(&state.proof_hashed(path_key(&path), &[])?.proof, &path));
     }
     for (address, slots) in &written_slots {
         let targets: Vec<(Nibbles, &[Bytes])> = slots
             .iter()
             .map(|slot| (Nibbles::unpack(keccak256(B256::from(*slot))), storage_proofs[&(*address, *slot)].as_slice()))
             .collect();
-        let children: Vec<B256> = split_extensions(&targets).iter().map(path_key).collect();
+        let children = split_extensions(&targets);
         if children.is_empty() {
             continue;
         }
-        for storage in state.proof_hashed(keccak256(address), &children)?.storage {
-            nodes.extend(&storage.proof);
+        let keys: Vec<B256> = children.iter().map(path_key).collect();
+        for (storage, path) in state.proof_hashed(keccak256(address), &keys)?.storage.iter().zip(&children) {
+            nodes.extend(through(&storage.proof, path));
         }
     }
 
@@ -411,7 +412,7 @@ pub fn build_witness_with(
         .map(|address| (Nibbles::unpack(keccak256(address)), account_proofs[address].as_slice()))
         .collect();
     for path in collapse_siblings(&targets) {
-        nodes.extend(&state.proof_hashed(path_key(&path), &[])?.proof);
+        nodes.extend(through(&state.proof_hashed(path_key(&path), &[])?.proof, &path));
     }
     // Storage trie siblings of zeroed slots, per account.
     for (address, slots) in &deleted_slots {
@@ -419,12 +420,13 @@ pub fn build_witness_with(
             .iter()
             .map(|slot| (Nibbles::unpack(keccak256(B256::from(*slot))), storage_proofs[&(*address, *slot)].as_slice()))
             .collect();
-        let siblings: Vec<B256> = collapse_siblings(&targets).iter().map(path_key).collect();
+        let siblings = collapse_siblings(&targets);
         if siblings.is_empty() {
             continue;
         }
-        for storage in state.proof_hashed(keccak256(address), &siblings)?.storage {
-            nodes.extend(&storage.proof);
+        let keys: Vec<B256> = siblings.iter().map(path_key).collect();
+        for (storage, path) in state.proof_hashed(keccak256(address), &keys)?.storage.iter().zip(&siblings) {
+            nodes.extend(through(&storage.proof, path));
         }
     }
 
@@ -470,6 +472,24 @@ fn path_key(path: &Nibbles) -> B256 {
         *byte = (nibbles[2 * i] << 4) | nibbles[2 * i + 1];
     }
     B256::from(key)
+}
+
+/// The nodes of `proof` (root first) down to and including the node at `path`: a proof of
+/// [`path_key`] continues below it to whatever key it reaches, which neither the root nor
+/// base-reth's witness needs.
+fn through<'p>(proof: &'p [Bytes], path: &Nibbles) -> &'p [Bytes] {
+    let mut depth = 0;
+    for (index, rlp) in proof.iter().enumerate() {
+        if depth >= path.len() {
+            return &proof[..=index];
+        }
+        match TrieNode::decode(&mut &rlp[..]) {
+            Ok(TrieNode::Branch(_)) => depth += 1,
+            Ok(TrieNode::Extension(extension)) => depth += extension.key.len(),
+            _ => return &proof[..=index],
+        }
+    }
+    proof
 }
 
 /// The paths of the extension children that inserting `targets` splits off. Each target is a
@@ -697,11 +717,14 @@ mod tests {
         let chain = node.chain.read().unwrap();
         let parent = chain.block(&block.header.parent_hash).unwrap();
         let state = chain.state_after(&parent).unwrap();
-        let stored = state.proof(writer.parse().unwrap(), &[U256::from(a)]).unwrap();
+        let stored = state.proof(writer.parse().unwrap(), &[U256::from(a), U256::from(b)]).unwrap();
         let branch = &stored.storage[0].proof[1];
+        let leaves = [stored.storage[0].proof.last().unwrap(), stored.storage[1].proof.last().unwrap()];
         drop(state);
         drop(chain);
         assert!(witness.state.contains(branch), "the split extension's child is revealed");
+        // Only the child: the leaves under it, which no key of the block reaches, are not.
+        assert!(leaves.iter().all(|leaf| !witness.state.contains(leaf)), "no leaf below the child");
         verify(&node, &block, witness, &transactions).expect("the witness verifies");
     }
 
