@@ -209,10 +209,10 @@ pub struct RpcSummary {
     #[serde(skip)]
     pub first_block: u64,
     /// debug\_codeByHash cases base answered null while the other nodes agreed on code, with
-    /// that answer and the head at which base is asked again (see
-    /// [`RpcCampaign::code_before_persistence`]).
+    /// that answer, the head at which base is asked again, and how many more times base may
+    /// still answer null (see [`RpcCampaign::code_before_persistence`]).
     #[serde(skip)]
-    pub rechecks: Vec<(RpcCase, Value, u64)>,
+    pub rechecks: Vec<(RpcCase, Value, u64, u32)>,
 }
 
 /// The campaign driver.
@@ -709,7 +709,12 @@ impl RpcCampaign {
         if let Some(expected) = Self::code_before_persistence(case, &normalized) {
             let mut s = summary.lock().expect("lock");
             s.requests += 1;
-            s.rechecks.push((case.clone(), expected, head + Self::RECHECK_AFTER_BLOCKS));
+            s.rechecks.push((
+                case.clone(),
+                expected,
+                head + Self::RECHECK_AFTER_BLOCKS,
+                Self::RECHECK_TRIES - 1,
+            ));
             return RpcVerdict::compare(&normalized);
         }
         let first_block = summary.lock().expect("lock").first_block;
@@ -947,13 +952,18 @@ impl RpcCampaign {
         "base: trace_filter from below the first block (B13)";
     /// base/base answers debug\_codeByHash with null for code a block set until it persists that
     /// block (like B2); tiger answers from memory at once. The case is asked again
-    /// [`Self::RECHECK_AFTER_BLOCKS`] blocks later and counts here only when base then answers
-    /// what the other nodes did; otherwise it is a finding.
+    /// [`Self::RECHECK_AFTER_BLOCKS`] blocks later, up to [`Self::RECHECK_TRIES`] times while base
+    /// still answers null, and counts here only when base then answers what the other nodes
+    /// did; otherwise it is a finding.
     pub const KNOWN_BASE_CODE_BEFORE_PERSISTENCE: &str =
         "base: codeByHash null until the block persists";
     /// Blocks after which a [`Self::code_before_persistence`] case is asked again: base/base
     /// persists blocks a few behind its head.
     pub const RECHECK_AFTER_BLOCKS: u64 = 16;
+    /// How many times a [`Self::code_before_persistence`] case is asked again while base still
+    /// answers null: base/base's persistence falls well over 16 blocks behind while the chain
+    /// follower loads blocks fast.
+    pub const RECHECK_TRIES: u32 = 8;
     /// Shape suffix of a case asked again after persistence, which is compared as it stands.
     pub const AFTER_PERSISTENCE: &str = ":after-persistence";
     /// When several state-override accounts set both `state` and `stateDiff`, base/base names a
@@ -1330,19 +1340,19 @@ impl RpcCampaign {
 
     /// Asks base again for every [`Self::code_before_persistence`] case now due. Base answering
     /// what the other nodes answered counts as
-    /// [`Self::KNOWN_BASE_CODE_BEFORE_PERSISTENCE`]; anything else is recorded as the case
-    /// stands now on every node.
+    /// [`Self::KNOWN_BASE_CODE_BEFORE_PERSISTENCE`]; base still answering null is asked again
+    /// later while tries remain; anything else is recorded as the case stands now on every node.
     pub fn run_rechecks(follower: &ChainFollower, summary: &Mutex<RpcSummary>, config: &RpcConfig) {
         let head = follower.index.head().number;
-        let due: Vec<(RpcCase, Value, u64)> = {
+        let due: Vec<(RpcCase, Value, u64, u32)> = {
             let mut s = summary.lock().expect("lock");
             let (due, later) =
-                std::mem::take(&mut s.rechecks).into_iter().partition(|(_, _, at)| *at <= head);
+                std::mem::take(&mut s.rechecks).into_iter().partition(|(_, _, at, _)| *at <= head);
             s.rechecks = later;
             due
         };
         let Some(base) = follower.nodes.iter().find(|node| node.name == "base") else { return };
-        for (mut case, expected, _) in due {
+        for (mut case, expected, _, tries) in due {
             let again =
                 RpcCompare::normalize(&case.method, &base.send(&case.body), config.strict_errors);
             if again == expected {
@@ -1352,6 +1362,11 @@ impl RpcCampaign {
                     .known
                     .entry(Self::KNOWN_BASE_CODE_BEFORE_PERSISTENCE.into())
                     .or_default() += 1;
+                continue;
+            }
+            if tries > 0 && again.get("result") == Some(&Value::Null) {
+                let at = head + Self::RECHECK_AFTER_BLOCKS;
+                summary.lock().expect("lock").rechecks.push((case, expected, at, tries - 1));
                 continue;
             }
             case.shape = format!("{}{}", case.shape, Self::AFTER_PERSISTENCE);
