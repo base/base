@@ -26,7 +26,7 @@ use evm2_inspectors::tracing::{
 use serde_json::{Value, json};
 
 use super::{
-    STATE_ATTEMPTS,
+    STATE_OPEN_WINDOW,
     call::CallBlock,
     envelope::MAX_RESPONSE_SIZE,
     param,
@@ -569,7 +569,8 @@ impl Node {
             .collect();
         let env = BlockExecution::env(&block.header);
         let mut trace = Some(trace);
-        for _ in 0..STATE_ATTEMPTS {
+        let deadline = std::time::Instant::now() + STATE_OPEN_WINDOW;
+        while std::time::Instant::now() < deadline {
             // The state opens after the chain lock is released, as `eth_getProof`'s does: a
             // replay can take long, and holding the lock would hold up block imports.
             let parts = {

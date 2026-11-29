@@ -111,8 +111,13 @@ mod shared;
 mod state;
 mod trace;
 
-/// Most times a request takes a state's parts again after the datadir changed under them.
+/// Most times a request is answered again after a reorg dropped the block whose state it read.
 const STATE_ATTEMPTS: usize = 3;
+
+/// How long a request takes a state's parts again while the datadir keeps changing under them
+/// (persistence commits, reorgs). Bounded by time, not count: chaos saw a burst of reorgs need 3
+/// takes in 15 ms, and each take is cheap.
+const STATE_OPEN_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn param<T: serde::de::DeserializeOwned>(params: &Value, index: usize) -> Result<T, RpcError> {
     let value = params.get(index).cloned().unwrap_or(Value::Null);
@@ -399,7 +404,8 @@ impl Node {
     /// The state is opened after the chain lock is released: a proof below the head walks the
     /// in-memory blocks it reverts or overlays, many at a deep in-memory layer.
     fn proof(&self, block: &StoredBlock, address: Address, keys: &[JsonStorageKey]) -> Result<Value, RpcError> {
-        for _ in 0..STATE_ATTEMPTS {
+        let deadline = std::time::Instant::now() + STATE_OPEN_WINDOW;
+        while std::time::Instant::now() < deadline {
             let parts = {
                 let chain = self.chain.read().expect("chain lock");
                 Self::check_state_held(&chain, block)?;
