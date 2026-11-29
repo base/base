@@ -100,31 +100,44 @@ impl SyncStats {
         let mut stats = SYNC_STATS.lock().expect("sync stats lock");
         let since = *stats.since.get_or_insert_with(Instant::now);
         update(&mut stats);
-        if since.elapsed() < STATS_INTERVAL {
-            return;
+        if since.elapsed() >= STATS_INTERVAL {
+            stats.log(since);
         }
+    }
+
+    /// Logs the current interval now, if it holds anything: at the end of a sync round, so a
+    /// short round gets its own line instead of one spanning the idle time until the next.
+    fn flush() {
+        let mut stats = SYNC_STATS.lock().expect("sync stats lock");
+        if let Some(since) = stats.since {
+            stats.log(since);
+        }
+    }
+
+    /// Logs the interval that started at `since` and starts the next.
+    fn log(&mut self, since: Instant) {
         let quantiles = |values: &mut Vec<u64>| {
             values.sort_unstable();
             let at = |q: usize| values.get((values.len() * q / 100).min(values.len().saturating_sub(1))).copied().unwrap_or(0);
             (values.len(), at(50), at(90), values.last().copied().unwrap_or(0))
         };
-        let (waits, wait_p50, wait_p90, wait_max) = quantiles(&mut stats.witness_waits_ms);
-        let (validated, validate_p50, validate_p90, validate_max) = quantiles(&mut stats.validate_ms);
+        let (waits, wait_p50, wait_p90, wait_max) = quantiles(&mut self.witness_waits_ms);
+        let (validated, validate_p50, validate_p90, validate_max) = quantiles(&mut self.validate_ms);
         crate::Log::line(format!(
             "tiger: sync {:.0}s: imported {} blocks, witness waits {waits} p50 {wait_p50}ms p90 {wait_p90}ms max {wait_max}ms, bodies {} blocks in {}ms, validated {validated} p50 {validate_p50}ms p90 {validate_p90}ms max {validate_max}ms, commits {} in {}ms (static files {}ms, rocksdb {}ms, mdbx {}ms, mdbx dirty {}MB)",
             since.elapsed().as_secs_f64(),
-            stats.imported,
-            stats.bodies.0,
-            stats.bodies.1.as_millis(),
-            stats.commits.0,
-            stats.commits.1.as_millis(),
-            stats.commit_phases[0] / 1_000_000,
-            stats.commit_phases[1] / 1_000_000,
-            stats.commit_phases[2] / 1_000_000,
-            stats.commit_dirty >> 20,
+            self.imported,
+            self.bodies.0,
+            self.bodies.1.as_millis(),
+            self.commits.0,
+            self.commits.1.as_millis(),
+            self.commit_phases[0] / 1_000_000,
+            self.commit_phases[1] / 1_000_000,
+            self.commit_phases[2] / 1_000_000,
+            self.commit_dirty >> 20,
         ));
-        *stats = Self {
-            since: Some(Instant::now()),
+        *self = Self {
+            since: None,
             imported: 0,
             witness_waits_ms: Vec::new(),
             bodies: (0, Duration::ZERO),
@@ -189,7 +202,10 @@ impl Node {
                 continue;
             }
             match self.sync_to(downloader, target) {
-                Ok(imported) => eprintln!("tiger: synced {imported} blocks to {target}"),
+                Ok(imported) => {
+                    SyncStats::flush();
+                    eprintln!("tiger: synced {imported} blocks to {target}");
+                }
                 Err(error) => {
                     eprintln!("tiger: sync to {target}: {error}");
                     thread::sleep(Duration::from_secs(1));
