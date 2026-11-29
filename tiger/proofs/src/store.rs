@@ -54,24 +54,17 @@ impl History {
 
     /// The column family name (base-reth's table name).
     pub const fn name(self) -> &'static str {
-        match self {
-            Self::AccountTrie => "AccountTrieHistory",
-            Self::StorageTrie => "StorageTrieHistory",
-            Self::Account => "HashedAccountHistory",
-            Self::Storage => "HashedStorageHistory",
-        }
+        TABLES[self as usize].0
     }
 
     /// The fixed width of a key before its block suffix.
     pub const fn key_len(self) -> usize {
-        match self {
-            Self::AccountTrie => 33,
-            Self::StorageTrie => 65,
-            Self::Account => 32,
-            Self::Storage => 64,
-        }
+        TABLES[self as usize].1
     }
 }
+
+/// Per [`History::ALL`]: the column family name and the key width.
+const TABLES: [(&str, usize); 4] = [("AccountTrieHistory", 33), ("StorageTrieHistory", 65), ("HashedAccountHistory", 32), ("HashedStorageHistory", 64)];
 
 const PROOF_WINDOW: &str = "ProofWindow";
 const BLOCK_CHANGE_SET: &str = "BlockChangeSet";
@@ -335,20 +328,11 @@ impl ProofsStore {
                 return Err(format!("the proofs history's unfinished initialization started at another block than the datadir tip {tip:?}; delete {dir} to start over"));
             }
             Some(_) => {}
-            None => {
-                let mut batch = WriteBatch::default();
-                batch.put_cf(window, [ANCHOR], window_value(tip));
-                self.write(batch)?;
-            }
+            None => self.put(window, ANCHOR, tip)?,
         }
         let error = |error: base_tiger_store::MdbxError| error.to_string();
-        let copies = [
-            (Table::AccountsTrie, History::AccountTrie),
-            (Table::StoragesTrie, History::StorageTrie),
-            (Table::HashedAccounts, History::Account),
-            (Table::HashedStorages, History::Storage),
-        ];
-        for (source, table) in copies {
+        let sources = [Table::AccountsTrie, Table::StoragesTrie, Table::HashedAccounts, Table::HashedStorages];
+        for (source, table) in sources.into_iter().zip(History::ALL) {
             let cf = self.cf(table.name());
             let mut cursor = txn.cursor(db.dbi(source)).map_err(error)?;
             let (mut batch, mut rows, mut entry) = (WriteBatch::default(), 0u64, cursor.first().map_err(error)?);
@@ -365,17 +349,19 @@ impl ProofsStore {
                 rows += 1;
                 if batch.len() >= INIT_BATCH_ROWS {
                     self.write(std::mem::take(&mut batch))?;
-                    if rows % (100 * INIT_BATCH_ROWS as u64) == 0 {
-                        eprintln!("tiger: proofs history init: {rows} rows of {}", table.name());
-                    }
                 }
                 entry = cursor.next().map_err(error)?;
             }
             self.write(batch)?;
             eprintln!("tiger: proofs history init: copied {rows} rows of {}", table.name());
         }
+        self.put(window, EARLIEST, tip)
+    }
+
+    /// Writes window entry `key`.
+    fn put(&self, window: &ColumnFamily, key: u8, block: (u64, B256)) -> Result<(), String> {
         let mut batch = WriteBatch::default();
-        batch.put_cf(window, [EARLIEST], window_value(tip));
+        batch.put_cf(window, [key], window_value(block));
         self.write(batch)
     }
 

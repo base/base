@@ -110,19 +110,9 @@ impl HistoricalState<'_> {
             return Ok((root, Vec::new()));
         }
         let nodes = builder.take_proof_nodes();
-        let proofs = targets
-            .iter()
-            .map(|slot| {
-                let value = values.iter().find(|(s, _)| s == slot).map_or(U256::ZERO, |(_, v)| *v);
-                let proof = if root == EMPTY_ROOT_HASH {
-                    Vec::new()
-                } else {
-                    nodes.matching_nodes_sorted(&Nibbles::unpack(*slot)).into_iter().map(|(_, node)| node).collect()
-                };
-                StorageProof { slot: *slot, value, proof }
-            })
-            .collect();
-        Ok((root, proofs))
+        let proof = |slot: &B256| if root == EMPTY_ROOT_HASH { Vec::new() } else { nodes.matching_nodes_sorted(&Nibbles::unpack(*slot)).into_iter().map(|(_, node)| node).collect() };
+        let value = |slot: &B256| values.iter().find(|(s, _)| s == slot).map_or(U256::ZERO, |(_, v)| *v);
+        Ok((root, targets.iter().map(|slot| StorageProof { slot: *slot, value: value(slot), proof: proof(slot) }).collect()))
     }
 }
 
@@ -210,20 +200,19 @@ impl<'s> Versioned<'s> {
                 return Err(TrieError::Corrupt(format!("{} key of {} bytes", self.table.name(), raw.len())));
             }
             let key = raw[..len].to_vec();
-            if row_block(raw) > self.block {
-                // A few rows newer than the block are stepped over; more take a seek.
-                for _ in 0..MAX_VERSION_STEPS {
-                    self.iter.next();
-                    if !self.iter.key().is_some_and(|raw| raw.starts_with(&key) && raw.len() == len + 8 && row_block(raw) > self.block) {
-                        break;
-                    }
+            // A few rows newer than the block are stepped over; more take a seek.
+            let newer = |this: &Self| this.on(&key) && this.iter.key().is_some_and(|raw| row_block(raw) > this.block);
+            for _ in 0..MAX_VERSION_STEPS {
+                if !newer(self) {
+                    break;
                 }
-                if self.iter.key().is_some_and(|raw| raw.starts_with(&key) && raw.len() == len + 8 && row_block(raw) > self.block) {
-                    self.iter.seek(row_key(&key, self.block));
-                }
-                if !self.on(&key) {
-                    continue;
-                }
+                self.iter.next();
+            }
+            if newer(self) {
+                self.iter.seek(row_key(&key, self.block));
+            }
+            if !self.on(&key) {
+                continue;
             }
             let value = self.iter.value().expect("the iterator is on a row");
             if value.len() > 8 {
@@ -244,15 +233,11 @@ struct NodeCursor<'c, 's> {
 
 impl NodeCursor<'_, '_> {
     fn decode(&mut self, found: Option<Row>) -> Result<Option<(Nibbles, BranchNodeCompact)>, TrieError> {
-        match found {
-            Some((key, value)) if key.starts_with(&self.owner) => {
-                Ok(Some((TrieCodec::unpack_key(&key[self.owner.len()..])?, TrieCodec::decode_node(&value)?)))
-            }
-            _ => {
-                self.inner.current = None;
-                Ok(None)
-            }
-        }
+        let Some((key, value)) = found.filter(|(key, _)| key.starts_with(&self.owner)) else {
+            self.inner.current = None;
+            return Ok(None);
+        };
+        Ok(Some((TrieCodec::unpack_key(&key[self.owner.len()..])?, TrieCodec::decode_node(&value)?)))
     }
 
     fn key(&self, path: &Nibbles) -> Vec<u8> {
@@ -267,13 +252,12 @@ impl TrieCursor for NodeCursor<'_, '_> {
     }
 
     fn seek(&mut self, path: Nibbles) -> Result<Option<(Nibbles, BranchNodeCompact)>, TrieError> {
-        let found = self.inner.seek(&self.key(&path))?;
-        self.decode(found)
+        let key = self.key(&path);
+        self.inner.seek(&key).and_then(|found| self.decode(found))
     }
 
     fn next(&mut self) -> Result<Option<(Nibbles, BranchNodeCompact)>, TrieError> {
-        let found = self.inner.next()?;
-        self.decode(found)
+        self.inner.next().and_then(|found| self.decode(found))
     }
 
     fn current(&mut self) -> Result<Option<Nibbles>, TrieError> {
@@ -288,13 +272,11 @@ impl HashedCursor for AccountCursor<'_, '_> {
     type Value = Account;
 
     fn seek(&mut self, key: B256) -> Result<Option<(B256, Account)>, TrieError> {
-        let found = self.0.seek(key.as_slice())?;
-        found.map(|(key, value)| Ok((B256::from_slice(&key), Account::from_bytes(&value)?))).transpose()
+        self.0.seek(key.as_slice())?.map(|(key, value)| Ok((B256::from_slice(&key), Account::from_bytes(&value)?))).transpose()
     }
 
     fn next(&mut self) -> Result<Option<(B256, Account)>, TrieError> {
-        let found = self.0.next()?;
-        found.map(|(key, value)| Ok((B256::from_slice(&key), Account::from_bytes(&value)?))).transpose()
+        self.0.next()?.map(|(key, value)| Ok((B256::from_slice(&key), Account::from_bytes(&value)?))).transpose()
     }
 }
 
@@ -324,12 +306,11 @@ impl HashedCursor for StorageCursor<'_, '_> {
     type Value = U256;
 
     fn seek(&mut self, slot: B256) -> Result<Option<(B256, U256)>, TrieError> {
-        let found = self.inner.seek(&[self.address.as_slice(), slot.as_slice()].concat())?;
-        self.live(found)
+        let key = [self.address.as_slice(), slot.as_slice()].concat();
+        self.inner.seek(&key).and_then(|found| self.live(found))
     }
 
     fn next(&mut self) -> Result<Option<(B256, U256)>, TrieError> {
-        let found = self.inner.next()?;
-        self.live(found)
+        self.inner.next().and_then(|found| self.live(found))
     }
 }

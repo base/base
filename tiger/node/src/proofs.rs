@@ -54,13 +54,11 @@ impl Chain {
             eprintln!("tiger: the proofs history (blocks {} to {}) does not follow the datadir tip {tip}; initializing it again", window.earliest.0, window.latest.0);
             store.clear()?;
         }
-        match store.window()? {
-            None => {
-                eprintln!("tiger: initializing the proofs history at {} from the state at block {tip}", dir.display());
-                let txn = self.db.datadir.db.read().map_err(|error| error.to_string())?;
-                store.init(&txn, &self.db.datadir.db, (tip, hash(tip)?))?;
-            }
-            Some(_) => store.unwind((tip, hash(tip)?))?,
+        if store.window()?.is_some() {
+            store.unwind((tip, hash(tip)?))?;
+        } else {
+            eprintln!("tiger: initializing the proofs history at {} from the state at block {tip}", dir.display());
+            store.init(&self.db.datadir.db.read().map_err(|error| error.to_string())?, &self.db.datadir.db, (tip, hash(tip)?))?;
         }
         let window = store.window()?.expect("opened above");
         eprintln!("tiger: proofs history holds blocks {} to {}", window.earliest.0, window.latest.0);
@@ -171,14 +169,12 @@ impl Node {
             (Some(history), Some(true)) if parent_number <= history.window.latest.0 => {
                 // The proofs of every key the block read or wrote from one multiproof walk, as
                 // base-reth builds them; the builder's further proofs (roots, siblings) walk alone.
-                let mut keys: BTreeMap<B256, BTreeSet<B256>> = reads.accounts.iter().map(|address| (keccak256(address), BTreeSet::new())).collect();
                 let changes = replayed.changes.as_ref().expect("replayed above");
+                let accounts = reads.accounts.iter().chain(changes.accounts.iter().map(|(address, _)| address));
+                let mut keys: BTreeMap<B256, BTreeSet<B256>> = accounts.map(|address| (keccak256(address), BTreeSet::new())).collect();
                 let slots = reads.storage.iter().flat_map(|(address, slots)| slots.iter().map(move |slot| (address, slot)));
                 for (address, slot) in slots.chain(changes.storage.iter().map(|(address, slot, _)| (address, slot))) {
                     keys.entry(keccak256(address)).or_default().insert(keccak256(slot.to_be_bytes::<32>()));
-                }
-                for (address, _) in &changes.accounts {
-                    keys.entry(keccak256(address)).or_default();
                 }
                 let targets: Vec<(B256, Vec<B256>)> = keys.into_iter().map(|(key, slots)| (key, slots.into_iter().collect())).collect();
                 let proofs = history.proofs(parent_number, &targets).map_err(|error| RpcError::internal(error.to_string()))?;
