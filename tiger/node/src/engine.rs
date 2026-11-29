@@ -418,7 +418,7 @@ impl Node {
         let Some(parent) = chain.block(&parent_hash) else {
             return Ok(Err(Imported::MissingParent));
         };
-        let missing = match self.validate_fetching_proofs(&chain, header, transactions, &parent)? {
+        let missing = match self.validate_fetching_proofs(&chain, header, hash, transactions, &parent)? {
             Ok(validated) => return Ok(Ok(validated)),
             Err(missing) => missing,
         };
@@ -508,6 +508,7 @@ impl Node {
         &self,
         chain: &crate::Chain,
         header: &Header,
+        hash: B256,
         transactions: &[Bytes],
         parent: &crate::StoredBlock,
     ) -> Result<Result<(crate::Validated, Option<Validation>), String>, RpcError> {
@@ -516,7 +517,9 @@ impl Node {
         let stateless = chain.db.is_partial()
             && self.upstream.is_some()
             && parent.hash == chain.head().hash
-            && !self.upstream_witness(header.number);
+            && !self.upstream_witness(header.number)
+            // A witness on its way (prefetched for a pipelined stretch) beats rounds of proofs.
+            && !self.witnesses.as_ref().is_some_and(|witnesses| witnesses.pending(&hash));
         // With witnesses from tiger peers (tp2p), one witness beats rounds of upstream proofs.
         #[cfg(feature = "tp2p")]
         let stateless = stateless && self.tp2p.get().is_none();

@@ -34,6 +34,8 @@ const BATCH: u64 = 1024;
 const MAX_BACKWARD: u64 = 4 * BATCH;
 /// Longest wait for one block's execution witness from the upstream.
 const WITNESS_TIMEOUT: Duration = Duration::from_secs(120);
+/// Waits for one block's witness before its import fails (and with it the sync round).
+const WITNESS_WAITS: usize = 3;
 
 /// The node's network and sync requests.
 #[derive(Debug)]
@@ -191,9 +193,13 @@ impl Node {
             self.prewarm(header, *hash);
         }
         let mut imported = 0;
-        for (header, hash, transactions) in blocks {
-            imported += self.import_one(header, hash, &transactions)?;
-            self.advance_canonical(hash)?;
+        let mut pipelined = false;
+        for (index, (header, hash, transactions)) in blocks.iter().enumerate() {
+            if pipelined {
+                self.prefetch_witnesses(blocks[index..].iter().map(|(header, hash, _)| (*hash, header.number)));
+            }
+            imported += self.import_one(header.clone(), *hash, transactions, &mut pipelined)?;
+            self.advance_canonical(*hash)?;
             self.persistence_backpressure();
         }
         Ok(Some(imported))
@@ -252,15 +258,29 @@ impl Node {
         self.advance_canonical(hash)
     }
 
+    /// Requests the witnesses of the first [`Node::witness_window`] of `blocks` (in import order)
+    /// not fetched or on their way, once a stretch's import has needed a witness: they are
+    /// fetched in parallel while the blocks before them import, instead of one at a time as each
+    /// import asks.
+    fn prefetch_witnesses(&self, blocks: impl Iterator<Item = (B256, u64)>) {
+        let Some(witnesses) = &self.witnesses else { return };
+        for (hash, number) in blocks.take(self.witness_window) {
+            witnesses.request(hash, number);
+        }
+    }
+
     /// Imports one block whose parent is stored, waiting (without holding the Engine API lock)
-    /// for its execution witness when it needs one. Returns 1 when it was imported now.
+    /// for its execution witness when it needs one, which sets `awaited`. Returns 1 when it was
+    /// imported now.
     fn import_one(
         &self,
         header: alloy_consensus::Header,
         hash: B256,
         transactions: &[Bytes],
+        awaited: &mut bool,
     ) -> Result<u64, String> {
         let number = header.number;
+        let mut waits = 0;
         loop {
             // Validation runs without the Engine API lock, so newPayload and forkchoiceUpdated
             // calls are answered (and buffered) while a long stretch imports.
@@ -290,8 +310,10 @@ impl Node {
                 Imported::Valid => return Ok(1),
                 Imported::Known => return Ok(0),
                 Imported::AwaitingWitness => {
+                    *awaited = true;
                     let witnesses = self.witnesses.as_ref().expect("only a stateless node awaits witnesses");
-                    if !witnesses.wait(hash, number, WITNESS_TIMEOUT) {
+                    waits += 1;
+                    if !witnesses.wait(hash, number, WITNESS_TIMEOUT) && waits >= WITNESS_WAITS {
                         return Err(format!("no execution witness of block {number} {hash} from the upstream"));
                     }
                 }
@@ -314,8 +336,12 @@ impl Node {
             self.prewarm(&header.header, header.hash);
         }
         let mut imported = 0;
-        for (header, body) in headers.iter().zip(bodies) {
-            imported += self.import_one(header.header.clone(), header.hash, &body.transactions)?;
+        let mut pipelined = false;
+        for (index, (header, body)) in headers.iter().zip(bodies).enumerate() {
+            if pipelined {
+                self.prefetch_witnesses(headers[index..].iter().map(|header| (header.hash, header.header.number)));
+            }
+            imported += self.import_one(header.header.clone(), header.hash, &body.transactions, &mut pipelined)?;
             self.commit_downloaded(header.hash)?;
             self.persistence_backpressure();
         }

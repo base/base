@@ -26,8 +26,8 @@ use crate::WitnessSource;
 /// takes the upstream up to about 15 s).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Witness requests in flight at once: generating one takes the upstream seconds for a full
-/// mainnet block, and it serves many in parallel.
-const WITNESS_WORKERS: usize = 16;
+/// mainnet block, and it serves many in parallel. The most `--stateless.witness-window` takes.
+pub const WITNESS_WORKERS: usize = 64;
 /// A witness fetch slower than this is logged.
 const SLOW_WITNESS: Duration = Duration::from_secs(10);
 /// How often, and how many times, a witness is asked again while the upstream does not have its
@@ -522,6 +522,12 @@ impl Witnesses {
         drop(slots);
         self.request(hash, number);
         true
+    }
+
+    /// Whether the witness of block `hash` has arrived or is on its way.
+    pub fn pending(&self, hash: &B256) -> bool {
+        let slots = self.shared.0.lock().expect("witness slots");
+        slots.ready.contains_key(hash) || slots.inflight.contains(hash)
     }
 
     /// The fetched witness of block `hash`, removed, if it has arrived.

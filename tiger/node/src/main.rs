@@ -18,7 +18,7 @@ const USAGE: &str = "usage:
              [--http.api <modules>] [--rpc.eth-proof-window <blocks>] [--rollup.sequencer-http <url>]
              [--rpc.witness-blocks <blocks>] [--rpc.witness-max-lag <seconds>]
              [--proofs-history --proofs-history.storage-path <dir>] [--proofs-history.window <blocks>]
-             [--stateless.upstream <http-url>] [--stateless.start <block|tag>]
+             [--stateless.upstream <http-url>] [--stateless.start <block|tag>] [--stateless.witness-window <blocks>]
              [--engine.persistence-threshold <blocks>] [--engine.memory-block-buffer-target <blocks>]
              [--engine.persistence-backpressure-threshold <blocks>]
              [--port <port>] [--discovery.port <port>] [--disable-discovery]
@@ -46,6 +46,8 @@ struct NodeArgs {
     net: NetArgs,
     /// `--stateless.upstream` and `--stateless.start`.
     stateless: Option<(base_tiger::Upstream, String)>,
+    /// `--stateless.witness-window`.
+    witness_window: usize,
     /// `--engine.persistence-threshold`, `--engine.memory-block-buffer-target` and
     /// `--engine.persistence-backpressure-threshold`.
     persistence: (u64, u64, Option<u64>),
@@ -108,6 +110,7 @@ impl NodeArgs {
         let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let (mut chain, mut datadir, mut jwt_secret) = (None, None, None);
         let (mut upstream, mut start) = (None, "finalized".to_owned());
+        let mut witness_window = base_tiger::Node::WITNESS_WINDOW;
         let mut rpc = base_tiger::RpcConfig::default();
         let mut persistence = (base_tiger::PERSISTENCE_THRESHOLD, base_tiger::MEMORY_BLOCK_BUFFER_TARGET, None);
         let (mut http_addr, mut http_port) = (localhost, 8545u16);
@@ -174,6 +177,12 @@ impl NodeArgs {
                 "--proofs-history.prune-interval" | "--proofs-history.verification-interval" => {
                     let ignored = value()?;
                     eprintln!("tiger: ignoring {flag} {ignored}");
+                }
+                "--stateless.witness-window" => {
+                    witness_window = number(&flag, value()?)?;
+                    if !(1..=base_tiger::WITNESS_WORKERS).contains(&witness_window) {
+                        return Err(format!("{flag}: between 1 and {}", base_tiger::WITNESS_WORKERS));
+                    }
                 }
                 "--stateless.upstream" => upstream = Some(base_tiger::Upstream::new(&value()?)?),
                 // A decimal number goes to the upstream as a hex quantity, as the RPC takes it.
@@ -242,6 +251,7 @@ impl NodeArgs {
             rpc,
             net,
             stateless: upstream.map(|upstream| (upstream, start)),
+            witness_window,
             persistence,
             proofs,
             #[cfg(feature = "tp2p")]
@@ -308,6 +318,7 @@ impl NodeArgs {
             node.witness_cache = Some(if lag == 0 { cache } else { cache.live_only(std::time::Duration::from_secs(lag)) });
         }
         node.rpc_config = self.rpc;
+        node.witness_window = self.witness_window;
         node.chain.get_mut().expect("chain lock").set_persistence(self.persistence.0, self.persistence.1, self.persistence.2)?;
         let node = Arc::new(node);
         node.start_witness_builder()?;
