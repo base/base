@@ -166,11 +166,15 @@ impl RpcCompare {
                         Self::kinds_only(&mut result);
                     }
                     // base-reth lists a witness's trie nodes, codes and keys in HashMap order;
-                    // `headers` keep their order.
+                    // `headers` keep their order. `codes` compare as a set: base-reth may list
+                    // one code twice, tiger dedupes (tiger/SCOPE.md).
                     if method.starts_with("debug_executionWitness") {
                         for set in ["state", "codes", "keys"] {
                             if let Some(Value::Array(items)) = result.get_mut(set) {
                                 items.sort_by_key(Value::to_string);
+                                if set == "codes" {
+                                    items.dedup();
+                                }
                             }
                         }
                     }
@@ -397,6 +401,40 @@ mod tests {
         assert!(RpcVerdict::compare(&[("a".into(), empty), ("b".into(), step(json!({})))]).agree);
         let full = step(json!({"returnData": "0x01"}));
         assert!(!RpcVerdict::compare(&[("a".into(), full), ("b".into(), step(json!({})))]).agree);
+    }
+
+    #[test]
+    fn witness_codes_compare_as_a_set() {
+        let n = |codes: serde_json::Value| {
+            let result = json!({"state":["0xb2","0xa1"],"codes":codes,"keys":[],"headers":[]});
+            RpcCompare::normalize(
+                "debug_executionWitness",
+                &Reply::Body(json!({"id":1,"result":result})),
+                true,
+            )
+        };
+        let base = n(json!(["0x02", "0x01", "0x02"]));
+        let tiger = n(json!(["0x01", "0x02"]));
+        assert!(
+            RpcVerdict::compare(&[("base".into(), base.clone()), ("tiger".into(), tiger)]).agree
+        );
+        let missing = n(json!(["0x02", "0x02"]));
+        assert!(!RpcVerdict::compare(&[("base".into(), base), ("tiger".into(), missing)]).agree);
+        // Trie nodes are not deduplicated.
+        let state = |state: serde_json::Value| {
+            RpcCompare::normalize(
+                "debug_executionWitness",
+                &Reply::Body(json!({"id":1,"result":{"state":state,"codes":[]}})),
+                true,
+            )
+        };
+        assert!(
+            !RpcVerdict::compare(&[
+                ("base".into(), state(json!(["0xa1", "0xa1"]))),
+                ("tiger".into(), state(json!(["0xa1"])))
+            ])
+            .agree
+        );
     }
 
     #[test]
