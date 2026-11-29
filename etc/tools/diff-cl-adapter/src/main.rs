@@ -48,6 +48,10 @@ const DERIVATION_PROVIDER_CACHE_SIZE: usize = 1024;
 /// How long the stack must be silent (no log events, no actor messages, no requests to the
 /// harness) to count as settled.
 const QUIET: Duration = Duration::from_millis(50);
+/// Longest quiet period [`QUIET`] stretches to on a loaded machine.
+const MAX_QUIET: Duration = Duration::from_secs(1);
+/// How often settling samples the stack.
+const POLL: Duration = Duration::from_millis(5);
 /// Harness endpoint, on the L1 RPC server, that counts the case's L1 and EL requests.
 const ACTIVITY_PATH: &str = "/__activity";
 /// Longest an op may take to settle.
@@ -413,8 +417,13 @@ impl Adapter {
         let mut last = observed.events.load(Ordering::Relaxed);
         let mut last_activity = Self::activity(&client, &node.activity_url).await;
         let mut quiet_since = Instant::now();
+        // A loaded machine delays wakeups, including the actors' own timers and channel
+        // handoffs; wait longer in proportion to the worst delay this settle has seen.
+        let mut lag = Duration::ZERO;
         loop {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            let tick = Instant::now();
+            tokio::time::sleep(POLL).await;
+            lag = lag.max(tick.elapsed().saturating_sub(POLL));
             if let Some(failure) = shared.failure.lock().expect("failure").clone() {
                 eyre::bail!(failure);
             }
@@ -428,7 +437,7 @@ impl Adapter {
                 last = now;
                 last_activity = activity;
                 quiet_since = Instant::now();
-            } else if quiet_since.elapsed() >= QUIET {
+            } else if quiet_since.elapsed() >= (QUIET + lag * 4).min(MAX_QUIET) {
                 return Ok(());
             }
             eyre::ensure!(
@@ -463,6 +472,9 @@ impl Adapter {
                     self.start = Some(serde_json::from_value(request.clone())?);
                 }
                 self.node = None;
+                // What the previous node logged while shutting down is not this op's.
+                self.shared.resets.lock().expect("resets").clear();
+                self.observed.drops.lock().expect("drops").clear();
                 let start =
                     self.start.as_ref().ok_or_else(|| eyre::eyre!("restart before start"))?;
                 *shared.failure.lock().expect("failure") = None;
