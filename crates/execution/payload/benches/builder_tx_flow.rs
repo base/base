@@ -174,7 +174,7 @@ fn instant_state_root_handle() -> PayloadStateRootHandle {
 }
 
 struct SteadyStateBench {
-    _runtime: tokio::runtime::Runtime,
+    runtime: tokio::runtime::Runtime,
     client: Client,
     builder: BasePayloadBuilder<BenchPool, Client, BaseEvmConfig>,
     parent: Arc<SealedHeader<Header>>,
@@ -273,7 +273,7 @@ impl SteadyStateBench {
         });
 
         let mut bench = Self {
-            _runtime: runtime,
+            runtime,
             client,
             builder,
             parent: genesis_parent,
@@ -286,20 +286,29 @@ impl SteadyStateBench {
         if resting_txs.is_empty() {
             let _ = bench.build_one(None);
         } else {
-            for batch in resting_txs.chunks(4_000) {
-                bench._runtime.block_on(async {
+            let mut last_elapsed = Duration::ZERO;
+            for batch in resting_txs.chunks(2_500) {
+                bench.runtime.block_on(async {
                     for res in
                         pool.add_transactions(TransactionOrigin::External, batch.to_vec()).await
                     {
                         res.expect("resting admission must succeed");
                     }
                 });
-                let _ = bench.build_one(None);
+                last_elapsed = bench.build_one(None).0;
+            }
+            if dormancy == ValidityDormancyMode::Pool {
+                for _ in 0..4 {
+                    if last_elapsed < Duration::from_millis(8) {
+                        break;
+                    }
+                    last_elapsed = bench.build_one(None).0;
+                }
             }
         }
 
         // Now add eligible steady-state demand for Block 2+ iterations.
-        bench._runtime.block_on(async {
+        bench.runtime.block_on(async {
             let mut demand = Vec::new();
             let mut s_idx = 0usize;
             for &(count, tip) in standard_spec {

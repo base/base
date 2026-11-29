@@ -276,8 +276,8 @@ impl ScenarioPool {
     ) -> (usize, usize) {
         let no_writes = TransitionState::default();
         let build = (self.dormancy == ValidityDormancyMode::Pool).then(|| {
-            // Re-anchor on block 1 without sealing (dropped build resets nothing? Wait: dropping
-            // abandons dormancy! So seal back to block 1 with empty parks to preserve steady state.)
+            // Start block 2 on block_hash(1); the build is sealed back to block_hash(1) below
+            // rather than dropped so the dormancy index stays intact across bench iterations.
             self.pool.begin_dormancy_build(block_hash(1), 2, Some(&no_writes)).unwrap()
         });
         let hold = (self.dormancy == ValidityDormancyMode::Resting)

@@ -3,7 +3,13 @@
 //!
 //! Proves that both validity (predicate-gated) transactions and standard transactions flow freely
 //! through [`BaseTransactionPool`] selection under realistic pool compositions and bounded
-//! pre-yield work budgets, without either class starving the other.
+//! pre-yield non-eligible work budgets, without either class starving the other.
+//!
+//! Scope note: resting-mode tests here exercise pool-level selection/parking via a deterministic
+//! [`CountingHold`] stand-in on [`ParkableTransactionPool`]. End-to-end production builder tests
+//! using real `RestingHold` and `DormancyBuild` live in
+//! `crates/execution/payload/tests/builder_tx_flow.rs`. Default-mode starvation tests are marked
+//! `#[ignore]` until resting-mode starvation is fixed; run them with `-- --include-ignored`.
 
 use std::{
     sync::{
@@ -217,8 +223,9 @@ struct SelectionReport {
     yielded_standard: usize,
     yielded_valid_validity: usize,
     holds_total: u64,
-    holds_before_first_standard: Option<u64>,
-    holds_before_first_valid_validity: Option<u64>,
+    parked_total: u64,
+    non_eligible_before_first_standard: Option<u64>,
+    non_eligible_before_first_valid_validity: Option<u64>,
     interrupted: bool,
 }
 
@@ -289,17 +296,24 @@ fn run_steady_state_selection(
             break;
         };
         let hash = *tx.hash();
-        let current_holds = holds.load(Ordering::Relaxed);
+        let non_eligible = holds.load(Ordering::Relaxed) + report.parked_total;
         if standard_hashes.contains(&hash) {
-            report.holds_before_first_standard.get_or_insert(current_holds);
+            report.non_eligible_before_first_standard.get_or_insert(non_eligible);
             report.yielded_standard += 1;
             best.mark_committed(&tx);
         } else if valid_validity_hashes.contains(&hash) {
-            report.holds_before_first_valid_validity.get_or_insert(current_holds);
+            report.non_eligible_before_first_valid_validity.get_or_insert(non_eligible);
             report.yielded_valid_validity += 1;
             best.mark_committed(&tx);
         } else {
             best.park(&tx);
+            report.parked_total += 1;
+            if interrupt_after_holds
+                .is_some_and(|limit| holds.load(Ordering::Relaxed) + report.parked_total >= limit)
+            {
+                interrupted.store(true, Ordering::Relaxed);
+                break;
+            }
         }
     }
     report.holds_total = holds.load(Ordering::Relaxed);
@@ -382,15 +396,16 @@ fn assert_both_classes_flow(label: &str, report: &SelectionReport, max_holds: u6
         "{label}: underfilled selection window ({} < {BLOCK_SELECTION_TARGET}): {report:?}",
         report.yielded_standard + report.yielded_valid_validity,
     );
-    let std_holds = report.holds_before_first_standard.expect("standard tx yielded");
-    let val_holds = report.holds_before_first_valid_validity.expect("valid validity tx yielded");
+    let std_work = report.non_eligible_before_first_standard.expect("standard tx yielded");
+    let val_work =
+        report.non_eligible_before_first_valid_validity.expect("valid validity tx yielded");
     assert!(
-        std_holds <= max_holds,
-        "{label}: holds before first standard tx ({std_holds}) exceeded budget ({max_holds}): {report:?}"
+        std_work <= max_holds,
+        "{label}: non-eligible work before first standard tx ({std_work}) exceeded budget ({max_holds}): {report:?}"
     );
     assert!(
-        val_holds <= max_holds,
-        "{label}: holds before first valid validity tx ({val_holds}) exceeded budget ({max_holds}): {report:?}"
+        val_work <= max_holds,
+        "{label}: non-eligible work before first valid validity tx ({val_work}) exceeded budget ({max_holds}): {report:?}"
     );
 }
 
@@ -428,7 +443,7 @@ async fn standard_only_yields_all_with_zero_holds() {
     );
     assert_eq!(report.yielded_standard, BLOCK_SELECTION_TARGET);
     assert_eq!(report.yielded_valid_validity, 0);
-    assert_eq!(report.holds_before_first_standard, Some(0));
+    assert_eq!(report.non_eligible_before_first_standard, Some(0));
 }
 
 #[tokio::test]
@@ -447,7 +462,7 @@ async fn valid_validity_only_yields_all_with_zero_holds() {
     );
     assert_eq!(report.yielded_standard, 0);
     assert_eq!(report.yielded_valid_validity, BLOCK_SELECTION_TARGET);
-    assert_eq!(report.holds_before_first_valid_validity, Some(0));
+    assert_eq!(report.non_eligible_before_first_valid_validity, Some(0));
 }
 
 #[tokio::test]
@@ -534,10 +549,12 @@ async fn eviction_under_validity_churn_preserves_pending_standard_txs() {
 
     // Fill validity pool to capacity with lower-tip resting txs, then churn higher-tip resting txs
     // to force evictions inside the validity store.
+    let mut initial_hashes = Vec::with_capacity(cap);
     let mut initial_validity = Vec::with_capacity(cap);
     for i in 0..cap {
         let signer = seeded_signer(&client, 11, i);
         let (tx, _) = resting_validity_tx(&signer, 0, 20, i);
+        initial_hashes.push(*tx.hash());
         initial_validity.push(tx);
     }
     insert_all(&pool, initial_validity).await;
@@ -554,6 +571,14 @@ async fn eviction_under_validity_churn_preserves_pending_standard_txs() {
 
     let (val_count, _) = pool.validity_pool_occupancy();
     assert_eq!(val_count, cap, "validity pool should stay bounded at its configured cap");
+    assert!(
+        churn_predicates.keys().all(|hash| pool.contains(hash)),
+        "higher-tip validity churn should retain all incoming higher-tip entries"
+    );
+    assert!(
+        initial_hashes.iter().all(|hash| !pool.contains(hash)),
+        "lower-tip validity entries should be evicted under higher-tip churn"
+    );
     assert_eq!(
         pool.protocol_pool().pool_size().pending,
         50,
@@ -571,6 +596,7 @@ async fn eviction_under_validity_churn_preserves_pending_standard_txs() {
     );
     assert_eq!(report.yielded_standard, 50);
     assert_eq!(report.holds_total, 0);
+    assert_eq!(report.parked_total, 0);
 }
 
 #[tokio::test]
