@@ -355,6 +355,11 @@ impl<K> Cursor<'_, K> {
         self.op(None, None, ffi::MDBX_NEXT)
     }
 
+    /// Moves to the previous entry (the previous duplicate, or the last of the previous key).
+    pub fn prev(&mut self) -> Result<Option<Entry<'_>>, MdbxError> {
+        self.op(None, None, ffi::MDBX_PREV)
+    }
+
     /// Moves to the first entry whose key is at least `key`.
     pub fn seek(&mut self, key: &[u8]) -> Result<Option<Entry<'_>>, MdbxError> {
         self.op(Some(key), None, ffi::MDBX_SET_RANGE)

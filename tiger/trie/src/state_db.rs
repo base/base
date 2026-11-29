@@ -245,6 +245,44 @@ impl PreparedRoot {
 /// A datadir holds either the full state in reth's layout, or a partial state (see
 /// [`crate::partial`]) for a node that started at a recent block from execution witnesses. In a
 /// partial state, reads, roots and proofs that need state not held locally fail with an error
+/// How many blocks of a persistence batch its commit has written, for [`StateDb::prefetch`] to
+/// read ahead of.
+#[derive(Debug, Default)]
+pub struct CommitProgress {
+    committed: std::sync::Mutex<usize>,
+    moved: std::sync::Condvar,
+    finished: std::sync::atomic::AtomicBool,
+}
+
+impl CommitProgress {
+    /// Records that the commit has written `blocks` blocks of the batch.
+    pub fn advance(&self, blocks: usize) {
+        *self.committed.lock().expect("progress lock") = blocks;
+        self.moved.notify_all();
+    }
+
+    /// Ends the prefetch: the commit is over, done or failed.
+    pub fn finish(&self) {
+        let _committed = self.committed.lock().expect("progress lock");
+        self.finished.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.moved.notify_all();
+    }
+
+    /// Waits until the commit has written `blocks` blocks; `false` once it finished instead.
+    fn wait_for(&self, blocks: usize) -> bool {
+        let mut committed = self.committed.lock().expect("progress lock");
+        loop {
+            if self.finished.load(std::sync::atomic::Ordering::SeqCst) {
+                return false;
+            }
+            if *committed >= blocks {
+                return true;
+            }
+            committed = self.moved.wait(committed).expect("progress lock");
+        }
+    }
+}
+
 /// for which [`TrieError::is_unknown`] holds; they never answer zero or absent for it.
 #[derive(Debug)]
 pub struct StateDb {
@@ -387,73 +425,80 @@ impl StateDb {
         Ok(self.datadir.write()?)
     }
 
-    /// Reads, from `threads` read transactions at once, the table entries that committing
-    /// `blocks` (in order, each with the root prepared while validating it) looks up or rewrites:
-    /// the hashed accounts and slots the changesets read and the hashed state overwrites, and the
-    /// trie nodes a reused prepared root replaces. The serial write transaction then finds their
-    /// pages in the page cache instead of faulting each one in from disk in turn. Reads only;
-    /// a batch's commit waited on such faults for 20 to 110 s of its wall time.
-    pub fn prefetch(&self, blocks: &[(&BlockChanges, Option<&PreparedRoot>)], threads: usize) -> Result<(), TrieError> {
-        if threads == 0 {
-            return Ok(());
-        }
-        let mut accounts = BTreeSet::new();
-        let mut slots = BTreeSet::new();
-        let mut account_nodes = BTreeSet::new();
-        let mut storage_nodes = BTreeSet::new();
-        for (changes, prepared) in blocks {
-            let hashed;
-            let state = match prepared {
-                Some(prepared) => &prepared.state,
-                None => {
-                    hashed = changes.hashed();
-                    &hashed
-                }
-            };
-            accounts.extend(state.accounts.keys().copied());
-            for (key, storage) in &state.storages {
-                slots.extend(storage.slots.keys().map(|slot| (*key, *slot)));
-            }
-            if let Some(PreparedTrie::Full(_, updates)) = prepared.and_then(|prepared| prepared.trie.as_ref()) {
-                account_nodes.extend(updates.account_nodes.keys().map(TrieCodec::packed_key));
-                for (key, trie) in &updates.storage_tries {
-                    storage_nodes.extend(trie.nodes.keys().map(|path| (*key, TrieCodec::packed_key(path))));
-                }
-            }
-        }
-        enum Read {
-            Account(B256),
-            Slot(B256, B256),
-            AccountNode([u8; 33]),
-            StorageNode(B256, [u8; 33]),
-        }
-        // Sorted within each table, so each thread walks neighbouring pages.
-        let reads: Vec<Read> = accounts
-            .into_iter()
-            .map(Read::Account)
-            .chain(slots.into_iter().map(|(key, slot)| Read::Slot(key, slot)))
-            .chain(account_nodes.into_iter().map(Read::AccountNode))
-            .chain(storage_nodes.into_iter().map(|(key, path)| Read::StorageNode(key, path)))
-            .collect();
-        let db = &self.datadir.db;
-        let chunk = reads.len().div_ceil(threads).max(1);
+    /// Reads, from `threads` read transactions, the table entries that committing `blocks` (in
+    /// order, each with the root prepared while validating it) looks up or rewrites: the hashed
+    /// accounts and slots the changesets read and the hashed state overwrites, the trie nodes a
+    /// reused prepared root replaces, with the neighbours a deleted node's page may merge with,
+    /// and the whole storage trie of a wiped account. The serial write transaction then finds
+    /// their pages in the page cache instead of faulting each one in from disk in turn. Reads
+    /// stay at most `ahead` blocks in front of `progress`, so the pages are still cached when
+    /// the commit reaches them; it returns once every block is read or `progress` finishes.
+    /// Reads only.
+    pub fn prefetch(
+        &self,
+        blocks: &[(&BlockChanges, Option<&PreparedRoot>)],
+        threads: usize,
+        ahead: usize,
+        progress: &CommitProgress,
+    ) -> Result<(), TrieError> {
+        let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
-            let workers: Vec<_> = reads
-                .chunks(chunk)
-                .map(|reads| {
-                    scope.spawn(move || -> Result<(), TrieError> {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| -> Result<(), TrieError> {
+                        let db = &self.datadir.db;
                         let txn = db.read()?;
                         let mut storages = txn.cursor(db.dbi(Table::HashedStorages))?;
+                        let mut accounts_trie = txn.cursor(db.dbi(Table::AccountsTrie))?;
                         let mut storage_trie = txn.cursor(db.dbi(Table::StoragesTrie))?;
-                        for read in reads {
-                            match read {
-                                Read::Account(key) => drop(txn.get(db.dbi(Table::HashedAccounts), key.as_slice())?),
-                                Read::Slot(key, slot) => drop(storages.seek_dup(key.as_slice(), slot.as_slice())?),
-                                Read::AccountNode(path) => drop(txn.get(db.dbi(Table::AccountsTrie), path)?),
-                                Read::StorageNode(key, path) => drop(storage_trie.seek_dup(key.as_slice(), path)?),
+                        loop {
+                            let block = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((changes, prepared)) = blocks.get(block) else { return Ok(()) };
+                            if !progress.wait_for(block.saturating_sub(ahead)) {
+                                return Ok(());
+                            }
+                            let hashed;
+                            let state = match prepared {
+                                Some(prepared) => &prepared.state,
+                                None => {
+                                    hashed = changes.hashed();
+                                    &hashed
+                                }
+                            };
+                            for key in state.accounts.keys() {
+                                txn.get(db.dbi(Table::HashedAccounts), key.as_slice())?;
+                            }
+                            for (key, storage) in &state.storages {
+                                for slot in storage.slots.keys() {
+                                    storages.seek_dup(key.as_slice(), slot.as_slice())?;
+                                }
+                            }
+                            let Some(PreparedTrie::Full(_, updates)) = prepared.and_then(|prepared| prepared.trie.as_ref())
+                            else {
+                                continue;
+                            };
+                            for (path, node) in &updates.account_nodes {
+                                accounts_trie.seek(&TrieCodec::packed_key(path))?;
+                                if node.is_none() {
+                                    accounts_trie.next()?;
+                                    accounts_trie.prev()?;
+                                    accounts_trie.prev()?;
+                                }
+                            }
+                            for (key, trie) in &updates.storage_tries {
+                                if trie.wiped && storage_trie.seek_exact(key.as_slice())?.is_some() {
+                                    while storage_trie.next_dup()?.is_some() {}
+                                }
+                                for (path, node) in &trie.nodes {
+                                    storage_trie.seek_dup(key.as_slice(), &TrieCodec::packed_key(path))?;
+                                    if node.is_none() {
+                                        storage_trie.next()?;
+                                        storage_trie.prev()?;
+                                        storage_trie.prev()?;
+                                    }
+                                }
                             }
                         }
-                        Ok(())
                     })
                 })
                 .collect();
