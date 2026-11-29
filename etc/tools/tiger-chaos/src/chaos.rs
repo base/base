@@ -1481,6 +1481,11 @@ impl ChaosRun {
         if self.ballast_until.is_some() {
             self.release_disk();
         }
+        // Disk errors are expected for a while after space is freed (RocksDB recovers from a
+        // full disk in the background): the final persistence must not start inside that window.
+        if let Some(freed) = self.disk_freed_at {
+            thread::sleep(FREED_SETTLE.saturating_sub(freed.elapsed()));
+        }
         self.settle()?;
         let rec = self.rec();
         let head = rec.final_head();
