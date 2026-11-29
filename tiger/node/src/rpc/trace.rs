@@ -375,6 +375,21 @@ impl<I: Inspector<BaseEvmTypes>> RevmTracer<I> {
     }
 }
 
+impl<I> RevmTracer<I> {
+    /// The gas a step that failed its memory expansion leaves as revm reads it: evm2 spends the
+    /// expansion it cannot pay with wrapping arithmetic, where revm spends none of it, so the step
+    /// costs its static and copy gas only. `None` when evm2 spent nothing on the expansion.
+    fn revm_memory_oog_remaining(&self, interp: &Interpreter<'_, '_, BaseEvmTypes>) -> Option<u64> {
+        let (_, before) = self.last.step?;
+        let gas = interp.gas();
+        let words = interp.memory().len() / 32;
+        // The yellow paper's memory cost: 3 a word and a 512th of the words squared.
+        let cost = |words: u64| 3 * words + words * words / 512;
+        let expansion = gas.memory().expansion_cost.checked_sub(cost(words as u64))?;
+        (gas.memory().words_num > words && gas.remaining() > before).then(|| gas.remaining().wrapping_add(expansion))
+    }
+}
+
 impl<I: Inspector<BaseEvmTypes>> Inspector<BaseEvmTypes> for RevmTracer<I> {
     fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
         if let Some((trace, _)) = self.vm.as_mut().and_then(|vm| vm.frames.last_mut()) {
@@ -440,7 +455,11 @@ impl<I: Inspector<BaseEvmTypes>> Inspector<BaseEvmTypes> for RevmTracer<I> {
             return;
         }
         // revm spends all of a frame's gas at an out-of-gas step, so the step costs all it had.
-        let remaining_seen = if interp.result() == Err(InstrStop::OutOfGas) { Some(0) } else { called };
+        let remaining_seen = match interp.result() {
+            Err(InstrStop::OutOfGas) => Some(0),
+            Err(InstrStop::MemoryOOG) => self.revm_memory_oog_remaining(interp).or(called),
+            _ => called,
+        };
         if let Some(vm) = &mut self.vm {
             let bytes = vm.step_end(interp, remaining_seen.unwrap_or(interp.gas().remaining()));
             self.print(bytes);
@@ -2082,6 +2101,8 @@ fa5000";
             "0x00000000000000000000000000000000000000f8": {
                 "balance": "0x0", "code": "0xef01000000000000000000000000000000000000000002"
             },
+            // Copies 64 bytes of calldata to 1 MiB, an expansion its gas cannot pay.
+            "0x00000000000000000000000000000000000000f9": { "balance": "0x0", "code": "0x60406000621000003700" },
         }));
         advance(&node, &[l1_info(), heavy_deposit(frames, 1)]);
         let hash = call(&node, "eth_getBlockByNumber", json!(["0x1", false]))["result"]["transactions"][1].clone();
@@ -2143,6 +2164,18 @@ fa5000";
         let logs = call(&node, "debug_traceCall", json!([starved, "latest"]))["result"]["structLogs"].clone();
         let last = logs.as_array().unwrap().last().unwrap().clone();
         assert_eq!((last["op"].clone(), last["gasCost"].clone()), (json!("SSTORE"), last["gas"].clone()));
+        // A copy whose memory expansion fails costs its static and copy gas (3 + 3 × 2 words),
+        // as revm charges them before the expansion; vmTrace keeps it without effects.
+        let copier = json!({ "from": sender, "to": "0x00000000000000000000000000000000000000f9", "gas": format!("{:#x}", 21_000 + 100) });
+        let logs = call(&node, "debug_traceCall", json!([copier, "latest"]))["result"]["structLogs"].clone();
+        let last = logs.as_array().unwrap().last().unwrap().clone();
+        assert_eq!(
+            (last["op"].clone(), last["gas"].clone(), last["gasCost"].clone(), last["error"].clone()),
+            (json!("CALLDATACOPY"), json!(91), json!(9), json!("Some(MemoryOOG)"))
+        );
+        let ops = call(&node, "trace_call", json!([copier, ["vmTrace"]]))["result"]["vmTrace"]["ops"].clone();
+        let last = ops.as_array().unwrap().last().unwrap().clone();
+        assert_eq!((last["op"].clone(), last["cost"].clone(), last["ex"].clone()), (json!("CALLDATACOPY"), json!(9), Value::Null));
         // debug_traceCall: no step for a call to an account without code, and no nonce change for
         // a create its sender cannot fund.
         let empty = json!({ "from": sender, "to": "0x00000000000000000000000000000000000000ef" });
