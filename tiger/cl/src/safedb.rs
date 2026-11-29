@@ -10,7 +10,8 @@
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read},
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
 };
 
@@ -73,7 +74,7 @@ impl SafeDb {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut file = OpenOptions::new().read(true).append(true).create(true).open(path)?;
+        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let mut db =
@@ -130,7 +131,9 @@ impl SafeDb {
         let sum = checksum(&record[..BODY_LEN]);
         record[BODY_LEN..].copy_from_slice(&sum);
         (self.faults.before_write)(&self.path, self.len, &record)?;
-        self.file.write_all(&record)?;
+        // At the last record boundary, not appended: a write that failed partway (a full disk)
+        // leaves part of a record past it, which this write then covers.
+        self.file.write_all_at(&record, self.len)?;
         self.file.sync_data()?;
         (self.faults.after_sync)(&self.path)?;
         self.len += RECORD_LEN as u64;
@@ -194,6 +197,8 @@ impl SafeDb {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use alloy_eips::BlockNumHash;
 
     use super::*;
@@ -248,6 +253,17 @@ mod tests {
         let got: Vec<(u64, u64)> = db.entries().iter().map(|(k, v)| (*k, v.l2_number)).collect();
         assert_eq!(got, expect);
         assert_eq!(std::fs::metadata(&path).unwrap().len() % RECORD_LEN as u64, 0);
+        // Part of a record left by a write that failed (a full disk), then a write that succeeds:
+        // the record written after it survives a reopen.
+        let mut db = db;
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&[0xab; 40]).unwrap();
+        drop(file);
+        db.update(l2(60, 9), l1(9)).unwrap();
+        drop(db);
+        let db = SafeDb::open(&path, FileFaults::NONE).unwrap();
+        assert_eq!(db.safe_head_at(9).unwrap().1.l2_number, 60);
+        assert_eq!(db.entries().len(), expect.len() + 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
