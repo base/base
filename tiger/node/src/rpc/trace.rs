@@ -45,7 +45,7 @@ use super::{
 use crate::{BlockExecution, Node, RpcError, chain::StoredBlock};
 
 /// base-reth's rejection of a Base transaction request outside `eth_call` and `eth_estimateGas`.
-const BASE_TX_UNSUPPORTED: &str = "Base transaction requests are supported only by eth_call and eth_estimateGas";
+pub(super) const BASE_TX_UNSUPPORTED: &str = "Base transaction requests are supported only by eth_call and eth_estimateGas";
 
 /// The halt [`RevmTracer`] gives a frame that revm halts with `InvalidFEOpcode`, which evm2 lacks:
 /// a halt evm2 never returns, so the tracers print its name, which [`REVM_HALTS`] renames. evm2
@@ -1572,7 +1572,7 @@ impl Node {
     /// Runs `trace` on an executor for `block` over its parent's post-state, the block's
     /// pre-execution changes applied (reth's `apply_pre_execution_changes`), with the block's
     /// transactions in their execution form and the parent.
-    fn replay<T>(
+    pub(super) fn replay<T>(
         &self,
         block: &StoredBlock,
         trace: impl FnOnce(&mut BaseBlockExecutor<'_>, &[Recovered<BaseTxEnvelope>], &Arc<StoredBlock>) -> Result<T, RpcError>,

@@ -99,6 +99,7 @@ mod base_tx;
 mod account;
 mod blocks;
 mod call;
+mod call_many;
 mod config;
 mod debug;
 mod envelope;

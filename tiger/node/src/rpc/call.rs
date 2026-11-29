@@ -236,6 +236,7 @@ impl Node {
             "eth_call" => self.eth_call(p),
             "eth_estimateGas" => self.estimate_gas(p),
             "eth_createAccessList" => self.create_access_list(p),
+            "eth_callMany" => self.eth_call_many(p),
             _ => return None,
         })
     }

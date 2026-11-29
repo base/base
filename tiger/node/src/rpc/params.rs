@@ -272,6 +272,10 @@ impl crate::Node {
             "debug_traceBlock" => signature!(raw;
                 rlp_block "rlp_block" "rlpBlock": req Bytes,
                 opts "opts" "opts": opt GethDebugTracingOptions),
+            "eth_callMany" => signature!(raw;
+                bundles "bundles" "bundles": req Vec<Bundle<BaseTransactionRequest>>,
+                state_context "state_context" "stateContext": opt StateContext,
+                state_override "state_override" "stateOverride": opt StateOverride),
             "debug_traceCallMany" => signature!(raw;
                 bundles "bundles" "bundles": req Vec<Bundle<BaseTransactionRequest>>,
                 state_context "state_context" "stateContext": opt StateContext,
@@ -300,6 +304,9 @@ impl crate::Node {
                 transaction "transaction" "transaction": req B256,
                 trace_types "trace_types" "traceTypes": req HashSet<TraceType>),
             "eth_sendRawTransaction" => signature!(raw; bytes "bytes" "bytes": req Bytes),
+            "eth_sendRawTransactionSync" => {
+                signature!(raw; bytes "bytes" "bytes": req Bytes, timeout_ms "timeout_ms" "timeoutMs": opt u64)
+            }
             "base_transactionStatus" => signature!(raw; tx_hash "tx_hash" "txHash": req B256),
             _ => return Ok(None),
         }))
