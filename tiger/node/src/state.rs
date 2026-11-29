@@ -515,10 +515,6 @@ impl ParentState for NodeState<'_> {
         address: Address,
         changes: &BlockStateAccumulator,
     ) -> Result<B256, String> {
-        // The message passer's account is read only for its storage root, not by execution.
-        if let Some(reads) = &self.reads {
-            reads.borrow_mut().accounts.insert(address);
-        }
         let started = std::time::Instant::now();
         // The block's root, computed just before over the same changes, already hashed them.
         let root = match &*self.prepared.borrow() {

@@ -329,6 +329,8 @@ pub fn build_witness_with(
     // witness then may lack collapse siblings).
     let mut deleted_accounts = Vec::new();
     let mut deleted_slots: BTreeMap<Address, Vec<U256>> = BTreeMap::new();
+    // Keys the block set to a value (accounts it keeps, slots it sets nonzero), for inserts.
+    let mut written_slots: BTreeMap<Address, Vec<U256>> = BTreeMap::new();
     if let Some(changes) = &block.changes {
         for (address, account) in &changes.accounts {
             keys.entry(*address).or_default();
@@ -341,6 +343,8 @@ pub fn build_witness_with(
             keys.entry(*address).or_default().insert(*slot);
             if value.is_zero() {
                 deleted_slots.entry(*address).or_default().push(*slot);
+            } else {
+                written_slots.entry(*address).or_default().push(*slot);
             }
         }
     }
@@ -375,6 +379,30 @@ pub fn build_witness_with(
             storage_proofs.insert((*address, *slot), storage.proof.clone());
         }
         account_proofs.insert(*address, proof.proof);
+    }
+
+    // As base-reth: a key inserted (absent at the parent) whose path leaves an extension splits
+    // it, and base-reth reveals the extension's child node, which the root only needs by hash.
+    let targets: Vec<(Nibbles, &[Bytes])> = after
+        .iter()
+        .filter(|(address, kept)| **kept && account_proofs.get(*address).is_some())
+        .map(|(address, _)| (Nibbles::unpack(keccak256(address)), account_proofs[address].as_slice()))
+        .collect();
+    for path in split_extensions(&targets) {
+        nodes.extend(&state.proof_hashed(path_key(&path), &[])?.proof);
+    }
+    for (address, slots) in &written_slots {
+        let targets: Vec<(Nibbles, &[Bytes])> = slots
+            .iter()
+            .map(|slot| (Nibbles::unpack(keccak256(B256::from(*slot))), storage_proofs[&(*address, *slot)].as_slice()))
+            .collect();
+        let children: Vec<B256> = split_extensions(&targets).iter().map(path_key).collect();
+        if children.is_empty() {
+            continue;
+        }
+        for storage in state.proof_hashed(keccak256(address), &children)?.storage {
+            nodes.extend(&storage.proof);
+        }
     }
 
     // Account trie siblings of deleted accounts.
@@ -442,6 +470,34 @@ fn path_key(path: &Nibbles) -> B256 {
         *byte = (nibbles[2 * i] << 4) | nibbles[2 * i + 1];
     }
     B256::from(key)
+}
+
+/// The paths of the extension children that inserting `targets` splits off. Each target is a
+/// hashed key's path with its parent-state proof (root first); a proof that ends at an extension
+/// the path leaves is an absent key whose insert splits that extension. Present keys and other
+/// absent keys (ending at an empty branch slot or another leaf) give nothing.
+fn split_extensions(targets: &[(Nibbles, &[Bytes])]) -> Vec<Nibbles> {
+    let mut out = Vec::new();
+    for (target, proof) in targets {
+        let mut depth = 0;
+        for rlp in *proof {
+            let Ok(node) = TrieNode::decode(&mut &rlp[..]) else { break };
+            match node {
+                TrieNode::Branch(_) if depth < target.len() => depth += 1,
+                TrieNode::Extension(extension) if target.slice(depth..).starts_with(&extension.key) => {
+                    depth += extension.key.len();
+                }
+                TrieNode::Extension(extension) => {
+                    let mut child = target.slice(..depth).to_vec();
+                    child.extend(extension.key.to_vec());
+                    out.push(Nibbles::from_nibbles(child));
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+    out
 }
 
 /// The paths of the children that deleting `targets` may collapse a branch into. Each target is
@@ -606,6 +662,49 @@ mod tests {
         assert!(error.contains("incomplete"), "{error}");
     }
 
+    /// A new slot whose hashed key leaves the storage root's extension splits it: the witness
+    /// carries the extension's child node, as base-reth reveals it, and still verifies.
+    #[test]
+    fn built_witness_reveals_the_child_of_an_extension_an_insert_splits() {
+        use alloy_primitives::keccak256;
+        let nibbles = |slot: u64| {
+            let hash = keccak256(B256::from(U256::from(slot)));
+            (hash[0] >> 4, hash[0] & 0xf)
+        };
+        // Two stored slots sharing two nibbles (the root is an extension of them) and a new slot
+        // sharing only the first.
+        let a = 1u64;
+        let b = (2..).find(|slot| nibbles(*slot) == nibbles(a)).unwrap();
+        let c = (2..).find(|slot| nibbles(*slot).0 == nibbles(a).0 && nibbles(*slot).1 != nibbles(a).1).unwrap();
+        let writer = "0x00000000000000000000000000000000000000d0";
+        let code = format!("0x60017f{}55", alloy_primitives::hex::encode(B256::from(U256::from(c))));
+        let node = node_with(
+            0,
+            json!({ "extraData": "0x0100000032000000060000000000000000", "alloc": {
+                writer: { "balance": "0x0", "code": code, "storage": {
+                    B256::from(U256::from(a)).to_string(): "0x01",
+                    B256::from(U256::from(b)).to_string(): "0x01"
+                } }
+            } }),
+        );
+        let transactions = [call(writer.parse().unwrap(), 1)];
+        let (block, reads) = block_with_reads(&node, &transactions);
+        let witness = {
+            let chain = node.chain.read().unwrap();
+            build_witness(&chain, &block, &reads).unwrap()
+        };
+        // The branch under the root extension: the node whose proof path is the shared prefix.
+        let chain = node.chain.read().unwrap();
+        let parent = chain.block(&block.header.parent_hash).unwrap();
+        let state = chain.state_after(&parent).unwrap();
+        let stored = state.proof(writer.parse().unwrap(), &[U256::from(a)]).unwrap();
+        let branch = &stored.storage[0].proof[1];
+        drop(state);
+        drop(chain);
+        assert!(witness.state.contains(branch), "the split extension's child is revealed");
+        verify(&node, &block, witness, &transactions).expect("the witness verifies");
+    }
+
     /// `debug_executionWitness` serves the witness an import recorded: it validates the block
     /// statelessly and names the accounts and slots read, as base-reth's key preimages. Blocks
     /// it does not hold, unknown blocks and the canonical mode fail with base-reth's codes.
@@ -665,15 +764,13 @@ mod tests {
         verify(&node, &block, witness.clone(), &transactions).expect("the served witness verifies");
 
         // A block the cache does not hold (here, read back without its changes, as from disk) is
-        // executed again on its parent's state, without proofs history. The replay takes the
-        // roots from the header, so it does not read the message passer for its storage root as
-        // import does: its nodes are the import's less that leaf, and it verifies all the same.
+        // executed again on its parent's state, without proofs history: the same witness.
         let mut from_disk = (*block).clone();
         from_disk.changes = None;
         let rebuilt = node.historical_witness(&from_disk).unwrap();
         verify(&node, &block, rebuilt.clone(), &transactions).expect("the rebuilt witness verifies");
         let set = |list: &[Bytes]| list.iter().cloned().collect::<std::collections::BTreeSet<_>>();
-        assert!(set(&rebuilt.state).is_subset(&set(&witness.state)));
+        assert_eq!(set(&rebuilt.state), set(&witness.state));
         assert_eq!((set(&rebuilt.codes), set(&rebuilt.keys), &rebuilt.headers), (set(&witness.codes), set(&witness.keys), &witness.headers));
 
         let unknown = node.rpc("debug_executionWitness", &json!(["0x9"])).unwrap_err();
