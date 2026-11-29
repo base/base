@@ -1253,6 +1253,8 @@ impl Chain {
         let mut canon: Vec<Arc<StoredBlock>> =
             self.canon.iter().filter(|block| block.number() > tip && block.number() <= fork_number).cloned().collect();
         if tip > fork_number {
+            // Before the datadir unwind, so a crash in between leaves the history ahead or empty.
+            Self::clear_proofs_above(&mut self.proofs, fork_number);
             self.db
                 .unwind_in(&mut w, fork_number)
                 .map_err(|error| format!("unwinding from block {tip} to {fork_number}: {error}"))?;
@@ -1260,8 +1262,8 @@ impl Chain {
             w.commit().map_err(|error| error.to_string())?;
             self.disk = (fork_number, fork_block.hash);
             // After the datadir: a crash in between leaves the history ahead, which startup unwinds.
-            if let Some(proofs) = &self.proofs {
-                proofs.unwind(self.disk)?;
+            if let Some(Err(error)) = self.proofs.as_ref().map(|proofs| proofs.unwind(self.disk)) {
+                Self::proofs_off(&mut self.proofs, &error);
             }
         } else {
             drop(w);

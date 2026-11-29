@@ -129,11 +129,8 @@ impl ProofsStore {
     /// Opens (creating if needed) the store at `dir` with base-reth's options.
     pub fn open(dir: &Path) -> Result<Self, String> {
         if dir.join("mdbx.dat").exists() {
-            return Err(format!(
-                "{} holds base-reth's MDBX proofs history (--proofs-history.db=mdbx); tiger reads only the \
-                 RocksDB backend (--proofs-history.db=rocksdb), which Base's proofs snapshots use",
-                dir.display()
-            ));
+            let dir = dir.display();
+            return Err(format!("{dir} holds base-reth's MDBX proofs history (--proofs-history.db=mdbx); tiger reads only the RocksDB backend (--proofs-history.db=rocksdb), which Base's proofs snapshots use"));
         }
         Fault::init();
         let cache = Cache::new_lru_cache(BLOCK_CACHE);
@@ -147,8 +144,6 @@ impl ProofsStore {
         options.set_max_open_files(-1);
         options.set_max_total_wal_size(6 * 3 * WRITE_BUFFER as u64);
         options.set_use_direct_io_for_flush_and_compaction(true);
-        options.set_wal_ttl_seconds(0);
-        options.set_wal_size_limit_mb(0);
         let names = History::ALL.map(History::name).into_iter().chain([PROOF_WINDOW, BLOCK_CHANGE_SET]);
         let descriptors = names.map(|name| {
             let history = History::ALL.into_iter().find(|table| table.name() == name);
@@ -158,9 +153,6 @@ impl ProofsStore {
                 cf.set_prefix_extractor(SliceTransform::create_fixed_prefix(table.key_len()));
             }
             cf.set_level_compaction_dynamic_level_bytes(true);
-            cf.set_level_zero_file_num_compaction_trigger(4);
-            cf.set_level_zero_slowdown_writes_trigger(20);
-            cf.set_level_zero_stop_writes_trigger(36);
             cf.set_max_write_buffer_number(3);
             cf.set_target_file_size_base(256 << 20);
             cf.set_write_buffer_size(WRITE_BUFFER);
@@ -259,9 +251,19 @@ impl ProofsStore {
         }
         batch.put_cf(self.cf(PROOF_WINDOW), [LATEST], window_value(to));
         // After the write, so a prune that read the count before it sees the change.
-        let written = self.write(batch);
-        self.unwinds.fetch_add(1, Ordering::SeqCst);
-        written
+        self.write(batch).map(|()| _ = self.unwinds.fetch_add(1, Ordering::SeqCst))
+    }
+
+    /// Empties the store in one write, so it is either whole or uninitialized: what a reorg below
+    /// the earliest block leaves, since it cannot be unwound there. Opening initializes it again.
+    pub fn clear(&self) -> Result<(), String> {
+        let _writer = self.writer.lock().expect("proofs writer");
+        let mut batch = WriteBatch::default();
+        for name in History::ALL.map(History::name).into_iter().chain([PROOF_WINDOW, BLOCK_CHANGE_SET]) {
+            // Past every key: the longest is 73 bytes.
+            batch.delete_range_cf(self.cf(name), &[][..], &[0xff; 128][..]);
+        }
+        self.write(batch)
     }
 
     /// Moves the earliest block up to `target`, at most `max_blocks` at a time, as base-reth's
@@ -327,11 +329,8 @@ impl ProofsStore {
         let window = self.cf(PROOF_WINDOW);
         match self.db.get_cf(window, [ANCHOR]).map_err(|error| error.to_string())? {
             Some(anchor) if anchor[..] != window_value(tip)[..] => {
-                return Err(format!(
-                    "the proofs history's unfinished initialization started at another block than the datadir tip \
-                     {tip:?}; delete {} to start over",
-                    self.db.path().display()
-                ));
+                let dir = self.db.path().display();
+                return Err(format!("the proofs history's unfinished initialization started at another block than the datadir tip {tip:?}; delete {dir} to start over"));
             }
             Some(_) => {}
             None => {

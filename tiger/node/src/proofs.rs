@@ -48,10 +48,11 @@ impl Chain {
         }
         let store = ProofsStore::open(dir)?;
         let tip = self.db.tip().map_err(|error| error.to_string())?.ok_or("empty datadir")?;
-        let hash = |number: u64| -> Result<B256, String> {
-            let header = self.db.datadir.header(number).map_err(|error| error.to_string())?;
-            Ok(header.ok_or_else(|| format!("the datadir has no header {number}"))?.1)
-        };
+        let hash = |number| Self::datadir_hash(&self.db.datadir, number);
+        if store.window()?.is_some_and(|window| window.earliest.0 > tip) {
+            eprintln!("tiger: the proofs history starts above the datadir tip {tip} (a reorg below it); clearing it");
+            store.clear()?;
+        }
         match store.window()? {
             None => {
                 eprintln!("tiger: initializing the proofs history at {} from the state at block {tip}", dir.display());
@@ -64,12 +65,8 @@ impl Chain {
                     return Err(format!("the proofs history ends at block {:?}, which the datadir does not hold", window.latest));
                 }
                 if tip - window.latest.0 > MAX_DATADIR_UNWIND {
-                    return Err(format!(
-                        "the proofs history ends at block {}, {} blocks behind the datadir; delete {} to initialize it again",
-                        window.latest.0,
-                        tip - window.latest.0,
-                        dir.display()
-                    ));
+                    let behind = tip - window.latest.0;
+                    return Err(format!("the proofs history ends at block {}, {behind} blocks behind the datadir; delete {} to initialize it again", window.latest.0, dir.display()));
                 }
                 eprintln!("tiger: unwinding the datadir from block {tip} to the proofs history's tip {}", window.latest.0);
                 self.db.unwind_to(window.latest.0).map_err(|error| error.to_string())?;
@@ -81,6 +78,29 @@ impl Chain {
         self.proofs = Some(Arc::new(store));
         Ok(true)
     }
+
+    /// Clears the proofs history and turns it off for the process when a reorg to `fork` reaches
+    /// below its earliest block, which it cannot unwind to. A reorg never fails on the history:
+    /// the next start initializes it again from the datadir, as a first `--proofs-history` start.
+    pub fn clear_proofs_above(proofs: &mut Option<Arc<ProofsStore>>, fork: u64) {
+        let Some(store) = proofs else { return };
+        if !store.window().is_ok_and(|window| window.is_some_and(|window| window.earliest.0 <= fork)) {
+            let result = store.clear();
+            Self::proofs_off(proofs, &format!("a reorg to block {fork} below its earliest block; cleared: {result:?}"));
+        }
+    }
+
+    /// Turns the proofs history off for the process, logging `why`.
+    pub fn proofs_off(proofs: &mut Option<Arc<ProofsStore>>, why: &str) {
+        eprintln!("tiger: proofs history off until restart: {why}");
+        *proofs = None;
+    }
+
+    /// The hash of the datadir's block `number`.
+    pub fn datadir_hash(datadir: &base_tiger_store::Datadir, number: u64) -> Result<B256, String> {
+        let header = datadir.header(number).map_err(|error| error.to_string())?;
+        Ok(header.ok_or_else(|| format!("the datadir has no header {number}"))?.1)
+    }
 }
 
 impl Node {
@@ -88,10 +108,7 @@ impl Node {
     pub fn start_proofs_pruner(self: &Arc<Self>, blocks: u64) -> Result<(), String> {
         let Some(store) = self.chain.read().expect("chain lock").proofs.clone() else { return Ok(()) };
         let db = Arc::clone(&self.chain.read().expect("chain lock").db);
-        let hash = move |number: u64| -> Result<B256, String> {
-            let header = db.datadir.header(number).map_err(|error| error.to_string())?;
-            Ok(header.ok_or_else(|| format!("the datadir has no header {number}"))?.1)
-        };
+        let hash = move |number| Chain::datadir_hash(&db.datadir, number);
         std::thread::Builder::new()
             .name("proofs-prune".into())
             .spawn(move || {
@@ -102,13 +119,11 @@ impl Node {
                         Ok(store.prune(target, PRUNE_STEP_BLOCKS, &hash)? < target)
                     });
                     match step {
-                        Ok(true) => {}
-                        Ok(false) => std::thread::sleep(PRUNE_INTERVAL),
-                        Err(error) => {
-                            eprintln!("tiger: pruning the proofs history: {error}");
-                            std::thread::sleep(PRUNE_INTERVAL);
-                        }
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(error) => eprintln!("tiger: pruning the proofs history: {error}"),
                     }
+                    std::thread::sleep(PRUNE_INTERVAL);
                 }
             })
             .map_err(|error| error.to_string())?;
@@ -157,12 +172,9 @@ impl Node {
             (in_history, witness_headers(&chain, &parent, &reads))
         };
         let built = match (&history, in_history) {
-            (Some(history), Some(true)) if parent_number <= history.window.latest.0 => build_witness_with(
-                &replayed,
-                &reads,
-                &HistoryProofs { history, block: parent_number, state: &state },
-                headers,
-            ),
+            (Some(history), Some(true)) if parent_number <= history.window.latest.0 => {
+                build_witness_with(&replayed, &reads, &HistoryProofs { history, block: parent_number, state: &state }, headers)
+            }
             (Some(history), _) if parent_number <= history.window.latest.0 => return Err(no_state(parent_number)),
             _ => build_witness_with(&replayed, &reads, &state, headers),
         };
@@ -279,6 +291,24 @@ const EXTRA_DATA: &str = "0x0100000032000000060000000000000000";
         while node.persist_once().unwrap() {}
     }
 
+    /// Inserts a sibling of canonical block `number` and returns its hash.
+    fn sibling(node: &Node, number: u64) -> B256 {
+        let mut chain = node.chain.write().unwrap();
+        let parent = chain.canonical_block(number - 1).unwrap();
+        let mut header = chain.canonical_block(number).unwrap().header.clone();
+        header.timestamp += 1;
+        let state = chain.state_after(&parent).unwrap();
+        let txs = [call("0x0000000000000000000000000000000000000099", 99, 5)];
+        let built = BlockExecution { chain: &node.spec }
+            .build(&BlockExecution::env(&header), header.extra_data.clone(), Some(0), &txs, false, &state)
+            .unwrap();
+        drop(state);
+        let executed = built.executed.unwrap();
+        let hash = executed.header.hash_slow();
+        chain.insert(hash, &executed, None).unwrap();
+        hash
+    }
+
     /// Every proof the history gives at every block it holds equals the node's own proof at that
     /// block (its state reverted from the change sets), for accounts created, paid, deleted and
     /// absent, and for slots set, cleared and never set.
@@ -335,22 +365,7 @@ const EXTRA_DATA: &str = "0x0100000032000000060000000000000000";
         assert_history_matches(&node);
 
         // A sibling of block 5 becomes canonical: the datadir and then the history unwind to 4.
-        let sibling = {
-            let mut chain = node.chain.write().unwrap();
-            let parent = chain.canonical_block(4).unwrap();
-            let mut header = chain.canonical_block(5).unwrap().header.clone();
-            header.timestamp += 1;
-            let state = chain.state_after(&parent).unwrap();
-            let txs = [call("0x0000000000000000000000000000000000000099", 99, 5)];
-            let built = BlockExecution { chain: &node.spec }
-                .build(&BlockExecution::env(&header), header.extra_data.clone(), Some(0), &txs, false, &state)
-                .unwrap();
-            drop(state);
-            let executed = built.executed.unwrap();
-            let hash = executed.header.hash_slow();
-            chain.insert(hash, &executed, None).unwrap();
-            hash
-        };
+        let sibling = sibling(&node, 5);
         node.chain.write().unwrap().set_canonical(sibling).unwrap();
         assert_eq!(node.chain.read().unwrap().proofs.as_ref().unwrap().window().unwrap().unwrap().latest.0, 4);
         advance(&node, &[call(CLEARER, 200, 3)]);
@@ -377,6 +392,39 @@ const EXTRA_DATA: &str = "0x0100000032000000060000000000000000";
         assert_eq!(store.prune(5, 2, racing).unwrap(), window.earliest.0);
         let after = store.window().unwrap().unwrap();
         assert_eq!((after.earliest, after.latest.0), (window.earliest, window.latest.0 - 1));
+    }
+
+    /// A reorg below the history's earliest block, which it cannot unwind to, succeeds: the history
+    /// is cleared and off until the next start, which initializes it again (chaos T15).
+    #[test]
+    fn reorg_below_the_history_clears_it() {
+        let node = node_with(0, genesis());
+        let dir = node.chain.read().unwrap().db.datadir.path.join("proofs");
+        assert!(node.chain.write().unwrap().open_proofs(&dir).unwrap());
+        for n in 1..=6u64 {
+            advance(&node, &[call(WRITER, n, 0)]);
+        }
+        persist(&node);
+        let store = node.chain.read().unwrap().proofs.clone().unwrap();
+        let db = std::sync::Arc::clone(&node.chain.read().unwrap().db);
+        assert_eq!(store.prune(4, 64, |n| Ok(db.datadir.header(n).unwrap().unwrap().1)).unwrap(), 4);
+
+        let sibling = sibling(&node, 3);
+        node.chain.write().unwrap().set_canonical(sibling).unwrap();
+        let chain = node.chain.read().unwrap();
+        assert!(chain.proofs.is_none(), "off until restart");
+        assert_eq!(store.window().unwrap(), None, "cleared");
+        assert_eq!((chain.head().hash, db.tip().unwrap()), (sibling, Some(2)));
+        drop((chain, store, db));
+        advance(&node, &[call(CLEARER, 7, 0)]);
+        persist(&node);
+
+        let node = reopen(node, &dir);
+        let window = node.chain.read().unwrap().proofs.as_ref().unwrap().window().unwrap().unwrap();
+        assert_eq!((window.earliest.0, window.latest.0), (4, 4), "initialized again at the tip");
+        advance(&node, &[call(WRITER, 8, 0)]);
+        persist(&node);
+        assert_history_matches(&node);
     }
 
     /// The witness of a stored block, built from the history at its parent, validates the block
