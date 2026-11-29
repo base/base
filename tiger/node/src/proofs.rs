@@ -365,6 +365,18 @@ const EXTRA_DATA: &str = "0x0100000032000000060000000000000000";
         assert_eq!(store.prune(3, 2, hash).unwrap(), 2);
         assert_eq!(store.prune(3, 64, hash).unwrap(), 3);
         assert_history_matches(&node);
+
+        // A prune scans without the writer lock (its `hash` runs then, and an unwind there does not
+        // deadlock), and commits nothing when an unwind ran meanwhile.
+        let window = store.window().unwrap().unwrap();
+        let racing = |n: u64| {
+            let parent = window.latest.0 - 1;
+            store.unwind((parent, db.datadir.header(parent).unwrap().unwrap().1)).unwrap();
+            Ok(db.datadir.header(n).unwrap().unwrap().1)
+        };
+        assert_eq!(store.prune(5, 2, racing).unwrap(), window.earliest.0);
+        let after = store.window().unwrap().unwrap();
+        assert_eq!((after.earliest, after.latest.0), (window.earliest, window.latest.0 - 1));
     }
 
     /// The witness of a stored block, built from the history at its parent, validates the block

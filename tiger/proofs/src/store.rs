@@ -21,7 +21,7 @@
 //! As in base-reth, a storage wipe writes nothing: on Base no wipe since Cancun can remove a
 //! stored slot.
 
-use std::{collections::HashMap, path::Path, sync::Mutex};
+use std::{collections::HashMap, path::Path, sync::{Mutex, atomic::{AtomicU64, Ordering}}};
 
 use alloy_primitives::{B256, hex};
 use base_tiger_store::{Db, Fault, Ro, StorageEntry, Table, TrieCodec, Txn};
@@ -115,6 +115,8 @@ pub struct ProofsStore {
     pub db: DB,
     /// Serializes appends, unwinds and prunes; readers use snapshots.
     writer: Mutex<()>,
+    /// Unwinds so far: a prune scanned outside `writer` commits only if none ran meanwhile.
+    unwinds: AtomicU64,
 }
 
 impl std::fmt::Debug for ProofsStore {
@@ -168,7 +170,7 @@ impl ProofsStore {
             ColumnFamilyDescriptor::new(name, cf)
         });
         let db = DB::open_cf_descriptors(&options, dir, descriptors).map_err(|error| format!("opening {}: {error}", dir.display()))?;
-        Ok(Self { db, writer: Mutex::new(()) })
+        Ok(Self { db, writer: Mutex::new(()), unwinds: AtomicU64::new(0) })
     }
 
     /// A column family.
@@ -256,7 +258,10 @@ impl ProofsStore {
             batch.delete_cf(self.cf(BLOCK_CHANGE_SET), block.to_be_bytes());
         }
         batch.put_cf(self.cf(PROOF_WINDOW), [LATEST], window_value(to));
-        self.write(batch)
+        // After the write, so a prune that read the count before it sees the change.
+        let written = self.write(batch);
+        self.unwinds.fetch_add(1, Ordering::SeqCst);
+        written
     }
 
     /// Moves the earliest block up to `target`, at most `max_blocks` at a time, as base-reth's
@@ -264,41 +269,51 @@ impl ProofsStore {
     /// older than its newest one up to the new earliest block goes, and that one too when it
     /// deletes. `hash` names a block's hash. Returns the earliest block after the step.
     pub fn prune(&self, target: u64, max_blocks: u64, hash: impl Fn(u64) -> Result<B256, String>) -> Result<u64, String> {
-        let _writer = self.writer.lock().expect("proofs writer");
+        // The scan runs without `writer`, so appends go on meanwhile: they only add versions above
+        // the latest block, and the scan reads versions up to `target`, below it. An unwind
+        // meanwhile can remove those, so the step then commits nothing and the next one rescans.
+        let unwinds = self.unwinds.load(Ordering::SeqCst);
         let window = self.window()?.ok_or("the proofs history is not initialized")?;
         let earliest = window.earliest.0;
         let target = target.min(window.latest.0).min(earliest.saturating_add(max_blocks));
         if target <= earliest {
             return Ok(earliest);
         }
-        let mut survivors: HashMap<(History, Vec<u8>), u64> = HashMap::new();
+        let mut survivors: [HashMap<Vec<u8>, u64>; 4] = Default::default();
         for (block, keys) in self.change_sets(earliest + 1, target)? {
-            for (table, keys) in History::ALL.into_iter().zip(keys) {
+            for (survivors, keys) in survivors.iter_mut().zip(keys) {
                 for key in keys {
-                    survivors.insert((table, key), block);
+                    survivors.insert(key, block);
                 }
             }
         }
         let mut batch = WriteBatch::default();
-        for ((table, key), survivor) in survivors {
+        for (table, survivors) in History::ALL.into_iter().zip(survivors) {
             let cf = self.cf(table.name());
             let mut iter = self.db.raw_iterator_cf_opt(cf, total_order());
-            // Under the reversed suffix this starts at the survivor and steps to older versions.
-            iter.seek(row_key(&key, survivor));
-            while let (Some(raw), Some(value)) = (iter.key(), iter.value()) {
-                if raw.len() != table.key_len() + 8 || !raw.starts_with(&key) {
-                    break;
+            for (key, survivor) in survivors {
+                // Under the reversed suffix this starts at the survivor and steps to older versions.
+                iter.seek(row_key(&key, survivor));
+                while let (Some(raw), Some(value)) = (iter.key(), iter.value()) {
+                    if raw.len() != table.key_len() + 8 || !raw.starts_with(&key) {
+                        break;
+                    }
+                    if row_block(raw) < survivor || value.len() == 8 {
+                        batch.delete_cf(cf, raw);
+                    }
+                    iter.next();
                 }
-                if row_block(raw) < survivor || value.len() == 8 {
-                    batch.delete_cf(cf, raw);
-                }
-                iter.next();
+                iter.status().map_err(|error| error.to_string())?;
             }
-            iter.status().map_err(|error| error.to_string())?;
         }
         let changes = self.cf(BLOCK_CHANGE_SET);
         batch.delete_range_cf(changes, (earliest + 1).to_be_bytes(), (target + 1).to_be_bytes());
         batch.put_cf(self.cf(PROOF_WINDOW), [EARLIEST], window_value((target, hash(target)?)));
+        let _writer = self.writer.lock().expect("proofs writer");
+        let now = self.window()?.ok_or("the proofs history is not initialized")?;
+        if self.unwinds.load(Ordering::SeqCst) != unwinds || now.earliest != window.earliest {
+            return Ok(now.earliest.0);
+        }
         self.write(batch)?;
         Ok(target)
     }
