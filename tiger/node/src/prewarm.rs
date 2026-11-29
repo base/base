@@ -59,6 +59,10 @@ pub struct Prewarm {
     tiger_upstream: bool,
     /// The highest block number queued so far: about the upstream's head.
     highest: std::sync::atomic::AtomicU64,
+    /// The least depth below [`Self::highest`] at which the upstream refused proofs
+    /// (`--rpc.eth-proof-window`, 0 by default on base-reth and tiger), `u64::MAX` before any:
+    /// blocks that deep import from their witnesses.
+    refused_depth: std::sync::atomic::AtomicU64,
 }
 
 /// Blocks below the highest known one whose witness a tiger upstream still holds built: under its
@@ -78,7 +82,7 @@ impl Node {
         if tiger_upstream {
             eprintln!("tiger: the upstream is tiger: blocks near its head import from its witnesses");
         }
-        let prewarm = Prewarm { tiger_upstream, ..Prewarm::default() };
+        let prewarm = Prewarm { tiger_upstream, refused_depth: u64::MAX.into(), ..Prewarm::default() };
         assert!(self.prewarm.set(prewarm).is_ok(), "prewarm starts once");
         for _ in 0..PREWARM_WORKERS {
             let node = Arc::clone(self);
@@ -103,14 +107,31 @@ impl Node {
         prewarm.queued.notify_one();
     }
 
-    /// Whether block `number` imports from a tiger upstream's witness rather than from proofs
-    /// of the keys its trace names: the upstream builds the witnesses of its latest blocks as it
-    /// imports them, so one call serves the block where proofs cost it two traces (each executing
-    /// the block again) and a batch of proofs.
+    /// Whether block `number` imports from the upstream's witness rather than from proofs of the
+    /// keys its trace names: always once the upstream refused proofs, and near a tiger upstream's
+    /// head, which builds the witnesses of its latest blocks as it imports them, so one call
+    /// serves the block where proofs cost it two traces (each executing the block again) and a
+    /// batch of proofs.
     pub fn upstream_witness(&self, number: u64) -> bool {
         self.prewarm.get().is_some_and(|prewarm| {
-            prewarm.tiger_upstream && prewarm.highest.load(Ordering::Relaxed).saturating_sub(number) < UPSTREAM_WITNESS_WINDOW
+            // Block `number`'s proofs are taken at its parent, one deeper.
+            let depth = prewarm.highest.load(Ordering::Relaxed).saturating_sub(number) + 1;
+            depth >= prewarm.refused_depth.load(Ordering::Relaxed)
+                || (prewarm.tiger_upstream && depth <= UPSTREAM_WITNESS_WINDOW)
         })
+    }
+
+    /// Notes `error` from proofs at block `number`: when the upstream refused them for its proof
+    /// window, blocks as deep import from witnesses instead of spending traces and refused proofs.
+    pub fn proofs_refused(&self, number: u64, error: &str) {
+        let Some(prewarm) = self.prewarm.get() else { return };
+        if !error.contains("exceeds maximum proof window") {
+            return;
+        }
+        let depth = prewarm.highest.load(Ordering::Relaxed).saturating_sub(number);
+        if depth < prewarm.refused_depth.fetch_min(depth, Ordering::Relaxed) {
+            eprintln!("tiger: the upstream refuses proofs {depth} blocks below its head (its proof window): blocks as deep import from witnesses");
+        }
     }
 
     /// The lowest queued block above the head and within [`PREWARM_AHEAD`] of it, waiting for
@@ -171,12 +192,12 @@ impl Node {
                         let _ = state.storage(address, slot);
                     }
                 }
-                (state.take_misses(), head.hash)
+                (state.take_misses(), (head.hash, head.number()))
             };
             if misses.is_empty() {
                 break;
             }
-            let Ok(proofs) = self.fetch_proofs(tip, &misses) else { return };
+            let Ok(proofs) = self.fetch_proofs(tip.0, tip.1, &misses) else { return };
             let chain = self.chain.read().expect("chain lock");
             if Self::absorb(&chain, &proofs).is_err() {
                 return;

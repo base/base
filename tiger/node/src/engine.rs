@@ -668,7 +668,8 @@ impl Node {
     /// Fetches proofs of `misses` at the stored tip from the upstream and stores what links to
     /// the tip's state root.
     fn absorb_proofs(&self, chain: &crate::Chain, misses: &crate::Misses) -> Result<(), String> {
-        Self::absorb(chain, &self.fetch_proofs(chain.head().hash, misses)?)
+        let head = chain.head();
+        Self::absorb(chain, &self.fetch_proofs(head.hash, head.number(), misses)?)
     }
 
     /// Stores what `proofs` reveal of the stored tip's state: their nodes that link by hash to
@@ -682,9 +683,9 @@ impl Node {
         w.commit().map_err(|error| error.to_string())
     }
 
-    /// The upstream's proofs of `misses` at block `block`, with the missed code (only code
-    /// whose hash was missed; code no read account holds is skipped).
-    pub fn fetch_proofs(&self, block: B256, misses: &crate::Misses) -> Result<Proofs, String> {
+    /// The upstream's proofs of `misses` at block `block` (number `number`), with the missed code
+    /// (only code whose hash was missed; code no read account holds is skipped).
+    pub fn fetch_proofs(&self, block: B256, number: u64, misses: &crate::Misses) -> Result<Proofs, String> {
         let upstream = self.upstream.as_ref().expect("a stateless node has an upstream");
         let mut keys: BTreeMap<alloy_primitives::Address, Vec<U256>> =
             misses.accounts.iter().map(|address| (*address, Vec::new())).collect();
@@ -697,7 +698,7 @@ impl Node {
             owners.push(*owner);
         }
         let keys: Vec<_> = keys.into_iter().collect();
-        let (nodes, codes) = upstream.proofs(block, &keys, &owners)?;
+        let (nodes, codes) = upstream.proofs(block, &keys, &owners).inspect_err(|error| self.proofs_refused(number, error))?;
         let codes = codes
             .into_iter()
             .filter(|code| misses.codes.contains_key(&alloy_primitives::keccak256(code)))
