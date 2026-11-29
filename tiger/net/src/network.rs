@@ -156,6 +156,9 @@ struct Table {
     reputation: HashMap<PeerId, Reputation>,
     candidates: VecDeque<NodeRecord>,
     last_dial: HashMap<PeerId, Instant>,
+    /// Trusted peers (`--trusted-peers` and `admin_addTrustedPeer`), with the address to dial
+    /// them at when known: never limited or banned, always redialed.
+    trusted: HashMap<PeerId, Option<NodeRecord>>,
 }
 
 impl Table {
@@ -211,6 +214,8 @@ pub struct PeerInfo {
     pub head_number: u64,
     /// Whether the peer dialed us.
     pub inbound: bool,
+    /// Whether the session started as a trusted one.
+    pub trusted: bool,
 }
 
 impl Network {
@@ -251,6 +256,7 @@ impl Network {
         };
         let mut table = Table::default();
         table.candidates.extend(config.bootnodes.iter().copied());
+        table.trusted.extend(config.trusted_peers.iter().map(|record| (record.id, Some(*record))));
         let inner = Arc::new(Inner {
             config,
             session,
@@ -275,6 +281,54 @@ impl Network {
         Ok(Self { inner })
     }
 
+    /// The configuration the network started with.
+    pub fn config(&self) -> &NetworkConfig {
+        &self.inner.config
+    }
+
+    /// Makes `record` the next dial candidate (`admin_addPeer`).
+    pub fn add_peer(&self, record: NodeRecord) {
+        let mut table = self.inner.table.lock().unwrap();
+        table.candidates.retain(|candidate| candidate.id != record.id);
+        table.candidates.push_front(record);
+        table.last_dial.remove(&record.id);
+        while table.candidates.len() > MAX_REMEMBERED {
+            table.candidates.pop_back();
+        }
+    }
+
+    /// Forgets peer `id` as a dial candidate and disconnects it, unless it is trusted, as reth's
+    /// `remove_peer` (`admin_removePeer`).
+    pub fn remove_peer(&self, id: &PeerId) {
+        let mut table = self.inner.table.lock().unwrap();
+        if table.trusted.contains_key(id) {
+            return;
+        }
+        table.candidates.retain(|candidate| candidate.id != *id);
+        if let Some(peer) = table.peers.get(id) {
+            peer.close(DisconnectReason::Requested);
+        }
+    }
+
+    /// Trusts peer `id`, dialing it at `record` when given (`admin_addTrustedPeer`). A session
+    /// already open keeps the kind it started with.
+    pub fn add_trusted_peer(&self, id: PeerId, record: Option<NodeRecord>) {
+        let mut table = self.inner.table.lock().unwrap();
+        let known = table.trusted.entry(id).or_default();
+        *known = record.or(*known);
+    }
+
+    /// Stops trusting peer `id`, which stays a plain dial candidate when its address is known, as
+    /// reth's `remove_peer_from_trusted_set` (`admin_removeTrustedPeer`).
+    pub fn remove_trusted_peer(&self, id: &PeerId) {
+        let mut table = self.inner.table.lock().unwrap();
+        if let Some(Some(record)) = table.trusted.remove(id)
+            && !table.candidates.contains(&record)
+        {
+            table.candidates.push_back(record);
+        }
+    }
+
     /// This node's id.
     pub fn local_id(&self) -> PeerId {
         peer_id_of_secret(&self.inner.config.secret_key)
@@ -293,6 +347,7 @@ impl Network {
                 eth_version: p.eth_version(),
                 head_number: p.head().0,
                 inbound: p.inbound,
+                trusted: p.trusted,
             })
             .collect()
     }
@@ -328,7 +383,7 @@ impl Network {
     /// Lowers a peer's reputation; disconnects and bans it once it falls below the threshold.
     pub fn report(&self, id: &PeerId, penalty: Penalty) {
         let mut table = self.inner.table.lock().unwrap();
-        let trusted = self.inner.config.trusted_peers.iter().any(|t| t.id == *id);
+        let trusted = table.trusted.contains_key(id);
         let reputation = table.reputation.entry(*id).or_default();
         reputation.score += match penalty {
             Penalty::Timeout => -25,
@@ -396,9 +451,10 @@ fn listen(inner: Arc<Inner>, listener: TcpListener) {
 
 fn start_session(inner: &Arc<Inner>, conn: RlpxConnection, inbound: bool) {
     let remote = conn.remote_id;
-    let trusted = inner.config.trusted_peers.iter().any(|t| t.id == remote);
+    let trusted;
     {
         let table = inner.table.lock().unwrap();
+        trusted = table.trusted.contains_key(&remote);
         let (inbound_count, outbound_count) = table.counts();
         let full = if inbound {
             inbound_count >= inner.config.max_inbound
@@ -478,7 +534,8 @@ fn maintain(inner: Arc<Inner>) {
             let mut table = inner.table.lock().unwrap();
             let now = Instant::now();
             let local = peer_id_of_secret(&inner.config.secret_key);
-            for trusted in &inner.config.trusted_peers {
+            let trusted: Vec<NodeRecord> = table.trusted.values().flatten().copied().collect();
+            for trusted in &trusted {
                 let recent = table
                     .last_dial
                     .get(&trusted.id)
