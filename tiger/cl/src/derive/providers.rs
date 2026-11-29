@@ -251,6 +251,8 @@ impl ChainProvider for L1ChainProvider {
 pub struct BeaconBlobProvider {
     l1: L1Client,
     prefetch: Option<Arc<Prefetcher>>,
+    /// The hash of the L1 head the watcher last reported.
+    l1_head_hash: Arc<Mutex<B256>>,
     genesis_time: u64,
     seconds_per_slot: u64,
     stats: Arc<Stats>,
@@ -260,11 +262,12 @@ impl BeaconBlobProvider {
     pub(crate) const fn new(
         l1: L1Client,
         prefetch: Option<Arc<Prefetcher>>,
+        l1_head_hash: Arc<Mutex<B256>>,
         genesis_time: u64,
         seconds_per_slot: u64,
         stats: Arc<Stats>,
     ) -> Self {
-        Self { l1, prefetch, genesis_time, seconds_per_slot, stats }
+        Self { l1, prefetch, l1_head_hash, genesis_time, seconds_per_slot, stats }
     }
 
     /// The beacon slot of an L1 block with timestamp `timestamp`.
@@ -295,16 +298,18 @@ impl BlobProvider for BeaconBlobProvider {
             let blobs: Option<Vec<Box<Blob>>> =
                 blob_hashes.iter().map(|hash| block.blobs.get(hash).cloned()).collect();
             // The beacon serves a slot's canonical blobs only, so blobs read ahead for a block
-            // past finalized are served only while that block is still canonical. A block reorged
-            // out goes to the beacon, which answers for the slot's new block, as base-consensus
-            // would.
+            // past finalized are served only while that block is still canonical: it is the L1
+            // head the watcher last reported, or the L1 node still has it at its number. A block
+            // reorged out goes to the beacon, which answers for the slot's new block, as
+            // base-consensus would.
             let canonical = || {
                 let started = Instant::now();
                 let info = self.l1.block_info(BlockTag::Number(block_ref.number));
                 self.stats.l1_rpc.add(started);
                 matches!(info, Ok(Some(info)) if info.hash == block_ref.hash)
             };
-            let blobs = blobs.filter(|_| block.finalized || canonical());
+            let head = *self.l1_head_hash.lock().expect("L1 head hash") == block_ref.hash;
+            let blobs = blobs.filter(|_| block.finalized || head || canonical());
             self.stats.count_prefetch(blobs.is_some());
             if let Some(blobs) = blobs {
                 #[cfg(test)]
@@ -564,9 +569,10 @@ mod tests {
         assert!(matches!(l2, PipelineErrorKind::Reset(_)));
     }
 
-    /// Blobs read ahead for a block past finalized are served while the block is canonical; once
-    /// it is reorged out they come from the beacon, as base-consensus reads them (here the beacon
-    /// is unreachable, so that read fails).
+    /// Blobs read ahead for a block past finalized are served while the block is canonical (the
+    /// L1 node has it at its number, or it is the L1 head just reported); once it is reorged out
+    /// they come from the beacon, as base-consensus reads them (here the beacon is unreachable, so
+    /// that read fails).
     #[test]
     fn prefetched_blobs_of_a_reorged_out_block_come_from_the_beacon() {
         let blob_hash = B256::repeat_byte(7);
@@ -583,12 +589,20 @@ mod tests {
         let (canonical_info, orphan_info) = (canonical.info, orphan.info);
         let prefetch = Arc::new(Prefetcher::holding(vec![canonical, orphan]));
         let l1 = L1Client::new(&serve_l1(), "http://127.0.0.1:1").unwrap();
-        let mut blobs = BeaconBlobProvider::new(l1, Some(prefetch), 0, 12, Arc::default());
+        let head = Arc::new(Mutex::new(B256::ZERO));
+        let mut blobs = BeaconBlobProvider::new(l1, Some(prefetch), Arc::clone(&head), 0, 12, Arc::default());
 
         let served = block_on(blobs.get_and_validate_blobs(&canonical_info, &[blob_hash])).unwrap();
         assert_eq!(served, vec![Box::new(Blob::repeat_byte(1))]);
         let refetched = block_on(blobs.get_and_validate_blobs(&orphan_info, &[blob_hash]));
-        assert!(matches!(refetched, Err(BlobProviderError::Backend(_))), "the orphan's blobs did not come from the beacon");
+        assert!(
+            matches!(refetched, Err(BlobProviderError::Backend(_))),
+            "the orphan's blobs did not come from the beacon"
+        );
+        // The L1 head the watcher just reported is served without asking the L1 node.
+        *head.lock().unwrap() = orphan_info.hash;
+        let served = block_on(blobs.get_and_validate_blobs(&orphan_info, &[blob_hash])).unwrap();
+        assert_eq!(served, vec![Box::new(Blob::repeat_byte(1))]);
     }
 
     #[test]

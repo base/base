@@ -440,7 +440,7 @@ fn mainnet_driver_replay() {
     // The L1 watcher's head first: derivation starts as soon as EL sync finishes.
     let head = l1.block_info(crate::BlockTag::Number(limit + 1)).unwrap().unwrap();
     let derivation_head = l1.block_info(crate::BlockTag::Number(limit)).unwrap().unwrap();
-    driver.derivation.pipeline.set_l1_head(head.number);
+    driver.derivation.pipeline.set_l1_head(head);
     driver.bootstrap();
     driver.handle(Event::L1Head { head, derivation: derivation_head }).unwrap();
     let next = chain.block(tip + 1);
@@ -532,7 +532,7 @@ fn tip_blob_latency() {
             let prefetch = prefetching.then(|| Arc::new(Prefetcher::start(l1.clone(), schedule)));
             let head = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let mut chain = L1ChainProvider::new(l1.clone(), prefetch.clone(), true, head, 0, Arc::clone(&stats));
-            let mut blob_provider = BeaconBlobProvider::new(l1.clone(), prefetch.clone(), genesis, 12, stats);
+            let mut blob_provider = BeaconBlobProvider::new(l1.clone(), prefetch.clone(), Arc::default(), genesis, 12, stats);
             if let Some(prefetch) = &prefetch {
                 // A running node knows the finalized block already.
                 prefetch.advance(number);
@@ -803,7 +803,7 @@ fn mainnet_driver_l1_reorg() {
             server.head.store(number, std::sync::atomic::Ordering::SeqCst);
             let head = l1.block_info(crate::BlockTag::Number(number)).unwrap().unwrap();
             let derivation = l1.block_info(crate::BlockTag::Number(number - 1)).unwrap().unwrap();
-            driver.derivation.pipeline.set_l1_head(number);
+            driver.derivation.pipeline.set_l1_head(head);
             driver.handle(Event::L1Head { head, derivation }).unwrap();
         };
 
@@ -1051,7 +1051,7 @@ fn live_tip_latency() {
         }
         let apply = |driver: &mut Driver<TracedPipeline>, event: Event| {
             if let Event::L1Head { head, .. } = &event {
-                driver.derivation.pipeline.derivation.set_l1_head(head.number);
+                driver.derivation.pipeline.derivation.set_l1_head(*head);
                 super::trace("head.applied", head.number);
             }
             driver.handle(event).unwrap();

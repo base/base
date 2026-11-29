@@ -255,7 +255,7 @@ pub fn run(config: Config, engine: Arc<dyn Engine>, faults: FileFaults) -> Resul
 
 fn apply(driver: &mut Driver<Derivation>, event: Event) -> Result<(), String> {
     if let Event::L1Head { head, .. } = &event {
-        driver.derivation.pipeline.set_l1_head(head.number);
+        driver.derivation.pipeline.set_l1_head(*head);
     }
     driver.handle(event)
 }

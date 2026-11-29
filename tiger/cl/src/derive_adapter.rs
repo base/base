@@ -103,7 +103,7 @@ impl Session {
                 } else {
                     head
                 };
-                self.driver.derivation.pipeline.set_l1_head(head.number);
+                self.driver.derivation.pipeline.set_l1_head(head);
                 self.driver.handle(Event::L1Head { head, derivation })?;
             }
             "l1Finalized" => {

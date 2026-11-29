@@ -158,6 +158,8 @@ pub struct Derivation {
     pipeline: Inner,
     prefetch: Option<Arc<Prefetcher>>,
     l1_head: Arc<AtomicU64>,
+    /// The hash of that head, so the blob provider can serve its read-ahead blobs unchecked.
+    l1_head_hash: Arc<std::sync::Mutex<B256>>,
     system_configs: SystemConfigs,
     stats: Arc<Stats>,
 }
@@ -179,6 +181,7 @@ impl Derivation {
         };
         let stats = Arc::new(Stats::default());
         let l1_head = Arc::new(AtomicU64::new(0));
+        let l1_head_hash = Arc::new(std::sync::Mutex::new(B256::ZERO));
         let prefetch = l1_config.prefetch.then(|| {
             let schedule =
                 BlobSchedule { genesis_time, seconds_per_slot, batch_inbox: rollup.batch_inbox_address };
@@ -194,8 +197,14 @@ impl Derivation {
         );
         let system_configs = SystemConfigs::new();
         let l2 = EngineL2Provider::new(engine, Arc::clone(&rollup), system_configs.clone(), Arc::clone(&stats));
-        let blobs =
-            BeaconBlobProvider::new(l1, prefetch.clone(), genesis_time, seconds_per_slot, Arc::clone(&stats));
+        let blobs = BeaconBlobProvider::new(
+            l1,
+            prefetch.clone(),
+            Arc::clone(&l1_head_hash),
+            genesis_time,
+            seconds_per_slot,
+            Arc::clone(&stats),
+        );
         let attributes = StatefulAttributesBuilder::new(
             Arc::clone(&rollup),
             Arc::clone(&l1_config.chain),
@@ -212,7 +221,7 @@ impl Derivation {
             .origin(BlockInfo::default())
             .da_batcher_sender_override(l1_config.da_batcher_sender_override)
             .build_polled();
-        Ok(Self { pipeline, prefetch, l1_head, system_configs, stats })
+        Ok(Self { pipeline, prefetch, l1_head, l1_head_hash, system_configs, stats })
     }
 
     /// Steps the pipeline once from the safe head `cursor`.
@@ -268,10 +277,11 @@ impl Derivation {
     /// (`verifier_l1_confs`); base-consensus's `L1HeadNumber`.
     /// The prefetcher also reads up to this head, so at the chain tip a new L1 block's
     /// receipts, transactions and blobs are fetched while the pipeline reads its header.
-    pub fn set_l1_head(&self, number: u64) {
-        self.l1_head.store(number, Ordering::Relaxed);
+    pub fn set_l1_head(&self, head: BlockInfo) {
+        self.l1_head.store(head.number, Ordering::Relaxed);
+        *self.l1_head_hash.lock().expect("L1 head hash") = head.hash;
         if let Some(prefetch) = &self.prefetch {
-            prefetch.set_head(number);
+            prefetch.set_head(head.number);
         }
     }
 
