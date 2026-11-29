@@ -123,7 +123,13 @@ enum Command {
         /// `tiptool` binary (prints a stopped datadir's last committed block): a crashed unarmed
         /// tiger must reopen exactly there.
         #[arg(long)]
-        tip_tool: Option<PathBuf>,
+        tip_tool: Option<PathBuf>,        /// Percentage of full-node runs with `--proofs-history`.
+        #[arg(long, default_value_t = 0)]
+        proofs_history_percent: u64,
+        /// Comma-separated proofs-history windows (blocks) a run picks from; small ones make
+        /// pruning run during the run.
+        #[arg(long, value_delimiter = ',', default_value = "32,64,1000000")]
+        proofs_history_windows: Vec<u64>,
     },
     /// EL+CL crash mode: kills tiger with its embedded consensus layer (`--cl`) while it
     /// follows a live devnet, and checks its forkchoice tags and safe-head database against a
@@ -245,6 +251,8 @@ fn main() -> eyre::Result<()> {
             reopen_kill_percent,
             page_kill_percent,
             tip_tool,
+            proofs_history_percent,
+            proofs_history_windows,
         } => {
             fs::create_dir_all(&root)?;
             let loaded: Vec<Arc<Recording>> = recordings
@@ -289,6 +297,8 @@ fn main() -> eyre::Result<()> {
                     reopen_kill_percent,
                     page_kill_percent,
                     tip_tool: tip_tool.clone(),
+                    proofs_history_percent,
+                    proofs_history_windows: proofs_history_windows.clone(),
                 };
                 let report = ChaosRun::execute(&config, &loaded[which], run)?;
                 eprintln!(

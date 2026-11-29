@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256};
 use base_diff_fuzz::{NodeClient, NodeProcess, Rng};
 use eyre::{WrapErr, bail};
 use serde::Serialize;
@@ -85,6 +85,10 @@ pub struct ChaosConfig {
     /// Percentage of timed kills aimed inside a persistence commit's parallel libmdbx page
     /// writes.
     pub page_kill_percent: u64,
+    /// Percentage of full-node runs with `--proofs-history`.
+    pub proofs_history_percent: u64,
+    /// The proofs-history windows (blocks) a run picks from.
+    pub proofs_history_windows: Vec<u64>,
     /// `tiptool` binary: prints a stopped datadir's last committed block. With it, a crashed
     /// unarmed tiger must reopen at exactly that block.
     pub tip_tool: Option<PathBuf>,
@@ -142,6 +146,8 @@ pub struct ChaosRun {
     killer: Option<thread::JoinHandle<KillPoint>>,
     /// The block the crashed datadir had committed, which the reopen must land on.
     committed_tip: Option<u64>,
+    /// tiger's persistence flags.
+    persistence: String,
     events: BTreeMap<String, u64>,
     /// Log of driver actions, for reproducers.
     actions: Vec<Value>,
@@ -244,15 +250,6 @@ impl ChaosRun {
         let persistence = format!(
             "--engine.persistence-threshold {threshold} --engine.memory-block-buffer-target {target}"
         );
-        fs::write(
-            dir.join("launch.env"),
-            format!(
-                "PORT_OFFSET={}\nTIGER_BIN={}\nBASE_NODE_BIN={}\nTIGER_EXTRA=\"{persistence}\"\nBASE_EXTRA=\"{persistence}\"\n",
-                config.port_offset,
-                config.tiger_bin.display(),
-                config.base_bin.display()
-            ),
-        )?;
         let tiger = NodeClient::parse(&Self::tiger_spec(config.port_offset), &jwt)?;
         let proc = NodeProcess::new("tiger".into(), config.launch.clone(), dir.clone());
         let snapshot = recording.snapshot.clone().filter(|_| rng.chance(config.snapshot_percent));
@@ -263,6 +260,12 @@ impl ChaosRun {
         let recording = &stateless
             .as_ref()
             .map_or_else(|| Arc::clone(recording), |(view, _)| Arc::new(view.clone()));
+        let proofs_window = (stateless.is_none() && rng.chance(config.proofs_history_percent))
+            .then(|| *rng.pick(&config.proofs_history_windows));
+        Self::write_launch_env(config, &dir, &persistence, proofs_window, None)?;
+        if proofs_window.is_some() {
+            fs::create_dir_all(dir.join("proofs"))?;
+        }
         let shared = Arc::new(Shared {
             start: Instant::now(),
             recording: Arc::clone(recording),
@@ -279,6 +282,9 @@ impl ChaosRun {
             }),
             reads: Mutex::new(BTreeMap::new()),
             failed: Mutex::new(BTreeMap::new()),
+            proofs_window,
+            proofs_floor: AtomicU64::new(u64::MAX),
+            max_head: AtomicU64::new(0),
         });
         let mut this = Self {
             config: config.clone(),
@@ -296,6 +302,7 @@ impl ChaosRun {
             expected_death: Arc::new(AtomicBool::new(false)),
             killer: None,
             committed_tip: None,
+            persistence: persistence.clone(),
             events: BTreeMap::new(),
             actions: Vec::new(),
             base_written: false,
@@ -333,7 +340,7 @@ impl ChaosRun {
             this.trace_head = snapshot.head;
             this.safe = snapshot.safe;
             this.finalized = snapshot.finalized;
-            this.heads_seen.insert(snapshot.head);
+            this.saw_head(snapshot.head);
         }
         FAULT_WINDOW.store(false, Ordering::SeqCst);
         if snapshot.is_none() {
@@ -365,7 +372,7 @@ impl ChaosRun {
             this.floor = start_block.number;
             this.head = *start;
             this.trace_head = *start;
-            this.heads_seen.insert(*start);
+            this.saw_head(*start);
             this.event("stateless", json!({ "start": start_block.number }));
         }
         fs::create_dir_all(this.proc.datadir())?;
@@ -587,7 +594,7 @@ impl ChaosRun {
             if let StepKind::Forkchoice { head, safe, finalized } = step.kind
                 && reply["payloadStatus"]["status"] == "VALID"
             {
-                self.heads_seen.insert(head);
+                self.saw_head(head);
                 self.trace_head = head;
                 (self.safe, self.finalized) = (safe, finalized);
             }
@@ -1050,7 +1057,7 @@ impl ChaosRun {
                 timeline.fcus.len() - 1
             };
             // tiger may commit the update and die before answering: the head counts from now.
-            self.heads_seen.insert(effective);
+            self.saw_head(effective);
             let state = json!({ "headBlockHash": head, "safeBlockHash": safe, "finalizedBlockHash": finalized });
             let params = json!([state, null]);
             let dup = self.duplicate("engine_forkchoiceUpdatedV3", &params);
@@ -1063,7 +1070,7 @@ impl ChaosRun {
                             Some(self.shared.now());
                         self.head = effective;
                         self.tags = tags;
-                        self.heads_seen.insert(effective);
+                        self.saw_head(effective);
                         return Ok(());
                     }
                     Some("SYNCING") => self.ensure_chain(head)?,
@@ -1280,10 +1287,13 @@ impl ChaosRun {
                 quirks.extend(rec.ancestor_at(head, number));
             }
         }
+        if self.shared.proofs_window.is_some() {
+            self.check_proofs_window(head);
+        }
         self.check_chain(head);
         self.head = head;
         self.tags = None;
-        self.heads_seen.insert(head);
+        self.saw_head(head);
         let epoch = {
             let mut timeline = self.shared.timeline.lock().expect("timeline");
             timeline.epochs.push(Epoch { recovered: head, opened: self.shared.now() });
@@ -1338,7 +1348,9 @@ impl ChaosRun {
             states.extend(rec.ancestor_at(head, number));
         }
         for at in states {
-            if self.shared.quirks.read().expect("quirks").contains(&at) {
+            if self.shared.quirks.read().expect("quirks").contains(&at)
+                || self.shared.proof_refusal_allowed(rec.blocks[&at].number)
+            {
                 continue;
             }
             let block = &rec.blocks[&at];
@@ -1511,11 +1523,21 @@ impl ChaosRun {
         }
         self.recover(true)?;
         self.close();
-        let mismatches = Self::compare_with_oracle(&rec, &self.tiger, head, self.floor);
+        let shared = Arc::clone(&self.shared);
+        let proof_ok = |n: u64| !shared.proof_refusal_allowed(n);
+        let mismatches = Self::compare_with_oracle(&rec, &self.tiger, head, self.floor, &proof_ok);
         for (kind, request, expected, got) in mismatches {
             self.violation(&format!("oracle-{kind}"), request, expected, got);
         }
+        let samples = if self.shared.proofs_window.is_some() {
+            self.proof_samples(head)
+        } else {
+            Vec::new()
+        };
         self.proc.stop(false);
+        if !samples.is_empty() {
+            self.compare_without_proofs_history(head, &samples)?;
+        }
         if self.floor > 0 {
             // A partial datadir is tiger-only.
             return Ok(());
@@ -1524,6 +1546,18 @@ impl ChaosRun {
         let handoff = self.dir.join("handoff");
         copy_dir(&self.proc.datadir(), &handoff)?;
         let _ = fs::remove_file(handoff.join("discovery-secret"));
+        // base-reth opens a copy of tiger's proofs history too.
+        let handoff_proofs = self.dir.join("handoff-proofs");
+        if self.shared.proofs_window.is_some() {
+            copy_dir(&self.dir.join("proofs"), &handoff_proofs)?;
+            Self::write_launch_env(
+                &self.config,
+                &self.dir,
+                &self.persistence,
+                self.shared.proofs_window,
+                Some(&handoff_proofs),
+            )?;
+        }
         let mut proc =
             NodeProcess::new("handoff".into(), self.config.launch.clone(), self.dir.clone());
         let node = NodeClient::parse(
@@ -1544,7 +1578,12 @@ impl ChaosRun {
             return Ok(());
         }
         self.event("handoff", json!(null));
-        let mismatches = Self::compare_with_oracle(&rec, &node, head, 0);
+        // With a proofs history base-reth answers proofs from it: the samples cover them.
+        let base_proofs = self.shared.proofs_window.is_none();
+        let mismatches = Self::compare_with_oracle(&rec, &node, head, 0, &|_| base_proofs);
+        if !samples.is_empty() {
+            self.compare_handoff_proofs(&node, &samples);
+        }
         for (kind, request, expected, got) in mismatches {
             self.violation(&format!("handoff-{kind}"), request, expected, got);
         }
@@ -1568,7 +1607,199 @@ impl ChaosRun {
         }
         proc.stop(false);
         fs::remove_dir_all(&handoff).wrap_err("removing the handoff datadir")?;
+        let _ = fs::remove_dir_all(&handoff_proofs);
         Ok(())
+    }
+
+    /// Writes the run's `launch.env`: tiger with `--proofs-history` when `proofs_window` is set,
+    /// and base-reth with the proofs history at `base_proofs` when given.
+    fn write_launch_env(
+        config: &ChaosConfig,
+        dir: &Path,
+        persistence: &str,
+        proofs_window: Option<u64>,
+        base_proofs: Option<&Path>,
+    ) -> eyre::Result<()> {
+        let mut tiger = persistence.to_owned();
+        if let Some(window) = proofs_window {
+            tiger.push_str(&format!(
+                " --proofs-history --proofs-history.storage-path {} --proofs-history.window {window}",
+                dir.join("proofs").display()
+            ));
+        }
+        let mut base = persistence.to_owned();
+        if let (Some(window), Some(path)) = (proofs_window, base_proofs) {
+            base.push_str(&format!(
+                " --proofs-history --proofs-history.db=rocksdb --proofs-history.storage-path {} --proofs-history.window {window}",
+                path.display()
+            ));
+        }
+        fs::write(
+            dir.join("launch.env"),
+            format!(
+                "PORT_OFFSET={}\nTIGER_BIN={}\nBASE_NODE_BIN={}\nTIGER_EXTRA=\"{tiger}\"\nBASE_EXTRA=\"{base}\"\n",
+                config.port_offset,
+                config.tiger_bin.display(),
+                config.base_bin.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    /// Records `head` as one tiger had.
+    fn saw_head(&mut self, head: B256) {
+        self.heads_seen.insert(head);
+        if let Some(block) = self.shared.recording.blocks.get(&head) {
+            self.shared.max_head.fetch_max(block.number, Ordering::SeqCst);
+        }
+    }
+
+    /// After a reopen: the proofs history ends exactly at the reopened head (it may only be
+    /// ahead of the datadir after a crash, and the open unwinds it to the datadir's tip).
+    fn check_proofs_window(&mut self, head: B256) {
+        let number = self.rec().blocks[&head].number;
+        let _ = self.shared.proofs_floor.compare_exchange(
+            u64::MAX,
+            number,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        match self.tiger.result("debug_proofsSyncStatus", &json!([])) {
+            Ok(status) if status["latest"].as_u64() == Some(number) => {
+                self.event("proofsWindowChecked", status);
+            }
+            Ok(status) => self.violation(
+                "proofs-latest",
+                json!("debug_proofsSyncStatus after a reopen"),
+                json!({ "latest": number }),
+                status,
+            ),
+            Err(error) => self.violation(
+                "proofs-latest",
+                json!("debug_proofsSyncStatus after a reopen"),
+                json!({ "latest": number }),
+                json!(error.to_string()),
+            ),
+        }
+    }
+
+    /// `eth_getProof` requests at random blocks of the proofs history's window on `head`'s chain,
+    /// with tiger's answers from the history.
+    fn proof_samples(&mut self, head: B256) -> Vec<(u64, Value, Value)> {
+        let rec = self.rec();
+        let top = rec.blocks[&head].number;
+        let (earliest, latest) = match self.tiger.result("debug_proofsSyncStatus", &json!([])) {
+            Ok(s) => (s["earliest"].as_u64().unwrap_or(0), s["latest"].as_u64().unwrap_or(0)),
+            Err(error) => {
+                self.violation(
+                    "proofs-status",
+                    json!("debug_proofsSyncStatus"),
+                    json!("the window"),
+                    json!(error.to_string()),
+                );
+                return Vec::new();
+            }
+        };
+        let mut samples = Vec::new();
+        for _ in 0..12 {
+            let number = self.rng.range(earliest, latest.min(top) + 1);
+            let Some(at) = rec.ancestor_at(head, number) else { continue };
+            let keys = rec.keys_near(at, 6);
+            let (address, slots) = if keys.is_empty() || self.rng.chance(15) {
+                (Address::random(), vec![B256::random()])
+            } else {
+                keys[self.rng.index(keys.len())].clone()
+            };
+            let request = json!([address, slots, format!("{number:#x}")]);
+            match self.tiger.result("eth_getProof", &request) {
+                Ok(proof) => samples.push((number, request, proof)),
+                Err(error) => self.violation(
+                    "proofs-window-refused",
+                    request,
+                    json!({ "window": [earliest, latest] }),
+                    json!(error.to_string()),
+                ),
+            }
+        }
+        samples
+    }
+
+    /// Whether a block at or below `number` on `head`'s chain wiped an account's storage: the
+    /// proofs history does not record such wipes (as in base-reth), so its storage proofs may
+    /// differ from the reverted state's there.
+    fn wiped_at_or_below(rec: &Recording, head: B256, number: u64) -> bool {
+        (1..=number)
+            .any(|n| rec.ancestor_at(head, n).is_some_and(|h| rec.blocks[&h].wipes_storage))
+    }
+
+    /// Restarts tiger on the same datadir without `--proofs-history` (proofs then revert change
+    /// sets from the current state) and requires the same answers as the history gave.
+    fn compare_without_proofs_history(
+        &mut self,
+        head: B256,
+        samples: &[(u64, Value, Value)],
+    ) -> eyre::Result<()> {
+        let rec = self.rec();
+        Self::write_launch_env(&self.config, &self.dir, &self.persistence, None, None)?;
+        append_log(&self.proc.log_path(), "launch: start\n");
+        self.proc.spawn(false)?;
+        self.proc.wait_ready(&self.tiger)?;
+        for (number, request, expected) in samples {
+            match self.tiger.result("eth_getProof", request) {
+                Ok(got) if got == *expected => self.event("proofsMatchRevert", json!(number)),
+                Ok(_) if Self::wiped_at_or_below(&rec, head, *number) => {
+                    self.event("proofsWipeDifference", request.clone());
+                }
+                Ok(got) => {
+                    self.violation("proofs-vs-revert", request.clone(), expected.clone(), got);
+                }
+                Err(error) => self.violation(
+                    "proofs-vs-revert",
+                    request.clone(),
+                    expected.clone(),
+                    json!(error.to_string()),
+                ),
+            }
+        }
+        self.proc.stop(false);
+        Self::write_launch_env(
+            &self.config,
+            &self.dir,
+            &self.persistence,
+            self.shared.proofs_window,
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// base-reth on a copy of tiger's datadir and proofs history must give the history's answers.
+    /// base-reth's history can lag its head and refuse the newest blocks; refusals count, and
+    /// only a different answer (or no answer at all) is a violation.
+    fn compare_handoff_proofs(&mut self, node: &NodeClient, samples: &[(u64, Value, Value)]) {
+        let mut answered = 0;
+        for (number, request, expected) in samples {
+            match node.result("eth_getProof", request) {
+                Ok(got) if got == *expected => answered += 1,
+                Ok(got) => {
+                    answered += 1;
+                    self.violation("handoff-proofs", request.clone(), expected.clone(), got);
+                }
+                Err(error) => self.event(
+                    "handoffProofRefused",
+                    json!({ "number": number, "error": error.to_string() }),
+                ),
+            }
+        }
+        if answered == 0 {
+            self.violation(
+                "handoff-proofs",
+                json!("base-reth with tiger's proofs history"),
+                json!("answers"),
+                json!("every sampled eth_getProof was refused"),
+            );
+        } else {
+            self.event("handoffProofsCompared", json!(answered));
+        }
     }
 
     /// Compares `node`'s chain ending at `head` with base-reth's recorded answers: every block and
@@ -1578,6 +1809,7 @@ impl ChaosRun {
         node: &NodeClient,
         head: B256,
         floor: u64,
+        proof_ok: &dyn Fn(u64) -> bool,
     ) -> Vec<(String, Value, Value, Value)> {
         let mut mismatches = Vec::new();
         match node.result("eth_getBlockByNumber", &json!(["latest", false])) {
@@ -1632,6 +1864,9 @@ impl ChaosRun {
         for number in
             [top, top.saturating_sub(1), top / 2, top.saturating_sub(40)].map(|n| n.max(floor))
         {
+            if !proof_ok(number) {
+                continue;
+            }
             let Some(at) = rec.ancestor_at(head, number) else { continue };
             let block = &rec.blocks[&at];
             for (address, slots) in rec.keys_near(at, 8) {

@@ -151,9 +151,25 @@ pub struct Shared {
     pub reads: Mutex<BTreeMap<String, u64>>,
     /// Reads that failed on transport or a JSON-RPC error, by kind (not violations).
     pub failed: Mutex<BTreeMap<String, u64>>,
+    /// tiger runs with `--proofs-history` and this retention window (blocks).
+    pub proofs_window: Option<u64>,
+    /// The block the proofs history was initialized at (the datadir's tip at the first open);
+    /// `u64::MAX` until then.
+    pub proofs_floor: AtomicU64,
+    /// The highest block number tiger had as its head.
+    pub max_head: AtomicU64,
 }
 
 impl Shared {
+    /// Whether tiger may refuse `eth_getProof` at block `number` as outside its proofs history:
+    /// below the block the history started at, or at least a window below the highest head.
+    pub fn proof_refusal_allowed(&self, number: u64) -> bool {
+        self.proofs_window.is_some_and(|window| {
+            number < self.proofs_floor.load(Ordering::SeqCst)
+                || number + window <= self.max_head.load(Ordering::SeqCst) + 1
+        })
+    }
+
     /// Seconds since the start.
     pub fn now(&self) -> f64 {
         self.start.elapsed().as_secs_f64()
@@ -405,6 +421,11 @@ impl Reader {
         let (inv, cmp, epoch, got) = self.call("eth_getProof", &request);
         let kind = if tag.is_some() { "proofLatest" } else { "proofNumber" };
         self.shared.count(&self.shared.reads, kind);
+        if matches!(got, Got::Error(_)) && tag.is_none() && self.shared.proof_refusal_allowed(number)
+        {
+            self.shared.count(&self.shared.failed, "proofNumber:outsideProofsHistory");
+            return;
+        }
         let allowed = self.allowed(epoch, inv, cmp);
         let expected: Vec<Option<B256>> = allowed
             .heads
@@ -484,6 +505,10 @@ impl Reader {
         let request = json!([address, slots, at]);
         let (inv, cmp, epoch, got) = self.call("eth_getProof", &request);
         self.shared.count(&self.shared.reads, "proofHash");
+        if matches!(got, Got::Error(_)) && self.shared.proof_refusal_allowed(block.number) {
+            self.shared.count(&self.shared.failed, "proofHash:outsideProofsHistory");
+            return;
+        }
         let must_serve = |epoch: u64, inv: f64, cmp: f64| {
             let allowed = self.allowed(epoch, inv, cmp);
             allowed.heads.iter().all(|h| rec.is_canonical_under(target, *h))
