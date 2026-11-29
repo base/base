@@ -416,7 +416,15 @@ pub fn build_witness_with(
                 nodes.extend(&[Bytes::from_static(&[alloy_rlp::EMPTY_STRING_CODE])]);
             } else if slots.is_empty() {
                 let root = state.proof(*address, &[U256::ZERO])?;
-                nodes.extend(root.storage.first().map_or(&[][..], |storage| &storage.proof[..1.min(storage.proof.len())]));
+                let root = root.storage.first().and_then(|storage| storage.proof.first()).cloned();
+                // base-reth's root node joins an extension with its branch and records both.
+                if let Some(rlp) = &root
+                    && let Ok(TrieNode::Extension(extension)) = TrieNode::decode(&mut &rlp[..])
+                {
+                    let proof = state.proof_hashed(keccak256(address), &[path_key(&extension.key)])?;
+                    nodes.extend(proof.storage.first().map_or(&[][..], |storage| through(&storage.proof, &extension.key)));
+                }
+                nodes.extend(root.as_slice());
             }
         }
         for (slot, storage) in slots.iter().zip(&proof.storage) {
@@ -979,6 +987,35 @@ mod tests {
         let (node, block, witness, transactions) = run("0x603254506102 0a54506102485450 00".replace(' ', "").as_str(), &[5, 43, 72, 433, 513]);
         assert!(witness.state.contains(&leaf(&node, &block, 43)), "11's leaf, where slot 50 ends");
         assert!(!witness.state.contains(&leaf(&node, &block, 72)), "15's leaf");
+        verify(&node, &block, witness, &transactions).expect("the witness verifies");
+    }
+
+    /// An account called without a storage access still has its storage root node in base-reth's
+    /// witness; when the root is an extension (slots 43 and 72 hash to 11… and 15…), base-reth's
+    /// root node joins it with the branch below, so the witness holds that branch too.
+    #[test]
+    fn built_witness_holds_the_branch_under_an_extension_storage_root() {
+        let contract: Address = "0x00000000000000000000000000000000000000c3".parse().unwrap();
+        let node = node_with(
+            0,
+            json!({ "extraData": "0x0100000032000000060000000000000000", "alloc": {
+                contract.to_string(): { "balance": "0x0", "code": "0x00", "storage": {
+                    format!("0x{:064x}", 43): "0x01",
+                    format!("0x{:064x}", 72): "0x01"
+                } }
+            } }),
+        );
+        let transactions = [call(contract, 1)];
+        let (block, reads) = block_with_reads(&node, &transactions);
+        let (witness, proof) = {
+            let chain = node.chain.read().unwrap();
+            let parent = chain.block(&block.header.parent_hash).unwrap();
+            let proof = chain.state_after(&parent).unwrap().proof(contract, &[U256::from(43)]).unwrap();
+            (build_witness(&chain, &block, &reads).unwrap(), proof.storage[0].proof.clone())
+        };
+        assert_eq!(proof.len(), 3, "an extension, a branch and slot 43's leaf");
+        assert!(witness.state.contains(&proof[0]) && witness.state.contains(&proof[1]), "the extension and its branch");
+        assert!(!witness.state.contains(&proof[2]), "no leaf");
         verify(&node, &block, witness, &transactions).expect("the witness verifies");
     }
 
