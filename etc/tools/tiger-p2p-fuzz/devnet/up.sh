@@ -176,7 +176,7 @@ if [ "$RPC_UPSTREAM" = 1 ]; then
   FOL_SERVE=""; SL_UPSTREAM=http://127.0.0.1:9645; SL_REF=http://127.0.0.1:9545
 fi
 svc dn-fol-tiger "$TIGER node --chain $D/genesis.json --datadir $D/fol/tiger --http --http.port 9645 $FOL_RPC --authrpc.port 9651 --authrpc.jwtsecret $D/jwt.hex --p2p-secret-key $D/fol/key --tp2p.listen 127.0.0.1:9700 $FOL_BOOT $FOL_SERVE ${FOL_EXTRA:-} --tp2p.only"
-svc dn-sl-proxy "python3 $HERE/rpc-count.py 9546 $SL_UPSTREAM $D/logs/sl-upstream-methods $SL_REF"
+svc dn-sl-proxy "env FINALIZED_IS_LATEST=1 python3 $HERE/rpc-count.py 9546 $SL_UPSTREAM $D/logs/sl-upstream-methods $SL_REF"
 SL_TIGER="$TIGER node --chain $D/genesis.json --datadir $D/sl/tiger --http --http.port 9745 --authrpc.port 9751 --authrpc.jwtsecret $D/jwt.hex --p2p-secret-key $D/sl/key --stateless.upstream http://127.0.0.1:9546 --stateless.start $SL_START --tp2p.listen 127.0.0.1:9800 --tp2p.bootnodes $SL_BOOT --tp2p.only"
 
 # Consensus nodes (CL gossip over tp2p only; libp2p and discv5 not started).
