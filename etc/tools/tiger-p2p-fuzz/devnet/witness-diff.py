@@ -127,11 +127,16 @@ def diff(tiger, reth, block):
                          f' (depth {len(path)}) under {parent} rlp 0x{n.hex()}')
             if owner not in ('account', 'unreached'):
                 ops = ops if ops is not None else slot_ops(reth, block)
-                near = {k: v for k, v in ops.get(owner, {}).items() if k.startswith(path[:-1])}
+                # The slots under the nearest ancestor that has any: a node beside the touched
+                # path (a collapse sibling) has them one or more levels up.
+                near, prefix = {}, path
+                while not near and prefix and len(path) - len(prefix) < 4:
+                    prefix = prefix[:-1]
+                    near = {k: v for k, v in ops.get(owner, {}).items() if k.startswith(prefix)}
                 for key, op in sorted(near.items()):
-                    lines.append(f'{block}     slot hashed {key[:16]}… ' + '; '.join(op))
+                    lines.append(f'{block}     slot hashed {key[:16]}… (under {prefix!r}) ' + '; '.join(op))
                 if not near:
-                    lines.append(f'{block}     no slot of this account under {path[:-1]!r} in the prestate traces')
+                    lines.append(f'{block}     no slot of this account within 4 levels above {path!r}')
     for field in ('codes', 'keys', 'headers'):
         if set(a[field]) != set(b[field]):
             lines.append(f'{block} {field} differ as sets')
