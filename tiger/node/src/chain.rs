@@ -627,7 +627,25 @@ impl Chain {
             }
         }
         if chain.forkchoice.head != chain.head.hash {
-            return Err(format!("forkchoice head {} is not the stored tip {}", chain.forkchoice.head, chain.head.hash));
+            // The record names a head the datadir does not end at: blocks after it were cut (an
+            // older build's unwind for its proofs history left such datadirs). base-reth opens
+            // them with the tip as head, and so does tiger, keeping safe and finalized only while
+            // they are canonical blocks at or below the tip.
+            eprintln!(
+                "tiger: forkchoice head {} is not the stored tip {} {}; following the tip",
+                chain.forkchoice.head,
+                tip,
+                chain.head.hash
+            );
+            let canonical = |hash: B256| -> Result<bool, String> {
+                let Some(number) = chain.db.datadir.block_number(hash).map_err(|error| error.to_string())? else { return Ok(false) };
+                let stored = chain.db.datadir.header(number).map_err(|error| error.to_string())?;
+                Ok(number <= tip && stored.is_some_and(|(_, stored)| stored == hash))
+            };
+            let head = chain.head.hash;
+            let safe = if canonical(chain.forkchoice.safe)? { chain.forkchoice.safe } else { head };
+            let finalized = if canonical(chain.forkchoice.finalized)? { chain.forkchoice.finalized } else { head };
+            chain.forkchoice = Forkchoice { head, safe, finalized };
         }
         chain.disk = (tip, chain.head.hash);
         chain.mem = Arc::new(MemState::new(tip));
@@ -1693,6 +1711,25 @@ mod tests {
             "params": [address, "latest"] });
         let reply = crate::rpc::test_utils::reply(&node, &body.to_string()).unwrap();
         assert_eq!(reply["result"], serde_json::json!("0x0"), "{reply}");
+    }
+
+    /// A forkchoice record whose head the datadir does not hold (a datadir an older build's
+    /// startup unwind left behind, T17) opens with the stored tip as head, as base-reth opens it.
+    #[test]
+    fn a_forkchoice_head_past_the_stored_tip_opens_at_the_tip() {
+        let node = node();
+        let genesis = node.chain.read().unwrap().head().hash;
+        {
+            let chain = node.chain.read().unwrap();
+            let mut w = chain.db.write().unwrap();
+            let lost = super::Forkchoice { head: B256::repeat_byte(1), safe: B256::repeat_byte(2), finalized: genesis };
+            super::Chain::put_forkchoice(&mut w, lost).unwrap();
+            w.commit().unwrap();
+        }
+        let node = crate::rpc::test_utils::reopen(node, 0);
+        let chain = node.chain.read().unwrap();
+        assert_eq!(chain.head().hash, genesis);
+        assert_eq!(chain.forkchoice(), super::Forkchoice { head: genesis, safe: genesis, finalized: genesis });
     }
 
     /// A state below the head reverts the in-memory blocks above it (with their values before,
