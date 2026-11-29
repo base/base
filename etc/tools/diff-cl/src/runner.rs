@@ -236,6 +236,7 @@ pub async fn run_case(
                 seen: 0,
                 fired: false,
                 pending: false,
+                reported: false,
                 armed: Instant::now(),
             });
             continue;
@@ -245,6 +246,17 @@ pub async fn run_case(
             let mut v = view.write().expect("l1 lock");
             let block =
                 Arc::clone(v.blocks.get(&hash).ok_or_else(|| eyre::eyre!("unknown L1 {hash}"))?);
+            // A read switch lives until the head moves on from its block: a CL that reads the
+            // block only later, such as after EL sync, must not pull the head back to the twin.
+            if name != "l1Finalized"
+                && let Some(switch) = v.switch.as_mut()
+            {
+                if switch.reported && !switch.fired {
+                    v.switch = None;
+                } else if hash == switch.block.hash {
+                    switch.reported = true;
+                }
+            }
             if name == "l1Silent" {
                 // The CL is not told and makes no record.
                 v.set_head(hash)?;

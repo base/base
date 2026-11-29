@@ -204,6 +204,8 @@ pub struct ReadSwitch {
     pub fired: bool,
     /// The switch fired with a hold and waits for the server to apply it.
     pub pending: bool,
+    /// The CL was told `block` is the head; the next head move disarms an unfired switch.
+    pub reported: bool,
     /// When the switch was armed, for the trace.
     pub armed: std::time::Instant,
 }
