@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use super::{
     STATE_ATTEMPTS,
     call::CallBlock,
+    envelope::MAX_RESPONSE_SIZE,
     param,
     shared::{LastStep, Shared},
     state::RpcDb,
@@ -66,16 +67,47 @@ const REVM_HALTS: [(&str, &str, &str); 12] = [
 /// short stack is `StackOverflow`, and `CREATE2` on a three-item stack is
 /// [`LastStep::revm_create2_halt`]. Every halt ends the frame with all its gas, so only the
 /// traces change.
+///
+/// It also bounds the struct logger's work: past `limit` steps the tracer records none, as
+/// revm-inspectors 0.44.3's `step_limit` does, and once the memory the recorded steps print
+/// alone exceeds base-reth's response size cap it records none and the trace is too big.
 #[derive(Debug)]
 pub(super) struct RevmHalts<I> {
     pub(super) inner: I,
     last: LastStep,
+    /// The struct logger's nonzero `limit`.
+    step_limit: Option<u64>,
+    /// Whether the struct logger prints each step's memory.
+    memory: bool,
+    /// The steps recorded so far.
+    steps: u64,
+    /// A lower bound on the bytes the recorded steps' memory prints as: two hex digits a byte.
+    memory_bytes: usize,
+    /// Whether the tracer records the current step.
+    recording: bool,
 }
 
 impl<I> RevmHalts<I> {
     /// Wraps `inner`.
     pub(super) fn new(inner: I) -> Self {
-        Self { inner, last: LastStep::default() }
+        Self { inner, last: LastStep::default(), step_limit: None, memory: false, steps: 0, memory_bytes: 0, recording: false }
+    }
+
+    /// Whether the steps' memory alone prints past base-reth's response size cap.
+    pub(super) fn too_big(&self) -> bool {
+        self.memory_bytes > MAX_RESPONSE_SIZE
+    }
+}
+
+impl RevmHalts<DebugInspector> {
+    /// Wraps the tracer for `opts`, bounding the struct logger's steps by its options.
+    pub(super) fn geth(inner: DebugInspector, opts: &GethDebugTracingOptions) -> Self {
+        let struct_logger = matches!(inner, DebugInspector::Default(..));
+        Self {
+            step_limit: opts.config.limit.filter(|limit| struct_logger && *limit != 0),
+            memory: struct_logger && opts.config.enable_memory.unwrap_or_default(),
+            ..Self::new(inner)
+        }
     }
 }
 
@@ -86,7 +118,15 @@ impl<T: EvmTypesHost, I: Inspector<T>> Inspector<T> for RevmHalts<I> {
 
     fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         self.last.step(interp);
-        self.inner.step(interp);
+        let within_limit = self.step_limit.is_none_or(|limit| self.steps < limit);
+        if within_limit && self.memory {
+            self.memory_bytes = self.memory_bytes.saturating_add(2 * interp.memory().len());
+        }
+        self.recording = within_limit && !self.too_big();
+        if self.recording {
+            self.steps += 1;
+            self.inner.step(interp);
+        }
     }
 
     fn step_end(&mut self, interp: &mut Interpreter<'_, '_, T>) {
@@ -110,7 +150,9 @@ impl<T: EvmTypesHost, I: Inspector<T>> Inspector<T> for RevmHalts<I> {
                 interp.set_stop(revm);
             }
         }
-        self.inner.step_end(interp);
+        if self.recording {
+            self.inner.step_end(interp);
+        }
     }
 
     fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {
@@ -171,7 +213,7 @@ impl Node {
         let traces = self.trace_transactions(
             &block,
             0..block.transactions.len(),
-            || inspector.try_clone().map_err(Self::inspector_error),
+            || Ok(RevmHalts::geth(inspector.try_clone().map_err(Self::inspector_error)?, &opts)),
             |index, tx, inspector, detached, evm| {
                 let hash = block.tx_hashes[index];
                 let context = TransactionContext { block_hash: Some(block.hash), tx_index: Some(index), tx_hash: Some(hash) };
@@ -192,7 +234,7 @@ impl Node {
         let mut traces = self.trace_transactions(
             &block,
             index..index + 1,
-            || DebugInspector::new(opts.clone()).map_err(Self::inspector_error),
+            || Ok(RevmHalts::geth(DebugInspector::new(opts.clone()).map_err(Self::inspector_error)?, &opts)),
             |index, tx, inspector, detached, evm| {
                 let context = TransactionContext { block_hash: Some(block.hash), tx_index: Some(index), tx_hash: Some(hash) };
                 Self::geth_trace(inspector, &opts, Some(context), tx, detached, evm)
@@ -301,27 +343,32 @@ impl Node {
         opts: &GethDebugTracingOptions,
     ) -> Result<Value, RpcError> {
         let inspector = DebugInspector::new(opts.clone()).map_err(Self::inspector_error)?;
-        let inspector = Shared::new(RevmHalts::new(inspector));
+        let inspector = Shared::new(RevmHalts::geth(inspector, opts));
         evm.set_inspector(inspector.handle());
         let detached = evm.transact(tx).map(ExecutedTx::detach);
         evm.clear_inspector();
         let detached = detached.map_err(Self::handler_error)?;
-        Ok(json!(Self::geth_trace(inspector.into_inner().inner, opts, None, tx, &detached, evm)?))
+        Ok(json!(Self::geth_trace(inspector.into_inner(), opts, None, tx, &detached, evm)?))
     }
 
     /// `DebugInspector::get_result` for a transaction `evm` ran but did not commit, with the
     /// rules of revm-inspectors 0.44.3 (base-reth's) that the evm2 port lacks (see
     /// [`Self::revm_geth_trace`]), and the prestate one: the default (non-diff) prestate leaves out
     /// accounts that were empty before the transaction, as geth does even when fees fund them,
-    /// also inside a `muxTracer`.
+    /// also inside a `muxTracer`. A struct log whose memory alone passes base-reth's response size
+    /// cap is base-reth's response-too-big error.
     fn geth_trace(
-        mut inspector: DebugInspector,
+        inspector: RevmHalts<DebugInspector>,
         opts: &GethDebugTracingOptions,
         context: Option<TransactionContext>,
         tx: &Recovered<BaseTxEnvelope>,
         detached: &TxResultWithState<BaseEvmTypes>,
         evm: &mut Evm<'_, BaseEvmTypes>,
     ) -> Result<GethTrace, RpcError> {
+        if inspector.too_big() {
+            return Err(Self::response_too_big());
+        }
+        let mut inspector = inspector.inner;
         let env = *evm.block();
         let db = evm.overlay_db_mut();
         let mut trace = inspector.get_result(context, tx, &env, detached, db).map_err(Self::inspector_error)?;
@@ -436,7 +483,7 @@ impl Node {
         self.trace_transactions(
             block,
             traced,
-            || Ok(TracingInspector::new(TracingInspectorConfig::default_parity())),
+            || Ok(RevmHalts::new(TracingInspector::new(TracingInspectorConfig::default_parity()))),
             |index, _, inspector, _, _| {
                 let info = TransactionInfo {
                     hash: Some(block.tx_hashes[index]),
@@ -446,7 +493,7 @@ impl Node {
                     block_timestamp: Some(block.header.timestamp),
                     base_fee: block.header.base_fee_per_gas,
                 };
-                let mut traces = inspector.into_parity_builder().into_localized_transaction_traces(info);
+                let mut traces = inspector.inner.into_parity_builder().into_localized_transaction_traces(info);
                 for trace in &mut traces {
                     Self::revm_halt(&mut trace.trace.error, true);
                 }
@@ -470,11 +517,11 @@ impl Node {
         &self,
         block: &StoredBlock,
         traced: Range<usize>,
-        inspector: impl Fn() -> Result<I, RpcError>,
+        inspector: impl Fn() -> Result<RevmHalts<I>, RpcError>,
         mut read: impl FnMut(
             usize,
             &Recovered<BaseTxEnvelope>,
-            I,
+            RevmHalts<I>,
             &TxResultWithState<BaseEvmTypes>,
             &mut Evm<'_, BaseEvmTypes>,
         ) -> Result<T, RpcError>,
@@ -486,12 +533,12 @@ impl Node {
                     executor.execute_transaction(tx).map_err(Self::handler_error)?;
                     continue;
                 }
-                let shared = Shared::new(RevmHalts::new(inspector()?));
+                let shared = Shared::new(inspector()?);
                 executor.evm_mut().set_inspector(shared.handle());
                 let detached = executor.execute_transaction_detached(tx);
                 executor.evm_mut().clear_inspector();
                 let detached = detached.map_err(Self::handler_error)?;
-                traces.push(read(index, tx, shared.into_inner().inner, &detached, executor.evm_mut())?);
+                traces.push(read(index, tx, shared.into_inner(), &detached, executor.evm_mut())?);
                 executor.commit_detached(&detached);
             }
             Ok(traces)
@@ -869,5 +916,27 @@ fa5000";
         ]);
         let limited = call(&node, "debug_traceTransaction", json!([hash, { "limit": 3 }]))["result"]["structLogs"].clone();
         assert_eq!(limited, json!(logs.as_array().unwrap()[..3]));
+    }
+
+    /// Expands memory to 1 MiB, then loops until out of gas.
+    const MEMORY_LOOP: &str = "0x6001620fffe0525b600756";
+
+    /// The struct logger records at most `limit` steps, and a trace whose memory alone passes
+    /// base-reth's 160 MiB response cap is jsonrpsee's response-too-big error.
+    #[test]
+    fn struct_logs_stop_at_limit_and_response_cap() {
+        let (_, sender) = signed(0, Address::ZERO, 0, Bytes::new());
+        let looper = "0x00000000000000000000000000000000000000ee";
+        let node = traced_node(sender, json!({ looper: { "balance": "0x0", "code": MEMORY_LOOP } }));
+        advance(&node, &[l1_info()]);
+        let request = json!({ "from": sender, "to": looper, "gas": "0x2dc6c0" });
+        let trace = |options: Value| call(&node, "debug_traceCall", json!([request, "latest", options]));
+        let limited = trace(json!({ "enableMemory": true, "limit": 10 }))["result"]["structLogs"].clone();
+        assert_eq!(limited.as_array().unwrap().len(), 10);
+        assert_eq!(limited[9]["memory"].as_array().unwrap().len(), 32_768);
+        assert_eq!(
+            trace(json!({ "enableMemory": true }))["error"],
+            json!({ "code": -32008, "message": "Response is too big", "data": "Exceeded max limit of 167772160" })
+        );
     }
 }

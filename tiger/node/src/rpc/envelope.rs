@@ -7,6 +7,27 @@ use serde_json::{Value, json, value::RawValue};
 
 use crate::{Node, RpcError};
 
+/// base-reth's response size cap (`--rpc.max-response-size`, 160 MiB by default), which
+/// jsonrpsee checks as it writes a call's response.
+pub(super) const MAX_RESPONSE_SIZE: usize = 160 * 1024 * 1024;
+
+/// A writer that only counts, and fails once more than [`MAX_RESPONSE_SIZE`] bytes are written.
+struct CappedLen(usize);
+
+impl std::io::Write for CappedLen {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        if self.0 > MAX_RESPONSE_SIZE {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The raw text of a request's `params`, which jsonrpsee decodes parameters from.
 #[derive(Deserialize)]
 struct RawParams<'a> {
@@ -103,11 +124,24 @@ impl Node {
         Self::response(id, Err(RpcError::new(-32600, "Invalid request")))
     }
 
+    /// A call's response, or jsonrpsee's response-too-big error when it would pass
+    /// [`MAX_RESPONSE_SIZE`].
     fn response(id: Value, result: Result<Value, RpcError>) -> Value {
-        match result {
+        let response = match result {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error.to_json() }),
+        };
+        if serde_json::to_writer(CappedLen(0), &response).is_err() {
+            return json!({ "jsonrpc": "2.0", "id": response["id"], "error": Self::response_too_big().to_json() });
         }
+        response
+    }
+
+    /// jsonrpsee's error for a response past [`MAX_RESPONSE_SIZE`].
+    pub(super) fn response_too_big() -> RpcError {
+        let mut error = RpcError::new(-32008, "Response is too big");
+        error.data = Some(json!(format!("Exceeded max limit of {MAX_RESPONSE_SIZE}")));
+        error
     }
 
     /// Decodes the parameters as base-reth's signature for the method does, then runs the
