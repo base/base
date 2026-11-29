@@ -29,7 +29,7 @@ def rpc(url, method, params):
 
 
 def nibbles(data):
-    return ''.join(f'{b:x}' for b in data)
+    return data.hex()
 
 
 def hex_prefix(path):
@@ -49,8 +49,9 @@ def kind(node):
 
 def walk(pool, child, trie, prefix, where, parent):
     """Records every node reachable from `child` (a hash, or an embedded node) in `where`."""
-    if isinstance(child, list):  # embedded node (under 32 bytes)
+    if isinstance(child, list):  # embedded node (under 32 bytes): a witness may list it on its own
         node = child
+        where.setdefault(keccak(rlp.encode(child)), (trie, prefix, parent))
     else:
         if len(child) != 32 or child not in pool:
             return
@@ -71,6 +72,39 @@ def walk(pool, child, trie, prefix, where, parent):
             walk(pool, account[2], prefix + rest, '', where, 'account leaf')
 
 
+def slot_ops(url, block):
+    """{hashed address: {hashed slot: [operations]}} from `url`'s prestate traces of `block`: the
+    first read with its value (default mode), then each transaction's write (diffMode). A slot a
+    transaction writes and restores shows as a read only."""
+    config = {'tracer': 'prestateTracer', 'tracerConfig': {'disableCode': True}}
+    reads = rpc(url, 'debug_traceBlockByNumber', [hex(block), config])
+    config['tracerConfig']['diffMode'] = True
+    diffs = rpc(url, 'debug_traceBlockByNumber', [hex(block), config])
+    ops = {}
+
+    def entry(address, slot):
+        account = ops.setdefault(keccak(bytes.fromhex(address[2:])).hex(), {})
+        return account, keccak(bytes.fromhex(slot[2:])).hex()
+
+    short = lambda value: hex(int(value, 16)) if value not in (None, 'absent') else 'absent'
+    for tx, trace in enumerate(reads):
+        for address, account in trace['result'].items():
+            for slot, value in account.get('storage', {}).items():
+                ops_of, key = entry(address, slot)
+                if key not in ops_of:
+                    ops_of[key] = [f'read {short(value)} (tx {tx})']
+    for tx, trace in enumerate(diffs):
+        pre, post = trace['result']['pre'], trace['result']['post']
+        for address in set(pre) | set(post):
+            slots = set(pre.get(address, {}).get('storage', {})) | set(post.get(address, {}).get('storage', {}))
+            for slot in slots:
+                before = pre.get(address, {}).get('storage', {}).get(slot, 'absent')
+                after = post.get(address, {}).get('storage', {}).get(slot, 'absent')
+                ops_of, key = entry(address, slot)
+                ops_of.setdefault(key, []).append(f'tx {tx}: {short(before)} -> {short(after)}')
+    return ops
+
+
 def diff(tiger, reth, block):
     a = rpc(tiger, 'debug_executionWitness', [hex(block)])
     b = rpc(reth, 'debug_executionWitness', [hex(block)])
@@ -82,13 +116,22 @@ def diff(tiger, reth, block):
     walk(pool, root, 'account', '', where, None)
     addresses = {keccak(bytes.fromhex(k[2:])).hex(): k for k in a['keys'] + b['keys'] if len(k) == 42}
     lines = []
+    ops = None
     for side, nodes in (('reth-only', theirs - ours), ('tiger-only', ours - theirs)):
         for n in sorted(nodes):
-            trie, path, parent = where.get(keccak(n), ('unreached', '?', None))
-            if trie not in ('account', 'unreached'):
-                trie = 'storage of ' + addresses.get(trie, '0x' + trie[:16] + '…(hashed)')
+            owner, path, parent = where.get(keccak(n), ('unreached', '?', None))
+            trie = owner
+            if owner not in ('account', 'unreached'):
+                trie = 'storage of ' + addresses.get(owner, '0x' + owner[:16] + '…(hashed)')
             lines.append(f'{block} {side:10} {len(n):4}B {kind(rlp.decode(n)):28} in {trie} at {path!r}'
                          f' (depth {len(path)}) under {parent} rlp 0x{n.hex()}')
+            if owner not in ('account', 'unreached'):
+                ops = ops if ops is not None else slot_ops(reth, block)
+                near = {k: v for k, v in ops.get(owner, {}).items() if k.startswith(path[:-1])}
+                for key, op in sorted(near.items()):
+                    lines.append(f'{block}     slot hashed {key[:16]}… ' + '; '.join(op))
+                if not near:
+                    lines.append(f'{block}     no slot of this account under {path[:-1]!r} in the prestate traces')
     for field in ('codes', 'keys', 'headers'):
         if set(a[field]) != set(b[field]):
             lines.append(f'{block} {field} differ as sets')

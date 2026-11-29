@@ -73,7 +73,8 @@ a block number), and `SL_AFTER` (4) is the sequencer height to wait for before s
 proofs history from genesis, and `FOL_EXTRA` passes it more flags, such as
 `--engine.persistence-threshold 32` so the history holds the blocks those witnesses need.
 `devnet/witness-diff.py <tiger-rpc> <reth-rpc> <blocks…>` compares two nodes' witnesses on any
-chain and places each node only one of them has: its trie, nibble path, kind and parent.
+chain and places each node only one of them has (its trie, nibble path, kind and parent) with
+the block's operations on the storage slots under it, from the second node's prestate traces.
 
 ## EL differential
 
