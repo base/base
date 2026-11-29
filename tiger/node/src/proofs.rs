@@ -125,11 +125,19 @@ impl Node {
     /// parent is proven from the node's state, the datadir reverted to it, as base-reth without
     /// it serves: correct at any depth, slower the deeper.
     pub fn historical_witness(&self, block: &StoredBlock) -> Result<ExecutionWitness, RpcError> {
-        let parent_number = block.number().checked_sub(1).ok_or_else(|| no_state(0))?;
+        let parent_number = block.number().saturating_sub(1);
         let (store, parent, parts) = {
             let chain = self.chain.read().expect("chain lock");
             let store = chain.proofs.clone();
-            let parent = chain.block(&block.header.parent_hash).ok_or_else(|| no_state(parent_number))?;
+            // An unknown parent (the chain's first block's): base-reth with proofs history looks
+            // the state up by number (no state), without it by the parent's hash (not found).
+            let parent = chain.block(&block.header.parent_hash).ok_or_else(|| {
+                if store.is_some() {
+                    no_state(parent_number)
+                } else {
+                    RpcError::new(-32001, format!("block not found: hash {}", block.header.parent_hash))
+                }
+            })?;
             let parts = chain.state_parts(&parent).map_err(RpcError::internal)?;
             (store, parent, parts)
         };

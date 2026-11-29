@@ -294,17 +294,16 @@ pub fn build_witness(chain: &Chain, block: &StoredBlock, reads: &Reads) -> Resul
 }
 
 /// The headers a witness carries: from the oldest block hash `reads` read up to `parent`, as
-/// base-reth includes them. Cheap, so callers take them under the chain lock and build the rest
+/// base-reth includes them, stopping at the first it does not hold (base-reth's header range
+/// ends there, so a range starting below the first block has none). Cheap, so callers take them under the chain lock and build the rest
 /// ([`build_witness_with`]) after releasing it.
 pub fn witness_headers(chain: &Chain, parent: &StoredBlock, reads: &Reads) -> Vec<Bytes> {
     let hashes = chain.block_hashes(parent);
     let oldest = reads.block_numbers.first().copied().unwrap_or(parent.number()).min(parent.number());
     let mut headers = Vec::new();
     for number in oldest..=parent.number() {
-        let Some(hash) = hashes.get(&number) else { continue };
-        if let Some(ancestor) = chain.block(hash) {
-            headers.push(Bytes::from(alloy_rlp::encode(&ancestor.header)));
-        }
+        let Some(ancestor) = hashes.get(&number).and_then(|hash| chain.block(hash)) else { break };
+        headers.push(Bytes::from(alloy_rlp::encode(&ancestor.header)));
     }
     headers
 }
@@ -833,8 +832,11 @@ mod tests {
 
         let unknown = node.rpc("debug_executionWitness", &json!(["0x9"])).unwrap_err();
         assert_eq!(unknown.code, -32001, "{}", unknown.message);
-        let not_held = node.rpc("debug_executionWitness", &json!(["0x0"])).unwrap_err();
-        assert_eq!(not_held.code, -32603, "{}", not_held.message);
+        // The first block's parent is unknown: base-reth's header-not-found for its hash.
+        let first = node.rpc("debug_executionWitness", &json!(["0x0"])).unwrap_err();
+        assert_eq!((first.code, first.message.as_str()), (-32001, format!("block not found: hash {}", B256::ZERO).as_str()));
+        // base-reth's pending block is its latest.
+        assert_eq!(node.rpc("debug_executionWitness", &json!(["pending"])).unwrap(), by_hash);
         let canonical = node.rpc("debug_executionWitness", &json!(["0x1", "canonical"])).unwrap_err();
         assert_eq!(canonical.code, -32602, "{}", canonical.message);
     }

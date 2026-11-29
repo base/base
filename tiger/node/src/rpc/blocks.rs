@@ -47,7 +47,10 @@ impl Node {
             "debug_getRawHeader" => self.raw_block_param(p).map(|block| json!(Bytes::from(alloy_rlp::encode(&block.header)))),
             "debug_getRawBlock" => self.raw_block_param(p).map(|block| json!(Bytes::from(alloy_rlp::encode(Self::consensus_block(&block))))),
             "debug_executionWitness" => {
-                self.raw_block_param(p).and_then(|block| Ok(json!(self.execution_witness(&block, p.get(1))?)))
+                // base-reth's pending block is its latest (a Base node builds none of its own).
+                let pending = p.get(0).and_then(Value::as_str) == Some("pending");
+                let block = if pending { self.raw_block_param(&json!(["latest"])) } else { self.raw_block_param(p) };
+                block.and_then(|block| Ok(json!(self.execution_witness(&block, p.get(1))?)))
             }
             "debug_executionWitnessByBlockHash" => param::<B256>(p, 0).and_then(|_| {
                 let block = self.find_block(p.get(0))?.ok_or_else(|| Self::block_not_found(p.get(0)))?;
