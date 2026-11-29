@@ -19,7 +19,7 @@ use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_trie::{KECCAK_EMPTY, Nibbles};
 use base_tiger_store::{
     Account, AccountBeforeTx, BytecodeCodec, Datadir, Db, History, Reader, RocksTable, Ro, Rw, Segment, StorageBeforeTx,
-    StorageEntry, StoreError, Table, Txn, WriteTxn, put_compact_u256,
+    StorageEntry, StoreError, Table, TrieCodec, Txn, WriteTxn, put_compact_u256,
 };
 
 use crate::{
@@ -385,6 +385,80 @@ impl StateDb {
     /// Begins the write transaction (shared with the node's own tables).
     pub fn write(&self) -> Result<WriteTxn<'_>, TrieError> {
         Ok(self.datadir.write()?)
+    }
+
+    /// Reads, from `threads` read transactions at once, the table entries that committing
+    /// `blocks` (in order, each with the root prepared while validating it) looks up or rewrites:
+    /// the hashed accounts and slots the changesets read and the hashed state overwrites, and the
+    /// trie nodes a reused prepared root replaces. The serial write transaction then finds their
+    /// pages in the page cache instead of faulting each one in from disk in turn. Reads only;
+    /// a batch's commit waited on such faults for 20 to 110 s of its wall time.
+    pub fn prefetch(&self, blocks: &[(&BlockChanges, Option<&PreparedRoot>)], threads: usize) -> Result<(), TrieError> {
+        if threads == 0 {
+            return Ok(());
+        }
+        let mut accounts = BTreeSet::new();
+        let mut slots = BTreeSet::new();
+        let mut account_nodes = BTreeSet::new();
+        let mut storage_nodes = BTreeSet::new();
+        for (changes, prepared) in blocks {
+            let hashed;
+            let state = match prepared {
+                Some(prepared) => &prepared.state,
+                None => {
+                    hashed = changes.hashed();
+                    &hashed
+                }
+            };
+            accounts.extend(state.accounts.keys().copied());
+            for (key, storage) in &state.storages {
+                slots.extend(storage.slots.keys().map(|slot| (*key, *slot)));
+            }
+            if let Some(PreparedTrie::Full(_, updates)) = prepared.and_then(|prepared| prepared.trie.as_ref()) {
+                account_nodes.extend(updates.account_nodes.keys().map(TrieCodec::packed_key));
+                for (key, trie) in &updates.storage_tries {
+                    storage_nodes.extend(trie.nodes.keys().map(|path| (*key, TrieCodec::packed_key(path))));
+                }
+            }
+        }
+        enum Read {
+            Account(B256),
+            Slot(B256, B256),
+            AccountNode([u8; 33]),
+            StorageNode(B256, [u8; 33]),
+        }
+        // Sorted within each table, so each thread walks neighbouring pages.
+        let reads: Vec<Read> = accounts
+            .into_iter()
+            .map(Read::Account)
+            .chain(slots.into_iter().map(|(key, slot)| Read::Slot(key, slot)))
+            .chain(account_nodes.into_iter().map(Read::AccountNode))
+            .chain(storage_nodes.into_iter().map(|(key, path)| Read::StorageNode(key, path)))
+            .collect();
+        let db = &self.datadir.db;
+        let chunk = reads.len().div_ceil(threads).max(1);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = reads
+                .chunks(chunk)
+                .map(|reads| {
+                    scope.spawn(move || -> Result<(), TrieError> {
+                        let txn = db.read()?;
+                        let mut storages = txn.cursor(db.dbi(Table::HashedStorages))?;
+                        let mut storage_trie = txn.cursor(db.dbi(Table::StoragesTrie))?;
+                        for read in reads {
+                            match read {
+                                Read::Account(key) => drop(txn.get(db.dbi(Table::HashedAccounts), key.as_slice())?),
+                                Read::Slot(key, slot) => drop(storages.seek_dup(key.as_slice(), slot.as_slice())?),
+                                Read::AccountNode(path) => drop(txn.get(db.dbi(Table::AccountsTrie), path)?),
+                                Read::StorageNode(key, path) => drop(storage_trie.seek_dup(key.as_slice(), path)?),
+                            }
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            workers.into_iter().try_for_each(|worker| worker.join().expect("prefetch thread"))
+        })
     }
 
     /// Writes block `number`'s state changes into `w`: flat state, trie nodes, code, changesets,

@@ -68,6 +68,9 @@ pub const PERSISTENCE_BACKPRESSURE_THRESHOLD: u64 = 160;
 /// up). Base finalizes well within this (about 2 hours of 2 s blocks); an unwind deeper than it
 /// recomputes the trie instead and may fail as unknown. About 575 KB per mainnet block.
 const UNWIND_JOURNAL_BLOCKS: u64 = 4096;
+/// Read transactions that warm a persistence batch's pages before its commit
+/// ([`StateDb::prefetch`]); `TIGER_PREFETCH_THREADS` overrides it, 0 turns the prefetch off.
+const PREFETCH_THREADS: usize = 8;
 const FORKCHOICE_KEY: &[u8] = b"forkchoice";
 /// The `TigerForkchoice` key of a stateless datadir's start block number (big-endian).
 const START_KEY: &[u8] = b"stateless-start";
@@ -406,6 +409,21 @@ impl PersistBatch {
     /// lock. Returns `false`, committing nothing, when a reorg since the batch was taken made
     /// it stale.
     pub fn commit(&self) -> Result<bool, String> {
+        let blocks = self
+            .blocks
+            .iter()
+            .map(|(block, validation)| {
+                let changes = block.changes.as_deref().ok_or_else(|| format!("state of block {} is gone", block.hash))?;
+                let prepared = match validation.as_deref() {
+                    Some(Validation::Prepared(prepared)) => Some(&**prepared),
+                    _ => None,
+                };
+                Ok((changes, prepared))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        // Before the write lock: the commit's reads then hit the page cache.
+        let threads = std::env::var("TIGER_PREFETCH_THREADS").ok().and_then(|n| n.parse().ok()).unwrap_or(PREFETCH_THREADS);
+        self.db.prefetch(&blocks, threads).map_err(|error| error.to_string())?;
         let mut w = self.db.write().map_err(|error| error.to_string())?;
         // A reorg bumps the epoch before it waits for this write transaction.
         if self.epoch.load(Ordering::SeqCst) != self.started {
@@ -415,12 +433,8 @@ impl PersistBatch {
         if tip != Some(self.disk.0) {
             return Err(format!("persisting on block {}, but the datadir tip is {tip:?}", self.disk.0));
         }
-        for (block, validation) in &self.blocks {
-            let changes = block.changes.as_ref().ok_or_else(|| format!("state of block {} is gone", block.hash))?;
-            let prepared = match validation.as_deref() {
-                Some(Validation::Prepared(prepared)) => Some(&**prepared),
-                _ => None,
-            };
+        for ((block, _), (changes, prepared)) in self.blocks.iter().zip(&blocks) {
+            let (changes, prepared) = (*changes, *prepared);
             let root = self
                 .db
                 .commit_prepared(&mut w, block.number(), changes, prepared)
