@@ -196,7 +196,7 @@ impl Node {
             self.prewarm(header, *hash);
         }
         let mut imported = 0;
-        let mut pipelined = false;
+        let mut pipelined = self.upstream_witnesses();
         for (index, (header, hash, transactions)) in blocks.iter().enumerate() {
             if pipelined {
                 self.prefetch_witnesses(blocks[index..].iter().map(|(header, hash, _)| (*hash, header.number)));
@@ -268,13 +268,14 @@ impl Node {
         self.advance_canonical(hash)
     }
 
-    /// Requests the witnesses of the first [`Node::witness_window`] of `blocks` (in import order)
-    /// not fetched or on their way, once a stretch's import has needed a witness: they are
+    /// Requests the witnesses of the first [`crate::Witnesses::window`] of `blocks` (in import order)
+    /// not fetched or on their way, when blocks import from the upstream's witnesses or once a
+    /// stretch's import has needed one: they are
     /// fetched in parallel while the blocks before them import, instead of one at a time as each
     /// import asks.
     fn prefetch_witnesses(&self, blocks: impl Iterator<Item = (B256, u64)>) {
         let Some(witnesses) = &self.witnesses else { return };
-        for (hash, number) in blocks.take(self.witness_window) {
+        for (hash, number) in blocks.take(witnesses.window()) {
             witnesses.request(hash, number);
         }
     }
@@ -346,7 +347,7 @@ impl Node {
             self.prewarm(&header.header, header.hash);
         }
         let mut imported = 0;
-        let mut pipelined = false;
+        let mut pipelined = self.upstream_witnesses();
         for (index, (header, body)) in headers.iter().zip(bodies).enumerate() {
             if pipelined {
                 self.prefetch_witnesses(headers[index..].iter().map(|header| (header.hash, header.header.number)));

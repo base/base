@@ -318,7 +318,9 @@ impl NodeArgs {
             node.witness_cache = Some(if lag == 0 { cache } else { cache.live_only(std::time::Duration::from_secs(lag)) });
         }
         node.rpc_config = self.rpc;
-        node.witness_window = self.witness_window;
+        if let Some(witnesses) = &node.witnesses {
+            witnesses.set_window(self.witness_window);
+        }
         node.chain.get_mut().expect("chain lock").set_persistence(self.persistence.0, self.persistence.1, self.persistence.2)?;
         let node = Arc::new(node);
         node.start_witness_builder()?;

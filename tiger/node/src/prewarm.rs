@@ -54,20 +54,10 @@ const IDLE_POLL: Duration = Duration::from_millis(200);
 pub struct Prewarm {
     queue: Mutex<BTreeMap<u64, (u64, B256)>>,
     queued: Condvar,
-    /// Whether the upstream is a tiger full node, which keeps the witnesses of its latest blocks
-    /// built (`web3_clientVersion` `tiger/…`).
-    tiger_upstream: bool,
-    /// The highest block number queued so far: about the upstream's head.
-    highest: std::sync::atomic::AtomicU64,
-    /// The least depth below [`Self::highest`] at which the upstream refused proofs
-    /// (`--rpc.eth-proof-window`, 0 by default on base-reth and tiger), `u64::MAX` before any:
-    /// blocks that deep import from their witnesses.
-    refused_depth: std::sync::atomic::AtomicU64,
+    /// Whether the upstream serves `debug_executionWitness`: blocks then import from their
+    /// witnesses, fetched ahead in parallel, with proofs only as a fallback.
+    witness_upstream: bool,
 }
-
-/// Blocks below the highest known one whose witness a tiger upstream still holds built: under its
-/// `--rpc.witness-blocks` (128) and the 60 s it builds witnesses for (300 blocks).
-const UPSTREAM_WITNESS_WINDOW: u64 = 96;
 
 impl Node {
     /// Starts the prewarm workers (a stateless node only).
@@ -75,14 +65,20 @@ impl Node {
         if self.upstream.is_none() {
             return;
         }
-        let tiger_upstream = self.upstream.as_ref().is_some_and(|upstream| {
-            upstream.call("web3_clientVersion", serde_json::json!([])).is_ok_and(|version| version.as_str().is_some_and(|version| version.starts_with("tiger/")))
-                && upstream.call("debug_executionWitness", serde_json::json!(["latest"])).is_ok()
-        });
-        if tiger_upstream {
-            eprintln!("tiger: the upstream is tiger: blocks near its head import from its witnesses");
+        // A tiger upstream serves the witnesses of its latest blocks built as it imported them,
+        // and older ones from its proofs-history index; base-reth executes the block again.
+        // Either way one call per block, many at once, beats proofs of the keys a trace names:
+        // two traces (each executing the block again) and rounds of proofs, each a round trip
+        // in series, which a deep or busy upstream answers slowly (fuzz finding S3, eagle's
+        // mainnet run).
+        let witness_upstream = self
+            .upstream
+            .as_ref()
+            .is_some_and(|upstream| upstream.call("debug_executionWitness", serde_json::json!(["latest"])).is_ok());
+        if witness_upstream {
+            eprintln!("tiger: the upstream serves execution witnesses: blocks import from them");
         }
-        let prewarm = Prewarm { tiger_upstream, refused_depth: u64::MAX.into(), ..Prewarm::default() };
+        let prewarm = Prewarm { witness_upstream, ..Prewarm::default() };
         assert!(self.prewarm.set(prewarm).is_ok(), "prewarm starts once");
         for _ in 0..PREWARM_WORKERS {
             let node = Arc::clone(self);
@@ -98,7 +94,6 @@ impl Node {
     /// Queues block `header` (hash `hash`) for prewarming (no-op unless prewarming runs).
     pub fn prewarm(&self, header: &Header, hash: B256) {
         let Some(prewarm) = self.prewarm.get() else { return };
-        prewarm.highest.fetch_max(header.number, Ordering::Relaxed);
         let mut queue = prewarm.queue.lock().expect("prewarm queue");
         queue.entry(header.number).or_insert((header.timestamp, hash));
         while queue.len() > MAX_QUEUED {
@@ -107,31 +102,10 @@ impl Node {
         prewarm.queued.notify_one();
     }
 
-    /// Whether block `number` imports from the upstream's witness rather than from proofs of the
-    /// keys its trace names: always once the upstream refused proofs, and near a tiger upstream's
-    /// head, which builds the witnesses of its latest blocks as it imports them, so one call
-    /// serves the block where proofs cost it two traces (each executing the block again) and a
-    /// batch of proofs.
-    pub fn upstream_witness(&self, number: u64) -> bool {
-        self.prewarm.get().is_some_and(|prewarm| {
-            // Block `number`'s proofs are taken at its parent, one deeper.
-            let depth = prewarm.highest.load(Ordering::Relaxed).saturating_sub(number) + 1;
-            depth >= prewarm.refused_depth.load(Ordering::Relaxed)
-                || (prewarm.tiger_upstream && depth <= UPSTREAM_WITNESS_WINDOW)
-        })
-    }
-
-    /// Notes `error` from proofs at block `number`: when the upstream refused them for its proof
-    /// window, blocks as deep import from witnesses instead of spending traces and refused proofs.
-    pub fn proofs_refused(&self, number: u64, error: &str) {
-        let Some(prewarm) = self.prewarm.get() else { return };
-        if !error.contains("exceeds maximum proof window") {
-            return;
-        }
-        let depth = prewarm.highest.load(Ordering::Relaxed).saturating_sub(number);
-        if depth < prewarm.refused_depth.fetch_min(depth, Ordering::Relaxed) {
-            eprintln!("tiger: the upstream refuses proofs {depth} blocks below its head (its proof window): blocks as deep import from witnesses");
-        }
+    /// Whether blocks import from the upstream's witnesses rather than from proofs of the keys
+    /// their traces name (see [`Node::start_prewarm`]).
+    pub fn upstream_witnesses(&self) -> bool {
+        self.prewarm.get().is_some_and(|prewarm| prewarm.witness_upstream)
     }
 
     /// The lowest queued block above the head and within [`PREWARM_AHEAD`] of it, waiting for
@@ -156,7 +130,7 @@ impl Node {
 
     fn prewarm_block(&self, number: u64, timestamp: u64, hash: B256) {
         let Some(upstream) = &self.upstream else { return };
-        if self.upstream_witness(number) {
+        if self.upstream_witnesses() {
             if let Some(witnesses) = &self.witnesses {
                 witnesses.request(hash, number);
             }
@@ -192,12 +166,12 @@ impl Node {
                         let _ = state.storage(address, slot);
                     }
                 }
-                (state.take_misses(), (head.hash, head.number()))
+                (state.take_misses(), head.hash)
             };
             if misses.is_empty() {
                 break;
             }
-            let Ok(proofs) = self.fetch_proofs(tip.0, tip.1, &misses) else { return };
+            let Ok(proofs) = self.fetch_proofs(tip, &misses) else { return };
             let chain = self.chain.read().expect("chain lock");
             if Self::absorb(&chain, &proofs).is_err() {
                 return;

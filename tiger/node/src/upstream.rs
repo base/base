@@ -423,6 +423,7 @@ pub struct BlockKeys {
 pub struct Witnesses {
     jobs: Mutex<mpsc::Sender<(B256, u64, bool)>>,
     shared: Arc<(Mutex<WitnessSlots>, Condvar)>,
+    window: std::sync::atomic::AtomicUsize,
 }
 
 /// Fetched and in-flight witnesses, by block hash.
@@ -484,14 +485,30 @@ impl Witnesses {
                 }
             });
         }
-        Self { jobs: Mutex::new(sender), shared }
+        Self { jobs: Mutex::new(sender), shared, window: crate::Node::WITNESS_WINDOW.into() }
     }
 
     /// Starts fetching the witness of block `hash` (number `number`) unless it is fetched or on
-    /// its way.
+    /// its way, or [`Self::window`] fetches are in flight (a prefetch, asked again as the import
+    /// moves on).
     pub fn request(&self, hash: B256, number: u64) {
+        self.send(hash, number, self.window());
+    }
+
+    /// Blocks whose witnesses are fetched at once ahead of the import
+    /// (`--stateless.witness-window`).
+    pub fn window(&self) -> usize {
+        self.window.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets [`Self::window`], at most [`WITNESS_WORKERS`].
+    pub fn set_window(&self, blocks: usize) {
+        self.window.store(blocks.clamp(1, WITNESS_WORKERS), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn send(&self, hash: B256, number: u64, max_inflight: usize) {
         let mut slots = self.shared.0.lock().expect("witness slots");
-        if slots.ready.contains_key(&hash) || !slots.inflight.insert(hash) {
+        if slots.ready.contains_key(&hash) || slots.inflight.len() >= max_inflight || !slots.inflight.insert(hash) {
             return;
         }
         let by_hash = slots.by_hash.contains(&hash);
@@ -553,7 +570,8 @@ impl Witnesses {
     /// Requests the witness of block `hash` and waits until it has arrived (it stays for
     /// [`Self::take`]), at most `timeout`. Returns whether it arrived.
     pub fn wait(&self, hash: B256, number: u64, timeout: Duration) -> bool {
-        self.request(hash, number);
+        // The block being imported is fetched whatever the window holds.
+        self.send(hash, number, usize::MAX);
         let (slots, ready) = &*self.shared;
         let slots = slots.lock().expect("witness slots");
         let (slots, _) = ready

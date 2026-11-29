@@ -81,9 +81,6 @@ pub struct Node {
     pub upstream: Option<crate::Upstream>,
     /// Execution witnesses fetched ahead from the upstream (a stateless node).
     pub witnesses: Option<crate::Witnesses>,
-    /// Blocks ahead whose witnesses a stateless node's import fetches at once
-    /// (`--stateless.witness-window`).
-    pub witness_window: usize,
     /// The prewarm queue of a stateless node, once started.
     pub prewarm: OnceLock<crate::Prewarm>,
     /// The persistence thread of a full state, once started.
@@ -169,7 +166,6 @@ impl Node {
             #[cfg(not(feature = "tp2p"))]
             witnesses: upstream.as_ref().map(|(upstream, _)| crate::Witnesses::new(upstream)),
             upstream: upstream.map(|(upstream, _)| upstream),
-            witness_window: Self::WITNESS_WINDOW,
         })
     }
 
