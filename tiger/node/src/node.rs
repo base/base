@@ -62,6 +62,8 @@ impl RpcError {
 pub struct Node {
     /// The chain's parameters.
     pub spec: ChainSpec,
+    /// The genesis file's `config` section (`debug_chainConfig`, `admin_nodeInfo`).
+    pub chain_config: alloy_genesis::ChainConfig,
     /// The block tree and state.
     pub chain: RwLock<Chain>,
     /// Engine API state; its lock also serializes Engine API calls.
@@ -135,6 +137,7 @@ impl Node {
     /// upstream's block `start` (a number or tag), and missing state is read from the upstream.
     pub fn open(datadir: &Path, genesis: Genesis, upstream: Option<(crate::Upstream, String)>) -> Result<Self, String> {
         let spec = genesis.chain.clone();
+        let chain_config = genesis.config.clone();
         let stateless = upstream.as_ref().map(|(upstream, block)| crate::StatelessStart { upstream, block });
         let chain = Chain::open(datadir, genesis, stateless)?;
         #[cfg(feature = "tp2p")]
@@ -143,6 +146,7 @@ impl Node {
             #[cfg(feature = "tp2p")]
             tp2p: std::sync::Arc::clone(&source.tp2p),
             spec,
+            chain_config,
             chain: RwLock::new(chain),
             engine: Mutex::new(EngineState::default()),
             sync: OnceLock::new(),

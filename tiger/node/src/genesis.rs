@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use alloy_consensus::{EMPTY_ROOT_HASH, Header, constants::EMPTY_WITHDRAWALS};
 use alloy_eips::{eip1559::INITIAL_BASE_FEE, eip7685::EMPTY_REQUESTS_HASH};
-use alloy_genesis::Genesis as GethGenesis;
+use alloy_genesis::{ChainConfig, Genesis as GethGenesis};
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256, b256, keccak256};
 use base_common_consensus::Predeploys;
 use base_common_genesis::{
@@ -34,6 +34,8 @@ pub struct Genesis {
     /// The genesis state, when known. Built-in chains carry none: a node joins them from a
     /// datadir or a stateless start, never by replaying from genesis.
     pub alloc: Option<Arc<BTreeMap<Address, GenesisAccount>>>,
+    /// The genesis file's `config` section, as `debug_chainConfig` starts from it.
+    pub config: ChainConfig,
 }
 
 /// Base's fields in a genesis file's `config`.
@@ -64,6 +66,10 @@ struct FeeInfo {
 }
 
 impl Genesis {
+    /// The `config` section of base-reth's bundled Base mainnet genesis file.
+    const BASE_MAINNET_CONFIG: &str = r#"{"chainId":8453,"homesteadBlock":0,"eip150Block":0,"eip155Block":0,"eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,"istanbulBlock":0,"muirGlacierBlock":0,"berlinBlock":0,"londonBlock":0,"arrowGlacierBlock":0,"grayGlacierBlock":0,"mergeNetsplitBlock":0,"bedrockBlock":0,"regolithTime":1686789347,"terminalTotalDifficulty":0,"terminalTotalDifficultyPassed":true,"optimism":{"eip1559Elasticity":6,"eip1559Denominator":50}}"#;
+    /// The `config` section of base-reth's bundled Base Sepolia genesis file.
+    const BASE_SEPOLIA_CONFIG: &str = r#"{"chainId":84532,"homesteadBlock":0,"eip150Block":0,"eip155Block":0,"eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,"istanbulBlock":0,"muirGlacierBlock":0,"berlinBlock":0,"londonBlock":0,"arrowGlacierBlock":0,"grayGlacierBlock":0,"mergeNetsplitBlock":0,"bedrockBlock":0,"regolithTime":1695768288,"terminalTotalDifficulty":0,"terminalTotalDifficultyPassed":true,"optimism":{"eip1559Elasticity":10,"eip1559Denominator":50}}"#;
     /// Base mainnet's legacy genesis hash.
     const BASE_MAINNET_HASH: B256 =
         b256!("f712aa9241cc24369b143cf6dce85f0902a9731e70d66818a3a5845b296c73dd");
@@ -76,9 +82,9 @@ impl Genesis {
     pub fn load(chain: &str, activations: &[(BaseUpgrade, UpgradeActivation)]) -> Result<Self, String> {
         match chain {
             "base" | "base-mainnet" => {
-                Self::built_in(ChainSpec::base_mainnet(), Self::BASE_MAINNET_HASH, activations)
+                Self::built_in(ChainSpec::base_mainnet(), Self::BASE_MAINNET_HASH, Self::BASE_MAINNET_CONFIG, activations)
             }
-            "base-sepolia" => Self::built_in(ChainSpec::base_sepolia(), Self::BASE_SEPOLIA_HASH, activations),
+            "base-sepolia" => Self::built_in(ChainSpec::base_sepolia(), Self::BASE_SEPOLIA_HASH, Self::BASE_SEPOLIA_CONFIG, activations),
             path => {
                 let json = std::fs::read_to_string(path)
                     .map_err(|error| format!("reading genesis {path}: {error}"))?;
@@ -92,6 +98,7 @@ impl Genesis {
     fn built_in(
         mut chain: ChainSpec,
         hash: B256,
+        config: &str,
         activations: &[(BaseUpgrade, UpgradeActivation)],
     ) -> Result<Self, String> {
         Self::apply_activations(&mut chain, activations)?;
@@ -100,7 +107,8 @@ impl Genesis {
             timestamp: chain.genesis_timestamp,
             ..Header::default()
         };
-        Ok(Self { chain, header, hash, alloc: None })
+        let config = serde_json::from_str(config).expect("built-in genesis config parses");
+        Ok(Self { chain, header, hash, alloc: None, config })
     }
 
     /// Applies an L1 upgrade-signal schedule to `chain`'s upgrades, as base-reth's
@@ -201,7 +209,7 @@ impl Genesis {
         let state = build_state(&alloc);
         let header = Self::header(&genesis, &chain, &alloc, state);
         let hash = header.hash_slow();
-        Ok(Self { chain, header, hash, alloc: Some(Arc::new(alloc)) })
+        Ok(Self { chain, header, hash, alloc: Some(Arc::new(alloc)), config: genesis.config.clone() })
     }
 
     /// The genesis header (`reth_chainspec::make_genesis_header` plus Base's Isthmus

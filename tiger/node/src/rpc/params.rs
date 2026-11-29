@@ -165,7 +165,27 @@ impl crate::Node {
             "eth_getBlockByNumber" => {
                 signature!(raw; number "number" "number": req BlockNumberOrTag, full "full" "full": req bool)
             }
-            "eth_getBlockReceipts" | "debug_getRawHeader" | "debug_getRawBlock" | "debug_getRawReceipts" => {
+            "debug_chainConfig" => Vec::new(),
+            "debug_codeByHash" => {
+                signature!(raw; hash "hash" "hash": req B256, block_id "block_id" "blockId": opt BlockId)
+            }
+            "debug_getModifiedAccountsByHash" => signature!(raw;
+                start_hash "start_hash" "startHash": req B256,
+                end_hash "end_hash" "endHash": req B256),
+            "debug_getModifiedAccountsByNumber" => signature!(raw;
+                start_number "start_number" "startNumber": req u64,
+                end_number "end_number" "endNumber": req u64),
+            "debug_storageRangeAt" => signature!(raw;
+                block_hash "block_hash" "blockHash": req B256,
+                tx_idx "tx_idx" "txIdx": req usize,
+                contract_address "contract_address" "contractAddress": req Address,
+                key_start "key_start" "keyStart": req B256,
+                max_result "max_result" "maxResult": req u64),
+            "eth_getBlockReceipts"
+            | "debug_getRawHeader"
+            | "debug_getRawBlock"
+            | "debug_getRawReceipts"
+            | "debug_getRawTransactions" => {
                 signature!(raw; block_id "block_id" "blockId": req BlockId)
             }
             "debug_executionWitness" => {
