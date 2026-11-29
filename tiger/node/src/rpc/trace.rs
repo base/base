@@ -5,7 +5,7 @@
 
 use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 
-use alloy_consensus::transaction::{Recovered, SignerRecoverable};
+use alloy_consensus::{Transaction, transaction::{Recovered, SignerRecoverable}};
 use alloy_rlp::Decodable;
 use alloy_eips::{BlockId, BlockNumberOrTag, eip2718::Encodable2718};
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, Log, U64, U256, map::HashSet};
@@ -23,11 +23,12 @@ use alloy_rpc_types_trace::geth::{
 };
 use base_common_consensus::BaseTxEnvelope as SignedTx;
 use base_common_rpc_types::BaseTransactionRequest;
-use base_tiger_evm::{BaseBlockExecutor, BaseEvmTypes, BaseTxEnvelope, L1BlockInfo, Transactions};
+use base_tiger_evm::{BaseBlockExecutor, BaseEvmTypes, BaseTxEnvelope, BaseTxHandlerHooks, L1BlockInfo, Transactions};
 use evm2::{
     AccountInfo, Evm, EvmFeatures, EvmTypesHost, ExecutedTx, Inspector, TxResultWithState,
     evm::{AccountChangeRef, Db, DynDatabase, PendingState, StateChangeSink, StateChangeSource, StorageChange},
     interpreter::{InstrStop, Interpreter, Message, MessageKind, MessageResult, op, opcode::OpCode},
+    registry::HandlerError,
 };
 use evm2_inspectors::tracing::{
     DebugInspector, DebugInspectorError, TracingInspector, TracingInspectorConfig, TransactionContext,
@@ -879,7 +880,7 @@ impl Node {
         }
         self.replay(&block, |executor, transactions, parent| {
             for tx in &transactions[..tx_index] {
-                executor.execute_transaction(tx).map_err(|error| Self::base_tx_rejected(error, tx.signer()))?;
+                executor.execute_transaction(tx).map_err(|error| Self::replay_rejected(error, tx, executor.evm_mut()))?;
             }
             let evm = executor.evm_mut();
             let mut call = CallBlock {
@@ -930,6 +931,34 @@ impl Node {
         serialized(&trace)
     }
 
+    /// reth's error for a traced transaction the executor rejected. An underfunded standard
+    /// transaction gets base-reth's have/want: its handler first takes the L1 data and operator
+    /// fees from the balance, then checks revm's `max_balance_spending` (gas limit × fee cap in
+    /// u128, plus value) against what is left.
+    pub(super) fn replay_rejected(error: HandlerError, tx: &Recovered<BaseTxEnvelope>, evm: &mut Evm<'_, BaseEvmTypes>) -> RpcError {
+        let Some(standard) = tx.inner().as_standard() else { return Self::base_tx_rejected(error, tx.signer()) };
+        if error != HandlerError::InsufficientFunds {
+            return Self::base_tx_rejected(error, tx.signer());
+        }
+        let balance = match evm.read_account_info(&tx.signer()) {
+            Ok(account) => account.map_or(U256::ZERO, |account| account.balance),
+            Err(error) => return RpcError::internal(format!("{error:?}")),
+        };
+        let fees = BaseTxHandlerHooks::l1_fee(evm, tx.inner())
+            .saturating_add(BaseTxHandlerHooks::operator_fee(evm, tx.inner(), standard.gas_limit()));
+        let insufficient = |have: U256, want: U256| {
+            RpcError::new(-32003, format!("insufficient funds for gas * price + value: have {have} want {want}"))
+        };
+        let Some(left) = balance.checked_sub(fees) else { return insufficient(balance, fees) };
+        let spending = u128::from(standard.gas_limit())
+            .checked_mul(standard.max_fee_per_gas())
+            .and_then(|fee| U256::from(fee).checked_add(standard.value()));
+        match spending {
+            Some(spending) => insufficient(left, spending),
+            None => RpcError::new(-32003, "gas uint64 overflow"),
+        }
+    }
+
     /// Runs the call `tx` on `evm` under a `DebugInspector` for `opts`: its trace, and its
     /// result and pending state.
     fn geth_call_on(
@@ -966,7 +995,7 @@ impl Node {
         if target.is_pending() || replayed != block.transactions.len() {
             return self.replay(&block, |executor, transactions, parent| {
                 for tx in transactions.iter().take(replayed) {
-                    executor.execute_transaction(tx).map_err(|error| Self::base_tx_rejected(error, tx.signer()))?;
+                    executor.execute_transaction(tx).map_err(|error| Self::replay_rejected(error, tx, executor.evm_mut()))?;
                 }
                 let evm = executor.evm_mut();
                 let call = CallBlock {
@@ -1596,7 +1625,7 @@ impl Node {
             let mut traces = Vec::with_capacity(traced.len());
             for (index, tx) in transactions[..traced.end].iter().enumerate() {
                 if index < traced.start {
-                    executor.execute_transaction(tx).map_err(|error| Self::base_tx_rejected(error, tx.signer()))?;
+                    executor.execute_transaction(tx).map_err(|error| Self::replay_rejected(error, tx, executor.evm_mut()))?;
                     continue;
                 }
                 let shared = Shared::new(match first.take() {
@@ -1606,7 +1635,7 @@ impl Node {
                 executor.evm_mut().set_inspector(shared.handle());
                 let detached = executor.execute_transaction_detached(tx);
                 executor.evm_mut().clear_inspector();
-                let detached = detached.map_err(|error| Self::base_tx_rejected(error, tx.signer()))?;
+                let detached = detached.map_err(|error| Self::replay_rejected(error, tx, executor.evm_mut()))?;
                 traces.push(read(index, tx, shared.into_inner(), &detached, executor.evm_mut())?);
                 executor.commit_detached(&detached);
             }
@@ -2362,6 +2391,24 @@ fa5000";
         let raw = call(&node, "debug_getRawBlock", json!(["0x1"]))["result"].clone();
         let by_number = call(&node, "debug_traceBlockByNumber", json!(["0x1", { "tracer": "callTracer" }]))["result"].clone();
         assert_eq!(call(&node, "debug_traceBlock", json!([raw, { "tracer": "callTracer" }]))["result"], by_number);
+        // An underfunded transaction fails with base-reth's have (the balance less the L1 fee)
+        // and want (gas limit × gas price + value).
+        let funds = 1_000_000_000_000_000_000u64;
+        let raw: Bytes = serde_json::from_value(raw).unwrap();
+        let mut block = <alloy_consensus::Block<BaseTxEnvelope> as alloy_rlp::Decodable>::decode(&mut raw.as_ref()).unwrap();
+        let (rich, _) = signed(0, COUNTER.parse().unwrap(), funds, Bytes::new());
+        block.body.transactions[2] = <BaseTxEnvelope as alloy_eips::Decodable2718>::decode_2718(&mut rich.as_ref()).unwrap();
+        let raw = Bytes::from(alloy_rlp::encode(&block));
+        let rejected = error("debug_traceBlock", json!([raw, { "tracer": "callTracer" }]));
+        assert_eq!(rejected["code"], json!(-32003));
+        let message = rejected["message"].as_str().unwrap();
+        let (have, want) = message
+            .strip_prefix("insufficient funds for gas * price + value: have ")
+            .and_then(|rest| rest.split_once(" want "))
+            .unwrap_or_else(|| panic!("{message}"));
+        assert_eq!(want, (u128::from(funds) + 100_000 * 10).to_string());
+        let have: u64 = have.parse().unwrap();
+        assert!(have < funds && have > funds - 10_000, "the L1 fee comes off the balance: {message}");
         assert_eq!(
             error("debug_traceBlock", json!(["0x01"])),
             json!({ "code": -32603, "message": "failed to decode raw block unexpected string" })
