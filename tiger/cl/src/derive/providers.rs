@@ -110,6 +110,7 @@ pub struct L1ChainProvider {
     headers: Lru<B256, Header>,
     receipts: Lru<B256, Vec<Receipt>>,
     blocks: Lru<B256, (BlockInfo, Vec<TxEnvelope>)>,
+    live_reads: LiveReads,
     stats: Arc<Stats>,
 }
 
@@ -120,9 +121,11 @@ impl L1ChainProvider {
         trust_rpc: bool,
         l1_head: Arc<AtomicU64>,
         conf_depth: u64,
+        live_reads: LiveReads,
         stats: Arc<Stats>,
     ) -> Self {
         Self {
+            live_reads,
             l1,
             prefetch,
             trust_rpc,
@@ -194,7 +197,9 @@ impl ChainProvider for L1ChainProvider {
         let started = Instant::now();
         let block = self.l1.block(BlockTag::Number(number), false);
         self.stats.l1_rpc.add(started);
-        Ok(block?.ok_or(L1Error::BlockNotFound(number.into()))?.info())
+        let info = block?.ok_or(L1Error::BlockNotFound(number.into()))?.info();
+        self.live_reads.record(number, info.hash);
+        Ok(info)
     }
 
     async fn receipts_by_hash(&mut self, hash: B256) -> Result<Vec<Receipt>, L1Error> {
@@ -251,6 +256,7 @@ impl ChainProvider for L1ChainProvider {
 pub struct BeaconBlobProvider {
     l1: L1Client,
     prefetch: Option<Arc<Prefetcher>>,
+    live_reads: LiveReads,
     /// The hash of the L1 head the watcher last reported.
     l1_head_hash: Arc<Mutex<B256>>,
     genesis_time: u64,
@@ -262,12 +268,13 @@ impl BeaconBlobProvider {
     pub(crate) const fn new(
         l1: L1Client,
         prefetch: Option<Arc<Prefetcher>>,
+        live_reads: LiveReads,
         l1_head_hash: Arc<Mutex<B256>>,
         genesis_time: u64,
         seconds_per_slot: u64,
         stats: Arc<Stats>,
     ) -> Self {
-        Self { l1, prefetch, l1_head_hash, genesis_time, seconds_per_slot, stats }
+        Self { l1, prefetch, live_reads, l1_head_hash, genesis_time, seconds_per_slot, stats }
     }
 
     /// The beacon slot of an L1 block with timestamp `timestamp`.
@@ -299,9 +306,9 @@ impl BlobProvider for BeaconBlobProvider {
                 blob_hashes.iter().map(|hash| block.blobs.get(hash).cloned()).collect();
             // The beacon serves a slot's canonical blobs only, so blobs read ahead for a block
             // past finalized are served only while that block is still canonical: it is the L1
-            // head the watcher last reported, or the L1 node still has it at its number. A block
-            // reorged out goes to the beacon, which answers for the slot's new block, as
-            // base-consensus would.
+            // head the watcher last reported, the traversal's live read of its number just
+            // answered it, or the L1 node still has it at its number. A block reorged out goes to
+            // the beacon, which answers for the slot's new block, as base-consensus would.
             let canonical = || {
                 let started = Instant::now();
                 let info = self.l1.block_info(BlockTag::Number(block_ref.number));
@@ -309,7 +316,8 @@ impl BlobProvider for BeaconBlobProvider {
                 matches!(info, Ok(Some(info)) if info.hash == block_ref.hash)
             };
             let head = *self.l1_head_hash.lock().expect("L1 head hash") == block_ref.hash;
-            let blobs = blobs.filter(|_| block.finalized || head || canonical());
+            let live = self.live_reads.matches(block_ref);
+            let blobs = blobs.filter(|_| block.finalized || head || live || canonical());
             self.stats.count_prefetch(blobs.is_some());
             if let Some(blobs) = blobs {
                 #[cfg(test)]
@@ -411,6 +419,35 @@ pub struct EngineL2Provider {
 /// taking it from a block the driver already read, gives the same config.
 #[derive(Debug, Clone)]
 pub(crate) struct SystemConfigs(Arc<Mutex<Lru<B256, SystemConfig>>>);
+
+/// Entries in [`LiveReads`]: well beyond the L1 blocks one pipeline step reads.
+const LIVE_READS: usize = 256;
+
+/// The hash the L1 RPC last answered for each block number the chain provider read by number
+/// live (never from a cache), shared by the providers' clones. The blob provider takes a match
+/// for the block whose blobs it serves as the canonicality read it would otherwise make: the
+/// traversal confirmed that hash at that number moments before, under the same L1 head. Cleared
+/// on pipeline reset and when the L1 watcher reports a new head.
+#[derive(Debug, Clone)]
+pub(crate) struct LiveReads(Arc<Mutex<Lru<u64, B256>>>);
+
+impl LiveReads {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(Mutex::new(Lru::new(LIVE_READS))))
+    }
+
+    fn record(&self, number: u64, hash: B256) {
+        self.0.lock().expect("live reads").put(number, hash);
+    }
+
+    fn matches(&self, block: &BlockInfo) -> bool {
+        self.0.lock().expect("live reads").get(&block.number) == Some(&block.hash)
+    }
+
+    pub(crate) fn clear(&self) {
+        *self.0.lock().expect("live reads") = Lru::new(LIVE_READS);
+    }
+}
 
 impl SystemConfigs {
     pub(crate) fn new() -> Self {
@@ -558,6 +595,7 @@ mod tests {
             true,
             Arc::new(AtomicU64::new(0)),
             0,
+            LiveReads::new(),
             Arc::default(),
         );
         let mut traversal = PollingTraversal::new(chain, Arc::new(RollupConfig::default()));
@@ -676,7 +714,15 @@ mod tests {
         let prefetch = Arc::new(Prefetcher::holding(vec![canonical, orphan]));
         let l1 = L1Client::new(&serve_l1(), "http://127.0.0.1:1").unwrap();
         let head = Arc::new(Mutex::new(B256::ZERO));
-        let mut blobs = BeaconBlobProvider::new(l1, Some(prefetch), Arc::clone(&head), 0, 12, Arc::default());
+        let mut blobs = BeaconBlobProvider::new(
+            l1,
+            Some(prefetch),
+            LiveReads::new(),
+            Arc::clone(&head),
+            0,
+            12,
+            Arc::default(),
+        );
 
         let served = block_on(blobs.get_and_validate_blobs(&canonical_info, &[blob_hash])).unwrap();
         assert_eq!(served, vec![Box::new(Blob::repeat_byte(1))]);
@@ -689,6 +735,61 @@ mod tests {
         *head.lock().unwrap() = orphan_info.hash;
         let served = block_on(blobs.get_and_validate_blobs(&orphan_info, &[blob_hash])).unwrap();
         assert_eq!(served, vec![Box::new(Blob::repeat_byte(1))]);
+    }
+
+    /// Blobs read ahead for a block past finalized are served without a canonicality read when
+    /// the chain provider's last live read of its number answered its hash. A different answer,
+    /// or none, falls back to that read; and a reset forgets the answers.
+    #[test]
+    fn a_live_read_of_the_block_stands_for_the_canonicality_read() {
+        let blob_hash = B256::repeat_byte(7);
+        let prefetched = |header: Header| Prefetched {
+            info: BlockInfo::new(header.hash_slow(), header.number, header.parent_hash, header.timestamp),
+            finalized: false,
+            header,
+            transactions: None,
+            receipts: Vec::new(),
+            blobs: HashMap::from([(blob_hash, Box::new(Blob::repeat_byte(1)))]),
+        };
+        let (main, orphan, unread) = (prefetched(header(7)), prefetched(header_on(8, 8)), prefetched(header(9)));
+        let (main_info, orphan_info, unread_info) = (main.info, orphan.info, unread.info);
+        let prefetch = Arc::new(Prefetcher::holding(vec![main, orphan, unread]));
+        let node = TestL1::new(NO_FORK, 5, NO_FORK);
+        let l1 = L1Client::new(&serve_test_l1(Arc::clone(&node)), "http://127.0.0.1:1").unwrap();
+        let live = LiveReads::new();
+        let mut chain =
+            L1ChainProvider::new(l1.clone(), None, true, Arc::new(AtomicU64::new(0)), 0, live.clone(), Arc::default());
+        let mut blobs = BeaconBlobProvider::new(
+            l1,
+            Some(prefetch),
+            live.clone(),
+            Arc::new(Mutex::new(B256::ZERO)),
+            0,
+            12,
+            Arc::default(),
+        );
+        let calls = || node.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let blob = vec![Box::new(Blob::repeat_byte(1))];
+
+        // A recorded match: served with no RPC.
+        for number in [7, 8] {
+            block_on(chain.block_info_by_number(number)).unwrap();
+        }
+        let before = calls();
+        assert_eq!(block_on(blobs.get_and_validate_blobs(&main_info, &[blob_hash])).unwrap(), blob);
+        assert_eq!(calls(), before, "a recorded match made an RPC");
+        // A recorded mismatch: the canonicality read finds #8 reorged out, so the beacon (here
+        // unreachable) is asked.
+        let fetched = block_on(blobs.get_and_validate_blobs(&orphan_info, &[blob_hash]));
+        assert!(matches!(fetched, Err(BlobProviderError::Backend(_))), "{fetched:?}");
+        assert_eq!(calls(), before + 1, "a recorded mismatch skipped the canonicality read");
+        // No entry: the canonicality read finds #9 canonical.
+        assert_eq!(block_on(blobs.get_and_validate_blobs(&unread_info, &[blob_hash])).unwrap(), blob);
+        assert_eq!(calls(), before + 2, "no entry skipped the canonicality read");
+        // A reset forgets the answers: #7 is read again.
+        live.clear();
+        assert_eq!(block_on(blobs.get_and_validate_blobs(&main_info, &[blob_hash])).unwrap(), blob);
+        assert_eq!(calls(), before + 3, "a cleared entry skipped the canonicality read");
     }
 
     #[test]

@@ -450,6 +450,8 @@ pub(crate) mod tests {
         pub(crate) fork: AtomicU64,
         pub(crate) finalized: AtomicU64,
         pub(crate) finalized_fork: AtomicU64,
+        /// JSON-RPC calls answered.
+        pub(crate) calls: AtomicU64,
     }
 
     impl TestL1 {
@@ -458,6 +460,7 @@ pub(crate) mod tests {
                 fork: AtomicU64::new(fork),
                 finalized: AtomicU64::new(finalized),
                 finalized_fork: AtomicU64::new(finalized_fork),
+                calls: AtomicU64::new(0),
             })
         }
     }
@@ -506,6 +509,7 @@ pub(crate) mod tests {
                         reader.read_exact(&mut body).unwrap();
                         let request: Value = serde_json::from_slice(&body).unwrap();
                         let answer = |call: &Value| {
+                            l1.calls.fetch_add(1, Ordering::SeqCst);
                             let result = match (call["method"].as_str().unwrap(), call["params"][0].as_str().unwrap()) {
                                 ("eth_getBlockByNumber", "finalized") => block_json(
                                     l1.finalized.load(Ordering::SeqCst),
