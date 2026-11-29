@@ -78,7 +78,7 @@ impl HistoricalState<'_> {
             }
             // A thread that panics drops its sender; with this one dropped, waiting on it fails.
             drop(sender);
-            let mut ready: Vec<Option<Result<(B256, Vec<StorageProof>), TrieError>>> = targets.iter().map(|_| None).collect();
+            let mut ready: Vec<Option<_>> = targets.iter().map(|_| None).collect();
             while let Some(element) = iter.try_next()? {
                 match element {
                     TrieElement::Branch(path, hash, stored) => builder.add_branch(path, hash, stored),
