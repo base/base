@@ -203,7 +203,10 @@ impl Node {
                 let address: Address = param(p, 0)?;
                 // Keys echo back in the form given: a 32-byte hash or a number.
                 let keys: Vec<JsonStorageKey> = param(p, 1)?;
-                if let Some(store) = self.chain.read().expect("chain lock").proofs.clone() {
+                // Bound first: an `if let` scrutinee's guard would live through the body, whose
+                // own chain read then waits behind a queued writer forever (T14).
+                let store = self.chain.read().expect("chain lock").proofs.clone();
+                if let Some(store) = store {
                     return self.history_proof(&store, p.get(2), address, &keys);
                 }
                 // reth checks the window on the block's number before looking a numbered block up.
