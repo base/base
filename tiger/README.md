@@ -375,7 +375,7 @@ Every direct dependency and why it is here. Anything not listed is pulled in by 
 | Dependency | Reason |
 | --- | --- |
 | `evm2` | The EVM interpreter, gas schedule, and standard precompiles. |
-| `evm2-inspectors` | The access list inspector for `eth_createAccessList`, and the geth and parity tracers (`DebugInspector`, `TracingInspector`: revm-inspectors' ports) for `debug_trace*` and `trace_*`. |
+| `evm2-inspectors` | The access list inspector for `eth_createAccessList`, and the geth and parity tracers (`DebugInspector`, `TracingInspector`: revm-inspectors' ports) for `debug_trace*` and `trace_*`, with tiger correcting where the port differs from revm-inspectors 0.44.3 (base-reth's): empty accounts in prestates, `limit`, `onlyTopCall`, and halt names. |
 | `alloy-primitives` | Addresses, hashes, U256, keccak. `map-foldhash`: alloy maps (B256Map, AddressMap) hash with foldhash instead of std SipHash, about 0.2% of import. |
 | `alloy-rlp` | RLP encoding of headers, transactions, receipts and trie nodes. |
 | `alloy-consensus`, `alloy-eips` | Ethereum header, transaction, receipt and EIP types that Base types build on. |

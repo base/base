@@ -775,7 +775,7 @@ impl Node {
     /// Whether revm 43 defines `opcode` on some fork: evm2 halts with `InvalidOpcode` on those
     /// when the fork has not activated them (revm `NotActivated`), and on every other byte (revm
     /// `OpcodeNotFound`).
-    fn revm_defines(opcode: u8) -> bool {
+    pub(super) fn revm_defines(opcode: u8) -> bool {
         !matches!(
             opcode,
             0x0c..=0x0f | 0x1f | 0x21..=0x2f | 0x4c..=0x4f | 0xa5..=0xe5 | 0xe9..=0xef | 0xf6..=0xf9 | 0xfb | 0xfc
@@ -784,7 +784,7 @@ impl Node {
 
     /// revm's static gas of an opcode a Base fork can leave inactive (Cancun and later; Base
     /// starts at Bedrock).
-    fn gated_static_gas(opcode: u8) -> u64 {
+    pub(super) fn gated_static_gas(opcode: u8) -> u64 {
         match opcode {
             0x1e => 5,
             0x49 | 0x5e | 0xe6..=0xe8 => 3,

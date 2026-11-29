@@ -7,27 +7,133 @@ use std::{ops::Range, sync::Arc};
 
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::{BlockId, BlockNumberOrTag, eip2718::Encodable2718};
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256, Log, U256};
 use alloy_rpc_types_eth::{TransactionInfo, TransactionRequest};
 use alloy_rpc_types_trace::geth::{
-    GethDebugTracingCallOptions, GethDebugTracingOptions, GethTrace, PreStateFrame, PreStateMode, TraceResult,
+    CallFrame, GethDebugTracerConfig, GethDebugTracingCallOptions, GethDebugTracingOptions, GethDefaultTracingOptions,
+    GethTrace, PreStateFrame, PreStateMode, TraceResult,
 };
 use base_common_rpc_types::BaseTransactionRequest;
 use base_tiger_evm::{BaseBlockExecutor, BaseEvmTypes, BaseTxEnvelope, Transactions};
 use evm2::{
-    Evm, ExecutedTx, Inspector, TxResultWithState,
+    Evm, EvmTypesHost, ExecutedTx, Inspector, TxResultWithState,
     evm::{Db, DynDatabase},
+    interpreter::{InstrStop, Interpreter, Message, MessageResult, op},
 };
 use evm2_inspectors::tracing::{
     DebugInspector, DebugInspectorError, TracingInspector, TracingInspectorConfig, TransactionContext,
 };
 use serde_json::{Value, json};
 
-use super::{STATE_ATTEMPTS, call::CallBlock, param, shared::Shared, state::RpcDb};
+use super::{
+    STATE_ATTEMPTS,
+    call::CallBlock,
+    param,
+    shared::{LastStep, Shared},
+    state::RpcDb,
+};
 use crate::{BlockExecution, Node, RpcError, chain::StoredBlock};
 
 /// base-reth's rejection of a Base transaction request outside `eth_call` and `eth_estimateGas`.
 const BASE_TX_UNSUPPORTED: &str = "Base transaction requests are supported only by eth_call and eth_estimateGas";
+
+/// The halt [`RevmHalts`] gives a frame that revm halts with `InvalidFEOpcode`, which evm2 lacks:
+/// a halt evm2 never returns, so the tracers print its name, which [`REVM_HALTS`] renames.
+const INVALID_FE_OPCODE: InstrStop = InstrStop::OverflowPayment;
+
+/// The halts the evm2-inspectors port prints by name, as revm-inspectors 0.44.3 prints them:
+/// evm2's name, then geth's message (callTracer) and parity's (flatCallTracer, `trace_`).
+const REVM_HALTS: [(&str, &str, &str); 12] = [
+    ("CallTooDeep", "max call depth exceeded", "Max call depth exceeded"),
+    ("CreateContractSizeLimit", "max code size exceeded", "Out of gas"),
+    ("CreateInitCodeSizeLimit", "max initcode size exceeded", "Out of gas"),
+    ("NotActivated", "invalid opcode", "Bad instruction"),
+    ("StackUnderflow", "stack underflow", "Stack underflow"),
+    ("CallNotAllowedInsideStatic", "write protection", "Mutable Call In Static Context"),
+    ("StateChangeDuringStaticCall", "write protection", "Mutable Call In Static Context"),
+    ("OutOfOffset", "return data out of bounds", "Out of bounds"),
+    ("CreateContractStartingWithEF", "invalid code: must not begin with 0xef", "Invalid code"),
+    ("CreateCollision", "contract address collision", "Contract address collision"),
+    ("NonceOverflow", "nonce uint64 overflow", "Nonce overflow"),
+    ("OverflowPayment", "invalid opcode: INVALID", "Bad instruction"),
+];
+
+/// A tracer under which evm2's halts that depend on the opcode stop the frame as revm's do, so
+/// the tracer records revm's halt: `INVALID` (0xfe) is revm's `InvalidFEOpcode`, another opcode
+/// revm defines on some fork is `NotActivated` once revm has charged its static gas, `DUPn` on a
+/// short stack is `StackOverflow`, and `CREATE2` on a three-item stack is
+/// [`LastStep::revm_create2_halt`]. Every halt ends the frame with all its gas, so only the
+/// traces change.
+#[derive(Debug)]
+pub(super) struct RevmHalts<I> {
+    pub(super) inner: I,
+    last: LastStep,
+}
+
+impl<I> RevmHalts<I> {
+    /// Wraps `inner`.
+    pub(super) fn new(inner: I) -> Self {
+        Self { inner, last: LastStep::default() }
+    }
+}
+
+impl<T: EvmTypesHost, I: Inspector<T>> Inspector<T> for RevmHalts<I> {
+    fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        self.inner.initialize_interp(interp);
+    }
+
+    fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        self.last.step(interp);
+        self.inner.step(interp);
+    }
+
+    fn step_end(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        if let (Err(stop @ (InstrStop::InvalidOpcode | InstrStop::StackUnderflow)), Some((opcode, remaining))) =
+            (interp.result(), self.last.step)
+        {
+            let revm = match (stop, opcode) {
+                (InstrStop::StackUnderflow, op::CREATE2) => self.last.revm_halt,
+                (InstrStop::StackUnderflow, op::DUP1..=op::DUP16) => Some(InstrStop::StackOverflow),
+                (InstrStop::StackUnderflow, _) => None,
+                (_, op::INVALID) => Some(INVALID_FE_OPCODE),
+                (_, opcode) if Node::revm_defines(opcode) => {
+                    let gas = Node::gated_static_gas(opcode);
+                    interp.gas_mut().set_remaining(remaining.wrapping_sub(gas));
+                    Some(if remaining < gas { InstrStop::OutOfGas } else { InstrStop::NotActivated })
+                }
+                _ => None,
+            };
+            if let Some(revm) = revm {
+                interp.set_stop(revm);
+            }
+        }
+        self.inner.step_end(interp);
+    }
+
+    fn log(&mut self, log: &Log, host: &mut T::Host<'_>) {
+        self.inner.log(log, host);
+    }
+
+    fn call(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &mut Message<T>) -> Option<MessageResult<T>> {
+        self.inner.call(interp, message)
+    }
+
+    fn call_end(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &Message<T>, result: &mut MessageResult<T>) {
+        self.inner.call_end(interp, message, result);
+    }
+
+    fn create(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &mut Message<T>) -> Option<MessageResult<T>> {
+        self.inner.create(interp, message)
+    }
+
+    fn create_end(&mut self, interp: &mut Interpreter<'_, '_, T>, message: &Message<T>, result: &mut MessageResult<T>) {
+        self.inner.create_end(interp, message, result);
+    }
+
+    fn selfdestruct(&mut self, contract: &Address, target: &Address, value: &U256, host: &mut T::Host<'_>) {
+        self.inner.selfdestruct(contract, target, value, host);
+    }
+}
 
 impl Node {
     /// Answers the tracing methods; `None` for other methods.
@@ -58,7 +164,7 @@ impl Node {
             return Err(RpcError::new(-32000, "genesis is not traceable"));
         }
         // reth makes the inspector once, before the first transaction, and fuses it after each.
-        let inspector = DebugInspector::new(opts).map_err(Self::inspector_error)?;
+        let inspector = DebugInspector::new(opts.clone()).map_err(Self::inspector_error)?;
         let traces = self.trace_transactions(
             &block,
             0..block.transactions.len(),
@@ -66,7 +172,7 @@ impl Node {
             |index, tx, inspector, detached, evm| {
                 let hash = block.tx_hashes[index];
                 let context = TransactionContext { block_hash: Some(block.hash), tx_index: Some(index), tx_hash: Some(hash) };
-                let result = Self::geth_trace(inspector, Some(context), tx, detached, evm)?;
+                let result = Self::geth_trace(inspector, &opts, Some(context), tx, detached, evm)?;
                 Ok(TraceResult::Success { result, tx_hash: Some(hash) })
             },
         )?;
@@ -86,7 +192,7 @@ impl Node {
             || DebugInspector::new(opts.clone()).map_err(Self::inspector_error),
             |index, tx, inspector, detached, evm| {
                 let context = TransactionContext { block_hash: Some(block.hash), tx_index: Some(index), tx_hash: Some(hash) };
-                Self::geth_trace(inspector, Some(context), tx, detached, evm)
+                Self::geth_trace(inspector, &opts, Some(context), tx, detached, evm)
             },
         )?;
         Ok(json!(traces.pop().expect("one transaction is traced")))
@@ -123,7 +229,7 @@ impl Node {
                 opts.state_overrides.as_ref(),
                 opts.block_overrides.as_ref(),
             )?;
-            Self::trace_call_on(&mut evm, &tx.recovered(gas, nonce)?, opts.tracing_options.clone())
+            Self::trace_call_on(&mut evm, &tx.recovered(gas, nonce)?, &opts.tracing_options)
         };
         trace().map_err(|error| state.read_error(error))
     }
@@ -172,7 +278,7 @@ impl Node {
                 opts.block_overrides.as_ref(),
             )?;
             drop(chain);
-            Self::trace_call_on(evm, &tx.recovered(gas, nonce)?, opts.tracing_options.clone())
+            Self::trace_call_on(evm, &tx.recovered(gas, nonce)?, &opts.tracing_options)
         })
     }
 
@@ -189,22 +295,25 @@ impl Node {
     fn trace_call_on(
         evm: &mut Evm<'_, BaseEvmTypes>,
         tx: &Recovered<BaseTxEnvelope>,
-        opts: GethDebugTracingOptions,
+        opts: &GethDebugTracingOptions,
     ) -> Result<Value, RpcError> {
-        let inspector = Shared::new(DebugInspector::new(opts).map_err(Self::inspector_error)?);
+        let inspector = DebugInspector::new(opts.clone()).map_err(Self::inspector_error)?;
+        let inspector = Shared::new(RevmHalts::new(inspector));
         evm.set_inspector(inspector.handle());
         let detached = evm.transact(tx).map(ExecutedTx::detach);
         evm.clear_inspector();
         let detached = detached.map_err(Self::handler_error)?;
-        Ok(json!(Self::geth_trace(inspector.into_inner(), None, tx, &detached, evm)?))
+        Ok(json!(Self::geth_trace(inspector.into_inner().inner, opts, None, tx, &detached, evm)?))
     }
 
     /// `DebugInspector::get_result` for a transaction `evm` ran but did not commit, with the
-    /// prestate rule of revm-inspectors 0.44.3 (base-reth's) that the evm2 port lacks: the default
-    /// (non-diff) prestate leaves out accounts that were empty before the transaction, as geth
-    /// does even when fees fund them, also inside a `muxTracer`.
+    /// rules of revm-inspectors 0.44.3 (base-reth's) that the evm2 port lacks (see
+    /// [`Self::revm_geth_trace`]), and the prestate one: the default (non-diff) prestate leaves out
+    /// accounts that were empty before the transaction, as geth does even when fees fund them,
+    /// also inside a `muxTracer`.
     fn geth_trace(
         mut inspector: DebugInspector,
+        opts: &GethDebugTracingOptions,
         context: Option<TransactionContext>,
         tx: &Recovered<BaseTxEnvelope>,
         detached: &TxResultWithState<BaseEvmTypes>,
@@ -213,6 +322,7 @@ impl Node {
         let env = *evm.block();
         let db = evm.overlay_db_mut();
         let mut trace = inspector.get_result(context, tx, &env, detached, db).map_err(Self::inspector_error)?;
+        Self::revm_geth_trace(&mut trace, &opts.tracer_config, &opts.config);
         let prestates: Vec<&mut PreStateMode> = match &mut trace {
             GethTrace::PreStateTracer(PreStateFrame::Default(prestate)) => vec![prestate],
             GethTrace::MuxTracer(mux) => mux
@@ -239,6 +349,63 @@ impl Node {
             prestate.0 = kept;
         }
         Ok(trace)
+    }
+
+    /// Makes the port's `trace` for `config` read as revm-inspectors 0.44.3's: the struct logger
+    /// stops at a nonzero `limit` logs and names step halts as revm does (no error on a `REVERT`), a `onlyTopCall` call
+    /// frame has no subcalls (its selfdestruct neither), and halts print as [`REVM_HALTS`] says.
+    fn revm_geth_trace(trace: &mut GethTrace, config: &GethDebugTracerConfig, default: &GethDefaultTracingOptions) {
+        match trace {
+            GethTrace::Default(frame) => {
+                if let Some(limit) = default.limit.filter(|limit| *limit != 0) {
+                    frame.struct_logs.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+                }
+                // revm names only halts, not a `REVERT`.
+                for log in &mut frame.struct_logs {
+                    log.error = match log.error.take().as_deref() {
+                        Some("Some(Revert)") | None => None,
+                        Some("Some(InvalidOpcode)") => Some("Some(OpcodeNotFound)".to_owned()),
+                        Some("Some(OverflowPayment)") => Some("Some(InvalidFEOpcode)".to_owned()),
+                        Some(error) => Some(error.to_owned()),
+                    };
+                }
+            }
+            GethTrace::CallTracer(frame) => {
+                if config.clone().into_call_config().is_ok_and(|config| config.only_top_call == Some(true)) {
+                    frame.calls.clear();
+                }
+                Self::revm_call_errors(frame);
+            }
+            GethTrace::FlatCallTracer(traces) => {
+                for trace in traces {
+                    Self::revm_halt(&mut trace.trace.error, true);
+                }
+            }
+            GethTrace::MuxTracer(mux) => {
+                let configs = config.clone().into_mux_config().unwrap_or_default();
+                for (kind, trace) in &mut mux.0 {
+                    let config = configs.0.get(kind).cloned().flatten().unwrap_or_default();
+                    Self::revm_geth_trace(trace, &config, default);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// [`Self::revm_halt`] on `frame` and its subcalls.
+    fn revm_call_errors(frame: &mut CallFrame) {
+        Self::revm_halt(&mut frame.error, false);
+        for call in &mut frame.calls {
+            Self::revm_call_errors(call);
+        }
+    }
+
+    /// `error` as revm-inspectors 0.44.3 prints the halt (see [`REVM_HALTS`]), parity's or geth's.
+    fn revm_halt(error: &mut Option<String>, parity: bool) {
+        let Some(text) = error else { return };
+        if let Some((_, geth, parity_text)) = REVM_HALTS.iter().find(|(name, ..)| name == text) {
+            *text = if parity { parity_text } else { geth }.to_string();
+        }
     }
 
     /// reth's `trace_block`: the parity traces of every transaction, in order; `[]` for a block
@@ -276,7 +443,10 @@ impl Node {
                     block_timestamp: Some(block.header.timestamp),
                     base_fee: block.header.base_fee_per_gas,
                 };
-                let traces = inspector.into_parity_builder().into_localized_transaction_traces(info);
+                let mut traces = inspector.into_parity_builder().into_localized_transaction_traces(info);
+                for trace in &mut traces {
+                    Self::revm_halt(&mut trace.trace.error, true);
+                }
                 Ok(traces.iter().map(|trace| json!(trace)).collect())
             },
         )
@@ -313,12 +483,12 @@ impl Node {
                     executor.execute_transaction(tx).map_err(Self::handler_error)?;
                     continue;
                 }
-                let shared = Shared::new(inspector()?);
+                let shared = Shared::new(RevmHalts::new(inspector()?));
                 executor.evm_mut().set_inspector(shared.handle());
                 let detached = executor.execute_transaction_detached(tx);
                 executor.evm_mut().clear_inspector();
                 let detached = detached.map_err(Self::handler_error)?;
-                traces.push(read(index, tx, shared.into_inner(), &detached, executor.evm_mut())?);
+                traces.push(read(index, tx, shared.into_inner().inner, &detached, executor.evm_mut())?);
                 executor.commit_detached(&detached);
             }
             Ok(traces)
@@ -584,6 +754,9 @@ mod tests {
         } }));
         // debug_traceTransaction replays the L1 attributes deposit first and traces the same.
         assert_eq!(call(&node, "debug_traceTransaction", json!([hash, { "tracer": "callTracer" }]))["result"], calls["result"]);
+        // `onlyTopCall` leaves out the self-destruct too.
+        let top = json!({ "tracer": "callTracer", "tracerConfig": { "onlyTopCall": true } });
+        assert_eq!(call(&node, "debug_traceTransaction", json!([hash, top]))["result"]["calls"], Value::Null);
         let logger = call(&node, "debug_traceTransaction", json!([hash]))["result"].clone();
         assert_eq!((logger["failed"].clone(), logger["gas"].clone()), (json!(false), json!(80_979)));
         // Parity traces: the revert is `Reverted` without a result, the self-destruct a `suicide`.
@@ -634,5 +807,64 @@ mod tests {
             json!({ "code": -32602, "message": super::BASE_TX_UNSUPPORTED })
         );
         assert_eq!(call(&node, "trace_block", json!(["0x0"]))["result"], json!([]));
+    }
+
+    /// Calls the reverter, then the halts revm names by opcode or evm2 by another name, each with
+    /// 4096 gas: `INVALID`, `DUP1` and `ADD` on an empty stack, and the counter's `SSTORE` under a
+    /// `STATICCALL`.
+    const HALTS: &str = "0x6000600060006000600060aa611000f1506000600060006000600060f1611000f150\
+6000600060006000600060f2611000f1506000600060006000600060f4611000f150600060006000600060c0611000\
+fa5000";
+
+    /// Each halt in [`HALTS`] reads as base-reth (revm-inspectors 0.44.3) prints it, in the call,
+    /// parity and struct-log traces, and the struct logger stops at `limit`.
+    #[test]
+    fn halts_trace_with_revm_names() {
+        let (_, sender) = signed(0, Address::ZERO, 0, Bytes::new());
+        let halts = "0x00000000000000000000000000000000000000ab";
+        let node = traced_node(sender, json!({
+            halts: { "balance": "0x0", "code": HALTS },
+            "0x00000000000000000000000000000000000000f1": { "balance": "0x0", "code": "0xfe" },
+            "0x00000000000000000000000000000000000000f2": { "balance": "0x0", "code": "0x80" },
+            "0x00000000000000000000000000000000000000f4": { "balance": "0x0", "code": "0x01" },
+        }));
+        advance(&node, &[l1_info(), deposit(halts, 1, 0, Bytes::new())]);
+        let hash = call(&node, "eth_getBlockByNumber", json!(["0x1", false]))["result"]["transactions"][1].clone();
+        let calls = call(&node, "debug_traceTransaction", json!([hash, { "tracer": "callTracer" }]))["result"]["calls"].clone();
+        let errors: Vec<_> = calls.as_array().unwrap().iter().map(|call| (call["to"].clone(), call["error"].clone())).collect();
+        assert_eq!(errors, [
+            (json!(super::super::test_utils::REVERTER), json!("execution reverted")),
+            (json!("0x00000000000000000000000000000000000000f1"), json!("invalid opcode: INVALID")),
+            (json!("0x00000000000000000000000000000000000000f2"), json!("Out of stack")),
+            (json!("0x00000000000000000000000000000000000000f4"), json!("stack underflow")),
+            (json!(COUNTER), json!("write protection")),
+        ]);
+        let parity = call(&node, "trace_transaction", json!([hash]))["result"].clone();
+        let errors: Vec<_> = parity.as_array().unwrap().iter().map(|trace| trace["error"].clone()).collect();
+        assert_eq!(errors, [
+            Value::Null,
+            json!("Reverted"),
+            json!("Bad instruction"),
+            json!("Out of stack"),
+            json!("Stack underflow"),
+            json!("Mutable Call In Static Context"),
+        ]);
+        // revm names the halting steps, but not the `REVERT`.
+        let logs = call(&node, "debug_traceTransaction", json!([hash]))["result"]["structLogs"].clone();
+        let errors: Vec<_> = logs
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|log| log.get("error").is_some())
+            .map(|log| (log["op"].clone(), log["error"].clone()))
+            .collect();
+        assert_eq!(errors, [
+            (json!("INVALID"), json!("Some(InvalidFEOpcode)")),
+            (json!("DUP1"), json!("Some(StackOverflow)")),
+            (json!("ADD"), json!("Some(StackUnderflow)")),
+            (json!("SSTORE"), json!("Some(StateChangeDuringStaticCall)")),
+        ]);
+        let limited = call(&node, "debug_traceTransaction", json!([hash, { "limit": 3 }]))["result"]["structLogs"].clone();
+        assert_eq!(limited, json!(logs.as_array().unwrap()[..3]));
     }
 }
