@@ -395,8 +395,8 @@ new head's payload every 2 s with the forkchoice still on the old head until the
 new head, then moves the head. The target must cover the gap at `--catch-up-min-rate` blocks/s
 (default 10) and at `--catch-up-min-ratio` (default 0.5) of the same run's full-sync rate, or the
 phase reports a mismatch. Validating the gap on side-branch overlays instead of the canonical tip's
-state (tiger before 932f37ce1) caught up 1500 blocks at 0.3 of the full-sync rate; after the fix,
-about 1. Every phase reports its rate as `blocksPerSec`.
+state (tiger before 932f37ce1) caught up 1500 blocks at 0.31 of the full-sync rate; after the fix,
+at 0.81. Every phase reports its rate as `blocksPerSec`.
 
 With `--stateless-start <block|tag>` the target starts without state at that block of the source,
 with the source as its execution witness upstream (`BASE_DIFF_STATELESS="<source http url> <start>"`
