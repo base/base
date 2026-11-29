@@ -480,7 +480,12 @@ pub fn build_witness_with(
         .map(|(address, proof)| (Nibbles::unpack(keccak256(address)), proof.as_slice()))
         .collect();
     for path in collapse_siblings(&targets, &all) {
-        nodes.extend(through(&state.proof_hashed(path_key(&path), &[])?.proof, &path));
+        let proof = state.proof_hashed(path_key(&path), &[])?.proof;
+        let sibling = through(&proof, &path);
+        nodes.extend(sibling);
+        if let Some(child) = extension_child(sibling, &path) {
+            nodes.extend(through(&state.proof_hashed(path_key(&child), &[])?.proof, &child));
+        }
     }
     // Storage trie siblings of zeroed slots, per account.
     for (address, slots) in &deleted_slots {
@@ -497,7 +502,17 @@ pub fn build_witness_with(
             continue;
         }
         let keys: Vec<B256> = siblings.iter().map(path_key).collect();
+        let mut children = Vec::new();
         for (storage, path) in state.proof_hashed(keccak256(address), &keys)?.storage.iter().zip(&siblings) {
+            let sibling = through(&storage.proof, path);
+            nodes.extend(sibling);
+            children.extend(extension_child(sibling, path));
+        }
+        if children.is_empty() {
+            continue;
+        }
+        let keys: Vec<B256> = children.iter().map(path_key).collect();
+        for (storage, path) in state.proof_hashed(keccak256(address), &keys)?.storage.iter().zip(&children) {
             nodes.extend(through(&storage.proof, path));
         }
     }
@@ -683,6 +698,27 @@ fn collapse_siblings(targets: &[(Nibbles, &[Bytes])], all: &[(Nibbles, &[Bytes])
         }
     }
     out
+}
+
+/// The path of the branch below the sibling node `revealed` ends at (a proof [`through`] `path`)
+/// when that node is an extension: base-reth's proof node for an extension joins it with its
+/// branch, so revealing a collapse sibling that is an extension records both.
+fn extension_child(revealed: &[Bytes], path: &Nibbles) -> Option<Nibbles> {
+    let mut depth = 0;
+    for rlp in revealed {
+        match TrieNode::decode(&mut &rlp[..]).ok()? {
+            TrieNode::Branch(_) if depth < path.len() => depth += 1,
+            TrieNode::Extension(extension) if depth >= path.len() => {
+                extension.child.as_hash()?;
+                let mut child = path.to_vec();
+                child.extend(extension.key.to_vec());
+                return Some(Nibbles::from_nibbles(child));
+            }
+            TrieNode::Extension(extension) => depth += extension.key.len(),
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Path length of base-reth's sparse-trie subtrie roots (its `UPPER_TRIE_MAX_DEPTH`).
@@ -1028,6 +1064,36 @@ mod tests {
         assert_eq!(proof.len(), 3, "an extension, a branch and slot 43's leaf");
         assert!(witness.state.contains(&proof[0]) && witness.state.contains(&proof[1]), "the extension and its branch");
         assert!(!witness.state.contains(&proof[2]), "no leaf");
+        verify(&node, &block, witness, &transactions).expect("the witness verifies");
+    }
+
+    /// Clearing slot 7 (a6…) leaves the storage root branch only its `b` child, an extension
+    /// (slots 218 and 321 share b3…): the root collapses into it, and base-reth's proof of that
+    /// sibling records the extension with the branch below it.
+    #[test]
+    fn built_witness_holds_the_branch_under_an_extension_collapse_sibling() {
+        let contract: Address = "0x00000000000000000000000000000000000000c4".parse().unwrap();
+        let node = node_with(
+            0,
+            json!({ "extraData": "0x0100000032000000060000000000000000", "alloc": {
+                contract.to_string(): { "balance": "0x0", "code": "0x600060075500", "storage": {
+                    format!("0x{:064x}", 7): "0x01",
+                    format!("0x{:064x}", 218): "0x01",
+                    format!("0x{:064x}", 321): "0x01"
+                } }
+            } }),
+        );
+        let transactions = [call(contract, 1)];
+        let (block, reads) = block_with_reads(&node, &transactions);
+        let (witness, proof) = {
+            let chain = node.chain.read().unwrap();
+            let parent = chain.block(&block.header.parent_hash).unwrap();
+            let proof = chain.state_after(&parent).unwrap().proof(contract, &[U256::from(218)]).unwrap();
+            (build_witness(&chain, &block, &reads).unwrap(), proof.storage[0].proof.clone())
+        };
+        assert_eq!(proof.len(), 4, "the root branch, the extension, its branch and slot 218's leaf");
+        assert!(witness.state.contains(&proof[1]) && witness.state.contains(&proof[2]), "the extension and its branch");
+        assert!(!witness.state.contains(&proof[3]), "no leaf below");
         verify(&node, &block, witness, &transactions).expect("the witness verifies");
     }
 
