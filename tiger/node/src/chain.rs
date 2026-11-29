@@ -29,7 +29,7 @@ use std::{
 use alloy_consensus::{Header, TxReceipt};
 use alloy_eips::eip2718::{Decodable2718, Encodable2718};
 use alloy_primitives::{Address, B256, map::HashMap};
-use alloy_rlp::{RlpDecodable, RlpEncodable};
+use alloy_rlp::{Decodable, RlpDecodable, RlpEncodable};
 use base_common_consensus::{BaseReceipt, BaseReceiptEnvelope, BaseTxEnvelope as SignedTx};
 use base_tiger_proofs::{BlockDiff, ProofsStore};
 use base_tiger_store::{Fault, Segment, Table, WriteTxn};
@@ -654,13 +654,48 @@ impl Chain {
     }
 
     /// Fetches the stateless start block from the upstream and checks it: the chain id, the
-    /// block's hash, and its transactions and receipts against its header.
+    /// block's hash, and its transactions and receipts against its header. The start block is
+    /// labeled safe and finalized, and a stateless datadir holds no block below it to reorg to, so
+    /// a requested block above the upstream's finalized block, or off its canonical chain (a hash
+    /// on a side branch), starts at the upstream's finalized block instead.
     fn fetch_start(start: StatelessStart<'_>, genesis: &Genesis) -> Result<StoredBlock, String> {
-        let chain_id = start.upstream.call("eth_chainId", json!([]))?;
+        let replies = start.upstream.call_batch(&[
+            ("eth_chainId", json!([])),
+            ("debug_getRawBlock", json!([start.block])),
+            ("eth_getBlockByNumber", json!(["finalized", false])),
+        ])?;
+        let [chain_id, block_rlp, finalized]: [serde_json::Value; 3] =
+            replies.try_into().map_err(|_| "upstream batch: reply count".to_owned())?;
         if chain_id != json!(format!("{:#x}", genesis.chain.chain_id)) {
             return Err(format!("the upstream serves chain {chain_id}, not {}", genesis.chain.chain_id));
         }
-        let block = Self::fetch_block(start.upstream, start.block, &genesis.chain)?;
+        let block_rlp: alloy_primitives::Bytes =
+            serde_json::from_value(block_rlp).map_err(|error| format!("upstream debug_getRawBlock: {error}"))?;
+        let mut fields = &block_rlp[..];
+        alloy_rlp::Header::decode(&mut fields).map_err(|error| format!("upstream block: {error}"))?;
+        let header = Header::decode(&mut fields).map_err(|error| format!("upstream block header: {error}"))?;
+        let (number, hash) = (header.number, header.hash_slow());
+        let finalized: Option<alloy_rpc_types_eth::Header> =
+            serde_json::from_value(finalized).map_err(|error| format!("upstream finalized block: {error}"))?;
+        let finalized = finalized.ok_or("the upstream has no finalized block to start a stateless node at")?;
+        let canonical = number <= finalized.number && {
+            let at: Option<alloy_rpc_types_eth::Header> = serde_json::from_value(
+                start.upstream.call("eth_getBlockByNumber", json!([format!("{number:#x}"), false]))?,
+            )
+            .map_err(|error| format!("upstream block {number}: {error}"))?;
+            at.is_some_and(|at| at.hash == hash)
+        };
+        let block = if canonical {
+            let receipts = serde_json::from_value(start.upstream.call("debug_getRawReceipts", json!([hash]))?)
+                .map_err(|error| format!("upstream debug_getRawReceipts: {error}"))?;
+            Self::decode_block(&block_rlp, receipts, &genesis.chain)?
+        } else {
+            eprintln!(
+                "tiger: stateless start: requested block {number} {hash} is not finalized upstream, starting at finalized block {} {}",
+                finalized.number, finalized.hash
+            );
+            Self::fetch_block(start.upstream, &finalized.hash.to_string(), &genesis.chain)?
+        };
         if block.number() <= genesis.header.number {
             return Err(format!("stateless start block {} is not above the genesis block", block.number()));
         }
@@ -671,8 +706,17 @@ impl Chain {
     /// its receipts, both checked against its header.
     pub fn fetch_block(upstream: &Upstream, block: &str, chain: &base_tiger_evm::ChainSpec) -> Result<StoredBlock, String> {
         let (block_rlp, raw_receipts) = upstream.raw_block(block)?;
+        Self::decode_block(&block_rlp, raw_receipts, chain)
+    }
+
+    /// Decodes an upstream block's RLP and EIP-2718 receipts, checking both against its header.
+    pub fn decode_block(
+        block_rlp: &[u8],
+        raw_receipts: Vec<alloy_primitives::Bytes>,
+        chain: &base_tiger_evm::ChainSpec,
+    ) -> Result<StoredBlock, String> {
         let block: alloy_consensus::Block<SignedTx> =
-            alloy_rlp::decode_exact(&block_rlp).map_err(|error| format!("upstream block: {error}"))?;
+            alloy_rlp::decode_exact(block_rlp).map_err(|error| format!("upstream block: {error}"))?;
         let header = block.header;
         let mut transactions = Vec::with_capacity(block.body.transactions.len());
         let mut senders = Vec::with_capacity(block.body.transactions.len());
@@ -1588,6 +1632,101 @@ mod tests {
             input: Bytes::new(),
         };
         BaseTxEnvelope::Deposit(alloy_consensus::Sealed::new(tx)).encoded_2718().into()
+    }
+
+    /// A stateless start labels its start block safe and finalized, so it starts only at a block
+    /// the upstream has finalized: `latest` above the finalized block, and a side-branch block
+    /// below it, both start at the finalized block; a canonical block below it starts there.
+    #[test]
+    fn a_stateless_start_is_a_finalized_block() {
+        let block = |number: u64, side: u8| {
+            let header = Header { number, timestamp: number * 2, extra_data: Bytes::from(vec![side]), ..Header::default() };
+            let block = alloy_consensus::Block::<BaseTxEnvelope> { header, body: Default::default() };
+            (block.header.hash_slow(), Bytes::from(alloy_rlp::encode(&block)), block.header)
+        };
+        let (canonical, side, finalized, latest) = (block(8, 0), block(8, 1), block(10, 0), block(12, 0));
+        let json_header = |(hash, _, header): &(B256, Bytes, Header)| {
+            serde_json::to_value(alloy_rpc_types_eth::Header { hash: *hash, inner: header.clone(), total_difficulty: None, size: None })
+                .unwrap()
+        };
+        let answer = {
+            let (canonical, side, finalized, latest) = (canonical.clone(), side.clone(), finalized.clone(), latest.clone());
+            move |call: &serde_json::Value| -> serde_json::Value {
+                let param = &call["params"][0];
+                let result = match call["method"].as_str().unwrap() {
+                    "eth_chainId" => serde_json::json!("0x2105"),
+                    "debug_getRawReceipts" => serde_json::json!([]),
+                    "eth_getBlockByNumber" if param == "finalized" => json_header(&finalized),
+                    "eth_getBlockByNumber" if param == "0x8" => json_header(&canonical),
+                    "debug_getRawBlock" => {
+                        let found = [&canonical, &side, &finalized].into_iter().find(|block| *param == serde_json::json!(block.0));
+                        let found = match param.as_str().unwrap() {
+                            "latest" => &latest,
+                            "0x8" => &canonical,
+                            _ => found.unwrap(),
+                        };
+                        serde_json::json!(found.1)
+                    }
+                    method => panic!("unexpected upstream call {method}"),
+                };
+                serde_json::json!({ "jsonrpc": "2.0", "id": call["id"], "result": result })
+            }
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, Read, Write};
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let response = match request.as_array() {
+                    Some(calls) => serde_json::Value::Array(calls.iter().map(&answer).collect()),
+                    None => answer(&request),
+                }
+                .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                )
+                .unwrap();
+            }
+        });
+
+        base_tiger_store::Env::set_max_size(64 << 30);
+        let genesis = || crate::Genesis::parse(&crate::rpc::test_utils::genesis().to_string(), &[]).unwrap();
+        let upstream = crate::Upstream::new(&format!("http://{address}")).unwrap();
+        for (requested, start) in [
+            ("latest".to_owned(), finalized.0),
+            (side.0.to_string(), finalized.0),
+            ("0x8".to_owned(), canonical.0),
+            (canonical.0.to_string(), canonical.0),
+        ] {
+            let dir = std::env::temp_dir().join(format!("tiger-stateless-start-{}-{requested}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let stateless = crate::StatelessStart { upstream: &upstream, block: &requested };
+            let chain = crate::Chain::open(&dir, genesis(), Some(stateless)).unwrap();
+            assert_eq!(chain.head().hash, start, "start requested at {requested}");
+            assert_eq!(chain.forkchoice().finalized, start, "finalized label when requested at {requested}");
+            drop(chain);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A block's states read its own ancestry's hashes when the shared hashes were last derived
