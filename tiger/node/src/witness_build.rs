@@ -356,10 +356,11 @@ pub fn build_witness_with(
     for (address, slots) in &keys {
         let slots: Vec<U256> = slots.iter().copied().collect();
         let proof = state.proof(*address, &slots)?;
-        // As base-reth: each account that exists after the block, then the slots read of it.
+        // As base-reth: each account that exists after the block, then the slots read or written
+        // of it (a new contract's writes load nothing, but base-reth's cache holds them).
         if after.get(address).copied().unwrap_or(proof.account.is_some()) {
             preimages.push(Bytes::copy_from_slice(address.as_slice()));
-            for slot in reads.storage.get(address).into_iter().flatten() {
+            for slot in &slots {
                 preimages.push(Bytes::copy_from_slice(B256::from(*slot).as_slice()));
             }
         }
@@ -434,6 +435,12 @@ pub fn build_witness_with(
     for hash in &reads.codes {
         if *hash != KECCAK256_EMPTY && *hash != B256::ZERO {
             codes.push(state.code(hash)?);
+        }
+    }
+    // As base-reth's legacy witness: the code of every contract the block created, too.
+    for (hash, code) in block.changes.iter().flat_map(|changes| &changes.codes) {
+        if !reads.codes.contains(hash) && *hash != KECCAK256_EMPTY {
+            codes.push(code.clone());
         }
     }
 
@@ -680,6 +687,34 @@ mod tests {
         };
         let error = verify(&node, &block, bare_witness, &transactions).expect_err("siblings are needed");
         assert!(error.contains("incomplete"), "{error}");
+    }
+
+    /// A contract the block creates: its code and the slots its constructor writes (which load
+    /// nothing) are in the witness, as base-reth's legacy witness holds them.
+    #[test]
+    fn built_witness_holds_created_code_and_written_slots() {
+        // SSTORE(5, 7), then return the runtime code 0x6000.
+        let init = Bytes::from(alloy_primitives::hex::decode("600760055560606000536000600153600260 00f3".replace(' ', "")).unwrap());
+        let tx = TxDeposit {
+            source_hash: B256::with_last_byte(9),
+            from: Address::with_last_byte(0x10),
+            to: TxKind::Create,
+            mint: 0,
+            value: U256::ZERO,
+            gas_limit: 200_000,
+            is_system_transaction: false,
+            input: init,
+        };
+        let create: Bytes = BaseTxEnvelope::Deposit(alloy_consensus::Sealed::new(tx)).encoded_2718().into();
+        let node = node_with(0, json!({ "extraData": "0x0100000032000000060000000000000000" }));
+        let (block, reads) = block_with_reads(&node, std::slice::from_ref(&create));
+        let witness = {
+            let chain = node.chain.read().unwrap();
+            build_witness(&chain, &block, &reads).unwrap()
+        };
+        assert!(witness.codes.contains(&Bytes::from_static(&[0x60, 0x00])), "the created code");
+        assert!(witness.keys.contains(&Bytes::copy_from_slice(B256::from(U256::from(5)).as_slice())), "the written slot");
+        verify(&node, &block, witness, &[create]).expect("the witness verifies");
     }
 
     /// A new slot whose hashed key leaves the storage root's extension splits it: the witness
