@@ -128,7 +128,8 @@ pub struct Chaos {
     /// The `TIGER_FAULT` armed in the current epoch.
     armed: Option<String>,
     joins: BTreeMap<String, u64>,
-    /// Whether the disk has been full in this session. A safe-head write that fails on a full
+    /// Whether the disk may have been full since the datadir was created: set when full-disk
+    /// rounds are enabled, since earlier sessions on the same datadir filled it too. A safe-head write that fails on a full
     /// disk is logged and dropped by both clients, so the key keeps the earlier safe head from
     /// the same L1 block.
     disk_was_full: bool,
@@ -139,6 +140,7 @@ impl Chaos {
     pub fn new(reference: Node, target: Node, config: ChaosConfig) -> Self {
         let rng = StdRng::seed_from_u64(config.seed);
         let fault_rng = base_diff_fuzz::Rng::new(&[config.seed, 0xc1]);
+        let disk_was_full = config.full_disk_percent > 0;
         Self {
             reference,
             target,
@@ -152,7 +154,7 @@ impl Chaos {
             fault_rng,
             armed: None,
             joins: BTreeMap::new(),
-            disk_was_full: false,
+            disk_was_full,
         }
     }
 
