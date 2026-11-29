@@ -282,6 +282,12 @@ base-reth serves these (except where noted); tiger answers -32601 "Method not fo
   for other free-form error text whose JSON-RPC code and outcome already match base-reth's,
   unless a client relies on the text.
 
+- **Witness `codes`.** `debug_executionWitness` codes compare as a set. base-reth may list one
+  code twice; tiger lists each code once, since consumers key codes by hash. Tiger may also
+  include the one-byte stub code `0xef` that base-reth leaves out (W7: evm2's block code cache
+  hides which load it served), only when the witness is still sufficient both ways. Any other
+  missing or extra code is a difference.
+
 - **Sequencer failure messages.** When forwarding `eth_sendRawTransaction` or
   `base_transactionStatus` fails (the sequencer is unreachable, answers non-JSON or a non-2xx
   status without a JSON-RPC error, or returns a JSON-RPC error to `base_transactionStatus`),
