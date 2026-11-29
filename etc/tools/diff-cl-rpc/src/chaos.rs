@@ -416,7 +416,8 @@ impl Chaos {
                 true
             }
             Action::FullDisk => {
-                let left = SmallDisk::fill(&self.config.datadir, 1 << 20).map(|r| r.0).unwrap_or(0);
+                let (avail, filled) =
+                    SmallDisk::fill(&self.config.datadir, 1 << 20).unwrap_or((0, false));
                 // Mostly short; a third long enough for the execution layer to persist and every L1
                 // block's safe-head write to meet the full disk.
                 let hold = if self.rng.random_ratio(1, 3) {
@@ -424,7 +425,7 @@ impl Chaos {
                 } else {
                     Duration::from_secs(self.rng.random_range(10..120))
                 };
-                eprintln!("disk full ({left} bytes left) for {hold:?}");
+                eprintln!("disk full (filled {avail} free bytes to 1 MiB: {filled}) for {hold:?}");
                 let start = Instant::now();
                 while start.elapsed() < hold {
                     if !self.alive() {
