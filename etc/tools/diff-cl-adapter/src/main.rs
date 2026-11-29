@@ -5,6 +5,7 @@
 //! L1 watcher and gossip with the protocol's ops.
 
 use std::{
+    collections::VecDeque,
     io::{BufRead, Write},
     sync::{
         Arc, Mutex,
@@ -71,6 +72,9 @@ const DROP_TARGETS: &[&str] = &[
     "l1_retrieval",
 ];
 
+/// How many of an op's last log lines the triage list keeps.
+const TRIAGE_LOGS: usize = 40;
+
 /// HTTP client targets, and `log`, which the log bridge gives every `log` record (reqwest logs
 /// that way). Their events do not count as activity: settling polls the harness over HTTP, and
 /// the harness counts in-flight requests instead.
@@ -83,7 +87,9 @@ struct Observed {
     busy: AtomicI64,
     drops: Mutex<Vec<Value>>,
     /// Errors, warnings and the actors' info logs, reported for triage but not compared.
-    errors: Mutex<Vec<Value>>,
+    errors: Mutex<VecDeque<Value>>,
+    /// The worst wakeup lag the last settle saw, in microseconds.
+    settle_lag_us: AtomicU64,
 }
 
 struct ObserveLayer(Arc<Observed>);
@@ -124,20 +130,22 @@ impl<S: Subscriber> Layer<S> for ObserveLayer {
             return;
         }
         self.0.events.fetch_add(1, Ordering::Relaxed);
-        let actor_info =
-            *meta.level() <= Level::INFO && matches!(meta.target(), "engine" | "derivation");
+        let actor_info = *meta.level() <= Level::DEBUG
+            && (meta.target().starts_with("engine") || meta.target() == "derivation");
         if (actor_info || *meta.level() <= Level::WARN) && !DROP_TARGETS.contains(&meta.target()) {
             let mut fields = Fields::default();
             event.record(&mut fields);
             let mut errors = self.0.errors.lock().expect("errors");
-            if errors.len() < 40 {
-                errors.push(json!({
-                    "level": meta.level().as_str(),
-                    "target": meta.target(),
-                    "message": fields.message,
-                    "fields": fields.rest,
-                }));
+            if errors.len() == TRIAGE_LOGS {
+                errors.pop_front();
             }
+            errors.push_back(json!({
+                "ms": now_ms(),
+                "level": meta.level().as_str(),
+                "target": meta.target(),
+                "message": fields.message,
+                "fields": fields.rest,
+            }));
         }
         if *meta.level() == Level::WARN && DROP_TARGETS.contains(&meta.target()) {
             let mut fields = Fields::default();
@@ -460,6 +468,7 @@ impl Adapter {
                 last_activity = activity;
                 quiet_since = Instant::now();
             } else if quiet_since.elapsed() >= (QUIET + lag * 4).min(MAX_QUIET) {
+                observed.settle_lag_us.store(lag.as_micros() as u64, Ordering::Relaxed);
                 return Ok(());
             }
             eyre::ensure!(
@@ -483,6 +492,8 @@ impl Adapter {
             "resets": resets.iter().map(|r| json!({"safeHead": r})).collect::<Vec<_>>(),
             "drops": drops,
             "errors": errors,
+            "settledMs": now_ms(),
+            "settleLagUs": self.observed.settle_lag_us.load(Ordering::Relaxed),
         })
     }
 
@@ -553,6 +564,13 @@ impl Adapter {
         self.rt.block_on(Self::settle(&observed, &shared, node))?;
         Ok(self.report())
     }
+}
+
+/// Wall-clock milliseconds, modulo 10^6, to line triage logs up with the settle decision.
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() % 1_000_000)
 }
 
 fn main() -> eyre::Result<()> {
