@@ -491,7 +491,12 @@ impl PersistBatch {
                 })
                 .collect();
             Fault::phase(self.last().0, "proofs-history");
+            let started = std::time::Instant::now();
             proofs.append(self.disk, &diffs)?;
+            if std::env::var_os("TIGER_VALIDATION_LOG").is_some() {
+                let ms = started.elapsed().as_secs_f64() * 1e3;
+                crate::Log::line(format!("tiger: proofs history appended {} blocks in {ms:.1}ms", diffs.len()));
+            }
         }
         w.commit().map_err(|error| error.to_string())?;
         Ok(true)

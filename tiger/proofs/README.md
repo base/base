@@ -18,3 +18,7 @@ not supported.
 The node (`node/src/proofs.rs`) appends each persistence batch before the datadir commits it,
 unwinds after the datadir unwinds, and on startup unwinds blocks the datadir does not hold, so
 the history never holds a block the datadir does not, and never lacks one it does.
+
+`compare.py` checks a tiger node against a base-reth node, both with `--proofs-history`:
+byte-identical `eth_getProof` answers and matching `debug_executionWitness` sets at blocks spread
+over the window both hold, with each node's latency.
