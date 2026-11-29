@@ -168,14 +168,21 @@ impl Node {
 
     /// A call's response, serialized once, or jsonrpsee's response-too-big error when it passes
     /// [`MAX_RESPONSE_SIZE`].
-    fn response(id: Value, result: Result<Value, RpcError>) -> Box<RawValue> {
-        let response = match result {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error.to_json() }),
-        };
-        let raw = to_raw_value(&response).expect("JSON serializes");
+    fn response(id: Value, result: Result<Box<RawValue>, RpcError>) -> Box<RawValue> {
+        /// A response around an already serialized result.
+        #[derive(serde::Serialize)]
+        struct Answer<'a> {
+            jsonrpc: &'static str,
+            id: &'a Value,
+            result: &'a RawValue,
+        }
+        let raw = match result {
+            Ok(result) => to_raw_value(&Answer { jsonrpc: "2.0", id: &id, result: &result }),
+            Err(error) => to_raw_value(&json!({ "jsonrpc": "2.0", "id": id, "error": error.to_json() })),
+        }
+        .expect("JSON serializes");
         if raw.get().len() > MAX_RESPONSE_SIZE {
-            let too_big = json!({ "jsonrpc": "2.0", "id": response["id"], "error": Self::response_too_big().to_json() });
+            let too_big = json!({ "jsonrpc": "2.0", "id": id, "error": Self::response_too_big().to_json() });
             return to_raw_value(&too_big).expect("JSON serializes");
         }
         raw
@@ -190,7 +197,7 @@ impl Node {
 
     /// Decodes the parameters as base-reth's signature for the method does, then runs the
     /// method (catching a panic as an internal error).
-    fn dispatch(&self, method: &str, params: &Value, raw: Option<&str>, authenticated: bool) -> Result<Value, RpcError> {
+    fn dispatch(&self, method: &str, params: &Value, raw: Option<&str>, authenticated: bool) -> Result<Box<RawValue>, RpcError> {
         if !authenticated && !self.rpc_config.serves(method) {
             return Err(RpcError::method_not_found(method));
         }
@@ -198,7 +205,7 @@ impl Node {
             Some(decoded) => Value::Array(decoded?),
             None => params.clone(),
         };
-        let call = || self.call(method, &params, authenticated);
+        let call = || self.call_raw(method, &params, authenticated);
         let call = || if traces(method) { self.trace_permits.with(call) } else { call() };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
             .unwrap_or_else(|panic| {

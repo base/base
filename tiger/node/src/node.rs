@@ -164,6 +164,20 @@ impl Node {
         })
     }
 
+    /// [`Self::call`] serialized, as the server answers it (see [`Self::rpc_raw`]).
+    pub fn call_raw(
+        &self,
+        method: &str,
+        params: &Value,
+        authenticated: bool,
+    ) -> Result<Box<serde_json::value::RawValue>, RpcError> {
+        match method.starts_with("engine_") {
+            true => self.call(method, params, authenticated)
+                .map(|value| serde_json::value::to_raw_value(&value).expect("JSON serializes")),
+            false => self.rpc_raw(method, params),
+        }
+    }
+
     /// Answers one JSON-RPC call. `authenticated` calls (the auth port) may use `engine_*`.
     pub fn call(&self, method: &str, params: &Value, authenticated: bool) -> Result<Value, RpcError> {
         if !method.starts_with("engine_") {

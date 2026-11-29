@@ -32,7 +32,10 @@ use evm2::{
 use evm2_inspectors::tracing::{
     DebugInspector, DebugInspectorError, TracingInspector, TracingInspectorConfig, TransactionContext,
 };
-use serde_json::{Value, json};
+use serde_json::{
+    Value, json,
+    value::{RawValue, to_raw_value},
+};
 
 use super::{
     STATE_OPEN_WINDOW,
@@ -43,6 +46,12 @@ use super::{
     state::RpcDb,
 };
 use crate::{BlockExecution, Node, RpcError, chain::StoredBlock};
+
+/// `value` as the JSON a trace answers with, serialized once: a `serde_json::Value` of a large
+/// trace (a `vmTrace`) takes tens of times its printed size.
+fn serialized(value: &impl serde::Serialize) -> Result<Box<RawValue>, RpcError> {
+    Ok(to_raw_value(value).expect("traces serialize"))
+}
 
 /// base-reth's rejection of a Base transaction request outside `eth_call` and `eth_estimateGas`.
 pub(super) const BASE_TX_UNSUPPORTED: &str = "Base transaction requests are supported only by eth_call and eth_estimateGas";
@@ -694,7 +703,7 @@ impl StateChangeSink for TxChanges {
 
 impl Node {
     /// Answers the tracing methods; `None` for other methods.
-    pub(super) fn rpc_trace(&self, method: &str, p: &Value) -> Option<Result<Value, RpcError>> {
+    pub(super) fn rpc_trace(&self, method: &str, p: &Value) -> Option<Result<Box<RawValue>, RpcError>> {
         Some(match method {
             "debug_traceBlockByNumber" | "debug_traceBlockByHash" => {
                 self.debug_trace_block(method.ends_with("ByHash"), p)
@@ -717,7 +726,7 @@ impl Node {
     }
 
     /// reth's `debug_trace_block`: every transaction's trace, each as a `{txHash, result}`.
-    fn debug_trace_block(&self, by_hash: bool, p: &Value) -> Result<Value, RpcError> {
+    fn debug_trace_block(&self, by_hash: bool, p: &Value) -> Result<Box<RawValue>, RpcError> {
         let opts: GethDebugTracingOptions = param::<Option<_>>(p, 1)?.unwrap_or_default();
         let block = self.block_by_hash_or_tag(by_hash, p.get(0))?.ok_or_else(|| {
             let id = match by_hash {
@@ -734,7 +743,7 @@ impl Node {
 
     /// reth's `debug_trace_raw_block` (`debug_traceBlock`): [`Self::debug_trace_block`] for an
     /// RLP-encoded block, which need not be in the chain but whose parent must.
-    fn debug_trace_raw_block(&self, p: &Value) -> Result<Value, RpcError> {
+    fn debug_trace_raw_block(&self, p: &Value) -> Result<Box<RawValue>, RpcError> {
         let raw: Bytes = param(p, 0)?;
         let opts: GethDebugTracingOptions = param::<Option<_>>(p, 1)?.unwrap_or_default();
         let block = alloy_consensus::Block::<SignedTx>::decode(&mut raw.as_ref())
@@ -760,7 +769,7 @@ impl Node {
 
     /// reth's `trace_block`: every transaction of `block` traced for `opts`, each as a
     /// `{txHash, result}`.
-    fn geth_block_traces(&self, block: &StoredBlock, opts: &GethDebugTracingOptions) -> Result<Value, RpcError> {
+    fn geth_block_traces(&self, block: &StoredBlock, opts: &GethDebugTracingOptions) -> Result<Box<RawValue>, RpcError> {
         let budget = Rc::default();
         let traces = self.trace_transactions(
             block,
@@ -773,12 +782,12 @@ impl Node {
                 Ok(TraceResult::Success { result, tx_hash: Some(hash) })
             },
         )?;
-        Ok(json!(traces))
+        serialized(&traces)
     }
 
     /// reth's `debug_trace_transaction`: the trace of an included transaction, the transactions
     /// before it in its block replayed first.
-    fn debug_trace_transaction(&self, p: &Value) -> Result<Value, RpcError> {
+    fn debug_trace_transaction(&self, p: &Value) -> Result<Box<RawValue>, RpcError> {
         let hash: B256 = param(p, 0)?;
         let opts: GethDebugTracingOptions = param::<Option<_>>(p, 1)?.unwrap_or_default();
         let (block, index) =
@@ -792,13 +801,13 @@ impl Node {
                 Self::geth_trace(inspector, &opts, Some(context), tx, detached, evm)
             },
         )?;
-        Ok(json!(traces.pop().expect("one transaction is traced")))
+        serialized(&traces.pop().expect("one transaction is traced"))
     }
 
     /// reth's `debug_trace_call`: the request traced as `eth_call` runs it (reth's
     /// `prepare_call_env`), over the state after block `at`, or with `txIndex` inside block `at`
     /// before its transaction at that index.
-    fn debug_trace_call(&self, p: &Value) -> Result<Value, RpcError> {
+    fn debug_trace_call(&self, p: &Value) -> Result<Box<RawValue>, RpcError> {
         let request: BaseTransactionRequest = param(p, 0)?;
         let at: BlockId = param::<Option<BlockId>>(p, 1)?.unwrap_or_default();
         let opts: GethDebugTracingCallOptions = param::<Option<_>>(p, 2)?.unwrap_or_default();
@@ -814,7 +823,7 @@ impl Node {
         })?;
         let chain = self.chain.read().expect("chain lock");
         let state = self.rpc_state(&chain, &block.parent)?;
-        let mut trace = || -> Result<Value, RpcError> {
+        let mut trace = || -> Result<Box<RawValue>, RpcError> {
             if base_tx {
                 return Err(self.reject_base_tx(&mut self.call_evm(&chain, &state, &block, super::call::CallKind::Call), &opts));
             }
@@ -839,7 +848,7 @@ impl Node {
         at: BlockId,
         tx_index: usize,
         opts: GethDebugTracingCallOptions,
-    ) -> Result<Value, RpcError> {
+    ) -> Result<Box<RawValue>, RpcError> {
         let block = self.find_block(Some(&json!(at)))?.ok_or_else(|| Self::tracing_block_not_found(&at))?;
         if tx_index >= block.transactions.len() {
             return Err(RpcError::invalid_params(format!(
@@ -893,11 +902,11 @@ impl Node {
         evm: &mut Evm<'_, BaseEvmTypes>,
         tx: impl FnOnce() -> Result<Recovered<BaseTxEnvelope>, RpcError>,
         opts: &GethDebugTracingOptions,
-    ) -> Result<Value, RpcError> {
+    ) -> Result<Box<RawValue>, RpcError> {
         // reth makes the tracer before revm validates the transaction (its chain id first).
         DebugInspector::new(opts.clone()).map_err(Self::inspector_error)?;
         let (trace, _) = Self::geth_call_on(evm, &tx()?, opts, &Rc::default())?;
-        Ok(json!(trace))
+        serialized(&trace)
     }
 
     /// Runs the call `tx` on `evm` under a `DebugInspector` for `opts`: its trace, and its
@@ -922,7 +931,7 @@ impl Node {
     /// each over the ones before it, on block `blockNumber`'s environment and state after its first
     /// `transactionIndex` transactions (all by default); each bundle runs a block and 12 seconds
     /// after the one before it. The state overrides apply before the first request only.
-    fn debug_trace_call_many(&self, p: &Value) -> Result<Value, RpcError> {
+    fn debug_trace_call_many(&self, p: &Value) -> Result<Box<RawValue>, RpcError> {
         let bundles: Vec<Bundle<BaseTransactionRequest>> = param(p, 0)?;
         let context: StateContext = param::<Option<_>>(p, 1)?.unwrap_or_default();
         let opts: GethDebugTracingCallOptions = param::<Option<_>>(p, 2)?.unwrap_or_default();
@@ -965,7 +974,7 @@ impl Node {
         call: &CallBlock,
         bundles: &[Bundle<BaseTransactionRequest>],
         opts: &GethDebugTracingCallOptions,
-    ) -> Result<Value, RpcError> {
+    ) -> Result<Box<RawValue>, RpcError> {
         // reth makes the tracer once the state is ready.
         DebugInspector::new(opts.tracing_options.clone()).map_err(Self::inspector_error)?;
         let mut state_overrides = opts.state_overrides.clone();
@@ -982,6 +991,13 @@ impl Node {
                     Self::apply_block_overrides(&mut at.env, block_overrides);
                 }
                 evm.set_block(at.env);
+                // A later bundle's `BLOCKHASH` reads blocks past the state's window, which reth
+                // reads from the chain: canonical hashes, zero for blocks it does not hold.
+                let number: u64 = at.env.number.saturating_to();
+                for ancestor in number.saturating_sub(crate::BLOCK_HASH_WINDOW).max(call.parent.number() + 1)..number {
+                    let hash = chain.canonical_hash(ancestor).unwrap_or_default();
+                    evm.overlay_db_mut().insert_block_hash(&U256::from(ancestor), &hash);
+                }
                 if request.as_base_tx().is_some() {
                     if let Some(overrides) = &overrides {
                         Self::apply_state_overrides(evm, overrides)?;
@@ -1001,7 +1017,7 @@ impl Node {
             env.timestamp += U256::from(12);
             traces.push(bundle_traces);
         }
-        Ok(json!(traces))
+        serialized(&traces)
     }
 
     /// `DebugInspector::get_result` for a transaction `evm` ran but did not commit, with the
@@ -1176,38 +1192,38 @@ impl Node {
 
     /// reth's `trace_block`: the parity traces of every transaction, in order; `[]` for a block
     /// without transactions (whose state reth never opens).
-    fn trace_block(&self, p: &Value) -> Result<Value, RpcError> {
+    fn trace_block(&self, p: &Value) -> Result<Box<RawValue>, RpcError> {
         let block = self.find_block(p.get(0))?.ok_or_else(|| Self::block_not_found(p.get(0)))?;
         if block.transactions.is_empty() {
-            return Ok(json!([]));
+            return serialized(&Value::Array(Vec::new()));
         }
         let traces = self.parity_traces(&block, 0..block.transactions.len())?;
-        Ok(json!(traces.into_iter().flatten().collect::<Vec<_>>()))
+        serialized(&traces.into_iter().flatten().collect::<Vec<_>>())
     }
 
     /// reth's `trace_transaction`: the parity traces of an included transaction, or `null`.
-    fn trace_transaction(&self, p: &Value) -> Result<Value, RpcError> {
+    fn trace_transaction(&self, p: &Value) -> Result<Box<RawValue>, RpcError> {
         let hash: B256 = param(p, 0)?;
-        let Some((block, index)) = self.indexed_transaction(&hash) else { return Ok(Value::Null) };
+        let Some((block, index)) = self.indexed_transaction(&hash) else { return serialized(&Value::Null) };
         let mut traces = self.parity_traces(&block, index..index + 1)?;
-        Ok(json!(traces.pop().expect("one transaction is traced")))
+        serialized(&traces.pop().expect("one transaction is traced"))
     }
 
     /// reth's `trace_get`: the parity trace of an included transaction at a `traceAddress`, or
     /// `null`.
-    fn trace_get(&self, p: &Value) -> Result<Value, RpcError> {
+    fn trace_get(&self, p: &Value) -> Result<Box<RawValue>, RpcError> {
         let hash: B256 = param(p, 0)?;
         let indices: Vec<Index> = param(p, 1)?;
-        let Some((block, index)) = self.indexed_transaction(&hash) else { return Ok(Value::Null) };
+        let Some((block, index)) = self.indexed_transaction(&hash) else { return serialized(&Value::Null) };
         let traces = self.parity_traces(&block, index..index + 1)?;
         let address: Vec<usize> = indices.into_iter().map(usize::from).collect();
-        Ok(json!(traces.into_iter().flatten().find(|trace| trace.trace.trace_address == address)))
+        serialized(&traces.into_iter().flatten().find(|trace| trace.trace.trace_address == address))
     }
 
     /// reth's `trace_filter`: the parity traces of the canonical blocks `fromBlock` to `toBlock`
     /// (the head by default, at most [`TRACE_FILTER_BLOCKS_MAX`] apart, those tiger holds) that
     /// match the addresses, past the first `after`, at most `count` (Base has no block rewards).
-    fn trace_filter(&self, p: &Value) -> Result<Value, RpcError> {
+    fn trace_filter(&self, p: &Value) -> Result<Box<RawValue>, RpcError> {
         let filter: TraceFilter = param(p, 0)?;
         let matcher = filter.matcher();
         let chain = self.chain.read().expect("chain lock");
@@ -1249,18 +1265,18 @@ impl Node {
             }
             if let Some(count) = count.filter(|count| after.is_none() && *count < traces.len()) {
                 traces.truncate(count);
-                return Ok(json!(traces));
+                return serialized(&traces);
             }
         }
         if after.is_some_and(|cutoff| cutoff >= traces.len()) {
-            return Ok(json!([]));
+            return serialized(&Value::Array(Vec::new()));
         }
-        Ok(json!(traces))
+        serialized(&traces)
     }
 
     /// reth's `trace_call`: the request run as `eth_call` runs it (reth's `prepare_call_env`)
     /// over the state after block `at`, traced as `types` ask.
-    fn trace_call(&self, p: &Value) -> Result<Value, RpcError> {
+    fn trace_call(&self, p: &Value) -> Result<Box<RawValue>, RpcError> {
         let request: BaseTransactionRequest = param(p, 0)?;
         let types: HashSet<TraceType> = param(p, 1)?;
         let at: BlockId = param::<Option<BlockId>>(p, 2)?.unwrap_or_default();
@@ -1271,7 +1287,7 @@ impl Node {
         let mut block = self.call_block(Some(&json!(at)), false)?;
         let chain = self.chain.read().expect("chain lock");
         let state = self.rpc_state(&chain, &block.parent)?;
-        let mut trace = || -> Result<Value, RpcError> {
+        let mut trace = || -> Result<Box<RawValue>, RpcError> {
             if base_tx {
                 let mut evm = self.call_evm(&chain, &state, &block, super::call::CallKind::Call);
                 if let Some(overrides) = &state_overrides {
@@ -1283,21 +1299,21 @@ impl Node {
                 self.prepare_call(&chain, &state, &request, &mut block, state_overrides.as_ref(), block_overrides.as_ref())?;
             let tx = tx.recovered(gas, nonce)?;
             let (results, _) = Self::trace_results_on(&mut evm, &tx, &types, &Rc::default())?;
-            Ok(json!(results))
+            serialized(&results)
         };
         trace().map_err(|error| state.read_error(error))
     }
 
     /// reth's `trace_callMany`: each request run as `trace_call` runs it, without overrides, over
     /// the state after block `at` and the requests before it.
-    fn trace_call_many(&self, p: &Value) -> Result<Value, RpcError> {
+    fn trace_call_many(&self, p: &Value) -> Result<Box<RawValue>, RpcError> {
         let calls: Vec<(BaseTransactionRequest, HashSet<TraceType>)> = param(p, 0)?;
         let at: BlockId = param::<Option<BlockId>>(p, 1)?.unwrap_or_default();
         let block = self.call_block(Some(&json!(at)), false)?;
         let chain = self.chain.read().expect("chain lock");
         let state = self.rpc_state(&chain, &block.parent)?;
         let budget = Rc::default();
-        let trace = || -> Result<Value, RpcError> {
+        let trace = || -> Result<Box<RawValue>, RpcError> {
             let mut evm = self.call_evm(&chain, &state, &block, super::call::CallKind::Call);
             let mut results = Vec::with_capacity(calls.len());
             for (index, (request, types)) in calls.iter().enumerate() {
@@ -1315,14 +1331,14 @@ impl Node {
                     evm.commit_source(&detached.pending_state);
                 }
             }
-            Ok(json!(results))
+            serialized(&results)
         };
         trace().map_err(|error| state.read_error(error))
     }
 
     /// reth's `trace_rawTransaction`: the signed transaction run as block `at`'s environment runs
     /// it, every check and fee included, over the state after it.
-    fn trace_raw_transaction(&self, p: &Value) -> Result<Value, RpcError> {
+    fn trace_raw_transaction(&self, p: &Value) -> Result<Box<RawValue>, RpcError> {
         let raw: Bytes = param(p, 0)?;
         let types: HashSet<TraceType> = param(p, 1)?;
         let at: BlockId = param::<Option<BlockId>>(p, 2)?.unwrap_or_default();
@@ -1331,7 +1347,7 @@ impl Node {
         let tx = Recovered::new_unchecked(Transactions::execution_form(signed.inner(), raw), signed.signer());
         let chain = self.chain.read().expect("chain lock");
         let state = self.rpc_state(&chain, &block.parent)?;
-        let trace = || -> Result<Value, RpcError> {
+        let trace = || -> Result<Box<RawValue>, RpcError> {
             let mut evm = self.call_evm(&chain, &state, &block, super::call::CallKind::Call);
             let spec = self.spec.spec_at(block.spec_timestamp);
             evm.set_block_and_execution_config(
@@ -1343,30 +1359,30 @@ impl Node {
             );
             evm.ext_mut().l1 = L1BlockInfo::fetch(&mut evm, spec).map_err(Self::handler_error)?;
             let (results, _) = Self::trace_results_on(&mut evm, &tx, &types, &Rc::default())?;
-            Ok(json!(results))
+            serialized(&results)
         };
         trace().map_err(|error| state.read_error(error))
     }
 
     /// reth's `trace_replayTransaction`: an included transaction traced as `types` ask, with its
     /// hash, or `null`.
-    fn trace_replay_transaction(&self, p: &Value) -> Result<Value, RpcError> {
+    fn trace_replay_transaction(&self, p: &Value) -> Result<Box<RawValue>, RpcError> {
         let hash: B256 = param(p, 0)?;
         let types: HashSet<TraceType> = param(p, 1)?;
-        let Some((block, index)) = self.indexed_transaction(&hash) else { return Ok(Value::Null) };
+        let Some((block, index)) = self.indexed_transaction(&hash) else { return serialized(&Value::Null) };
         let mut traces = self.replay_results(&block, index..index + 1, &types)?;
-        Ok(json!(traces.pop().expect("one transaction is traced")))
+        serialized(&traces.pop().expect("one transaction is traced"))
     }
 
     /// reth's `trace_replayBlockTransactions`: every transaction of the block traced as `types`
     /// ask, with its hash; `null` for an unknown block, `[]` for one without transactions.
-    fn trace_replay_block_transactions(&self, p: &Value) -> Result<Value, RpcError> {
+    fn trace_replay_block_transactions(&self, p: &Value) -> Result<Box<RawValue>, RpcError> {
         let types: HashSet<TraceType> = param(p, 1)?;
-        let Some(block) = self.find_block(p.get(0))? else { return Ok(Value::Null) };
+        let Some(block) = self.find_block(p.get(0))? else { return serialized(&Value::Null) };
         if block.transactions.is_empty() {
-            return Ok(json!([]));
+            return serialized(&Value::Array(Vec::new()));
         }
-        Ok(json!(self.replay_results(&block, 0..block.transactions.len(), &types)?))
+        serialized(&self.replay_results(&block, 0..block.transactions.len(), &types)?)
     }
 
     /// The trace results of `block`'s transactions in `traced`, each with its hash.
@@ -2111,6 +2127,10 @@ fa5000";
         // Its callee runs no code, yet the call steps cost the gas they forward, and vmTrace keeps
         // them with an empty subtrace.
         let logs = call(&node, "debug_traceCall", json!([delegated, "latest"]))["result"]["structLogs"].clone();
+        for limit in 1..logs.as_array().unwrap().len() {
+            let limited = call(&node, "debug_traceCall", json!([delegated, "latest", { "limit": limit }]))["result"]["structLogs"].clone();
+            assert_eq!(limited.as_array().unwrap().last().unwrap(), &logs[limit - 1], "limit {limit}");
+        }
         let costs: Vec<Value> = logs.as_array().unwrap().iter().filter(|log| log["op"].as_str().unwrap().ends_with("CALL")).map(|log| log["gasCost"].clone()).collect();
         let vm = call(&node, "trace_call", json!([delegated, ["vmTrace"]]))["result"]["vmTrace"]["ops"].clone();
         let ops: Vec<Value> = vm.as_array().unwrap().iter().filter(|op| op["op"].as_str().unwrap().ends_with("CALL")).map(|op| json!([op["cost"], op["sub"]])).collect();
@@ -2151,6 +2171,8 @@ fa5000";
             json!({
                 root: { "balance": "0x0", "code": "0x602060006000600060006 0c15af100".replace(' ', "") },
                 returner: { "balance": "0x0", "code": "0x602a60005260016 01ff3".replace(' ', "") },
+                // Returns `BLOCKHASH(1)`.
+                "0x00000000000000000000000000000000000000c3": { "balance": "0x0", "code": "0x6001406000526020 6000f3".replace(' ', "") },
             }),
         );
         advance(&node, &[l1_info(), deposit(root, 1, 0, Bytes::new()), transfer]);
@@ -2276,6 +2298,17 @@ fa5000";
         assert_eq!(many[0][0]["post"][COUNTER]["storage"], json!({ word(0): word(1) }));
         assert_eq!(many[1][0]["post"][COUNTER]["storage"], json!({ word(0): word(2) }));
         assert_eq!(error("debug_traceCallMany", json!([[]])), json!({ "code": -32602, "message": "bundles are empty." }));
+        // Over the genesis state, the third bundle runs at block 2 and reads block 1's hash from
+        // the chain, the first two (blocks 0 and 1) zero.
+        let hasher = json!({ "transactions": [{ "to": "0x00000000000000000000000000000000000000c3" }] });
+        let outputs = call(&node, "debug_traceCallMany", json!([[hasher, hasher, hasher], { "blockNumber": "0x0" }, { "tracer": "callTracer" }]))["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|bundle| bundle[0]["output"].clone())
+            .collect::<Vec<_>>();
+        let block_one = call(&node, "eth_getBlockByNumber", json!(["0x1", false]))["result"]["hash"].clone();
+        assert_eq!(outputs, vec![json!(word(0)), json!(word(0)), block_one]);
         // Over the replayed pending block, whose transfer read the L1 fee parameters, calls pay
         // the L1 fee vault nothing, as base-reth's: it holds the transfer's 1600 only.
         let bundles = json!([{ "transactions": [{}, {}] }]);

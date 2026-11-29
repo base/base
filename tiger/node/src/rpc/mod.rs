@@ -9,7 +9,10 @@ use alloy_serde::JsonStorageKey;
 use alloy_rpc_types_eth::TransactionInfo;
 use base_common_consensus::{BaseTransactionInfo, DepositInfo};
 use base_common_base_tx::NonceManagerSlots;
-use serde_json::{Value, json};
+use serde_json::{
+    Value, json,
+    value::{RawValue, to_raw_value},
+};
 
 use crate::{FoundBlock, Node, RpcError, chain::StoredBlock};
 
@@ -140,21 +143,35 @@ impl Node {
     /// cut the history it reads ([`Node::across_unwinds`]). A block that stays dropped, as one
     /// named by a hash does, ends in that read's error.
     pub fn rpc(&self, method: &str, p: &Value) -> Result<Value, RpcError> {
+        self.retrying(|| self.rpc_once(method, p))
+    }
+
+    /// [`Self::rpc`] serialized: the tracing methods serialize their traces directly, never as a
+    /// `Value`, which for a large trace takes tens of times its printed size.
+    pub fn rpc_raw(&self, method: &str, p: &Value) -> Result<Box<RawValue>, RpcError> {
+        self.retrying(|| match self.rpc_trace(method, p) {
+            Some(answer) => answer,
+            None => self.rpc_once(method, p).map(|value| to_raw_value(&value).expect("JSON serializes")),
+        })
+    }
+
+    /// `once` again on a reorg and across unwinds (see [`Self::rpc`]).
+    fn retrying<T>(&self, once: impl Fn() -> Result<T, RpcError>) -> Result<T, RpcError> {
         let db = std::sync::Arc::clone(&self.chain.read().expect("chain lock").db);
         for _ in 1..STATE_ATTEMPTS {
-            match Self::across_unwinds(&db, || self.rpc_once(method, p)) {
+            match Self::across_unwinds(&db, &once) {
                 Err(error) if error.code == RpcError::REORGED => {}
                 answer => return answer,
             }
         }
-        Self::across_unwinds(&db, || self.rpc_once(method, p)).map_err(|error| match error.code {
+        Self::across_unwinds(&db, &once).map_err(|error| match error.code {
             RpcError::REORGED => RpcError::internal(error.message),
             _ => error,
         })
     }
 
     fn rpc_once(&self, method: &str, p: &Value) -> Result<Value, RpcError> {
-        if let Some(result) = self.rpc_blocks(method, p).or_else(|| self.rpc_call(method, p)).or_else(|| self.rpc_filters(method, p)).or_else(|| self.rpc_fees(method, p)).or_else(|| self.rpc_sequencer(method, p)).or_else(|| self.rpc_config_method(method)).or_else(|| self.rpc_trace(method, p)).or_else(|| self.rpc_simulate(method, p)).or_else(|| self.rpc_misc(method, p)).or_else(|| self.rpc_account(method, p)).or_else(|| self.rpc_debug(method, p)).or_else(|| self.rpc_admin(method, p)) {
+        if let Some(result) = self.rpc_blocks(method, p).or_else(|| self.rpc_call(method, p)).or_else(|| self.rpc_filters(method, p)).or_else(|| self.rpc_fees(method, p)).or_else(|| self.rpc_sequencer(method, p)).or_else(|| self.rpc_config_method(method)).or_else(|| self.rpc_trace(method, p).map(|answer| answer.map(|raw| serde_json::from_str(raw.get()).expect("traces parse")))).or_else(|| self.rpc_simulate(method, p)).or_else(|| self.rpc_misc(method, p)).or_else(|| self.rpc_account(method, p)).or_else(|| self.rpc_debug(method, p)).or_else(|| self.rpc_admin(method, p)) {
             return result;
         }
         match method {
