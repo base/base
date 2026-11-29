@@ -31,6 +31,7 @@ const USAGE: &str = "usage:
   tiger cl-diff-adapter   (built with --features cl-diff-adapter)
   tiger cl-gossip <flags> (see cl/src/gossip)
   tiger bench fetch|replay (see node/src/bench.rs)
+  tiger kv seed|follow|witness (built with --features kv; see node/src/kv.rs)
   tiger cl dump --datadir <dir> [--safedb.path <file>]";
 
 /// `tiger node` options, named as base-reth names them.
@@ -460,6 +461,8 @@ fn main() -> ExitCode {
         Some("cl-gossip") => base_tiger_cl::GossipNode::run(args[1..].iter().cloned()),
         Some("node") => NodeArgs::parse(&args[1..]).and_then(NodeArgs::run),
         Some("bench") => base_tiger::bench(&args[1..]),
+        #[cfg(feature = "kv")]
+        Some("kv") => base_tiger::kv(&args[1..]),
         Some("cl") if args.get(1).is_some_and(|command| command == "dump") => {
             base_tiger_cl::dump(&args[2..]).map(|json| println!("{json}"))
         }

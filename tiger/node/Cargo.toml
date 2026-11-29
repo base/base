@@ -83,3 +83,7 @@ edge-coverage = []
 # tp2p: blocks, headers and execution witnesses from tiger peers (`--tp2p.*`). Off by default:
 # without it the binary and its dependency tree are unchanged.
 tp2p = ["dep:base-tiger-p2p"]
+# `tiger kv`: an experiment running the stateless executor's partial state on FoundationDB
+# (node/src/kv.rs). Links the system's libfdb_c (foundationdb-clients, API 730) and adds no
+# crates; off by default.
+kv = []

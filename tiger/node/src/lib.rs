@@ -20,6 +20,15 @@ pub use genesis::{Genesis, genesis_changes};
 mod bench;
 pub use bench::run as bench;
 
+#[cfg(feature = "kv")]
+mod kv;
+#[cfg(feature = "kv")]
+pub use kv::{Kv, KvTxn, MemKv, MemTxn, run as kv};
+#[cfg(feature = "kv")]
+mod fdb;
+#[cfg(feature = "kv")]
+pub use fdb::{Fdb, FdbTxn};
+
 mod exec_cache;
 pub use exec_cache::ExecCache;
 

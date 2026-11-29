@@ -17,6 +17,10 @@
 //!   same datadir replays the same blocks again (with a warmer page cache). `--witness` records
 //!   each block's reads during validation and builds its execution witness after the insert, as
 //!   a node serving `debug_executionWitness` does, and reports the build time and witness size.
+//! - `--record-hints <file>` saves each block's read set (accounts, slots, code hashes), what a
+//!   block access list would name; `--hints <file>` loads that set from parallel threads before
+//!   each block executes, timed as part of validation (hints that arrive with the block) or, with
+//!   `--hints-ahead`, before the timing starts (hints that arrive ahead of it).
 //! - `newpayload` is validation plus storing the block, what `engine_newPayload` waits for. With
 //!   `TIGER_READ_LATENCY=<duration>` (see [`ReadLatency`]) every datadir state read is delayed
 //!   that long, and the replay also prints the datadir reads per block on every thread (`reads`)
@@ -29,7 +33,7 @@ use std::{
 };
 
 use alloy_eips::eip2718::Encodable2718;
-use alloy_primitives::Bytes;
+use alloy_primitives::{Address, B256, Bytes, U256};
 use base_common_consensus::BaseTxEnvelope as SignedTx;
 use base_tiger_trie::ReadLatency;
 use serde_json::json;
@@ -61,6 +65,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
             cache: !flag("--no-cache"),
             full_cache: flag("--full-cache"),
             witness: flag("--witness"),
+            record_hints: value("--record-hints").map(PathBuf::from),
+            hints: value("--hints").map(read_hints).transpose()?,
+            hints_ahead: flag("--hints-ahead"),
         }),
         _ => Err("usage: tiger bench fetch|replay (see node/src/bench.rs)".into()),
     }
@@ -96,6 +103,94 @@ struct Replay {
     cache: bool,
     full_cache: bool,
     witness: bool,
+    /// Where to save each replayed block's read set (`--record-hints`).
+    record_hints: Option<PathBuf>,
+    /// Read sets to load before each block, in replay order (`--hints`).
+    hints: Option<Vec<Vec<u8>>>,
+    /// Load the hints before timing the block, as if they arrived ahead of it.
+    hints_ahead: bool,
+}
+
+/// Threads that load a block's hinted read set.
+const HINT_THREADS: usize = 16;
+
+/// The keys of one block's read set as a hint: a `u32` count of addresses, the addresses, a
+/// `u32` count of (address, slot) pairs, the pairs, a `u32` count of code hashes, the hashes.
+fn encode_hint(reads: &crate::Reads) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(reads.accounts.len() as u32).to_le_bytes());
+    for address in &reads.accounts {
+        out.extend_from_slice(address.as_slice());
+    }
+    let slots: usize = reads.storage.values().map(std::collections::BTreeSet::len).sum();
+    out.extend_from_slice(&(slots as u32).to_le_bytes());
+    for (address, slots) in &reads.storage {
+        for slot in slots {
+            out.extend_from_slice(address.as_slice());
+            out.extend_from_slice(&slot.to_be_bytes::<32>());
+        }
+    }
+    out.extend_from_slice(&(reads.codes.len() as u32).to_le_bytes());
+    for hash in &reads.codes {
+        out.extend_from_slice(hash.as_slice());
+    }
+    out
+}
+
+/// One block's hint as accounts, slots and code hashes.
+fn decode_hint(hint: &[u8]) -> (Vec<Address>, Vec<(Address, U256)>, Vec<B256>) {
+    let mut rest = hint;
+    let mut take = |n: usize| {
+        let (head, tail) = rest.split_at(n);
+        rest = tail;
+        head
+    };
+    let count = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().expect("4 bytes")) as usize;
+    let accounts = (0..count(take(4))).map(|_| Address::from_slice(take(20))).collect();
+    let slots = (0..count(take(4))).map(|_| (Address::from_slice(take(20)), U256::from_be_slice(take(32)))).collect();
+    let codes = (0..count(take(4))).map(|_| B256::from_slice(take(32))).collect();
+    (accounts, slots, codes)
+}
+
+/// The hints file: per block a `u32` length and the hint.
+fn read_hints(path: &str) -> Result<Vec<Vec<u8>>, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+    let (mut hints, mut rest) = (Vec::new(), bytes.as_slice());
+    while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+        let (hint, tail) = tail.split_at_checked(u32::from_le_bytes(*len) as usize).ok_or("truncated hints")?;
+        hints.push(hint.to_vec());
+        rest = tail;
+    }
+    Ok(hints)
+}
+
+/// Reads every key of `hint` through the state after `parent` from [`HINT_THREADS`] threads,
+/// filling the execution cache and the page cache: an oracle of what a block access list would
+/// let a node load before executing.
+fn load_hint(chain: &crate::Chain, parent: &crate::StoredBlock, hint: &[u8]) {
+    let (accounts, slots, codes) = decode_hint(hint);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let total = accounts.len() + slots.len() + codes.len();
+    std::thread::scope(|scope| {
+        for _ in 0..HINT_THREADS {
+            scope.spawn(|| {
+                let Ok(state) = chain.state_after(parent) else { return };
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if index >= total {
+                        return;
+                    }
+                    if let Some(address) = accounts.get(index) {
+                        let _ = state.account(address);
+                    } else if let Some((address, slot)) = slots.get(index - accounts.len()) {
+                        let _ = state.storage(address, slot);
+                    } else {
+                        let _ = state.bytecode(&codes[index - accounts.len() - slots.len()]);
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// One replayed block's timings.
@@ -118,9 +213,11 @@ struct Timing {
     datadir_reads: u64,
     /// The ones the validating thread made itself: round trips on the critical path.
     serial_reads: u64,
+    /// Loading the hinted read set (`--hints`; inside `exec` unless `--hints-ahead`).
+    hint: Duration,
 }
 
-fn read_blocks(path: &PathBuf) -> Result<Vec<alloy_consensus::Block<SignedTx>>, String> {
+pub(crate) fn read_blocks(path: &PathBuf) -> Result<Vec<alloy_consensus::Block<SignedTx>>, String> {
     let mut bytes = Vec::new();
     std::fs::File::open(path).and_then(|mut file| file.read_to_end(&mut bytes)).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut blocks = Vec::new();
@@ -192,6 +289,7 @@ fn replay(options: &Replay) -> Result<(), String> {
     );
     let mut started = Instant::now();
     let mut timings = Vec::with_capacity(todo.len());
+    let mut recorded = Vec::new();
     for (index, block) in todo.into_iter().enumerate() {
         if index == options.skip {
             perf_control("enable")?;
@@ -203,10 +301,20 @@ fn replay(options: &Replay) -> Result<(), String> {
         let chain = node.chain.read().expect("chain lock");
         let parent = chain.block(&header.parent_hash).ok_or_else(|| format!("block {} has no parent", header.number))?;
         let state = chain.state_after(&parent)?;
-        let state = if options.witness { state.recording() } else { state };
+        let state = if options.witness || options.record_hints.is_some() { state.recording() } else { state };
+        let hint = options.hints.as_ref().map(|hints| hints.get(index).ok_or("fewer hints than blocks")).transpose()?;
+        let hint_started = Instant::now();
+        if let (Some(hint), true) = (hint, options.hints_ahead) {
+            load_hint(&chain, &parent, hint);
+        }
+        let hint_ahead = hint_started.elapsed();
         let validate = || BlockExecution { chain: &node.spec }.validate(&header, &transactions, &parent.header, &state);
         let (datadir_reads, serial_reads) = (ReadLatency::reads(), ReadLatency::thread_reads());
         let validation_started = Instant::now();
+        if let (Some(hint), false) = (hint, options.hints_ahead) {
+            load_hint(&chain, &parent, hint);
+        }
+        let hint_with = validation_started.elapsed();
         let validated = if options.prewarm {
             crate::prewarm::warm_while(&chain, &node.spec, &header, &transactions, &parent, validate)
         } else {
@@ -221,6 +329,9 @@ fn replay(options: &Replay) -> Result<(), String> {
         let mut executed = validated.executed.ok_or("a valid block executed")?;
         let prepared = state.take_prepared().map(|prepared| Validation::Prepared(Box::new(prepared)));
         let reads = state.take_reads();
+        if options.record_hints.is_some() {
+            recorded.push(encode_hint(&reads));
+        }
         drop(state);
         drop(chain);
         let canonical_started = Instant::now();
@@ -243,10 +354,27 @@ fn replay(options: &Replay) -> Result<(), String> {
         if index < options.skip {
             continue;
         }
-        timings.push(Timing { exec: validation - root, root, canonical, insert, witness, witness_bytes, gas, datadir_reads, serial_reads });
+        timings.push(Timing { exec: validation - root, root, canonical, insert, witness, witness_bytes, gas, datadir_reads, serial_reads, hint: hint_ahead + hint_with });
     }
     let elapsed = started.elapsed();
     perf_control("disable")?;
+    if let Some(path) = &options.record_hints {
+        let mut out = Vec::new();
+        for hint in &recorded {
+            out.extend_from_slice(&(hint.len() as u32).to_le_bytes());
+            out.extend_from_slice(hint);
+        }
+        std::fs::write(path, out).map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut sizes: Vec<usize> = recorded.iter().map(Vec::len).collect();
+        sizes.sort_unstable();
+        println!(
+            "hints: {} blocks saved, bytes per block p50 {} p99 {} max {}",
+            sizes.len(),
+            sizes[sizes.len() / 2],
+            sizes[(sizes.len() * 99 / 100).min(sizes.len() - 1)],
+            sizes[sizes.len() - 1]
+        );
+    }
     let gas: u64 = timings.iter().map(|t| t.gas).sum();
     println!(
         "blocks {} in {:.2}s: {:.1} blocks/s, {:.0} Mgas/s",
@@ -261,10 +389,11 @@ fn replay(options: &Replay) -> Result<(), String> {
         ("root", |t: &Timing| t.root),
         ("canonical", |t: &Timing| t.canonical),
         ("newpayload", |t: &Timing| t.exec + t.root + t.insert),
+        ("hint", |t: &Timing| t.hint),
         ("witness", |t: &Timing| t.witness),
         ("witness size", |t: &Timing| Duration::from_secs_f64(t.witness_bytes as f64 / 1e9)),
     ] {
-        if name.starts_with("witness") && !options.witness {
+        if (name.starts_with("witness") && !options.witness) || (name == "hint" && options.hints.is_none()) {
             continue;
         }
         let mut values: Vec<f64> = timings.iter().map(|t| pick(t).as_secs_f64() * 1e3).collect();
