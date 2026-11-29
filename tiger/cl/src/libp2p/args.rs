@@ -29,8 +29,8 @@ pub struct Libp2pArgs {
     pub no_discovery: bool,
     /// `--p2p.priv.path`: a file holding the hex node key, created when missing.
     pub priv_path: Option<PathBuf>,
-    /// `--p2p.priv.raw`: the hex node key.
-    pub priv_raw: Option<String>,
+    /// `--p2p.priv.raw`: the node key, 32 bytes of hex (checked when parsed, like base's `B256`).
+    pub priv_raw: Option<[u8; 32]>,
     /// `--p2p.advertise.ip`.
     pub advertise_ip: Option<IpAddr>,
     /// `--p2p.advertise.tcp` (0 or unset: the listen port).
@@ -136,8 +136,8 @@ fn list(value: &str) -> Vec<String> {
 }
 
 /// Decodes a 32-byte hex key, with or without `0x`.
-pub(super) fn parse_secret_key(text: &str) -> Result<SecretKey, String> {
-    let text = text.trim();
+/// Parses 32 bytes of hex with an optional `0x` prefix, as alloy's `B256::from_str`.
+fn parse_b256(text: &str) -> Result<[u8; 32], String> {
     let text = text.strip_prefix("0x").unwrap_or(text);
     if text.len() != 64 {
         return Err("p2p key: expected 32 bytes of hex".into());
@@ -147,6 +147,10 @@ pub(super) fn parse_secret_key(text: &str) -> Result<SecretKey, String> {
         *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16)
             .map_err(|_| "p2p key: invalid hex".to_string())?;
     }
+    Ok(bytes)
+}
+
+fn parse_secret_key(bytes: [u8; 32]) -> Result<SecretKey, String> {
     SecretKey::from_byte_array(bytes).map_err(|_| "p2p key: not a valid secp256k1 key".into())
 }
 
@@ -216,7 +220,9 @@ impl Libp2pArgs {
         };
         match name {
             "p2p.priv.path" => self.priv_path = Some(PathBuf::from(value)),
-            "p2p.priv.raw" => self.priv_raw = Some(value),
+            "p2p.priv.raw" => {
+                self.priv_raw = Some(parse_b256(&value).map_err(|e| format!("--{name}: {e}"))?)
+            }
             "p2p.advertise.ip" => self.advertise_ip = Some(resolve_host(name, &value)?),
             "p2p.advertise.tcp" => self.advertise_tcp = Some(parse(name, &value)?),
             "p2p.advertise.udp" => self.advertise_udp = Some(parse(name, &value)?),
@@ -245,30 +251,40 @@ impl Libp2pArgs {
         Ok(true)
     }
 
-    /// The node key: `--p2p.priv.raw`, else the file at `--p2p.priv.path` (written with a new
-    /// random key when missing), else a random key.
-    fn secret_key(&self) -> Result<SecretKey, String> {
-        if let Some(raw) = &self.priv_raw {
+    /// The node key, as base-consensus's `P2PArgs::keypair`: `--p2p.priv.raw`, else the file at
+    /// `--p2p.priv.path` (written with a new random key, and its directory created, when
+    /// missing). Like base, when neither is set or the key cannot be loaded (a raw value that is
+    /// not a valid secp256k1 key, an unreadable or malformed file, a failed write), it warns
+    /// and uses an ephemeral key. A raw value that is not 32 bytes of hex fails flag parsing.
+    fn secret_key(&self) -> SecretKey {
+        self.load_secret_key().unwrap_or_else(|error| {
+            eprintln!(
+                "tiger-cl: libp2p: Failed to load P2P keypair from configuration, generated \
+                 ephemeral keypair. Set --p2p.priv.path or --p2p.priv.raw for a persistent peer \
+                 ID. ({error})"
+            );
+            random_secret_key()
+        })
+    }
+
+    fn load_secret_key(&self) -> Result<SecretKey, String> {
+        if let Some(raw) = self.priv_raw {
             return parse_secret_key(raw);
         }
         let Some(path) = &self.priv_path else {
-            eprintln!(
-                "tiger-cl: libp2p: no P2P key configured, generated an ephemeral key; set \
-                 --p2p.priv.path or --p2p.priv.raw for a persistent peer ID"
-            );
-            return Ok(random_secret_key());
+            return Err("neither a raw private key nor a private key file path was provided".into());
         };
-        match fs::read_to_string(path) {
-            Ok(text) => parse_secret_key(&text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let key = random_secret_key();
-                let hex: String = key.secret_bytes().iter().map(|b| format!("{b:02x}")).collect();
-                fs::write(path, hex)
-                    .map_err(|e| format!("--p2p.priv.path {}: {e}", path.display()))?;
-                Ok(key)
-            }
-            Err(e) => Err(format!("--p2p.priv.path {}: {e}", path.display())),
+        let io = |e: std::io::Error| format!("--p2p.priv.path {}: {e}", path.display());
+        if path.try_exists().map_err(io)? {
+            return parse_secret_key(parse_b256(fs::read_to_string(path).map_err(io)?.trim())?);
         }
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(io)?;
+        }
+        let key = random_secret_key();
+        let hex: String = key.secret_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        fs::write(path, hex).map_err(io)?;
+        Ok(key)
     }
 
     /// Resolves the flags for the chain `chain_id` with L2 block time `block_time` seconds
@@ -290,7 +306,7 @@ impl Libp2pArgs {
             bootnodes = default_bootnodes(chain_id).iter().map(|s| s.to_string()).collect();
         }
         Ok(Libp2pConfig {
-            secret_key: self.secret_key()?,
+            secret_key: self.secret_key(),
             chain_id,
             block_time: block_time.max(1),
             listen_ip: self.listen_ip,
@@ -340,6 +356,19 @@ mod tests {
             assert!(args.parse_flag(&flag, &mut iter)?, "{flag} not a libp2p flag");
         }
         Ok(args)
+    }
+
+    /// Like base-consensus: a `--p2p.priv.raw` that is not 32 bytes of hex fails flag parsing,
+    /// and one that is hex but not a secp256k1 key (zero) falls back to an ephemeral key.
+    #[test]
+    fn malformed_raw_key_is_rejected_or_falls_back_like_base() {
+        assert!(parse_all(&["--p2p.priv.raw", "0x1234"]).is_err());
+        assert!(parse_all(&["--p2p.priv.raw", &"zz".repeat(32)]).is_err());
+        let zero = parse_all(&["--p2p.priv.raw", &"00".repeat(32)]).unwrap();
+        let (a, b) = (zero.config(8453, 2).unwrap(), zero.config(8453, 2).unwrap());
+        assert_ne!(a.secret_key, b.secret_key, "expected a fresh ephemeral key each time");
+        let one = parse_all(&["--p2p.priv.raw", &format!("0x{}", "01".repeat(32))]).unwrap();
+        assert_eq!(one.config(8453, 2).unwrap().secret_key.secret_bytes(), [1; 32]);
     }
 
     #[test]
