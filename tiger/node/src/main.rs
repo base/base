@@ -300,7 +300,8 @@ impl NodeArgs {
         #[cfg(feature = "tp2p")]
         let witness_blocks = if self.tp2p.serve_witness { witness_blocks.max(64) } else { witness_blocks };
         if witness_blocks > 0 {
-            node.witness_cache = Some(base_tiger::WitnessCache::new(witness_blocks));
+            // Blocks a minute behind are a catch-up: their witnesses are not recorded or built.
+            node.witness_cache = Some(base_tiger::WitnessCache::new(witness_blocks).live_only(std::time::Duration::from_secs(60)));
         }
         node.rpc_config = self.rpc;
         node.chain.get_mut().expect("chain lock").set_persistence(self.persistence.0, self.persistence.1, self.persistence.2)?;

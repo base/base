@@ -95,6 +95,8 @@ pub struct WitnessCache {
     ready: Condvar,
     jobs: Mutex<Option<mpsc::SyncSender<B256>>>,
     capacity: usize,
+    /// Only blocks at most this far behind the wall clock are recorded and built (`None`: all).
+    max_lag: Option<Duration>,
 }
 
 /// Built witnesses by block hash, oldest first.
@@ -117,7 +119,25 @@ impl WitnessCache {
             ready: Condvar::new(),
             jobs: Mutex::new(None),
             capacity,
+            max_lag: None,
         }
+    }
+
+    /// This cache recording and building only blocks at most `lag` behind the wall clock, so a
+    /// node catching up (from its consensus node, whose head is each block it sends) spends
+    /// nothing on witnesses of blocks nobody asks for; `debug_executionWitness` serves those by
+    /// executing them again.
+    pub fn live_only(mut self, lag: Duration) -> Self {
+        self.max_lag = Some(lag);
+        self
+    }
+
+    /// Whether a block with timestamp `timestamp` (unix seconds) gets its witness built.
+    pub fn wants(&self, timestamp: u64) -> bool {
+        self.max_lag.is_none_or(|lag| {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+            now.saturating_sub(timestamp) <= lag.as_secs()
+        })
     }
 
     /// Keeps the reads block `hash`'s validation recorded, for its witness once it is stored.
@@ -219,8 +239,12 @@ impl Node {
             return Err(RpcError::invalid_params("tiger builds only the legacy execution witness".into()));
         }
         let head = self.chain.read().expect("chain lock").head().number();
-        let wait = if head.saturating_sub(block.number()) <= RPC_WITNESS_BUILDING { RPC_WITNESS_WAIT } else { Duration::ZERO };
-        match self.witness_cache.as_ref().and_then(|cache| cache.get(&block.hash, wait)) {
+        let building = |cache: &WitnessCache| {
+            head.saturating_sub(block.number()) <= RPC_WITNESS_BUILDING && cache.wants(block.header.timestamp)
+        };
+        match self.witness_cache.as_ref().and_then(|cache| {
+            cache.get(&block.hash, if building(cache) { RPC_WITNESS_WAIT } else { Duration::ZERO })
+        }) {
             Some(witness) => Ok(ExecutionWitness::clone(&witness)),
             None => self.historical_witness(block),
         }

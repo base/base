@@ -521,7 +521,7 @@ impl Node {
             let state = chain.state_after(parent).map_err(RpcError::internal)?;
             let state = if stateless { state.collecting() } else { state };
             // A full node serving witnesses records the block's reads to build it from proofs.
-            let recording = self.witness_cache.is_some() && !chain.db.is_partial();
+            let recording = self.witness_cache.as_ref().is_some_and(|cache| cache.wants(header.timestamp)) && !chain.db.is_partial();
             let state = if recording { state.recording() } else { state };
             let validate =
                 || (BlockExecution { chain: &self.spec }).validate(header, transactions, &parent.header, &state);
