@@ -296,6 +296,9 @@ base-reth serves these (except where noted); tiger answers -32601 "Method not fo
   behavior, which resolves the delegation first and runs the delegate's code, in every call path.
   No account can carry a delegation at a precompile address on chain, so only RPC state
   overrides (`eth_call`, `eth_estimateGas`, `eth_createAccessList`) reach it.
+- **`trace_filter` from below the datadir's first block** (a non-zero genesis or first block):
+  tiger traces the requested blocks it holds and skips the rest, while base-reth drops blocks
+  inconsistently there, sometimes all of them.
 - **A value transfer that overflows the recipient's balance** (fuzz finding R11). base-reth
   (revm) fails the transfer with `OverflowPayment`: a top-level call answers -32003 "EVM error:
   OverflowPayment", and an inner CALL fails. Tiger keeps evm2's `State::transfer`, which
