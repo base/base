@@ -395,11 +395,19 @@ impl ClChaos {
                     return Ok(());
                 }
                 if started.elapsed() > self.config.catch_up {
+                    // A validator waits for gossip before derivation starts (as base-consensus
+                    // does), so a reopen without a single gossip peer is a peer-liveness
+                    // failure, told apart from a node that had peers and still fell behind.
+                    let kind = if Self::never_had_peers(&self.log_since_start()) {
+                        "catch-up-no-peers"
+                    } else {
+                        "catch-up"
+                    };
                     self.shared.violation(
-                        "catch-up",
+                        kind,
                         json!({ "safeBefore": before, "safeNow": safe, "epoch": epoch, "log": self.log_tail() }),
                     );
-                    self.keep("catch-up")?;
+                    self.keep(kind)?;
                     break;
                 }
                 thread::sleep(Duration::from_millis(500));
@@ -617,6 +625,16 @@ impl ClChaos {
             fs::OpenOptions::new().create(true).append(true).open(self.proc.log_path())?;
         std::io::Write::write_all(&mut log, b"launch: start\n")?;
         self.proc.spawn(false)
+    }
+
+    /// Whether every libp2p status line in `log` (`tiger-cl: libp2p: N peers, ...`) reports 0
+    /// peers, and there is at least one.
+    fn never_had_peers(log: &str) -> bool {
+        let mut counts = log.lines().filter_map(|l| {
+            l.split("libp2p: ").nth(1)?.split_once(" peers,")?.0.parse::<u64>().ok()
+        });
+        let first = counts.next();
+        first == Some(0) && counts.all(|c| c == 0)
     }
 
     /// The current process's part of tiger's log.
