@@ -8,7 +8,7 @@
 //! that cannot follow it (behind it, as a base-reth snapshot whose proofs lag its database, or
 //! on another branch after a reorg below its earliest block) starts over at the datadir tip.
 
-use std::{collections::{BTreeMap, BTreeSet, HashMap}, path::Path, sync::Arc, time::Duration};
+use std::{cell::RefCell, collections::{BTreeMap, BTreeSet, HashMap}, path::Path, sync::Arc, time::Duration};
 
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
@@ -217,6 +217,10 @@ impl ParentState for Replay<'_, '_> {
 
     fn missing(&self) -> Option<String> {
         self.state.missing()
+    }
+
+    fn reads(&self) -> Option<&RefCell<crate::Reads>> {
+        self.state.reads()
     }
 }
 

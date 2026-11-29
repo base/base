@@ -33,6 +33,52 @@ pub trait ParentState {
     ) -> Result<B256, String>;
     /// The first read this state could not serve (a witness or partial state missing data).
     fn missing(&self) -> Option<String>;
+    /// The keys this state records ([`NodeState::recording`]), `None` when it does not.
+    fn reads(&self) -> Option<&RefCell<crate::Reads>> {
+        None
+    }
+}
+
+/// The storage slots one transaction loaded, for the loads evm2 serves without reading the state
+/// ([`base_tiger_evm::BaseBlockExecutor::execute_transaction_reading`]), such as slots of an
+/// account deleted earlier in the block, which base-reth's witness names. Slots of an account
+/// the transaction created are left out: base-reth loads none of them.
+#[derive(Debug, Default)]
+pub struct SlotReads {
+    slots: Vec<(Address, U256)>,
+    created: Vec<Address>,
+}
+
+impl SlotReads {
+    /// Adds the slots to `reads`.
+    pub fn record(self, reads: &mut crate::Reads) {
+        for (address, slot) in self.slots {
+            if !self.created.contains(&address) {
+                reads.storage.entry(address).or_default().insert(slot);
+            }
+        }
+    }
+}
+
+impl StateChangeSink for SlotReads {
+    type Error = std::convert::Infallible;
+
+    fn account(&mut self, change: AccountChangeRef<'_>) -> Result<(), Self::Error> {
+        if change.created {
+            self.created.push(change.address);
+        }
+        Ok(())
+    }
+
+    fn storage(&mut self, change: StorageChange) -> Result<(), Self::Error> {
+        self.slots.push((change.address, change.key));
+        Ok(())
+    }
+
+    fn storage_read(&mut self, address: Address, key: U256, _: U256) -> Result<(), Self::Error> {
+        self.slots.push((address, key));
+        Ok(())
+    }
 }
 
 /// One transaction's committed state changes in plain keys, collected as the executor commits
@@ -530,6 +576,10 @@ impl ParentState for NodeState<'_> {
 
     fn missing(&self) -> Option<String> {
         self.missing.borrow().clone()
+    }
+
+    fn reads(&self) -> Option<&RefCell<crate::Reads>> {
+        self.reads.as_ref()
     }
 }
 

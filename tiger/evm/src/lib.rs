@@ -36,7 +36,7 @@ mod native_precompiles;
 pub use native_precompiles::{BasePrecompiles, CallEnv, EvmStorageProvider};
 
 mod executor;
-pub use executor::{BaseBlockExecutor, BlockEnvInput, BlockExecutionResult};
+pub use executor::{BaseBlockExecutor, BlockEnvInput, BlockExecutionResult, Committed};
 
 mod registry;
 

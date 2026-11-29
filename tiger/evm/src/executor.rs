@@ -242,6 +242,21 @@ impl<'a> BaseBlockExecutor<'a> {
         self.execute_with(tx, |executed, _| executed.detach())
     }
 
+    /// [`Self::execute_transaction`], also streaming every storage slot the transaction loaded,
+    /// in reverted frames too, into `reads` (as changes or reads). evm2 serves some loads, such
+    /// as slots of an account wiped earlier in the block, without asking the database, and
+    /// base-reth's execution witness still names them.
+    pub fn execute_transaction_reading(
+        &mut self,
+        tx: &Recovered<BaseTxEnvelope>,
+        reads: &mut impl StateChangeSink<Error = core::convert::Infallible>,
+    ) -> HandlerResult<()> {
+        let detached = self.execute_with(tx, |executed, _| executed.detach())?;
+        let Ok(()) = detached.pending_state.visit(&mut Tee::new(&mut Committed(&mut self.block_state), reads));
+        self.evm.overlay_db_mut().commit_pending(&detached.pending_state);
+        Ok(())
+    }
+
     /// Commits a transaction [`Self::execute_transaction_detached`] ran.
     pub fn commit_detached(&mut self, detached: &TxResultWithState<BaseEvmTypes>) {
         let Ok(()) = detached.pending_state.visit(&mut self.block_state);
@@ -397,5 +412,34 @@ impl<'a> BaseBlockExecutor<'a> {
             blob_gas_used: self.da_footprint_used,
         };
         (self.evm, result, self.block_state)
+    }
+}
+
+/// The changes of a detached transaction's [`evm2::evm::PendingState`] that committing it in
+/// place streams ([`ExecutedTx::commit_with`]): no reads, and accounts only when their info
+/// changed (the pending state also reports created or selfdestructed ones that did not).
+#[derive(Debug)]
+pub struct Committed<S>(pub S);
+
+impl<S: StateChangeSink> StateChangeSink for Committed<S> {
+    type Error = S::Error;
+
+    fn bytecode(&mut self, code_hash: B256, code: &evm2::bytecode::Bytecode) -> Result<(), Self::Error> {
+        self.0.bytecode(code_hash, code)
+    }
+
+    fn account(&mut self, change: evm2::evm::AccountChangeRef<'_>) -> Result<(), Self::Error> {
+        if change.original == change.current {
+            return Ok(());
+        }
+        self.0.account(change)
+    }
+
+    fn storage_wipe(&mut self, address: Address) -> Result<(), Self::Error> {
+        self.0.storage_wipe(address)
+    }
+
+    fn storage(&mut self, change: evm2::evm::StorageChange) -> Result<(), Self::Error> {
+        self.0.storage(change)
     }
 }

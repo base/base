@@ -878,7 +878,7 @@ mod tests {
 
     use alloy_consensus::Header;
     use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
+    use alloy_primitives::{Address, B256, Bytes, TxKind, U256, hex, keccak256};
     use base_common_consensus::{BaseTxEnvelope, TxDeposit};
     use serde_json::json;
 
@@ -891,12 +891,17 @@ mod tests {
     const EMPTY: &str = "0x00000000000000000000000000000000000000ee";
 
     fn call(to: Address, nonce: u8) -> Bytes {
+        call_with_value(to, nonce, 0)
+    }
+
+    /// A deposit calling `to` with `value` wei, which it mints.
+    fn call_with_value(to: Address, nonce: u8, value: u128) -> Bytes {
         let tx = TxDeposit {
             source_hash: B256::with_last_byte(nonce),
             from: Address::with_last_byte(0x10),
             to: TxKind::Call(to),
-            mint: 0,
-            value: U256::ZERO,
+            mint: value,
+            value: U256::from(value),
             gas_limit: 200_000,
             is_system_transaction: false,
             input: Bytes::new(),
@@ -990,6 +995,36 @@ mod tests {
         };
         let error = verify(&node, &block, bare_witness, &transactions).expect_err("siblings are needed");
         assert!(error.contains("incomplete"), "{error}");
+    }
+
+    /// evm2 serves a slot of an account deleted earlier in the block as zero without reading the
+    /// state, yet base-reth's witness names it. The factory CREATE2s a child whose constructor
+    /// self-destructs when sent nothing (deleting it) and otherwise deploys SLOAD(7); the third
+    /// deposit calls the redeployed child, whose slot 7 the block deleted.
+    #[test]
+    fn reads_name_slots_of_an_account_the_block_deleted() {
+        // CALLVALUE, JUMPI to 6, else SELFDESTRUCT(0); 6: return runtime SLOAD(7) POP STOP.
+        let init = hex!("346006575fff5b6460075450005f526005601bf3");
+        // CREATE2(value: CALLVALUE, init, salt 0).
+        let mut factory_code = vec![0x73];
+        factory_code.extend_from_slice(&init);
+        factory_code.extend_from_slice(&hex!("5f525f6014600c34f500"));
+        let factory = Address::with_last_byte(0xfa);
+        let child = factory.create2(B256::ZERO, keccak256(init));
+        let node = node_with(
+            0,
+            json!({ "extraData": "0x0100000032000000060000000000000000", "alloc": {
+                factory.to_string(): { "balance": "0x0", "code": Bytes::from(factory_code) }
+            } }),
+        );
+        let transactions = [call(factory, 1), call_with_value(factory, 2, 1), call(child, 3)];
+        let (block, reads) = block_with_reads(&node, &transactions);
+        assert!(reads.storage.get(&child).is_some_and(|slots| slots.contains(&U256::from(7))), "{reads:?}");
+        let witness = {
+            let chain = node.chain.read().unwrap();
+            build_witness(&chain, &block, &reads).unwrap()
+        };
+        verify(&node, &block, witness, &transactions).expect("the witness verifies");
     }
 
     /// A slot read as zero is a removal for base-reth's witness, which reveals the sibling of the

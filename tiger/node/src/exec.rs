@@ -12,7 +12,7 @@ use base_tiger_evm::{
 use alloy_primitives::B256;
 use evm2::{BlockStateAccumulator, registry::HandlerError};
 
-use crate::ParentState;
+use crate::{ParentState, SlotReads};
 
 /// One executed block: what the chain stores and what RPC serves.
 #[derive(Debug, Clone)]
@@ -191,7 +191,16 @@ impl BlockExecution<'_> {
             }
         };
         for (index, tx) in recovered.iter().enumerate() {
-            if let Err(error) = executor.execute_transaction(tx) {
+            let executed = match state.reads() {
+                Some(reads) => {
+                    let mut slots = SlotReads::default();
+                    let executed = executor.execute_transaction_reading(tx, &mut slots);
+                    slots.record(&mut reads.borrow_mut());
+                    executed
+                }
+                None => executor.execute_transaction(tx),
+            };
+            if let Err(error) = executed {
                 if let Some(missing) = state.missing() {
                     return Err(missing);
                 }
