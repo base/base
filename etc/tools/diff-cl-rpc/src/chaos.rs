@@ -53,8 +53,8 @@ pub struct ChaosConfig {
     /// Offline dump command for nodes that are not base-consensus (`tiger cl dump`), run as
     /// `CMD --datadir DATADIR --safedb.path SAFEDB`; its stdout is the shared dump schema.
     pub dump_cmd: Option<String>,
-    /// Enables the full-disk action.
-    pub full_disk: bool,
+    /// Percent of rounds that fill the disk (0 disables the full-disk action).
+    pub full_disk_percent: u32,
     /// Percent of restarts armed with a random `TIGER_FAULT` store fault (tiger only).
     pub fault_percent: u32,
     /// `TIGER_FAULT` modes to draw from.
@@ -364,27 +364,19 @@ impl Chaos {
     fn round(&mut self) -> eyre::Result<()> {
         let observe = Duration::from_secs(self.rng.random_range(20..240));
         self.observe(observe);
-        let actions: &[Action] = if self.config.full_disk {
-            &[
-                Action::Kill,
-                Action::Kill,
-                Action::Kill,
-                Action::Term,
-                Action::TermKill,
-                Action::KillReopen,
-                Action::FullDisk,
-            ]
+        let actions = [
+            Action::Kill,
+            Action::Kill,
+            Action::Kill,
+            Action::Term,
+            Action::TermKill,
+            Action::KillReopen,
+        ];
+        let action = if self.rng.random_range(0..100) < self.config.full_disk_percent {
+            Action::FullDisk
         } else {
-            &[
-                Action::Kill,
-                Action::Kill,
-                Action::Kill,
-                Action::Term,
-                Action::TermKill,
-                Action::KillReopen,
-            ]
+            actions[self.rng.random_range(0..actions.len())]
         };
-        let action = actions[self.rng.random_range(0..actions.len())];
         *self.totals.actions.entry(format!("{action:?}")).or_default() += 1;
         let before = JsonRpc::sync_status(&self.target).ok();
         let _crashed = match action {

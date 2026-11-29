@@ -50,6 +50,9 @@ struct ChaosArgs {
     /// Enables the full-disk action (the datadir must be its own filesystem).
     #[arg(long)]
     full_disk: bool,
+    /// Percent of rounds that fill the disk when `--full-disk` is set.
+    #[arg(long, default_value_t = 14)]
+    full_disk_percent: u32,
     /// Percent of restarts armed with a random `TIGER_FAULT` (tiger only).
     #[arg(long, default_value_t = 25)]
     fault_percent: u32,
@@ -172,6 +175,7 @@ fn main() -> eyre::Result<()> {
                 checkpoint,
                 dump_cmd,
                 full_disk,
+                full_disk_percent,
                 fault_percent,
                 fault_modes,
                 converge_secs,
@@ -187,7 +191,7 @@ fn main() -> eyre::Result<()> {
                 duration: Duration::from_secs(minutes * 60),
                 checkpoint,
                 dump_cmd,
-                full_disk,
+                full_disk_percent: if full_disk { full_disk_percent.min(100) } else { 0 },
                 fault_percent,
                 fault_modes: fault_modes.split(',').map(str::to_string).collect(),
                 converge_deadline: Duration::from_secs(converge_secs),
