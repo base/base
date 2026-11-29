@@ -101,9 +101,6 @@ mod state;
 /// Most times a request takes a state's parts again after the datadir changed under them.
 const STATE_ATTEMPTS: usize = 3;
 
-/// How long a request is answered again while unwinds keep cutting the history it reads.
-const UNWIND_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
-
 fn param<T: serde::de::DeserializeOwned>(params: &Value, index: usize) -> Result<T, RpcError> {
     let value = params.get(index).cloned().unwrap_or(Value::Null);
     serde_json::from_value(value).map_err(params::invalid_params)
@@ -111,32 +108,21 @@ fn param<T: serde::de::DeserializeOwned>(params: &Value, index: usize) -> Result
 
 impl Node {
     /// Answers one non-Engine JSON-RPC method, again when a reorg dropped the block whose state
-    /// it read (see [`RpcError::REORGED`]), up to [`STATE_ATTEMPTS`] times; and again when it
-    /// failed while the datadir unwound, for up to [`UNWIND_RETRY_WINDOW`]: a read of history
-    /// from before an unwind can find its static files cut (`StateView` fails such reads), and
-    /// the next attempt reads the unwound datadir. A burst of reorgs below the persisted tip
-    /// unwinds again and again, so these retries are bounded by time, not by count. A block
-    /// that stays dropped, as one named by a hash does, ends in that read's error.
+    /// it read (see [`RpcError::REORGED`]), up to [`STATE_ATTEMPTS`] times, and while unwinds
+    /// cut the history it reads ([`Node::across_unwinds`]). A block that stays dropped, as one
+    /// named by a hash does, ends in that read's error.
     pub fn rpc(&self, method: &str, p: &Value) -> Result<Value, RpcError> {
-        let start = std::time::Instant::now();
-        let mut reorged = 0;
-        loop {
-            let heals = self.chain.read().expect("chain lock").db.datadir.heals();
-            let answer = self.rpc_once(method, p);
-            match &answer {
-                Err(error) if error.code == RpcError::REORGED => {
-                    reorged += 1;
-                    if reorged == STATE_ATTEMPTS {
-                        return Err(RpcError::internal(error.message.clone()));
-                    }
-                }
-                Err(error)
-                    if error.code == -32603
-                        && start.elapsed() < UNWIND_RETRY_WINDOW
-                        && self.chain.read().expect("chain lock").db.datadir.heals() != heals => {}
-                _ => return answer,
+        let db = std::sync::Arc::clone(&self.chain.read().expect("chain lock").db);
+        for _ in 1..STATE_ATTEMPTS {
+            match Self::across_unwinds(&db, || self.rpc_once(method, p)) {
+                Err(error) if error.code == RpcError::REORGED => {}
+                answer => return answer,
             }
         }
+        Self::across_unwinds(&db, || self.rpc_once(method, p)).map_err(|error| match error.code {
+            RpcError::REORGED => RpcError::internal(error.message),
+            _ => error,
+        })
     }
 
     fn rpc_once(&self, method: &str, p: &Value) -> Result<Value, RpcError> {
@@ -645,6 +631,37 @@ mod tests {
         assert!(RpcConfig::default().with_http_api("none").http_api.is_empty());
         assert!(RpcConfig::default().with_http_api("Eth").serves("base_transactionStatus"));
         assert!(!RpcConfig::default().with_http_api("Eth").serves("eth_chainId"), "names are case-sensitive");
+    }
+
+    /// A datadir read that fails while the datadir heals (an unwind) runs again; one that fails
+    /// without a heal, or for another reason, does not.
+    #[test]
+    fn reads_overlapping_an_unwind_run_again() {
+        let node = node();
+        let db = std::sync::Arc::clone(&node.chain.read().unwrap().db);
+        let runs = std::cell::Cell::new(0);
+        let healing = crate::Node::across_unwinds(&db, || {
+            runs.set(runs.get() + 1);
+            if runs.get() == 1 {
+                db.datadir.heal().unwrap();
+                return Err(crate::RpcError::internal("the datadir unwound during the read".into()));
+            }
+            Ok(runs.get())
+        });
+        assert_eq!(healing.unwrap(), 2);
+        runs.set(0);
+        let failing = crate::Node::across_unwinds(&db, || -> Result<(), _> {
+            runs.set(runs.get() + 1);
+            Err(crate::RpcError::internal("broken".into()))
+        });
+        assert_eq!((failing.unwrap_err().message, runs.get()), ("broken".to_owned(), 1));
+        runs.set(0);
+        let invalid = crate::Node::across_unwinds(&db, || -> Result<(), _> {
+            runs.set(runs.get() + 1);
+            db.datadir.heal().unwrap();
+            Err(crate::RpcError::invalid_params("bad".into()))
+        });
+        assert_eq!((invalid.unwrap_err().code, runs.get()), (-32602, 1));
     }
 
     #[test]

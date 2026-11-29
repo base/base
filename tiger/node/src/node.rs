@@ -89,7 +89,29 @@ pub struct Node {
     pub tp2p: std::sync::Arc<OnceLock<std::sync::Arc<crate::Tp2p>>>,
 }
 
+/// How long a datadir read is run again while unwinds keep cutting the history it reads.
+const UNWIND_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl Node {
+    /// Runs `read` again while it fails with an internal error and `db` healed since that run
+    /// started, for up to [`UNWIND_RETRY_WINDOW`]. A state view reading history from before an
+    /// unwind fails rather than answer from the cut files (`StateView::check_heals`); the next
+    /// run reads the unwound datadir. A burst of reorgs below the persisted tip unwinds again and
+    /// again, so the retries are bounded by time, not by count.
+    pub fn across_unwinds<T>(
+        db: &base_tiger_trie::StateDb,
+        mut read: impl FnMut() -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
+        let start = std::time::Instant::now();
+        loop {
+            let heals = db.datadir.heals();
+            match read() {
+                Err(error) if error.code == -32603 && start.elapsed() < UNWIND_RETRY_WINDOW && db.datadir.heals() != heals => {}
+                result => return result,
+            }
+        }
+    }
+
     /// Opens the node's datadir. With `upstream`, a new datadir starts stateless at the
     /// upstream's block `start` (a number or tag), and missing state is read from the upstream.
     pub fn open(datadir: &Path, genesis: Genesis, upstream: Option<(crate::Upstream, String)>) -> Result<Self, String> {

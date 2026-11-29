@@ -391,9 +391,20 @@ impl Node {
     }
 
     /// Validates and executes block `hash` without the Engine API state, so a long validation
-    /// (a stateless node's proof rounds) does not hold up the Engine API. `Err` is an outcome
+    /// (a stateless node's proof rounds) does not hold up the Engine API, again while unwinds
+    /// cut the history its parent's state reads ([`Node::across_unwinds`]). `Err` is an outcome
     /// with nothing to store.
     pub fn validate_block(
+        &self,
+        header: &Header,
+        hash: B256,
+        transactions: &[Bytes],
+    ) -> Result<Result<(crate::Validated, Option<Validation>), Imported>, RpcError> {
+        let db = std::sync::Arc::clone(&self.chain.read().expect("chain lock").db);
+        Self::across_unwinds(&db, || self.validate_block_once(header, hash, transactions))
+    }
+
+    fn validate_block_once(
         &self,
         header: &Header,
         hash: B256,
@@ -816,13 +827,13 @@ impl Node {
         }
         let id = attributes.payload_id(&head, version as u8);
         if !engine.payloads.iter().any(|(existing, _)| *existing == id) {
-            let built = {
+            let built = Self::across_unwinds(&chain.db, || {
                 let state = chain.state_after(&head_block).map_err(RpcError::internal)?;
-                (
+                Ok((
                     self.build(&head_block.header, &attributes, &state)?,
                     state.take_prepared().map(|prepared| Validation::Prepared(Box::new(prepared))),
-                )
-            };
+                ))
+            })?;
             drop(chain);
             let built = self.store_built(built.0, built.1)?;
             engine.payloads.push_back((id, built));
