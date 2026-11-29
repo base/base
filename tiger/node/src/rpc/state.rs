@@ -163,12 +163,13 @@ impl RpcState<'_> {
             .collect();
         let account = proof.account;
         json!({
+            // alloy's `EIP1186AccountProofResponse` field order, which base-reth serializes.
             "address": address,
-            "accountProof": proof.proof,
             "balance": account.map_or(U256::ZERO, |account| account.balance),
             "codeHash": account.and_then(|account| account.bytecode_hash).unwrap_or(KECCAK256_EMPTY),
             "nonce": alloy_primitives::U64::from(account.map_or(0, |account| account.nonce)),
             "storageHash": proof.storage_root,
+            "accountProof": proof.proof,
             "storageProof": storage_proof,
         })
     }

@@ -481,20 +481,30 @@ const EXTRA_DATA: &str = "0x0100000032000000060000000000000000";
         let txs = [call(CLEARER, 1, 0), call(EMPTY, 2, 0)];
         advance(&node, &[call("0x0000000000000000000000000000000000000021", 0, 1)]);
         advance(&node, &txs);
-        advance(&node, &[]);
+        advance(&node, &[call(WRITER, 3, 0), call(BEACON_ROOTS_ADDRESS.to_string().as_str(), 4, 0)]);
+        advance(&node, &[call(WRITER, 5, 0), call(CLEARER, 6, 0)]);
         persist(&node);
         let node = reopen(node, &dir);
+        let set = |list: &[Bytes]| list.iter().cloned().collect::<std::collections::BTreeSet<_>>();
+        for number in 1..=4 {
+            let chain = node.chain.read().unwrap();
+            let block = chain.canonical_block(number).unwrap();
+            assert!(block.changes.is_none(), "read back from the datadir");
+            let parent = chain.canonical_block(number - 1).unwrap();
+            drop(chain);
+            let witness = node.historical_witness(&block).unwrap();
+            assert!(!witness.keys.is_empty());
+            // The same witness as from the node's state reverted to the parent, without the history.
+            let store = node.chain.write().unwrap().proofs.take();
+            let reverted = node.historical_witness(&block).unwrap();
+            node.chain.write().unwrap().proofs = store;
+            assert_eq!((set(&witness.state), set(&witness.codes), set(&witness.keys)), (set(&reverted.state), set(&reverted.codes), set(&reverted.keys)), "block {number}");
+            let chain = node.chain.read().unwrap();
+            let raw: Vec<Bytes> = block.transactions.iter().map(|tx| tx.encoded_2718().into()).collect();
+            let (validated, _) = node.validate_with_witness(&chain, witness, &block.header, block.hash, &raw, &parent).unwrap();
+            assert!(validated.invalid.is_none(), "{:?}", validated.invalid);
+        }
         let chain = node.chain.read().unwrap();
-        let block = chain.canonical_block(2).unwrap();
-        assert!(block.changes.is_none(), "read back from the datadir");
-        drop(chain);
-        let witness = node.historical_witness(&block).unwrap();
-        assert!(!witness.keys.is_empty());
-        let chain = node.chain.read().unwrap();
-        let parent = chain.canonical_block(1).unwrap();
-        let raw: Vec<Bytes> = block.transactions.iter().map(|tx| tx.encoded_2718().into()).collect();
-        let (validated, _) = node.validate_with_witness(&chain, witness, &block.header, block.hash, &raw, &parent).unwrap();
-        assert!(validated.invalid.is_none(), "{:?}", validated.invalid);
         assert_eq!(node.historical_witness(&chain.canonical_block(0).unwrap()).unwrap_err(), super::no_state(0));
     }
 }

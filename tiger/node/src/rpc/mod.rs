@@ -652,6 +652,9 @@ mod tests {
         let reply = reply(&node, &body.to_string()).expect("answered");
         let keys: Vec<_> = reply["result"]["storageProof"].as_array().expect("proofs").iter().map(|proof| proof["key"].clone()).collect();
         assert_eq!(keys, [json!("0x5"), json!("0x5"), json!("0x6")]);
+        // Byte for byte as base-reth: alloy's field order.
+        let fields: Vec<&str> = reply["result"].as_object().expect("a proof").keys().map(String::as_str).collect();
+        assert_eq!(fields, ["address", "balance", "codeHash", "nonce", "storageHash", "accountProof", "storageProof"]);
     }
 
     #[test]
