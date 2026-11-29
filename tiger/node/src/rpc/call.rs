@@ -316,8 +316,11 @@ impl Node {
     }
 
     /// Turns `evm`, positioned inside a replayed block, into a call EVM on `block`'s environment
-    /// (`debug_traceCall` at a transaction index).
+    /// (`debug_traceCall` at a transaction index). Its L1 fee parameters go, as a fresh call
+    /// EVM's: base-reth's call has empty envelope bytes, so no L1 or operator fee reaches the
+    /// vaults, where tiger's call envelope (one byte, see [`CallTx::recovered`]) would pay them.
     pub(super) fn reconfigure_for_call(&self, evm: &mut Evm<'_, BaseEvmTypes>, block: &CallBlock) {
+        evm.ext_mut().l1 = Default::default();
         let spec = self.spec.spec_at(block.spec_timestamp);
         evm.set_block_and_execution_config(
             block.env,

@@ -128,6 +128,9 @@ pub(super) struct RevmTracer<I> {
     steps: u64,
     /// Whether `inner` records the current step.
     recording: bool,
+    /// [`Self::recording`] of each open frame's caller, which a callee's steps overwrite: the
+    /// caller's call instruction ends after its callee.
+    callers_recording: Vec<bool>,
     /// The frames open now: the root's depth is 0.
     open: usize,
     /// The storage slots each address's struct logs print, which geth prints whole at each
@@ -163,6 +166,7 @@ impl<I> RevmTracer<I> {
             step_limit: None,
             steps: 0,
             recording: false,
+            callers_recording: Vec::new(),
             open: 0,
             slots: Default::default(),
             budget: Rc::clone(budget),
@@ -326,6 +330,7 @@ impl<I: Inspector<BaseEvmTypes>> RevmTracer<I> {
         if self.open > 0 {
             self.call_gas.push((self.open, interp.gas().remaining()));
         }
+        self.callers_recording.push(self.recording);
         if let Some(vm) = &mut self.vm {
             vm.frames.push((VmTrace::default(), None));
         }
@@ -348,6 +353,7 @@ impl<I: Inspector<BaseEvmTypes>> RevmTracer<I> {
         result: &mut MessageResult<BaseEvmTypes>,
         hook: impl FnOnce(&mut I, &mut MessageResult<BaseEvmTypes>),
     ) {
+        self.recording = self.callers_recording.pop().expect("a frame is open");
         if let Some(vm) = &mut self.vm {
             vm.close(result.stop);
         }
@@ -1199,23 +1205,25 @@ impl Node {
     }
 
     /// reth's `trace_filter`: the parity traces of the canonical blocks `fromBlock` to `toBlock`
-    /// (the head by default, at most [`TRACE_FILTER_BLOCKS_MAX`] apart) that match the addresses,
-    /// past the first `after`, at most `count` (Base has no block rewards).
+    /// (the head by default, at most [`TRACE_FILTER_BLOCKS_MAX`] apart, those tiger holds) that
+    /// match the addresses, past the first `after`, at most `count` (Base has no block rewards).
     fn trace_filter(&self, p: &Value) -> Result<Value, RpcError> {
         let filter: TraceFilter = param(p, 0)?;
         let matcher = filter.matcher();
-        let (latest, earliest) = {
-            let chain = self.chain.read().expect("chain lock");
-            (chain.head().number(), chain.earliest())
-        };
+        let chain = self.chain.read().expect("chain lock");
+        let latest = chain.head().number();
         let start = filter.from_block.unwrap_or(latest);
+        let (earliest, pruned) = (chain.earliest(), Self::is_pruned(&chain, start));
+        drop(chain);
         let end = filter.to_block.unwrap_or(latest);
         for number in [start, end] {
             if number > latest {
                 return Err(RpcError::new(-32001, format!("block not found: {}", BlockId::number(number))));
             }
         }
-        if start < earliest {
+        // Blocks below the first one the datadir holds are skipped, as base-reth skips blocks
+        // it lacks; only pruned bodies are its pruned history.
+        if pruned {
             return Err(Self::pruned(start, earliest));
         }
         if start > end {
@@ -2100,6 +2108,16 @@ fa5000";
         assert_eq!(fourbyte, json!({ "0x00000000-0": 2 }));
         let calls = call(&node, "debug_traceCall", json!([delegated, "latest", { "tracer": "callTracer" }]))["result"]["calls"].clone();
         assert_eq!((calls[1]["type"].clone(), calls[1]["to"].clone()), (json!("DELEGATECALL"), json!("0x00000000000000000000000000000000000000f8")));
+        // Its callee runs no code, yet the call steps cost the gas they forward, and vmTrace keeps
+        // them with an empty subtrace.
+        let logs = call(&node, "debug_traceCall", json!([delegated, "latest"]))["result"]["structLogs"].clone();
+        let costs: Vec<Value> = logs.as_array().unwrap().iter().filter(|log| log["op"].as_str().unwrap().ends_with("CALL")).map(|log| log["gasCost"].clone()).collect();
+        let vm = call(&node, "trace_call", json!([delegated, ["vmTrace"]]))["result"]["vmTrace"]["ops"].clone();
+        let ops: Vec<Value> = vm.as_array().unwrap().iter().filter(|op| op["op"].as_str().unwrap().ends_with("CALL")).map(|op| json!([op["cost"], op["sub"]])).collect();
+        // The 65535 forwarded, f8 cold (2600) then warm (100), its delegation (100), one word.
+        let empty = json!({ "code": "0x", "ops": [] });
+        assert_eq!(costs, vec![json!(65_535 + 2_600 + 100 + 3), json!(65_535 + 100 + 100)]);
+        assert_eq!(ops, vec![json!([costs[0], empty]), json!([costs[1], empty])]);
         // An out-of-gas step costs all the gas it had: the counter's `SSTORE` (22100) with 3000 left.
         let starved = json!({ "from": sender, "to": COUNTER, "gas": format!("{:#x}", 21_000 + 5_200) });
         let logs = call(&node, "debug_traceCall", json!([starved, "latest"]))["result"]["structLogs"].clone();
@@ -2258,6 +2276,12 @@ fa5000";
         assert_eq!(many[0][0]["post"][COUNTER]["storage"], json!({ word(0): word(1) }));
         assert_eq!(many[1][0]["post"][COUNTER]["storage"], json!({ word(0): word(2) }));
         assert_eq!(error("debug_traceCallMany", json!([[]])), json!({ "code": -32602, "message": "bundles are empty." }));
+        // Over the replayed pending block, whose transfer read the L1 fee parameters, calls pay
+        // the L1 fee vault nothing, as base-reth's: it holds the transfer's 1600 only.
+        let bundles = json!([{ "transactions": [{}, {}] }]);
+        let pending = json!([bundles, { "blockNumber": "pending" }, { "tracer": "prestateTracer" }]);
+        let pre = call(&node, "debug_traceCallMany", pending)["result"].clone();
+        assert_eq!(pre[0][1]["0x420000000000000000000000000000000000001a"], json!({ "balance": format!("{:#x}", 1 + 1_600) }));
         // debug_traceBlock traces the block's RLP as debug_traceBlockByNumber traces the block.
         let raw = call(&node, "debug_getRawBlock", json!(["0x1"]))["result"].clone();
         let by_number = call(&node, "debug_traceBlockByNumber", json!(["0x1", { "tracer": "callTracer" }]))["result"].clone();
