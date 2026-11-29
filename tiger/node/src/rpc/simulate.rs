@@ -15,7 +15,7 @@ use base_common_consensus::BaseTxEnvelope as SignedTx;
 use base_common_genesis::BaseUpgrade;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_tiger_evm::{
-    BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmTypes, BasePrecompiles, BaseTxEnvelope, BlockEnvInput, BlockRules,
+    BaseBlockExecutionCtx, BaseBlockExecutor, DaFootprintAboveGasLimit, BaseEvmTypes, BasePrecompiles, BaseTxEnvelope, BlockEnvInput, BlockRules,
     assemble_header, computed_header,
 };
 use evm2::{
@@ -158,9 +158,16 @@ impl Node {
                 let tx = Self::resolve(call, default_gas, validation, self.spec.chain_id, executor.evm_mut())
                     .map_err(|error| state.read_error(error))?;
                 let balance = Self::account_balance(executor.evm_mut(), &tx.from).map_err(|error| state.read_error(error))?;
-                let detached = executor
-                    .execute_transaction_detached(&tx.exec)
-                    .map_err(|error| state.read_error(Self::simulate_error(error, &tx.signed, balance)))?;
+                // The block executor meters the DA footprint first; revm then checks the chain id
+                // before anything else the transaction carries.
+                let wrong_chain = alloy_consensus::Transaction::chain_id(&tx.signed) != Some(self.spec.chain_id);
+                let detached = match executor.execute_transaction_detached(&tx.exec) {
+                    Err(error) if error.external_ref::<DaFootprintAboveGasLimit>().is_some() => {
+                        return Err(state.read_error(Self::simulate_error(error, &tx.signed, balance)));
+                    }
+                    _ if wrong_chain => return Err(RpcError::new(-32000, "invalid chain ID")),
+                    detached => detached.map_err(|error| state.read_error(Self::simulate_error(error, &tx.signed, balance)))?,
+                };
                 let result = &detached.result;
                 let error = (!result.status).then(|| {
                     let gas = alloy_consensus::Transaction::gas_limit(&tx.signed);
@@ -303,21 +310,24 @@ impl Node {
     }
 
     /// reth's `apply_precompile_overrides`: the `movePrecompileToAddress` overrides of a block,
-    /// which last for that block only.
+    /// which last for that block only. A B-20 token is a precompile there only through
+    /// base-reth's dynamic lookup, which a move cannot take it out of: moving one does nothing.
     fn move_precompiles(precompiles: &mut BasePrecompiles, overrides: Option<&StateOverride>) -> Result<(), RpcError> {
-        let moves: Vec<(Address, Address)> = overrides
+        let fixed: Vec<Address> = precompiles.native.fixed().into_iter().map(|(address, _)| address).collect();
+        let is_token = |address: &Address| precompiles.native.lookup(*address).is_some() && !fixed.contains(address);
+        let (tokens, moves): (Vec<_>, Vec<_>) = overrides
             .into_iter()
             .flatten()
             .filter_map(|(source, account)| account.move_precompile_to.map(|dest| (*source, dest)))
-            .collect();
-        let map = precompiles.eth.as_map_mut();
+            .partition(|(source, _)| is_token(source));
         let not_a_precompile = |address: Address| RpcError::new(-32000, format!("account {address} is not a precompile"));
-        if let Some((source, _)) = moves.iter().find(|(source, dest)| source == dest) {
-            if !map.contains(source) {
+        if let Some((source, _)) = tokens.iter().chain(&moves).find(|(source, dest)| source == dest) {
+            if !is_token(source) && !precompiles.eth.as_map_mut().contains(source) {
                 return Err(not_a_precompile(*source));
             }
             return Err(RpcError::new(-38022, format!("cannot move precompile {source} to itself")));
         }
+        let map = precompiles.eth.as_map_mut();
         map.move_precompiles(moves).map_err(|evm2::precompiles::MovePrecompileError::NotAPrecompile(address)| not_a_precompile(address))
     }
 
@@ -368,10 +378,6 @@ impl Node {
             .build_typed_tx()
             .map_err(|_| RpcError::invalid_params(format!("{CONVERT_ERROR}: Required fields missing")))?;
         let signed: SignedTx = typed.into_signed(Signature::new(U256::ZERO, U256::ZERO, false)).into();
-        // revm checks the chain id before anything else the transaction carries.
-        if alloy_consensus::Transaction::chain_id(&signed) != Some(chain_id) {
-            return Err(RpcError::new(-32000, "invalid chain ID"));
-        }
         // Without the nonce check revm runs the transaction at the sender's nonce (a create's
         // address comes from it), whatever nonce the request names.
         let exec_nonce = if validation { nonce } else { state_nonce };
@@ -425,7 +431,15 @@ impl Node {
             }
             HandlerError::RejectCallerWithCode => RpcError::new(-38024, "sender is not an EOA"),
             HandlerError::CreateInitCodeSizeLimit { .. } => RpcError::new(-38025, "max initcode size exceeded"),
-            HandlerError::External(error) => RpcError::internal(error.to_string()),
+            HandlerError::External(error) => match error.downcast_ref::<DaFootprintAboveGasLimit>() {
+                // base-reth's `BaseBlockExecutionError::TransactionDaFootprintAboveGasLimit`.
+                Some(footprint) => RpcError::internal(format!(
+                    "transaction DA footprint exceeds available block DA footprint. transaction_da_footprint: {}, \
+                     available_block_da_footprint: {}",
+                    footprint.transaction_da_footprint, footprint.available_block_da_footprint
+                )),
+                None => RpcError::internal(error.to_string()),
+            },
             error => Self::handler_error(error),
         }
     }
@@ -527,5 +541,34 @@ mod tests {
         assert_eq!(simulate(&node, bad_number)["error"]["code"], json!(-38020));
         let nonce = json!([{ "blockStateCalls": [{ "calls": [{ "from": funded, "to": REVERTER, "nonce": "0x7" }] }], "validation": true }]);
         assert_eq!(simulate(&node, nonce)["error"], json!({ "code": -38011, "message": "nonce too high" }));
+    }
+
+    /// base-reth meters a call's Jovian DA footprint before revm checks its chain id, so a call
+    /// over the block's DA budget reports the footprint, with reth's text, even with a wrong chain id.
+    #[test]
+    fn da_footprint_is_reported_before_the_chain_id() {
+        let node = node();
+        // The DA footprint gas scalar is bytes 18..20 of L1Block slot 8.
+        let scalar = format!("0x{}ffff{}", "0".repeat(36), "0".repeat(24));
+        let l1_block = json!({ "0x4200000000000000000000000000000000000015": {
+            "stateDiff": { format!("0x{:064x}", 8): scalar }
+        } });
+        let call = |chain_id: &str| {
+            json!([{ "blockStateCalls": [{
+                "blockOverrides": { "gasLimit": "0x30000" },
+                "stateOverrides": l1_block,
+                "calls": [{ "from": "0x0000000000000000000000000000000000000001", "to": REVERTER, "chainId": chain_id }]
+            }] }])
+        };
+        for chain_id in ["0x1", "0x7"] {
+            let error = simulate(&node, call(chain_id))["error"].clone();
+            assert_eq!(error["code"], json!(-32603), "{error}");
+            let message = error["message"].as_str().unwrap();
+            assert!(
+                message.starts_with("transaction DA footprint exceeds available block DA footprint. transaction_da_footprint: "),
+                "{message}"
+            );
+            assert!(message.ends_with("available_block_da_footprint: 196608"), "{message}");
+        }
     }
 }

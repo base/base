@@ -291,6 +291,17 @@ base-reth serves these (except where noted); tiger answers -32601 "Method not fo
   under `caps`. Static peers (`admin_addPeer`) keep the normal ban length, which reth shortens
   for them.
 
+- **`debug_codeByHash` and base-reth's persistence timing.** base-reth finds code from its
+  in-memory blocks up to the requested block and from its database, which holds the code of
+  every persisted block, later ones included. Tiger answers any code it holds, as if every
+  block were persisted, so it can answer code from a later block base-reth still holds in
+  memory. The empty code (`0xc5d2…a470`) is never persisted, and base-reth's in-memory blocks
+  carry it once one creates an account; tiger takes the blocks fewer than 51 below the head to
+  be in base-reth's memory (as for `BLOCKHASH` under block overrides), so near the window's edge
+  the answers can differ.
+- **`movePrecompileToAddress` of a Base native precompile at a fixed address**
+  (`eth_simulateV1`): base-reth moves it; tiger answers "account … is not a precompile". Moving
+  a B-20 token does nothing on both, since base-reth's dynamic lookup keeps serving it.
 - **A 7702 delegation on a precompile address** (fuzz finding R7). base-reth (revm) checks for a
   precompile at the call's original address first, so the precompile runs; tiger keeps evm2's
   behavior, which resolves the delegation first and runs the delegate's code, in every call path.

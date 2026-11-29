@@ -4,11 +4,11 @@
 
 use alloy_eips::eip2718::Encodable2718;
 use alloy_genesis::ChainConfig;
-use alloy_primitives::{B256, Bytes, U256};
+use alloy_primitives::{B256, Bytes, KECCAK256_EMPTY, U256};
 use serde_json::{Value, json};
 
-use super::param;
-use crate::{Node, RpcError};
+use super::{call::RETH_MAX_UNPERSISTED_BLOCKS, param};
+use crate::{Chain, Node, RpcError, chain::StoredBlock};
 
 impl Node {
     /// Answers the chain-reading `debug_` methods; `None` for others.
@@ -31,17 +31,59 @@ impl Node {
         })
     }
 
-    /// The code with hash `hash` in the state after the block `tag` names (latest when absent),
-    /// `null` when that state holds no such code.
+    /// reth's `bytecode_by_hash` on the state at the block `tag` names (latest when absent),
+    /// `null` for code it does not hold.
+    ///
+    /// reth reads its in-memory blocks up to that block, then its database, which holds the code
+    /// of every persisted block, later ones included. Which blocks base-reth has persisted
+    /// depends on its timing, so tiger answers any code it holds, as if its block were
+    /// persisted. The empty code is never persisted (revm leaves it out); an in-memory block
+    /// carries it when it creates an account, see [`Self::creates_empty_code`].
     fn code_by_hash(&self, hash: B256, tag: Option<&Value>) -> Result<Value, RpcError> {
         let block = self.state_block(tag)?;
         let chain = self.chain.read().expect("chain lock");
-        let state = self.rpc_state(&chain, &block)?;
+        if hash == KECCAK256_EMPTY {
+            let head = chain.head().number();
+            let first = head.saturating_sub(RETH_MAX_UNPERSISTED_BLOCKS) + 1;
+            for number in first.max(chain.genesis.header.number + 1)..=block.number() {
+                let Some(in_memory) = chain.canonical_block(number) else { continue };
+                if Self::creates_empty_code(&chain, &in_memory)? {
+                    return Ok(json!(Bytes::new()));
+                }
+            }
+            return Ok(Value::Null);
+        }
+        let head = chain.head();
+        let state = self.rpc_state(&chain, &head)?;
         match state.local.code(&hash) {
             Ok(code) => Ok(json!(code)),
             Err(_) if state.local.is_unknown() => Ok(Value::Null),
             Err(error) => Err(RpcError::internal(error)),
         }
+    }
+
+    /// Whether `block` brings an account with empty code into being, or empties an account's
+    /// code: revm's `has_new_contract`, which puts the empty code into the block's contracts.
+    /// A block whose changes the node no longer holds counts as one.
+    fn creates_empty_code(chain: &Chain, block: &StoredBlock) -> Result<bool, RpcError> {
+        let Some(changes) = &block.changes else { return Ok(true) };
+        let emptied = changes
+            .accounts
+            .iter()
+            .filter(|(_, info)| info.is_some_and(|info| info.code_hash == KECCAK256_EMPTY))
+            .collect::<Vec<_>>();
+        if emptied.is_empty() {
+            return Ok(false);
+        }
+        let Some(parent) = chain.block(&block.header.parent_hash) else { return Ok(true) };
+        let before = chain.state_after(&parent).map_err(RpcError::internal)?;
+        for (address, _) in emptied {
+            let account = before.account(address).map_err(RpcError::internal)?;
+            if account.is_none_or(|account| account.code_hash != KECCAK256_EMPTY) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// reth's `chain_config`: the genesis file's config with the chain id, the merge at genesis,
@@ -79,10 +121,12 @@ impl Node {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::{hex, keccak256};
+    use alloy_eips::eip2718::Encodable2718;
+    use alloy_primitives::{Address, Bytes, KECCAK256_EMPTY, TxKind, hex, keccak256};
+    use base_common_consensus::{BaseTxEnvelope, TxDeposit};
     use serde_json::{Value, json};
 
-    use super::super::test_utils::{genesis, node, node_with, reply};
+    use super::super::test_utils::{advance, genesis, node_with, reply};
 
     fn call(node: &crate::Node, method: &str, params: Value) -> Value {
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
@@ -91,13 +135,28 @@ mod tests {
 
     #[test]
     fn code_by_hash_answers_as_reth() {
-        let mut node = node();
+        let mut node = node_with(0, json!({ "extraData": "0x0100000032000000060000000000000000" }));
         node.rpc_config = crate::RpcConfig::default().with_http_api("debug");
         let code = hex!("60aa60005360016000fd");
         assert_eq!(call(&node, "debug_codeByHash", json!([keccak256(code)]))["result"], json!("0x60aa60005360016000fd"));
         assert_eq!(call(&node, "debug_codeByHash", json!([keccak256([1u8])]))["result"], Value::Null);
         let missing = call(&node, "debug_codeByHash", json!([keccak256(code), "0xffff"]))["error"].clone();
         assert_eq!(missing, json!({ "code": -32001, "message": "block not found: 0xffff" }));
+
+        // Block 1 creates code 0x60aa from a funded account; block 2 mints to a new account
+        // (empty code), which reth's in-memory blocks carry from block 2 on.
+        let deposit = |from: u8, mint: u128, to: TxKind, input: &[u8]| {
+            let deposit = TxDeposit { from: Address::with_last_byte(from), to, mint, gas_limit: 1_000_000, input: Bytes::copy_from_slice(input), ..Default::default() };
+            Bytes::from(BaseTxEnvelope::Deposit(alloy_consensus::Sealed::new(deposit)).encoded_2718())
+        };
+        advance(&node, &[deposit(0x01, 0, TxKind::Create, &hex!("6160aa6000526002601ef3"))]);
+        advance(&node, &[deposit(0x11, 1, TxKind::Call(Address::with_last_byte(0x12)), &[])]);
+        let created = keccak256([0x60u8, 0xaa]);
+        // Code a later block created: base-reth sees it once that block is persisted.
+        assert_eq!(call(&node, "debug_codeByHash", json!([created, "0x0"]))["result"], json!("0x60aa"));
+        let empty = KECCAK256_EMPTY;
+        assert_eq!(call(&node, "debug_codeByHash", json!([empty, "0x1"]))["result"], Value::Null);
+        assert_eq!(call(&node, "debug_codeByHash", json!([empty, "0x2"]))["result"], json!("0x"));
     }
 
     #[test]
@@ -122,3 +181,4 @@ mod tests {
         assert_eq!(answer["blobSchedule"]["osaka"], json!({ "target": 6, "max": 9, "baseFeeUpdateFraction": 5007716 }));
     }
 }
+
