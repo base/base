@@ -166,6 +166,11 @@ impl Node {
                         return Err(state.read_error(Self::simulate_error(error, &tx.signed, balance)));
                     }
                     _ if wrong_chain => return Err(RpcError::new(-32000, "invalid chain ID")),
+                    // revm's balance check fails on a cost that overflows u128 whatever the balance,
+                    // where evm2's U256 check passes when the balance covers it.
+                    Ok(_) | Err(HandlerError::InsufficientFunds) if validation && Self::cost_overflows(&tx.signed) => {
+                        return Err(state.read_error(RpcError::new(-32003, "gas uint64 overflow")));
+                    }
                     detached => detached.map_err(|error| state.read_error(Self::simulate_error(error, &tx.signed, balance)))?,
                 };
                 let result = &detached.result;
@@ -402,6 +407,16 @@ impl Node {
         Ok(info.map_or(U256::ZERO, |info| info.balance))
     }
 
+    /// Whether revm's `max_balance_spending` overflows: it multiplies the gas limit by the fee cap
+    /// in u128, then adds the value in U256.
+    fn cost_overflows(tx: &SignedTx) -> bool {
+        use alloy_consensus::Transaction;
+        u128::from(tx.gas_limit())
+            .checked_mul(tx.max_fee_per_gas())
+            .and_then(|fee| U256::from(fee).checked_add(tx.value()))
+            .is_none()
+    }
+
     /// reth's error for a call the block executor rejected: the simulate codes for the errors
     /// `as_simulate_error` maps, the `eth_call` ones for the rest.
     fn simulate_error(error: HandlerError, tx: &SignedTx, balance: U256) -> RpcError {
@@ -417,17 +432,8 @@ impl Node {
             HandlerError::IntrinsicGasTooLow { .. } => RpcError::new(-38013, "intrinsic gas too low"),
             HandlerError::InsufficientFunds => {
                 use alloy_consensus::Transaction;
-                // revm's `max_balance_spending`, whose overflow it reports before the balance.
-                let cost = U256::from(tx.gas_limit())
-                    .checked_mul(U256::from(tx.max_fee_per_gas()))
-                    .and_then(|fee| fee.checked_add(tx.value()));
-                match cost {
-                    Some(cost) => RpcError::new(
-                        -38014,
-                        format!("insufficient funds for gas * price + value: have {balance} want {cost}"),
-                    ),
-                    None => RpcError::new(-32003, "gas uint64 overflow"),
-                }
+                let cost = (U256::from(tx.gas_limit()) * U256::from(tx.max_fee_per_gas())).saturating_add(tx.value());
+                RpcError::new(-38014, format!("insufficient funds for gas * price + value: have {balance} want {cost}"))
             }
             HandlerError::RejectCallerWithCode => RpcError::new(-38024, "sender is not an EOA"),
             HandlerError::CreateInitCodeSizeLimit { .. } => RpcError::new(-38025, "max initcode size exceeded"),
@@ -541,6 +547,13 @@ mod tests {
         assert_eq!(simulate(&node, bad_number)["error"]["code"], json!(-38020));
         let nonce = json!([{ "blockStateCalls": [{ "calls": [{ "from": funded, "to": REVERTER, "nonce": "0x7" }] }], "validation": true }]);
         assert_eq!(simulate(&node, nonce)["error"], json!({ "code": -38011, "message": "nonce too high" }));
+        // revm's gas limit × fee cap overflows u128 here; a balance covering it in U256 still fails.
+        let rich = json!({ funded: { "balance": format!("0x{}", "f".repeat(60)) } });
+        let overflow = json!([{ "blockStateCalls": [{
+            "stateOverrides": rich,
+            "calls": [{ "from": funded, "to": REVERTER, "gas": "0x2dc6c0", "gasPrice": format!("0x7{}", "f".repeat(27)) }]
+        }], "validation": true }]);
+        assert_eq!(simulate(&node, overflow)["error"], json!({ "code": -32003, "message": "gas uint64 overflow" }));
     }
 
     /// base-reth meters a call's Jovian DA footprint before revm checks its chain id, so a call
