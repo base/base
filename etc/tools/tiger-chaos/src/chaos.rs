@@ -1694,7 +1694,10 @@ impl ChaosRun {
             .unwrap_or(0);
         let earliest = self.shared.proofs_floor.load(Ordering::SeqCst).max(pruned).max(reported);
         if fork < earliest && !self.shared.proofs_stale.swap(true, Ordering::SeqCst) {
-            self.event("proofsStaleFork", json!({ "fork": fork, "earliest": earliest, "head": head }));
+            self.event(
+                "proofsStaleFork",
+                json!({ "fork": fork, "earliest": earliest, "head": head }),
+            );
         }
     }
 

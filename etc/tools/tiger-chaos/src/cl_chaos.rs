@@ -57,6 +57,13 @@ pub struct ClChaosConfig {
     pub fault_modes: Vec<String>,
     /// How long tiger may take after a reopen to reach the safe block it had before.
     pub catch_up: Duration,
+    /// Stateless mode: tiger runs `--stateless.upstream <this>` (a full node's HTTP RPC with
+    /// the debug API) and starts on a fresh datadir `stateless_behind` blocks behind its tip.
+    pub stateless_upstream: Option<String>,
+    /// How far behind the upstream's tip a fresh stateless datadir starts.
+    pub stateless_behind: u64,
+    /// Percentage of chaos actions that wipe the datadir and start a stateless node again behind.
+    pub fresh_percent: u64,
 }
 
 /// A violation of the EL+CL crash mode.
@@ -194,6 +201,9 @@ pub struct ClChaos {
     shared: Arc<ClShared>,
     /// Set just before the driver kills tiger on purpose.
     expected_death: Arc<AtomicBool>,
+    /// The start block of a fresh stateless datadir whose CL has not reset onto the backfilled
+    /// chain yet.
+    backfill: Option<u64>,
 }
 
 impl ClChaos {
@@ -219,6 +229,7 @@ impl ClChaos {
             reference_cl,
             shared: Arc::new(ClShared::default()),
             expected_death: Arc::new(AtomicBool::new(false)),
+            backfill: None,
         };
         *this.shared.started.lock().expect("started") = Some(Instant::now());
         let reader = {
@@ -241,15 +252,28 @@ impl ClChaos {
 
     fn drive(&mut self) -> eyre::Result<()> {
         let deadline = Instant::now() + Duration::from_secs_f64(self.config.hours * 3600.0);
-        self.spawn()?;
-        self.proc.wait_ready(&self.tiger)?;
-        self.reopened(None)?;
+        if self.config.stateless_upstream.is_some() && !self.proc.datadir().exists() {
+            self.fresh_start()?;
+        } else {
+            self.spawn()?;
+            self.proc.wait_ready(&self.tiger)?;
+            self.reopened(None)?;
+        }
         while Instant::now() < deadline {
             let (min, max) = self.config.interval;
             let live = Duration::from_secs(self.rng.range(min, max.max(min + 1)));
             if !self.live_for(live) {
                 // tiger died without being killed: an armed fault, or a crash.
                 self.recover()?;
+                continue;
+            }
+            if self.config.stateless_upstream.is_some()
+                && self.rng.chance(self.config.fresh_percent)
+            {
+                self.kill(Duration::ZERO, false);
+                self.expected_death.store(false, Ordering::SeqCst);
+                self.fresh_start()?;
+                self.write_report()?;
                 continue;
             }
             match self.rng.below(100) {
@@ -367,6 +391,9 @@ impl ClChaos {
     /// to the safe block it served before within `catch_up`, and its safe-head database agrees
     /// with its own EL. Then lets the reader in for a new epoch.
     fn reopened(&mut self, before: Option<u64>) -> eyre::Result<()> {
+        if let Some(start) = self.backfill {
+            return self.watch_backfill(start, None);
+        }
         let epoch = self.shared.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         *self.shared.safe.lock().expect("safe") = None;
         *self.shared.finalized.lock().expect("finalized") = None;
@@ -428,6 +455,135 @@ impl ClChaos {
             }
         }
         Ok(())
+    }
+
+    /// Wipes tiger's datadir and starts a stateless node `stateless_behind` blocks behind the
+    /// upstream's tip, sometimes killing it while it backfills.
+    fn fresh_start(&mut self) -> eyre::Result<()> {
+        let upstream = self.config.stateless_upstream.clone().expect("stateless mode");
+        let node = NodeClient::parse(
+            &format!("upstream={upstream},{upstream}"),
+            &self.config.root.join("jwt.hex"),
+        )?;
+        let tip = node.result("eth_blockNumber", &json!([]))?;
+        let tip = u64::from_str_radix(tip.as_str().unwrap_or("0x0").trim_start_matches("0x"), 16)?;
+        let start = tip.saturating_sub(self.config.stateless_behind);
+        let datadir = self.proc.datadir();
+        if datadir.exists() {
+            fs::remove_dir_all(&datadir)?;
+        }
+        fs::write(
+            self.config.root.join("stateless.env"),
+            format!("CL_STATELESS=\"--stateless.upstream {upstream} --stateless.start {start}\"\n"),
+        )?;
+        self.shared.event("freshStart");
+        self.shared.max_safe.store(start, Ordering::SeqCst);
+        self.backfill = Some(start);
+        self.proc.fault = None;
+        self.spawn()?;
+        self.proc.wait_ready(&self.tiger)?;
+        let kill_at =
+            self.rng.chance(50).then(|| Duration::from_millis(500 + self.rng.below(15_000)));
+        self.watch_backfill(start, kill_at)
+    }
+
+    /// Watches a fresh stateless node until its CL resets onto the backfilled chain and derives
+    /// past the start block: until the reset the CL holds its unsafe head at the start block
+    /// (base-consensus: SYNCING never advances it), the reset names the start as safe and
+    /// finalized, and the first safe block above the start is the reference's. `kill_at` kills
+    /// it that long into the backfill, before the reset, and recovers.
+    fn watch_backfill(&mut self, start: u64, kill_at: Option<Duration>) -> eyre::Result<()> {
+        let epoch = self.shared.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        *self.shared.safe.lock().expect("safe") = None;
+        *self.shared.finalized.lock().expect("finalized") = None;
+        *self.shared.cl_safe.lock().expect("cl safe") = None;
+        let started = Instant::now();
+        let timeout = self.config.catch_up * 2;
+        let mut reset = None;
+        let mut advanced = false;
+        loop {
+            if !self.proc.alive() {
+                // An armed fault or a crash: the main loop recovers.
+                return Ok(());
+            }
+            let log = self.log_since_start();
+            if reset.is_none()
+                && let Some(line) = log.lines().find(|l| l.contains("tiger-cl: reset to safe"))
+            {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                let field = |name: &str| {
+                    words
+                        .iter()
+                        .position(|w| *w == name)
+                        .and_then(|i| words.get(i + 1)?.parse::<u64>().ok())
+                };
+                if field("safe") != Some(start) || field("finalized") != Some(start) {
+                    self.shared
+                        .violation("stateless-reset", json!({ "start": start, "line": line }));
+                }
+                self.shared.event("statelessReset");
+                // Readers check the tags from the reset on.
+                self.shared.open.store(true, Ordering::SeqCst);
+                reset = Some(started.elapsed().as_secs_f64());
+            }
+            if reset.is_none() {
+                if let Some(at) = kill_at
+                    && started.elapsed() >= at
+                {
+                    self.shared.event("killMidBackfill");
+                    self.kill(Duration::ZERO, false);
+                    return self.recover();
+                }
+                let unsafe_head = self
+                    .tiger_cl
+                    .result("optimism_syncStatus", &json!([]))
+                    .ok()
+                    .and_then(|s| s["unsafe_l2"]["number"].as_u64());
+                // The unsafe head may read zero before the CL has a forkchoice state.
+                if !advanced
+                    && unsafe_head.is_some_and(|n| n > start)
+                    && !log.contains("tiger-cl: reset to safe")
+                {
+                    advanced = true;
+                    self.shared.violation(
+                        "stateless-unsafe-advanced",
+                        json!({ "start": start, "unsafe": unsafe_head, "log": self.log_tail() }),
+                    );
+                }
+            } else if let Some(safe) = Self::sync_status(&self.tiger_cl).map(|h| h[0])
+                && safe.number > start
+            {
+                let reference = Self::block_hash(&self.reference, &format!("{:#x}", safe.number));
+                if reference.is_some_and(|h| h != safe.hash) {
+                    self.shared.violation(
+                        "stateless-safe",
+                        json!({ "start": start, "tiger": safe, "reference": reference }),
+                    );
+                }
+                self.shared.event("statelessDerived");
+                eprintln!(
+                    "stateless epoch {epoch}: start {start} reset after {:.1}s, safe {} after {:.1}s",
+                    reset.unwrap_or_default(),
+                    safe.number,
+                    started.elapsed().as_secs_f64()
+                );
+                self.backfill = None;
+                return Ok(());
+            }
+            if started.elapsed() > timeout {
+                let kind =
+                    if reset.is_some() { "stateless-no-derive" } else { "stateless-no-reset" };
+                self.shared.violation(
+                    kind,
+                    json!({ "start": start, "epoch": epoch, "log": self.log_tail() }),
+                );
+                self.keep(kind)?;
+                self.backfill = None;
+                self.shared.open.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
     }
 
     /// tiger's `optimism_safeHeadAtL1Block` at its current L1 block names its CL's safe head, when

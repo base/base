@@ -123,7 +123,8 @@ enum Command {
         /// `tiptool` binary (prints a stopped datadir's last committed block): a crashed unarmed
         /// tiger must reopen exactly there.
         #[arg(long)]
-        tip_tool: Option<PathBuf>,        /// Percentage of full-node runs with `--proofs-history`.
+        tip_tool: Option<PathBuf>,
+        /// Percentage of full-node runs with `--proofs-history`.
         #[arg(long, default_value_t = 0)]
         proofs_history_percent: u64,
         /// Comma-separated proofs-history windows (blocks) a run picks from; small ones make
@@ -181,6 +182,15 @@ enum Command {
         /// Seconds tiger may take after a reopen to reach the safe block it had before.
         #[arg(long, default_value_t = 300)]
         catch_up_secs: u64,
+        /// Stateless mode: the upstream full node's HTTP RPC (with the debug API).
+        #[arg(long)]
+        stateless_upstream: Option<String>,
+        /// How many blocks behind the upstream's tip a fresh stateless datadir starts.
+        #[arg(long, default_value_t = 600)]
+        stateless_behind: u64,
+        /// Percentage of chaos actions that start a fresh stateless datadir again.
+        #[arg(long, default_value_t = 25)]
+        fresh_percent: u64,
     },
 }
 
@@ -208,6 +218,9 @@ fn main() -> eyre::Result<()> {
             fault_percent,
             fault_modes,
             catch_up_secs,
+            stateless_upstream,
+            stateless_behind,
+            fresh_percent,
         } => {
             let violations = ClChaos::run(ClChaosConfig {
                 root,
@@ -223,6 +236,9 @@ fn main() -> eyre::Result<()> {
                 fault_percent,
                 fault_modes,
                 catch_up: Duration::from_secs(catch_up_secs),
+                stateless_upstream,
+                stateless_behind,
+                fresh_percent,
             })?;
             println!("{}", json!({ "violations": violations.len() }));
         }
