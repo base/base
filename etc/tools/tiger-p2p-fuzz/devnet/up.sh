@@ -18,6 +18,14 @@ CAST=${CAST:-cast}
 # the witness server of the stateless one.
 LOAD=${LOAD:-0}
 RETH=${RETH:-/tmp/el-live/bin/base-reth-node}
+# RPC_UPSTREAM=1: the stateless tiger takes every witness, trace and proof from the full follower
+# tiger's RPC (debug API on, FOL_WITNESS_BLOCKS imported blocks of witnesses), and blocks from it
+# over tp2p, where the follower serves no witnesses; its proxy replays each call against the
+# sequencer (base-reth under LOAD=1) and logs differing responses to sl-upstream-methods.diff. SL_START: the stateless start (latest, or a
+# block number); SL_AFTER: the sequencer height to wait for before starting it (4).
+RPC_UPSTREAM=${RPC_UPSTREAM:-0}
+SL_START=${SL_START:-latest}; SL_AFTER=${SL_AFTER:-4}
+FOL_WITNESS_BLOCKS=${FOL_WITNESS_BLOCKS:-128}
 # Elasticity 1 under load: full blocks are on target, so the base fee stays flat instead of
 # compounding every 200 ms block until the load prices itself out.
 ELASTICITY=6
@@ -154,9 +162,17 @@ if [ "$LOAD" = 1 ]; then FOL_BOOT=""; SL_BOOT="tp2p://$FOL_T@127.0.0.1:9700"; fi
 SEQ_C=$(tp2p_key seq/cl-key); FOL_C=$(tp2p_key fol/cl-key)
 
 # Follower and stateless tigers (EL over tp2p only).
-svc dn-fol-tiger "$TIGER node --chain $D/genesis.json --datadir $D/fol/tiger --http --http.port 9645 --authrpc.port 9651 --authrpc.jwtsecret $D/jwt.hex --p2p-secret-key $D/fol/key --tp2p.listen 127.0.0.1:9700 $FOL_BOOT --tp2p.serve-witness --tp2p.only"
-svc dn-sl-proxy "python3 $HERE/rpc-count.py 9546 http://127.0.0.1:9545 $D/logs/sl-upstream-methods"
-SL_TIGER="$TIGER node --chain $D/genesis.json --datadir $D/sl/tiger --http --http.port 9745 --authrpc.port 9751 --authrpc.jwtsecret $D/jwt.hex --p2p-secret-key $D/sl/key --stateless.upstream http://127.0.0.1:9546 --stateless.start latest --tp2p.listen 127.0.0.1:9800 --tp2p.bootnodes $SL_BOOT --tp2p.only"
+FOL_RPC=""; FOL_SERVE="--tp2p.serve-witness"; SL_UPSTREAM=http://127.0.0.1:9545; SL_REF=""
+if [ "$RPC_UPSTREAM" = 1 ]; then
+  FOL_RPC="--http.api eth,net,web3,debug --rpc.witness-blocks $FOL_WITNESS_BLOCKS"
+  [ -n "${FOL_PROOF_WINDOW:-}" ] && FOL_RPC="$FOL_RPC --rpc.eth-proof-window $FOL_PROOF_WINDOW"
+  # Blocks still come from the follower over tp2p; it serves no witnesses there, so every witness
+  # comes from its RPC.
+  FOL_SERVE=""; SL_UPSTREAM=http://127.0.0.1:9645; SL_REF=http://127.0.0.1:9545
+fi
+svc dn-fol-tiger "$TIGER node --chain $D/genesis.json --datadir $D/fol/tiger --http --http.port 9645 $FOL_RPC --authrpc.port 9651 --authrpc.jwtsecret $D/jwt.hex --p2p-secret-key $D/fol/key --tp2p.listen 127.0.0.1:9700 $FOL_BOOT $FOL_SERVE --tp2p.only"
+svc dn-sl-proxy "python3 $HERE/rpc-count.py 9546 $SL_UPSTREAM $D/logs/sl-upstream-methods $SL_REF"
+SL_TIGER="$TIGER node --chain $D/genesis.json --datadir $D/sl/tiger --http --http.port 9745 --authrpc.port 9751 --authrpc.jwtsecret $D/jwt.hex --p2p-secret-key $D/sl/key --stateless.upstream http://127.0.0.1:9546 --stateless.start $SL_START --tp2p.listen 127.0.0.1:9800 --tp2p.bootnodes $SL_BOOT --tp2p.only"
 
 # Consensus nodes (CL gossip over tp2p only; libp2p and discv5 not started).
 CL_COMMON="--l1-eth-rpc http://127.0.0.1:8545 --l1-beacon http://127.0.0.1:5052 --l1.slot-duration-override 2 --l2-config-file $D/rollup.json --l2-engine-jwt-secret $D/jwt.hex --p2p.tp2p only"
@@ -165,8 +181,8 @@ svc dn-fol-cl "$CONS node --mode validator $CL_COMMON --l2-engine-rpc http://127
 # The stateless tiger starts once the sequencer has blocks (its start block must be above genesis):
 # the start block comes from the sequencer tiger's RPC, every witness after it from tp2p peers.
 bn() { local h; h=$(curl -s -X POST -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' http://127.0.0.1:9545 | jq -r '.result // "0x0"'); echo $(( h )); }
-for _ in $(seq 120); do [ "$(bn)" -gt 4 ] && break; sleep 1; done
-[ "$(bn)" -gt 4 ] || { echo "sequencer not producing blocks; see $D/logs" >&2; exit 1; }
+for _ in $(seq $((120 + SL_AFTER / 5))); do [ "$(bn)" -gt "$SL_AFTER" ] && break; sleep 1; done
+[ "$(bn)" -gt "$SL_AFTER" ] || { echo "sequencer not producing blocks; see $D/logs" >&2; exit 1; }
 svc dn-sl-tiger "$SL_TIGER"
 sleep 2
 svc dn-sl-cl "$CONS node --mode validator $CL_COMMON --l2-engine-rpc http://127.0.0.1:9751 --rpc.port 9747 --checkpoint.path $D/sl/checkpoint --p2p.tp2p.listen 127.0.0.1:9820 --p2p.tp2p.priv-path $D/sl/cl-key --p2p.tp2p.bootnodes tp2p://$SEQ_C@127.0.0.1:9620,tp2p://$FOL_C@127.0.0.1:9720"

@@ -63,6 +63,14 @@ no transaction pool, and adds a storage-heavy contract and 16 funded accounts. `
 then fills blocks with transactions that read and rewrite many storage slots, which makes witnesses
 large. `devnet/lag.py` samples how far the follower and the stateless node trail the sequencer.
 
+`RPC_UPSTREAM=1` makes the full follower tiger the stateless tiger's only upstream: the follower
+serves its RPC with the debug API and keeps `FOL_WITNESS_BLOCKS` (128) blocks of witnesses
+(`FOL_PROOF_WINDOW` sets its `eth_getProof` window), and serves no witnesses over tp2p. The proxy
+replays every upstream call against the sequencer (base-reth under `LOAD=1`) and writes each
+differing response to `sl-upstream-methods.diff`. `SL_START` is the stateless start (`latest`, or
+a block number), and `SL_AFTER` (4) is the sequencer height to wait for before starting it, so
+`SL_START=10 SL_AFTER=700 FOL_WITNESS_BLOCKS=100000` tests a start far behind the tip.
+
 ## EL differential
 
 `el` compares tiger's devp2p stack (`base-tiger-net`) against base-reth (the reth crates pinned in
