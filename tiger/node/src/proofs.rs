@@ -19,7 +19,7 @@ use evm2::{BlockStateAccumulator, evm::DynDatabase};
 
 use crate::{
     BlockExecution, Chain, ExecutionWitness, Node, NodeState, ParentState, RpcError, StoredBlock, WitnessProofs,
-    block_changes, build_witness_with,
+    block_changes, build_witness_with, witness_headers,
 };
 
 /// base-reth's `--proofs-history.window` default: 15 days of 200 ms blocks.
@@ -145,12 +145,16 @@ impl Node {
         };
         let reads = state.take_reads();
         let replayed = StoredBlock { changes: Some(Arc::new(block_changes(&executed.changes))), ..block.clone() };
-        let chain = self.chain.read().expect("chain lock");
         let latest = history.window.latest;
-        let built = if parent_number <= latest.0 && chain.canonical_hash(latest.0) == Some(latest.1) {
-            build_witness_with(&chain, &replayed, &reads, &HistoryProofs { history: &history, block: parent_number, state: &state })
+        // The headers under the chain lock; the proofs, up to seconds, after releasing it.
+        let (in_history, headers) = {
+            let chain = self.chain.read().expect("chain lock");
+            (chain.canonical_hash(latest.0) == Some(latest.1), witness_headers(&chain, &parent, &reads))
+        };
+        let built = if parent_number <= latest.0 && in_history {
+            build_witness_with(&replayed, &reads, &HistoryProofs { history: &history, block: parent_number, state: &state }, headers)
         } else if parent_number > latest.0 {
-            build_witness_with(&chain, &replayed, &reads, &state)
+            build_witness_with(&replayed, &reads, &state, headers)
         } else {
             return Err(no_state(parent_number));
         };

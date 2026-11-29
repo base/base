@@ -181,10 +181,7 @@ impl Node {
                 while let Ok(hash) = receiver.recv() {
                     let Some(reads) = cache.reads.lock().expect("witness reads").remove(&hash) else { continue };
                     let started = Instant::now();
-                    let chain = node.chain.read().expect("chain lock");
-                    let Some(block) = chain.block(&hash) else { continue };
-                    let built = build_witness(&chain, &block, &reads);
-                    drop(chain);
+                    let Some((block, built)) = node.build_cached_witness(&hash, &reads, cache.capacity) else { continue };
                     match built {
                         Ok(witness) => {
                             if std::env::var_os("TIGER_VALIDATION_LOG").is_some() {
@@ -234,6 +231,36 @@ impl Node {
     }
 }
 
+impl Node {
+    /// The witness of stored block `hash` from its recorded `reads`, holding the chain lock only
+    /// to take the parent's state parts and the headers, so imports go on while it builds.
+    /// `None` for a block no longer held or more than `capacity` blocks below the head (a
+    /// backfill outran the builder; the cache would drop it before it is asked for).
+    fn build_cached_witness(&self, hash: &B256, reads: &Reads, capacity: usize) -> Option<(Arc<StoredBlock>, Result<ExecutionWitness, String>)> {
+        for _ in 0..3 {
+            let (block, parts, headers) = {
+                let chain = self.chain.read().expect("chain lock");
+                let block = chain.block(hash)?;
+                if chain.head().number().saturating_sub(block.number()) >= capacity as u64 {
+                    return None;
+                }
+                let parent = chain.block(&block.header.parent_hash)?;
+                (Arc::clone(&block), chain.state_parts(&parent), witness_headers(&chain, &parent, reads))
+            };
+            let parts = match parts {
+                Ok(parts) => parts,
+                Err(error) => return Some((block, Err(error))),
+            };
+            match parts.open() {
+                Ok(Some(state)) => return Some((Arc::clone(&block), build_witness_with(&block, reads, &state, headers))),
+                Ok(None) => {}
+                Err(error) => return Some((block, Err(error))),
+            }
+        }
+        None
+    }
+}
+
 /// A witness as RLP: `[state, codes, headers]`, each a list of byte strings (tp2p carries no
 /// key preimages).
 pub fn encode_witness(witness: &ExecutionWitness) -> Vec<u8> {
@@ -267,17 +294,35 @@ pub fn build_witness(chain: &Chain, block: &StoredBlock, reads: &Reads) -> Resul
     let parent = chain
         .block(&block.header.parent_hash)
         .ok_or_else(|| format!("parent of block {} {} is not held", block.number(), block.hash))?;
-    build_witness_with(chain, block, reads, &chain.state_after(&parent)?)
+    build_witness_with(block, reads, &chain.state_after(&parent)?, witness_headers(chain, &parent, reads))
 }
 
-/// [`build_witness`] with the proofs and code from `state`, which must be `block`'s parent state.
-/// The headers come from `chain`. Deleted keys come from `block.changes`, so a block read back
-/// from disk needs them set (from executing it again) for the collapse siblings.
-pub fn build_witness_with(chain: &Chain, block: &StoredBlock, reads: &Reads, state: &dyn WitnessProofs) -> Result<ExecutionWitness, String> {
-    let parent = chain
-        .block(&block.header.parent_hash)
-        .ok_or_else(|| format!("parent of block {} {} is not held", block.number(), block.hash))?;
+/// The headers a witness carries: from the oldest block hash `reads` read up to `parent`, as
+/// base-reth includes them. Cheap, so callers take them under the chain lock and build the rest
+/// ([`build_witness_with`]) after releasing it.
+pub fn witness_headers(chain: &Chain, parent: &StoredBlock, reads: &Reads) -> Vec<Bytes> {
+    let hashes = chain.block_hashes(parent);
+    let oldest = reads.block_numbers.first().copied().unwrap_or(parent.number()).min(parent.number());
+    let mut headers = Vec::new();
+    for number in oldest..=parent.number() {
+        let Some(hash) = hashes.get(&number) else { continue };
+        if let Some(ancestor) = chain.block(hash) {
+            headers.push(Bytes::from(alloy_rlp::encode(&ancestor.header)));
+        }
+    }
+    headers
+}
 
+/// The witness of `block` with the proofs and code from `state`, which must be `block`'s parent
+/// state, and `headers` from [`witness_headers`]. It needs no chain lock, which a build of up to
+/// seconds must not hold. Deleted keys come from `block.changes`, so a block read back from disk
+/// needs them set (from executing it again) for the collapse siblings.
+pub fn build_witness_with(
+    block: &StoredBlock,
+    reads: &Reads,
+    state: &dyn WitnessProofs,
+    headers: Vec<Bytes>,
+) -> Result<ExecutionWitness, String> {
     let mut keys: BTreeMap<Address, BTreeSet<U256>> = reads.accounts.iter().map(|a| (*a, BTreeSet::new())).collect();
     for (address, slots) in &reads.storage {
         keys.entry(*address).or_default().extend(slots.iter().copied());
@@ -353,17 +398,6 @@ pub fn build_witness_with(chain: &Chain, block: &StoredBlock, reads: &Reads, sta
     for hash in &reads.codes {
         if *hash != KECCAK256_EMPTY && *hash != B256::ZERO {
             codes.push(state.code(hash)?);
-        }
-    }
-
-    // Headers from the oldest block hash read up to the parent, as base-reth includes them.
-    let hashes = chain.block_hashes(&parent);
-    let oldest = reads.block_numbers.first().copied().unwrap_or(parent.number()).min(parent.number());
-    let mut headers = Vec::new();
-    for number in oldest..=parent.number() {
-        let Some(hash) = hashes.get(&number) else { continue };
-        if let Some(ancestor) = chain.block(hash) {
-            headers.push(Bytes::from(alloy_rlp::encode(&ancestor.header)));
         }
     }
 

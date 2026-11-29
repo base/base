@@ -33,7 +33,7 @@ pub use chain::{
 };
 
 mod witness_build;
-pub use witness_build::{Reads, WitnessCache, WitnessMode, WitnessProofs, build_witness, build_witness_with, decode_witness, encode_witness};
+pub use witness_build::{Reads, WitnessCache, WitnessMode, WitnessProofs, build_witness, build_witness_with, witness_headers, decode_witness, encode_witness};
 
 mod upstream;
 pub use upstream::{BlockKeys, ExecutionWitness, Upstream, Witnesses};
