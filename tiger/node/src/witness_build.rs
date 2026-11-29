@@ -360,6 +360,16 @@ pub fn build_witness_with(
             }
         }
         nodes.extend(&proof.proof);
+        // As base-reth's legacy witness: the storage root node of every account read that exists
+        // at the parent, the empty node (0x80) for an empty storage, even with no slot read.
+        if proof.account.is_some() {
+            if proof.storage_root == alloy_trie::EMPTY_ROOT_HASH {
+                nodes.extend(&[Bytes::from_static(&[alloy_rlp::EMPTY_STRING_CODE])]);
+            } else if slots.is_empty() {
+                let root = state.proof(*address, &[U256::ZERO])?;
+                nodes.extend(root.storage.first().map_or(&[][..], |storage| &storage.proof[..1.min(storage.proof.len())]));
+            }
+        }
         for (slot, storage) in slots.iter().zip(&proof.storage) {
             nodes.extend(&storage.proof);
             storage_proofs.insert((*address, *slot), storage.proof.clone());
@@ -650,6 +660,7 @@ mod tests {
         assert!(witness.keys.contains(&Bytes::copy_from_slice(B256::with_last_byte(1).as_slice())));
         let empty: Address = EMPTY.parse().unwrap();
         assert!(!witness.keys.contains(&Bytes::copy_from_slice(empty.as_slice())), "deleted by the block");
+        assert!(witness.state.contains(&Bytes::from_static(&[0x80])), "the empty storage of an account read");
         let block = node.chain.read().unwrap().block(&hash).unwrap();
         verify(&node, &block, witness.clone(), &transactions).expect("the served witness verifies");
 
