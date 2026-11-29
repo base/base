@@ -236,8 +236,9 @@ transaction gossip, and NAT traversal (UPnP). The external IP comes from configu
 ## Left out
 
 - **The mempool.** Peer transaction gossip is off on Base, and RPC nodes forward
-  `eth_sendRawTransaction` to the sequencer. Tiger forwards and keeps no pool, so `txpool_*`,
-  pending-block contents from local transactions, and builder forwarding
+  `eth_sendRawTransaction` to the sequencer. Tiger forwards and keeps no pool, so `txpool_*`
+  answers as base-reth's empty pool does, and pending-block contents from local transactions and
+  builder forwarding
   (`--enable-tx-forwarding`, `base_insertValidatedTransaction`) are out.
 - **Sequencer-side building from a pool**, `miner_*`, flashblocks (removed from base/base).
 - **Optional base-reth extensions**: metering (`base_meter*`), `debug_executePayload` of the
@@ -246,8 +247,30 @@ transaction gossip, and NAT traversal (UPnP). The external IP comes from configu
   (`base_sendRawTransactionValidity`), `base_transactionStatus` (proxied to the sequencer in
   base-reth; can be added as a proxy).
 - **Transaction gossip** (off on Base) beyond what the eth protocol requires.
-- **Pruning**, WebSocket and IPC transports, `eth_subscribe`, `admin_*`, JS tracers, metrics.
+- **Pruning**, WebSocket and IPC transports, `eth_subscribe`, JS tracers, metrics.
 - **Ethereum L1 behavior** that Base never activates (blob transactions, PoW, pre-merge rules).
+
+### Out of scope RPC methods
+
+base-reth serves these (except where noted); tiger answers -32601 "Method not found".
+
+- **Go-runtime and geth-database internals** (`debug_gcStats`, `memStats`, `setGCPercent`,
+  `freeOSMemory`, `chaindb*`, `dbAncient*`, `dbGet`, `setTrieFlushInterval`, `printBlock`,
+  `seedHash`): stubs or geth storage details with no meaning for a Rust client's datadir.
+- **Mining work** (`eth_getWork`, `submitWork`, `submitHashrate`): proof of work never runs on Base.
+- **`debug_setHead`, `debug_standardTrace*ToFile`, the bad-block methods, `eth_callBundle`**:
+  operator and searcher tools that write files or rewind the node, not read-only RPC.
+- **Block access lists** (`eth_getBlockAccessListBy*`): nothing produces them before Glamsterdam.
+- **Txpool mutation** (`admin_clearTxpool`, `txpool_dropTransaction`,
+  `txpool_dropSenderTransactions`; base-reth serves only the first): tiger keeps no pool.
+- **Peer bans** (`admin_ban`, `admin_unban`; base-reth serves neither): no ban list in tiger's
+  network.
+- **State dumps and introspection** (`debug_accountRange`, `accountAt`, `accountInfoAt`,
+  `dumpBlock`, `intermediateRoots`, `stateRootWithUpdates`, `preimage`, `getAccessibleState`,
+  `executePayload`): full-state walks or execution hooks no Base consumer calls.
+- **Pending-pool and signing extras** (`eth_newPendingTransactionFilter`, `pendingTransactions`,
+  `fillTransaction`, `getMultiProof`, `capabilities`, `baseFee`, `signTypedData`): pool, wallet
+  or nonstandard queries with no use on a pool-less, keyless Base RPC node.
 
 ### Accepted differences
 
