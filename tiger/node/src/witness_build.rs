@@ -490,21 +490,13 @@ pub fn build_witness_with(
             codes.push(state.code(hash)?);
         }
     }
-    // A code the block set on some account is cached by evm2 from then on, so a later load of
-    // another account holding the same code (a designator re-set to a common target) reads
-    // nothing, where base-reth reads that account's code from the database: include the code of
-    // every account read whose parent code the block also set.
-    let set_codes: BTreeSet<B256> = block
-        .changes
-        .iter()
-        .flat_map(|changes| &changes.accounts)
-        .filter_map(|(address, account)| {
-            let hash = account.as_ref()?.code_hash;
-            (code_before.get(address).copied().flatten() != Some(hash)).then_some(hash)
-        })
-        .collect();
-    for hash in set_codes.intersection(&parent_codes) {
-        if !reads.codes.contains(hash) {
+    // evm2 caches every code the block loads or sets, so a later load of another account holding
+    // the same code reads nothing, where base-reth's stateless executor reads it from the witness
+    // (a designator re-set to the one it had, the nonce manager's stub loaded by an earlier
+    // transaction): include the code of every account read whose parent code the block cached.
+    // This holds more codes than base-reth's witness when no later load needed one.
+    for (hash, _) in block.changes.iter().flat_map(|changes| &changes.codes) {
+        if parent_codes.contains(hash) && !reads.codes.contains(hash) {
             codes.push(state.code(hash)?);
         }
     }
