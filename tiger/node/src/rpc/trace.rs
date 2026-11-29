@@ -38,7 +38,9 @@ use crate::{BlockExecution, Node, RpcError, chain::StoredBlock};
 const BASE_TX_UNSUPPORTED: &str = "Base transaction requests are supported only by eth_call and eth_estimateGas";
 
 /// The halt [`RevmHalts`] gives a frame that revm halts with `InvalidFEOpcode`, which evm2 lacks:
-/// a halt evm2 never returns, so the tracers print its name, which [`REVM_HALTS`] renames.
+/// a halt evm2 never returns, so the tracers print its name, which [`REVM_HALTS`] renames. evm2
+/// declares `OverflowPayment` (a halt, not a revert) but no instruction, message or handler
+/// returns it at the pinned rev; re-check that on an evm2 bump (see the pin in Cargo.toml).
 const INVALID_FE_OPCODE: InstrStop = InstrStop::OverflowPayment;
 
 /// The halts the evm2-inspectors port prints by name, as revm-inspectors 0.44.3 prints them:
@@ -88,6 +90,7 @@ impl<T: EvmTypesHost, I: Inspector<T>> Inspector<T> for RevmHalts<I> {
     }
 
     fn step_end(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        debug_assert_ne!(interp.result(), Err(INVALID_FE_OPCODE), "evm2 returned the halt standing in for InvalidFEOpcode");
         if let (Err(stop @ (InstrStop::InvalidOpcode | InstrStop::StackUnderflow)), Some((opcode, remaining))) =
             (interp.result(), self.last.step)
         {
