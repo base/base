@@ -254,7 +254,7 @@ struct Chaos {
 impl Chaos {
     fn roll(rng: &mut StdRng) -> Self {
         let mut p = |max: f64| if rng.random_bool(0.5) { rng.random_range(0.0..max) } else { 0.0 };
-        Self {
+        let mut chaos = Self {
             drop_frame: p(0.05),
             dup_frame: p(0.08),
             swap_frames: p(0.1),
@@ -280,7 +280,29 @@ impl Chaos {
             span: rng.random_range(0.0..1.0),
             brotli: rng.random_range(0.0..1.0),
             batcher_idle: rng.random_range(0.0..0.7),
+        };
+        // A third of cases keep at most one knob that loses or corrupts batcher data, so the
+        // derived chain follows the sequencer's for long stretches instead of splitting early.
+        if rng.random_bool(0.35) {
+            let keep = rng.random_range(0..9);
+            let lossy = [
+                &mut chaos.drop_frame,
+                &mut chaos.garbage_frame,
+                &mut chaos.wrong_signer,
+                &mut chaos.wrong_inbox,
+                &mut chaos.bad_version,
+                &mut chaos.failed_receipt,
+                &mut chaos.bad_batch,
+                &mut chaos.skip_batch,
+                &mut chaos.bad_deposit,
+            ];
+            for (i, knob) in lossy.into_iter().enumerate() {
+                if i != keep {
+                    *knob = 0.0;
+                }
+            }
         }
+        chaos
     }
 }
 
