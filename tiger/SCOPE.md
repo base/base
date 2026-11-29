@@ -99,7 +99,7 @@ for how the consensus node drives the execution layer.
   upstream. The store holds a partial state with a record of which parts are known; a missing
   account, slot or node is a distinct outcome, never a silent zero. Execution treats it as an
   incomplete witness (refetch, then stop). RPC state reads (`eth_getBalance`, `getCode`,
-  `getStorageAt`, `getTransactionCount`, `getProof`, `call`, `estimateGas`, traces) that touch
+  `getStorageAt`, `getTransactionCount`, `getProof`, `call`, `estimateGas`) that touch
   unknown state answer from a verified upstream `eth_getProof` at the same block (each proof
   checked against tiger's own state root) when one is configured, and otherwise return the
   "state not local" JSON-RPC error (see the JSON-RPC section). History, receipts and archive queries begin at the start
@@ -137,11 +137,11 @@ The methods the RPC and state fuzzers compare, with base-reth's answers:
   transactions, `payer_getTerms`, `payer_sendTransaction` (forwarded).
 - Base fields in responses: receipt `l1Fee`/`l1GasPrice`/`l1GasUsed`/scalars/operator fee
   fields/`daFootprintGasScalar`, deposit fields, Denim `timestampMs`.
-- `debug_`: `getRawHeader`, `getRawBlock`, `getRawTransaction`, `getRawReceipts`,
-  `traceTransaction`, `traceCall`, `traceBlockByNumber/ByHash` with the struct logger,
-  `callTracer`, `prestateTracer`, `4byteTracer`, `noopTracer`, `flatCallTracer` (evm2's
-  inspectors), `executionWitness`.
-- `trace_block`, `trace_transaction` (parity traces from the same inspectors).
+- `debug_`: `getRawHeader`, `getRawBlock`, `getRawTransaction`, `getRawReceipts`.
+- Not served yet (planned here from the start, never built): `debug_traceTransaction`,
+  `debug_traceCall`, `debug_traceBlockByNumber/ByHash`, `trace_block`, `trace_transaction` and
+  `debug_executionWitness`. tiger answers them "Method not found", so the RPC fuzzer leaves them
+  out of its comparison, and a tiger node cannot be another tiger's stateless upstream.
 - `net_version`, `web3_clientVersion`, `rpc_modules`.
 
 Tiger-only error: on a stateless node, a state read it cannot serve answers code **-32020**
@@ -211,7 +211,7 @@ transaction gossip, and NAT traversal (UPnP). The external IP comes from configu
   (`--enable-tx-forwarding`, `base_insertValidatedTransaction`) are out.
 - **Sequencer-side building from a pool**, `miner_*`, flashblocks (removed from base/base).
 - **Optional base-reth extensions**: metering (`base_meter*`), proofs-history ExEx (tiger serves
-  `eth_getProof` and `debug_executionWitness` from its own archive state instead), shadow
+  `eth_getProof` from its own archive state instead), shadow
   indexer, transaction event journal, upgrade-signal contract reading, validity
   (`base_sendRawTransactionValidity`), `base_transactionStatus` (proxied to the sequencer in
   base-reth; can be added as a proxy).
@@ -252,7 +252,7 @@ transaction gossip, and NAT traversal (UPnP). The external IP comes from configu
 
 ## Dependencies
 
-evm2 (with evm2-inspectors for tracing), alloy types, RLP and trie primitives, serde/serde_json
+evm2 (with evm2-inspectors for the access-list inspector), alloy types, RLP and trie primitives, serde/serde_json
 for JSON-RPC, and the engine-neutral base crates whose trees hold no reth or revm
 (`base-common-consensus`, `-genesis`, `-l1-fees`, `-flz`, `-base-tx`, `-evm2`, `-rpc-types`,
 `-rpc-types-engine`), small crypto crates for networking, and reth code copied (not depended

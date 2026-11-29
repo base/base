@@ -236,8 +236,9 @@ through `tiger diff-adapter` and `tiger cl-diff-adapter`, built with
   (`optimism_*`, `opp2p_*`, `admin_*`), and the L1 upgrade schedule at startup.
 - **base-reth's datadir format:** MDBX, static files and RocksDB, byte-identical, with crash
   recovery in the same order base-reth uses.
-- **JSON-RPC:** the `eth_*`, `debug_*` and `trace_*` methods Base nodes serve, including proofs,
-  tracing, state overrides and sequencer forwarding, matching base-reth's responses.
+- **JSON-RPC:** the `eth_*` methods Base nodes serve, including proofs, state overrides and
+  sequencer forwarding, and `debug_getRaw*`, matching base-reth's responses. Tracing
+  (`debug_trace*`, `trace_*`) and `debug_executionWitness` are not served yet.
 - **Fault injection:** `TIGER_FAULT` crashes, tears writes, fails fsyncs or fills the disk at
   chosen writes, so the harnesses can test recovery.
 - **Experimental `tp2p`:** a compact p2p protocol that can replace both the EL and CL p2p
@@ -367,7 +368,7 @@ Every direct dependency and why it is here. Anything not listed is pulled in by 
 | Dependency | Reason |
 | --- | --- |
 | `evm2` | The EVM interpreter, gas schedule, and standard precompiles. |
-| `evm2-inspectors` | The access list inspector for `eth_createAccessList`, and the tracers for `debug_trace*` and `trace_*`. |
+| `evm2-inspectors` | The access list inspector for `eth_createAccessList`. |
 | `alloy-primitives` | Addresses, hashes, U256, keccak. `map-foldhash`: alloy maps (B256Map, AddressMap) hash with foldhash instead of std SipHash, about 0.2% of import. |
 | `alloy-rlp` | RLP encoding of headers, transactions, receipts and trie nodes. |
 | `alloy-consensus`, `alloy-eips` | Ethereum header, transaction, receipt and EIP types that Base types build on. |
