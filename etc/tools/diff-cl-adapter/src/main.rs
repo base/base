@@ -131,7 +131,8 @@ impl<S: Subscriber> Layer<S> for ObserveLayer {
         }
         self.0.events.fetch_add(1, Ordering::Relaxed);
         let actor_info = *meta.level() <= Level::DEBUG
-            && (meta.target().starts_with("engine") || meta.target() == "derivation");
+            && (meta.target().starts_with("engine")
+                || matches!(meta.target(), "derivation" | "sync_start"));
         if (actor_info || *meta.level() <= Level::WARN) && !DROP_TARGETS.contains(&meta.target()) {
             let mut fields = Fields::default();
             event.record(&mut fields);
