@@ -141,7 +141,8 @@ The methods the RPC and state fuzzers compare, with base-reth's answers:
   `traceBlockByNumber/ByHash`, `traceTransaction` and `traceCall` (with state and block overrides
   and `txIndex`) with every built-in geth tracer (the struct logger, `callTracer`,
   `prestateTracer`, `4byteTracer`, `noopTracer`, `flatCallTracer`, `muxTracer`).
-- `trace_`: `block` and `transaction` (parity traces).
+- `trace_`: `block`, `transaction`, `call`, `callMany`, `rawTransaction`, `replayTransaction` and
+  `replayBlockTransactions` (parity traces, `vmTrace` and `stateDiff`).
 - `debug_executionWitness` and `debug_executionWitnessByBlockHash` (legacy mode) for the last
   `--rpc.witness-blocks` blocks imported (default 128, while `debug` is selected): the witness is
   built in the background from the keys each block's validation read (about 1 MB per mainnet

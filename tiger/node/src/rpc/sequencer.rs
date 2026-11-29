@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use alloy_consensus::transaction::SignerRecoverable;
+use alloy_consensus::transaction::{Recovered, SignerRecoverable};
 use alloy_eips::{Typed2718, eip2718::Decodable2718};
 use alloy_primitives::{B256, Bytes};
 use base_common_consensus::{BASE_TX_TYPE_ID, BaseTxEnvelope, DEPOSIT_TX_TYPE_ID};
@@ -71,15 +71,7 @@ impl Node {
     /// `eth_sendRawTransaction`: decoded and recovered as reth's pool type, the Everest gate,
     /// then forwarded; the sequencer's hash or error is the answer.
     fn send_raw_transaction(&self, raw: &Bytes) -> Result<Value, RpcError> {
-        if raw.is_empty() {
-            return Err(RpcError::invalid_params("empty transaction data".into()));
-        }
-        let mut bytes = raw.as_ref();
-        let decoded = BaseTxEnvelope::decode_2718(&mut bytes)
-            .ok()
-            .filter(|tx| bytes.is_empty() && tx.ty() != DEPOSIT_TX_TYPE_ID)
-            .ok_or_else(|| RpcError::invalid_params("failed to decode signed transaction".into()))?;
-        decoded.recover_signer().map_err(|_| RpcError::invalid_params("invalid transaction signature".into()))?;
+        let decoded = Self::recover_raw_transaction(raw)?;
         if decoded.ty() == BASE_TX_TYPE_ID {
             let head = self.chain.read().expect("chain lock").head();
             if !self.spec.is_active(BaseFeature::TxBase, head.header.timestamp) {
@@ -97,6 +89,19 @@ impl Node {
         let hash: B256 = serde_json::from_str(result.get())
             .map_err(|error| RpcError::internal(format!("deserialization error: {error}\n{}", result.get())))?;
         Ok(json!(hash))
+    }
+
+    /// reth's `recover_raw_transaction` into the pool's transaction type, which has no deposits.
+    pub(super) fn recover_raw_transaction(raw: &Bytes) -> Result<Recovered<BaseTxEnvelope>, RpcError> {
+        if raw.is_empty() {
+            return Err(RpcError::invalid_params("empty transaction data".into()));
+        }
+        let mut bytes = raw.as_ref();
+        let decoded = BaseTxEnvelope::decode_2718(&mut bytes)
+            .ok()
+            .filter(|tx| bytes.is_empty() && tx.ty() != DEPOSIT_TX_TYPE_ID)
+            .ok_or_else(|| RpcError::invalid_params("failed to decode signed transaction".into()))?;
+        decoded.try_into_recovered().map_err(|_| RpcError::invalid_params("invalid transaction signature".into()))
     }
 
     /// One JSON-RPC call to the sequencer at `url`: its result as sent, or its error passed

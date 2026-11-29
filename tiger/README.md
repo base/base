@@ -239,8 +239,9 @@ through `tiger diff-adapter` and `tiger cl-diff-adapter`, built with
   recovery in the same order base-reth uses.
 - **JSON-RPC:** the `eth_*` methods Base nodes serve, including proofs, state overrides and
   sequencer forwarding, `debug_getRaw*`, tracing (`debug_traceBlockByNumber/ByHash`,
-  `debug_traceTransaction` and `debug_traceCall` with every built-in tracer, `trace_block` and
-  `trace_transaction`), matching base-reth's responses, and `debug_executionWitness` for recent
+  `debug_traceTransaction` and `debug_traceCall` with every built-in tracer, `trace_block`,
+  `trace_transaction`, `trace_call`, `trace_callMany`, `trace_rawTransaction` and
+  `trace_replay*`), matching base-reth's responses, and `debug_executionWitness` for recent
   blocks.
 - **Proofs history** (`--proofs-history`): `eth_getProof` and `debug_executionWitness` for past
   blocks over a retention window, in base-reth's proofs-history format, so a node starts from
@@ -375,7 +376,7 @@ Every direct dependency and why it is here. Anything not listed is pulled in by 
 | Dependency | Reason |
 | --- | --- |
 | `evm2` | The EVM interpreter, gas schedule, and standard precompiles. |
-| `evm2-inspectors` | The access list inspector for `eth_createAccessList`, and the geth and parity tracers (`DebugInspector`, `TracingInspector`: revm-inspectors' ports) for `debug_trace*` and `trace_*`, with tiger correcting where the port differs from revm-inspectors 0.44.3 (base-reth's): empty accounts in prestates, `limit`, `onlyTopCall`, and halt names. |
+| `evm2-inspectors` | The access list inspector for `eth_createAccessList`, and the geth and parity tracers (`DebugInspector`, `TracingInspector`: revm-inspectors' ports) for `debug_trace*` and `trace_*`, with tiger correcting where the port differs from revm-inspectors 0.44.3 (base-reth's): empty accounts in prestates, `limit`, `onlyTopCall`, halt names, and parity's `vmTrace` and `stateDiff`, which tiger builds itself. |
 | `alloy-primitives` | Addresses, hashes, U256, keccak. `map-foldhash`: alloy maps (B256Map, AddressMap) hash with foldhash instead of std SipHash, about 0.2% of import. |
 | `alloy-rlp` | RLP encoding of headers, transactions, receipts and trie nodes. |
 | `alloy-consensus`, `alloy-eips` | Ethereum header, transaction, receipt and EIP types that Base types build on. |

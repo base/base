@@ -7,18 +7,21 @@ use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::{BlockId, BlockNumberOrTag, eip2718::Encodable2718};
-use alloy_primitives::{Address, B256, Bytes, Log, U256};
-use alloy_rpc_types_eth::{TransactionInfo, TransactionRequest};
-use alloy_rpc_types_trace::parity::{CallOutput, TraceOutput, TransactionTrace};
+use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, Log, U64, U256, map::HashSet};
+use alloy_rpc_types_eth::{BlockOverrides, TransactionInfo, TransactionRequest, state::StateOverride};
+use alloy_rpc_types_trace::parity::{
+    AccountDiff, CallOutput, Delta, MemoryDelta, StateDiff, StorageDelta, TraceOutput, TraceResults,
+    TraceResultsWithTransactionHash, TraceType, TransactionTrace, VmExecutedOperation, VmInstruction, VmTrace,
+};
 use alloy_rpc_types_trace::geth::{
     CallFrame, GethDebugBuiltInTracerType, GethDebugTracerConfig, GethDebugTracerType, GethDebugTracingCallOptions, GethDebugTracingOptions, GethDefaultTracingOptions,
     AccountState, FourByteFrame, GethTrace, PreStateFrame, PreStateMode, TraceResult,
 };
 use base_common_rpc_types::BaseTransactionRequest;
-use base_tiger_evm::{BaseBlockExecutor, BaseEvmTypes, BaseTxEnvelope, Transactions};
+use base_tiger_evm::{BaseBlockExecutor, BaseEvmTypes, BaseTxEnvelope, L1BlockInfo, Transactions};
 use evm2::{
-    Evm, EvmFeatures, EvmTypesHost, ExecutedTx, Inspector, TxResultWithState,
-    evm::{Db, DynDatabase},
+    AccountInfo, Evm, EvmFeatures, EvmTypesHost, ExecutedTx, Inspector, TxResultWithState,
+    evm::{AccountChangeRef, Db, DynDatabase, PendingState, StateChangeSink, StateChangeSource, StorageChange},
     interpreter::{InstrStop, Interpreter, Message, MessageKind, MessageResult, op, opcode::OpCode},
 };
 use evm2_inspectors::tracing::{
@@ -72,6 +75,9 @@ const FRAME_BYTES: usize = 120;
 
 /// The bytes one storage entry of a struct log prints: two quoted 32-byte hex words, `:` and `,`.
 const STORAGE_ENTRY_BYTES: usize = 137;
+
+/// The bytes one `vmTrace` instruction prints at least without its pushes and memory.
+const VM_OP_BYTES: usize = 60;
 
 /// What a tracer prints that grows with the execution, which [`RevmTracer`] counts as it records.
 #[derive(Clone, Copy, Debug, Default)]
@@ -133,6 +139,8 @@ pub(super) struct RevmTracer<I> {
     /// which revm's tracer reads at that instruction's end: after the call cost and the gas the
     /// callee gets, before the callee runs.
     call_gas: Vec<(usize, u64)>,
+    /// The `vmTrace` being recorded, when the request asks for one.
+    vm: Option<VmRecorder>,
 }
 
 impl<I> RevmTracer<I> {
@@ -154,6 +162,7 @@ impl<I> RevmTracer<I> {
             called: None,
             precompiles: None,
             call_gas: Vec::new(),
+            vm: None,
         }
     }
 
@@ -284,6 +293,16 @@ impl RevmTracer<DebugInspector> {
     }
 }
 
+impl RevmTracer<TracingInspector> {
+    /// The parity tracer for `types` (reth's `from_parity_config`), recording their `vmTrace`
+    /// itself (see [`VmRecorder`]), counting toward `budget`.
+    pub(super) fn results(types: &HashSet<TraceType>, budget: &Rc<Cell<usize>>) -> Self {
+        let mut tracer = Self::parity(TracingInspector::new(TracingInspectorConfig::default_parity()), budget);
+        tracer.vm = types.contains(&TraceType::VmTrace).then(VmRecorder::default);
+        tracer
+    }
+}
+
 impl<I: Inspector<BaseEvmTypes>> RevmTracer<I> {
     /// Opens the frame of `message` on `inner` as revm-inspectors sees it: at its journal depth,
     /// the frames open (a Base transaction's protocol calls run at message depth 0 under its
@@ -297,6 +316,9 @@ impl<I: Inspector<BaseEvmTypes>> RevmTracer<I> {
     ) -> R {
         if self.open > 0 {
             self.call_gas.push((self.open, interp.gas().remaining()));
+        }
+        if let Some(vm) = &mut self.vm {
+            vm.frames.push((VmTrace::default(), None));
         }
         let depth = u16::try_from(self.open).unwrap_or(u16::MAX);
         let keep = self.open_frame(message.input.len());
@@ -317,6 +339,9 @@ impl<I: Inspector<BaseEvmTypes>> RevmTracer<I> {
         result: &mut MessageResult<BaseEvmTypes>,
         hook: impl FnOnce(&mut I, &mut MessageResult<BaseEvmTypes>),
     ) {
+        if let Some(vm) = &mut self.vm {
+            vm.close(result.stop);
+        }
         if self.close_frame(result.output.len()) {
             return hook(&mut self.inner, result);
         }
@@ -328,6 +353,9 @@ impl<I: Inspector<BaseEvmTypes>> RevmTracer<I> {
 
 impl<I: Inspector<BaseEvmTypes>> Inspector<BaseEvmTypes> for RevmTracer<I> {
     fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+        if let Some((trace, _)) = self.vm.as_mut().and_then(|vm| vm.frames.last_mut()) {
+            trace.code = interp.message().code.original_bytes();
+        }
         self.inner.initialize_interp(interp);
     }
 
@@ -347,6 +375,9 @@ impl<I: Inspector<BaseEvmTypes>> Inspector<BaseEvmTypes> for RevmTracer<I> {
             let bytes = self.step_bytes(interp);
             self.print(bytes);
             self.steps += 1;
+            if let Some(vm) = &mut self.vm {
+                vm.step(interp);
+            }
             self.inner.step(interp);
         }
     }
@@ -386,6 +417,10 @@ impl<I: Inspector<BaseEvmTypes>> Inspector<BaseEvmTypes> for RevmTracer<I> {
         }
         // revm spends all of a frame's gas at an out-of-gas step, so the step costs all it had.
         let remaining_seen = if interp.result() == Err(InstrStop::OutOfGas) { Some(0) } else { called };
+        if let Some(vm) = &mut self.vm {
+            let bytes = vm.step_end(interp, remaining_seen.unwrap_or(interp.gas().remaining()));
+            self.print(bytes);
+        }
         match remaining_seen {
             Some(gas) => {
                 let remaining = interp.gas().remaining();
@@ -479,6 +514,169 @@ impl<I: Inspector<BaseEvmTypes>> Inspector<BaseEvmTypes> for RevmTracer<I> {
     }
 }
 
+/// parity's `vmTrace` as revm-inspectors 0.44.3 builds it from its step deltas, recorded from the
+/// hooks [`RevmTracer`] passes on (revm's halt names, a step's cost as revm's tracer reads it).
+/// evm2 ends a call or create instruction once its callee returned, where revm-inspectors fills
+/// the instruction's remaining gas, result and returned memory at the caller's next step: the
+/// same values.
+#[derive(Debug, Default)]
+struct VmRecorder {
+    /// Each open frame's trace, and the step it runs.
+    frames: Vec<(VmTrace, Option<VmStep>)>,
+    /// The first root frame's trace, once it closed.
+    root: Option<VmTrace>,
+}
+
+/// A step begun, with what revm-inspectors reads before it runs.
+#[derive(Debug)]
+struct VmStep {
+    pc: usize,
+    op: u8,
+    gas: u64,
+    /// The memory it writes (or an `MLOAD` reads), from its operands.
+    memory: Option<Range<usize>>,
+    /// An `SSTORE`'s write, from its operands (also when the value does not change).
+    store: Option<StorageDelta>,
+    /// The callee's trace, for a call or create that entered its frame.
+    sub: Option<VmTrace>,
+}
+
+impl VmRecorder {
+    /// Closes the innermost frame, which ended with `stop`: its trace becomes the subtrace of
+    /// the call instruction running in its parent, unless it failed the depth, balance or nonce
+    /// check. evm2 never returns `OverflowPayment`, which stands for revm's `InvalidFEOpcode`
+    /// here (see [`INVALID_FE_OPCODE`]), a frame that ran.
+    fn close(&mut self, stop: InstrStop) {
+        let (trace, _) = self.frames.pop().expect("a frame is open");
+        let entered = !matches!(stop, InstrStop::CallTooDeep | InstrStop::OutOfFunds | InstrStop::NonceOverflow);
+        match self.frames.last_mut() {
+            Some((_, Some(step))) if entered && Self::call_like(step.op) => step.sub = Some(trace),
+            Some(_) => {}
+            None => {
+                self.root.get_or_insert(trace);
+            }
+        }
+    }
+
+    /// Begins the step `interp` is about to run.
+    fn step(&mut self, interp: &Interpreter<'_, '_, BaseEvmTypes>) {
+        let stack = interp.stack();
+        let back = |index: usize| stack.peek(index).and_then(|word| usize::try_from(word).ok());
+        let op = interp.opcode();
+        let (offset, size) = match op {
+            op::MLOAD | op::MSTORE => (back(0), Some(32)),
+            op::MSTORE8 => (back(0), Some(1)),
+            op::CALLDATACOPY | op::CODECOPY | op::RETURNDATACOPY | op::MCOPY => (back(0), back(2)),
+            op::EXTCODECOPY => (back(1), back(3)),
+            op::CALL | op::CALLCODE => (back(5), back(6)),
+            op::DELEGATECALL | op::STATICCALL => (back(4), back(5)),
+            _ => (None, None),
+        };
+        let memory = offset.zip(size.filter(|size| *size != 0)).and_then(|(offset, size)| Some(offset..offset.checked_add(size)?));
+        let store = match (op, stack.peek(0), stack.peek(1)) {
+            (op::SSTORE, Some(key), Some(val)) => Some(StorageDelta { key, val }),
+            _ => None,
+        };
+        let step = VmStep { pc: interp.pc(), op, gas: interp.gas().remaining(), memory, store, sub: None };
+        if let Some((_, current)) = self.frames.last_mut() {
+            *current = Some(step);
+        }
+    }
+
+    /// Ends the current step, which left `gas_seen` gas as revm's tracer reads it: the bytes its
+    /// instruction prints at least. An operation rejected before it ran (an undefined opcode, a
+    /// stack check) and the `STOP` past the code are no instructions; a halted one has no effects.
+    fn step_end(&mut self, interp: &Interpreter<'_, '_, BaseEvmTypes>, gas_seen: u64) -> usize {
+        let Some((trace, Some(step))) = self.frames.last_mut().map(|(trace, step)| (trace, step.take())) else {
+            return 0;
+        };
+        let stop = interp.result().err();
+        let rejected = matches!(
+            stop,
+            Some(InstrStop::InvalidOpcode | INVALID_FE_OPCODE | InstrStop::NotActivated | InstrStop::StackUnderflow | InstrStop::StackOverflow)
+        );
+        if rejected || step.pc >= trace.code.len() {
+            return 0;
+        }
+        let halted = stop.is_some_and(InstrStop::is_halt);
+        let call = Self::call_like(step.op);
+        let ex = (!halted).then(|| {
+            let outputs = if call { 1 } else { OpCode::new(step.op).map_or(0, |op| usize::from(op.outputs())) };
+            let stack = interp.stack();
+            let stack = stack.as_slice();
+            // A call writes only the bytes its callee returned into its output range.
+            let range = step.memory.map(|range| match call {
+                true => range.start..range.start + range.len().min(interp.return_data().len()),
+                false => range,
+            });
+            let mem = range.filter(|range| !range.is_empty()).and_then(|range| {
+                let data = interp.memory().as_slice().get(range.clone())?;
+                Some(MemoryDelta { off: range.start, data: Bytes::copy_from_slice(data) })
+            });
+            VmExecutedOperation {
+                used: interp.gas().remaining(),
+                push: stack[stack.len().saturating_sub(outputs)..].to_vec(),
+                mem,
+                store: step.store,
+            }
+        });
+        let bytes = VM_OP_BYTES + ex.as_ref().map_or(0, |ex| 70 * ex.push.len() + ex.mem.as_ref().map_or(0, |mem| 2 * mem.data.len()));
+        trace.ops.push(VmInstruction {
+            pc: step.pc,
+            cost: step.gas.saturating_sub(gas_seen),
+            ex,
+            sub: step.sub.filter(|_| !halted),
+            op: Some(OpCode::new_or_unknown(step.op).to_string()),
+            idx: None,
+        });
+        bytes
+    }
+
+    /// Whether `op` calls or creates.
+    const fn call_like(op: u8) -> bool {
+        matches!(op, op::CALL | op::CALLCODE | op::DELEGATECALL | op::STATICCALL | op::CREATE | op::CREATE2)
+    }
+}
+
+/// One transaction's accounts and the slots it changed, from its pending state.
+#[derive(Debug, Default)]
+struct TxChanges(std::collections::BTreeMap<Address, TxAccount>);
+
+/// An account a transaction loaded: before and after it, and the slots it changed.
+#[derive(Debug, Default)]
+struct TxAccount {
+    original: Option<AccountInfo>,
+    current: Option<AccountInfo>,
+    created: bool,
+    selfdestructed: bool,
+    storage: Vec<(U256, U256, U256)>,
+}
+
+impl StateChangeSink for TxChanges {
+    type Error = core::convert::Infallible;
+
+    fn account(&mut self, change: AccountChangeRef<'_>) -> Result<(), Self::Error> {
+        let account = self.0.entry(change.address).or_default();
+        account.original = change.original.cloned();
+        account.current = change.current.cloned();
+        account.created = change.created;
+        account.selfdestructed = change.selfdestructed;
+        Ok(())
+    }
+
+    fn account_read(&mut self, address: Address, info: Option<&AccountInfo>) -> Result<(), Self::Error> {
+        let account = self.0.entry(address).or_default();
+        account.original = info.cloned();
+        account.current = info.cloned();
+        Ok(())
+    }
+
+    fn storage(&mut self, change: StorageChange) -> Result<(), Self::Error> {
+        self.0.entry(change.address).or_default().storage.push((change.key, change.original, change.current));
+        Ok(())
+    }
+}
+
 impl Node {
     /// Answers the tracing methods; `None` for other methods.
     pub(super) fn rpc_trace(&self, method: &str, p: &Value) -> Option<Result<Value, RpcError>> {
@@ -490,6 +688,11 @@ impl Node {
             "debug_traceCall" => self.debug_trace_call(p),
             "trace_block" => self.trace_block(p),
             "trace_transaction" => self.trace_transaction(p),
+            "trace_call" => self.trace_call(p),
+            "trace_callMany" => self.trace_call_many(p),
+            "trace_rawTransaction" => self.trace_raw_transaction(p),
+            "trace_replayTransaction" => self.trace_replay_transaction(p),
+            "trace_replayBlockTransactions" => self.trace_replay_block_transactions(p),
             _ => return None,
         })
     }
@@ -838,6 +1041,247 @@ impl Node {
         let Some((block, index)) = self.indexed_transaction(&hash) else { return Ok(Value::Null) };
         let mut traces = self.parity_traces(&block, index..index + 1)?;
         Ok(json!(traces.pop().expect("one transaction is traced")))
+    }
+
+    /// reth's `trace_call`: the request run as `eth_call` runs it (reth's `prepare_call_env`)
+    /// over the state after block `at`, traced as `types` ask.
+    fn trace_call(&self, p: &Value) -> Result<Value, RpcError> {
+        let request: BaseTransactionRequest = param(p, 0)?;
+        let types: HashSet<TraceType> = param(p, 1)?;
+        let at: BlockId = param::<Option<BlockId>>(p, 2)?.unwrap_or_default();
+        let state_overrides: Option<StateOverride> = param(p, 3)?;
+        let block_overrides: Option<BlockOverrides> = param(p, 4)?;
+        let base_tx = request.as_base_tx().is_some();
+        let request: TransactionRequest = request.into();
+        let mut block = self.call_block(Some(&json!(at)), false)?;
+        let chain = self.chain.read().expect("chain lock");
+        let state = self.rpc_state(&chain, &block.parent)?;
+        let mut trace = || -> Result<Value, RpcError> {
+            if base_tx {
+                let mut evm = self.call_evm(&chain, &state, &block, super::call::CallKind::Call);
+                if let Some(overrides) = &state_overrides {
+                    Self::apply_state_overrides(&mut evm, overrides)?;
+                }
+                return Err(RpcError::invalid_params(BASE_TX_UNSUPPORTED.into()));
+            }
+            let (mut evm, tx, gas, nonce) =
+                self.prepare_call(&chain, &state, &request, &mut block, state_overrides.as_ref(), block_overrides.as_ref())?;
+            let tx = tx.recovered(gas, nonce)?;
+            let (results, _) = Self::trace_results_on(&mut evm, &tx, &types, &Rc::default())?;
+            Ok(json!(results))
+        };
+        trace().map_err(|error| state.read_error(error))
+    }
+
+    /// reth's `trace_callMany`: each request run as `trace_call` runs it, without overrides, over
+    /// the state after block `at` and the requests before it.
+    fn trace_call_many(&self, p: &Value) -> Result<Value, RpcError> {
+        let calls: Vec<(BaseTransactionRequest, HashSet<TraceType>)> = param(p, 0)?;
+        let at: BlockId = param::<Option<BlockId>>(p, 1)?.unwrap_or_default();
+        let block = self.call_block(Some(&json!(at)), false)?;
+        let chain = self.chain.read().expect("chain lock");
+        let state = self.rpc_state(&chain, &block.parent)?;
+        let budget = Rc::default();
+        let trace = || -> Result<Value, RpcError> {
+            let mut evm = self.call_evm(&chain, &state, &block, super::call::CallKind::Call);
+            let mut results = Vec::with_capacity(calls.len());
+            for (index, (request, types)) in calls.iter().enumerate() {
+                if request.as_base_tx().is_some() {
+                    return Err(RpcError::invalid_params(BASE_TX_UNSUPPORTED.into()));
+                }
+                // Each request starts from the block's environment, as reth's does.
+                evm.set_block(block.env);
+                let request: TransactionRequest = request.clone().into();
+                let (tx, gas, nonce) = self.prepare_call_on(&chain, &mut evm, &request, &block, None, None)?;
+                let tx = tx.recovered(gas, nonce)?;
+                let (result, detached) = Self::trace_results_on(&mut evm, &tx, types, &budget)?;
+                results.push(result);
+                if index + 1 < calls.len() {
+                    evm.commit_source(&detached.pending_state);
+                }
+            }
+            Ok(json!(results))
+        };
+        trace().map_err(|error| state.read_error(error))
+    }
+
+    /// reth's `trace_rawTransaction`: the signed transaction run as block `at`'s environment runs
+    /// it, every check and fee included, over the state after it.
+    fn trace_raw_transaction(&self, p: &Value) -> Result<Value, RpcError> {
+        let raw: Bytes = param(p, 0)?;
+        let types: HashSet<TraceType> = param(p, 1)?;
+        let at: BlockId = param::<Option<BlockId>>(p, 2)?.unwrap_or_default();
+        let signed = Self::recover_raw_transaction(&raw)?;
+        let block = self.call_block(Some(&json!(at)), false)?;
+        let tx = Recovered::new_unchecked(Transactions::execution_form(signed.inner(), raw), signed.signer());
+        let chain = self.chain.read().expect("chain lock");
+        let state = self.rpc_state(&chain, &block.parent)?;
+        let trace = || -> Result<Value, RpcError> {
+            let mut evm = self.call_evm(&chain, &state, &block, super::call::CallKind::Call);
+            let spec = self.spec.spec_at(block.spec_timestamp);
+            evm.set_block_and_execution_config(
+                block.env,
+                BaseEvmTypes::execution_config(spec, self.spec.chain_id),
+                spec,
+                BaseEvmTypes::tx_registry(spec),
+                BaseEvmTypes::precompiles(spec, &self.spec),
+            );
+            evm.ext_mut().l1 = L1BlockInfo::fetch(&mut evm, spec).map_err(Self::handler_error)?;
+            let (results, _) = Self::trace_results_on(&mut evm, &tx, &types, &Rc::default())?;
+            Ok(json!(results))
+        };
+        trace().map_err(|error| state.read_error(error))
+    }
+
+    /// reth's `trace_replayTransaction`: an included transaction traced as `types` ask, with its
+    /// hash, or `null`.
+    fn trace_replay_transaction(&self, p: &Value) -> Result<Value, RpcError> {
+        let hash: B256 = param(p, 0)?;
+        let types: HashSet<TraceType> = param(p, 1)?;
+        let Some((block, index)) = self.indexed_transaction(&hash) else { return Ok(Value::Null) };
+        let mut traces = self.replay_results(&block, index..index + 1, &types)?;
+        Ok(json!(traces.pop().expect("one transaction is traced")))
+    }
+
+    /// reth's `trace_replayBlockTransactions`: every transaction of the block traced as `types`
+    /// ask, with its hash; `null` for an unknown block, `[]` for one without transactions.
+    fn trace_replay_block_transactions(&self, p: &Value) -> Result<Value, RpcError> {
+        let types: HashSet<TraceType> = param(p, 1)?;
+        let Some(block) = self.find_block(p.get(0))? else { return Ok(Value::Null) };
+        if block.transactions.is_empty() {
+            return Ok(json!([]));
+        }
+        Ok(json!(self.replay_results(&block, 0..block.transactions.len(), &types)?))
+    }
+
+    /// The trace results of `block`'s transactions in `traced`, each with its hash.
+    fn replay_results(
+        &self,
+        block: &StoredBlock,
+        traced: Range<usize>,
+        types: &HashSet<TraceType>,
+    ) -> Result<Vec<TraceResultsWithTransactionHash>, RpcError> {
+        let budget = Rc::default();
+        self.trace_transactions(
+            block,
+            traced,
+            || Ok(RevmTracer::results(types, &budget)),
+            |index, _, inspector, detached, evm| {
+                let full_trace = Self::trace_results(inspector, types, detached, evm)?;
+                Ok(TraceResultsWithTransactionHash { full_trace, transaction_hash: block.tx_hashes[index] })
+            },
+        )
+    }
+
+    /// Runs `tx` on `evm` under a parity tracer for `types`: its trace results, and the result
+    /// and pending state.
+    fn trace_results_on(
+        evm: &mut Evm<'_, BaseEvmTypes>,
+        tx: &Recovered<BaseTxEnvelope>,
+        types: &HashSet<TraceType>,
+        budget: &Rc<Cell<usize>>,
+    ) -> Result<(TraceResults, TxResultWithState<BaseEvmTypes>), RpcError> {
+        let inspector = Shared::new(RevmTracer::results(types, budget));
+        evm.set_inspector(inspector.handle());
+        let detached = evm.transact(tx).map(ExecutedTx::detach);
+        evm.clear_inspector();
+        let detached = detached.map_err(Self::handler_error)?;
+        let results = Self::trace_results(inspector.into_inner(), types, &detached, evm)?;
+        Ok((results, detached))
+    }
+
+    /// reth's `into_trace_results_with_state` for a transaction `evm` ran but did not commit,
+    /// with revm-inspectors 0.44.3's traces (see [`Self::revm_parity_trace`]), `vmTrace` (see
+    /// [`VmRecorder`]) and state diff (see [`Self::state_diff`]), which the evm2 port's differ from.
+    fn trace_results(
+        inspector: RevmTracer<TracingInspector>,
+        types: &HashSet<TraceType>,
+        detached: &TxResultWithState<BaseEvmTypes>,
+        evm: &mut Evm<'_, BaseEvmTypes>,
+    ) -> Result<TraceResults, RpcError> {
+        if inspector.too_big() {
+            return Err(Self::response_too_big());
+        }
+        let budget = Rc::clone(&inspector.budget);
+        let vm_trace = inspector.vm.map(|vm| vm.root.unwrap_or_default());
+        let mut results = inspector.inner.into_parity_builder().into_trace_results(&detached.result, types);
+        for trace in &mut results.trace {
+            Self::revm_parity_trace(trace);
+        }
+        if results.vm_trace.is_some() {
+            results.vm_trace = vm_trace;
+        }
+        if let Some(diff) = &mut results.state_diff {
+            *diff = Self::state_diff(&detached.pending_state, evm.overlay_db_mut());
+            let printed: usize = diff
+                .values()
+                .map(|account| FRAME_BYTES + STORAGE_ENTRY_BYTES * account.storage.len())
+                .sum();
+            budget.set(budget.get().saturating_add(printed));
+            if budget.get() > MAX_RESPONSE_SIZE {
+                return Err(Self::response_too_big());
+            }
+        }
+        Ok(results)
+    }
+
+    /// revm-inspectors 0.44.3's `populate_state_diff` for a transaction's `pending` state over
+    /// `db`, the state before it: an account it destroyed is removed (unless it did not exist), one
+    /// that did not exist is added when created or left non-empty, and any other one's changes are
+    /// listed, its code when the code hash changed (EIP-7702 too), its slots when changed.
+    fn state_diff(pending: &PendingState, db: &mut dyn DynDatabase) -> StateDiff {
+        let mut changes = TxChanges::default();
+        let Ok(()) = pending.visit(&mut changes);
+        // revm-inspectors' `load_account_code`, a failed read as no code.
+        let mut code = |info: &AccountInfo| -> Bytes {
+            if info.code_hash == KECCAK256_EMPTY {
+                return Bytes::new();
+            }
+            match &info.code {
+                Some(code) => code.original_bytes(),
+                None => db.get_code_by_hash(&info.code_hash).map_or_else(|_| Bytes::new(), |code| code.original_bytes()),
+            }
+        };
+        let mut diff = StateDiff::default();
+        for (address, account) in changes.0 {
+            let existed = account.original.is_some();
+            if account.selfdestructed && !existed {
+                continue;
+            }
+            let before = account.original.unwrap_or_default();
+            let after = account.current.unwrap_or_default();
+            let changed = account.storage.iter().filter(|(_, from, to)| from != to);
+            let mut entry = AccountDiff::default();
+            if account.selfdestructed {
+                entry.balance = Delta::Removed(before.balance);
+                entry.nonce = Delta::Removed(U64::from(before.nonce));
+                entry.code = Delta::Removed(code(&before));
+            } else if !existed && (account.created || !after.is_empty()) {
+                entry.balance = Delta::Added(after.balance);
+                entry.nonce = Delta::Added(U64::from(after.nonce));
+                entry.code = Delta::Added(code(&after));
+                entry.storage = changed.map(|(key, _, to)| (B256::from(*key), Delta::Added(B256::from(*to)))).collect();
+            } else {
+                if before.code_hash != after.code_hash {
+                    entry.code = Delta::changed(code(&before), code(&after));
+                }
+                entry.storage =
+                    changed.map(|(key, from, to)| (B256::from(*key), Delta::changed(B256::from(*from), B256::from(*to)))).collect();
+                if entry.storage.is_empty() && before == after {
+                    continue;
+                }
+                entry.balance = match before.balance == after.balance {
+                    true => Delta::Unchanged,
+                    false => Delta::changed(before.balance, after.balance),
+                };
+                entry.nonce = match before.nonce == after.nonce {
+                    true => Delta::Unchanged,
+                    false => Delta::changed(U64::from(before.nonce), U64::from(after.nonce)),
+                };
+            }
+            diff.insert(address, entry);
+        }
+        diff
     }
 
     /// The localized parity traces of `block`'s transactions in `traced`, with reth's
@@ -1463,5 +1907,122 @@ fa5000";
         let result = call(&node, "debug_traceCall", json!([unfunded, "latest", diff]))["result"].clone();
         assert_eq!(result["pre"].get("0x00000000000000000000000000000000000000dd"), None, "{result}");
         assert_eq!(result["post"].get("0x00000000000000000000000000000000000000dd"), None, "{result}");
+    }
+
+    /// `trace_replay*`, `trace_call*` and `trace_rawTransaction` as reth answers them: a deposit to
+    /// a contract that calls one returning a byte into a 32-byte range, and an L1-fee transfer to
+    /// [`COUNTER`]. The call instruction's `vmTrace` entry costs the gas it forwarded, leaves the
+    /// gas left after its callee returned, pushes the result, writes only the returned byte and
+    /// holds the callee's trace; state diffs add an account that did not exist, leave out one
+    /// touched but still empty, and `trace_callMany` runs each call over the ones before it.
+    #[test]
+    fn trace_results_record_vm_traces_and_state_diffs_as_reth() {
+        let root = "0x00000000000000000000000000000000000000c2";
+        let returner = "0x00000000000000000000000000000000000000c1";
+        let (transfer, sender) = signed(0, COUNTER.parse().unwrap(), 1, Bytes::new());
+        let node = traced_node(
+            sender,
+            json!({
+                root: { "balance": "0x0", "code": "0x602060006000600060006 0c15af100".replace(' ', "") },
+                returner: { "balance": "0x0", "code": "0x602a60005260016 01ff3".replace(' ', "") },
+            }),
+        );
+        advance(&node, &[l1_info(), deposit(root, 1, 0, Bytes::new()), transfer]);
+        let hashes = call(&node, "eth_getBlockByNumber", json!(["0x1", false]))["result"]["transactions"].clone();
+        let all = json!(["trace", "vmTrace", "stateDiff"]);
+        let replayed = call(&node, "trace_replayTransaction", json!([hashes[1], all]))["result"].clone();
+        let op = |pc: u64, op: &str, cost: u64, used: u64, push: Value| {
+            json!({ "pc": pc, "op": op, "cost": cost, "ex": { "used": used, "push": push, "mem": null, "store": null }, "sub": null })
+        };
+        // 79000 gas after the intrinsic 21000; the call costs 2600 (cold) + 3 (memory) + the 75184
+        // it forwards (all but a 64th of what is left), and its callee spends 18.
+        let mut call_op = op(13, "CALL", 2_603 + 75_184, 79_000 - 3 * 6 - 2 - 2_603 - 18, json!(["0x1"]));
+        call_op["ex"]["mem"] = json!({ "off": 0, "data": "0x2a" });
+        let mut mstore = op(4, "MSTORE", 6, 75_184 - 12, json!([]));
+        mstore["ex"]["mem"] = json!({ "off": 0, "data": format!("0x{:064x}", 0x2a) });
+        call_op["sub"] = json!({ "code": "0x602a6000526001601ff3", "ops": [
+            op(0, "PUSH1", 3, 75_181, json!(["0x2a"])),
+            op(2, "PUSH1", 3, 75_178, json!(["0x0"])),
+            mstore,
+            op(5, "PUSH1", 3, 75_169, json!(["0x1"])),
+            op(7, "PUSH1", 3, 75_166, json!(["0x1f"])),
+            op(9, "RETURN", 0, 75_166, json!([])),
+        ] });
+        let depositor = "0x0000000000000000000000000000000000000010";
+        assert_eq!(replayed, json!({
+            "output": "0x",
+            // The L1 attributes deposit before it came from the same depositor.
+            "stateDiff": { depositor: { "balance": "=", "code": "=", "nonce": { "*": { "from": "0x1", "to": "0x2" } }, "storage": {} } },
+            "trace": [
+                { "action": { "from": depositor, "callType": "call", "gas": "0x13498", "input": "0x", "to": root, "value": "0x0" },
+                  "result": { "gasUsed": format!("{:#x}", 79_000 - 76_359), "output": "0x" }, "subtraces": 1, "traceAddress": [], "type": "call" },
+                { "action": { "from": root, "callType": "call", "gas": "0x125b0", "input": "0x", "to": returner, "value": "0x0" },
+                  "result": { "gasUsed": "0x12", "output": "0x2a" }, "subtraces": 0, "traceAddress": [0], "type": "call" },
+            ],
+            "vmTrace": { "code": "0x6020600060006000600060c15af100", "ops": [
+                op(0, "PUSH1", 3, 78_997, json!(["0x20"])),
+                op(2, "PUSH1", 3, 78_994, json!(["0x0"])),
+                op(4, "PUSH1", 3, 78_991, json!(["0x0"])),
+                op(6, "PUSH1", 3, 78_988, json!(["0x0"])),
+                op(8, "PUSH1", 3, 78_985, json!(["0x0"])),
+                op(10, "PUSH1", 3, 78_982, json!(["0xc1"])),
+                op(12, "GAS", 2, 78_980, json!([format!("{:#x}", 78_980)])),
+                call_op,
+                op(14, "STOP", 0, 76_359, json!([])),
+            ] },
+            "transactionHash": hashes[1],
+        }));
+        // The transfer pays 43112 gas at 10 wei (the tip over the base fee of 1 to the sequencer
+        // vault) and the L1 fee of 1600; the operator fee vault gets 0 and stays out.
+        let block = call(&node, "trace_replayBlockTransactions", json!(["0x1", ["stateDiff"]]))["result"].clone();
+        let changed = |from: u64, to: u64| json!({ "*": { "from": format!("{from:#x}"), "to": format!("{to:#x}") } });
+        let word = |value: u8| format!("0x{value:064x}");
+        let slot = |from: u8, to: u8| json!({ word(0): { "*": { "from": word(from), "to": word(to) } } });
+        let gas = 21_000 + 22_112;
+        let funds = 1_000_000_000_000_000_000u64;
+        let account = |balance: Value, nonce: Value, storage: Value| json!({ "balance": balance, "code": "=", "nonce": nonce, "storage": storage });
+        assert_eq!(block[2], json!({
+            "output": "0x", "trace": [], "vmTrace": null, "transactionHash": hashes[2],
+            "stateDiff": {
+                COUNTER: account(changed(0, 1), json!("="), slot(0, 1)),
+                sender.to_string().to_lowercase(): account(changed(funds, funds - 10 * gas - 1_600 - 1), changed(0, 1), json!({})),
+                "0x4200000000000000000000000000000000000011": account(changed(1, 1 + 9 * gas), json!("="), json!({})),
+                "0x4200000000000000000000000000000000000019": account(changed(1, 1 + gas), json!("="), json!({})),
+                "0x420000000000000000000000000000000000001a": account(changed(1, 1 + 1_600), json!("="), json!({})),
+            },
+        }));
+        assert_eq!(block[1]["stateDiff"], replayed["stateDiff"]);
+        // Two calls from the zero address: the second sees the first's slot and nonce.
+        let counter = json!({ "to": COUNTER });
+        let many = call(&node, "trace_callMany", json!([[[counter, ["stateDiff"]], [counter, ["stateDiff"]]], "latest"]))["result"].clone();
+        let zero = "0x0000000000000000000000000000000000000000";
+        assert_eq!(many, json!([
+            { "output": "0x", "trace": [], "vmTrace": null, "stateDiff": {
+                COUNTER: account(json!("="), json!("="), slot(1, 2)),
+                zero: { "balance": { "+": "0x0" }, "code": { "+": "0x" }, "nonce": { "+": "0x1" }, "storage": {} },
+            } },
+            { "output": "0x", "trace": [], "vmTrace": null, "stateDiff": {
+                COUNTER: account(json!("="), json!("="), slot(2, 3)),
+                zero: account(json!("="), changed(1, 2), json!({})),
+            } },
+        ]));
+        assert_eq!(call(&node, "trace_call", json!([counter, ["stateDiff"]]))["result"], many[0]);
+        // A signed transaction runs with its fees, over the state after the block.
+        let (raw, _) = signed(1, COUNTER.parse().unwrap(), 0, Bytes::new());
+        let traced = call(&node, "trace_rawTransaction", json!([raw, ["stateDiff"]]))["result"]["stateDiff"].clone();
+        let raw_gas = 21_000 + 5_012;
+        let paid = funds - 10 * gas - 1_600 - 1;
+        assert_eq!(traced[COUNTER], account(json!("="), json!("="), slot(1, 2)));
+        assert_eq!(traced[sender.to_string().to_lowercase()], account(changed(paid, paid - 10 * raw_gas - 1_600), changed(1, 2), json!({})));
+        // reth's errors and nulls.
+        let error = |method: &str, params: Value| call(&node, method, params)["error"].clone();
+        let (stale, _) = signed(0, COUNTER.parse().unwrap(), 1, Bytes::new());
+        assert_eq!(
+            error("trace_rawTransaction", json!([stale, ["trace"]])),
+            json!({ "code": -32000, "message": "nonce too low: next nonce 1, tx nonce 0" })
+        );
+        assert_eq!(call(&node, "trace_replayTransaction", json!([B256::repeat_byte(9), ["trace"]]))["result"], Value::Null);
+        assert_eq!(call(&node, "trace_replayBlockTransactions", json!(["0x9", ["trace"]]))["result"], Value::Null);
+        assert_eq!(error("trace_call", json!([counter, ["trace"], "0x9"])), json!({ "code": -32001, "message": "block not found: 0x9" }));
     }
 }

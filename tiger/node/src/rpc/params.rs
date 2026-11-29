@@ -136,7 +136,11 @@ impl crate::Node {
         use alloy_eips::{BlockId, BlockNumberOrTag};
         use alloy_primitives::{Address, B256, Bytes, U64, U256};
         use alloy_rpc_types_eth::{BlockOverrides, Filter, FilterId, Index, state::StateOverride};
-        use alloy_rpc_types_trace::geth::{GethDebugTracingCallOptions, GethDebugTracingOptions};
+        use alloy_rpc_types_trace::{
+            geth::{GethDebugTracingCallOptions, GethDebugTracingOptions},
+            parity::TraceType,
+        };
+        use std::collections::HashSet;
         use alloy_serde::JsonStorageKey;
         use base_common_rpc_types::BaseTransactionRequest;
 
@@ -228,6 +232,25 @@ impl crate::Node {
                 opts "opts" "opts": opt GethDebugTracingCallOptions),
             "trace_block" => signature!(raw; block_id "block_id" "blockId": req BlockId),
             "trace_transaction" => signature!(raw; hash "hash" "hash": req B256),
+            "trace_call" => signature!(raw;
+                call "call" "call": req BaseTransactionRequest,
+                trace_types "trace_types" "traceTypes": req HashSet<TraceType>,
+                block_id "block_id" "blockId": opt BlockId,
+                state_overrides "state_overrides" "stateOverrides": opt StateOverride,
+                block_overrides "block_overrides" "blockOverrides": opt Box<BlockOverrides>),
+            "trace_callMany" => signature!(raw;
+                calls "calls" "calls": req Vec<(BaseTransactionRequest, HashSet<TraceType>)>,
+                block_id "block_id" "blockId": opt BlockId),
+            "trace_rawTransaction" => signature!(raw;
+                data "data" "data": req Bytes,
+                trace_types "trace_types" "traceTypes": req HashSet<TraceType>,
+                block_id "block_id" "blockId": opt BlockId),
+            "trace_replayBlockTransactions" => signature!(raw;
+                block_id "block_id" "blockId": req BlockId,
+                trace_types "trace_types" "traceTypes": req HashSet<TraceType>),
+            "trace_replayTransaction" => signature!(raw;
+                transaction "transaction" "transaction": req B256,
+                trace_types "trace_types" "traceTypes": req HashSet<TraceType>),
             "eth_sendRawTransaction" => signature!(raw; bytes "bytes" "bytes": req Bytes),
             "base_transactionStatus" => signature!(raw; tx_hash "tx_hash" "txHash": req B256),
             _ => return Ok(None),
