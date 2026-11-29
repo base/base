@@ -894,7 +894,15 @@ struct TracedPipeline {
 
 impl crate::Pipeline for TracedPipeline {
     fn step(&mut self, cursor: L2BlockInfo) -> StepResult {
-        crate::Pipeline::step(&mut self.derivation, cursor)
+        let result = crate::Pipeline::step(&mut self.derivation, cursor);
+        // Errors that make the derivation actor wait for the next input.
+        if let StepResult::StepFailed(error) | StepResult::OriginAdvanceErr(error) = &result
+            && !matches!(error, PipelineErrorKind::Temporary(PipelineError::NotEnoughData))
+        {
+            let origin = crate::Pipeline::origin(&self.derivation).map_or(0, |block| block.number);
+            eprintln!("live: step at origin {origin}: {error:?}");
+        }
+        result
     }
 
     fn next(&mut self) -> Option<base_protocol::AttributesWithParent> {
@@ -1090,6 +1098,12 @@ fn live_tip_latency() {
     };
     let heads = heads.lock().unwrap().clone();
     let attributes = attributes.lock().unwrap().clone();
+    if std::env::var("TIGER_LIVE_TRACE").is_ok() {
+        let t0 = unix(trace[0].2);
+        for (event, number, time) in trace.iter().filter(|(_, _, time)| *time <= caught_up) {
+            eprintln!("trace {:.3} {event} {number}", unix(*time) - t0);
+        }
+    }
     let mut by_block: BTreeMap<u64, Vec<(u64, SystemTime)>> = BTreeMap::new();
     for (l1_number, number, time) in &attributes {
         by_block.entry(*l1_number).or_default().push((*number, *time));
