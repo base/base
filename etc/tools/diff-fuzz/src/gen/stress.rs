@@ -7,7 +7,9 @@
 //! nodes, reset slots within a transaction or block, rewrite a hot set every block, spray value
 //! to fresh accounts, touch empty genesis accounts (EIP-161 removal), create children with
 //! `CREATE2` that write storage and self-destruct in the same transaction (a storage wipe) and
-//! are recreated later, and deploy code up to the maximum size.
+//! are recreated later, and deploy code up to the maximum size. Collapse fixtures (see
+//! [`Stress::fixtures`]) give it storage branches whose children a block can empty wholesale, so
+//! the branch collapses into a sibling the block never touches.
 
 use std::sync::OnceLock;
 
@@ -53,6 +55,10 @@ pub struct StressPlan {
     pub large: u8,
     /// Ordinary random transactions in the block, besides the stress ones.
     pub random_txs: u8,
+    /// Percentage of transactions that clear every slot under the doomed children of an intact
+    /// collapse fixture, or refill a collapsed one.
+    #[serde(default)]
+    pub collapse: u8,
 }
 
 impl StressPlan {
@@ -76,6 +82,7 @@ impl StressPlan {
             touch: pct(rng, 30),
             large: pct(rng, 20),
             random_txs: rng.below(8) as u8,
+            collapse: pct(rng, 50),
         }
     }
 }
@@ -111,6 +118,30 @@ struct Pools {
     slots: Vec<Vec<B256>>,
     /// Groups of addresses whose `keccak256(address)` share a 1 to 4 nibble prefix.
     addresses: Vec<Vec<Address>>,
+}
+
+/// What the surviving child of a collapse fixture's branch is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// One slot: a leaf.
+    Leaf,
+    /// Slots whose next nibble differs: a branch.
+    Branch,
+    /// Two slots that share the next nibble: an extension over a branch.
+    Extension,
+}
+
+/// A storage subtree of [`STRESSOR`] laid out so one block can collapse a branch: every slot
+/// sits under a 4-nibble hashed prefix P whose node is a branch with two or three children. The
+/// doomed children hold two or three slots each (as a branch or an extension); clearing all of
+/// them leaves the branch with the sibling's child alone, so it collapses into the sibling, which
+/// the clearing block never reads.
+#[derive(Debug)]
+struct Fixture {
+    /// Slots under the children the collapse empties.
+    doomed: Vec<B256>,
+    /// Slots under the surviving child.
+    sibling: Vec<B256>,
 }
 
 /// Builds and plans state-stress traffic.
@@ -323,6 +354,11 @@ impl Stress {
         for slot in 0..rng.range(64, 400) {
             account.storage.insert(B256::from(U256::from(slot)), U256::from(rng.range(1, 1 << 40)));
         }
+        for fixture in Self::fixtures() {
+            for slot in fixture.doomed.iter().chain(&fixture.sibling) {
+                account.storage.insert(*slot, U256::from(rng.range(1, u64::MAX)));
+            }
+        }
         let storage = std::env::var(Self::EMPTY_ACCOUNT_STORAGE_ENV).is_ok_and(|v| v.trim() == "1");
         for index in 0..Self::EMPTY_ACCOUNTS {
             let account = state.accounts.entry(Self::empty_account(index)).or_default();
@@ -390,6 +426,10 @@ impl Stress {
                     &mut script,
                     Some(&mut written),
                 );
+                if rng.chance(u64::from(plan.collapse)) {
+                    gas += Self::collapse(&mut rng, planner.state, &mut script);
+                    label = "stress:collapse";
+                }
             } else {
                 // Only the child's script: call it directly, without the clone and nesting.
                 script = Script::default();
@@ -525,6 +565,115 @@ impl Stress {
         gas
     }
 
+    /// Clears every doomed slot of an intact collapse fixture, in random order, so its branch
+    /// collapses into the untouched sibling; or, when none is intact, refills every slot of one
+    /// (other stress writes delete fixture slots too, the sibling's included). Returns the gas.
+    fn collapse(rng: &mut Rng, state: &WorldState, script: &mut Script) -> u64 {
+        let live = |slot: &B256| !state.storage(&STRESSOR, *slot).is_zero();
+        let fixtures = Self::fixtures();
+        let intact: Vec<&Fixture> =
+            fixtures.iter().filter(|f| f.doomed.iter().chain(&f.sibling).all(live)).collect();
+        let (fixture, clear) = if !intact.is_empty() && rng.chance(80) {
+            (intact[rng.index(intact.len())], true)
+        } else {
+            (&fixtures[rng.index(fixtures.len())], false)
+        };
+        let mut order = fixture.doomed.clone();
+        if !clear {
+            order.extend(&fixture.sibling);
+        }
+        for i in (1..order.len()).rev() {
+            order.swap(i, rng.index(i + 1));
+        }
+        for slot in &order {
+            let value = if clear { U256::ZERO } else { U256::from(rng.range(1, u64::MAX)) };
+            script.push(Cmd::Store, *slot, value);
+        }
+        25_000 * order.len() as u64
+    }
+
+    /// The collapse fixtures, found once by search: for each surviving-child [`Shape`], one with
+    /// one doomed child and one with two, the doomed children alternating between branches and
+    /// extensions.
+    fn fixtures() -> &'static [Fixture] {
+        static FIXTURES: OnceLock<Vec<Fixture>> = OnceLock::new();
+        FIXTURES.get_or_init(|| {
+            // Candidate slots `0x00c0 || i`, bucketed by the first 4 nibbles of their hash.
+            let mut buckets: Vec<Vec<(B256, B256)>> = vec![Vec::new(); 1 << 16];
+            for i in 0u64..1 << 18 {
+                let mut slot = [0u8; 32];
+                slot[1] = 0xc0;
+                slot[24..].copy_from_slice(&i.to_be_bytes());
+                let slot = B256::from(slot);
+                let hash = keccak256(slot);
+                buckets[usize::from(u16::from_be_bytes([hash[0], hash[1]]))].push((hash, slot));
+            }
+            let nibble = |hash: &B256, n: usize| (hash[n / 2] >> (4 * (1 - n % 2))) & 0xf;
+            // Two or three slots of one child of P (nibble 4) as `shape`, or `None`.
+            let child = |members: &[(B256, B256)], shape: Shape| -> Option<Vec<B256>> {
+                match shape {
+                    Shape::Leaf => members.first().map(|(_, slot)| vec![*slot]),
+                    Shape::Branch => {
+                        let mut seen = [false; 16];
+                        let picked: Vec<B256> = members
+                            .iter()
+                            .filter(|(h, _)| {
+                                !std::mem::replace(&mut seen[nibble(h, 5) as usize], true)
+                            })
+                            .map(|(_, slot)| *slot)
+                            .take(3)
+                            .collect();
+                        (picked.len() >= 2).then_some(picked)
+                    }
+                    Shape::Extension => members.iter().enumerate().find_map(|(i, (a, sa))| {
+                        members[i + 1..]
+                            .iter()
+                            .find(|(b, _)| nibble(a, 5) == nibble(b, 5))
+                            .map(|(_, sb)| vec![*sa, *sb])
+                    }),
+                }
+            };
+            let mut wanted = Vec::new();
+            for sibling in [Shape::Leaf, Shape::Branch, Shape::Extension] {
+                for doomed in
+                    [&[Shape::Branch][..], &[Shape::Extension], &[Shape::Branch, Shape::Extension]]
+                {
+                    wanted.push((sibling, doomed));
+                }
+            }
+            let mut out = Vec::new();
+            let mut buckets = buckets.into_iter();
+            for (sibling, doomed) in wanted {
+                for bucket in buckets.by_ref() {
+                    let mut children: Vec<Vec<(B256, B256)>> = vec![Vec::new(); 16];
+                    for entry in bucket {
+                        children[nibble(&entry.0, 4) as usize].push(entry);
+                    }
+                    // Assign shapes to distinct children, the sibling first.
+                    let mut used = [false; 16];
+                    let take = |shape: Shape, used: &mut [bool; 16]| {
+                        (0..16).find_map(|c| {
+                            if used[c] {
+                                return None;
+                            }
+                            let slots = child(&children[c], shape)?;
+                            used[c] = true;
+                            Some(slots)
+                        })
+                    };
+                    let Some(sibling) = take(sibling, &mut used) else { continue };
+                    let doomed: Option<Vec<Vec<B256>>> =
+                        doomed.iter().map(|shape| take(*shape, &mut used)).collect();
+                    if let Some(doomed) = doomed {
+                        out.push(Fixture { doomed: doomed.concat(), sibling });
+                        break;
+                    }
+                }
+            }
+            out
+        })
+    }
+
     /// A slot the stress traffic often writes (from the clustered pools or a small integer),
     /// worth reading back on any account it touches.
     pub fn probe_slot(rng: &mut Rng) -> B256 {
@@ -595,6 +744,41 @@ mod tests {
                 |slot: &B256| U256::from_be_bytes(keccak256(slot).0) >> (256 - 4 * nibbles);
             assert!(group.iter().all(|slot| prefix(slot) == prefix(&group[0])));
             assert!(group.iter().all(|slot| slot.0[0] == 0));
+        }
+    }
+
+    /// Every fixture is one 4-nibble branch: the sibling's child and two or three doomed children,
+    /// each doomed child two or more slots, and the siblings cover leaves, branches and extensions.
+    #[test]
+    fn fixtures_collapse_into_each_sibling_shape() {
+        let nibbles = |slot: &B256| {
+            keccak256(slot).iter().flat_map(|b| [b >> 4, b & 0xf]).take(7).collect::<Vec<u8>>()
+        };
+        let fixtures = Stress::fixtures();
+        assert_eq!(fixtures.len(), 9);
+        let mut shapes = Vec::new();
+        for fixture in fixtures {
+            let all: Vec<Vec<u8>> =
+                fixture.doomed.iter().chain(&fixture.sibling).map(nibbles).collect();
+            assert!(all.iter().all(|n| n[..4] == all[0][..4]), "one 4-nibble prefix");
+            let sibling: Vec<Vec<u8>> = fixture.sibling.iter().map(nibbles).collect();
+            let child = sibling[0][4];
+            assert!(sibling.iter().all(|n| n[4] == child), "the sibling is one child");
+            let mut doomed: std::collections::BTreeMap<u8, usize> = Default::default();
+            for n in fixture.doomed.iter().map(nibbles) {
+                assert_ne!(n[4], child, "doomed slots are not under the sibling");
+                *doomed.entry(n[4]).or_default() += 1;
+            }
+            assert!(doomed.values().all(|count| *count >= 2), "each doomed child has two slots");
+            assert!((1..=2).contains(&doomed.len()));
+            shapes.push(match sibling.len() {
+                1 => "leaf",
+                _ if sibling.iter().all(|n| n[5] == sibling[0][5]) => "extension",
+                _ => "branch",
+            });
+        }
+        for shape in ["leaf", "branch", "extension"] {
+            assert_eq!(shapes.iter().filter(|s| **s == shape).count(), 3, "{shape}");
         }
     }
 

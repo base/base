@@ -227,6 +227,10 @@ impl ChainGenerator {
 
     fn plan(&mut self) -> Template {
         let number = self.ancestors[0].number + 1;
+        // A stress chain no one prepares (a chain real nodes follow) draws a plan per block.
+        let stress = self.stress.or_else(|| {
+            self.options.state_stress.then(|| StressPlan::random(&mut self.rng.fork(0x57e5_5003)))
+        });
         let input = TemplateInput {
             id: format!("chain-{:x}-{}-{number}", self.seed, self.blocks),
             state: &self.state,
@@ -235,7 +239,7 @@ impl ChainGenerator {
             origin: &self.origin,
             ancestors: &self.ancestors,
             number_offset: self.number_offset,
-            mix: self.stress.map_or_else(
+            mix: stress.map_or_else(
                 || self.options.mix(),
                 |stress| {
                     let txs = usize::from(stress.random_txs);
@@ -245,7 +249,6 @@ impl ChainGenerator {
             time_offset: self.time_offset,
         };
         let scenarios = &mut self.scenarios;
-        let stress = self.stress;
         Template::build(&mut self.rng, input, &mut |planner, deposits| {
             scenarios.step(planner, deposits);
             if let Some(stress) = &stress

@@ -334,6 +334,9 @@ enum Command {
         /// Output file.
         #[arg(long, default_value = "genesis.json")]
         out: PathBuf,
+        /// The chain carries state-stress traffic (the same flag on `rpc`).
+        #[arg(long)]
+        stress: bool,
     },
     /// Differential JSON-RPC fuzzing: every node follows synthetic chain `seed` (started from the
     /// `node-genesis` file) over the Engine API and answers the same generated requests.
@@ -404,6 +407,10 @@ enum Command {
         /// exactly.
         #[arg(long)]
         strict_errors: bool,
+        /// The chain carries state-stress traffic: dense storage, clustered keys, and blocks that
+        /// empty and collapse storage branches (start the nodes from `node-genesis --stress`).
+        #[arg(long)]
+        stress: bool,
     },
     /// Differential state fuzzing: every node follows synthetic chain `seed` with state-stress
     /// traffic through extensions, reorgs, restarts, and wrong-root blocks, and reads its state
@@ -618,8 +625,9 @@ impl Saved {
 fn main() -> eyre::Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::NodeGenesis { seed, out } => {
-            ChainFollower::write_genesis(seed, node_chain_options(), &out, false)?;
+        Command::NodeGenesis { seed, out, stress } => {
+            let options = if stress { state_chain_options() } else { node_chain_options() };
+            ChainFollower::write_genesis(seed, options, &out, false)?;
         }
         Command::Rpc {
             seed,
@@ -642,6 +650,7 @@ fn main() -> eyre::Result<()> {
             unguided,
             explore,
             strict_errors,
+            stress,
         } => {
             fs::create_dir_all(&out)?;
             let _ = fs::remove_file(out.join("payloads.jsonl"));
@@ -653,7 +662,7 @@ fn main() -> eyre::Result<()> {
             let lag = Lag { safe: safe_lag, finalized: finalized_lag };
             let mut follower = ChainFollower::start(
                 seed,
-                node_chain_options(),
+                if stress { state_chain_options() } else { node_chain_options() },
                 adapter,
                 nodes,
                 lag,
