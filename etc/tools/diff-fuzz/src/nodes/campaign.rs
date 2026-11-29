@@ -727,9 +727,13 @@ impl RpcCampaign {
             .or_else(|| Self::override_order(case, &replies))
             .or_else(|| Self::persisted_blockhash(case, head, &normalized))
             .or_else(|| Self::trace_filter_below_first(case, first_block, &normalized))
-            .or_else(|| Self::precompile_delegation(case, &normalized))
+            .or_else(|| Self::precompile_code(case, &normalized))
             .or_else(|| Self::overflowing_balance(case, &normalized))
-            .or_else(|| Self::proofs_history_lag(&normalized));
+            .or_else(|| Self::proofs_history_lag(&normalized))
+            .or_else(|| {
+                let base = serving.iter().find(|node| node.name == "base")?;
+                Self::storage_only_override(case, &normalized, base)
+            });
         if Self::simulate_encoding_only(case, &normalized) {
             *summary
                 .lock()
@@ -955,11 +959,18 @@ impl RpcCampaign {
     /// When several state-override accounts set both `state` and `stateDiff`, base/base names a
     /// random one of them: it checks them in the order of a randomly seeded map.
     pub const KNOWN_BASE_OVERRIDE_ORDER: &str = "base: names a random invalid override account";
-    /// A state override giving a precompile address 7702 delegation code: base/base (revm) runs
-    /// the precompile, tiger (evm2) follows the delegation. Only overrides reach it (no one can
-    /// sign an authorization for a precompile address); accepted as won't-fix (finding R7).
-    pub const ACCEPTED_PRECOMPILE_DELEGATION: &str =
-        "accepted: 7702 delegation on a precompile (R7, won't fix)";
+    /// A state override giving a precompile address code (a fixed precompile or a Base native
+    /// one): base/base (revm) and tiger (evm2) disagree on whether the precompile or the code
+    /// runs, as with 7702 delegation code on a precompile (finding R7). Only overrides reach it;
+    /// accepted as won't-fix (tiger/SCOPE.md, d02834f60).
+    pub const ACCEPTED_PRECOMPILE_CODE: &str =
+        "accepted: code override on a precompile (R7, won't fix)";
+    /// A `state` or `stateDiff` override on an account without code and with nonce 0: a later
+    /// CREATE onto it reads the slots as zero in revm and keeps them in evm2 (simulate finding
+    /// 3ae7155fe7fe). Only overrides reach it: on chain an account with storage has code or a
+    /// nonce. Accepted as won't-fix (tiger/SCOPE.md, d02834f60).
+    pub const ACCEPTED_STORAGE_ONLY_OVERRIDE: &str =
+        "accepted: storage override on an empty account (won't fix)";
     /// A value transfer onto a state-override balance that overflows U256: base/base (revm)
     /// fails the transfer with `OverflowPayment` (an EVM error at the top level, a failed CALL
     /// inside), tiger (evm2) saturates the balance. Only overrides reach it (no real balance
@@ -1455,13 +1466,11 @@ impl RpcCampaign {
         Some(names.iter().any(|n| *n != names[base]))
     }
 
-    /// [`Self::ACCEPTED_PRECOMPILE_DELEGATION`] with base's index, when the nodes disagree on
-    /// a request whose state overrides (see [`Self::state_overrides`]) give a
-    /// precompile address (0x01 to 0x11, or 0x100) code `0xef0100` followed by an address, or
-    /// give a Base native precompile address (see [`Self::is_native_precompile`]) code while
-    /// that address is a call's target (see [`Self::call_targets`]) or the target of a
-    /// delegation in the overrides.
-    pub fn precompile_delegation(
+    /// [`Self::ACCEPTED_PRECOMPILE_CODE`] with base's index, when the nodes disagree on a
+    /// request whose state overrides (see [`Self::state_overrides`]) give a precompile address
+    /// code: 0x01 to 0x11, 0x100, or a Base native precompile (see
+    /// [`Self::is_native_precompile`]).
+    pub fn precompile_code(
         case: &RpcCase,
         normalized: &[(String, Value)],
     ) -> Option<(&'static str, usize)> {
@@ -1470,38 +1479,65 @@ impl RpcCampaign {
             return None;
         }
         let body: Value = serde_json::from_str(&case.body).ok()?;
-        let overrides = Self::state_overrides(&body);
-        let overrides: Vec<(&String, &Value)> = overrides.iter().flat_map(|m| m.iter()).collect();
-        let delegated = overrides.iter().any(|(address, o)| {
-            let precompile = address
-                .strip_prefix("0x")
-                .filter(|hex| hex.len() == 40)
-                .and_then(|hex| {
-                    u64::from_str_radix(&hex[24..], 16)
-                        .ok()
-                        .filter(|_| hex[..24].bytes().all(|b| b == b'0'))
-                })
-                .is_some_and(|n| (0x01..=0x11).contains(&n) || n == 0x100);
-            let code = o["code"].as_str().unwrap_or_default().to_lowercase();
-            precompile && code.len() == 2 + 46 && code.starts_with("0xef0100")
-        });
-        let lower = |v: &Value| v.as_str().unwrap_or_default().to_lowercase();
-        let reached: Vec<String> = Self::call_targets(&body)
-            .into_iter()
-            .map(lower)
-            .chain(overrides.iter().filter_map(|(_, o)| {
-                let code = lower(&o["code"]);
-                (code.len() == 2 + 46 && code.starts_with("0xef0100"))
-                    .then(|| format!("0x{}", &code[8..]))
-            }))
-            .collect();
-        let native = overrides.iter().any(|(address, o)| {
-            let address = address.to_lowercase();
-            address.parse::<Address>().is_ok_and(Self::is_native_precompile)
-                && lower(&o["code"]).len() > 2
-                && reached.contains(&address)
-        });
-        (delegated || native).then_some((Self::ACCEPTED_PRECOMPILE_DELEGATION, base))
+        let fixed = |address: Address| {
+            let bytes = address.as_slice();
+            bytes[..18].iter().all(|b| *b == 0)
+                && matches!(u16::from_be_bytes([bytes[18], bytes[19]]), 0x01..=0x11 | 0x100)
+        };
+        Self::state_overrides(&body)
+            .iter()
+            .flat_map(|m| m.iter())
+            .any(|(address, o)| {
+                o.get("code").is_some()
+                    && address
+                        .parse::<Address>()
+                        .is_ok_and(|a| fixed(a) || Self::is_native_precompile(a))
+            })
+            .then_some((Self::ACCEPTED_PRECOMPILE_CODE, base))
+    }
+
+    /// Addresses whose state override sets `state` or `stateDiff` and neither non-empty code nor
+    /// a nonzero nonce: candidates for [`Self::ACCEPTED_STORAGE_ONLY_OVERRIDE`], which applies
+    /// when the account has no code and nonce 0 on chain either.
+    pub fn storage_only_overrides(case: &RpcCase) -> Vec<String> {
+        let Ok(body) = serde_json::from_str::<Value>(&case.body) else { return Vec::new() };
+        let zero = |v: &Value| {
+            v.as_str().is_none_or(|s| s.trim_start_matches("0x").trim_start_matches('0').is_empty())
+        };
+        Self::state_overrides(&body)
+            .iter()
+            .flat_map(|m| m.iter())
+            .filter(|(_, o)| {
+                (o.get("state").is_some() || o.get("stateDiff").is_some())
+                    && zero(&o["code"])
+                    && zero(&o["nonce"])
+            })
+            .map(|(address, _)| address.to_lowercase())
+            .collect()
+    }
+
+    /// [`Self::ACCEPTED_STORAGE_ONLY_OVERRIDE`] with base's index, when the nodes disagree on a
+    /// request with a [`Self::storage_only_overrides`] address that `reference` reports without
+    /// code and with nonce 0 at `latest` (an account never loses its code or nonce, so one empty
+    /// now was empty at the request's block).
+    pub fn storage_only_override(
+        case: &RpcCase,
+        normalized: &[(String, Value)],
+        reference: &NodeClient,
+    ) -> Option<(&'static str, usize)> {
+        let base = normalized.iter().position(|(n, _)| n == "base")?;
+        if normalized.iter().all(|(_, v)| *v == normalized[base].1) {
+            return None;
+        }
+        Self::storage_only_overrides(case)
+            .iter()
+            .any(|address| {
+                let read =
+                    |method: &str| reference.result(method, &json!([address, "latest"])).ok();
+                read("eth_getCode").is_some_and(|c| c == json!("0x"))
+                    && read("eth_getTransactionCount").is_some_and(|n| n == json!("0x0"))
+            })
+            .then_some((Self::ACCEPTED_STORAGE_ONLY_OVERRIDE, base))
     }
 
     /// The state override objects of a request: the third parameter of eth\_call,
@@ -2533,93 +2569,90 @@ mod tests {
     }
 
     #[test]
-    fn precompile_delegation_needs_delegation_code_on_a_precompile() {
+    fn precompile_code_needs_a_code_override_on_a_precompile() {
         let ok = vec![
             ("base".to_owned(), json!({"id":1,"result":"0x1234"})),
             ("tiger".to_owned(), json!({"id":1,"result":"0x2a"})),
         ];
         let same = vec![ok[0].clone(), ("tiger".to_owned(), ok[0].1.clone())];
         let delegation = format!("0xef0100{}", "aa".repeat(20));
-        let case = |address: &str, code: &str| {
-            RpcCase::new(
-                "call",
-                "eth_call",
-                json!([{"to": address}, "latest", {address: {"code": code}}]),
-            )
+        let case = |address: &str, o: Value| {
+            RpcCase::new("call", "eth_call", json!([{"to": address}, "latest", {address: o}]))
         };
+        let code = |c: &str| json!({"code": c});
         let identity = "0x0000000000000000000000000000000000000004";
         assert_eq!(
-            RpcCampaign::precompile_delegation(&case(identity, &delegation), &ok),
-            Some((RpcCampaign::ACCEPTED_PRECOMPILE_DELEGATION, 0))
+            RpcCampaign::precompile_code(&case(identity, code(&delegation)), &ok),
+            Some((RpcCampaign::ACCEPTED_PRECOMPILE_CODE, 0))
         );
-        let p256 = "0x0000000000000000000000000000000000000100";
-        assert!(RpcCampaign::precompile_delegation(&case(p256, &delegation), &ok).is_some());
-        // Agreeing nodes need no explanation.
-        assert_eq!(RpcCampaign::precompile_delegation(&case(identity, &delegation), &same), None);
-        // Not accepted: delegation on an ordinary account, other code on a precompile, or an
-        // address past the precompiles.
-        let plain = "0x00000000000000000000000000000000000000aa";
-        assert_eq!(RpcCampaign::precompile_delegation(&case(plain, &delegation), &ok), None);
-        assert_eq!(RpcCampaign::precompile_delegation(&case(identity, "0x602a"), &ok), None);
-        let past = "0x0000000000000000000000000000000000000012";
-        assert_eq!(RpcCampaign::precompile_delegation(&case(past, &delegation), &ok), None);
-        let high = "0x1000000000000000000000000000000000000004";
-        assert_eq!(RpcCampaign::precompile_delegation(&case(high, &delegation), &ok), None);
-        // debug_traceCall has its overrides in the trace options.
-        let traced = RpcCase::new(
-            "trace",
-            "debug_traceCall",
-            json!([{"to": identity}, "latest", {"stateOverrides": {identity: {"code": delegation}}, "tracer": "callTracer"}]),
-        );
-        assert!(RpcCampaign::precompile_delegation(&traced, &ok).is_some());
-        // eth_callMany and eth_simulateV1 carry overrides in their own places.
-        let many = RpcCase::new(
-            "call",
-            "eth_callMany",
-            json!([[{"transactions": [{"to": identity}]}], {"blockNumber": "latest"}, {identity: {"code": delegation}}]),
-        );
-        assert!(RpcCampaign::precompile_delegation(&many, &ok).is_some());
-        let simulate = RpcCase::new(
-            "simulate",
-            "eth_simulateV1",
-            json!([{"blockStateCalls": [{"calls": [{"to": identity}]}, {"stateOverrides": {identity: {"code": delegation}}}]}]),
-        );
-        assert!(RpcCampaign::precompile_delegation(&simulate, &ok).is_some());
-        // Base native precompiles: any code the override gives one, when the call reaches it
-        // directly or through a delegation in the overrides.
-        for native in [
+        // Any code on a fixed precompile (0x01 to 0x11, 0x100) or a native one.
+        for address in [
+            identity,
+            "0x0000000000000000000000000000000000000001",
+            "0x0000000000000000000000000000000000000011",
+            "0x0000000000000000000000000000000000000100",
             "0x8453000000000000000000000000000000000002",
             "0x813000000000000000000000000000000000aa01",
             "0xb2000000000000000000016fec4ff1be66643835",
         ] {
-            assert!(RpcCampaign::precompile_delegation(&case(native, &delegation), &ok).is_some());
-            assert!(RpcCampaign::precompile_delegation(&case(native, "0x602a"), &ok).is_some());
-            let via = RpcCase::new(
-                "call",
-                "eth_call",
-                json!([{"to": plain}, "latest", {
-                    plain: {"code": format!("0xef0100{}", &native[2..])},
-                    native: {"code": "0x602a"},
-                }]),
-            );
-            assert!(RpcCampaign::precompile_delegation(&via, &ok).is_some());
-            // Not accepted: the override gives the native precompile no code, or the call never
-            // reaches it.
-            let unreached = RpcCase::new(
-                "call",
-                "eth_call",
-                json!([{"to": plain}, "latest", {native: {"code": "0x602a"}}]),
-            );
-            assert_eq!(RpcCampaign::precompile_delegation(&unreached, &ok), None);
-            let no_code = RpcCase::new(
-                "call",
-                "eth_call",
-                json!([{"to": native}, "latest", {native: {"balance": "0x1"}}]),
-            );
-            assert_eq!(RpcCampaign::precompile_delegation(&no_code, &ok), None);
+            assert!(RpcCampaign::precompile_code(&case(address, code("0x602a")), &ok).is_some());
         }
-        let near = "0x8453000000000000000000000000000000010002";
-        assert_eq!(RpcCampaign::precompile_delegation(&case(near, "0x602a"), &ok), None);
+        // Agreeing nodes need no explanation.
+        assert_eq!(RpcCampaign::precompile_code(&case(identity, code("0x602a")), &same), None);
+        // Not accepted: code on an ordinary account or just past the precompiles, or a
+        // precompile override without code.
+        for address in [
+            "0x00000000000000000000000000000000000000aa",
+            "0x0000000000000000000000000000000000000012",
+            "0x0000000000000000000000000000000000000101",
+            "0x1000000000000000000000000000000000000004",
+        ] {
+            assert_eq!(RpcCampaign::precompile_code(&case(address, code(&delegation)), &ok), None);
+        }
+        assert_eq!(
+            RpcCampaign::precompile_code(&case(identity, json!({"balance": "0x1"})), &ok),
+            None
+        );
+        // Overrides in debug_traceCall's options, eth_callMany and eth_simulateV1 count too.
+        let traced = RpcCase::new(
+            "trace",
+            "debug_traceCall",
+            json!([{"to": identity}, "latest", {"stateOverrides": {identity: {"code": "0x00"}}}]),
+        );
+        assert!(RpcCampaign::precompile_code(&traced, &ok).is_some());
+        let simulate = RpcCase::new(
+            "simulate",
+            "eth_simulateV1",
+            json!([{"blockStateCalls": [{"calls": [{}]}, {"stateOverrides": {identity: {"code": "0x00"}}}]}]),
+        );
+        assert!(RpcCampaign::precompile_code(&simulate, &ok).is_some());
+    }
+
+    #[test]
+    fn storage_only_overrides_need_storage_without_code_or_nonce() {
+        let case = |o: Value| {
+            RpcCase::new(
+                "simulate",
+                "eth_simulateV1",
+                json!([{"blockStateCalls": [{"stateOverrides": {"0x00000000000000000000000000000000000000AA": o}}]}]),
+            )
+        };
+        let aa = vec!["0x00000000000000000000000000000000000000aa".to_owned()];
+        assert_eq!(RpcCampaign::storage_only_overrides(&case(json!({"state": {}}))), aa);
+        assert_eq!(
+            RpcCampaign::storage_only_overrides(&case(
+                json!({"stateDiff": {}, "code": "0x", "nonce": "0x0"})
+            )),
+            aa
+        );
+        // Code or a nonce in the override, or no storage, rules the account out.
+        for o in [
+            json!({"state": {}, "code": "0x60"}),
+            json!({"stateDiff": {}, "nonce": "0x1"}),
+            json!({"balance": "0x1"}),
+        ] {
+            assert!(RpcCampaign::storage_only_overrides(&case(o)).is_empty());
+        }
     }
 
     #[test]
