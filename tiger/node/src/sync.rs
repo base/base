@@ -370,18 +370,15 @@ impl Node {
         self.advance_canonical(hash)
     }
 
-    /// Requests the witnesses of the next of `blocks` (in import order) not fetched, taken or on
-    /// their way, up to [`crate::Witnesses::window`] in flight, when blocks import from the
-    /// upstream's witnesses or once a stretch's import has needed one: they are fetched in
-    /// parallel while the blocks before them import, instead of one at a time as each import
-    /// asks.
+    /// Wants the witnesses of the next of `blocks` (in import order), when blocks import from the
+    /// upstream's witnesses or once a stretch's import has needed one: the fetch workers keep
+    /// [`crate::Witnesses::window`] of them in flight while the blocks before them import, and
+    /// while the import commits, instead of one at a time as each import asks.
     fn prefetch_witnesses(&self, blocks: impl Iterator<Item = (B256, u64)>) {
         let Some(witnesses) = &self.witnesses else { return };
         // Up to the window's fetches in flight, however many ahead are held: in-order import
         // waits on the slowest, and the rest must keep the upstream busy meanwhile.
-        for (hash, number) in blocks.take(WITNESS_LOOKAHEAD) {
-            witnesses.request(hash, number);
-        }
+        witnesses.want(blocks.take(WITNESS_LOOKAHEAD));
     }
 
     /// Imports one block whose parent is stored, waiting (without holding the Engine API lock)
@@ -401,9 +398,7 @@ impl Node {
         // load on an upstream whose historical witnesses take seconds (eagle's mainnet catch-up:
         // 1,549 eth_getProof among 2,285 witnesses).
         if let Some(witnesses) = self.witnesses.as_ref().filter(|_| self.upstream_witnesses()) {
-            let started = Instant::now();
             witnesses.wait(hash, number, WITNESS_TIMEOUT);
-            SyncStats::record(|stats| stats.witness_waits_ms.push(started.elapsed().as_millis() as u64));
         }
         loop {
             // Validation runs without the Engine API lock, so newPayload and forkchoiceUpdated
@@ -479,10 +474,15 @@ impl Node {
             if pipelined {
                 self.prefetch_witnesses(headers[index..].iter().map(|header| (header.hash, header.header.number)));
             }
-            if let Some(witnesses) = self.witnesses.as_ref().filter(|_| batch.last.is_some())
-                && !witnesses.wait(header.hash, header.header.number, WITNESS_TIMEOUT)
-            {
-                self.commit_batch(&mut batch)?;
+            // Each block waits for its witness here (recorded), then imports from it; one that
+            // does not arrive commits the batch first, for its proofs at the stored tip.
+            if let Some(witnesses) = self.witnesses.as_ref().filter(|_| self.upstream_witnesses()) {
+                let started = Instant::now();
+                let arrived = witnesses.wait(header.hash, header.header.number, WITNESS_TIMEOUT);
+                SyncStats::record(|stats| stats.witness_waits_ms.push(started.elapsed().as_millis() as u64));
+                if !arrived {
+                    self.commit_batch(&mut batch)?;
+                }
             }
             imported += self.import_one(header.header.clone(), header.hash, &body.transactions, &mut pipelined)?;
             let tip = batch.last.unwrap_or_else(|| self.chain.read().expect("chain lock").head().hash);

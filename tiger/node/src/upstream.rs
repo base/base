@@ -423,7 +423,7 @@ pub struct BlockKeys {
 pub struct Witnesses {
     jobs: Mutex<mpsc::Sender<(B256, u64, bool)>>,
     shared: Arc<(Mutex<WitnessSlots>, Condvar)>,
-    window: std::sync::atomic::AtomicUsize,
+    window: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Fetched and in-flight witnesses, by block hash.
@@ -439,6 +439,25 @@ struct WitnessSlots {
     /// Blocks whose witness was taken lately, oldest first: a late prefetch of one (behind the
     /// import) fetches nothing.
     taken: VecDeque<B256>,
+    /// Blocks whose witnesses the import wants next, in import order ([`Witnesses::want`]): a
+    /// fetch worker that finishes starts the next of them, so the window stays full while the
+    /// import is busy elsewhere (committing a batch, or waiting for one slow witness).
+    wanted: VecDeque<(B256, u64)>,
+}
+
+impl WitnessSlots {
+    /// Takes the next wanted blocks into flight, up to `window` fetches, returning their jobs.
+    fn fill(&mut self, window: usize) -> Vec<(B256, u64, bool)> {
+        let mut jobs = Vec::new();
+        while self.inflight.len() < window {
+            let Some((hash, number)) = self.wanted.pop_front() else { break };
+            if self.ready.contains_key(&hash) || self.taken.contains(&hash) || !self.inflight.insert(hash) {
+                continue;
+            }
+            jobs.push((hash, number, self.by_hash.contains(&hash)));
+        }
+        jobs
+    }
 }
 
 /// Where witnesses come from: the upstream RPC, or with feature `tp2p` tiger peers first.
@@ -451,8 +470,10 @@ impl Witnesses {
         let (sender, receiver) = mpsc::channel::<(B256, u64, bool)>();
         let receiver = Arc::new(Mutex::new(receiver));
         let shared = Arc::new((Mutex::new(WitnessSlots::default()), Condvar::new()));
+        let window = Arc::new(std::sync::atomic::AtomicUsize::new(crate::Node::WITNESS_WINDOW));
         for _ in 0..WITNESS_WORKERS {
             let (upstream, receiver, shared) = (upstream.clone(), Arc::clone(&receiver), Arc::clone(&shared));
+            let (jobs, window) = (sender.clone(), Arc::clone(&window));
             thread::spawn(move || {
                 loop {
                     let job = receiver.lock().expect("witness jobs").recv();
@@ -484,11 +505,16 @@ impl Witnesses {
                         let oldest = slots.order.pop_front().expect("over capacity");
                         slots.ready.remove(&oldest);
                     }
+                    let next = slots.fill(window.load(std::sync::atomic::Ordering::Relaxed));
+                    drop(slots);
                     ready.notify_all();
+                    for job in next {
+                        let _ = jobs.send(job);
+                    }
                 }
             });
         }
-        Self { jobs: Mutex::new(sender), shared, window: crate::Node::WITNESS_WINDOW.into() }
+        Self { jobs: Mutex::new(sender), shared, window }
     }
 
     /// Starts fetching the witness of block `hash` (number `number`) unless it is fetched or on
@@ -499,6 +525,21 @@ impl Witnesses {
             return;
         }
         self.send(hash, number, self.window());
+    }
+
+    /// Makes `blocks` (in import order) the blocks whose witnesses are fetched next, replacing
+    /// the ones wanted before, and starts fetching them up to [`Self::window`] in flight; each
+    /// finished fetch then starts the next, without waiting for the caller.
+    pub fn want(&self, blocks: impl Iterator<Item = (B256, u64)>) {
+        let mut slots = self.shared.0.lock().expect("witness slots");
+        slots.wanted.clear();
+        slots.wanted.extend(blocks);
+        let jobs = slots.fill(self.window());
+        drop(slots);
+        let sender = self.jobs.lock().expect("witness jobs");
+        for job in jobs {
+            let _ = sender.send(job);
+        }
     }
 
     /// Blocks whose witnesses are fetched at once ahead of the import
@@ -661,5 +702,67 @@ mod tests {
         let (fetched, receipts) = upstream.raw_block("latest").unwrap();
         assert_eq!(fetched, block);
         assert_eq!(receipts, vec![Bytes::from_static(&[0x07])]);
+    }
+
+    /// The fetch workers keep the window full from the wanted blocks on their own: one call to
+    /// `want` fetches every block, two at a time, with nothing asking again (eagle's a14: while
+    /// the import committed a batch, finished fetches left the window empty).
+    #[cfg(not(feature = "tp2p"))]
+    #[test]
+    fn wanted_witnesses_are_fetched_without_asking_again() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let busy = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let most = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (served_busy, served_most) = (std::sync::Arc::clone(&busy), std::sync::Arc::clone(&most));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (busy, most) = (std::sync::Arc::clone(&served_busy), std::sync::Arc::clone(&served_most));
+                std::thread::spawn(move || {
+                    let mut stream = stream.unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            length = value.trim().parse().unwrap();
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    let request: Value = serde_json::from_slice(&body).unwrap();
+                    let now = busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    most.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    let result = json!({ "state": [], "codes": [], "keys": [], "headers": [] });
+                    let response = json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }).to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                        response.len()
+                    )
+                    .unwrap();
+                });
+            }
+        });
+
+        let witnesses = super::Witnesses::new(&Upstream::new(&format!("http://{address}")).unwrap());
+        witnesses.set_window(2);
+        let blocks: Vec<(alloy_primitives::B256, u64)> =
+            (1..=12u64).map(|n| (alloy_primitives::B256::with_last_byte(n as u8), n)).collect();
+        witnesses.want(blocks.iter().copied());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !blocks.iter().all(|(hash, _)| witnesses.ready(hash)) {
+            assert!(std::time::Instant::now() < deadline, "not every wanted witness arrived");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 2, "the window holds two in flight");
     }
 }
