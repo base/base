@@ -68,6 +68,10 @@ impl RpcEngine {
             let mut blocks = self.blocks.lock().unwrap();
             for result in results {
                 let block: Value = serde_json::from_str(result.get()).unwrap();
+                // Past the chain's tip, for the live test.
+                if block.is_null() {
+                    continue;
+                }
                 let hash: B256 = serde_json::from_value(block["hash"].clone()).unwrap();
                 let n = u64::from_str_radix(block["number"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
                 blocks.1.insert(n, hash);
@@ -879,4 +883,299 @@ struct ForkL1Probe {
     origin_before: base_protocol::BlockInfo,
     fork: Vec<B256>,
     build: Option<(B256, BasePayloadAttributes)>,
+}
+
+/// The derivation pipeline with the time each attributes set came out: (the L1 block it was
+/// derived from, its L2 block number, when).
+struct TracedPipeline {
+    derivation: Derivation,
+    attributes: Arc<Mutex<Vec<(u64, u64, std::time::SystemTime)>>>,
+}
+
+impl crate::Pipeline for TracedPipeline {
+    fn step(&mut self, cursor: L2BlockInfo) -> StepResult {
+        crate::Pipeline::step(&mut self.derivation, cursor)
+    }
+
+    fn next(&mut self) -> Option<base_protocol::AttributesWithParent> {
+        let attributes = crate::Pipeline::next(&mut self.derivation)?;
+        let derived_from = attributes.derived_from.map_or(0, |block| block.number);
+        let number = attributes.parent.block_info.number + 1;
+        self.attributes.lock().unwrap().push((derived_from, number, std::time::SystemTime::now()));
+        Some(attributes)
+    }
+
+    fn signal(&mut self, signal: base_consensus_derive::Signal) -> base_consensus_derive::PipelineResult<()> {
+        crate::Pipeline::signal(&mut self.derivation, signal)
+    }
+
+    fn origin(&self) -> Option<base_protocol::BlockInfo> {
+        crate::Pipeline::origin(&self.derivation)
+    }
+
+    fn seed_l2_block(&self, block: &crate::RpcBlock) {
+        crate::Pipeline::seed_l2_block(&self.derivation, block);
+    }
+}
+
+fn unix(time: std::time::SystemTime) -> f64 {
+    time.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()
+}
+
+/// Follows the real L1 tip for `TIGER_LIVE_SECS` (default 1800) through the real driver loop,
+/// L1 watcher (4 s head poll, default verifier confs 0) and prefetcher, on an EL that holds
+/// Base mainnet as it grows (new blocks arrive as unsafe payloads, as from gossip). For every
+/// L1 block that attributes were derived from, it reports when the block was made, seen as the
+/// head, its blobs read and validated, its first and last attributes derived, and the safe head
+/// past them. Endpoints: `TIGER_L1_RPC`, `TIGER_L1_BEACON`, `TIGER_L2_RPC` (publicnode by
+/// default; the caching proxies would serve stale tips).
+#[test]
+#[ignore = "needs the network: follows the live L1 tip for half an hour"]
+fn live_tip_latency() {
+    use std::{sync::mpsc, time::SystemTime};
+
+    use base_common_rpc_types_engine::BaseExecutionPayloadEnvelope;
+
+    use crate::{Driver, EngineDriver, Event, L1Blocks, WatcherConfig};
+
+    let seconds: u64 = env("TIGER_LIVE_SECS", "1800").parse().unwrap();
+    let rollup: Arc<RollupConfig> =
+        Arc::new(serde_json::from_str(include_str!("../../testdata/base-mainnet-rollup.json")).unwrap());
+    let l1_chain = Arc::new(serde_json::from_str(include_str!("../../testdata/eth-mainnet-l1.json")).unwrap());
+    let l2 = L1Client::new(&env("TIGER_L2_RPC", "https://base-rpc.publicnode.com"), "http://unused").unwrap();
+    let number_of = |label: &str| {
+        let block = retry(|| l2.call("eth_getBlockByNumber", json!([label, false])).map_err(|e| e.to_string()));
+        u64::from_str_radix(block["number"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+    };
+    let (safe, latest) = (number_of("safe"), number_of("latest"));
+    let chain = Arc::new(RpcEngine { rpc: l2.clone(), blocks: Mutex::default() });
+    chain.load(safe, latest + 1 - safe);
+    let hash = |number: u64| chain.info(&rollup, number).block_info.hash;
+    let el = Arc::new(ChainEl {
+        chain: Arc::clone(&chain),
+        labels: Mutex::new([hash(latest), hash(safe), hash(safe)]),
+        head: std::sync::atomic::AtomicU64::new(latest),
+        build: Mutex::default(),
+    });
+    let l1 = L1Client::new(
+        &env("TIGER_L1_RPC", "https://ethereum-rpc.publicnode.com"),
+        &env("TIGER_L1_BEACON", "https://ethereum-beacon-api.publicnode.com"),
+    )
+    .unwrap();
+    let derivation = Derivation::new(Arc::clone(&rollup), L1Config::new(l1_chain), l1.clone(), el.clone()).unwrap();
+    let attributes = Arc::new(Mutex::new(Vec::new()));
+    let pipeline = TracedPipeline { derivation, attributes: Arc::clone(&attributes) };
+    let mut driver =
+        Driver::new(EngineDriver::new(Arc::clone(&rollup), el.clone()), pipeline, Arc::new(l1.clone()), None);
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (events, event_rx) = mpsc::sync_channel::<Event>(1024);
+    // The watcher, with the time each head was seen.
+    let heads = Arc::new(Mutex::new(Vec::<(base_protocol::BlockInfo, SystemTime)>::new()));
+    let (watched, watched_rx) = mpsc::sync_channel::<Event>(1024);
+    crate::spawn_l1_watcher(
+        Arc::clone(&rollup),
+        Arc::new(l1.clone()) as Arc<dyn L1Blocks + Send + Sync>,
+        WatcherConfig {
+            verifier_confs: 0,
+            finalized_poll_interval: crate::default_finalized_poll_interval(rollup.l1_chain_id),
+        },
+        watched,
+        Box::new(|_| {}),
+        Arc::clone(&stop),
+    )
+    .unwrap();
+    {
+        let (events, heads) = (events.clone(), Arc::clone(&heads));
+        std::thread::spawn(move || {
+            while let Ok(event) = watched_rx.recv() {
+                if let Event::L1Head { head, .. } = &event {
+                    heads.lock().unwrap().push((*head, SystemTime::now()));
+                }
+                if events.send(event).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    // Unsafe payloads: every new L2 block, polled every 250 ms.
+    {
+        let (events, chain, rollup, stop) = (events, Arc::clone(&chain), Arc::clone(&rollup), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let mut fed = latest;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(250));
+                let Ok(tip) = chain.rpc.call("eth_blockNumber", json!([])) else { continue };
+                let tip = u64::from_str_radix(tip.as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+                if tip <= fed {
+                    continue;
+                }
+                chain.load(fed + 1, tip - fed);
+                for number in fed + 1..=tip {
+                    let block = chain.block(number);
+                    let envelope = BaseExecutionPayloadEnvelope {
+                        parent_beacon_block_root: block.header.parent_beacon_block_root,
+                        execution_payload: base_common_rpc_types_engine::BaseExecutionPayload::from_block_unchecked(
+                            chain.info(&rollup, number).block_info.hash,
+                            &block,
+                        )
+                        .0,
+                    };
+                    if events.send(Event::UnsafePayload(Box::new(envelope))).is_err() {
+                        return;
+                    }
+                    fed = number;
+                }
+            }
+        });
+    }
+
+    // The node's driver loop, noting when the safe head passes each attributes set.
+    let mut safe_at: HashMap<u64, SystemTime> = HashMap::new();
+    let mut caught_up: Option<SystemTime> = None;
+    let started = Instant::now();
+    let mut next_status = Instant::now();
+    driver.bootstrap();
+    while started.elapsed() < Duration::from_secs(seconds) {
+        if Instant::now() >= next_status {
+            next_status = Instant::now() + Duration::from_secs(30);
+            let heads = driver.heads;
+            eprintln!(
+                "live: {:.0} s: unsafe {} safe {} l1 origin {} l1 head {}",
+                started.elapsed().as_secs_f64(),
+                heads.sync.unsafe_head.block_info.number,
+                heads.sync.safe_head.block_info.number,
+                heads.derivation_origin.map_or(0, |b| b.number),
+                heads.l1_head.map_or(0, |b| b.number),
+            );
+        }
+        let apply = |driver: &mut Driver<TracedPipeline>, event: Event| {
+            if let Event::L1Head { head, .. } = &event {
+                driver.derivation.pipeline.derivation.set_l1_head(head.number);
+                super::trace("head.applied", head.number);
+            }
+            driver.handle(event).unwrap();
+        };
+        while let Ok(event) = event_rx.try_recv() {
+            apply(&mut driver, event);
+        }
+        let more = driver.step().unwrap();
+        let safe = driver.heads.sync.safe_head.block_info.number;
+        for (_, number, _) in attributes.lock().unwrap().iter() {
+            if *number <= safe {
+                safe_at.entry(*number).or_insert_with(SystemTime::now);
+            }
+        }
+        if caught_up.is_none()
+            && let (Some(origin), Some(head)) = (driver.heads.derivation_origin, driver.heads.l1_head)
+            && origin.number >= head.number
+        {
+            caught_up = Some(SystemTime::now());
+            eprintln!("live: caught up with L1 head {} after {:.1} s", head.number, started.elapsed().as_secs_f64());
+        }
+        if more {
+            continue;
+        }
+        if let Ok(event) = event_rx.recv_timeout(Duration::from_millis(500)) {
+            apply(&mut driver, event);
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let caught_up = caught_up.expect("derivation never caught up with the L1 head");
+
+    // One row per L1 block attributes came from, after the catch-up.
+    let trace = super::TRACE.lock().unwrap().clone();
+    let first_mark = |event: &str, number: u64| {
+        trace.iter().find(|(e, n, _)| *e == event && *n == number).map(|(_, _, time)| unix(*time))
+    };
+    let heads = heads.lock().unwrap().clone();
+    let attributes = attributes.lock().unwrap().clone();
+    let mut by_block: BTreeMap<u64, Vec<(u64, SystemTime)>> = BTreeMap::new();
+    for (l1_number, number, time) in &attributes {
+        by_block.entry(*l1_number).or_default().push((*number, *time));
+    }
+    let steps = [
+        "head seen - L1 timestamp",
+        "head applied - seen",
+        "read claimed - seen",
+        "block read - seen",
+        "blobs requested - seen",
+        "blobs read ahead - seen",
+        "blobs served - seen",
+        "first attributes - seen",
+        "last attributes - seen",
+        "safe past last - last attributes",
+        "safe past last - L1 timestamp",
+    ];
+    let mut samples: Vec<Vec<f64>> = vec![Vec::new(); steps.len()];
+    for (l1_number, derived) in &by_block {
+        let Some((head, seen)) = heads.iter().find(|(head, _)| head.number >= *l1_number) else { continue };
+        if *seen < caught_up {
+            continue;
+        }
+        let timestamp = if head.number == *l1_number {
+            head.timestamp
+        } else {
+            l1.block_info(crate::BlockTag::Number(*l1_number)).unwrap().unwrap().timestamp
+        } as f64;
+        let seen = unix(*seen);
+        let applied = first_mark("head.applied", head.number);
+        let claimed = first_mark("prefetch.claim", *l1_number);
+        let read = first_mark("prefetch.read", *l1_number);
+        let requested = first_mark("blobs.request", *l1_number);
+        let read_ahead = first_mark("prefetch.blobs", *l1_number);
+        let served = first_mark("blobs.prefetched", *l1_number).or_else(|| first_mark("blobs.beacon", *l1_number));
+        let first = unix(derived.iter().map(|(_, time)| *time).min().unwrap());
+        let last = unix(derived.iter().map(|(_, time)| *time).max().unwrap());
+        let last_number = derived.iter().map(|(number, _)| *number).max().unwrap();
+        let safe = safe_at.get(&last_number).map(|time| unix(*time));
+        let row = [
+            Some(seen - timestamp),
+            applied.map(|t| t - seen),
+            claimed.map(|t| t - seen),
+            read.map(|t| t - seen),
+            requested.map(|t| t - seen),
+            read_ahead.map(|t| t - seen),
+            served.map(|t| t - seen),
+            Some(first - seen),
+            Some(last - seen),
+            safe.map(|t| t - last),
+            safe.map(|t| t - timestamp),
+        ];
+        let show = |value: Option<f64>| value.map_or_else(|| "-".to_owned(), |v| format!("{v:.2}"));
+        eprintln!(
+            "live: L1 {l1_number} (head {}): {} attributes to L2 {last_number}; {}",
+            head.number,
+            derived.len(),
+            steps.iter().zip(&row).map(|(step, value)| format!("{step} {}", show(*value))).collect::<Vec<_>>().join(", "),
+        );
+        for (sample, value) in samples.iter_mut().zip(row) {
+            if let Some(value) = value {
+                sample.push(value);
+            }
+        }
+    }
+    let percentile = |values: &mut Vec<f64>, p: f64| {
+        values.sort_by(f64::total_cmp);
+        values[((values.len() - 1) as f64 * p).round() as usize]
+    };
+    eprintln!(
+        "live: {} L1 blocks with attributes after the catch-up; seconds p10 / p50 / p90 / max:",
+        samples[0].len()
+    );
+    for (step, values) in steps.iter().zip(&mut samples) {
+        if values.is_empty() {
+            eprintln!("live:   {step}: none");
+            continue;
+        }
+        eprintln!(
+            "live:   {step} (n={}): {:.2} / {:.2} / {:.2} / {:.2}",
+            values.len(),
+            percentile(values, 0.1),
+            percentile(values, 0.5),
+            percentile(values, 0.9),
+            percentile(values, 1.0)
+        );
+    }
+    assert!(!samples[0].is_empty(), "no L1 block with attributes after the catch-up");
 }

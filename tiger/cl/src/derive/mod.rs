@@ -46,6 +46,16 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
+/// Wall-clock marks for the live tip test: (event, L1 block number, time).
+#[cfg(test)]
+pub(crate) static TRACE: std::sync::Mutex<Vec<(&str, u64, std::time::SystemTime)>> = std::sync::Mutex::new(Vec::new());
+
+/// Records `event` for L1 block `number` in [`TRACE`].
+#[cfg(test)]
+pub(crate) fn trace(event: &'static str, number: u64) {
+    TRACE.lock().expect("trace").push((event, number, std::time::SystemTime::now()));
+}
+
 /// The L1 settings derivation needs besides the endpoints, as base-consensus's `L1Config`.
 #[derive(Debug, Clone)]
 pub struct L1Config {

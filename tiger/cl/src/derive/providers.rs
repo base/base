@@ -289,6 +289,8 @@ impl BlobProvider for BeaconBlobProvider {
             return Ok(Vec::new());
         }
         let slot = Self::slot(self.genesis_time, self.seconds_per_slot, block_ref.timestamp)?;
+        #[cfg(test)]
+        super::trace("blobs.request", block_ref.number);
         if let Some(block) = self.prefetch.as_ref().and_then(|prefetch| prefetch.by_hash(&block_ref.hash)) {
             let blobs: Option<Vec<Box<Blob>>> =
                 blob_hashes.iter().map(|hash| block.blobs.get(hash).cloned()).collect();
@@ -305,12 +307,16 @@ impl BlobProvider for BeaconBlobProvider {
             let blobs = blobs.filter(|_| block.finalized || canonical());
             self.stats.count_prefetch(blobs.is_some());
             if let Some(blobs) = blobs {
+                #[cfg(test)]
+                super::trace("blobs.prefetched", block_ref.number);
                 return Ok(blobs);
             }
         }
         let started = Instant::now();
         let blobs = self.l1.beacon().blobs(slot, blob_hashes);
         self.stats.beacon.add(started);
+        #[cfg(test)]
+        super::trace("blobs.beacon", block_ref.number);
         // A 404 means the slot was missed or orphaned: its blobs never come, so the pipeline
         // resets instead of retrying.
         blobs.map_err(|error| match error {

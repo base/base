@@ -229,6 +229,8 @@ fn work(l1: &L1Client, shared: &Shared, schedule: BlobSchedule) {
                     .take(BATCH as usize)
                     .collect();
                 if !numbers.is_empty() {
+                    #[cfg(test)]
+                    numbers.iter().for_each(|number| crate::derive::trace("prefetch.claim", *number));
                     state.claimed.extend(&numbers);
                     break (numbers, state.finalized, false);
                 }
@@ -310,7 +312,13 @@ fn fetch(
         }
         let info = block.info();
         assert_eq!(info.number, *number);
+        #[cfg(test)]
+        crate::derive::trace("prefetch.read", info.number);
         let blobs = inbox_blobs(l1, &info, &block.transactions, schedule);
+        #[cfg(test)]
+        if !blobs.is_empty() {
+            crate::derive::trace("prefetch.blobs", info.number);
+        }
         blocks.push(Prefetched { info, finalized: *number <= finalized, header: block.header, transactions: Some(block.transactions), receipts, blobs });
     }
     Ok(blocks)
