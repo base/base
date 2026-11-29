@@ -114,6 +114,20 @@ impl Prefetcher {
         Self { shared }
     }
 
+    /// A prefetcher holding `blocks`, with no fetch threads.
+    #[cfg(test)]
+    pub(crate) fn holding(blocks: Vec<Prefetched>) -> Self {
+        let shared = Arc::new(Shared::default());
+        {
+            let mut state = shared.state.lock().expect("prefetch state");
+            for block in blocks {
+                state.by_hash.insert(block.info.hash, block.info.number);
+                state.blocks.insert(block.info.number, Arc::new(block));
+            }
+        }
+        Self { shared }
+    }
+
     /// Tells the prefetcher which block the pipeline reads next.
     pub fn advance(&self, next: u64) {
         let mut state = self.shared.state.lock().expect("prefetch state");
@@ -327,7 +341,7 @@ fn inbox_blobs(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
@@ -339,7 +353,7 @@ mod tests {
     use serde_json::json;
 
     /// The header at `number` of a chain of empty blocks.
-    fn header(number: u64) -> Header {
+    pub(crate) fn header(number: u64) -> Header {
         let mut chain = Header { timestamp: 1_000, ..Default::default() };
         for n in 1..=number {
             chain = Header { parent_hash: chain.hash_slow(), number: n, timestamp: 1_000 + n * 12, ..Default::default() };
@@ -362,7 +376,7 @@ mod tests {
     }
 
     /// An L1 node whose finalized block is 5, answering blocks by number and empty receipts.
-    fn serve_l1() -> String {
+    pub(crate) fn serve_l1() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         thread::spawn(move || {

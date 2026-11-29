@@ -292,6 +292,17 @@ impl BlobProvider for BeaconBlobProvider {
         if let Some(block) = self.prefetch.as_ref().and_then(|prefetch| prefetch.by_hash(&block_ref.hash)) {
             let blobs: Option<Vec<Box<Blob>>> =
                 blob_hashes.iter().map(|hash| block.blobs.get(hash).cloned()).collect();
+            // The beacon serves a slot's canonical blobs only, so blobs read ahead for a block
+            // past finalized are served only while that block is still canonical. A block reorged
+            // out goes to the beacon, which answers for the slot's new block, as base-consensus
+            // would.
+            let canonical = || {
+                let started = Instant::now();
+                let info = self.l1.block_info(BlockTag::Number(block_ref.number));
+                self.stats.l1_rpc.add(started);
+                matches!(info, Ok(Some(info)) if info.hash == block_ref.hash)
+            };
+            let blobs = blobs.filter(|_| block.finalized || canonical());
             self.stats.count_prefetch(blobs.is_some());
             if let Some(blobs) = blobs {
                 return Ok(blobs);
@@ -514,7 +525,11 @@ impl L2ChainProvider for EngineL2Provider {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::block_on, *};
+    use crate::l1::{
+        Prefetched,
+        prefetch_tests::{header, serve_l1},
+    };
 
     #[test]
     fn lru_evicts_the_least_recently_used() {
@@ -541,6 +556,33 @@ mod tests {
         assert!(matches!(by_number, PipelineErrorKind::Temporary(_)));
         let l2: PipelineErrorKind = L2ProviderError::BlockNotFound(7).into();
         assert!(matches!(l2, PipelineErrorKind::Reset(_)));
+    }
+
+    /// Blobs read ahead for a block past finalized are served while the block is canonical; once
+    /// it is reorged out they come from the beacon, as base-consensus reads them (here the beacon
+    /// is unreachable, so that read fails).
+    #[test]
+    fn prefetched_blobs_of_a_reorged_out_block_come_from_the_beacon() {
+        let blob_hash = B256::repeat_byte(7);
+        let prefetched = |header: Header| Prefetched {
+            info: BlockInfo::new(header.hash_slow(), header.number, header.parent_hash, header.timestamp),
+            finalized: false,
+            header,
+            transactions: None,
+            receipts: Vec::new(),
+            blobs: HashMap::from([(blob_hash, Box::new(Blob::repeat_byte(1)))]),
+        };
+        let canonical = prefetched(header(6));
+        let orphan = prefetched(Header { extra_data: vec![1].into(), ..header(7) });
+        let (canonical_info, orphan_info) = (canonical.info, orphan.info);
+        let prefetch = Arc::new(Prefetcher::holding(vec![canonical, orphan]));
+        let l1 = L1Client::new(&serve_l1(), "http://127.0.0.1:1").unwrap();
+        let mut blobs = BeaconBlobProvider::new(l1, Some(prefetch), 0, 12, Arc::default());
+
+        let served = block_on(blobs.get_and_validate_blobs(&canonical_info, &[blob_hash])).unwrap();
+        assert_eq!(served, vec![Box::new(Blob::repeat_byte(1))]);
+        let refetched = block_on(blobs.get_and_validate_blobs(&orphan_info, &[blob_hash]));
+        assert!(matches!(refetched, Err(BlobProviderError::Backend(_))), "the orphan's blobs did not come from the beacon");
     }
 
     #[test]

@@ -7,6 +7,8 @@ pub use beacon::{Beacon, BeaconError, blob_versioned_hash};
 mod prefetch;
 pub(crate) use prefetch::BlobSchedule;
 pub use prefetch::{Prefetched, Prefetcher};
+#[cfg(test)]
+pub(crate) use prefetch::tests as prefetch_tests;
 
 use std::time::Duration;
 
