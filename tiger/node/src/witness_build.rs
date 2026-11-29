@@ -455,12 +455,11 @@ pub fn build_witness_with(
         .iter()
         .map(|address| (Nibbles::unpack(keccak256(address)), account_proofs[address].as_slice()))
         .collect();
-    let upserts: Vec<Nibbles> = account_proofs
-        .keys()
-        .filter(|address| !deleted_accounts.contains(address))
-        .map(|address| Nibbles::unpack(keccak256(address)))
+    let all: Vec<(Nibbles, &[Bytes])> = account_proofs
+        .iter()
+        .map(|(address, proof)| (Nibbles::unpack(keccak256(address)), proof.as_slice()))
         .collect();
-    for path in collapse_siblings(&targets, &upserts) {
+    for path in collapse_siblings(&targets, &all) {
         nodes.extend(through(&state.proof_hashed(path_key(&path), &[])?.proof, &path));
     }
     // Storage trie siblings of zeroed slots, per account.
@@ -469,12 +468,11 @@ pub fn build_witness_with(
             .iter()
             .map(|slot| (Nibbles::unpack(keccak256(B256::from(*slot))), storage_proofs[&(*address, *slot)].as_slice()))
             .collect();
-        let upserts: Vec<Nibbles> = keys[address]
+        let all: Vec<(Nibbles, &[Bytes])> = keys[address]
             .iter()
-            .filter(|slot| !slots.contains(slot))
-            .map(|slot| Nibbles::unpack(keccak256(B256::from(*slot))))
+            .map(|slot| (Nibbles::unpack(keccak256(B256::from(*slot))), storage_proofs[&(*address, *slot)].as_slice()))
             .collect();
-        let siblings = collapse_siblings(&targets, &upserts);
+        let siblings = collapse_siblings(&targets, &all);
         if siblings.is_empty() {
             continue;
         }
@@ -572,9 +570,6 @@ fn through<'p>(proof: &'p [Bytes], path: &Nibbles) -> &'p [Bytes] {
     proof
 }
 
-/// Path length of base-reth's sparse-trie subtrie roots (its `UPPER_TRIE_MAX_DEPTH`).
-const UPPER_TRIE_DEPTH: usize = 2;
-
 /// The paths of the extension children that updating `targets` reveals. Each target is a hashed
 /// key's path with its parent-state proof (root first); a proof that ends at an extension the
 /// path leaves is an absent key, and base-reth's sparse trie reveals the extension's child for
@@ -605,13 +600,18 @@ fn split_extensions(targets: &[(Nibbles, &[Bytes])]) -> Vec<Nibbles> {
     out
 }
 
-/// The paths of the children that deleting `targets` may collapse a branch into. Each target is
-/// a hashed key's path with its parent-state proof (root first); `upserts` are the trie's other
-/// updated keys (set to a value). A target removes the leaf its path ends at (see below for an
-/// absent key's). For every branch that loses children so, if at most one child is left, every
-/// other child's path is returned: the post-state root merges the branch into that child, so the
-/// witness needs the child's node.
-fn collapse_siblings(targets: &[(Nibbles, &[Bytes])], upserts: &[Nibbles]) -> Vec<Nibbles> {
+/// The paths of the children that deleting `targets` may collapse a branch into, as base-reth's
+/// legacy witness reveals them when it applies a trie's removals (keys whose value ends zero,
+/// absent keys too) before its upserts. Each target is a hashed key's path with its parent-state
+/// proof (root first); `all` is every key of the trie with its proof, the nodes base-reth's
+/// sparse trie starts from.
+///
+/// A present target removes the leaf its path ends at: for every branch that loses children so,
+/// if at most one child is left, every other child's path is returned, since the post-state root
+/// merges the branch into that child. Beyond that, base-reth's sparse trie roots subtries at the
+/// nodes two nibbles deep and, before it applies a group of removals to one, reveals the parent
+/// branch's other child when the group could empty it (see [`subtrie_siblings`]).
+fn collapse_siblings(targets: &[(Nibbles, &[Bytes])], all: &[(Nibbles, &[Bytes])]) -> Vec<Nibbles> {
     // Branch path -> (children present, children whose leaf a target removes).
     let mut branches: BTreeMap<Vec<u8>, (u16, u16)> = BTreeMap::new();
     for (target, proof) in targets {
@@ -622,15 +622,8 @@ fn collapse_siblings(targets: &[(Nibbles, &[Bytes])], upserts: &[Nibbles]) -> Ve
             let Ok(node) = TrieNode::decode(&mut &rlp[..]) else { break };
             match node {
                 TrieNode::Leaf(leaf) => {
-                    // An absent key removes nothing, except that base-reth's sparse trie, whose
-                    // nodes at paths of two nibbles root its subtries, reveals the sibling when
-                    // the leaf it ends at roots a subtrie that only removals reach (they could
-                    // empty it).
-                    let present = target.slice(depth..) == leaf.key;
-                    let subtrie_root = depth == UPPER_TRIE_DEPTH;
-                    let only_removals = || !upserts.iter().any(|key| key.starts_with(&target.slice(..UPPER_TRIE_DEPTH)));
                     if let Some((at, mask)) = last.take()
-                        && (present || (subtrie_root && only_removals()))
+                        && target.slice(depth..) == leaf.key
                     {
                         let entry = branches.entry(target.slice(..at).to_vec()).or_insert((mask, 0));
                         entry.1 |= 1 << target.get_unchecked(at);
@@ -655,7 +648,7 @@ fn collapse_siblings(targets: &[(Nibbles, &[Bytes])], upserts: &[Nibbles]) -> Ve
             }
         }
     }
-    let mut out = Vec::new();
+    let mut out = subtrie_siblings(targets, all);
     for (path, (present, deleted)) in branches {
         let left = present & !deleted;
         if left.count_ones() > 1 {
@@ -668,6 +661,101 @@ fn collapse_siblings(targets: &[(Nibbles, &[Bytes])], upserts: &[Nibbles]) -> Ve
                 out.push(Nibbles::from_nibbles(child));
             }
         }
+    }
+    out
+}
+
+/// Path length of base-reth's sparse-trie subtrie roots (its `UPPER_TRIE_MAX_DEPTH`).
+const UPPER_TRIE_DEPTH: usize = 2;
+
+/// Where a path goes under a root branch and a branch one nibble deep: its two nibbles, the
+/// depth-one branch's mask, and the node two nibbles deep, `None` for an empty slot, else whether
+/// it is a leaf the path ends at with its encoding (empty for a child embedded in the branch).
+type SubtriePath = (u8, u8, u16, Option<(bool, Bytes)>);
+
+fn subtrie_path(path: &Nibbles, proof: &[Bytes]) -> Option<SubtriePath> {
+    if path.len() < UPPER_TRIE_DEPTH {
+        return None;
+    }
+    let Ok(TrieNode::Branch(_)) = TrieNode::decode(&mut &proof.first()?[..]) else { return None };
+    let Ok(TrieNode::Branch(branch)) = TrieNode::decode(&mut &proof.get(1)?[..]) else { return None };
+    let (first, second) = (path.get_unchecked(0), path.get_unchecked(1));
+    let mask = branch.state_mask.get();
+    if mask & (1 << second) == 0 {
+        return Some((first, second, mask, None));
+    }
+    let Some(rlp) = proof.get(2) else { return Some((first, second, mask, Some((true, Bytes::new())))) };
+    let leaf = matches!(TrieNode::decode(&mut &rlp[..]), Ok(TrieNode::Leaf(leaf)) if path.slice(UPPER_TRIE_DEPTH..) == leaf.key);
+    Some((first, second, mask, Some((leaf, rlp.clone()))))
+}
+
+/// The siblings base-reth's sparse trie reveals for removals at its subtries (the nodes at
+/// [`UPPER_TRIE_DEPTH`] under a root branch and a branch one nibble deep), replaying its
+/// `update_leaves` over the targets in key order. The removals reaching one subtrie form a group.
+/// Before applying a group, base-reth requests the parent branch's other child when the group has
+/// at least as many removals as the subtrie has revealed leaves, the parent has exactly two
+/// children and the other is blinded (`check_subtrie_collapse_needs_proof`), and retries the
+/// group once the proof arrives. Applying a group that removes the subtrie's root leaf removes
+/// the parent's child, so a later group can see two children where the parent state had three.
+fn subtrie_siblings(targets: &[(Nibbles, &[Bytes])], all: &[(Nibbles, &[Bytes])]) -> Vec<Nibbles> {
+    // Per subtrie: the revealed leaves (their encodings). Per depth-one branch: its mask.
+    let mut leaves: BTreeMap<(u8, u8), BTreeSet<Bytes>> = BTreeMap::new();
+    let mut masks: BTreeMap<u8, u16> = BTreeMap::new();
+    for (path, proof) in all {
+        let Some((first, second, mask, node)) = subtrie_path(path, proof) else { continue };
+        masks.insert(first, mask);
+        if node.is_none() {
+            continue;
+        }
+        let set = leaves.entry((first, second)).or_default();
+        match proof.last().map(|rlp| (TrieNode::decode(&mut &rlp[..]), rlp)) {
+            Some((Ok(TrieNode::Leaf(_)), rlp)) if proof.len() > UPPER_TRIE_DEPTH => {
+                set.insert(rlp.clone());
+            }
+            _ if proof.len() == UPPER_TRIE_DEPTH => {
+                set.insert(Bytes::new());
+            }
+            _ => {}
+        }
+    }
+    // Removal groups in key order: (subtrie, removals, whether one removes the root leaf).
+    let mut sorted: Vec<&(Nibbles, &[Bytes])> = targets.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut pending: Vec<((u8, u8), usize, bool)> = Vec::new();
+    for (path, proof) in sorted {
+        let Some((first, second, _, Some((root_leaf, _)))) = subtrie_path(path, proof) else { continue };
+        match pending.last_mut() {
+            Some((subtrie, count, removes)) if *subtrie == (first, second) => {
+                *count += 1;
+                *removes |= root_leaf;
+            }
+            _ => pending.push(((first, second), 1, root_leaf)),
+        }
+    }
+    let mut out = Vec::new();
+    // A retried group finds its sibling revealed, so two rounds settle every group.
+    for _ in 0..2 {
+        let mut deferred = Vec::new();
+        for ((first, second), count, removes_root) in pending {
+            let mask = masks.get_mut(&first).expect("every target is among `all`");
+            if *mask & (1 << second) == 0 {
+                continue;
+            }
+            let held = leaves.get(&(first, second)).map_or(0, BTreeSet::len);
+            if count >= held && mask.count_ones() == 2 {
+                let sibling = (0..16u8).find(|nibble| *nibble != second && *mask & (1 << nibble) != 0).expect("two children");
+                if !leaves.contains_key(&(first, sibling)) {
+                    leaves.insert((first, sibling), BTreeSet::new());
+                    out.push(Nibbles::from_nibbles([first, sibling]));
+                    deferred.push(((first, second), count, removes_root));
+                    continue;
+                }
+            }
+            if removes_root {
+                *mask &= !(1 << second);
+            }
+        }
+        pending = deferred;
     }
     out
 }
@@ -846,6 +934,52 @@ mod tests {
         };
         assert!(!witness.codes.contains(&DESIGNATOR.parse::<Bytes>().unwrap()), "no designator for a failed deposit");
         verify(&node, &block, witness, &transactions).expect("the failed deposit's witness verifies");
+    }
+
+    /// base-reth applies a storage trie's removals in key order over subtries rooted two nibbles
+    /// deep. Clearing slot 197 (bac…) empties subtrie `ba`, which leaves branch `b` with children
+    /// `bb` and `bd`; the absent read of slot 5628 (bd1…) then reaches subtrie `bd`, whose leaves
+    /// are all blinded, so base-reth reveals `bb`'s leaf (slot 14) although no branch collapses.
+    /// In a branch of four leaves, absent reads diverging at three of them (slots 50, 522 and 584
+    /// at leaves 11…, 1d… and 1e…) remove nothing, so the fourth (slot 72, 15…) stays out.
+    #[test]
+    fn built_witness_replays_base_reths_subtrie_removals_in_key_order() {
+        let contract: Address = "0x00000000000000000000000000000000000000c2".parse().unwrap();
+        let slot = |n: u64| format!("0x{n:064x}");
+        let leaf = |node: &Node, block: &StoredBlock, n: u64| {
+            let chain = node.chain.read().unwrap();
+            let parent = chain.block(&block.header.parent_hash).unwrap();
+            let proof = chain.state_after(&parent).unwrap().proof(contract, &[U256::from(n)]).unwrap();
+            proof.storage[0].proof.last().unwrap().clone()
+        };
+        let run = |code: &str, slots: &[u64]| {
+            let storage: serde_json::Map<String, serde_json::Value> = slots.iter().map(|n| (slot(*n), json!("0x01"))).collect();
+            let node = node_with(
+                0,
+                json!({ "extraData": "0x0100000032000000060000000000000000", "alloc": {
+                    contract.to_string(): { "balance": "0x0", "code": code, "storage": storage }
+                } }),
+            );
+            let transactions = [call(contract, 1)];
+            let (block, reads) = block_with_reads(&node, &transactions);
+            let witness = {
+                let chain = node.chain.read().unwrap();
+                build_witness(&chain, &block, &reads).unwrap()
+            };
+            (node, block, witness, transactions)
+        };
+
+        // SSTORE(197, 0), SLOAD(5628), POP, STOP.
+        let (node, block, witness, transactions) = run("0x60006100c5556115fc545000", &[5, 14, 197, 305, 400]);
+        assert!(witness.state.contains(&leaf(&node, &block, 14)), "bb's leaf");
+        assert!(!witness.state.contains(&leaf(&node, &block, 305)), "bd's leaves stay blinded");
+        verify(&node, &block, witness, &transactions).expect("the witness verifies");
+
+        // SLOAD(50), SLOAD(522), SLOAD(584), each popped, STOP.
+        let (node, block, witness, transactions) = run("0x603254506102 0a54506102485450 00".replace(' ', "").as_str(), &[5, 43, 72, 433, 513]);
+        assert!(witness.state.contains(&leaf(&node, &block, 43)), "11's leaf, where slot 50 ends");
+        assert!(!witness.state.contains(&leaf(&node, &block, 72)), "15's leaf");
+        verify(&node, &block, witness, &transactions).expect("the witness verifies");
     }
 
     /// A contract the block creates: its code and the slots its constructor writes (which load
