@@ -337,6 +337,15 @@ impl MainnetFetcher {
                 serde_json::to_vec(&witness.keys)?,
             )?;
         }
+        // base-reth's witness has no headers when its header range would start below the
+        // oldest block the node holds (a devnet's first blocks); the ancestors then come from the
+        // block endpoint, down to that oldest block.
+        let parent_held = witness.headers.iter().any(|raw| {
+            Header::decode(&mut raw.as_ref()).is_ok_and(|h| h.number + 1 == header.number)
+        });
+        if !parent_held {
+            witness.headers.extend(self.fetch_ancestors(header.number, true)?);
+        }
         let ancestors = Self::order_ancestors(witness.headers, header.number)?;
         if header.timestamp >= ChainConfig::mainnet().isthmus_timestamp {
             let parent = Header::decode(&mut ancestors[0].as_ref())?;
@@ -373,6 +382,40 @@ impl MainnetFetcher {
         Ok(request)
     }
 
+    /// The up to [`Self::MAX_ANCESTORS`] headers before block `number`, newest first, fetched
+    /// from the block endpoint in one batch. With `held_only`, the run stops at the oldest block
+    /// the endpoint holds, found by bisection (`earliest` is block 0, which a chain with a later
+    /// genesis does not have).
+    fn fetch_ancestors(&self, number: u64, held_only: bool) -> eyre::Result<Vec<Bytes>> {
+        let mut oldest = number.saturating_sub(Self::MAX_ANCESTORS as u64);
+        if held_only {
+            let url = &self.blocks.urls[0];
+            let held = |n: u64| {
+                let body = json!({"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber",
+                    "params": [format!("{n:#x}"), false]});
+                self.blocks.call_once(url, &body).is_ok()
+            };
+            // The parent is held (the block was fetched from it); find the lowest held block.
+            let mut high = number - 1;
+            while oldest < high {
+                let mid = oldest + (high - oldest) / 2;
+                if held(mid) { high = mid } else { oldest = mid + 1 }
+            }
+        }
+        let calls: Vec<(&str, serde_json::Value)> = (oldest..number)
+            .rev()
+            .map(|n| ("eth_getBlockByNumber", json!([format!("{n:#x}"), false])))
+            .collect();
+        self.blocks
+            .batch(&calls)?
+            .into_iter()
+            .map(|block| {
+                let block: BaseBlockResponse = serde_json::from_value(block)?;
+                Ok(Bytes::from(alloy_rlp::encode(&block.header.inner.inner)))
+            })
+            .collect()
+    }
+
     /// Finishes [`Self::download`] for a synthetic pre-state: the witness comes from
     /// [`PrestateWitness`], the ancestors are the [`Self::MAX_ANCESTORS`] headers before the
     /// block (fetched in one batch), and the request is in build mode with the canonical header
@@ -385,20 +428,7 @@ impl MainnetFetcher {
     ) -> eyre::Result<Request> {
         let number = header.number;
         let (_, witness) = PrestateWitness { trace: self.witness.clone() }.build(number)?;
-        let oldest = number.saturating_sub(Self::MAX_ANCESTORS as u64);
-        let calls: Vec<(&str, serde_json::Value)> = (oldest..number)
-            .rev()
-            .map(|n| ("eth_getBlockByNumber", json!([format!("{n:#x}"), false])))
-            .collect();
-        let ancestors = self
-            .blocks
-            .batch(&calls)?
-            .into_iter()
-            .map(|block| {
-                let block: BaseBlockResponse = serde_json::from_value(block)?;
-                Ok(Bytes::from(alloy_rlp::encode(&block.header.inner.inner)))
-            })
-            .collect::<eyre::Result<Vec<_>>>()?;
+        let ancestors = self.fetch_ancestors(number, false)?;
         ensure!(
             ancestors.first().is_some_and(|parent| keccak256(parent) == header.parent_hash),
             "fetched parent does not hash to the block's parent hash"

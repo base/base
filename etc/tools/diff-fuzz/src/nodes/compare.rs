@@ -160,6 +160,11 @@ impl RpcCompare {
                     if method.starts_with("base_meter") {
                         Self::drop_timings(&mut result);
                     }
+                    // Each node's own identity (ids, enode, ports, client name): compared by
+                    // shape only.
+                    if method == "admin_nodeInfo" {
+                        Self::kinds_only(&mut result);
+                    }
                     // base-reth lists a witness's trie nodes, codes and keys in HashMap order;
                     // `headers` keep their order.
                     if method.starts_with("debug_executionWitness") {
@@ -184,6 +189,18 @@ impl RpcCompare {
     /// Whether `text` is `0x` followed by hex digits.
     pub fn is_hex(text: &str) -> bool {
         text.strip_prefix("0x").is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+
+    /// Replaces every scalar with its JSON kind, keeping object keys and array lengths.
+    fn kinds_only(value: &mut Value) {
+        match value {
+            Value::Object(object) => object.values_mut().for_each(Self::kinds_only),
+            Value::Array(items) => items.iter_mut().for_each(Self::kinds_only),
+            Value::String(_) => *value = json!("<string>"),
+            Value::Number(_) => *value = json!("<number>"),
+            Value::Bool(_) => *value = json!("<bool>"),
+            Value::Null => {}
+        }
     }
 
     fn drop_timings(value: &mut Value) {
@@ -404,7 +421,9 @@ mod tests {
     fn shapes_drop_indices() {
         assert_eq!(RpcCompare::shape("result.logs[12].topics[0]"), "result.logs[].topics[]");
         assert_eq!(
-            RpcCompare::shape("result[3].result.0x00000000000000000000000000000000000000aa.balance"),
+            RpcCompare::shape(
+                "result[3].result.0x00000000000000000000000000000000000000aa.balance"
+            ),
             "result[].result.<key>.balance"
         );
     }

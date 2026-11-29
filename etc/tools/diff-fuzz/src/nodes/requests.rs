@@ -2,7 +2,7 @@
 
 use alloy_consensus::Transaction;
 use alloy_eips::Typed2718;
-use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
+use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
 use base_common_consensus::BaseTxEnvelope;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -159,7 +159,7 @@ pub const FAMILIES: [(&str, u64); 16] = [
     ("witness", 3),
     ("proofs", 1),
     ("base", 3),
-    ("misc", 2),
+    ("misc", 4),
     ("malformed", 9),
 ];
 
@@ -196,6 +196,13 @@ impl<'a> RpcGen<'a> {
     pub fn family(&mut self, family: &str) -> RpcCase {
         match family {
             "state" => self.state_read(),
+            "call" if self.rng.chance(12) => {
+                let mut params = self.call_many_params();
+                if self.rng.chance(25) {
+                    params.push(self.valid_state_overrides());
+                }
+                RpcCase::new(family, "eth_callMany", Value::Array(params))
+            }
             "call" => {
                 let (call, block, valid) = self.call_and_block();
                 let mut params = vec![call, block];
@@ -254,8 +261,29 @@ impl<'a> RpcGen<'a> {
                     "eth_syncing",
                     "eth_blockNumber",
                     "eth_config",
+                    "net_listening",
+                    "net_peerCount",
+                    "web3_sha3",
+                    "txpool_status",
+                    "txpool_content",
+                    "txpool_inspect",
+                    "txpool_contentFrom",
+                    "admin_peers",
+                    "admin_nodeInfo",
+                    "admin_addPeer",
+                    "admin_removePeer",
+                    "admin_addTrustedPeer",
+                    "admin_removeTrustedPeer",
                 ]);
-                RpcCase::new(family, method, json!([]))
+                let params = match method {
+                    "web3_sha3" => json!([self.data()]),
+                    "txpool_contentFrom" => json!([self.address()]),
+                    // Unreachable or malformed enodes: the answer is the parse and the bookkeeping,
+                    // no connection.
+                    m if m.starts_with("admin_") && m.ends_with("Peer") => json!([self.enode()]),
+                    _ => json!([]),
+                };
+                RpcCase::new(family, method, params)
             }
             "malformed" => self.malformed(),
             other => panic!("unknown family {other}"),
@@ -744,8 +772,7 @@ impl<'a> RpcGen<'a> {
             let decoded = ChainIndex::decode(tx)?;
             let to = decoded.to()?;
             let account = self.state.account(&to)?;
-            (account.code_hash != alloy_primitives::KECCAK256_EMPTY)
-                .then(|| (to, decoded.input().clone()))
+            (account.code_hash != KECCAK256_EMPTY).then(|| (to, decoded.input().clone()))
         });
         match target {
             Some((to, input)) => {
@@ -887,6 +914,67 @@ impl<'a> RpcGen<'a> {
         Some(RpcCase::new("simulate", "eth_simulateV1", json!([payload, parent])))
     }
 
+    /// `[bundles, stateContext]` for `eth_callMany` and `debug_traceCallMany`: one to three
+    /// bundles of calls, mostly a chain block's own transactions replayed on its parent at a
+    /// transaction index (-1, 0 or a few), sometimes random calls, and some bundles with block
+    /// overrides.
+    fn call_many_params(&mut self) -> Vec<Value> {
+        let index = self.index;
+        let replay = index.blocks.len() > 1 && self.rng.chance(Self::VALID_SHARE);
+        let (calls, number) = if replay {
+            let block = &index.blocks[self.rng.range(1, index.blocks.len() as u64 - 1) as usize];
+            let calls: Vec<Value> = block
+                .txs
+                .iter()
+                .filter(|&&i| index.txs[i].tx_type != 0x7e)
+                .filter_map(|&i| self.tx_call(&index.txs[i], true))
+                .collect();
+            (calls, Some(block.number - 1))
+        } else {
+            ((0..self.rng.range(1, 4)).map(|_| self.call_and_block().0).collect(), None)
+        };
+        let mut bundles = Vec::new();
+        let mut rest = calls.as_slice();
+        while !rest.is_empty() && bundles.len() < 3 {
+            let take = if bundles.len() == 2 {
+                rest.len()
+            } else {
+                self.rng.range(1, rest.len() as u64) as usize
+            };
+            let mut bundle = json!({ "transactions": rest[..take].to_vec() });
+            if self.rng.chance(20) {
+                bundle["blockOverride"] = self.valid_block_overrides();
+            }
+            bundles.push(bundle);
+            rest = &rest[take..];
+        }
+        if bundles.is_empty() {
+            bundles.push(json!({ "transactions": [] }));
+        }
+        let block = number.map_or_else(|| self.block_number_or_tag(), |n| json!(Self::q(n)));
+        let mut context = json!({ "blockNumber": block });
+        if self.rng.chance(60) {
+            context["transactionIndex"] = match self.rng.below(4) {
+                0 => json!(-1),
+                1 => json!(0),
+                _ => json!(self.rng.below(6)),
+            };
+        }
+        vec![Value::Array(bundles), context]
+    }
+
+    /// An enode URL for the `admin_*Peer` methods: well-formed with a random key and an
+    /// unreachable port, or malformed.
+    fn enode(&mut self) -> String {
+        let key = alloy_primitives::hex::encode([self.rng.b256().0, self.rng.b256().0].concat());
+        match self.rng.below(5) {
+            0 => format!("enode://{}@127.0.0.1:1", &key[..100]),
+            1 => "enode://not-a-key@127.0.0.1:30303".to_owned(),
+            2 => String::new(),
+            _ => format!("enode://{key}@127.0.0.1:1"),
+        }
+    }
+
     /// A block number after genesis, or a tag other than `earliest`.
     fn chain_block_or_tag(&mut self) -> Value {
         if self.head() == self.genesis() {
@@ -1000,7 +1088,7 @@ impl<'a> RpcGen<'a> {
     fn state_read(&mut self) -> RpcCase {
         let address = self.address();
         let block = self.block_param();
-        match self.rng.below(6) {
+        match self.rng.below(11) {
             0 => RpcCase::new("state", "eth_getBalance", json!([address, block])),
             1 => RpcCase::new("state", "eth_getCode", json!([address, block])),
             2 => RpcCase::new("state", "eth_getTransactionCount", json!([address, block])),
@@ -1013,9 +1101,46 @@ impl<'a> RpcGen<'a> {
                 };
                 RpcCase::new("state", "eth_getStorageAt", json!([address, slot, block]))
             }
-            _ => {
+            5 => {
                 let keys: Vec<B256> = (0..self.rng.below(4)).map(|_| self.slot(&address)).collect();
                 RpcCase::new("state", "eth_getProof", json!([address, keys, block]))
+            }
+            6 => RpcCase::new("state", "eth_getAccount", json!([address, block])),
+            7 => RpcCase::new("state", "eth_getAccountInfo", json!([address, block])),
+            8 => {
+                let keys: Vec<B256> =
+                    (0..self.rng.range(1, 4)).map(|_| self.slot(&address)).collect();
+                RpcCase::new(
+                    "state",
+                    "eth_getStorageValues",
+                    json!([{ address.to_string(): keys }, block]),
+                )
+            }
+            9 => {
+                // A known code, the empty code, or an unknown hash.
+                let codes = &self.state.codes;
+                let hash = match self.rng.below(5) {
+                    0 => KECCAK256_EMPTY,
+                    1 => self.rng.b256(),
+                    _ if !codes.is_empty() => {
+                        *codes.keys().nth(self.rng.index(codes.len())).expect("in range")
+                    }
+                    _ => self.rng.b256(),
+                };
+                let mut params = vec![json!(hash)];
+                if self.rng.chance(50) {
+                    params.push(block);
+                }
+                RpcCase::new("state", "debug_codeByHash", Value::Array(params))
+            }
+            _ => {
+                let start = if self.rng.chance(60) { B256::ZERO } else { self.slot(&address) };
+                let max = *self.rng.pick(&[1u64, 2, 10, 1024]);
+                RpcCase::new(
+                    "state",
+                    "debug_storageRangeAt",
+                    json!([self.block_hash(), self.rng.below(4), address, start, max]),
+                )
             }
         }
     }
@@ -1135,7 +1260,7 @@ impl<'a> RpcGen<'a> {
 
     fn block_lookup(&mut self) -> RpcCase {
         let full = self.rng.chance(50);
-        match self.rng.below(12) {
+        match self.rng.below(18) {
             0 | 1 => RpcCase::new(
                 "blocks",
                 "eth_getBlockByNumber",
@@ -1174,7 +1299,33 @@ impl<'a> RpcGen<'a> {
             10 => {
                 RpcCase::new("blocks", "eth_getUncleCountByBlockHash", json!([self.block_hash()]))
             }
-            _ => RpcCase::new("blocks", "eth_blockNumber", json!([])),
+            11 => RpcCase::new("blocks", "eth_blockNumber", json!([])),
+            12 => {
+                RpcCase::new("blocks", "eth_getHeaderByNumber", json!([self.block_number_or_tag()]))
+            }
+            13 => RpcCase::new("blocks", "eth_getHeaderByHash", json!([self.block_hash()])),
+            14 => RpcCase::new(
+                "blocks",
+                "debug_getRawTransactions",
+                json!([self.block_number_or_tag()]),
+            ),
+            15 => {
+                let end = self.block_number();
+                let start = end.saturating_sub(self.rng.below(5));
+                let mut params = vec![json!(Self::q(start))];
+                if self.rng.chance(70) {
+                    params.push(json!(Self::q(end)));
+                }
+                RpcCase::new("blocks", "debug_getModifiedAccountsByNumber", Value::Array(params))
+            }
+            16 => {
+                let mut params = vec![json!(self.block_hash())];
+                if self.rng.chance(70) {
+                    params.push(json!(self.block_hash()));
+                }
+                RpcCase::new("blocks", "debug_getModifiedAccountsByHash", Value::Array(params))
+            }
+            _ => RpcCase::new("blocks", "debug_chainConfig", json!([])),
         }
     }
 
@@ -1187,7 +1338,27 @@ impl<'a> RpcGen<'a> {
             case.shape = format!("{}:{label}", case.shape);
             case
         };
-        match self.rng.below(10) {
+        match self.rng.below(11) {
+            // An already included transaction (nonce too low or already known) or a damaged
+            // one: rejected at once, so nothing reaches a pool and the call never waits.
+            10 => match self.typed_tx() {
+                Some((tx, label)) => {
+                    let mut raw = tx.raw.to_vec();
+                    if self.rng.chance(20) {
+                        let at = self.rng.index(raw.len().max(1));
+                        raw.truncate(at);
+                    }
+                    labelled(
+                        RpcCase::new(
+                            "txs",
+                            "eth_sendRawTransactionSync",
+                            json!([Bytes::from(raw)]),
+                        ),
+                        &label,
+                    )
+                }
+                None => RpcCase::new("txs", "eth_sendRawTransactionSync", json!([self.data()])),
+            },
             0..=4 => {
                 let method = match self.rng.below(7) {
                     0 | 1 => "eth_getTransactionByHash",
@@ -1302,7 +1473,28 @@ impl<'a> RpcGen<'a> {
     }
 
     fn trace(&mut self) -> RpcCase {
-        match self.rng.below(8) {
+        match self.rng.below(10) {
+            8 => {
+                let mut params = self.call_many_params();
+                params.push(self.tracer_config(true, true));
+                RpcCase::new("trace", "debug_traceCallMany", Value::Array(params))
+            }
+            9 => {
+                let index = self.index;
+                let block = &index.blocks[self.rng.index(index.blocks.len())];
+                let raw = if self.rng.chance(90) {
+                    block.raw.clone()
+                } else {
+                    let mut raw = block.raw.to_vec();
+                    let at = self.rng.index(raw.len().max(1));
+                    if let Some(byte) = raw.get_mut(at) {
+                        *byte ^= 1 << self.rng.below(8);
+                    }
+                    raw.into()
+                };
+                let config = self.block_tracer_config("callTracer");
+                RpcCase::new("trace", "debug_traceBlock", json!([raw, config]))
+            }
             0..3 => {
                 let (hash, label) = self.typed_tx_hash();
                 let config = self.tracer_config(false, true);
@@ -1350,7 +1542,12 @@ impl<'a> RpcGen<'a> {
                 g.block_number_or_tag()
             }
         };
-        let (method, params, label) = match self.rng.below(9) {
+        let (method, params, label) = match self.rng.below(11) {
+            9 => ("trace_blockOpcodeGas", json!([block(self)]), None),
+            10 => {
+                let (hash, label) = self.typed_tx_hash();
+                ("trace_transactionOpcodeGas", json!([hash]), Some(label))
+            }
             0 => ("trace_block", json!([block(self)]), None),
             1 => {
                 let (hash, label) = self.typed_tx_hash();

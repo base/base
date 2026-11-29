@@ -5,6 +5,7 @@ use std::{collections::BTreeSet, fs, io::Write, path::PathBuf, thread, time::Dur
 use alloy_consensus::Header;
 use alloy_eips::Decodable2718;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
+use alloy_rlp::Encodable;
 use base_common_consensus::BaseTxEnvelope;
 use eyre::{WrapErr, bail, ensure, eyre};
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,10 @@ pub struct ChainBlock {
     pub timestamp: u64,
     /// Indices into [`ChainIndex::txs`] of the block's transactions.
     pub txs: Vec<usize>,
+    /// The block's RLP encoding (header, transactions, no ommers, and an empty withdrawals list
+    /// when the header has a withdrawals root), for `debug_traceBlock`.
+    #[serde(skip)]
+    pub raw: Bytes,
 }
 
 /// What the request generator knows about the chain the nodes follow.
@@ -108,7 +113,33 @@ impl ChainIndex {
             hash,
             timestamp: header.timestamp,
             txs: indices,
+            raw: Self::block_rlp(header, txs),
         });
+    }
+
+    /// Encodes a block from its header and EIP-2718 transactions: typed transactions are RLP
+    /// strings and legacy ones their own lists, as in a block body.
+    pub fn block_rlp(header: &Header, txs: &[Bytes]) -> Bytes {
+        let mut transactions = Vec::new();
+        for raw in txs {
+            if raw.first().is_some_and(|b| *b >= 0xc0) {
+                transactions.extend_from_slice(raw);
+            } else {
+                raw.as_ref().encode(&mut transactions);
+            }
+        }
+        let mut payload = Vec::new();
+        header.encode(&mut payload);
+        alloy_rlp::Header { list: true, payload_length: transactions.len() }.encode(&mut payload);
+        payload.extend_from_slice(&transactions);
+        payload.push(alloy_rlp::EMPTY_LIST_CODE);
+        if header.withdrawals_root.is_some() {
+            payload.push(alloy_rlp::EMPTY_LIST_CODE);
+        }
+        let mut out = Vec::new();
+        alloy_rlp::Header { list: true, payload_length: payload.len() }.encode(&mut out);
+        out.extend_from_slice(&payload);
+        out.into()
     }
 
     /// Decodes a transaction of the chain.

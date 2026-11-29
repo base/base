@@ -444,7 +444,7 @@ impl RpcCampaign {
     /// with "method not found" is a known open gap for these (counted in
     /// [`RpcSummary::open_gaps`]) until tiger serves the method; for any other method it is a
     /// finding, "method missing on tiger".
-    pub const OPEN_METHOD_GAPS: [&str; 116] = [
+    pub const OPEN_METHOD_GAPS: [&str; 106] = [
         "admin_addPeer",
         "admin_addTrustedPeer",
         "admin_banPeer",
@@ -490,8 +490,6 @@ impl RpcCampaign {
         "debug_stateRootWithUpdates",
         "debug_storageRangeAt",
         "debug_traceBadBlock",
-        "debug_traceBlock",
-        "debug_traceCallMany",
         "eth_accounts",
         "eth_baseFee",
         "eth_callBundle",
@@ -520,7 +518,6 @@ impl RpcCampaign {
         "eth_sign",
         "eth_signTransaction",
         "eth_signTypedData",
-        "eth_simulateV1",
         "eth_submitHashrate",
         "eth_submitWork",
         "mev_simBundle",
@@ -548,13 +545,6 @@ impl RpcCampaign {
         "reth_getBlockExecutionOutcome",
         "reth_jit",
         "trace_blockOpcodeGas",
-        "trace_call",
-        "trace_callMany",
-        "trace_filter",
-        "trace_get",
-        "trace_rawTransaction",
-        "trace_replayBlockTransactions",
-        "trace_replayTransaction",
         "trace_transactionOpcodeGas",
         "txpool_content",
         "txpool_contentFrom",
@@ -1334,13 +1324,13 @@ impl RpcCampaign {
     /// when every reply names an account that sets both `state` and `stateDiff` in the
     /// request's overrides, else `None`.
     fn names_differ(request: &Value, replies: &[&Value], base: usize) -> Option<bool> {
-        let overrides = request["params"][2].as_object()?;
+        let overrides = Self::state_overrides(request);
         let named = |reply: &Value| -> Option<String> {
             let message = reply["error"]["message"].as_str()?;
             let account = message
                 .strip_prefix("account ")?
                 .strip_suffix(" has both 'state' and 'stateDiff'")?;
-            let invalid = overrides.iter().any(|(address, o)| {
+            let invalid = overrides.iter().flat_map(|m| m.iter()).any(|(address, o)| {
                 address.eq_ignore_ascii_case(account)
                     && o.get("state").is_some()
                     && o.get("stateDiff").is_some()
@@ -1352,30 +1342,22 @@ impl RpcCampaign {
     }
 
     /// [`Self::ACCEPTED_PRECOMPILE_DELEGATION`] with base's index, when the nodes disagree on
-    /// an eth\_call, eth\_estimateGas, eth\_createAccessList or debug\_traceCall whose state overrides give a
+    /// a request whose state overrides (see [`Self::state_overrides`]) give a
     /// precompile address (0x01 to 0x11, or 0x100) code `0xef0100` followed by an address, or
     /// give a Base native precompile address (see [`Self::is_native_precompile`]) code while
-    /// that address is the call's target or the target of a delegation in the overrides.
+    /// that address is a call's target (see [`Self::call_targets`]) or the target of a
+    /// delegation in the overrides.
     pub fn precompile_delegation(
         case: &RpcCase,
         normalized: &[(String, Value)],
     ) -> Option<(&'static str, usize)> {
         let base = normalized.iter().position(|(n, _)| n == "base")?;
-        if normalized.iter().all(|(_, v)| *v == normalized[base].1)
-            || !matches!(
-                case.method.as_str(),
-                "eth_call" | "eth_estimateGas" | "eth_createAccessList" | "debug_traceCall"
-            )
-        {
+        if normalized.iter().all(|(_, v)| *v == normalized[base].1) {
             return None;
         }
         let body: Value = serde_json::from_str(&case.body).ok()?;
-        // debug_traceCall carries its overrides inside the trace options.
-        let overrides = if case.method == "debug_traceCall" {
-            body["params"][2]["stateOverrides"].as_object()?
-        } else {
-            body["params"][2].as_object()?
-        };
+        let overrides = Self::state_overrides(&body);
+        let overrides: Vec<(&String, &Value)> = overrides.iter().flat_map(|m| m.iter()).collect();
         let delegated = overrides.iter().any(|(address, o)| {
             let precompile = address
                 .strip_prefix("0x")
@@ -1390,8 +1372,10 @@ impl RpcCampaign {
             precompile && code.len() == 2 + 46 && code.starts_with("0xef0100")
         });
         let lower = |v: &Value| v.as_str().unwrap_or_default().to_lowercase();
-        let reached: Vec<String> = std::iter::once(lower(&body["params"][0]["to"]))
-            .chain(overrides.values().filter_map(|o| {
+        let reached: Vec<String> = Self::call_targets(&body)
+            .into_iter()
+            .map(lower)
+            .chain(overrides.iter().filter_map(|(_, o)| {
                 let code = lower(&o["code"]);
                 (code.len() == 2 + 46 && code.starts_with("0xef0100"))
                     .then(|| format!("0x{}", &code[8..]))
@@ -1404,6 +1388,49 @@ impl RpcCampaign {
                 && reached.contains(&address)
         });
         (delegated || native).then_some((Self::ACCEPTED_PRECOMPILE_DELEGATION, base))
+    }
+
+    /// The state override objects of a request: the third parameter of eth\_call,
+    /// eth\_estimateGas, eth\_createAccessList and eth\_callMany, `stateOverrides` in the trace
+    /// options of debug\_traceCall and debug\_traceCallMany, and every block's `stateOverrides`
+    /// in eth\_simulateV1.
+    pub fn state_overrides(request: &Value) -> Vec<&serde_json::Map<String, Value>> {
+        let params = &request["params"];
+        match request["method"].as_str().unwrap_or_default() {
+            "eth_simulateV1" => params[0]["blockStateCalls"]
+                .as_array()
+                .map(|blocks| {
+                    blocks.iter().filter_map(|b| b["stateOverrides"].as_object()).collect()
+                })
+                .unwrap_or_default(),
+            "debug_traceCall" | "debug_traceCallMany" => {
+                params[2]["stateOverrides"].as_object().into_iter().collect()
+            }
+            "eth_call" | "eth_estimateGas" | "eth_createAccessList" | "eth_callMany" => {
+                params[2].as_object().into_iter().collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The `to` of every call a request makes: the call object, each bundle's transactions
+    /// (eth\_callMany, debug\_traceCallMany) or each simulated block's calls.
+    pub fn call_targets(request: &Value) -> Vec<&Value> {
+        let params = &request["params"];
+        fn list<'a>(items: &'a Value, key: &str) -> Vec<&'a Value> {
+            items
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|b| b[key].as_array().into_iter().flatten())
+                .map(|c| &c["to"])
+                .collect()
+        }
+        match request["method"].as_str().unwrap_or_default() {
+            "eth_simulateV1" => list(&params[0]["blockStateCalls"], "calls"),
+            "eth_callMany" | "debug_traceCallMany" => list(&params[0], "transactions"),
+            _ => vec![&params[0]["to"]],
+        }
     }
 
     /// Whether `address` is a Base native precompile: the `0x8453…` and `0x8130…` system
@@ -2359,6 +2386,19 @@ mod tests {
             json!([{"to": identity}, "latest", {"stateOverrides": {identity: {"code": delegation}}, "tracer": "callTracer"}]),
         );
         assert!(RpcCampaign::precompile_delegation(&traced, &ok).is_some());
+        // eth_callMany and eth_simulateV1 carry overrides in their own places.
+        let many = RpcCase::new(
+            "call",
+            "eth_callMany",
+            json!([[{"transactions": [{"to": identity}]}], {"blockNumber": "latest"}, {identity: {"code": delegation}}]),
+        );
+        assert!(RpcCampaign::precompile_delegation(&many, &ok).is_some());
+        let simulate = RpcCase::new(
+            "simulate",
+            "eth_simulateV1",
+            json!([{"blockStateCalls": [{"calls": [{"to": identity}]}, {"stateOverrides": {identity: {"code": delegation}}}]}]),
+        );
+        assert!(RpcCampaign::precompile_delegation(&simulate, &ok).is_some());
         // Base native precompiles: any code the override gives one, when the call reaches it
         // directly or through a delegation in the overrides.
         for native in [
