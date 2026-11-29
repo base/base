@@ -27,6 +27,9 @@ pub use sparse::{NoNodes, NodeSource, SparseChanges, SparseTrie, WitnessSource};
 mod partial;
 pub use partial::{DbNodes, PARTIAL_ROOT_KEY, PartialState, ProofNodes, Recording, StateTries};
 
+mod read_latency;
+pub use read_latency::ReadLatency;
+
 mod pool;
 pub use pool::WorkerPool;
 

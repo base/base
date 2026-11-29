@@ -17,6 +17,10 @@
 //!   same datadir replays the same blocks again (with a warmer page cache). `--witness` records
 //!   each block's reads during validation and builds its execution witness after the insert, as
 //!   a node serving `debug_executionWitness` does, and reports the build time and witness size.
+//! - `newpayload` is validation plus storing the block, what `engine_newPayload` waits for. With
+//!   `TIGER_READ_LATENCY=<duration>` (see [`ReadLatency`]) every datadir state read is delayed
+//!   that long, and the replay also prints the datadir reads per block on every thread (`reads`)
+//!   and on the validating thread (`serial reads`, the round trips on the critical path).
 
 use std::{
     io::{Read, Write},
@@ -27,6 +31,7 @@ use std::{
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::Bytes;
 use base_common_consensus::BaseTxEnvelope as SignedTx;
+use base_tiger_trie::ReadLatency;
 use serde_json::json;
 
 use crate::{BlockExecution, Genesis, Node, Upstream, Validation};
@@ -102,11 +107,17 @@ struct Timing {
     root: Duration,
     /// Storing the block and making it canonical in memory.
     canonical: Duration,
+    /// Storing the block (the rest of `newPayload` after validation).
+    insert: Duration,
     /// Building the execution witness (`--witness`).
     witness: Duration,
     /// The witness's bytes (`--witness`).
     witness_bytes: usize,
     gas: u64,
+    /// Datadir state reads during validation, on every thread (with `TIGER_READ_LATENCY`).
+    datadir_reads: u64,
+    /// The ones the validating thread made itself: round trips on the critical path.
+    serial_reads: u64,
 }
 
 fn read_blocks(path: &PathBuf) -> Result<Vec<alloy_consensus::Block<SignedTx>>, String> {
@@ -194,6 +205,7 @@ fn replay(options: &Replay) -> Result<(), String> {
         let state = chain.state_after(&parent)?;
         let state = if options.witness { state.recording() } else { state };
         let validate = || BlockExecution { chain: &node.spec }.validate(&header, &transactions, &parent.header, &state);
+        let (datadir_reads, serial_reads) = (ReadLatency::reads(), ReadLatency::thread_reads());
         let validation_started = Instant::now();
         let validated = if options.prewarm {
             crate::prewarm::warm_while(&chain, &node.spec, &header, &transactions, &parent, validate)
@@ -201,6 +213,8 @@ fn replay(options: &Replay) -> Result<(), String> {
             validate()
         }?;
         let (validation, root) = (validation_started.elapsed(), state.root_time());
+        let datadir_reads = ReadLatency::reads() - datadir_reads;
+        let serial_reads = ReadLatency::thread_reads() - serial_reads;
         if let Some(invalid) = validated.invalid {
             return Err(format!("block {} {hash} is invalid: {invalid}", header.number));
         }
@@ -214,6 +228,7 @@ fn replay(options: &Replay) -> Result<(), String> {
         executed.header = header;
         let mut chain = node.chain.write().expect("chain lock");
         chain.insert(hash, &executed, prepared)?;
+        let insert = canonical_started.elapsed();
         chain.set_canonical(hash)?;
         drop(chain);
         let canonical = canonical_started.elapsed();
@@ -228,7 +243,7 @@ fn replay(options: &Replay) -> Result<(), String> {
         if index < options.skip {
             continue;
         }
-        timings.push(Timing { exec: validation - root, root, canonical, witness, witness_bytes, gas });
+        timings.push(Timing { exec: validation - root, root, canonical, insert, witness, witness_bytes, gas, datadir_reads, serial_reads });
     }
     let elapsed = started.elapsed();
     perf_control("disable")?;
@@ -245,6 +260,7 @@ fn replay(options: &Replay) -> Result<(), String> {
         ("exec", |t: &Timing| t.exec),
         ("root", |t: &Timing| t.root),
         ("canonical", |t: &Timing| t.canonical),
+        ("newpayload", |t: &Timing| t.exec + t.root + t.insert),
         ("witness", |t: &Timing| t.witness),
         ("witness size", |t: &Timing| Duration::from_secs_f64(t.witness_bytes as f64 / 1e9)),
     ] {
@@ -256,13 +272,27 @@ fn replay(options: &Replay) -> Result<(), String> {
         let at = |p: f64| values[((values.len() as f64 * p) as usize).min(values.len() - 1)];
         let mean = values.iter().sum::<f64>() / values.len() as f64;
         println!(
-            "{name:>9} {}: mean {mean:7.2}  p50 {:7.2}  p90 {:7.2}  p99 {:7.2}  max {:7.2}",
+            "{name:>10} {}: mean {mean:7.2}  p50 {:7.2}  p90 {:7.2}  p99 {:7.2}  max {:7.2}",
             if name == "witness size" { "MB" } else { "ms" },
             at(0.5),
             at(0.9),
             at(0.99),
             values[values.len() - 1]
         );
+    }
+    if let Some(latency) = ReadLatency::configured() {
+        let reads: u64 = timings.iter().map(|t| t.datadir_reads).sum();
+        println!(
+            "read latency {latency:?}: {reads} datadir reads, mean injected delay {:?}",
+            ReadLatency::waited().checked_div(u32::try_from(reads).unwrap_or(u32::MAX)).unwrap_or_default()
+        );
+        for (name, pick) in [("reads", (|t: &Timing| t.datadir_reads) as fn(&Timing) -> u64), ("serial reads", |t: &Timing| t.serial_reads)] {
+            let mut values: Vec<u64> = timings.iter().map(pick).collect();
+            values.sort_unstable();
+            let at = |p: f64| values[((values.len() as f64 * p) as usize).min(values.len() - 1)];
+            let mean = values.iter().sum::<u64>() as f64 / values.len() as f64;
+            println!("{name:>13}: mean {mean:7.1}  p50 {:5}  p90 {:5}  p99 {:5}  max {:5}", at(0.5), at(0.9), at(0.99), values[values.len() - 1]);
+        }
     }
     Ok(())
 }

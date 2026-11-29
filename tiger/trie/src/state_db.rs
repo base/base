@@ -25,7 +25,7 @@ use base_tiger_store::{
 use crate::{
     AccountProof, DbNodes, EMPTY_ROOT, HashedState, HashedStorage, NodeSource, PARTIAL_ROOT_KEY, ProofNodes,
     Recording, SparseTrie,
-    PartialState, StateTries, StateWriter, TrieError, TrieUpdates, TrieView, hash_key,
+    PartialState, ReadLatency, StateTries, StateWriter, TrieError, TrieUpdates, TrieView, hash_key,
 };
 
 /// An account's fields as the state database takes them.
@@ -1023,6 +1023,7 @@ impl StateView<'_> {
                 return Ok(account);
             }
         }
+        ReadLatency::wait();
         Ok(self.db.tip_account(&self.txn, key)?.map(AccountInfo::from_account))
     }
 
@@ -1062,6 +1063,7 @@ impl StateView<'_> {
                 return Ok(value);
             }
         }
+        ReadLatency::wait();
         self.db.tip_slot(&self.txn, key, hashed_slot)
     }
 
@@ -1150,6 +1152,7 @@ impl StateView<'_> {
         if let Some(code) = self.mem.as_ref().and_then(|mem| mem.codes.get(&hash)) {
             return Ok(Some(code.clone()));
         }
+        ReadLatency::wait();
         match self.txn.get(self.dbs().dbi(Table::Bytecodes), hash.as_slice())? {
             Some(bytes) => Ok(Some(BytecodeCodec::decode(bytes)?.into())),
             None if self.db.partial => Err(TrieError::Unknown(format!("code {hash}"))),
