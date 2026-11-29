@@ -8,7 +8,7 @@
 //! that cannot follow it (behind it, as a base-reth snapshot whose proofs lag its database, or
 //! on another branch after a reorg below its earliest block) starts over at the datadir tip.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{collections::{BTreeMap, BTreeSet, HashMap}, path::Path, sync::Arc, time::Duration};
 
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
@@ -169,7 +169,21 @@ impl Node {
         };
         let built = match (&history, in_history) {
             (Some(history), Some(true)) if parent_number <= history.window.latest.0 => {
-                build_witness_with(&replayed, &reads, &HistoryProofs { history, block: parent_number, state: &state }, headers)
+                // The proofs of every key the block read or wrote from one multiproof walk, as
+                // base-reth builds them; the builder's further proofs (roots, siblings) walk alone.
+                let mut keys: BTreeMap<B256, BTreeSet<B256>> = reads.accounts.iter().map(|address| (keccak256(address), BTreeSet::new())).collect();
+                let changes = replayed.changes.as_ref().expect("replayed above");
+                let slots = reads.storage.iter().flat_map(|(address, slots)| slots.iter().map(move |slot| (address, slot)));
+                for (address, slot) in slots.chain(changes.storage.iter().map(|(address, slot, _)| (address, slot))) {
+                    keys.entry(keccak256(address)).or_default().insert(keccak256(slot.to_be_bytes::<32>()));
+                }
+                for (address, _) in &changes.accounts {
+                    keys.entry(keccak256(address)).or_default();
+                }
+                let targets: Vec<(B256, Vec<B256>)> = keys.into_iter().map(|(key, slots)| (key, slots.into_iter().collect())).collect();
+                let proofs = history.proofs(parent_number, &targets).map_err(|error| RpcError::internal(error.to_string()))?;
+                let proofs = proofs.into_iter().map(|proof| (proof.key, proof)).collect();
+                build_witness_with(&replayed, &reads, &HistoryProofs { history, block: parent_number, state: &state, proofs }, headers)
             }
             (Some(history), _) if parent_number <= history.window.latest.0 => return Err(no_state(parent_number)),
             _ => build_witness_with(&replayed, &reads, &state, headers),
@@ -203,11 +217,13 @@ impl ParentState for Replay<'_, '_> {
     }
 }
 
-/// Proofs at block `block` from the proofs history; code from the node's state.
+/// Proofs at block `block` from the proofs history, `proofs` computed ahead by hashed address;
+/// code from the node's state.
 struct HistoryProofs<'a, 'd> {
     history: &'a HistoricalState<'a>,
     block: u64,
     state: &'a NodeState<'d>,
+    proofs: HashMap<B256, AccountProof>,
 }
 
 impl WitnessProofs for HistoryProofs<'_, '_> {
@@ -217,6 +233,12 @@ impl WitnessProofs for HistoryProofs<'_, '_> {
     }
 
     fn proof_hashed(&self, key: B256, slots: &[B256]) -> Result<AccountProof, String> {
+        if let Some(ahead) = self.proofs.get(&key) {
+            let storage: Option<Vec<_>> = slots.iter().map(|slot| ahead.storage.iter().find(|proof| proof.slot == *slot).cloned()).collect();
+            if let Some(storage) = storage {
+                return Ok(AccountProof { storage, ..ahead.clone() });
+            }
+        }
         self.history.proof(self.block, key, slots).map_err(|error| error.to_string())
     }
 
@@ -478,6 +500,7 @@ const EXTRA_DATA: &str = "0x0100000032000000060000000000000000";
         persist(&node);
         assert_history_matches(&node);
     }
+
 
     /// The witness of a stored block, built from the history at its parent, validates the block
     /// statelessly, deletions included.

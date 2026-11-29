@@ -270,6 +270,11 @@ impl Node {
     /// The block a tag, number, hash or `{blockHash, requireCanonical}` object names; `None`
     /// for an unknown block. A missing tag is `latest`.
     pub fn find_block(&self, tag: Option<&Value>) -> Result<Option<Arc<StoredBlock>>, RpcError> {
+        self.locate_block(tag)?.map_or(Ok(None), |found| found.load().map_err(RpcError::internal))
+    }
+
+    /// Where the block [`Self::find_block`] names is, without reading it from the datadir.
+    pub fn locate_block(&self, tag: Option<&Value>) -> Result<Option<FoundBlock>, RpcError> {
         let chain = self.chain.read().expect("chain lock");
         let forkchoice = chain.forkchoice();
         let id: Option<BlockId> = match tag {
@@ -301,8 +306,7 @@ impl Node {
                 .find_block(&hash.block_hash)
                 .filter(|_| !hash.require_canonical.unwrap_or(false) || chain.is_canonical(&hash.block_hash)),
         };
-        drop(chain);
-        found.map_or(Ok(None), |found| found.load().map_err(RpcError::internal))
+        Ok(found)
     }
 
     /// The block a `*ByHash` method (a bare hash) or a `*ByNumber` method (a number or tag)

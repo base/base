@@ -38,45 +38,56 @@ impl ProofsStore {
 impl HistoricalState<'_> {
     /// The proof of the account with hashed address `key` and its hashed `slots` after `block`.
     pub fn proof(&self, block: u64, key: B256, slots: &[B256]) -> Result<AccountProof, TrieError> {
+        Ok(self.proofs(block, &[(key, slots.to_vec())])?.remove(0))
+    }
+
+    /// The proofs of the accounts with hashed addresses `targets` (with their hashed slots) after
+    /// `block`, in order, from one walk of the account trie, as base-reth's multiproof: the
+    /// nodes above the targets are read once for all of them.
+    pub fn proofs(&self, block: u64, targets: &[(B256, Vec<B256>)]) -> Result<Vec<AccountProof>, TrieError> {
         assert!((self.window.earliest.0..=self.window.latest.0).contains(&block), "block {block} outside {:?}", self.window);
-        let target = Nibbles::unpack(key);
-        let walker = TrieWalker::new(self.trie_cursor(None, block), PrefixSet::new(vec![target]), false)?;
-        let mut builder = HashBuilder::default().with_proof_retainer(ProofRetainer::new(vec![target]));
-        let accounts = AccountCursor(Versioned::new(self, History::Account, block));
-        let mut iter = TrieNodeIter::new(walker, accounts);
-        let mut proof = AccountProof { key, account: None, storage_root: EMPTY_ROOT_HASH, proof: Vec::new(), storage: Vec::new() };
+        let paths: Vec<Nibbles> = targets.iter().map(|(key, _)| Nibbles::unpack(key)).collect();
+        let (mut nodes, mut accounts) = (Versioned::new(self, History::AccountTrie, block), Versioned::new(self, History::Account, block));
+        // One iterator per storage family for every account the walk reaches, not two per account.
+        let mut storage = (Versioned::new(self, History::StorageTrie, block), Versioned::new(self, History::Storage, block));
+        let walker = TrieWalker::new(NodeCursor { inner: &mut nodes, owner: Vec::new() }, PrefixSet::new(paths.clone()), false)?;
+        let mut builder = HashBuilder::default().with_proof_retainer(ProofRetainer::new(paths.clone()));
+        let mut iter = TrieNodeIter::new(walker, AccountCursor(&mut accounts));
+        let absent = |slots: &[B256]| slots.iter().map(|slot| StorageProof { slot: *slot, value: U256::ZERO, proof: Vec::new() }).collect();
+        let mut proofs: Vec<AccountProof> =
+            targets.iter().map(|(key, slots)| AccountProof { key: *key, account: None, storage_root: EMPTY_ROOT_HASH, proof: Vec::new(), storage: absent(slots) }).collect();
         while let Some(element) = iter.try_next()? {
             match element {
                 TrieElement::Branch(path, hash, stored) => builder.add_branch(path, hash, stored),
                 TrieElement::Leaf(address, account) => {
-                    let targets = if address == key { slots } else { &[] };
-                    let (root, storage) = self.storage_proof(block, address, targets)?;
-                    if address == key {
-                        proof.account = Some(account);
-                        proof.storage_root = root;
-                        proof.storage = storage;
+                    let target = targets.iter().position(|(key, _)| *key == address);
+                    let slots = target.map_or(&[][..], |index| &targets[index].1[..]);
+                    let (root, slots) = Self::storage_proof(&mut storage, address, slots)?;
+                    if let Some(index) = target {
+                        proofs[index] = AccountProof { account: Some(account), storage_root: root, storage: slots, ..proofs[index].clone() };
                     }
                     builder.add_leaf(Nibbles::unpack(address), &account_leaf(&account, root));
                 }
             }
         }
         if builder.root() != EMPTY_ROOT_HASH {
-            proof.proof = builder.take_proof_nodes().matching_nodes_sorted(&target).into_iter().map(|(_, node)| node).collect();
+            let retained = builder.take_proof_nodes();
+            for (proof, path) in proofs.iter_mut().zip(&paths) {
+                proof.proof = retained.matching_nodes_sorted(path).into_iter().map(|(_, node)| node).collect();
+            }
         }
-        if proof.account.is_none() {
-            proof.storage = slots.iter().map(|slot| StorageProof { slot: *slot, value: U256::ZERO, proof: Vec::new() }).collect();
-        }
-        Ok(proof)
+        Ok(proofs)
     }
 
-    /// The storage root of `address` after `block`, with proofs of `targets` (request order).
-    fn storage_proof(&self, block: u64, address: B256, targets: &[B256]) -> Result<(B256, Vec<StorageProof>), TrieError> {
-        let mut slots = StorageCursor { inner: Versioned::new(self, History::Storage, block), address };
+    /// The storage root of `address`, with proofs of `targets` (request order), through the
+    /// storage trie node and slot cursors `cursors`.
+    fn storage_proof(cursors: &mut (Versioned<'_>, Versioned<'_>), address: B256, targets: &[B256]) -> Result<(B256, Vec<StorageProof>), TrieError> {
+        let mut slots = StorageCursor { inner: &mut cursors.1, address };
         if targets.is_empty() && slots.seek(B256::ZERO)?.is_none() {
             return Ok((EMPTY_ROOT_HASH, Vec::new()));
         }
         let paths = nibble_keys(targets);
-        let walker = TrieWalker::new(self.trie_cursor(Some(address), block), PrefixSet::new(paths.clone()), false)?;
+        let walker = TrieWalker::new(NodeCursor { inner: &mut cursors.0, owner: address.to_vec() }, PrefixSet::new(paths.clone()), false)?;
         let mut builder = HashBuilder::default();
         if !targets.is_empty() {
             builder = builder.with_proof_retainer(ProofRetainer::new(paths));
@@ -113,12 +124,10 @@ impl HistoricalState<'_> {
             .collect();
         Ok((root, proofs))
     }
-
-    fn trie_cursor(&self, owner: Option<B256>, block: u64) -> NodeCursor<'_> {
-        let table = if owner.is_some() { History::StorageTrie } else { History::AccountTrie };
-        NodeCursor { inner: Versioned::new(self, table, block), owner: owner.map_or_else(Vec::new, |owner| owner.to_vec()) }
-    }
 }
+
+/// Version rows stepped over with `next` before seeking past a key, as base-reth's cursor does.
+const MAX_VERSION_STEPS: usize = 8;
 
 /// A history key (without its block) and its value (without the block prefix).
 pub type Row = (Vec<u8>, Vec<u8>);
@@ -142,8 +151,19 @@ impl<'s> Versioned<'s> {
 
     /// The first live key at or after `key`, with its value.
     fn seek(&mut self, key: &[u8]) -> Result<Option<Row>, TrieError> {
-        self.iter.seek(row_key(key, u64::MAX));
+        // Straight to `key`'s newest row at or below the block (its newer rows sort first); a key
+        // without one leaves the iterator on the next key's newest row, which `resolve` handles.
+        self.iter.seek(row_key(key, self.block));
         self.resolve()
+    }
+
+    /// The live value of exactly `key`: its newest row at or below the block, in one seek.
+    fn seek_exact(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, TrieError> {
+        self.iter.seek(row_key(key, self.block));
+        self.iter.status().map_err(|error| TrieError::Store(error.to_string()))?;
+        let value = self.iter.value().filter(|_| self.on(key)).filter(|value| value.len() > 8).map(|value| value[8..].to_vec());
+        self.current = value.as_ref().map(|_| key.to_vec());
+        Ok(value)
     }
 
     /// The first live key after the last one returned.
@@ -153,8 +173,23 @@ impl<'s> Versioned<'s> {
         self.resolve()
     }
 
-    /// Moves to the first row of the key after `key`: its oldest possible row is block 0.
+    /// Whether the iterator is on one of `key`'s rows.
+    fn on(&self, key: &[u8]) -> bool {
+        self.iter.key().is_some_and(|raw| raw.len() == key.len() + 8 && raw.starts_with(key))
+    }
+
+    /// Moves to the first row of the key after `key`: from one of its rows a few steps, as
+    /// base-reth's cursor does (most keys have few versions), else a seek past its oldest
+    /// possible row (block 0).
     fn skip(&mut self, key: &[u8]) {
+        if self.on(key) {
+            for _ in 0..MAX_VERSION_STEPS {
+                self.iter.next();
+                if !self.on(key) {
+                    return;
+                }
+            }
+        }
         let last = row_key(key, 0);
         self.iter.seek(&last);
         if self.iter.key() == Some(&last[..]) {
@@ -176,8 +211,17 @@ impl<'s> Versioned<'s> {
             }
             let key = raw[..len].to_vec();
             if row_block(raw) > self.block {
-                self.iter.seek(row_key(&key, self.block));
-                if !self.iter.key().is_some_and(|raw| raw.len() == len + 8 && raw.starts_with(&key)) {
+                // A few rows newer than the block are stepped over; more take a seek.
+                for _ in 0..MAX_VERSION_STEPS {
+                    self.iter.next();
+                    if !self.iter.key().is_some_and(|raw| raw.starts_with(&key) && raw.len() == len + 8 && row_block(raw) > self.block) {
+                        break;
+                    }
+                }
+                if self.iter.key().is_some_and(|raw| raw.starts_with(&key) && raw.len() == len + 8 && row_block(raw) > self.block) {
+                    self.iter.seek(row_key(&key, self.block));
+                }
+                if !self.on(&key) {
                     continue;
                 }
             }
@@ -193,12 +237,12 @@ impl<'s> Versioned<'s> {
 }
 
 /// Account trie or one account's storage trie nodes (keys prefixed by `owner`).
-struct NodeCursor<'s> {
-    inner: Versioned<'s>,
+struct NodeCursor<'c, 's> {
+    inner: &'c mut Versioned<'s>,
     owner: Vec<u8>,
 }
 
-impl NodeCursor<'_> {
+impl NodeCursor<'_, '_> {
     fn decode(&mut self, found: Option<Row>) -> Result<Option<(Nibbles, BranchNodeCompact)>, TrieError> {
         match found {
             Some((key, value)) if key.starts_with(&self.owner) => {
@@ -216,11 +260,10 @@ impl NodeCursor<'_> {
     }
 }
 
-impl TrieCursor for NodeCursor<'_> {
+impl TrieCursor for NodeCursor<'_, '_> {
     fn seek_exact(&mut self, path: Nibbles) -> Result<Option<(Nibbles, BranchNodeCompact)>, TrieError> {
         let key = self.key(&path);
-        let found = self.inner.seek(&key)?.filter(|(found, _)| *found == key);
-        self.decode(found)
+        self.inner.seek_exact(&key)?.map(|value| Ok((path, TrieCodec::decode_node(&value)?))).transpose()
     }
 
     fn seek(&mut self, path: Nibbles) -> Result<Option<(Nibbles, BranchNodeCompact)>, TrieError> {
@@ -239,9 +282,9 @@ impl TrieCursor for NodeCursor<'_> {
 }
 
 /// Hashed accounts.
-struct AccountCursor<'s>(Versioned<'s>);
+struct AccountCursor<'c, 's>(&'c mut Versioned<'s>);
 
-impl HashedCursor for AccountCursor<'_> {
+impl HashedCursor for AccountCursor<'_, '_> {
     type Value = Account;
 
     fn seek(&mut self, key: B256) -> Result<Option<(B256, Account)>, TrieError> {
@@ -256,12 +299,12 @@ impl HashedCursor for AccountCursor<'_> {
 }
 
 /// One account's hashed slots; a zero value is a cleared slot.
-struct StorageCursor<'s> {
-    inner: Versioned<'s>,
+struct StorageCursor<'c, 's> {
+    inner: &'c mut Versioned<'s>,
     address: B256,
 }
 
-impl StorageCursor<'_> {
+impl StorageCursor<'_, '_> {
     fn live(&mut self, mut found: Option<Row>) -> Result<Option<(B256, U256)>, TrieError> {
         loop {
             let Some((key, value)) = found.filter(|(key, _)| key.starts_with(self.address.as_slice())) else {
@@ -277,7 +320,7 @@ impl StorageCursor<'_> {
     }
 }
 
-impl HashedCursor for StorageCursor<'_> {
+impl HashedCursor for StorageCursor<'_, '_> {
     type Value = U256;
 
     fn seek(&mut self, slot: B256) -> Result<Option<(B256, U256)>, TrieError> {

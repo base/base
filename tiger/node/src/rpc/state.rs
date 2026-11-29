@@ -356,21 +356,26 @@ impl Node {
         if keys.len() > MAX_PROOF_KEYS {
             return Err(RpcError::invalid_params(format!("too many storage keys: max {MAX_PROOF_KEYS}, got {}", keys.len())));
         }
-        let block = self.state_block(tag)?;
-        let history = store.reader().map_err(RpcError::internal)?.ok_or_else(|| crate::no_state(block.number()))?;
+        // A stored block by number and hash only: reading its body and receipts costs more than
+        // the proof.
+        let (number, hash) = match self.locate_block(tag)? {
+            Some(crate::FoundBlock::Datadir { number, hash, .. }) => (number, hash),
+            _ => self.state_block(tag).map(|block| (block.number(), block.hash))?,
+        };
+        let history = store.reader().map_err(RpcError::internal)?.ok_or_else(|| crate::no_state(number))?;
         let latest = history.window.latest;
         let (canonical, history_canonical) = {
             let chain = self.chain.read().expect("chain lock");
-            (chain.canonical_hash(block.number()) == Some(block.hash), chain.canonical_hash(latest.0) == Some(latest.1))
+            (chain.canonical_hash(number) == Some(hash), chain.canonical_hash(latest.0) == Some(latest.1))
         };
-        if block.number() > latest.0 || !canonical {
-            return self.proof(&block, address, keys);
+        if number > latest.0 || !canonical {
+            return self.proof(&*self.state_block(tag)?, address, keys);
         }
-        if block.number() < history.window.earliest.0 || !history_canonical {
-            return Err(crate::no_state(block.number()));
+        if number < history.window.earliest.0 || !history_canonical {
+            return Err(crate::no_state(number));
         }
         let slots: Vec<B256> = keys.iter().map(|key| keccak256(key.as_b256())).collect();
-        let proof = history.proof(block.number(), keccak256(address), &slots).map_err(|error| RpcError::internal(error.to_string()))?;
+        let proof = history.proof(number, keccak256(address), &slots).map_err(|error| RpcError::internal(error.to_string()))?;
         Ok(RpcState::proof_value(address, keys, &proof))
     }
 }
