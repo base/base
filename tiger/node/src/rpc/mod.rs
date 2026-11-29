@@ -613,6 +613,17 @@ mod tests {
     }
 
     #[test]
+    fn proofs_echo_the_first_spelling_of_a_slot() {
+        let node = node();
+        let word = format!("0x{:064x}", 5);
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "eth_getProof",
+            "params": ["0x0000000000000000000000000000000000000001", ["0x5", word, "0x6"], "latest"] });
+        let reply = reply(&node, &body.to_string()).expect("answered");
+        let keys: Vec<_> = reply["result"]["storageProof"].as_array().expect("proofs").iter().map(|proof| proof["key"].clone()).collect();
+        assert_eq!(keys, [json!("0x5"), json!("0x5"), json!("0x6")]);
+    }
+
+    #[test]
     fn http_api_selects_namespaces_as_reth() {
         let mut node = node();
         let modules = r#"{"jsonrpc":"2.0","id":1,"method":"rpc_modules","params":[]}"#;

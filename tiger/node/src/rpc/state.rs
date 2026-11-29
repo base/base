@@ -130,7 +130,8 @@ impl RpcState<'_> {
         }
     }
 
-    /// `eth_getProof` of `address` and `keys`, which echo back in the form given.
+    /// `eth_getProof` of `address` and `keys`. Each proof echoes the first key naming its slot in
+    /// the form given, as reth's `into_eip1186_response` finds it.
     pub(super) fn proof_json(
         &self,
         address: Address,
@@ -150,7 +151,10 @@ impl RpcState<'_> {
         let storage_proof: Vec<Value> = keys
             .iter()
             .zip(&proof.storage)
-            .map(|(key, storage)| json!({ "key": key, "value": storage.value, "proof": storage.proof }))
+            .map(|(key, storage)| {
+                let first = keys.iter().find(|first| first.as_b256() == key.as_b256()).unwrap_or(key);
+                json!({ "key": first, "value": storage.value, "proof": storage.proof })
+            })
             .collect();
         let account = proof.account;
         Ok(json!({
