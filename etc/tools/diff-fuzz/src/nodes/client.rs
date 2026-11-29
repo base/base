@@ -55,10 +55,14 @@ pub struct NodeClient {
 impl NodeClient {
     /// Per-request timeout. Traces of large blocks are the slowest requests.
     pub const TIMEOUT: Duration = Duration::from_secs(60);
-    /// Largest response body read. Every reply is parsed into a JSON value per node and
-    /// normalized, so a multi-gigabyte reply (an uncapped opcode trace) would exhaust the
-    /// harness's memory; a larger reply is a transport failure and so a saved finding.
-    pub const MAX_RESPONSE: u64 = 64 << 20;
+    /// Largest response body read; a larger reply is a transport failure and so a saved
+    /// finding.
+    pub const MAX_RESPONSE: u64 = 512 << 20;
+    /// Largest response body parsed. A parsed reply takes several times its size in small
+    /// allocations per node (a 37 MB block vmTrace took the harness past 6 GB across its
+    /// workers), so a larger body is replaced by its SHA-256 and length (see [`Self::digest`]):
+    /// identical bodies still agree and different ones still differ.
+    pub const MAX_PARSED: usize = 16 << 20;
 
     /// Parses `name=http_url,auth_url` and reads the shared JWT secret (hex) from `jwt_path`.
     pub fn parse(spec: &str, jwt_path: &std::path::Path) -> eyre::Result<Self> {
@@ -269,6 +273,9 @@ impl NodeClient {
         if text.len() as u64 > Self::MAX_RESPONSE {
             return Reply::Transport(format!("response over {} MiB", Self::MAX_RESPONSE >> 20));
         }
+        if text.len() > Self::MAX_PARSED {
+            return Reply::Body(Self::digest(&text));
+        }
         Self::parse_body(&text).map_or_else(
             |_| {
                 Reply::Transport(format!(
@@ -278,6 +285,23 @@ impl NodeClient {
             },
             Reply::Body,
         )
+    }
+
+    /// The envelope that stands for a body over [`Self::MAX_PARSED`]: a `result` of the body's
+    /// SHA-256 and byte length. Each node numbers its reply with the request's `id`, so equal
+    /// answers have equal bodies whenever the nodes serialize alike (base-reth and tiger write
+    /// the same bytes for a 131 MB block vmTrace).
+    pub fn digest(text: &str) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "bodyOver16MiB": {
+                    "sha256": hex::encode_prefixed(Sha256::digest(text.as_bytes())),
+                    "bytes": text.len(),
+                }
+            }
+        })
     }
 
     /// Parses a response body without `serde_json`'s nesting limit: call traces of deep call

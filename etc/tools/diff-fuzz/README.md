@@ -381,11 +381,22 @@ as in `state`. Then the target (`--target`) starts on a wiped datadir with the s
 `BASE_DIFF_PEERS` (the launch script passes it as trusted peers) and gets a forkchoice update to
 the source's head. Once it has downloaded its first block (or after `--reorg-after-ms`), the
 source reorganizes, and the target gets the new head. Later phases add a 40-block gap, a 5-block
-reorg, a 30-block reorg to a lower height, and a 50-block gap across a killed restart of the
-target. In each phase the target must reach `VALID` within `--timeout`. Then every height is
+reorg, a 30-block reorg to a lower height, a catch-up, and a 50-block gap across a killed restart
+of the target. In each phase the target must reach `VALID` within `--timeout`. Then every height is
 compared with the source (block hash, state, receipts, and transactions roots, logs bloom), plus
 the balance, nonce, and code of the head block's accounts. The report (`--out`) lists, per phase,
-the statuses seen, the target's height when the reorg happened, the time taken, and any mismatches.
+the statuses seen, the target's height when the reorg happened, the time taken, the rate, and any
+mismatches.
+
+The catch-up phase is a paused consensus node: the source builds `--catch-up-blocks` blocks
+(default 1500; 0 skips the phase) while the target hears nothing. An odd seed then sends a
+forkchoice update to the new head. An even seed, as base-consensus does after a pause, sends the
+new head's payload every 2 s with the forkchoice still on the old head until the target holds the
+new head, then moves the head. The target must cover the gap at `--catch-up-min-rate` blocks/s
+(default 10) and at `--catch-up-min-ratio` (default 0.5) of the same run's full-sync rate, or the
+phase reports a mismatch. Validating the gap on side-branch overlays instead of the canonical tip's
+state (tiger before 932f37ce1) caught up 1500 blocks at 0.3 of the full-sync rate; after the fix,
+about 1. Every phase reports its rate as `blocksPerSec`.
 
 With `--stateless-start <block|tag>` the target starts without state at that block of the source,
 with the source as its execution witness upstream (`BASE_DIFF_STATELESS="<source http url> <start>"`

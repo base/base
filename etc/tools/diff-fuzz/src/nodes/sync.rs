@@ -34,6 +34,13 @@ pub struct SyncConfig {
     /// datadir (and continues the chain), and at the end the source's client opens a copy of
     /// the target's datadir and must serve what the source served.
     pub handoff: bool,
+    /// Blocks the source builds while the target hears nothing, before the catch-up phase;
+    /// 0 skips it.
+    pub catch_up_blocks: u64,
+    /// Slowest catch-up rate, in blocks per second, that passes.
+    pub catch_up_min_rate: f64,
+    /// Slowest catch-up that passes, as a share of the first phase's (full sync) rate.
+    pub catch_up_min_ratio: f64,
 }
 
 /// What one phase of the check saw.
@@ -52,6 +59,8 @@ pub struct SyncPhase {
     pub millis: u128,
     /// Heights compared with the source.
     pub heights: u64,
+    /// Blocks the target was behind when the phase started, per second until `VALID`.
+    pub blocks_per_sec: f64,
     /// Differences from the source; empty when the phase passed.
     pub mismatches: Vec<String>,
 }
@@ -102,6 +111,9 @@ impl SyncCheck {
     /// JSON-RPC error code tiger answers for a state read a stateless node cannot serve (state
     /// not in its partial datadir, upstream failed, or the upstream's proof did not verify).
     pub const STATE_NOT_LOCAL: i64 = -32020;
+    /// How often a consensus node resends the newest payload and its forkchoice while the
+    /// execution node syncs (a Base block time).
+    pub const CONSENSUS_INTERVAL: Duration = Duration::from_secs(2);
 
     /// A check of `target` syncing from the session's only node.
     pub fn new(
@@ -171,29 +183,92 @@ impl SyncCheck {
         let depth = self.rng.range(4, 24) as u8;
         let blocks = self.rng.range(depth.into(), u64::from(StateOp::MAX_BLOCKS).max(depth.into()));
         self.fork(depth, blocks as u8)?;
-        self.phase("full-sync-mid-reorg", started, statuses, at_reorg)?;
+        self.phase("full-sync-mid-reorg", started, statuses, at_reorg, None)?;
 
         self.extend(40)?;
-        self.phase("gap-40", Instant::now(), Vec::new(), None)?;
+        self.phase("gap-40", Instant::now(), Vec::new(), None, None)?;
 
         self.extend(3)?;
         self.fork(5, 8)?;
-        self.phase("reorg-5", Instant::now(), Vec::new(), None)?;
+        self.phase("reorg-5", Instant::now(), Vec::new(), None, None)?;
 
         self.extend(40)?;
         self.fork(30, 3)?;
-        self.phase("reorg-30-lower", Instant::now(), Vec::new(), None)?;
+        self.phase("reorg-30-lower", Instant::now(), Vec::new(), None, None)?;
+
+        if self.config.catch_up_blocks > 0 {
+            self.catch_up()?;
+        }
 
         self.proc.stop(true);
         self.extend(50)?;
         self.proc.spawn(false)?;
         self.proc.wait_ready(&self.target)?;
-        self.phase("killed-restart-gap-50", Instant::now(), Vec::new(), None)?;
+        self.phase("killed-restart-gap-50", Instant::now(), Vec::new(), None, None)?;
         self.proc.stop(false);
         if self.config.handoff {
             self.reopen_target_datadir()?;
         }
         Ok(self.report)
+    }
+
+    /// The catch-up phase: the source builds [`SyncConfig::catch_up_blocks`] blocks while the
+    /// target hears nothing (a paused consensus node), and the target must then reach the head at
+    /// [`SyncConfig::catch_up_min_rate`] and [`SyncConfig::catch_up_min_ratio`] of the full
+    /// sync's rate or faster, downloading the gap and validating it on the
+    /// canonical tip's own state (execution cache). The seed's parity picks how the consensus
+    /// node resumes: an odd seed sends a forkchoice update to the new head; an even one sends
+    /// the new head's payload while its forkchoice still names the old head (as base-consensus
+    /// does after a pause) until the target holds the new head. The second left tiger before
+    /// 932f37ce1 validating every downloaded block on side-branch overlays, slower the longer
+    /// the gap: 12 blocks/s over 3000 synthetic blocks where it full-synced at 45 (and about
+    /// 1 block/s on mainnet blocks).
+    fn catch_up(&mut self) -> eyre::Result<()> {
+        let blocks = self.config.catch_up_blocks;
+        // The full sync ran the same machine and chain, so a share of its rate scales with them.
+        let full_sync = self.report.phases.first().map_or(0.0, |p| p.blocks_per_sec);
+        let floor = self.config.catch_up_min_rate.max(full_sync * self.config.catch_up_min_ratio);
+        let rate = Some((blocks, floor));
+        let pinned = self.session.forkchoice_state(self.session.tree.head);
+        self.extend(blocks)?;
+        if self.session.seed % 2 == 1 {
+            return self.phase(
+                &format!("catch-up-fcu-{blocks}"),
+                Instant::now(),
+                Vec::new(),
+                None,
+                rate,
+            );
+        }
+        let tip = self.session.tree.head();
+        let tip_hash = tip.hash;
+        let (method, params) =
+            tip.payload.clone().ok_or_else(|| eyre!("the source head has no payload"))?;
+        let started = Instant::now();
+        let mut statuses = Vec::new();
+        let mut sent = None::<Instant>;
+        while started.elapsed() < self.config.timeout {
+            if sent.is_none_or(|at| at.elapsed() >= Self::CONSENSUS_INTERVAL) {
+                let status = match self.target.engine(&method, &params) {
+                    Ok(result) => result["status"].as_str().unwrap_or("?").to_owned(),
+                    Err(error) => format!("error: {error:#}"),
+                };
+                if statuses.last() != Some(&status) {
+                    statuses.push(status);
+                }
+                let _ = self.target.engine("engine_forkchoiceUpdatedV3", &pinned);
+                sent = Some(Instant::now());
+            }
+            let held = self
+                .target
+                .result("eth_getBlockByHash", &json!([tip_hash, false]))
+                .is_ok_and(|block| !block.is_null());
+            if held {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        self.phase(&format!("catch-up-payload-{blocks}"), started, statuses, None, rate)
     }
 
     /// Copies a datadir without its p2p key, so the copy gets its own node id.
@@ -287,6 +362,7 @@ impl SyncCheck {
             statuses: Vec::new(),
             millis: started.elapsed().as_millis(),
             heights: head.0 + 1,
+            blocks_per_sec: 0.0,
             mismatches,
         });
         Ok(())
@@ -392,16 +468,21 @@ impl SyncCheck {
         empty_with_storage.then(|| format!("S2 (accepted, unreachable on Base): {rest}"))
     }
 
-    /// Moves the target to the source head, waits for `VALID`, and compares every height.
+    /// Moves the target to the source head, waits for `VALID`, and compares every height. With
+    /// `catch_up` as `(blocks, min_rate)`, covering those blocks slower than `min_rate` blocks per
+    /// second (from `started`) is a mismatch.
     fn phase(
         &mut self,
         name: &str,
         started: Instant,
         mut statuses: Vec<String>,
         target_height_at_reorg: Option<u64>,
+        catch_up: Option<(u64, f64)>,
     ) -> eyre::Result<()> {
         let head = self.session.tree.head();
         let head = (head.number, head.hash);
+        let behind = catch_up
+            .map_or_else(|| head.0.saturating_sub(self.target_height().unwrap_or(0)), |c| c.0);
         let mut mismatches = Vec::new();
         loop {
             if !self.report.accepted.is_empty() {
@@ -438,13 +519,23 @@ impl SyncCheck {
             thread::sleep(Duration::from_millis(500));
         }
         let millis = started.elapsed().as_millis();
+        let blocks_per_sec = behind as f64 * 1000.0 / millis.max(1) as f64;
+        if let Some((_, min_rate)) = catch_up
+            && mismatches.is_empty()
+            && self.report.accepted.is_empty()
+            && blocks_per_sec < min_rate
+        {
+            mismatches.push(format!(
+                "caught up {behind} blocks at {blocks_per_sec:.1} blocks/s, below {min_rate:.1}"
+            ));
+        }
         let heights = if mismatches.is_empty() && self.report.accepted.is_empty() {
             self.compare(head, &mut mismatches)?
         } else {
             0
         };
         eprintln!(
-            "sync: {name} head {} {} in {millis} ms, {} mismatches",
+            "sync: {name} head {} {} in {millis} ms ({blocks_per_sec:.1} blocks/s), {} mismatches",
             head.0,
             head.1,
             mismatches.len()
@@ -456,6 +547,7 @@ impl SyncCheck {
             statuses,
             millis,
             heights,
+            blocks_per_sec,
             mismatches,
         });
         Ok(())

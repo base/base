@@ -12,6 +12,11 @@ use base_diff_fuzz::{
 use clap::{Args, Parser, Subcommand};
 use eyre::WrapErr;
 
+/// jemalloc rather than glibc's allocator: the RPC campaign parses and drops multi-megabyte trace
+/// replies on many threads, which fragmented glibc's per-thread arenas past 6 GB of RSS.
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[derive(Debug, Parser)]
 #[command(about = "Differential fuzzing and mainnet replay across Base execution clients")]
 struct Cli {
@@ -497,6 +502,19 @@ enum Command {
         /// target's datadir with the source's client and compare (datadir compatibility).
         #[arg(long)]
         handoff: bool,
+        /// Blocks the source builds while the target hears nothing (a paused consensus node)
+        /// before the catch-up phase; 0 skips the phase.
+        #[arg(long, default_value_t = 1500)]
+        catch_up_blocks: u64,
+        /// Slowest catch-up, in blocks per second, that passes. Base makes 0.5 blocks/s;
+        /// validating every caught-up block without the execution cache ran at 0.9 to 2.
+        #[arg(long, default_value_t = 10.0)]
+        catch_up_min_rate: f64,
+        /// Slowest catch-up that passes, as a share of the same run's full-sync rate. Overlay
+        /// validation slows as the gap grows: tiger before 932f37ce1 caught up 1000 blocks at 0.48
+        /// and 3000 at 0.27 of its full-sync rate, and after it at about 1.1.
+        #[arg(long, default_value_t = 0.5)]
+        catch_up_min_ratio: f64,
         /// Report file.
         #[arg(long, default_value = "sync-report.json")]
         out: PathBuf,
@@ -747,6 +765,9 @@ fn main() -> eyre::Result<()> {
             timeout,
             stateless_start,
             handoff,
+            catch_up_blocks,
+            catch_up_min_rate,
+            catch_up_min_ratio,
             out,
         } => {
             fs::create_dir_all(&root)?;
@@ -774,6 +795,9 @@ fn main() -> eyre::Result<()> {
                 timeout,
                 stateless_start,
                 handoff,
+                catch_up_blocks,
+                catch_up_min_rate,
+                catch_up_min_ratio,
             };
             let report = SyncCheck::new(session, target, proc, config).run()?;
             fs::write(&out, serde_json::to_string_pretty(&report)?)?;
