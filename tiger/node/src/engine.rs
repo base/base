@@ -534,12 +534,15 @@ impl Node {
             if std::env::var_os("TIGER_VALIDATION_LOG").is_some() {
                 let (total, root) = (started.elapsed(), state.root_time());
                 crate::Log::line(format!(
-                    "tiger: validated block {} txs {} exec {:.1}ms root {:.1}ms cached {}",
+                    "tiger: validated block {} txs {} exec {:.1}ms root {:.1}ms cached {} parent_is_head {} parent_canonical {} unpersisted {}",
                     header.number,
                     transactions.len(),
                     (total - root).as_secs_f64() * 1e3,
                     root.as_secs_f64() * 1e3,
                     state.is_cached(),
+                    parent.hash == chain.head().hash,
+                    chain.is_canonical(&parent.hash),
+                    chain.unpersisted(),
                 ));
             }
             let missing = match validated {
