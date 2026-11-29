@@ -138,11 +138,13 @@ The methods the RPC and state fuzzers compare, with base-reth's answers:
 - Base fields in responses: receipt `l1Fee`/`l1GasPrice`/`l1GasUsed`/scalars/operator fee
   fields/`daFootprintGasScalar`, deposit fields, Denim `timestampMs`.
 - `debug_`: `getRawHeader`, `getRawBlock`, `getRawTransaction`, `getRawReceipts`, and
-  `traceBlockByNumber/ByHash`, `traceTransaction` and `traceCall` (with state and block overrides
-  and `txIndex`) with every built-in geth tracer (the struct logger, `callTracer`,
-  `prestateTracer`, `4byteTracer`, `noopTracer`, `flatCallTracer`, `muxTracer`).
-- `trace_`: `block`, `transaction`, `call`, `callMany`, `rawTransaction`, `replayTransaction` and
-  `replayBlockTransactions` (parity traces, `vmTrace` and `stateDiff`).
+  `traceBlock`, `traceBlockByNumber/ByHash`, `traceTransaction`, `traceCall` (with state and
+  block overrides and `txIndex`) and `traceCallMany` with every built-in geth tracer (the struct
+  logger, `callTracer`, `prestateTracer`, `4byteTracer`, `noopTracer`, `flatCallTracer`,
+  `muxTracer`).
+- `trace_`: `block`, `transaction`, `get`, `filter` (at most 100 blocks apart, as base-reth),
+  `call`, `callMany`, `rawTransaction`, `replayTransaction` and `replayBlockTransactions` (parity
+  traces, `vmTrace` and `stateDiff`).
 - `debug_executionWitness` and `debug_executionWitnessByBlockHash` (legacy mode) for the last
   `--rpc.witness-blocks` blocks imported (default 128, while `debug` is selected): the witness is
   built in the background from the keys each block's validation read (about 1 MB per mainnet

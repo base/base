@@ -5,18 +5,23 @@
 
 use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 
-use alloy_consensus::transaction::Recovered;
+use alloy_consensus::transaction::{Recovered, SignerRecoverable};
+use alloy_rlp::Decodable;
 use alloy_eips::{BlockId, BlockNumberOrTag, eip2718::Encodable2718};
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, Log, U64, U256, map::HashSet};
-use alloy_rpc_types_eth::{BlockOverrides, TransactionInfo, TransactionRequest, state::StateOverride};
+use alloy_rpc_types_eth::{
+    BlockOverrides, Bundle, Index, StateContext, TransactionInfo, TransactionRequest, state::StateOverride,
+};
+use alloy_rpc_types_trace::filter::TraceFilter;
 use alloy_rpc_types_trace::parity::{
-    AccountDiff, CallOutput, Delta, MemoryDelta, StateDiff, StorageDelta, TraceOutput, TraceResults,
+    AccountDiff, CallOutput, Delta, LocalizedTransactionTrace, MemoryDelta, StateDiff, StorageDelta, TraceOutput, TraceResults,
     TraceResultsWithTransactionHash, TraceType, TransactionTrace, VmExecutedOperation, VmInstruction, VmTrace,
 };
 use alloy_rpc_types_trace::geth::{
     CallFrame, GethDebugBuiltInTracerType, GethDebugTracerConfig, GethDebugTracerType, GethDebugTracingCallOptions, GethDebugTracingOptions, GethDefaultTracingOptions,
     AccountState, FourByteFrame, GethTrace, PreStateFrame, PreStateMode, TraceResult,
 };
+use base_common_consensus::BaseTxEnvelope as SignedTx;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_tiger_evm::{BaseBlockExecutor, BaseEvmTypes, BaseTxEnvelope, L1BlockInfo, Transactions};
 use evm2::{
@@ -75,6 +80,10 @@ const FRAME_BYTES: usize = 120;
 
 /// The bytes one storage entry of a struct log prints: two quoted 32-byte hex words, `:` and `,`.
 const STORAGE_ENTRY_BYTES: usize = 137;
+
+/// reth's `DEFAULT_MAX_TRACE_FILTER_BLOCKS`, which base-reth keeps: how far apart `trace_filter`'s
+/// first and last blocks may be.
+const TRACE_FILTER_BLOCKS_MAX: u64 = 100;
 
 /// The bytes one `vmTrace` instruction prints at least without its pushes and memory.
 const VM_OP_BYTES: usize = 60;
@@ -686,6 +695,8 @@ impl Node {
             }
             "debug_traceTransaction" => self.debug_trace_transaction(p),
             "debug_traceCall" => self.debug_trace_call(p),
+            "debug_traceCallMany" => self.debug_trace_call_many(p),
+            "debug_traceBlock" => self.debug_trace_raw_block(p),
             "trace_block" => self.trace_block(p),
             "trace_transaction" => self.trace_transaction(p),
             "trace_call" => self.trace_call(p),
@@ -693,6 +704,8 @@ impl Node {
             "trace_rawTransaction" => self.trace_raw_transaction(p),
             "trace_replayTransaction" => self.trace_replay_transaction(p),
             "trace_replayBlockTransactions" => self.trace_replay_block_transactions(p),
+            "trace_get" => self.trace_get(p),
+            "trace_filter" => self.trace_filter(p),
             _ => return None,
         })
     }
@@ -710,15 +723,47 @@ impl Node {
         if block.number() == 0 {
             return Err(RpcError::new(-32000, "genesis is not traceable"));
         }
+        self.geth_block_traces(&block, &opts)
+    }
+
+    /// reth's `debug_trace_raw_block` (`debug_traceBlock`): [`Self::debug_trace_block`] for an
+    /// RLP-encoded block, which need not be in the chain but whose parent must.
+    fn debug_trace_raw_block(&self, p: &Value) -> Result<Value, RpcError> {
+        let raw: Bytes = param(p, 0)?;
+        let opts: GethDebugTracingOptions = param::<Option<_>>(p, 1)?.unwrap_or_default();
+        let block = alloy_consensus::Block::<SignedTx>::decode(&mut raw.as_ref())
+            .map_err(|error| RpcError::internal(format!("failed to decode raw block {error}")))?;
+        let senders = block
+            .body
+            .transactions
+            .iter()
+            .map(SignerRecoverable::recover_signer)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| RpcError::invalid_params("invalid transaction signature".into()))?;
+        let block = StoredBlock {
+            hash: block.header.hash_slow(),
+            tx_hashes: block.body.transactions.iter().map(SignedTx::trie_hash).collect(),
+            header: block.header,
+            transactions: block.body.transactions,
+            senders,
+            receipts: Vec::new(),
+            changes: None,
+        };
+        self.geth_block_traces(&block, &opts)
+    }
+
+    /// reth's `trace_block`: every transaction of `block` traced for `opts`, each as a
+    /// `{txHash, result}`.
+    fn geth_block_traces(&self, block: &StoredBlock, opts: &GethDebugTracingOptions) -> Result<Value, RpcError> {
         let budget = Rc::default();
         let traces = self.trace_transactions(
-            &block,
+            block,
             0..block.transactions.len(),
-            || Ok(RevmTracer::geth(DebugInspector::new(opts.clone()).map_err(Self::inspector_error)?, &opts, &budget)),
+            || Ok(RevmTracer::geth(DebugInspector::new(opts.clone()).map_err(Self::inspector_error)?, opts, &budget)),
             |index, tx, inspector, detached, evm| {
                 let hash = block.tx_hashes[index];
                 let context = TransactionContext { block_hash: Some(block.hash), tx_index: Some(index), tx_hash: Some(hash) };
-                let result = Self::geth_trace(inspector, &opts, Some(context), tx, detached, evm)?;
+                let result = Self::geth_trace(inspector, opts, Some(context), tx, detached, evm)?;
                 Ok(TraceResult::Success { result, tx_hash: Some(hash) })
             },
         )?;
@@ -844,14 +889,113 @@ impl Node {
         opts: &GethDebugTracingOptions,
     ) -> Result<Value, RpcError> {
         // reth makes the tracer before revm validates the transaction (its chain id first).
+        DebugInspector::new(opts.clone()).map_err(Self::inspector_error)?;
+        let (trace, _) = Self::geth_call_on(evm, &tx()?, opts, &Rc::default())?;
+        Ok(json!(trace))
+    }
+
+    /// Runs the call `tx` on `evm` under a `DebugInspector` for `opts`: its trace, and its
+    /// result and pending state.
+    fn geth_call_on(
+        evm: &mut Evm<'_, BaseEvmTypes>,
+        tx: &Recovered<BaseTxEnvelope>,
+        opts: &GethDebugTracingOptions,
+        budget: &Rc<Cell<usize>>,
+    ) -> Result<(GethTrace, TxResultWithState<BaseEvmTypes>), RpcError> {
         let inspector = DebugInspector::new(opts.clone()).map_err(Self::inspector_error)?;
-        let tx = &tx()?;
-        let inspector = Shared::new(RevmTracer::geth(inspector, opts, &Rc::default()));
+        let inspector = Shared::new(RevmTracer::geth(inspector, opts, budget));
         evm.set_inspector(inspector.handle());
         let detached = evm.transact(tx).map(ExecutedTx::detach);
         evm.clear_inspector();
         let detached = detached.map_err(Self::handler_error)?;
-        Ok(json!(Self::geth_trace(inspector.into_inner(), opts, None, tx, &detached, evm)?))
+        let trace = Self::geth_trace(inspector.into_inner(), opts, None, tx, &detached, evm)?;
+        Ok((trace, detached))
+    }
+
+    /// reth's `debug_traceCallMany`: bundles of requests traced as `debug_traceCall` traces one,
+    /// each over the ones before it, on block `blockNumber`'s environment and state after its first
+    /// `transactionIndex` transactions (all by default); each bundle runs a block and 12 seconds
+    /// after the one before it. The state overrides apply before the first request only.
+    fn debug_trace_call_many(&self, p: &Value) -> Result<Value, RpcError> {
+        let bundles: Vec<Bundle<BaseTransactionRequest>> = param(p, 0)?;
+        let context: StateContext = param::<Option<_>>(p, 1)?.unwrap_or_default();
+        let opts: GethDebugTracingCallOptions = param::<Option<_>>(p, 2)?.unwrap_or_default();
+        if bundles.is_empty() {
+            return Err(RpcError::invalid_params("bundles are empty.".into()));
+        }
+        let target = context.block_number.unwrap_or_default();
+        let block = self.find_block(Some(&json!(target)))?.ok_or_else(|| Self::block_not_found(Some(&json!(target))))?;
+        let replayed = context.transaction_index.unwrap_or_default().index().unwrap_or(block.transactions.len());
+        // reth reads the block's own state when all its transactions run, but a pending block's.
+        if target.is_pending() || replayed != block.transactions.len() {
+            return self.replay(&block, |executor, transactions, parent| {
+                for tx in transactions.iter().take(replayed) {
+                    executor.execute_transaction(tx).map_err(Self::handler_error)?;
+                }
+                let evm = executor.evm_mut();
+                let call = CallBlock {
+                    parent: Arc::clone(parent),
+                    env: *evm.block(),
+                    spec_timestamp: block.header.timestamp,
+                    forecast_millis: None,
+                };
+                self.reconfigure_for_call(evm, &call);
+                let chain = self.chain.read().expect("chain lock");
+                self.trace_bundles(&chain, evm, &call, &bundles, &opts)
+            });
+        }
+        let call = self.call_block(Some(&json!(block.hash)), false)?;
+        let chain = self.chain.read().expect("chain lock");
+        let state = self.rpc_state(&chain, &call.parent)?;
+        let mut evm = self.call_evm(&chain, &state, &call, super::call::CallKind::Call);
+        self.trace_bundles(&chain, &mut evm, &call, &bundles, &opts).map_err(|error| state.read_error(error))
+    }
+
+    /// The traces of `bundles` on `evm`, a call EVM on `call`'s environment.
+    fn trace_bundles(
+        &self,
+        chain: &crate::Chain,
+        evm: &mut Evm<'_, BaseEvmTypes>,
+        call: &CallBlock,
+        bundles: &[Bundle<BaseTransactionRequest>],
+        opts: &GethDebugTracingCallOptions,
+    ) -> Result<Value, RpcError> {
+        // reth makes the tracer once the state is ready.
+        DebugInspector::new(opts.tracing_options.clone()).map_err(Self::inspector_error)?;
+        let mut state_overrides = opts.state_overrides.clone();
+        let budget = Rc::default();
+        let mut env = call.env;
+        let mut traces = Vec::with_capacity(bundles.len());
+        for (bundle_index, bundle) in bundles.iter().enumerate() {
+            let mut bundle_traces = Vec::with_capacity(bundle.transactions.len());
+            for (index, request) in bundle.transactions.iter().enumerate() {
+                let overrides = state_overrides.take();
+                let mut at =
+                    CallBlock { parent: Arc::clone(&call.parent), env, spec_timestamp: call.spec_timestamp, forecast_millis: None };
+                if let Some(block_overrides) = &bundle.block_override {
+                    Self::apply_block_overrides(&mut at.env, block_overrides);
+                }
+                evm.set_block(at.env);
+                if request.as_base_tx().is_some() {
+                    if let Some(overrides) = &overrides {
+                        Self::apply_state_overrides(evm, overrides)?;
+                    }
+                    return Err(RpcError::invalid_params(BASE_TX_UNSUPPORTED.into()));
+                }
+                let request: TransactionRequest = request.clone().into();
+                let (tx, gas, nonce) =
+                    self.prepare_call_on(chain, evm, &request, &at, overrides.as_ref(), bundle.block_override.as_ref())?;
+                let (trace, detached) = Self::geth_call_on(evm, &tx.recovered(gas, nonce)?, &opts.tracing_options, &budget)?;
+                if index + 1 < bundle.transactions.len() || bundle_index + 1 < bundles.len() {
+                    evm.commit_source(&detached.pending_state);
+                }
+                bundle_traces.push(trace);
+            }
+            env.number += U256::from(1);
+            env.timestamp += U256::from(12);
+            traces.push(bundle_traces);
+        }
+        Ok(json!(traces))
     }
 
     /// `DebugInspector::get_result` for a transaction `evm` ran but did not commit, with the
@@ -1041,6 +1185,69 @@ impl Node {
         let Some((block, index)) = self.indexed_transaction(&hash) else { return Ok(Value::Null) };
         let mut traces = self.parity_traces(&block, index..index + 1)?;
         Ok(json!(traces.pop().expect("one transaction is traced")))
+    }
+
+    /// reth's `trace_get`: the parity trace of an included transaction at a `traceAddress`, or
+    /// `null`.
+    fn trace_get(&self, p: &Value) -> Result<Value, RpcError> {
+        let hash: B256 = param(p, 0)?;
+        let indices: Vec<Index> = param(p, 1)?;
+        let Some((block, index)) = self.indexed_transaction(&hash) else { return Ok(Value::Null) };
+        let traces = self.parity_traces(&block, index..index + 1)?;
+        let address: Vec<usize> = indices.into_iter().map(usize::from).collect();
+        Ok(json!(traces.into_iter().flatten().find(|trace| trace.trace.trace_address == address)))
+    }
+
+    /// reth's `trace_filter`: the parity traces of the canonical blocks `fromBlock` to `toBlock`
+    /// (the head by default, at most [`TRACE_FILTER_BLOCKS_MAX`] apart) that match the addresses,
+    /// past the first `after`, at most `count` (Base has no block rewards).
+    fn trace_filter(&self, p: &Value) -> Result<Value, RpcError> {
+        let filter: TraceFilter = param(p, 0)?;
+        let matcher = filter.matcher();
+        let (latest, earliest) = {
+            let chain = self.chain.read().expect("chain lock");
+            (chain.head().number(), chain.earliest())
+        };
+        let start = filter.from_block.unwrap_or(latest);
+        let end = filter.to_block.unwrap_or(latest);
+        for number in [start, end] {
+            if number > latest {
+                return Err(RpcError::new(-32001, format!("block not found: {}", BlockId::number(number))));
+            }
+        }
+        if start < earliest {
+            return Err(Self::pruned(start, earliest));
+        }
+        if start > end {
+            return Err(RpcError::invalid_params("invalid parameters: fromBlock cannot be greater than toBlock".into()));
+        }
+        if end - start > TRACE_FILTER_BLOCKS_MAX {
+            return Err(RpcError::invalid_params(format!(
+                "Block range too large; currently limited to {TRACE_FILTER_BLOCKS_MAX} blocks"
+            )));
+        }
+        let mut after = filter.after.map(|after| usize::try_from(after).unwrap_or(usize::MAX));
+        let count = filter.count.map(|count| usize::try_from(count).unwrap_or(usize::MAX));
+        let mut traces = Vec::new();
+        for number in start..=end {
+            let block = self.chain.read().expect("chain lock").canonical_block(number);
+            let Some(block) = block.filter(|block| !block.transactions.is_empty()) else { continue };
+            let matched = self.parity_traces(&block, 0..block.transactions.len())?.into_iter().flatten();
+            traces.extend(matched.filter(|trace| matcher.matches(&trace.trace)));
+            // reth's `apply_trace_filter_pagination`, after each block.
+            if let Some(cutoff) = after.filter(|cutoff| *cutoff < traces.len()) {
+                traces.drain(..cutoff);
+                after = None;
+            }
+            if let Some(count) = count.filter(|count| after.is_none() && *count < traces.len()) {
+                traces.truncate(count);
+                return Ok(json!(traces));
+            }
+        }
+        if after.is_some_and(|cutoff| cutoff >= traces.len()) {
+            return Ok(json!([]));
+        }
+        Ok(json!(traces))
     }
 
     /// reth's `trace_call`: the request run as `eth_call` runs it (reth's `prepare_call_env`)
@@ -1286,7 +1493,7 @@ impl Node {
 
     /// The localized parity traces of `block`'s transactions in `traced`, with reth's
     /// `TracingInspectorConfig::default_parity`.
-    fn parity_traces(&self, block: &StoredBlock, traced: Range<usize>) -> Result<Vec<Vec<Value>>, RpcError> {
+    fn parity_traces(&self, block: &StoredBlock, traced: Range<usize>) -> Result<Vec<Vec<LocalizedTransactionTrace>>, RpcError> {
         let budget = Rc::default();
         self.trace_transactions(
             block,
@@ -1308,7 +1515,7 @@ impl Node {
                 for trace in &mut traces {
                     Self::revm_parity_trace(&mut trace.trace);
                 }
-                Ok(traces.iter().map(|trace| json!(trace)).collect())
+                Ok(traces)
             },
         )
     }
@@ -1914,9 +2121,10 @@ fa5000";
     /// [`COUNTER`]. The call instruction's `vmTrace` entry costs the gas it forwarded, leaves the
     /// gas left after its callee returned, pushes the result, writes only the returned byte and
     /// holds the callee's trace; state diffs add an account that did not exist, leave out one
-    /// touched but still empty, and `trace_callMany` runs each call over the ones before it.
+    /// touched but still empty, and `trace_callMany` runs each call over the ones before it. Then
+    /// `trace_get`, `trace_filter`, `debug_traceCallMany` and `debug_traceBlock` over the block.
     #[test]
-    fn trace_results_record_vm_traces_and_state_diffs_as_reth() {
+    fn trace_results_filters_and_bundles_trace_as_reth() {
         let root = "0x00000000000000000000000000000000000000c2";
         let returner = "0x00000000000000000000000000000000000000c1";
         let (transfer, sender) = signed(0, COUNTER.parse().unwrap(), 1, Bytes::new());
@@ -2024,5 +2232,39 @@ fa5000";
         assert_eq!(call(&node, "trace_replayTransaction", json!([B256::repeat_byte(9), ["trace"]]))["result"], Value::Null);
         assert_eq!(call(&node, "trace_replayBlockTransactions", json!(["0x9", ["trace"]]))["result"], Value::Null);
         assert_eq!(error("trace_call", json!([counter, ["trace"], "0x9"])), json!({ "code": -32001, "message": "block not found: 0x9" }));
+
+        // trace_get by `traceAddress`, and trace_filter by address and page over the block's
+        // four traces (the L1 attributes deposit, the deposit's two, the transfer).
+        let localized = call(&node, "trace_transaction", json!([hashes[1]]))["result"].clone();
+        assert_eq!(call(&node, "trace_get", json!([hashes[1], ["0x0"]]))["result"], localized[1]);
+        assert_eq!(call(&node, "trace_get", json!([hashes[1], []]))["result"], localized[0]);
+        assert_eq!(call(&node, "trace_get", json!([hashes[1], ["0x1"]]))["result"], Value::Null);
+        let filter = |filter: Value| call(&node, "trace_filter", json!([filter]));
+        assert_eq!(filter(json!({ "fromBlock": "0x1", "toAddress": [returner] }))["result"], json!([localized[1]]));
+        assert_eq!(filter(json!({ "after": 1, "count": 1 }))["result"], json!([localized[0]]));
+        assert_eq!(filter(json!({ "after": 4 }))["result"], json!([]));
+        assert_eq!(filter(json!({ "toBlock": "0x5" }))["error"], json!({ "code": -32001, "message": "block not found: 0x5" }));
+        assert_eq!(
+            filter(json!({ "fromBlock": "0x1", "toBlock": "0x0" }))["error"],
+            json!({ "code": -32602, "message": "invalid parameters: fromBlock cannot be greater than toBlock" })
+        );
+
+        // debug_traceCallMany before the block's transactions: the second bundle sees the first's
+        // slot.
+        let diff = json!({ "tracer": "prestateTracer", "tracerConfig": { "diffMode": true } });
+        let context = json!({ "blockNumber": "0x1", "transactionIndex": 0 });
+        let bundles = json!([{ "transactions": [counter] }, { "transactions": [counter] }]);
+        let many = call(&node, "debug_traceCallMany", json!([bundles, context, diff]))["result"].clone();
+        assert_eq!(many[0][0]["post"][COUNTER]["storage"], json!({ word(0): word(1) }));
+        assert_eq!(many[1][0]["post"][COUNTER]["storage"], json!({ word(0): word(2) }));
+        assert_eq!(error("debug_traceCallMany", json!([[]])), json!({ "code": -32602, "message": "bundles are empty." }));
+        // debug_traceBlock traces the block's RLP as debug_traceBlockByNumber traces the block.
+        let raw = call(&node, "debug_getRawBlock", json!(["0x1"]))["result"].clone();
+        let by_number = call(&node, "debug_traceBlockByNumber", json!(["0x1", { "tracer": "callTracer" }]))["result"].clone();
+        assert_eq!(call(&node, "debug_traceBlock", json!([raw, { "tracer": "callTracer" }]))["result"], by_number);
+        assert_eq!(
+            error("debug_traceBlock", json!(["0x01"])),
+            json!({ "code": -32603, "message": "failed to decode raw block unexpected string" })
+        );
     }
 }

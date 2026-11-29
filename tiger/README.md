@@ -238,10 +238,10 @@ through `tiger diff-adapter` and `tiger cl-diff-adapter`, built with
 - **base-reth's datadir format:** MDBX, static files and RocksDB, byte-identical, with crash
   recovery in the same order base-reth uses.
 - **JSON-RPC:** the `eth_*` methods Base nodes serve, including proofs, state overrides and
-  sequencer forwarding, `debug_getRaw*`, tracing (`debug_traceBlockByNumber/ByHash`,
-  `debug_traceTransaction` and `debug_traceCall` with every built-in tracer, `trace_block`,
-  `trace_transaction`, `trace_call`, `trace_callMany`, `trace_rawTransaction` and
-  `trace_replay*`), matching base-reth's responses, and `debug_executionWitness` for recent
+  sequencer forwarding, `debug_getRaw*`, tracing (`debug_traceBlock*`,
+  `debug_traceTransaction`, `debug_traceCall` and `debug_traceCallMany` with every built-in
+  tracer, `trace_block`, `trace_transaction`, `trace_get`, `trace_filter`, `trace_call`,
+  `trace_callMany`, `trace_rawTransaction` and `trace_replay*`), matching base-reth's responses, and `debug_executionWitness` for recent
   blocks.
 - **Proofs history** (`--proofs-history`): `eth_getProof` and `debug_executionWitness` for past
   blocks over a retention window, in base-reth's proofs-history format, so a node starts from
