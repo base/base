@@ -2,9 +2,9 @@
 
 use std::{
     collections::BTreeMap,
-    io::Read,
+    io::{Read, Write},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use alloy_primitives::hex;
@@ -48,6 +48,8 @@ pub struct NodeClient {
     /// Set by [`Self::enable_coverage_sink`]: edge hit counts summed over every reading that is
     /// not returned by [`Self::send_covered`].
     sink: Option<Arc<Mutex<BTreeMap<u64, u64>>>>,
+    /// From `BASE_DIFF_SEND_LOG`: file every JSON-RPC send is timed into (see [`Self::log_send`]).
+    send_log: Option<std::path::PathBuf>,
 }
 
 impl NodeClient {
@@ -80,6 +82,7 @@ impl NodeClient {
             http,
             coverage: None,
             sink: None,
+            send_log: std::env::var_os("BASE_DIFF_SEND_LOG").map(Into::into),
         })
     }
 
@@ -223,6 +226,18 @@ impl NodeClient {
         reply
     }
 
+    /// Appends `<unix ms> <line>` to the `BASE_DIFF_SEND_LOG` file, when set. Every send logs a
+    /// `start` line (node, URL, first 600 characters of the body) and a `done` or `failed` line
+    /// with its duration, so a node that hangs or dies is matched to the request it was answering
+    /// (the request log only records generated cases, not minimization or retry sends).
+    fn log_send(&self, line: impl FnOnce() -> String) {
+        let Some(path) = &self.send_log else { return };
+        let millis = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{millis} {}", line());
+        }
+    }
+
     fn post_raw(&self, url: &str, body: &str, token: Option<&str>) -> Reply {
         let mut request = self
             .http
@@ -232,10 +247,20 @@ impl NodeClient {
         if let Some(token) = token {
             request = request.bearer_auth(token);
         }
+        let started = Instant::now();
+        self.log_send(|| {
+            format!("start {} {url} {}", self.name, body.chars().take(600).collect::<String>())
+        });
         let response = match request.send() {
             Ok(response) => response,
-            Err(error) => return Reply::Transport(error.to_string()),
+            Err(error) => {
+                self.log_send(|| {
+                    format!("failed {} {}ms", self.name, started.elapsed().as_millis())
+                });
+                return Reply::Transport(error.to_string());
+            }
         };
+        self.log_send(|| format!("done {} {}ms", self.name, started.elapsed().as_millis()));
         let status = response.status();
         let mut text = String::new();
         if let Err(error) = response.take(Self::MAX_RESPONSE + 1).read_to_string(&mut text) {

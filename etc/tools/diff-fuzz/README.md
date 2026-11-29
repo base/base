@@ -243,6 +243,12 @@ as `eth_call` to `eth_estimateGas`), or edit single characters of the body to re
 features, distinct edges per node, corpus size, kept requests by origin, mutation operator, and
 method, and a timeline with one sample per round.
 
+`BASE_DIFF_SEND_LOG=<file>` (any command that talks to live nodes) appends a `<unix ms> start
+<node> <url> <body prefix>` line before every JSON-RPC send and a `done` or `failed` line with its
+duration after it. `--request-log` records only generated cases; the send log also has minimization
+and retry sends, so a node that hangs, dies, or runs out of memory can be matched to the request it
+was answering.
+
 ## Differential trie fuzzing
 
 `trie-fuzz` compares state root code directly, without executing transactions: every adapter gets

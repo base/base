@@ -299,7 +299,12 @@ impl RpcCompare {
                 _ => out.push(c),
             }
         }
-        out
+        // Object keys that are data, such as the addresses of a prestate trace, its storage
+        // slots, or a 4byte trace's `selector-size` keys, collapse to one shape.
+        out.split('.')
+            .map(|segment| if segment.starts_with("0x") { "<key>" } else { segment })
+            .collect::<Vec<_>>()
+            .join(".")
     }
 }
 
@@ -398,5 +403,9 @@ mod tests {
     #[test]
     fn shapes_drop_indices() {
         assert_eq!(RpcCompare::shape("result.logs[12].topics[0]"), "result.logs[].topics[]");
+        assert_eq!(
+            RpcCompare::shape("result[3].result.0x00000000000000000000000000000000000000aa.balance"),
+            "result[].result.<key>.balance"
+        );
     }
 }

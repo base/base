@@ -720,7 +720,8 @@ impl RpcCampaign {
             .or_else(|| Self::override_order(case, &replies))
             .or_else(|| Self::persisted_blockhash(case, head, &normalized))
             .or_else(|| Self::precompile_delegation(case, &normalized))
-            .or_else(|| Self::overflowing_balance(case, &normalized));
+            .or_else(|| Self::overflowing_balance(case, &normalized))
+            .or_else(|| Self::proofs_history_lag(&normalized));
         if Self::simulate_encoding_only(case, &normalized) {
             *summary
                 .lock()
@@ -1230,6 +1231,25 @@ impl RpcCampaign {
         Some((cause, base))
     }
 
+    /// base-reth's proofs history can lag its head and refuse the newest blocks with -32603 "no
+    /// state found for block number N", which tiger answers from memory (accepted by the
+    /// proofs-history work).
+    pub const KNOWN_BASE_PROOFS_HISTORY_LAG: &str = "base: proofs history behind its head";
+
+    /// base answered -32603 "no state found for block number" and every other node answered
+    /// with a result: base is left out (see [`Self::KNOWN_BASE_PROOFS_HISTORY_LAG`]).
+    pub fn proofs_history_lag(normalized: &[(String, Value)]) -> Option<(&'static str, usize)> {
+        let base = normalized.iter().position(|(n, _)| n == "base")?;
+        let error = &normalized[base].1["error"];
+        (error["code"] == json!(-32603)
+            && error["message"].as_str()?.starts_with("no state found for block number")
+            && normalized
+                .iter()
+                .enumerate()
+                .all(|(i, (_, v))| i == base || v.get("result").is_some()))
+        .then_some((Self::KNOWN_BASE_PROOFS_HISTORY_LAG, base))
+    }
+
     /// [`Self::KNOWN_BASE_PERSISTED_BLOCKHASH`] with base's index, when `case` can reach it: an
     /// eth\_call or eth\_estimateGas whose `number` override N is above its state block B, so a
     /// BLOCKHASH(n) with B < n < N, n ≥ N − 256, and n ≤ head − 5 is possible, and
@@ -1332,7 +1352,7 @@ impl RpcCampaign {
     }
 
     /// [`Self::ACCEPTED_PRECOMPILE_DELEGATION`] with base's index, when the nodes disagree on
-    /// an eth\_call, eth\_estimateGas or eth\_createAccessList whose state overrides give a
+    /// an eth\_call, eth\_estimateGas, eth\_createAccessList or debug\_traceCall whose state overrides give a
     /// precompile address (0x01 to 0x11, or 0x100) code `0xef0100` followed by an address, or
     /// give a Base native precompile address (see [`Self::is_native_precompile`]) code while
     /// that address is the call's target or the target of a delegation in the overrides.
@@ -1344,13 +1364,19 @@ impl RpcCampaign {
         if normalized.iter().all(|(_, v)| *v == normalized[base].1)
             || !matches!(
                 case.method.as_str(),
-                "eth_call" | "eth_estimateGas" | "eth_createAccessList"
+                "eth_call" | "eth_estimateGas" | "eth_createAccessList" | "debug_traceCall"
             )
         {
             return None;
         }
         let body: Value = serde_json::from_str(&case.body).ok()?;
-        let delegated = body["params"][2].as_object()?.iter().any(|(address, o)| {
+        // debug_traceCall carries its overrides inside the trace options.
+        let overrides = if case.method == "debug_traceCall" {
+            body["params"][2]["stateOverrides"].as_object()?
+        } else {
+            body["params"][2].as_object()?
+        };
+        let delegated = overrides.iter().any(|(address, o)| {
             let precompile = address
                 .strip_prefix("0x")
                 .filter(|hex| hex.len() == 40)
@@ -1363,7 +1389,6 @@ impl RpcCampaign {
             let code = o["code"].as_str().unwrap_or_default().to_lowercase();
             precompile && code.len() == 2 + 46 && code.starts_with("0xef0100")
         });
-        let overrides = body["params"][2].as_object()?;
         let lower = |v: &Value| v.as_str().unwrap_or_default().to_lowercase();
         let reached: Vec<String> = std::iter::once(lower(&body["params"][0]["to"]))
             .chain(overrides.values().filter_map(|o| {
@@ -2327,6 +2352,13 @@ mod tests {
         assert_eq!(RpcCampaign::precompile_delegation(&case(past, &delegation), &ok), None);
         let high = "0x1000000000000000000000000000000000000004";
         assert_eq!(RpcCampaign::precompile_delegation(&case(high, &delegation), &ok), None);
+        // debug_traceCall has its overrides in the trace options.
+        let traced = RpcCase::new(
+            "trace",
+            "debug_traceCall",
+            json!([{"to": identity}, "latest", {"stateOverrides": {identity: {"code": delegation}}, "tracer": "callTracer"}]),
+        );
+        assert!(RpcCampaign::precompile_delegation(&traced, &ok).is_some());
         // Base native precompiles: any code the override gives one, when the call reaches it
         // directly or through a delegation in the overrides.
         for native in [

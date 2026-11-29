@@ -144,7 +144,7 @@ impl RpcCase {
 }
 
 /// Method families and their relative weights.
-pub const FAMILIES: [(&str, u64); 15] = [
+pub const FAMILIES: [(&str, u64); 16] = [
     ("state", 14),
     ("call", 14),
     ("estimate", 8),
@@ -157,6 +157,7 @@ pub const FAMILIES: [(&str, u64); 15] = [
     ("trace", 10),
     ("parity", 6),
     ("witness", 3),
+    ("proofs", 1),
     ("base", 3),
     ("misc", 2),
     ("malformed", 9),
@@ -242,6 +243,7 @@ impl<'a> RpcGen<'a> {
             "trace" => self.trace(),
             "parity" => self.parity(),
             "witness" => self.witness(),
+            "proofs" => self.proofs(),
             "base" => self.base(),
             "misc" => {
                 // `eth_accounts` and `eth_protocolVersion` are left out: their answers are each
@@ -1401,6 +1403,25 @@ impl<'a> RpcGen<'a> {
             case.shape = format!("{}:{label}", case.shape);
         }
         case
+    }
+
+    /// Proofs history (`--proofs-history`): `eth_getProof` at a recent chain block with present
+    /// and absent accounts, set and never-set slots and sometimes more than 1024 keys, and
+    /// `debug_proofsSyncStatus`.
+    fn proofs(&mut self) -> RpcCase {
+        if self.rng.chance(10) {
+            return RpcCase::new("proofs", "debug_proofsSyncStatus", json!([]));
+        }
+        let block = Self::q(self.head().saturating_sub(self.rng.below(160)));
+        let address =
+            if self.rng.chance(80) { self.address() } else { Address::from_word(self.rng.b256()) };
+        let count = match self.rng.below(20) {
+            0 => self.rng.range(1020, 1100),
+            1..4 => self.rng.range(8, 64),
+            _ => self.rng.below(5),
+        };
+        let keys: Vec<B256> = (0..count).map(|_| self.slot(&address)).collect();
+        RpcCase::new("proofs", "eth_getProof", json!([address, keys, block]))
     }
 
     /// `debug_executionWitness` by block number or tag, and by hash.
