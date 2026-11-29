@@ -30,6 +30,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const WITNESS_WORKERS: usize = 16;
 /// A witness fetch slower than this is logged.
 const SLOW_WITNESS: Duration = Duration::from_secs(10);
+/// How often, and how many times, a witness is asked again while the upstream does not have its
+/// block yet (10 s in all).
+const UNKNOWN_BLOCK_POLL: Duration = Duration::from_millis(250);
+const UNKNOWN_BLOCK_POLLS: usize = 40;
 /// Fetches of one block's witness before its import fails.
 const MAX_WITNESS_ATTEMPTS: usize = 3;
 /// Fetched witnesses kept until taken; older ones (of blocks that never came) are dropped.
@@ -450,7 +454,17 @@ impl Witnesses {
                     let job = receiver.lock().expect("witness jobs").recv();
                     let Ok((hash, number, by_hash)) = job else { return };
                     let started = std::time::Instant::now();
-                    let witness = upstream.execution_witness(hash, number, by_hash);
+                    let mut witness = upstream.execution_witness(hash, number, by_hash);
+                    // A block prefetched before the upstream imported it: asked again shortly,
+                    // rather than spending one of the import's attempts. (By hash, a block the
+                    // upstream lacks may be a reorged-out one that never comes.)
+                    for _ in 0..UNKNOWN_BLOCK_POLLS {
+                        if by_hash || !witness.as_ref().is_err_and(|error| error.contains("-32001")) {
+                            break;
+                        }
+                        thread::sleep(UNKNOWN_BLOCK_POLL);
+                        witness = upstream.execution_witness(hash, number, by_hash);
+                    }
                     let took = started.elapsed();
                     if let Err(error) = &witness {
                         eprintln!("tiger: witness of block {number} {hash} (by hash: {by_hash}) failed after {took:?}: {error}");
