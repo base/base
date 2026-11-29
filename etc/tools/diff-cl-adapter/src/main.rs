@@ -72,9 +72,10 @@ const DROP_TARGETS: &[&str] = &[
     "l1_retrieval",
 ];
 
-/// What the engine actor logs (at trace, which the adapter always enables for `engine`) after
-/// each drain, right before it waits for its next request.
-const ENGINE_DRAINED: &str = "[ENGINE] tasks drained";
+/// What the engine actor logs at the end of every drain, right before it waits for its next
+/// request: whether it sent derivation a new safe head. A reset also logs the second one midway,
+/// right before the drain's own closing check.
+const ENGINE_DRAINED: [&str; 2] = ["Safe head unchanged", "Attempted L2 Safe Head Update"];
 
 /// How many of an op's last log lines the triage list keeps.
 const TRIAGE_LOGS: usize = 40;
@@ -95,7 +96,7 @@ struct Observed {
     /// The worst wakeup lag the last settle saw, in microseconds.
     settle_lag_us: AtomicU64,
     /// A request went to the engine actor, which has not finished draining since. The engine
-    /// handles a request and its follow-up work (a reset walk, say) before it logs
+    /// handles a request and its follow-up work (a reset walk, say) before it logs one of
     /// [`ENGINE_DRAINED`] and waits for the next one; no log or request marks the gaps between.
     engine_pending: AtomicBool,
     /// The engine actor's request channel, to tell whether a drain left requests queued.
@@ -161,10 +162,10 @@ impl<S: Subscriber> Layer<S> for ObserveLayer {
             return;
         }
         self.0.events.fetch_add(1, Ordering::Relaxed);
-        if *meta.level() == Level::TRACE && meta.target() == "engine" {
+        if *meta.level() == Level::INFO && meta.target() == "engine" {
             let mut fields = Fields::default();
             event.record(&mut fields);
-            if fields.message == ENGINE_DRAINED {
+            if ENGINE_DRAINED.contains(&fields.message.as_str()) {
                 self.0.engine_drained();
             }
         }
@@ -643,7 +644,7 @@ fn main() -> eyre::Result<()> {
         .with(log_to_stderr.then(|| {
             tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_ansi(false)
         }))
-        .with(tracing_subscriber::filter::EnvFilter::new(format!("{filter},engine=trace")))
+        .with(tracing_subscriber::filter::EnvFilter::new(filter))
         .init();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     let mut adapter =
