@@ -707,6 +707,23 @@ fn collapse_siblings(targets: &[(Nibbles, &[Bytes])], all: &[(Nibbles, &[Bytes])
         }
     }
     let mut out = subtrie_siblings(targets, all, &emptied);
+    // base-reth's sparse trie asks for a proof of a collapse sibling only when it is blinded:
+    // one the proof of a key in `all` holds is revealed, and its zero-padded proof not recorded.
+    let mut revealed: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for (path, proof) in all {
+        let mut depth = 0;
+        for pair in proof.windows(2) {
+            match TrieNode::decode(&mut &pair[0][..]) {
+                Ok(TrieNode::Branch(_)) => depth += 1,
+                Ok(TrieNode::Extension(extension)) => depth += extension.key.len(),
+                _ => break,
+            }
+            if depth > path.len() {
+                break;
+            }
+            revealed.insert(path.slice(..depth).to_vec());
+        }
+    }
     for (path, (present, deleted)) in branches {
         let left = present & !deleted;
         if left.count_ones() > 1 {
@@ -716,7 +733,9 @@ fn collapse_siblings(targets: &[(Nibbles, &[Bytes])], all: &[(Nibbles, &[Bytes])
             if left & (1 << nibble) != 0 {
                 let mut child = path.clone();
                 child.push(nibble);
-                out.push(Nibbles::from_nibbles(child));
+                if !revealed.contains(&child) {
+                    out.push(Nibbles::from_nibbles(child));
+                }
             }
         }
     }
@@ -1224,6 +1243,34 @@ mod tests {
         assert_eq!(run("0x600060075500", &[7, 338, 118]), [true, true, false], "child 0's leaf of the branch sibling");
         // SSTORE(7, 0), SSTORE(113, 0), STOP.
         assert_eq!(run("0x6000600755600060715500", &[7, 113, 3]), [true, true, true], "the remaining leaf");
+    }
+
+    /// A collapse sibling that another key's proof already holds is revealed in base-reth's
+    /// sparse trie, which then proves nothing more: clearing slot 1 (b1…) leaves the storage
+    /// root its `1` child, a branch the write of slot 16 (1b…) passes through, so slot 257's leaf
+    /// (10…, on the sibling's zero-padded path) stays out of the witness.
+    #[test]
+    fn built_witness_proves_no_collapse_sibling_another_key_reveals() {
+        let contract: Address = "0x00000000000000000000000000000000000000c5".parse().unwrap();
+        let storage: serde_json::Map<String, serde_json::Value> =
+            [1u64, 16, 257].iter().map(|n| (format!("0x{n:064x}"), json!("0x01"))).collect();
+        let node = node_with(
+            0,
+            json!({ "extraData": "0x0100000032000000060000000000000000", "alloc": {
+                // SSTORE(1, 0), SSTORE(16, 2), STOP.
+                contract.to_string(): { "balance": "0x0", "code": "0x6000600155600260105500", "storage": storage }
+            } }),
+        );
+        let transactions = [call(contract, 1)];
+        let (block, reads) = block_with_reads(&node, &transactions);
+        let (witness, leaf) = {
+            let chain = node.chain.read().unwrap();
+            let parent = chain.block(&block.header.parent_hash).unwrap();
+            let leaf = chain.state_after(&parent).unwrap().proof(contract, &[U256::from(257)]).unwrap().storage[0].proof.last().unwrap().clone();
+            (build_witness(&chain, &block, &reads).unwrap(), leaf)
+        };
+        assert!(!witness.state.contains(&leaf), "slot 257's leaf");
+        verify(&node, &block, witness, &transactions).expect("the witness verifies");
     }
 
     /// A contract the block creates: its code and the slots its constructor writes (which load
