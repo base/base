@@ -329,7 +329,12 @@ impl PartialState {
             let (owner, path, rlp) = match item {
                 Pending::Hash(owner, path, hash) => match by_hash.get(&hash) {
                     Some(rlp) => {
-                        txn.put(table, &Self::node_key(owner, &path), rlp)?;
+                        // Most of a witness is already stored (the parent's state the last commit
+                        // wrote): rewriting a row with the same node only dirties its page.
+                        let key = Self::node_key(owner, &path);
+                        if txn.get(table, &key)?.is_none_or(|stored| stored != &rlp[..]) {
+                            txn.put(table, &key, rlp)?;
+                        }
                         (owner, path, rlp.to_vec())
                     }
                     None if on_key_path(&owner, &path) => {
@@ -370,7 +375,10 @@ impl PartialState {
                     match owner {
                         None => {
                             let (account, storage_root) = Self::decode_account_leaf(&leaf.value)?;
-                            txn.put(accounts, key.as_slice(), &account.to_bytes())?;
+                            let bytes = account.to_bytes();
+                            if txn.get(accounts, key.as_slice())?.is_none_or(|stored| stored != &bytes[..]) {
+                                txn.put(accounts, key.as_slice(), &bytes)?;
+                            }
                             if storage_root != EMPTY_ROOT_HASH {
                                 stack.push(Pending::Hash(Some(key), Nibbles::new(), storage_root));
                             }
@@ -379,8 +387,10 @@ impl PartialState {
                             let value = Self::decode_storage_leaf(&leaf.value)?;
                             let entry = StorageEntry { key, value }.to_bytes();
                             let mut cursor = txn.cursor_rw(storages)?;
-                            if cursor.seek_dup(owner.as_slice(), key.as_slice())?.is_some_and(|(_, v)| v.starts_with(key.as_slice())) {
-                                cursor.delete_current()?;
+                            match cursor.seek_dup(owner.as_slice(), key.as_slice())? {
+                                Some((_, stored)) if stored == &entry[..] => continue,
+                                Some((_, stored)) if stored.starts_with(key.as_slice()) => cursor.delete_current()?,
+                                _ => {}
                             }
                             drop(cursor);
                             txn.put(storages, owner.as_slice(), &entry)?;
