@@ -37,6 +37,9 @@ const WITNESS_TIMEOUT: Duration = Duration::from_secs(120);
 /// Blocks below the forkchoice head under which a catch-up commits a block of another branch as
 /// it imports it (see [`Node::advance_canonical`]).
 const REORG_COMMIT_GAP: u64 = 64;
+/// Blocks ahead of the import whose witnesses may be fetched and held (within the fetch
+/// window's in-flight limit); under the fetched witnesses kept ([`crate::Witnesses`]).
+const WITNESS_LOOKAHEAD: usize = 256;
 /// Waits for one block's witness before its import fails (and with it the sync round).
 const WITNESS_WAITS: usize = 3;
 
@@ -268,14 +271,16 @@ impl Node {
         self.advance_canonical(hash)
     }
 
-    /// Requests the witnesses of the first [`crate::Witnesses::window`] of `blocks` (in import order)
-    /// not fetched or on their way, when blocks import from the upstream's witnesses or once a
-    /// stretch's import has needed one: they are
-    /// fetched in parallel while the blocks before them import, instead of one at a time as each
-    /// import asks.
+    /// Requests the witnesses of the next of `blocks` (in import order) not fetched, taken or on
+    /// their way, up to [`crate::Witnesses::window`] in flight, when blocks import from the
+    /// upstream's witnesses or once a stretch's import has needed one: they are fetched in
+    /// parallel while the blocks before them import, instead of one at a time as each import
+    /// asks.
     fn prefetch_witnesses(&self, blocks: impl Iterator<Item = (B256, u64)>) {
         let Some(witnesses) = &self.witnesses else { return };
-        for (hash, number) in blocks.take(witnesses.window()) {
+        // Up to the window's fetches in flight, however many ahead are held: in-order import
+        // waits on the slowest, and the rest must keep the upstream busy meanwhile.
+        for (hash, number) in blocks.take(WITNESS_LOOKAHEAD) {
             witnesses.request(hash, number);
         }
     }
@@ -292,6 +297,13 @@ impl Node {
     ) -> Result<u64, String> {
         let number = header.number;
         let mut waits = 0;
+        // A stretch importing from the upstream's witnesses waits for each one: falling back to
+        // proofs after `validate_block`'s short wait (meant for a tip payload) only adds proof
+        // load on an upstream whose historical witnesses take seconds (eagle's mainnet catch-up:
+        // 1,549 eth_getProof among 2,285 witnesses).
+        if let Some(witnesses) = self.witnesses.as_ref().filter(|_| self.upstream_witnesses()) {
+            witnesses.wait(hash, number, WITNESS_TIMEOUT);
+        }
         loop {
             // Validation runs without the Engine API lock, so newPayload and forkchoiceUpdated
             // calls are answered (and buffered) while a long stretch imports.
