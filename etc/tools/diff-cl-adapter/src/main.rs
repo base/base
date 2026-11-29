@@ -9,7 +9,7 @@ use std::{
     io::{BufRead, Write},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -72,6 +72,10 @@ const DROP_TARGETS: &[&str] = &[
     "l1_retrieval",
 ];
 
+/// What the engine actor logs (at trace, which the adapter always enables for `engine`) after
+/// each drain, right before it waits for its next request.
+const ENGINE_DRAINED: &str = "[ENGINE] tasks drained";
+
 /// How many of an op's last log lines the triage list keeps.
 const TRIAGE_LOGS: usize = 40;
 
@@ -90,6 +94,33 @@ struct Observed {
     errors: Mutex<VecDeque<Value>>,
     /// The worst wakeup lag the last settle saw, in microseconds.
     settle_lag_us: AtomicU64,
+    /// A request went to the engine actor, which has not finished draining since. The engine
+    /// handles a request and its follow-up work (a reset walk, say) before it logs
+    /// [`ENGINE_DRAINED`] and waits for the next one; no log or request marks the gaps between.
+    engine_pending: AtomicBool,
+    /// The engine actor's request channel, to tell whether a drain left requests queued.
+    engine_tx: Mutex<Option<mpsc::WeakSender<EngineActorRequest>>>,
+}
+
+impl Observed {
+    /// Marks a request on its way to the engine actor.
+    fn to_engine(&self) {
+        self.engine_pending.store(true, Ordering::SeqCst);
+    }
+
+    /// The engine actor finished a drain: it is idle unless requests wait in its channel.
+    fn engine_drained(&self) {
+        let queued = self
+            .engine_tx
+            .lock()
+            .expect("engine tx")
+            .as_ref()
+            .and_then(mpsc::WeakSender::upgrade)
+            .is_some_and(|tx| tx.capacity() < tx.max_capacity());
+        if !queued {
+            self.engine_pending.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 struct ObserveLayer(Arc<Observed>);
@@ -130,6 +161,13 @@ impl<S: Subscriber> Layer<S> for ObserveLayer {
             return;
         }
         self.0.events.fetch_add(1, Ordering::Relaxed);
+        if *meta.level() == Level::TRACE && meta.target() == "engine" {
+            let mut fields = Fields::default();
+            event.record(&mut fields);
+            if fields.message == ENGINE_DRAINED {
+                self.0.engine_drained();
+            }
+        }
         let actor_info = *meta.level() <= Level::DEBUG
             && (meta.target().starts_with("engine")
                 || matches!(meta.target(), "derivation" | "sync_start"));
@@ -256,6 +294,9 @@ struct Node {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     derivation_tx: mpsc::Sender<DerivationActorRequest>,
     engine_tx: mpsc::Sender<EngineActorRequest>,
+    /// The proxies' inputs, whose queued requests are in flight too.
+    proxy_derivation_tx: mpsc::Sender<DerivationActorRequest>,
+    proxy_engine_tx: mpsc::Sender<EngineActorRequest>,
     engine_state: watch::Receiver<EngineState>,
     origin: watch::Receiver<Option<BlockInfo>>,
     l1_head_number: Arc<AtomicU64>,
@@ -327,12 +368,16 @@ impl Node {
             tasks.push(tokio::spawn(async move {
                 while let Some(request) = to_derivation_rx.recv().await {
                     observed.events.fetch_add(1, Ordering::Relaxed);
+                    // Busy until the request is in the derivation actor's channel.
+                    observed.busy.fetch_add(1, Ordering::SeqCst);
                     if let DerivationActorRequest::ProcessEngineSignalRequest(signal) = &request
                         && let Signal::Reset(reset) = **signal
                     {
                         shared.resets.lock().expect("resets").push(reset.l2_safe_head);
                     }
-                    if derivation_tx.send(request).await.is_err() {
+                    let sent = derivation_tx.send(request).await;
+                    observed.busy.fetch_sub(1, Ordering::SeqCst);
+                    if sent.is_err() {
                         break;
                     }
                 }
@@ -344,6 +389,7 @@ impl Node {
             tasks.push(tokio::spawn(async move {
                 while let Some(request) = to_engine_rx.recv().await {
                     observed.events.fetch_add(1, Ordering::Relaxed);
+                    observed.to_engine();
                     if engine_tx.send(request).await.is_err() {
                         break;
                     }
@@ -358,7 +404,7 @@ impl Node {
         let processor = EngineProcessor::new(
             Arc::new(engine_client),
             Arc::clone(&cfg),
-            QueuedEngineDerivationClient::new(to_derivation_tx),
+            QueuedEngineDerivationClient::new(to_derivation_tx.clone()),
             engine,
         );
         let engine_actor = EngineActor::new(
@@ -368,7 +414,7 @@ impl Node {
         );
         let (origin_tx, origin) = watch::channel(None);
         let derivation_actor = DerivationActor::new(
-            QueuedDerivationEngineClient { engine_actor_request_tx: to_engine_tx },
+            QueuedDerivationEngineClient { engine_actor_request_tx: to_engine_tx.clone() },
             cancel.clone(),
             derivation_rx,
             ObservedPipeline { inner: pipeline, observed: Arc::clone(observed) },
@@ -400,11 +446,14 @@ impl Node {
             }));
         }
         let activity_url = format!("{}{ACTIVITY_PATH}", op.l1_rpc.trim_end_matches('/'));
+        *observed.engine_tx.lock().expect("engine tx") = Some(engine_tx.downgrade());
         Ok(Self {
             cancel,
             tasks,
             derivation_tx,
             engine_tx,
+            proxy_derivation_tx: to_derivation_tx,
+            proxy_engine_tx: to_engine_tx,
             engine_state,
             origin,
             l1_head_number,
@@ -461,10 +510,19 @@ impl Adapter {
             let now = observed.events.load(Ordering::Relaxed);
             let queued = node.derivation_tx.max_capacity() - node.derivation_tx.capacity()
                 + node.engine_tx.max_capacity()
-                - node.engine_tx.capacity();
+                - node.engine_tx.capacity()
+                + node.proxy_derivation_tx.max_capacity()
+                - node.proxy_derivation_tx.capacity()
+                + node.proxy_engine_tx.max_capacity()
+                - node.proxy_engine_tx.capacity();
             let activity = Self::activity(&client, &node.activity_url).await;
             let requesting = activity.is_some_and(|(s, f)| s != f) || activity != last_activity;
-            if now != last || queued > 0 || requesting || observed.busy.load(Ordering::SeqCst) > 0 {
+            if now != last
+                || queued > 0
+                || requesting
+                || observed.busy.load(Ordering::SeqCst) > 0
+                || observed.engine_pending.load(Ordering::SeqCst)
+            {
                 last = now;
                 last_activity = activity;
                 quiet_since = Instant::now();
@@ -512,6 +570,7 @@ impl Adapter {
                 self.shared.resets.lock().expect("resets").clear();
                 self.observed.drops.lock().expect("drops").clear();
                 self.observed.errors.lock().expect("errors").clear();
+                self.observed.engine_pending.store(false, Ordering::SeqCst);
                 let start =
                     self.start.as_ref().ok_or_else(|| eyre::eyre!("restart before start"))?;
                 *shared.failure.lock().expect("failure") = None;
@@ -547,6 +606,7 @@ impl Adapter {
                 )?;
                 let node = self.node.as_ref().ok_or_else(|| eyre::eyre!("not started"))?;
                 let tx = node.engine_tx.clone();
+                observed.to_engine();
                 self.rt
                     .block_on(
                         tx.send(EngineActorRequest::ProcessUnsafeL2BlockRequest(Box::new(
@@ -583,7 +643,7 @@ fn main() -> eyre::Result<()> {
         .with(log_to_stderr.then(|| {
             tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_ansi(false)
         }))
-        .with(tracing_subscriber::filter::EnvFilter::new(filter))
+        .with(tracing_subscriber::filter::EnvFilter::new(format!("{filter},engine=trace")))
         .init();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     let mut adapter =
