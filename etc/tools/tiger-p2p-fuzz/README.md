@@ -69,7 +69,9 @@ serves its RPC with the debug API and keeps `FOL_WITNESS_BLOCKS` (128) blocks of
 replays every upstream call against the sequencer (base-reth under `LOAD=1`) and writes each
 differing response to `sl-upstream-methods.diff`. `SL_START` is the stateless start (`latest`, or
 a block number), and `SL_AFTER` (4) is the sequencer height to wait for before starting it, so
-`SL_START=10 SL_AFTER=700 FOL_WITNESS_BLOCKS=100000` tests a start far behind the tip.
+`SL_START=10 SL_AFTER=700` tests a start far behind the tip. `FOL_PROOFS=1` gives the follower a
+proofs history from genesis, and `FOL_EXTRA` passes it more flags, such as
+`--engine.persistence-threshold 32` so the history holds the blocks those witnesses need.
 
 ## EL differential
 

@@ -21,8 +21,12 @@ RETH=${RETH:-/tmp/el-live/bin/base-reth-node}
 # RPC_UPSTREAM=1: the stateless tiger takes every witness, trace and proof from the full follower
 # tiger's RPC (debug API on, FOL_WITNESS_BLOCKS imported blocks of witnesses), and blocks from it
 # over tp2p, where the follower serves no witnesses; its proxy replays each call against the
-# sequencer (base-reth under LOAD=1) and logs differing responses to sl-upstream-methods.diff. SL_START: the stateless start (latest, or a
-# block number); SL_AFTER: the sequencer height to wait for before starting it (4).
+# sequencer (base-reth under LOAD=1) and logs differing responses to sl-upstream-methods.diff.
+# SL_START: the stateless start (latest, or a block number); SL_AFTER: the sequencer height to
+# wait for before starting it (4). FOL_PROOFS=1: the follower keeps a proofs history (a fresh
+# store from genesis), so it serves witnesses past its FOL_WITNESS_BLOCKS cache from the index.
+# FOL_EXTRA: more follower tiger flags, such as a low --engine.persistence-threshold so the index
+# holds the blocks those witnesses need.
 RPC_UPSTREAM=${RPC_UPSTREAM:-0}
 SL_START=${SL_START:-latest}; SL_AFTER=${SL_AFTER:-4}
 FOL_WITNESS_BLOCKS=${FOL_WITNESS_BLOCKS:-128}
@@ -166,11 +170,12 @@ FOL_RPC=""; FOL_SERVE="--tp2p.serve-witness"; SL_UPSTREAM=http://127.0.0.1:9545;
 if [ "$RPC_UPSTREAM" = 1 ]; then
   FOL_RPC="--http.api eth,net,web3,debug --rpc.witness-blocks $FOL_WITNESS_BLOCKS"
   [ -n "${FOL_PROOF_WINDOW:-}" ] && FOL_RPC="$FOL_RPC --rpc.eth-proof-window $FOL_PROOF_WINDOW"
+  [ "${FOL_PROOFS:-0}" = 1 ] && FOL_RPC="$FOL_RPC --proofs-history --proofs-history.storage-path $D/fol/proofs"
   # Blocks still come from the follower over tp2p; it serves no witnesses there, so every witness
   # comes from its RPC.
   FOL_SERVE=""; SL_UPSTREAM=http://127.0.0.1:9645; SL_REF=http://127.0.0.1:9545
 fi
-svc dn-fol-tiger "$TIGER node --chain $D/genesis.json --datadir $D/fol/tiger --http --http.port 9645 $FOL_RPC --authrpc.port 9651 --authrpc.jwtsecret $D/jwt.hex --p2p-secret-key $D/fol/key --tp2p.listen 127.0.0.1:9700 $FOL_BOOT $FOL_SERVE --tp2p.only"
+svc dn-fol-tiger "$TIGER node --chain $D/genesis.json --datadir $D/fol/tiger --http --http.port 9645 $FOL_RPC --authrpc.port 9651 --authrpc.jwtsecret $D/jwt.hex --p2p-secret-key $D/fol/key --tp2p.listen 127.0.0.1:9700 $FOL_BOOT $FOL_SERVE ${FOL_EXTRA:-} --tp2p.only"
 svc dn-sl-proxy "python3 $HERE/rpc-count.py 9546 $SL_UPSTREAM $D/logs/sl-upstream-methods $SL_REF"
 SL_TIGER="$TIGER node --chain $D/genesis.json --datadir $D/sl/tiger --http --http.port 9745 --authrpc.port 9751 --authrpc.jwtsecret $D/jwt.hex --p2p-secret-key $D/sl/key --stateless.upstream http://127.0.0.1:9546 --stateless.start $SL_START --tp2p.listen 127.0.0.1:9800 --tp2p.bootnodes $SL_BOOT --tp2p.only"
 
