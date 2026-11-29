@@ -295,10 +295,9 @@ base-reth serves these (except where noted); tiger answers -32601 "Method not fo
   in-memory blocks up to the requested block and from its database, which holds the code of
   every persisted block, later ones included. Tiger answers any code it holds, as if every
   block were persisted, so it can answer code from a later block base-reth still holds in
-  memory. The empty code (`0xc5d2…a470`) is never persisted, and base-reth's in-memory blocks
-  carry it once one creates an account; tiger takes the blocks fewer than 51 below the head to
-  be in base-reth's memory (as for `BLOCKHASH` under block overrides), so near the window's edge
-  the answers can differ.
+  memory. The empty code (`0xc5d2…a470`) follows the same rule: a block carries it once it
+  creates an account, and base-reth's storage v2 persists it with the block's other contracts,
+  so tiger answers `0x` once any canonical block has created an account with empty code.
 - **`movePrecompileToAddress` of a Base native precompile at a fixed address**
   (`eth_simulateV1`): base-reth moves it; tiger answers "account … is not a precompile". Moving
   a B-20 token does nothing on both, since base-reth's dynamic lookup keeps serving it.
