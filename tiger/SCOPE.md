@@ -276,6 +276,12 @@ base-reth serves these (except where noted); tiger answers -32601 "Method not fo
 
 ### Accepted differences
 
+- **Free-form error text.** The wording of an Engine API `validationError` is out of scope: it
+  is free-form text that no consensus client parses. `status` and `latestValidHash` must match
+  base-reth, and every `INVALID` answer must carry a non-empty `validationError`. The same holds
+  for other free-form error text whose JSON-RPC code and outcome already match base-reth's,
+  unless a client relies on the text.
+
 - **Sequencer failure messages.** When forwarding `eth_sendRawTransaction` or
   `base_transactionStatus` fails (the sequencer is unreachable, answers non-JSON or a non-2xx
   status without a JSON-RPC error, or returns a JSON-RPC error to `base_transactionStatus`),
