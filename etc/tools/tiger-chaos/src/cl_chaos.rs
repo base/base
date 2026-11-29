@@ -64,6 +64,8 @@ pub struct ClChaosConfig {
     pub stateless_behind: u64,
     /// Percentage of chaos actions that wipe the datadir and start a stateless node again behind.
     pub fresh_percent: u64,
+    /// Percentage of fresh starts at `latest`, which must land on the upstream's finalized block.
+    pub latest_percent: u64,
 }
 
 /// A violation of the EL+CL crash mode.
@@ -458,7 +460,9 @@ impl ClChaos {
     }
 
     /// Wipes tiger's datadir and starts a stateless node `stateless_behind` blocks behind the
-    /// upstream's tip, sometimes killing it while it backfills.
+    /// upstream's tip, or at `latest`, sometimes killing it while it backfills. The start must be
+    /// the requested block when the upstream has finalized it, and the upstream's finalized block
+    /// otherwise.
     fn fresh_start(&mut self) -> eyre::Result<()> {
         let upstream = self.config.stateless_upstream.clone().expect("stateless mode");
         let node = NodeClient::parse(
@@ -467,21 +471,52 @@ impl ClChaos {
         )?;
         let tip = node.result("eth_blockNumber", &json!([]))?;
         let tip = u64::from_str_radix(tip.as_str().unwrap_or("0x0").trim_start_matches("0x"), 16)?;
-        let start = tip.saturating_sub(self.config.stateless_behind);
+        let finalized = |node: &NodeClient| Self::tagged(node, "finalized").map_or(0, |b| b.number);
+        // Some starts ask for `latest`; a start above the upstream's finalized block lands on it.
+        let latest = self.rng.chance(self.config.latest_percent);
+        let requested = if latest {
+            "latest".to_owned()
+        } else {
+            tip.saturating_sub(self.config.stateless_behind).to_string()
+        };
+        let finalized_before = finalized(&node);
         let datadir = self.proc.datadir();
         if datadir.exists() {
             fs::remove_dir_all(&datadir)?;
         }
         fs::write(
             self.config.root.join("stateless.env"),
-            format!("CL_STATELESS=\"--stateless.upstream {upstream} --stateless.start {start}\"\n"),
+            format!(
+                "CL_STATELESS=\"--stateless.upstream {upstream} --stateless.start {requested}\"\n"
+            ),
         )?;
-        self.shared.event("freshStart");
-        self.shared.max_safe.store(start, Ordering::SeqCst);
-        self.backfill = Some(start);
+        self.shared.event(if latest { "freshStartLatest" } else { "freshStart" });
         self.proc.fault = None;
         self.spawn()?;
         self.proc.wait_ready(&self.tiger)?;
+        let finalized_after = finalized(&node);
+        // `tiger: stateless start at block <number> <hash>`
+        let log = self.log_since_start();
+        let line = log.lines().find(|l| l.contains("stateless start at block")).unwrap_or_default();
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let start = words.get(5).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+        let hash = words.get(6).and_then(|h| h.parse::<B256>().ok());
+        let expected = match requested.parse::<u64>() {
+            Ok(n) if n <= finalized_before => n..=n,
+            _ => finalized_before..=finalized_after,
+        };
+        let upstream_hash = Self::block_hash(&node, &format!("{start:#x}"));
+        if !expected.contains(&start) || hash.is_none() || hash != upstream_hash {
+            self.shared.violation(
+                "stateless-start",
+                json!({
+                    "requested": requested, "line": line, "upstreamHash": upstream_hash,
+                    "finalized": [finalized_before, finalized_after],
+                }),
+            );
+        }
+        self.shared.max_safe.store(start, Ordering::SeqCst);
+        self.backfill = Some(start);
         let kill_at =
             self.rng.chance(50).then(|| Duration::from_millis(500 + self.rng.below(15_000)));
         self.watch_backfill(start, true, kill_at)

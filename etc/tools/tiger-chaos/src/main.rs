@@ -191,6 +191,9 @@ enum Command {
         /// Percentage of chaos actions that start a fresh stateless datadir again.
         #[arg(long, default_value_t = 25)]
         fresh_percent: u64,
+        /// Percentage of fresh stateless starts at `latest`.
+        #[arg(long, default_value_t = 30)]
+        latest_percent: u64,
     },
 }
 
@@ -221,6 +224,7 @@ fn main() -> eyre::Result<()> {
             stateless_upstream,
             stateless_behind,
             fresh_percent,
+            latest_percent,
         } => {
             let violations = ClChaos::run(ClChaosConfig {
                 root,
@@ -239,6 +243,7 @@ fn main() -> eyre::Result<()> {
                 stateless_upstream,
                 stateless_behind,
                 fresh_percent,
+                latest_percent,
             })?;
             println!("{}", json!({ "violations": violations.len() }));
         }
