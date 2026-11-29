@@ -790,6 +790,20 @@ impl StateSession {
         for (node, status) in self.nodes.iter().zip(statuses) {
             match status {
                 Ok(status) => match status["status"].as_str() {
+                    // The wording is free-form and out of scope (tiger/SCOPE.md), but an
+                    // INVALID answer must say why.
+                    Some("INVALID")
+                        if status["validationError"].as_str().is_none_or(str::is_empty) =>
+                    {
+                        divergences.push(Divergence::new(
+                            "badRoot",
+                            &node.name,
+                            "INVALID without a validationError",
+                            Some(header.number),
+                            json!({ "status": "INVALID", "validationError": "<non-empty>" }),
+                            status,
+                        ));
+                    }
                     Some("INVALID") => {}
                     Some("VALID") => divergences.push(Divergence::new(
                         "badRoot",
