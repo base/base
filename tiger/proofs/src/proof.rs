@@ -79,6 +79,13 @@ impl HistoricalState<'_> {
         Ok(proofs)
     }
 
+    /// The proofs of hashed `slots` of the account with hashed address `key` after `block`,
+    /// without walking the account trie.
+    pub fn storage_proofs(&self, block: u64, key: B256, slots: &[B256]) -> Result<Vec<StorageProof>, TrieError> {
+        let mut cursors = (Versioned::new(self, History::StorageTrie, block), Versioned::new(self, History::Storage, block));
+        Ok(Self::storage_proof(&mut cursors, key, slots)?.1)
+    }
+
     /// The storage root of `address`, with proofs of `targets` (request order), through the
     /// storage trie node and slot cursors `cursors`.
     fn storage_proof(cursors: &mut (Versioned<'_>, Versioned<'_>), address: B256, targets: &[B256]) -> Result<(B256, Vec<StorageProof>), TrieError> {

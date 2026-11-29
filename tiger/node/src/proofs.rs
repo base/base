@@ -235,11 +235,12 @@ impl WitnessProofs for HistoryProofs<'_, '_> {
     }
 
     fn proof_hashed(&self, key: B256, slots: &[B256]) -> Result<AccountProof, String> {
+        // An account proven ahead needs only its storage trie walked for slots not proven ahead
+        // (a storage root, an extension's or a split's child, a collapse sibling).
         if let Some(ahead) = self.proofs.get(&key) {
             let storage: Option<Vec<_>> = slots.iter().map(|slot| ahead.storage.iter().find(|proof| proof.slot == *slot).cloned()).collect();
-            if let Some(storage) = storage {
-                return Ok(AccountProof { storage, ..ahead.clone() });
-            }
+            let storage = storage.map_or_else(|| self.history.storage_proofs(self.block, key, slots), Ok).map_err(|error| error.to_string())?;
+            return Ok(AccountProof { storage, ..ahead.clone() });
         }
         self.history.proof(self.block, key, slots).map_err(|error| error.to_string())
     }
@@ -502,8 +503,6 @@ const EXTRA_DATA: &str = "0x0100000032000000060000000000000000";
         persist(&node);
         assert_history_matches(&node);
     }
-
-
 
     /// The witness of a stored block, built from the history at its parent, validates the block
     /// statelessly, deletions included.
