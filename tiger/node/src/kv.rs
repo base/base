@@ -222,6 +222,8 @@ struct KvState<'a> {
     fetched: RefCell<HashSet<Vec<u8>>>,
     /// The keys execution read that are not known yet.
     misses: RefCell<BTreeSet<Vec<u8>>>,
+    /// Reads answered as missing so far (a key missed twice counts twice).
+    missed: std::cell::Cell<usize>,
     root: B256,
     /// A storage root the parent header names (the Isthmus message passer's), by address.
     storage_root: Option<(Address, B256)>,
@@ -305,6 +307,7 @@ impl<'a> KvState<'a> {
             return value.clone();
         }
         self.misses.borrow_mut().insert(key);
+        self.missed.set(self.missed.get() + 1);
         None
     }
 
@@ -446,7 +449,8 @@ impl<'a> KvState<'a> {
     }
 
     /// Writes the block's state into the transaction and the cache, after its root was computed.
-    fn write_block(&self, header: &Header, hash: B256, changes: &BlockStateAccumulator) -> Result<(), String> {
+    /// Returns the keys and bytes written.
+    fn write_block(&self, header: &Header, hash: B256, changes: &BlockStateAccumulator) -> Result<(usize, usize), String> {
         let (state, mut tries) = self.tries.borrow_mut().take().ok_or("the state root was not computed")?;
         let mut txn = self.txn.borrow_mut();
         let mut wiped: Vec<B256> = state.storages.iter().filter(|(_, storage)| storage.wiped).map(|(key, _)| *key).collect();
@@ -491,14 +495,16 @@ impl<'a> KvState<'a> {
         writes.push((Keys::block_hash(header.number), Some(hash.to_vec())));
         writes.push((Keys::HEAD.to_vec(), Some(alloy_rlp::encode(header))));
         let mut known = self.known.borrow_mut();
+        let mut written = (writes.len() + 2 * wiped.len(), 0);
         for (key, value) in writes {
+            written.1 += key.len() + value.as_ref().map_or(0, Vec::len);
             match &value {
                 Some(value) => txn.set(&key, value),
                 None => txn.clear(&key),
             }
             known.insert(key, value);
         }
-        Ok(())
+        Ok(written)
     }
 }
 
@@ -772,7 +778,7 @@ impl Access {
 }
 
 /// One followed block's timings and reads.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Followed {
     /// Execution and state root, with every store read: what validation takes.
     validate: Duration,
@@ -781,6 +787,10 @@ struct Followed {
     reads: ReadStats,
     /// The block's transactions.
     transactions: usize,
+    /// Rounds each transaction after the first took on its own (see `tx_rounds` in `follow`).
+    tx_rounds: Vec<usize>,
+    /// Keys and bytes the block wrote (its state diff in the store's shape).
+    written: (usize, usize),
 }
 
 fn follow(
@@ -822,6 +832,7 @@ fn follow(
             known: RefCell::new(std::mem::take(&mut known)),
             fetched: RefCell::default(),
             misses: RefCell::default(),
+            missed: std::cell::Cell::new(0),
             root: parent.state_root,
             storage_root: parent
                 .withdrawals_root
@@ -852,6 +863,8 @@ fn follow(
                 }
             }
         }
+        // Per transaction: discovery passes it took, each one round (an `eth_call`'s depth).
+        let mut tx_rounds = vec![0usize; decoded.len()];
         let validated = loop {
             if let Some(accessed) = &state.accessed {
                 accessed.borrow_mut().clear();
@@ -879,14 +892,15 @@ fn follow(
             loop {
                 state.stats.borrow_mut().passes += 1;
                 pending.retain(|index| {
-                    let before = state.misses.borrow().len();
+                    let before = state.missed.get();
                     state.stats.borrow_mut().executed += 1;
+                    tx_rounds[*index] += 1;
                     if let Ok(mut executor) = BaseBlockExecutor::for_block(spec, &env, state.database())
                         && !matches!(executor.execute_transaction(&decoded[0]), Err(HandlerError::Fatal(_)))
                     {
                         let _ = executor.execute_transaction(&decoded[*index]);
                     }
-                    state.misses.borrow().len() > before
+                    state.missed.get() > before
                 });
                 if state.misses.borrow().is_empty() {
                     break;
@@ -900,7 +914,7 @@ fn follow(
         }
         let executed = validated.executed.ok_or("a valid block executed")?;
         let commit_started = Instant::now();
-        state.write_block(header, hash, &executed.changes)?;
+        let written = state.write_block(header, hash, &executed.changes)?;
         if let (Access::Record(lists), Some(accessed)) = (&mut *access, &state.accessed) {
             lists.push(accessed.take().into_iter().collect());
         }
@@ -915,7 +929,7 @@ fn follow(
         if !cache || known.len() > MAX_CACHED {
             known.clear();
         }
-        out.push(Followed { validate, commit, reads, transactions: decoded.len() });
+        out.push(Followed { validate, commit, reads, transactions: decoded.len(), tx_rounds: tx_rounds.split_off(1.min(tx_rounds.len())), written });
     }
     Ok(out)
 }
@@ -1049,6 +1063,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
             print_percentiles("work x", followed.iter().map(|f| f.reads.executed as f64 / f.transactions.max(1) as f64).collect());
             print_percentiles("keys fetched", count(|f| f.reads.keys));
             print_percentiles("kB fetched", followed.iter().map(|f| f.reads.bytes as f64 / 1e3).collect());
+            print_percentiles("keys written", followed.iter().map(|f| f.written.0 as f64).collect());
+            print_percentiles("kB written", followed.iter().map(|f| f.written.1 as f64 / 1e3).collect());
+            print_percentiles("tx rounds", followed.iter().flat_map(|f| f.tx_rounds.iter().map(|r| *r as f64)).collect());
             Ok(())
         }
         Some("witness") => {
