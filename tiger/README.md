@@ -138,14 +138,19 @@ consensus node sees it:
 <sub>10-minute windows, 2026-11-26. Changes since then have only reduced tiger's work per
 block.</sub>
 
-Replaying the same 6,200 mainnet blocks back to back on eagle:
+Replaying the same 6,200 mainnet blocks on eagle, tiger and base-reth interleaved over two rounds
+(means; ranges for latency):
 
 | | Write to disk, per block | `newPayload` p50 / p99 | `forkchoiceUpdated` p99 |
 | --- | --- | --- | --- |
-| **tiger** | **37.7 ms** | **8.7–9.0 / 84–115 ms** | **2.8–3.1 ms** |
-| base-reth | 86.4 ms | 16.9 / 258.9 ms | 5.7 ms |
+| **tiger** | **67.4 ms** | **9.5–11.3 / 104–118 ms** | **3.0–3.1 ms** |
+| base-reth, no pruning | 96.0 ms | 16.6–18.7 / 273–335 ms | 6.1–6.5 ms |
+| base-reth, production pruning | 89.5 ms + 11.6 ms pruning | 17.4–17.6 / 275–324 ms | 5.7–6.5 ms |
 
-<sub>base-reth runs with its default pruning; tiger does not prune.</sub>
+<sub>"No pruning" keeps only the senders pruning the snapshot already has (tiger writes no senders
+there either). Production pruning is `--full` with the 14M-block history distances; its pruner
+runs apart from the block writes, 71 s per 6,200 blocks. tiger's figure depends on the page cache:
+from 37.7 ms per block with a warm one to 72 ms with a cold one, against base-reth's 86–98.</sub>
 
 The consensus layer:
 
