@@ -73,8 +73,9 @@ const LATEST: u8 = 1;
 const ANCHOR: u8 = 2;
 /// Rows per write while copying the initial state.
 const INIT_BATCH_ROWS: usize = 100_000;
-/// base-reth's defaults (`RocksdbProofsStorageOptions`).
-const BLOCK_CACHE: usize = 1 << 30;
+/// base-reth's default block cache (`RocksdbProofsStorageOptions`), in bytes.
+pub const PROOFS_BLOCK_CACHE: usize = 1 << 30;
+/// base-reth's default (`RocksdbProofsStorageOptions`).
 const WRITE_BUFFER: usize = 64 << 20;
 
 /// The blocks the store holds: proofs are served for blocks `earliest..=latest`.
@@ -119,14 +120,16 @@ impl std::fmt::Debug for ProofsStore {
 }
 
 impl ProofsStore {
-    /// Opens (creating if needed) the store at `dir` with base-reth's options.
-    pub fn open(dir: &Path) -> Result<Self, String> {
+    /// Opens (creating if needed) the store at `dir` with base-reth's options and a block cache
+    /// of `block_cache` bytes ([`PROOFS_BLOCK_CACHE`] is base-reth's).
+    pub fn open(dir: &Path, block_cache: usize) -> Result<Self, String> {
+        assert!(block_cache > 0);
         if dir.join("mdbx.dat").exists() {
             let dir = dir.display();
             return Err(format!("{dir} holds base-reth's MDBX proofs history (--proofs-history.db=mdbx); tiger reads only the RocksDB backend (--proofs-history.db=rocksdb), which Base's proofs snapshots use"));
         }
         Fault::init();
-        let cache = Cache::new_lru_cache(BLOCK_CACHE);
+        let cache = Cache::new_lru_cache(block_cache);
         let mut options = Options::default();
         options.set_block_based_table_factory(&table_options(&cache, false));
         options.create_if_missing(true);

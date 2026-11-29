@@ -55,6 +55,7 @@ pub use prewarm::Prewarm;
 
 mod proofs;
 pub use proofs::{PROOFS_HISTORY_WINDOW, no_state};
+pub use base_tiger_proofs::PROOFS_BLOCK_CACHE;
 
 mod persist;
 pub use persist::Persistence;

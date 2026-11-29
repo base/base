@@ -40,12 +40,13 @@ impl Chain {
     /// Opens the proofs history at `dir` in step with the datadir, which it never changes. A
     /// history ahead of the datadir tip (appended before a commit a crash lost) unwinds to it; any
     /// other that does not end at the tip (empty, lagging, on another branch, or starting above
-    /// the tip) is initialized from the datadir's state at the tip.
-    pub fn open_proofs(&mut self, dir: &Path) -> Result<(), String> {
+    /// the tip) is initialized from the datadir's state at the tip. `block_cache` is RocksDB's
+    /// block cache in bytes.
+    pub fn open_proofs(&mut self, dir: &Path, block_cache: usize) -> Result<(), String> {
         if self.db.is_partial() {
             return Err("--proofs-history needs a full datadir, not a stateless one".into());
         }
-        let store = ProofsStore::open(dir)?;
+        let store = ProofsStore::open(dir, block_cache)?;
         let tip = self.db.tip().map_err(|error| error.to_string())?.ok_or("empty datadir")?;
         let hash = |number| Self::datadir_hash(&self.db.datadir, number);
         // Ahead, it was appended on the tip (reorgs clear a history off the datadir's branch).
@@ -259,7 +260,7 @@ mod tests {
     use serde_json::json;
 
     use crate::{
-        BlockExecution, Node,
+        BlockExecution, Node, PROOFS_BLOCK_CACHE,
         rpc::test_utils::{advance, node_with, open},
     };
 
@@ -303,7 +304,7 @@ const EXTRA_DATA: &str = "0x0100000032000000060000000000000000";
         let datadir = node.chain.read().unwrap().db.datadir.path.clone();
         drop(node);
         let node = open(&datadir, 0, &genesis());
-        node.chain.write().unwrap().open_proofs(dir).unwrap();
+        node.chain.write().unwrap().open_proofs(dir, PROOFS_BLOCK_CACHE).unwrap();
         node
     }
 
@@ -365,7 +366,7 @@ const EXTRA_DATA: &str = "0x0100000032000000060000000000000000";
     fn history_proofs_match_the_state_through_reorgs_restarts_and_pruning() {
         let node = node_with(0, genesis());
         let dir = node.chain.read().unwrap().db.datadir.path.join("proofs");
-        node.chain.write().unwrap().open_proofs(&dir).unwrap();
+        node.chain.write().unwrap().open_proofs(&dir, PROOFS_BLOCK_CACHE).unwrap();
         for n in 1..=8u64 {
             let txs = match n {
                 3 => vec![call(CLEARER, n, 0), call(EMPTY, n + 100, 0)],
@@ -423,7 +424,7 @@ const EXTRA_DATA: &str = "0x0100000032000000060000000000000000";
     fn reorg_below_the_history_clears_it_until_restart() {
         let node = node_with(0, genesis());
         let dir = node.chain.read().unwrap().db.datadir.path.join("proofs");
-        node.chain.write().unwrap().open_proofs(&dir).unwrap();
+        node.chain.write().unwrap().open_proofs(&dir, PROOFS_BLOCK_CACHE).unwrap();
         for n in 1..=6u64 {
             advance(&node, &[call(WRITER, n, 0)]);
         }
@@ -469,7 +470,7 @@ const EXTRA_DATA: &str = "0x0100000032000000060000000000000000";
         let node = node_with(0, genesis());
         let datadir = node.chain.read().unwrap().db.datadir.path.clone();
         let dir = datadir.with_extension("proofs");
-        node.chain.write().unwrap().open_proofs(&dir).unwrap();
+        node.chain.write().unwrap().open_proofs(&dir, PROOFS_BLOCK_CACHE).unwrap();
         for n in 1..=3u64 {
             advance(&node, &[call(WRITER, n, 0)]);
         }
@@ -496,7 +497,7 @@ const EXTRA_DATA: &str = "0x0100000032000000060000000000000000";
         std::fs::remove_dir_all(&datadir).unwrap();
         copy(&older, &datadir);
         let node = open(&datadir, 0, &genesis());
-        node.chain.write().unwrap().open_proofs(&dir).unwrap();
+        node.chain.write().unwrap().open_proofs(&dir, PROOFS_BLOCK_CACHE).unwrap();
         let window = node.chain.read().unwrap().proofs.as_ref().unwrap().window().unwrap().unwrap();
         assert_eq!((node.chain.read().unwrap().db.tip().unwrap(), window.earliest.0, window.latest.0), (Some(3), 3, 3));
         advance(&node, &[call(CLEARER, 4, 0)]);
@@ -510,7 +511,7 @@ const EXTRA_DATA: &str = "0x0100000032000000060000000000000000";
     fn historical_witness_validates_its_block() {
         let node = node_with(0, genesis());
         let dir = node.chain.read().unwrap().db.datadir.path.join("proofs");
-        node.chain.write().unwrap().open_proofs(&dir).unwrap();
+        node.chain.write().unwrap().open_proofs(&dir, PROOFS_BLOCK_CACHE).unwrap();
         let txs = [call(CLEARER, 1, 0), call(EMPTY, 2, 0)];
         advance(&node, &[call("0x0000000000000000000000000000000000000021", 0, 1)]);
         advance(&node, &txs);

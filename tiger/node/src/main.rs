@@ -18,6 +18,7 @@ const USAGE: &str = "usage:
              [--http.api <modules>] [--rpc.eth-proof-window <blocks>] [--rollup.sequencer-http <url>]
              [--rpc.witness-blocks <blocks>] [--rpc.witness-max-lag <seconds>]
              [--proofs-history --proofs-history.storage-path <dir>] [--proofs-history.window <blocks>]
+             [--proofs-history.block-cache <MiB>]
              [--stateless.upstream <http-url>] [--stateless.start <block|tag>] [--stateless.witness-window <blocks>]
              [--engine.persistence-threshold <blocks>] [--engine.memory-block-buffer-target <blocks>]
              [--engine.persistence-backpressure-threshold <blocks>]
@@ -51,8 +52,9 @@ struct NodeArgs {
     /// `--engine.persistence-threshold`, `--engine.memory-block-buffer-target` and
     /// `--engine.persistence-backpressure-threshold`.
     persistence: (u64, u64, Option<u64>),
-    /// `--proofs-history.storage-path` and `--proofs-history.window`, with `--proofs-history`.
-    proofs: Option<(PathBuf, u64)>,
+    /// `--proofs-history.storage-path`, `--proofs-history.window` and
+    /// `--proofs-history.block-cache` (bytes), with `--proofs-history`.
+    proofs: Option<(PathBuf, u64, usize)>,
     /// `--tp2p.*` (feature `tp2p`).
     #[cfg(feature = "tp2p")]
     tp2p: Tp2pFlags,
@@ -117,6 +119,7 @@ impl NodeArgs {
         let (mut auth_addr, mut auth_port) = (localhost, 8551u16);
         let mut net = NetArgs { port: 30303, ..NetArgs::default() };
         let (mut proofs, mut proofs_path, mut proofs_window) = (false, None, base_tiger::PROOFS_HISTORY_WINDOW);
+        let mut proofs_cache = base_tiger::PROOFS_BLOCK_CACHE;
         #[cfg(feature = "tp2p")]
         let mut tp2p = Tp2pFlags::default();
         let list = |text: String| -> Vec<String> {
@@ -167,6 +170,13 @@ impl NodeArgs {
                 "--proofs-history" => proofs = true,
                 "--proofs-history.storage-path" => proofs_path = Some(PathBuf::from(value()?)),
                 "--proofs-history.window" => proofs_window = number(&flag, value()?)?,
+                "--proofs-history.block-cache" => {
+                    let mib: usize = number(&flag, value()?)?;
+                    if mib == 0 || mib > 1 << 20 {
+                        return Err(format!("--proofs-history.block-cache {mib}: expected 1..=1048576 MiB"));
+                    }
+                    proofs_cache = mib << 20;
+                }
                 "--proofs-history.db" => {
                     let backend = value()?;
                     if backend != "rocksdb" && backend != "v2" {
@@ -232,7 +242,7 @@ impl NodeArgs {
         }
         let chain = chain.ok_or("--chain is required")?;
         let proofs = match (proofs, proofs_path) {
-            (true, Some(path)) if upstream.is_none() => Some((path, proofs_window)),
+            (true, Some(path)) if upstream.is_none() => Some((path, proofs_window, proofs_cache)),
             (true, Some(_)) => return Err("--proofs-history needs a full datadir, not --stateless.upstream".into()),
             (true, None) => return Err("--proofs-history requires --proofs-history.storage-path".into()),
             (false, _) => None,
@@ -302,8 +312,8 @@ impl NodeArgs {
         let jwt_path = self.jwt_secret.unwrap_or_else(|| self.datadir.join("jwt.hex"));
         let jwt = JwtSecret::load_or_create(&jwt_path)?;
         let mut node = Node::open(&self.datadir, genesis.clone(), self.stateless)?;
-        if let Some((path, _)) = &self.proofs {
-            node.chain.get_mut().expect("chain lock").open_proofs(path)?;
+        if let Some((path, _, block_cache)) = &self.proofs {
+            node.chain.get_mut().expect("chain lock").open_proofs(path, *block_cache)?;
         }
         // Witnesses of recent blocks, built from what their import read, for
         // `debug_executionWitness` and tp2p peers.
@@ -358,7 +368,7 @@ impl NodeArgs {
         }
         node.start_prewarm();
         node.start_persistence()?;
-        if let Some((_, window)) = self.proofs {
+        if let Some((_, window, _)) = self.proofs {
             node.start_proofs_pruner(window)?;
         }
         base_tiger::serve(Arc::clone(&node), self.auth, Some(jwt))?;
