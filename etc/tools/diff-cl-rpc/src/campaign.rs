@@ -3,7 +3,7 @@
 //! execution/consensus head agreement of every node, and the safe-head databases.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
     thread,
@@ -96,6 +96,8 @@ pub struct Campaign {
     pub sync: SyncCheck,
     /// Safe-head join point of each node (see [`SafeDbDump::compare_live`]).
     pub joins: BTreeMap<String, u64>,
+    /// Safe-head keys the last safe-head database comparison classified as expected, per node.
+    pub safedb_expected: BTreeMap<String, BTreeSet<u64>>,
 }
 
 impl Campaign {
@@ -110,7 +112,7 @@ impl Campaign {
             undecodable_tx_payloads: config.undecodable_tx_payloads,
         };
         let sync = SyncCheck::new(config.l1);
-        Self { nodes, followers, config, generator, totals: Totals::default(), sync, joins: BTreeMap::new() }
+        Self { nodes, followers, config, generator, totals: Totals::default(), sync, joins: BTreeMap::new(), safedb_expected: BTreeMap::new() }
     }
 
     /// Runs until the duration elapses.
@@ -339,6 +341,10 @@ impl Campaign {
             *self.totals.known.entry(format!("{label}: {sig}")).or_default() += 1;
             return;
         }
+        if case.method == "optimism_safeHeadAtL1Block" && self.safedb_class_explains(idx, answers) {
+            *self.totals.expected.entry(format!("safedb class: {sig}")).or_default() += 1;
+            return;
+        }
         let count = self.totals.findings.entry(sig.clone()).or_default();
         *count += 1;
         if *count > 1 {
@@ -456,14 +462,37 @@ impl Campaign {
         }
     }
 
+    /// Whether the safe-head entries both sides answered with are keys a fresh safe-head
+    /// database comparison classifies as expected for that node (such as a reset anchor or gap),
+    /// so the answers differ for the same reason the databases do.
+    fn safedb_class_explains(&mut self, idx: usize, answers: &[Answer]) -> bool {
+        let keys: Vec<Option<u64>> = [&answers[0], &answers[idx]]
+            .iter()
+            .map(|a| a.body["result"]["l1Block"]["number"].as_u64())
+            .collect();
+        if keys.iter().any(Option::is_none) {
+            return false;
+        }
+        self.safedb_check();
+        self.safedb_expected
+            .get(&self.nodes[idx].name)
+            .is_some_and(|set| keys.iter().flatten().all(|k| set.contains(k)))
+    }
+
     fn safedb_check(&mut self) {
         self.totals.safedb_checks += 1;
         match SafeDbDump::compare_live(&self.nodes, &mut self.joins) {
             Ok((entries, issues)) => {
                 self.totals.safedb_entries += entries as u64;
+                self.safedb_expected.clear();
                 for issue in issues {
                     let sig = issue["signature"].as_str().unwrap_or("safedb").to_string();
                     if issue.get("expected").is_some() {
+                        let keys = issue["keys"].as_array().into_iter().flatten().filter_map(Value::as_u64);
+                        self.safedb_expected
+                            .entry(issue["node"].as_str().unwrap_or_default().to_string())
+                            .or_default()
+                            .extend(keys);
                         *self.totals.expected.entry(sig).or_default() += 1;
                         continue;
                     }

@@ -286,6 +286,7 @@ impl SafeDbDump {
                 issues.push(json!({
                     "signature": format!("{class}: {} vs {}", nodes[0].name, node.name),
                     "expected": class,
+                    "node": node.name,
                     "keys": keys,
                 }));
             }
