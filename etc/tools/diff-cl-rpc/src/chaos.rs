@@ -128,6 +128,10 @@ pub struct Chaos {
     /// The `TIGER_FAULT` armed in the current epoch.
     armed: Option<String>,
     joins: BTreeMap<String, u64>,
+    /// Whether the disk has been full in this session. A safe-head write that fails on a full
+    /// disk is logged and dropped by both clients, so the key keeps the earlier safe head from
+    /// the same L1 block.
+    disk_was_full: bool,
 }
 
 impl Chaos {
@@ -148,6 +152,7 @@ impl Chaos {
             fault_rng,
             armed: None,
             joins: BTreeMap::new(),
+            disk_was_full: false,
         }
     }
 
@@ -414,6 +419,7 @@ impl Chaos {
                 true
             }
             Action::FullDisk => {
+                self.disk_was_full = true;
                 let (avail, filled) =
                     SmallDisk::fill(&self.config.datadir, 1 << 20).unwrap_or((0, false));
                 // Mostly short; a third long enough for the execution layer to persist and every L1
@@ -553,7 +559,20 @@ impl Chaos {
         }
         match SafeDbDump::compare_live(&pair, &mut self.joins) {
             Ok((_, issues)) => {
-                for i in issues {
+                for mut i in issues {
+                    if self.disk_was_full && let Some(diffs) = i["differences"].as_array_mut() {
+                        let before = diffs.len();
+                        diffs.retain(|d| {
+                            !(d["left"]["l1Hash"] == d["right"]["l1Hash"]
+                                && d["right"]["l2Number"].as_u64() < d["left"]["l2Number"].as_u64())
+                        });
+                        if diffs.len() < before {
+                            *self.totals.expected.entry(format!("full-disk-dropped-update: {}", self.target.name)).or_default() += 1;
+                        }
+                        if diffs.is_empty() {
+                            continue;
+                        }
+                    }
                     if i.get("expected").is_some() {
                         let sig = i["signature"].as_str().unwrap_or("expected").to_string();
                         *self.totals.expected.entry(sig).or_default() += 1;
