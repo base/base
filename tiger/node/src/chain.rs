@@ -492,7 +492,9 @@ impl PersistBatch {
                 .collect();
             Fault::phase(self.last().0, "proofs-history");
             let started = std::time::Instant::now();
-            proofs.append(self.disk, &diffs)?;
+            if !proofs.append(self.disk, &diffs)? {
+                eprintln!("tiger: the proofs history does not follow the datadir tip {}; appends skip it", self.disk.0);
+            }
             if std::env::var_os("TIGER_VALIDATION_LOG").is_some() {
                 let ms = started.elapsed().as_secs_f64() * 1e3;
                 crate::Log::line(format!("tiger: proofs history appended {} blocks in {ms:.1}ms", diffs.len()));
@@ -1253,8 +1255,6 @@ impl Chain {
         let mut canon: Vec<Arc<StoredBlock>> =
             self.canon.iter().filter(|block| block.number() > tip && block.number() <= fork_number).cloned().collect();
         if tip > fork_number {
-            // Before the datadir unwind, so a crash in between leaves the history ahead or empty.
-            Self::clear_proofs_above(&mut self.proofs, fork_number);
             self.db
                 .unwind_in(&mut w, fork_number)
                 .map_err(|error| format!("unwinding from block {tip} to {fork_number}: {error}"))?;
@@ -1262,8 +1262,10 @@ impl Chain {
             w.commit().map_err(|error| error.to_string())?;
             self.disk = (fork_number, fork_block.hash);
             // After the datadir: a crash in between leaves the history ahead, which startup unwinds.
+            // A failure (a fork below its earliest block) leaves it on the old branch, as base-reth
+            // does: it serves nothing while its latest block is not canonical, and appends skip it.
             if let Some(Err(error)) = self.proofs.as_ref().map(|proofs| proofs.unwind(self.disk)) {
-                Self::proofs_off(&mut self.proofs, &error);
+                eprintln!("tiger: unwinding the proofs history to block {fork_number}: {error}");
             }
         } else {
             drop(w);

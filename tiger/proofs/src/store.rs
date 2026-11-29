@@ -177,14 +177,18 @@ impl ProofsStore {
 
     /// Appends `blocks` (ascending, the first one a child of `base`, the datadir tip they commit
     /// on) in one synced write. Blocks above `base` left by a failed or interrupted datadir
-    /// commit are unwound first.
-    pub fn append(&self, base: (u64, B256), blocks: &[BlockDiff<'_>]) -> Result<(), String> {
+    /// commit are unwound first. Returns `false`, writing nothing, when the history cannot follow
+    /// `base`: a reorg below its earliest block left it on another branch, or it missed blocks.
+    /// It then stays as it is, as base-reth's ExEx leaves it, and serves nothing while its latest
+    /// block is not canonical.
+    pub fn append(&self, base: (u64, B256), blocks: &[BlockDiff<'_>]) -> Result<bool, String> {
         let _writer = self.writer.lock().expect("proofs writer");
         let window = self.window()?.ok_or("the proofs history is not initialized")?;
+        if window.earliest.0 > base.0 || (window.latest.0 <= base.0 && window.latest != base) {
+            return Ok(false);
+        }
         if window.latest.0 > base.0 {
             self.unwind_locked(base)?;
-        } else if window.latest != base {
-            return Err(format!("appending proofs history on block {base:?}, but it ends at {:?}", window.latest));
         }
         let mut batch = WriteBatch::default();
         let mut latest = base;
@@ -223,7 +227,7 @@ impl ProofsStore {
             latest = (block.number, block.hash);
         }
         batch.put_cf(self.cf(PROOF_WINDOW), [LATEST], window_value(latest));
-        self.write(batch)
+        self.write(batch).map(|()| true)
     }
 
     /// Removes the blocks above `to` (number, hash), which becomes the latest block.
@@ -254,8 +258,7 @@ impl ProofsStore {
         self.write(batch).map(|()| _ = self.unwinds.fetch_add(1, Ordering::SeqCst))
     }
 
-    /// Empties the store in one write, so it is either whole or uninitialized: what a reorg below
-    /// the earliest block leaves, since it cannot be unwound there. Opening initializes it again.
+    /// Empties the store in one write, so it is whole or uninitialized; opening initializes it again.
     pub fn clear(&self) -> Result<(), String> {
         let _writer = self.writer.lock().expect("proofs writer");
         let mut batch = WriteBatch::default();
