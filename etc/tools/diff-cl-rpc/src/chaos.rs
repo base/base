@@ -334,7 +334,13 @@ impl Chaos {
         let lost: Vec<Value> = self
             .served
             .iter()
-            .filter(|(k, v)| stored.get(k) != Some(v))
+            // Safe heads derived later from the same L1 block replace its entry, so a served
+            // entry may have been superseded by a higher L2 block for the same L1 block.
+            .filter(|(k, v)| {
+                !stored
+                    .get(k)
+                    .is_some_and(|s| s.l1_hash == v.l1_hash && s.l2_number >= v.l2_number)
+            })
             .take(20)
             .map(|(k, v)| json!({"l1Number": k, "served": v, "stored": stored.get(k)}))
             .collect();
