@@ -288,7 +288,8 @@ base-reth serves these (except where noted); tiger answers -32601 "Method not fo
   `//`, an empty host, a host that is not an IP address, a missing or invalid port, a bad
   discovery port and a bad node id; other malformed URLs, and malformed ENRs, get different
   messages with the same code (-32602). `admin_peers` lists only the negotiated `eth/` version
-  under `caps`, and a peer keeps the trusted flag its session started with.
+  under `caps`. Static peers (`admin_addPeer`) keep the normal ban and backoff lengths, which
+  reth shortens for them.
 
 - **A 7702 delegation on a precompile address** (fuzz finding R7). base-reth (revm) checks for a
   precompile at the call's original address first, so the precompile runs; tiger keeps evm2's

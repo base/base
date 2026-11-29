@@ -83,8 +83,9 @@ pub struct Peer {
     pub addr: SocketAddr,
     /// Whether the peer dialed us.
     pub inbound: bool,
-    /// Whether the peer is configured as trusted (never limited, always redialed).
-    pub trusted: bool,
+    /// Whether the peer is trusted (never limited, always redialed); `admin_addTrustedPeer` and
+    /// `admin_removeTrustedPeer` change it while the session runs, as reth changes a peer's kind.
+    pub trusted: AtomicBool,
     /// The client name from Hello.
     pub client_id: String,
     eth: SharedCapability,
@@ -329,7 +330,7 @@ pub(crate) fn handshake(
         id: conn.remote_id,
         addr: conn.writer.peer_addr().unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0))),
         inbound,
-        trusted,
+        trusted: AtomicBool::new(trusted),
         client_id: conn.remote_hello.client_id.clone(),
         eth,
         head: Mutex::new((theirs.latest, theirs.head_hash)),

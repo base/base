@@ -159,6 +159,9 @@ struct Table {
     /// Trusted peers (`--trusted-peers` and `admin_addTrustedPeer`), with the address to dial
     /// them at when known: never limited or banned, always redialed.
     trusted: HashMap<PeerId, Option<NodeRecord>>,
+    /// Static peers (`admin_addPeer`, reth's `PeerKind::Static`): dialed first and redialed like
+    /// trusted peers, kept over the outbound limit, but removable.
+    static_peers: HashMap<PeerId, NodeRecord>,
 }
 
 impl Table {
@@ -170,8 +173,9 @@ impl Table {
     }
 
     fn counts(&self) -> (usize, usize) {
-        let inbound = self.peers.values().filter(|p| p.inbound && !p.trusted).count();
-        let outbound = self.peers.values().filter(|p| !p.inbound && !p.trusted).count();
+        let trusted = |p: &Arc<Peer>| p.trusted.load(Ordering::Relaxed);
+        let inbound = self.peers.values().filter(|p| p.inbound && !trusted(p)).count();
+        let outbound = self.peers.values().filter(|p| !p.inbound && !trusted(p)).count();
         (inbound, outbound)
     }
 }
@@ -214,7 +218,7 @@ pub struct PeerInfo {
     pub head_number: u64,
     /// Whether the peer dialed us.
     pub inbound: bool,
-    /// Whether the session started as a trusted one.
+    /// Whether the peer is trusted.
     pub trusted: bool,
 }
 
@@ -286,42 +290,51 @@ impl Network {
         &self.inner.config
     }
 
-    /// Makes `record` the next dial candidate (`admin_addPeer`).
+    /// Adds `record` as a static peer (`admin_addPeer`): dialed on the next maintenance round
+    /// even when the outbound slots are full, and redialed while it stays added.
     pub fn add_peer(&self, record: NodeRecord) {
         let mut table = self.inner.table.lock().unwrap();
-        table.candidates.retain(|candidate| candidate.id != record.id);
-        table.candidates.push_front(record);
+        table.static_peers.insert(record.id, record);
         table.last_dial.remove(&record.id);
-        while table.candidates.len() > MAX_REMEMBERED {
-            table.candidates.pop_back();
-        }
     }
 
-    /// Forgets peer `id` as a dial candidate and disconnects it, unless it is trusted, as reth's
-    /// `remove_peer` (`admin_removePeer`).
+    /// Forgets peer `id` as a static peer and dial candidate and disconnects it, unless it is
+    /// trusted, as reth's `remove_peer` (`admin_removePeer`).
     pub fn remove_peer(&self, id: &PeerId) {
-        let mut table = self.inner.table.lock().unwrap();
-        if table.trusted.contains_key(id) {
-            return;
-        }
-        table.candidates.retain(|candidate| candidate.id != *id);
-        if let Some(peer) = table.peers.get(id) {
+        let peer = {
+            let mut table = self.inner.table.lock().unwrap();
+            if table.trusted.contains_key(id) {
+                return;
+            }
+            table.static_peers.remove(id);
+            table.candidates.retain(|candidate| candidate.id != *id);
+            table.peers.get(id).cloned()
+        };
+        // Closing writes the Disconnect, which can block: never under the table lock.
+        if let Some(peer) = peer {
             peer.close(DisconnectReason::Requested);
         }
     }
 
-    /// Trusts peer `id`, dialing it at `record` when given (`admin_addTrustedPeer`). A session
-    /// already open keeps the kind it started with.
+    /// Trusts peer `id`, dialing it at `record` when given, an open session included
+    /// (`admin_addTrustedPeer`).
     pub fn add_trusted_peer(&self, id: PeerId, record: Option<NodeRecord>) {
         let mut table = self.inner.table.lock().unwrap();
         let known = table.trusted.entry(id).or_default();
         *known = record.or(*known);
+        if let Some(peer) = table.peers.get(&id) {
+            peer.trusted.store(true, Ordering::Relaxed);
+        }
     }
 
-    /// Stops trusting peer `id`, which stays a plain dial candidate when its address is known, as
-    /// reth's `remove_peer_from_trusted_set` (`admin_removeTrustedPeer`).
+    /// Stops trusting peer `id`, an open session included, which stays a plain dial candidate
+    /// when its address is known, as reth's `remove_peer_from_trusted_set`
+    /// (`admin_removeTrustedPeer`).
     pub fn remove_trusted_peer(&self, id: &PeerId) {
         let mut table = self.inner.table.lock().unwrap();
+        if let Some(peer) = table.peers.get(id) {
+            peer.trusted.store(false, Ordering::Relaxed);
+        }
         if let Some(Some(record)) = table.trusted.remove(id)
             && !table.candidates.contains(&record)
         {
@@ -347,7 +360,7 @@ impl Network {
                 eth_version: p.eth_version(),
                 head_number: p.head().0,
                 inbound: p.inbound,
-                trusted: p.trusted,
+                trusted: p.trusted.load(Ordering::Relaxed),
             })
             .collect()
     }
@@ -467,7 +480,8 @@ fn start_session(inner: &Arc<Inner>, conn: RlpxConnection, inbound: bool) {
             Some(DisconnectReason::AlreadyConnected)
         } else if table.is_banned(&remote) && !trusted {
             Some(DisconnectReason::UselessPeer)
-        } else if full && !trusted {
+        } else if full && !trusted && (inbound || !table.static_peers.contains_key(&remote)) {
+            // reth keeps an outbound static peer over the outbound limit.
             Some(DisconnectReason::TooManyPeers)
         } else {
             None
@@ -501,6 +515,8 @@ fn start_session(inner: &Arc<Inner>, conn: RlpxConnection, inbound: bool) {
     let error = run_session(&peer, reader, &inner.session, inner.chain.as_ref(), &inner.shutdown);
     let mut table = inner.table.lock().unwrap();
     table.peers.remove(&remote);
+    // Trust may have changed during the session (`admin_*TrustedPeer`).
+    let trusted = table.trusted.contains_key(&remote);
     if matches!(error, SessionError::Breach | SessionError::Incompatible) && !trusted {
         table.reputation.entry(remote).or_default().banned_until =
             Some(Instant::now() + BAN_DURATION);
@@ -534,17 +550,24 @@ fn maintain(inner: Arc<Inner>) {
             let mut table = inner.table.lock().unwrap();
             let now = Instant::now();
             let local = peer_id_of_secret(&inner.config.secret_key);
-            let trusted: Vec<NodeRecord> = table.trusted.values().flatten().copied().collect();
-            for trusted in &trusted {
+            // Trusted, then static peers: dialed whatever the outbound slots, as reth's
+            // `best_unconnected` picks them first.
+            let mut kept: Vec<NodeRecord> = table.trusted.values().flatten().copied().collect();
+            kept.extend(table.static_peers.values().copied());
+            for record in &kept {
                 let recent = table
                     .last_dial
-                    .get(&trusted.id)
+                    .get(&record.id)
                     .is_some_and(|t| now - *t < Duration::from_secs(5));
-                if !table.peers.contains_key(&trusted.id)
-                    && !table.dialing.contains(&trusted.id)
+                // Bans hold static peers, not trusted ones.
+                let banned = table.is_banned(&record.id) && !table.trusted.contains_key(&record.id);
+                if !table.peers.contains_key(&record.id)
+                    && !table.dialing.contains(&record.id)
                     && !recent
+                    && !banned
+                    && !to_dial.iter().any(|d: &NodeRecord| d.id == record.id)
                 {
-                    to_dial.push(*trusted);
+                    to_dial.push(*record);
                 }
             }
             let (_, outbound) = table.counts();
@@ -617,5 +640,74 @@ mod tests {
             format!("{}?discport=9200", text.replace(":30301", ":30303")).parse().unwrap();
         assert_eq!((with_disc.addr.port(), with_disc.udp_port), (30303, 9200));
         assert!("enode://00@1.2.3.4:1".parse::<NodeRecord>().is_err());
+    }
+
+    /// Serves only a genesis head.
+    struct GenesisOnly;
+
+    impl BlockSource for GenesisOnly {
+        fn chain_head(&self) -> crate::ChainHead {
+            crate::ChainHead { hash: alloy_primitives::B256::repeat_byte(1), ..Default::default() }
+        }
+        fn header_by_hash(&self, _: alloy_primitives::B256) -> Option<alloy_consensus::Header> {
+            None
+        }
+        fn header_by_number(&self, _: u64) -> Option<alloy_consensus::Header> {
+            None
+        }
+        fn body_by_hash(&self, _: alloy_primitives::B256) -> Option<crate::BlockBody> {
+            None
+        }
+        fn receipts_by_hash(&self, _: alloy_primitives::B256) -> Option<Vec<alloy_primitives::Bytes>> {
+            None
+        }
+    }
+
+    /// A loopback network with key byte `key`, at most `max_outbound` outbound peers, and
+    /// `bootnodes` as candidates; its record.
+    fn loopback(key: u8, max_outbound: usize, bootnodes: Vec<NodeRecord>) -> (Network, NodeRecord) {
+        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let secret = SecretKey::from_byte_array([key; 32]).unwrap();
+        let forks = ForkSchedule::base(alloy_primitives::B256::repeat_byte(1), 0, 0, &[]);
+        let mut config = NetworkConfig::new(secret, 1, forks);
+        config.listen_addr = Some(free);
+        config.discovery_addr = None;
+        config.max_outbound = max_outbound;
+        config.bootnodes = bootnodes;
+        let network = Network::start(config, Arc::new(GenesisOnly)).unwrap();
+        let record = NodeRecord { id: network.local_id(), addr: free, udp_port: free.port() };
+        (network, record)
+    }
+
+    fn eventually(what: &str, check: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !check() {
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// `admin_addPeer` adds a static peer, dialed with every outbound slot taken (reth's
+    /// `PeerKind::Static`); trust changes reach an open session.
+    #[test]
+    fn admin_peers_connect_past_full_outbound_slots() {
+        let (b, b_record) = loopback(2, 10, Vec::new());
+        let (c, c_record) = loopback(3, 10, Vec::new());
+        let (a, _) = loopback(1, 1, vec![b_record]);
+        let connected = |id: PeerId| a.peers().iter().any(|peer| peer.id == id);
+        eventually("A dials its bootnode", || connected(b_record.id));
+        a.add_peer(c_record);
+        eventually("A dials the static peer over its outbound limit", || connected(c_record.id));
+        a.remove_peer(&c_record.id);
+        eventually("A drops the removed peer", || !connected(c_record.id));
+
+        let trusted = |id: PeerId| a.peers().iter().any(|peer| peer.id == id && peer.trusted);
+        a.add_trusted_peer(b_record.id, None);
+        assert!(trusted(b_record.id), "the open session becomes trusted");
+        a.remove_trusted_peer(&b_record.id);
+        assert!(!trusted(b_record.id) && connected(b_record.id), "it stays connected, untrusted");
+        for network in [a, b, c] {
+            network.shutdown();
+        }
     }
 }
