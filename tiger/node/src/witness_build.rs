@@ -208,7 +208,8 @@ impl Node {
 
 impl Node {
     /// `debug_executionWitness` of `block`, with the mode parameter `mode`: the witness its import
-    /// recorded, while it is one of the last `--rpc.witness-blocks` imported.
+    /// recorded, while it is one of the last `--rpc.witness-blocks` imported, otherwise built by
+    /// executing it again ([`Node::historical_witness`]).
     pub fn execution_witness(&self, block: &StoredBlock, mode: Option<&serde_json::Value>) -> Result<ExecutionWitness, RpcError> {
         let mode = match mode.filter(|mode| !mode.is_null()) {
             Some(mode) => serde_json::from_value(mode.clone()).map_err(|error| RpcError::invalid_params(error.to_string()))?,
@@ -221,12 +222,7 @@ impl Node {
         let wait = if head.saturating_sub(block.number()) <= RPC_WITNESS_BUILDING { RPC_WITNESS_WAIT } else { Duration::ZERO };
         match self.witness_cache.as_ref().and_then(|cache| cache.get(&block.hash, wait)) {
             Some(witness) => Ok(ExecutionWitness::clone(&witness)),
-            None if self.chain.read().expect("chain lock").proofs.is_some() => self.historical_witness(block),
-            None => Err(RpcError::internal(format!(
-                "the execution witness of block {} is not held: tiger keeps those of the last {} blocks it imported",
-                block.number(),
-                self.witness_cache.as_ref().map_or(0, |cache| cache.capacity)
-            ))),
+            None => self.historical_witness(block),
         }
     }
 }
@@ -655,7 +651,19 @@ mod tests {
         let empty: Address = EMPTY.parse().unwrap();
         assert!(!witness.keys.contains(&Bytes::copy_from_slice(empty.as_slice())), "deleted by the block");
         let block = node.chain.read().unwrap().block(&hash).unwrap();
-        verify(&node, &block, witness, &transactions).expect("the served witness verifies");
+        verify(&node, &block, witness.clone(), &transactions).expect("the served witness verifies");
+
+        // A block the cache does not hold (here, read back without its changes, as from disk) is
+        // executed again on its parent's state, without proofs history. The replay takes the
+        // roots from the header, so it does not read the message passer for its storage root as
+        // import does: its nodes are the import's less that leaf, and it verifies all the same.
+        let mut from_disk = (*block).clone();
+        from_disk.changes = None;
+        let rebuilt = node.historical_witness(&from_disk).unwrap();
+        verify(&node, &block, rebuilt.clone(), &transactions).expect("the rebuilt witness verifies");
+        let set = |list: &[Bytes]| list.iter().cloned().collect::<std::collections::BTreeSet<_>>();
+        assert!(set(&rebuilt.state).is_subset(&set(&witness.state)));
+        assert_eq!((set(&rebuilt.codes), set(&rebuilt.keys), &rebuilt.headers), (set(&witness.codes), set(&witness.keys), &witness.headers));
 
         let unknown = node.rpc("debug_executionWitness", &json!(["0x9"])).unwrap_err();
         assert_eq!(unknown.code, -32001, "{}", unknown.message);

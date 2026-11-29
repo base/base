@@ -118,18 +118,23 @@ impl Node {
     /// `debug_executionWitness` of a block the witness cache does not hold, as base-reth's proofs
     /// history serves it: the block executed again on its parent's state, with every proof at the
     /// parent from the history. A parent above the history (in memory) is proven from the
-    /// node's state; one below its window fails as in base-reth.
+    /// node's state; one below its window fails as in base-reth. Without proofs history, every
+    /// parent is proven from the node's state, the datadir reverted to it, as base-reth without
+    /// it serves: correct at any depth, slower the deeper.
     pub fn historical_witness(&self, block: &StoredBlock) -> Result<ExecutionWitness, RpcError> {
         let parent_number = block.number().checked_sub(1).ok_or_else(|| no_state(0))?;
         let (store, parent, parts) = {
             let chain = self.chain.read().expect("chain lock");
-            let store = chain.proofs.clone().ok_or_else(|| no_state(parent_number))?;
+            let store = chain.proofs.clone();
             let parent = chain.block(&block.header.parent_hash).ok_or_else(|| no_state(parent_number))?;
             let parts = chain.state_parts(&parent).map_err(RpcError::internal)?;
             (store, parent, parts)
         };
-        let history = store.reader().map_err(RpcError::internal)?.ok_or_else(|| no_state(parent_number))?;
-        if parent_number < history.window.earliest.0 {
+        let history = match &store {
+            Some(store) => Some(store.reader().map_err(RpcError::internal)?.ok_or_else(|| no_state(parent_number))?),
+            None => None,
+        };
+        if history.as_ref().is_some_and(|history| parent_number < history.window.earliest.0) {
             return Err(no_state(parent_number));
         }
         let state = parts.open().map_err(RpcError::internal)?.ok_or_else(|| RpcError::internal("the datadir changed under debug_executionWitness".into()))?.recording();
@@ -145,18 +150,21 @@ impl Node {
         };
         let reads = state.take_reads();
         let replayed = StoredBlock { changes: Some(Arc::new(block_changes(&executed.changes))), ..block.clone() };
-        let latest = history.window.latest;
         // The headers under the chain lock; the proofs, up to seconds, after releasing it.
         let (in_history, headers) = {
             let chain = self.chain.read().expect("chain lock");
-            (chain.canonical_hash(latest.0) == Some(latest.1), witness_headers(&chain, &parent, &reads))
+            let in_history = history.as_ref().map(|history| chain.canonical_hash(history.window.latest.0) == Some(history.window.latest.1));
+            (in_history, witness_headers(&chain, &parent, &reads))
         };
-        let built = if parent_number <= latest.0 && in_history {
-            build_witness_with(&replayed, &reads, &HistoryProofs { history: &history, block: parent_number, state: &state }, headers)
-        } else if parent_number > latest.0 {
-            build_witness_with(&replayed, &reads, &state, headers)
-        } else {
-            return Err(no_state(parent_number));
+        let built = match (&history, in_history) {
+            (Some(history), Some(true)) if parent_number <= history.window.latest.0 => build_witness_with(
+                &replayed,
+                &reads,
+                &HistoryProofs { history, block: parent_number, state: &state },
+                headers,
+            ),
+            (Some(history), _) if parent_number <= history.window.latest.0 => return Err(no_state(parent_number)),
+            _ => build_witness_with(&replayed, &reads, &state, headers),
         };
         built.map_err(RpcError::internal)
     }

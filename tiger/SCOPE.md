@@ -144,9 +144,11 @@ The methods the RPC and state fuzzers compare, with base-reth's answers:
 - `trace_`: `block` and `transaction` (parity traces).
 - `debug_executionWitness` and `debug_executionWitnessByBlockHash` (legacy mode) for the last
   `--rpc.witness-blocks` blocks imported (default 128, while `debug` is selected): the witness is
-  built in the background from the keys each block's validation read. With `--proofs-history`,
-  older blocks are executed again on their parent's state and proven from the proofs history
-  (see below); without it they fail -32603.
+  built in the background from the keys each block's validation read (about 1 MB per mainnet
+  block, so about 130 MB at the default). Older blocks are executed again on their parent's
+  state, proven from the proofs history with `--proofs-history` (see below), otherwise from the
+  datadir reverted to the parent as base-reth without it does: correct at any depth, slower the
+  deeper.
 - `net_version`, `web3_clientVersion`, `rpc_modules`.
 
 ### Proofs history (`--proofs-history`)
