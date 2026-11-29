@@ -160,6 +160,15 @@ impl RpcCompare {
                     if method.starts_with("base_meter") {
                         Self::drop_timings(&mut result);
                     }
+                    // base-reth lists a witness's trie nodes, codes and keys in HashMap order;
+                    // `headers` keep their order.
+                    if method.starts_with("debug_executionWitness") {
+                        for set in ["state", "codes", "keys"] {
+                            if let Some(Value::Array(items)) = result.get_mut(set) {
+                                items.sort_by_key(Value::to_string);
+                            }
+                        }
+                    }
                     Self::integral_floats(&mut result);
                     Self::error_texts(&mut result, strict);
                     out.insert(key.clone(), result);

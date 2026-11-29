@@ -144,7 +144,7 @@ impl RpcCase {
 }
 
 /// Method families and their relative weights.
-pub const FAMILIES: [(&str, u64); 13] = [
+pub const FAMILIES: [(&str, u64); 15] = [
     ("state", 14),
     ("call", 14),
     ("estimate", 8),
@@ -155,6 +155,8 @@ pub const FAMILIES: [(&str, u64); 13] = [
     ("txs", 8),
     ("fees", 4),
     ("trace", 10),
+    ("parity", 6),
+    ("witness", 3),
     ("base", 3),
     ("misc", 2),
     ("malformed", 9),
@@ -238,6 +240,8 @@ impl<'a> RpcGen<'a> {
             "txs" => self.tx_lookup(),
             "fees" => self.fees(),
             "trace" => self.trace(),
+            "parity" => self.parity(),
+            "witness" => self.witness(),
             "base" => self.base(),
             "misc" => {
                 // `eth_accounts` and `eth_protocolVersion` are left out: their answers are each
@@ -925,6 +929,17 @@ impl<'a> RpcGen<'a> {
         }
     }
 
+    /// A block tracer config: half of them the prestate tracer without code, by default and in
+    /// diff mode, which a stateless tiger asks its upstream for; the rest any built-in tracer,
+    /// with `fallback` instead of the opcode logger (a block of opcode steps is too large).
+    fn block_tracer_config(&mut self, fallback: &str) -> Value {
+        if self.rng.chance(50) {
+            return json!({ "tracer": "prestateTracer", "tracerConfig": { "diffMode": self.rng.chance(50), "disableCode": true } });
+        }
+        let config = self.tracer_config(false, true);
+        if config.get("tracer").is_none() { json!({ "tracer": fallback }) } else { config }
+    }
+
     fn tracer_config(&mut self, call: bool, valid: bool) -> Value {
         let mut config = match self.rng.below(10) {
             0 | 1 => {
@@ -936,7 +951,15 @@ impl<'a> RpcGen<'a> {
             4 => json!({ "tracer": "4byteTracer" }),
             5 => json!({ "tracer": "noopTracer" }),
             6 => json!({ "tracer": "callTracer" }),
-            7 => json!({ "tracer": "flatCallTracer" }),
+            7 if self.rng.chance(50) => json!({ "tracer": "flatCallTracer" }),
+            7 => json!({
+                "tracer": "muxTracer",
+                "tracerConfig": {
+                    "callTracer": { "withLog": self.rng.chance(50) },
+                    "prestateTracer": { "diffMode": self.rng.chance(50) },
+                    "4byteTracer": {},
+                }
+            }),
             _ => {
                 let mut config = json!({
                     "disableStack": self.rng.chance(50),
@@ -1292,10 +1315,7 @@ impl<'a> RpcGen<'a> {
                 RpcCase::new("trace", "debug_traceCall", json!([call, block, config]))
             }
             5 | 6 => {
-                let mut config = self.tracer_config(false, true);
-                if config.get("tracer").is_none() {
-                    config = json!({ "tracer": "callTracer" });
-                }
+                let config = self.block_tracer_config("callTracer");
                 RpcCase::new(
                     "trace",
                     "debug_traceBlockByNumber",
@@ -1310,13 +1330,94 @@ impl<'a> RpcGen<'a> {
                 )
             }
             _ => {
-                let mut config = self.tracer_config(false, true);
-                if config.get("tracer").is_none() {
-                    config = json!({ "tracer": "prestateTracer" });
-                }
+                let config = self.block_tracer_config("prestateTracer");
                 RpcCase::new("trace", "debug_traceBlockByHash", json!([self.block_hash(), config]))
             }
         }
+    }
+
+    /// The `trace_` namespace (Parity-style traces).
+    fn parity(&mut self) -> RpcCase {
+        let types = |rng: &mut Rng| -> Vec<&str> {
+            ["trace", "vmTrace", "stateDiff"].into_iter().filter(|_| rng.chance(50)).collect()
+        };
+        let block = |g: &mut Self| {
+            if g.rng.chance(Self::VALID_SHARE) {
+                g.chain_block_or_tag()
+            } else {
+                g.block_number_or_tag()
+            }
+        };
+        let (method, params, label) = match self.rng.below(9) {
+            0 => ("trace_block", json!([block(self)]), None),
+            1 => {
+                let (hash, label) = self.typed_tx_hash();
+                ("trace_transaction", json!([hash]), Some(label))
+            }
+            2 => {
+                let (hash, label) = self.typed_tx_hash();
+                ("trace_replayTransaction", json!([hash, types(self.rng)]), Some(label))
+            }
+            3 => ("trace_replayBlockTransactions", json!([block(self), types(self.rng)]), None),
+            4 => {
+                let (call, block, _) = self.call_and_block();
+                ("trace_call", json!([call, types(self.rng), block]), None)
+            }
+            5 => {
+                let calls: Vec<Value> = (0..self.rng.range(1, 3))
+                    .map(|_| json!([self.call_and_block().0, types(self.rng)]))
+                    .collect();
+                ("trace_callMany", json!([calls, block(self)]), None)
+            }
+            6 => {
+                let (hash, label) = self.typed_tx_hash();
+                let indices: Vec<String> =
+                    (0..self.rng.range(1, 2)).map(|_| Self::q(self.rng.below(3))).collect();
+                ("trace_get", json!([hash, indices]), Some(label))
+            }
+            7 => {
+                let to = self.block_number();
+                let from = to.saturating_sub(self.rng.below(4));
+                let mut filter = json!({ "fromBlock": Self::q(from), "toBlock": Self::q(to) });
+                if self.rng.chance(30) {
+                    filter["toAddress"] = json!([self.address()]);
+                }
+                if self.rng.chance(30) {
+                    filter["after"] = json!(self.rng.below(3));
+                    filter["count"] = json!(self.rng.range(1, 5));
+                }
+                ("trace_filter", json!([filter]), None)
+            }
+            _ => match self.typed_tx() {
+                Some((tx, label)) => {
+                    let raw = tx.raw.clone();
+                    ("trace_rawTransaction", json!([raw, types(self.rng)]), Some(label))
+                }
+                None => ("trace_block", json!([block(self)]), None),
+            },
+        };
+        let mut case = RpcCase::new("parity", method, params);
+        if let Some(label) = label {
+            case.shape = format!("{}:{label}", case.shape);
+        }
+        case
+    }
+
+    /// `debug_executionWitness` by block number or tag, and by hash.
+    fn witness(&mut self) -> RpcCase {
+        if self.rng.chance(30) {
+            return RpcCase::new(
+                "witness",
+                "debug_executionWitnessByBlockHash",
+                json!([self.block_hash()]),
+            );
+        }
+        let block = if self.rng.chance(Self::VALID_SHARE) {
+            self.chain_block_or_tag()
+        } else {
+            self.block_number_or_tag()
+        };
+        RpcCase::new("witness", "debug_executionWitness", json!([block]))
     }
 
     fn base(&mut self) -> RpcCase {

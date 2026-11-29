@@ -194,10 +194,15 @@ pub struct RpcSummary {
     /// Per known cause, the requests it explained; the other nodes were compared without the
     /// node the cause affects (see [`RpcCampaign::KNOWN_BASE_GENESIS`]).
     pub known: BTreeMap<String, u64>,
-    /// Per method, the nodes that serve it. A node that answers a well-formed request with
-    /// "method not found" (-32601) does not serve it and is left out of that method's
-    /// comparisons; methods fewer than two nodes serve are not sent.
+    /// Per method, the nodes it is sent to: every node when the reference serves it, otherwise
+    /// the nodes that do not answer a well-formed request with "method not found" (-32601).
+    /// Methods with fewer than two such nodes are not sent.
     pub supported: BTreeMap<String, Vec<String>>,
+    /// Per method in [`RpcCampaign::OPEN_METHOD_GAPS`], the requests the reference answered and
+    /// another node answered with "method not found": a known open gap, not an accepted
+    /// difference. The other nodes are still compared.
+    #[serde(default)]
+    pub open_gaps: BTreeMap<String, u64>,
     /// Seconds run.
     pub elapsed_secs: u64,
 }
@@ -399,17 +404,22 @@ impl RpcCampaign {
         samples
             .into_iter()
             .map(|(method, case)| {
-                let serving = follower
+                let serves: Vec<(String, bool)> = follower
                     .nodes
                     .iter()
-                    .filter(|node| {
-                        excludes.iter().any(|e| e.matches(&node.name, &case))
-                            || match node.send(&case.body) {
-                                Reply::Body(body) => body["error"]["code"] != json!(-32601),
-                                Reply::Transport(_) => true,
-                            }
+                    .map(|node| {
+                        let serves = excludes.iter().any(|e| e.matches(&node.name, &case))
+                            || !Self::method_not_found(&node.send(&case.body));
+                        (node.name.clone(), serves)
                     })
-                    .map(|node| node.name.clone())
+                    .collect();
+                // A method the reference serves goes to every node, so a node without it
+                // answers "method not found" and [`Self::record`] counts that.
+                let reference_serves = serves.first().is_some_and(|(_, serves)| *serves);
+                let serving = serves
+                    .into_iter()
+                    .filter(|(_, serves)| reference_serves || *serves)
+                    .map(|(name, _)| name)
                     .collect();
                 (method, serving)
             })
@@ -426,6 +436,231 @@ impl RpcCampaign {
     /// the retries stop at the first different answer, so only a deterministic divergence pays
     /// for all of them.
     pub const PENDING_REFERENCE_RETRIES: usize = 100;
+
+    /// Methods base-reth serves and tiger does not (probed on 2026-11-29 with every reth
+    /// namespace enabled; tiger serves the witness from 643f9d263, the block tracers from
+    /// f57acf688, and `debug_traceTransaction`, `debug_traceCall`, `trace_block` and
+    /// `trace_transaction` from 3422ba7c7). A request the reference answers and a node answers
+    /// with "method not found" is a known open gap for these (counted in
+    /// [`RpcSummary::open_gaps`]) until tiger serves the method; for any other method it is a
+    /// finding, "method missing on tiger".
+    pub const OPEN_METHOD_GAPS: [&str; 116] = [
+        "admin_addPeer",
+        "admin_addTrustedPeer",
+        "admin_banPeer",
+        "admin_clearTxpool",
+        "admin_dropSenderTransactions",
+        "admin_dropTransaction",
+        "admin_nodeInfo",
+        "admin_peers",
+        "admin_removePeer",
+        "admin_removeTrustedPeer",
+        "admin_unbanPeer",
+        "debug_accountAt",
+        "debug_accountInfoAt",
+        "debug_accountRange",
+        "debug_chainConfig",
+        "debug_chaindbCompact",
+        "debug_chaindbProperty",
+        "debug_clearTxpool",
+        "debug_codeByHash",
+        "debug_dbAncient",
+        "debug_dbAncients",
+        "debug_dbGet",
+        "debug_dumpBlock",
+        "debug_executePayload",
+        "debug_freeOSMemory",
+        "debug_gcStats",
+        "debug_getAccessibleState",
+        "debug_getBadBlocks",
+        "debug_getModifiedAccountsByHash",
+        "debug_getModifiedAccountsByNumber",
+        "debug_getRawBlockAccessList",
+        "debug_getRawTransactions",
+        "debug_intermediateRoots",
+        "debug_memStats",
+        "debug_preimage",
+        "debug_printBlock",
+        "debug_seedHash",
+        "debug_setGCPercent",
+        "debug_setHead",
+        "debug_setTrieFlushInterval",
+        "debug_standardTraceBadBlockToFile",
+        "debug_standardTraceBlockToFile",
+        "debug_stateRootWithUpdates",
+        "debug_storageRangeAt",
+        "debug_traceBadBlock",
+        "debug_traceBlock",
+        "debug_traceCallMany",
+        "eth_accounts",
+        "eth_baseFee",
+        "eth_callBundle",
+        "eth_callMany",
+        "eth_capabilities",
+        "eth_coinbase",
+        "eth_fillTransaction",
+        "eth_getAccount",
+        "eth_getAccountInfo",
+        "eth_getBlockAccessList",
+        "eth_getBlockAccessListByBlockHash",
+        "eth_getBlockAccessListByBlockNumber",
+        "eth_getBlockAccessListRaw",
+        "eth_getHeaderByHash",
+        "eth_getHeaderByNumber",
+        "eth_getMultiProof",
+        "eth_getStorageValues",
+        "eth_getWork",
+        "eth_hashrate",
+        "eth_mining",
+        "eth_newPendingTransactionFilter",
+        "eth_pendingTransactions",
+        "eth_protocolVersion",
+        "eth_sendRawTransactionSync",
+        "eth_sendTransaction",
+        "eth_sign",
+        "eth_signTransaction",
+        "eth_signTypedData",
+        "eth_simulateV1",
+        "eth_submitHashrate",
+        "eth_submitWork",
+        "mev_simBundle",
+        "miner_getMaxDASize",
+        "miner_setExtra",
+        "miner_setGasLimit",
+        "miner_setGasPrice",
+        "miner_setMaxDASize",
+        "net_listening",
+        "net_peerCount",
+        "ots_getApiLevel",
+        "ots_getBlockDetails",
+        "ots_getBlockDetailsByHash",
+        "ots_getBlockTransactions",
+        "ots_getContractCreator",
+        "ots_getHeaderByNumber",
+        "ots_getInternalOperations",
+        "ots_getTransactionBySenderAndNonce",
+        "ots_getTransactionError",
+        "ots_hasCode",
+        "ots_searchTransactionsAfter",
+        "ots_searchTransactionsBefore",
+        "ots_traceTransaction",
+        "reth_getBalanceChangesInBlock",
+        "reth_getBlockExecutionOutcome",
+        "reth_jit",
+        "trace_blockOpcodeGas",
+        "trace_call",
+        "trace_callMany",
+        "trace_filter",
+        "trace_get",
+        "trace_rawTransaction",
+        "trace_replayBlockTransactions",
+        "trace_replayTransaction",
+        "trace_transactionOpcodeGas",
+        "txpool_content",
+        "txpool_contentFrom",
+        "txpool_inspect",
+        "txpool_status",
+        "web3_sha3",
+    ];
+
+    /// Whether a reply is JSON-RPC's "method not found" (-32601).
+    pub fn method_not_found(reply: &Reply) -> bool {
+        matches!(reply, Reply::Body(body) if body["error"]["code"] == json!(-32601))
+    }
+
+    /// The nodes after the reference that answered "method not found" to a request, or to a
+    /// batch entry, the reference answered; empty when the reference does not serve the
+    /// method either.
+    pub fn missing_method(replies: &[(String, Reply)]) -> Vec<String> {
+        let not_found = |envelope: &Value| envelope["error"]["code"] == json!(-32601);
+        let Some(((_, Reply::Body(reference)), others)) = replies.split_first() else {
+            return Vec::new();
+        };
+        others
+            .iter()
+            .filter(|(_, reply)| match (reference, reply) {
+                (Value::Array(reference), Reply::Body(Value::Array(entries))) => reference
+                    .iter()
+                    .zip(entries)
+                    .any(|(reference, entry)| not_found(entry) && !not_found(reference)),
+                (reference, Reply::Body(body)) => not_found(body) && !not_found(reference),
+                (_, Reply::Transport(_)) => false,
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Open gap: tiger keeps the witnesses of only its last `--rpc.witness-blocks` imported
+    /// blocks (128 by default) until it has proofs history; older blocks answer -32603.
+    pub const OPEN_WITNESS_WINDOW: &str = "older than tiger's witness window";
+
+    /// The nodes after the reference that answered a `debug_executionWitness` request the
+    /// reference answered with a result by "the execution witness of block N is not held".
+    pub fn unheld_witness(case: &RpcCase, replies: &[(String, Reply)]) -> Vec<String> {
+        let Some(((_, Reply::Body(reference)), others)) = replies.split_first() else {
+            return Vec::new();
+        };
+        if !case.method.starts_with("debug_executionWitness") || reference.get("result").is_none() {
+            return Vec::new();
+        }
+        others
+            .iter()
+            .filter(|(_, reply)| {
+                matches!(reply, Reply::Body(body)
+                if body["error"]["code"] == json!(-32603)
+                    && body["error"]["message"].as_str().is_some_and(|m| {
+                        m.starts_with("the execution witness of block") && m.contains("is not held")
+                    }))
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Records the `missing` nodes' "method not found" answers to a request the reference
+    /// answered: an open gap for a method in [`Self::OPEN_METHOD_GAPS`], otherwise a finding
+    /// whose examples (not minimized: any request shows it) go to `rpc-findings`.
+    pub fn record_missing(
+        case: &RpcCase,
+        replies: &[(String, Reply)],
+        missing: &[String],
+        verdict: &RpcVerdict,
+        head: u64,
+        summary: &Mutex<RpcSummary>,
+        config: &RpcConfig,
+    ) {
+        let mut s = summary.lock().expect("lock");
+        if Self::OPEN_METHOD_GAPS.contains(&case.method.as_str()) {
+            *s.open_gaps.entry(case.method.clone()).or_default() += 1;
+            return;
+        }
+        let signature = format!("{} | method missing on tiger: {}", case.method, missing.join(","));
+        let id = keccak256(signature.as_bytes()).to_string()[2..14].to_owned();
+        let dir = config.out.join("rpc-findings").join(&id);
+        let finding = s.findings.entry(signature.clone()).or_insert_with(|| RpcFinding {
+            signature: signature.clone(),
+            count: 0,
+            dir: dir.display().to_string(),
+        });
+        finding.count += 1;
+        let count = finding.count;
+        drop(s);
+        if count as usize <= config.examples {
+            let _ = fs::create_dir_all(&dir);
+            let example = json!({
+                "signature": signature,
+                "family": case.family,
+                "method": case.method,
+                "head": head,
+                "request": serde_json::from_str::<Value>(&case.body).unwrap_or_else(|_| json!(case.body)),
+                "verdict": verdict,
+                "responses": Self::raw(replies),
+            });
+            let _ = fs::write(
+                dir.join(format!("{count}.json")),
+                serde_json::to_vec(&example).unwrap_or_default(),
+            );
+        }
+    }
 
     /// Compares the replies to one case and records the outcome.
     ///
@@ -451,6 +686,26 @@ impl RpcCampaign {
             .collect();
         let mut replies = replies.to_vec();
         let mut serving = serving.to_vec();
+        let missing = Self::missing_method(&replies);
+        let unheld = Self::unheld_witness(case, &replies);
+        if !missing.is_empty() || !unheld.is_empty() {
+            let verdict = RpcVerdict::compare(&normalized);
+            if !missing.is_empty() {
+                Self::record_missing(case, &replies, &missing, &verdict, head, summary, config);
+            }
+            if !unheld.is_empty() {
+                let gap = format!("{} {}", case.method, Self::OPEN_WITNESS_WINDOW);
+                *summary.lock().expect("lock").open_gaps.entry(gap).or_default() += 1;
+            }
+            let dropped = |name: &String| missing.contains(name) || unheld.contains(name);
+            normalized.retain(|(name, _)| !dropped(name));
+            replies.retain(|(name, _)| !dropped(name));
+            serving.retain(|node| !dropped(&node.name));
+            if replies.len() < 2 {
+                summary.lock().expect("lock").requests += 1;
+                return verdict;
+            }
+        }
         // The base/base causes were found against Nethermind as the reference. Without Nethermind,
         // base is the reference and every node must match it, bugs included.
         let nethermind = normalized.iter().any(|(name, _)| name == "nethermind");
@@ -1607,6 +1862,50 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn method_missing_only_where_the_reference_answers() {
+        let missing = Reply::Body(json!({"id":1,"error":{"code":-32601,"message":"no"}}));
+        let invalid = Reply::Body(json!({"id":1,"error":{"code":-32602,"message":"bad"}}));
+        let ok = Reply::Body(json!({"id":1,"result":"0x1"}));
+        let replies = |r: [&Reply; 3]| -> Vec<(String, Reply)> {
+            ["base", "tiger-mem", "tiger-512"]
+                .iter()
+                .zip(r)
+                .map(|(name, reply)| ((*name).to_owned(), reply.clone()))
+                .collect()
+        };
+        // An error answer from the reference still means it serves the method.
+        assert_eq!(RpcCampaign::missing_method(&replies([&invalid, &missing, &ok])), ["tiger-mem"]);
+        assert_eq!(
+            RpcCampaign::missing_method(&replies([&ok, &missing, &missing])),
+            ["tiger-mem", "tiger-512"]
+        );
+        // No node serves it, or every node does.
+        assert!(RpcCampaign::missing_method(&replies([&missing, &missing, &ok])).is_empty());
+        assert!(RpcCampaign::missing_method(&replies([&ok, &invalid, &ok])).is_empty());
+        // In a batch, an entry the reference answered.
+        let batch = |entries: [&Reply; 2]| {
+            Reply::Body(Value::Array(
+                entries
+                    .iter()
+                    .map(|e| match e {
+                        Reply::Body(body) => body.clone(),
+                        Reply::Transport(_) => unreachable!(),
+                    })
+                    .collect(),
+            ))
+        };
+        let (both, second_missing) = (batch([&ok, &missing]), batch([&missing, &missing]));
+        assert_eq!(
+            RpcCampaign::missing_method(&replies([&both, &second_missing, &both])),
+            ["tiger-mem"]
+        );
+        assert!(
+            RpcCampaign::missing_method(&replies([&second_missing, &second_missing, &both]))
+                .is_empty()
+        );
+    }
 
     #[test]
     fn base_genesis_bug_needs_base_failing_where_the_others_answer() {
