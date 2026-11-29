@@ -27,6 +27,9 @@ pub struct RpcConfig {
     /// `--rpc.witness-blocks` (tiger's): how many recent blocks keep the witness built from
     /// their import, which `debug_executionWitness` serves while `debug` is selected.
     pub witness_blocks: usize,
+    /// `--rpc.witness-max-lag` (tiger's): only blocks at most this many seconds behind the wall
+    /// clock have their witness recorded and built (0: every block, as for an old test chain).
+    pub witness_max_lag: u64,
 }
 
 impl Default for RpcConfig {
@@ -36,6 +39,7 @@ impl Default for RpcConfig {
             http_api: ["eth", "net", "web3"].map(str::to_owned).to_vec(),
             sequencer: None,
             witness_blocks: Self::WITNESS_BLOCKS,
+            witness_max_lag: 60,
         }
     }
 }

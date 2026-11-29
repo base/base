@@ -16,7 +16,7 @@ const USAGE: &str = "usage:
              [--http] [--http.addr <ip>] [--http.port <port>]
              [--authrpc.addr <ip>] [--authrpc.port <port>] [--authrpc.jwtsecret <file>]
              [--http.api <modules>] [--rpc.eth-proof-window <blocks>] [--rollup.sequencer-http <url>]
-             [--rpc.witness-blocks <blocks>]
+             [--rpc.witness-blocks <blocks>] [--rpc.witness-max-lag <seconds>]
              [--proofs-history --proofs-history.storage-path <dir>] [--proofs-history.window <blocks>]
              [--stateless.upstream <http-url>] [--stateless.start <block|tag>]
              [--engine.persistence-threshold <blocks>] [--engine.memory-block-buffer-target <blocks>]
@@ -157,6 +157,7 @@ impl NodeArgs {
                     rpc = rpc.with_eth_proof_window(blocks)?;
                 }
                 "--rpc.witness-blocks" => rpc.witness_blocks = number(&flag, value()?)?,
+                "--rpc.witness-max-lag" => rpc.witness_max_lag = number(&flag, value()?)?,
                 "--engine.persistence-threshold" => persistence.0 = number(&flag, value()?)?,
                 "--engine.memory-block-buffer-target" => persistence.1 = number(&flag, value()?)?,
                 "--engine.persistence-backpressure-threshold" => persistence.2 = Some(number(&flag, value()?)?),
@@ -300,8 +301,11 @@ impl NodeArgs {
         #[cfg(feature = "tp2p")]
         let witness_blocks = if self.tp2p.serve_witness { witness_blocks.max(64) } else { witness_blocks };
         if witness_blocks > 0 {
-            // Blocks a minute behind are a catch-up: their witnesses are not recorded or built.
-            node.witness_cache = Some(base_tiger::WitnessCache::new(witness_blocks).live_only(std::time::Duration::from_secs(60)));
+            // Blocks further behind the wall clock are a catch-up: their witnesses are not
+            // recorded or built.
+            let cache = base_tiger::WitnessCache::new(witness_blocks);
+            let lag = self.rpc.witness_max_lag;
+            node.witness_cache = Some(if lag == 0 { cache } else { cache.live_only(std::time::Duration::from_secs(lag)) });
         }
         node.rpc_config = self.rpc;
         node.chain.get_mut().expect("chain lock").set_persistence(self.persistence.0, self.persistence.1, self.persistence.2)?;
