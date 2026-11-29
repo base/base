@@ -73,9 +73,11 @@ const DROP_TARGETS: &[&str] = &[
 ];
 
 /// What the engine actor logs at the end of every drain, right before it waits for its next
-/// request: whether it sent derivation a new safe head. A reset also logs the second one midway,
-/// right before the drain's own closing check.
+/// request: whether it sent derivation a new safe head.
 const ENGINE_DRAINED: [&str; 2] = ["Safe head unchanged", "Attempted L2 Safe Head Update"];
+/// What a reset logs right before it sends derivation the reset safe head, logging the second
+/// [`ENGINE_DRAINED`] message midway through a drain.
+const ENGINE_RESET_SIGNALLED: &str = "Sent reset signal to derivation actor";
 
 /// How many of an op's last log lines the triage list keeps.
 const TRIAGE_LOGS: usize = 40;
@@ -99,6 +101,9 @@ struct Observed {
     /// handles a request and its follow-up work (a reset walk, say) before it logs one of
     /// [`ENGINE_DRAINED`] and waits for the next one; no log or request marks the gaps between.
     engine_pending: AtomicBool,
+    /// The engine logged [`ENGINE_RESET_SIGNALLED`] and has not yet logged the safe-head send
+    /// that follows it.
+    engine_reset_signalled: AtomicBool,
     /// The engine actor's request channel, to tell whether a drain left requests queued.
     engine_tx: Mutex<Option<mpsc::WeakSender<EngineActorRequest>>>,
 }
@@ -165,7 +170,11 @@ impl<S: Subscriber> Layer<S> for ObserveLayer {
         if *meta.level() == Level::INFO && meta.target() == "engine" {
             let mut fields = Fields::default();
             event.record(&mut fields);
-            if ENGINE_DRAINED.contains(&fields.message.as_str()) {
+            if fields.message == ENGINE_RESET_SIGNALLED {
+                self.0.engine_reset_signalled.store(true, Ordering::SeqCst);
+            } else if ENGINE_DRAINED.contains(&fields.message.as_str())
+                && !self.0.engine_reset_signalled.swap(false, Ordering::SeqCst)
+            {
                 self.0.engine_drained();
             }
         }
@@ -572,6 +581,7 @@ impl Adapter {
                 self.observed.drops.lock().expect("drops").clear();
                 self.observed.errors.lock().expect("errors").clear();
                 self.observed.engine_pending.store(false, Ordering::SeqCst);
+                self.observed.engine_reset_signalled.store(false, Ordering::SeqCst);
                 let start =
                     self.start.as_ref().ok_or_else(|| eyre::eyre!("restart before start"))?;
                 *shared.failure.lock().expect("failure") = None;
