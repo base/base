@@ -219,6 +219,46 @@ impl TrieNode {
         }
     }
 
+    /// Walks down the trie to a leaf value with the given key, like [`TrieNode::open`], without
+    /// retaining the commitments of the blinded nodes it opens.
+    ///
+    /// Each blinded node along the path is replaced by its decoded node, so the read skips the
+    /// cost of keeping commitments. Use it only for tries that are dropped after the read: sealing
+    /// the trie afterwards, with [`TrieNode::blind`], rehashes every node this read opened.
+    ///
+    /// ## Returns
+    /// - `Err(_)` - Could not retrieve the node with the given key from the trie.
+    /// - `Ok(None)` - The node with the given key does not exist in the trie.
+    /// - `Ok(Some(_))` - The value of the node
+    pub fn open_unsealed<'a, F: TrieProvider>(
+        &'a mut self,
+        path: &Nibbles,
+        fetcher: &F,
+    ) -> TrieNodeResult<Option<&'a Bytes>> {
+        match self {
+            Self::Branch { stack } => {
+                let branch_nibble = path.get(0).ok_or(TrieNodeError::PathTooShort)? as usize;
+                stack
+                    .get_mut(branch_nibble)
+                    .map(|node| node.open_unsealed(&path.slice(BRANCH_NODE_NIBBLES..), fetcher))
+                    .unwrap_or(Ok(None))
+            }
+            Self::Leaf { prefix, value } => Ok((path == prefix).then_some(&*value)),
+            Self::Extension { prefix, node } => {
+                if path.slice(..prefix.len()) == *prefix {
+                    node.open_unsealed(&path.slice(prefix.len()..), fetcher)
+                } else {
+                    Ok(None)
+                }
+            }
+            Self::Blinded { .. } => {
+                self.unblind(fetcher)?;
+                self.open_unsealed(path, fetcher)
+            }
+            Self::Empty => Ok(None),
+        }
+    }
+
     /// Inserts a [`TrieNode`] at the given path into the trie rooted at Self.
     ///
     /// ## Takes
@@ -1228,6 +1268,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_open_unsealed_reads_match_open() {
+        let mut rng = StdRng::seed_from_u64(13);
+        let mut tries = vec![BTreeMap::new(), BTreeMap::from([(key(&[0x12]), bytes!("01"))])];
+        for (account_like, size) in [(true, 300), (false, 24), (false, 3)] {
+            tries.push(random_entries(&mut rng, size, account_like));
+        }
+        for entries in tries {
+            let (root, preimages) = trie_with_preimages(&entries);
+            let fetcher = TrieNodeProvider::new(preimages);
+            let mut keys = entries.keys().copied().collect::<Vec<_>>();
+            keys.extend((0..16).map(|_| random_key(&mut rng, true)));
+
+            let mut memoized = TrieNode::new_blinded(root);
+            let mut unsealed = TrieNode::new_blinded(root);
+            for key in keys {
+                let path = Nibbles::unpack(key);
+                assert_eq!(
+                    unsealed.open_unsealed(&path, &fetcher).unwrap(),
+                    memoized.open(&path, &fetcher).unwrap(),
+                    "read of {key}"
+                );
+            }
+            assert_eq!(unsealed.blind(), root);
+        }
+    }
+
+    #[test]
+    fn test_open_unsealed_drops_commitments_on_its_path() {
+        // The root branch has a branch child at nibble 1 and a leaf child at nibble 9.
+        let keys = [key(&[0x11]), key(&[0x12]), key(&[0x90])];
+        let entries = keys.iter().map(|k| (*k, long_value(k[0]))).collect();
+        let (root, preimages) = trie_with_preimages(&entries);
+        let fetcher = TrieNodeProvider::new(preimages);
+
+        let mut trie = TrieNode::new_blinded(root);
+        trie.open_unsealed(&Nibbles::unpack(keys[0]), &fetcher).unwrap();
+
+        let TrieNode::Branch { stack } = &trie else { panic!("root is not open: {trie:?}") };
+        assert!(matches!(stack[1], TrieNode::Branch { .. }), "nibble 1: {:?}", stack[1]);
+        assert!(matches!(stack[9], TrieNode::Blinded { opened: None, .. }));
     }
 
     #[cfg(feature = "serde")]
