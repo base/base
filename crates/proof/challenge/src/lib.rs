@@ -58,7 +58,7 @@ mod ancestors;
 pub use ancestors::{AncestorResolver, AncestorScan, ChainState, StallWindow};
 
 mod bond;
-pub use bond::{BondAction, BondManager, BondManagerConfig};
+pub use bond::{BondAction, BondManager, BondManagerConfig, FallbackSimulation};
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;

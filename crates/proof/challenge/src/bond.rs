@@ -19,6 +19,17 @@ use crate::{
     AncestorResolver, ChallengeSubmitError, ChallengeSubmitter, ChallengerMetrics, GameScanner,
 };
 
+/// Outcome of simulating a speculative fallback resolve before sending it.
+#[derive(Debug)]
+pub enum FallbackSimulation {
+    /// `resolve()` would succeed, so the fallback is sent.
+    Accepted,
+    /// `resolve()` reverts with `ParentGameNotResolved()`, the expected rejection; nothing is sent.
+    Rejected,
+    /// The simulation failed for another reason; nothing is sent.
+    Failed(eyre::Report),
+}
+
 /// A bond transaction for one dispute game.
 #[derive(Debug, Clone, Copy)]
 pub enum BondAction {
@@ -383,25 +394,21 @@ impl<C: Clock> BondManager<C> {
     ) -> (bool, Option<(Address, u64)>) {
         let game_address = action.game_address();
         let result = match action {
-            BondAction::Resolve { game_address, owned, speculative } => 'resolve: {
-                if speculative && let Err(e) = verifier_client.simulate_resolve(game_address).await
-                {
-                    if e.is_revert_with(parent_game_not_resolved_selector()) {
-                        debug!(game = %game_address, "fallback resolve not accepted");
-                        ChallengerMetrics::resolve_tx_outcome_total(
-                            ChallengerMetrics::STATUS_FALLBACK_REJECTED,
-                        )
-                        .increment(1);
-                        return (false, None);
-                    }
-                    ChallengerMetrics::resolve_tx_outcome_total(ChallengerMetrics::STATUS_ERROR)
-                        .increment(1);
-                    break 'resolve Err(eyre::eyre!(e));
+            BondAction::Resolve { game_address, owned, speculative } => {
+                let simulation = if speculative {
+                    Self::simulate_fallback(game_address, verifier_client).await
+                } else {
+                    FallbackSimulation::Accepted
+                };
+                match simulation {
+                    FallbackSimulation::Rejected => return (false, None),
+                    FallbackSimulation::Failed(e) => Err(e),
+                    FallbackSimulation::Accepted => self
+                        .try_resolve(game_address, submitter)
+                        .await
+                        .map(|confirmed_at| owned.then_some(confirmed_at))
+                        .map_err(|e| eyre::eyre!(e)),
                 }
-                self.try_resolve(game_address, submitter)
-                    .await
-                    .map(|confirmed_at| owned.then_some(confirmed_at))
-                    .map_err(|e| eyre::eyre!(e))
             }
             BondAction::Unlock(game_address) => {
                 Self::send_claim_credit(game_address, "unlock", submitter)
@@ -426,6 +433,32 @@ impl<C: Clock> BondManager<C> {
                     self.ancestors.forget_resolved_ancestors(game_address);
                 }
                 (false, None)
+            }
+        }
+    }
+
+    /// Simulates the `resolve()` of a speculative fallback before it is sent.
+    ///
+    /// A `ParentGameNotResolved()` revert is the expected rejection: it is logged at debug level
+    /// and counted as `fallback_rejected`. Any other simulation failure is counted as `error`.
+    pub async fn simulate_fallback(
+        game_address: Address,
+        verifier_client: &dyn AggregateVerifierClient,
+    ) -> FallbackSimulation {
+        match verifier_client.simulate_resolve(game_address).await {
+            Ok(()) => FallbackSimulation::Accepted,
+            Err(e) if e.is_revert_with(parent_game_not_resolved_selector()) => {
+                debug!(game = %game_address, "fallback resolve not accepted");
+                ChallengerMetrics::resolve_tx_outcome_total(
+                    ChallengerMetrics::STATUS_FALLBACK_REJECTED,
+                )
+                .increment(1);
+                FallbackSimulation::Rejected
+            }
+            Err(e) => {
+                ChallengerMetrics::resolve_tx_outcome_total(ChallengerMetrics::STATUS_ERROR)
+                    .increment(1);
+                FallbackSimulation::Failed(eyre::eyre!(e))
             }
         }
     }
