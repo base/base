@@ -867,25 +867,16 @@ where
                     }
                 }, if self.sealer.is_none() => {
                     match ready {
-                        Ok(ready) if self.handle_payload_ready(ready, &mut pipeline) => {
-                            let awaiting_reconciliation = shadow
-                                .as_ref()
-                                .is_some_and(ShadowSequencingState::is_awaiting_reconciliation);
-                            if awaiting_reconciliation {
-                                // The ticker arm stays closed until reconciliation finishes.
-                                build_ticker.reset_immediately();
-                            } else {
-                                // Run the tick the hint used to wake the ticker for in this
-                                // iteration: a timer fires on the next millisecond boundary at
-                                // the earliest.
-                                let shadow_funding = self.cycle_start_funding(shadow.as_ref());
-                                self.handle_build_tick(
-                                    &mut pipeline,
-                                    &mut build_ticker,
-                                    shadow_funding,
-                                )
-                                .await?;
-                            }
+                        // A cycle awaiting reconciliation holds no build to hint at, so the
+                        // second condition only mirrors the ticker arm's gate.
+                        Ok(ready)
+                            if self.handle_payload_ready(ready, &mut pipeline)
+                                && shadow.as_ref().is_none_or(|s| !s.is_awaiting_reconciliation()) =>
+                        {
+                            // Run the tick in this iteration instead of waking the ticker for
+                            // it: a timer fires on the next millisecond boundary at the earliest.
+                            let shadow_funding = self.cycle_start_funding(shadow.as_ref());
+                            self.handle_build_tick(&mut pipeline, &mut build_ticker, shadow_funding).await?;
                         }
                         Ok(_) => {}
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -1247,6 +1238,7 @@ mod tests {
     #[case("lagged", true)]
     #[case("closed", false)]
     #[case("missing", false)]
+    #[case("wrong_parent", false)]
     #[tokio::test(start_paused = true)]
     async fn actor_receives_ready_hints_or_uses_deadline(
         #[case] delivery: &'static str,
@@ -1300,6 +1292,9 @@ mod tests {
                     tx.send(ready).unwrap();
                 }
             }
+            if delivery == "wrong_parent" {
+                tx.send(PayloadReady { parent_hash: B256::repeat_byte(9), ..ready }).unwrap();
+            }
             // Notify before FCU returns: the actor must retain this fast-build signal.
             built_tx.send(()).unwrap();
             Ok(id)
@@ -1319,7 +1314,7 @@ mod tests {
         if early {
             first.expect("ready hint must fetch before the seal deadline").unwrap();
         } else {
-            assert!(first.is_err(), "no hint must preserve the scheduled seal");
+            assert!(first.is_err(), "no usable hint must preserve the scheduled seal");
             tokio::time::timeout(Duration::from_secs(20), sealed_rx).await.unwrap().unwrap();
         }
         task.await.unwrap().unwrap();
@@ -1731,7 +1726,7 @@ mod tests {
 
         assert!(!actor.handle_payload_ready(ready, &mut pipeline));
 
-        // The waiting build, if any, still seals on its deadline.
+        // A rejected hint leaves the waiting build, if any, marked for its deadline seal.
         assert_eq!(
             pipeline.next_payload_to_seal.as_ref().map(|handle| handle.frozen),
             frozen_before
