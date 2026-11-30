@@ -74,6 +74,8 @@ pub struct ClusterZkProverConfig {
     pub cluster: Arc<ClusterProofConfig>,
     /// Range program verification key used by the aggregation program.
     pub range_vk: Arc<SP1VerifyingKey>,
+    /// Aggregation program verifying key hash, as returned by [`HashableKey::bytes32_raw`].
+    pub aggregation_vk: [u8; 32],
     /// Hash of the rollup config the witness provider serves to the range program, from
     /// [`OpSuccinctWitnessProvider::rollup_config_hash`]. It covers the upgrade activation
     /// timestamps, which the committed `rollupConfigHash` leaves out.
@@ -94,6 +96,7 @@ impl std::fmt::Debug for ClusterZkProverConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClusterZkProverConfig")
             .field("range_vk", &self.range_vk.bytes32())
+            .field("aggregation_vk", &hex::encode_prefixed(self.aggregation_vk))
             .field("rollup_config_hash", &self.rollup_config_hash)
             .field("timeout", &self.timeout)
             .field("range_cycle_limit", &self.range_cycle_limit)
@@ -204,7 +207,7 @@ impl ClusterZkProver {
 
         info!(backend = "cluster", "using Succinct SP1 cluster backend");
         info!("computing range verification key");
-        let Some((range_vk, _aggregation_vk)) = SuccinctZkProverBuilder::complete_unless_cancelled(
+        let Some((range_vk, aggregation_vk)) = SuccinctZkProverBuilder::complete_unless_cancelled(
             cancel,
             async {
                 super::utils::cluster_setup_vkeys().await.map_err(|error| {
@@ -267,6 +270,7 @@ impl ClusterZkProver {
                 service_client,
             }),
             range_vk: range_vk.into(),
+            aggregation_vk: aggregation_vk.bytes32_raw(),
             rollup_config_hash,
             timeout,
             range_cycle_limit,
@@ -385,22 +389,23 @@ impl ClusterZkProver {
     }
 
     /// Fingerprint of every input that determines an aggregation proof: the aggregated range
-    /// proof, the range request inputs, the prover address, the range program verifying key, the
-    /// rollup config hash, and the aggregation program. The aggregation L1 head is derived from
-    /// the range proof.
+    /// proof, the range request inputs, the prover address, the range and aggregation program
+    /// verifying keys, and the rollup config hash. The aggregation L1 head is derived from the
+    /// range proof.
     pub fn aggregation_proof_fingerprint(
         request: &SnarkPlonkProofRequest,
         range_session: &ClusterSessionId,
         default_sequence_window: u64,
         range_vk: [u8; 32],
+        aggregation_vk: [u8; 32],
         rollup_config_hash: B256,
     ) -> String {
         let mut preimage = b"aggregation".to_vec();
         Self::encode_range_inputs(&mut preimage, &request.proof, default_sequence_window);
         preimage.extend_from_slice(request.prover_address.as_slice());
         preimage.extend_from_slice(&range_vk);
+        preimage.extend_from_slice(&aggregation_vk);
         preimage.extend_from_slice(rollup_config_hash.as_slice());
-        preimage.extend_from_slice(keccak256(base_proof_succinct_elfs::AGGREGATION_ELF).as_slice());
         for field in [&range_session.proof_id, &range_session.proof_output_id] {
             preimage.extend_from_slice(&(field.len() as u64).to_be_bytes());
             preimage.extend_from_slice(field.as_bytes());
@@ -877,6 +882,7 @@ impl ClusterZkProver {
             &range_session,
             self.provider.default_sequence_window(),
             self.config.range_vk.bytes32_raw(),
+            self.config.aggregation_vk,
             self.config.rollup_config_hash,
         );
         let (proof_id, existing_backend_session_id) = self
@@ -1060,6 +1066,7 @@ mod tests {
     struct Binding {
         default_sequence_window: u64,
         range_vk: [u8; 32],
+        aggregation_vk: [u8; 32],
         rollup_config_hash: B256,
     }
 
@@ -1067,6 +1074,7 @@ mod tests {
         const BASE: Self = Self {
             default_sequence_window: 50,
             range_vk: [7; 32],
+            aggregation_vk: [3; 32],
             rollup_config_hash: B256::repeat_byte(4),
         };
 
@@ -1094,6 +1102,7 @@ mod tests {
                 range_session,
                 self.default_sequence_window,
                 self.range_vk,
+                self.aggregation_vk,
                 self.rollup_config_hash,
             );
             (0..ClusterZkProver::MAX_SUBMIT_ATTEMPTS)
@@ -1232,6 +1241,12 @@ mod tests {
             &Binding { range_vk: [8; 32], ..Binding::BASE }
                 .aggregation_ids(&aggregation_request(), &range_session()),
             "range vk",
+        );
+        assert_disjoint(
+            &base,
+            &Binding { aggregation_vk: [9; 32], ..Binding::BASE }
+                .aggregation_ids(&aggregation_request(), &range_session()),
+            "aggregation vk",
         );
         assert_disjoint(
             &base,
