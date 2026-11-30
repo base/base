@@ -456,21 +456,39 @@ impl TrieNode {
                                 node: Box::new(non_empty_node.clone()),
                             };
                         }
-                        Self::Blinded { .. } => {
-                            non_empty_node.open_blinded(fetcher)?;
-                            if matches!(
-                                non_empty_node,
-                                Self::Blinded { opened: Some(node), .. }
-                                    if matches!(node.as_ref(), Self::Branch { .. })
-                            ) {
+                        Self::Blinded { opened: Some(node), .. }
+                            if matches!(node.as_ref(), Self::Branch { .. }) =>
+                        {
+                            // The branch is unchanged, so it moves under the new extension with
+                            // its commitment.
+                            *self = Self::Extension {
+                                prefix: Nibbles::from_nibbles_unchecked([*index as u8]),
+                                node: Box::new(mem::replace(non_empty_node, Self::Empty)),
+                            };
+                        }
+                        Self::Blinded { opened: Some(_), .. } => {
+                            non_empty_node.unblind(fetcher)?;
+                            self.collapse_if_possible(fetcher)?;
+                        }
+                        Self::Blinded { commitment, opened: None } => {
+                            let commitment = *commitment;
+                            let node = Self::fetch_blinded(commitment, fetcher)?;
+                            if matches!(node, Self::Branch { .. })
+                                && node.length() >= B256::ZERO.len()
+                            {
                                 // The branch is unchanged, so it moves under the new extension
                                 // with its commitment.
                                 *self = Self::Extension {
                                     prefix: Nibbles::from_nibbles_unchecked([*index as u8]),
-                                    node: Box::new(mem::replace(non_empty_node, Self::Empty)),
+                                    node: Box::new(Self::Blinded {
+                                        commitment,
+                                        opened: Some(Box::new(node)),
+                                    }),
                                 };
                             } else {
-                                non_empty_node.unblind(fetcher)?;
+                                // A leaf or extension merges into the new node, so its
+                                // commitment is not needed.
+                                **non_empty_node = node;
                                 self.collapse_if_possible(fetcher)?;
                             }
                         }
