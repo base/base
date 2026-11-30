@@ -25,3 +25,14 @@ and the budget it uses. The pool rules read nothing else.
   truth flips, so a block visits only the conditions its changes flip.
 - **Chain.** A block is a list of values with their value before and after; extending applies
   `after`, rewinding restores `before`.
+
+## Testing
+
+`Pool::audit` recomputes every derived value (lane prefixes, terms, funding sums, waits, order
+positions, condition truths, budget usage) from the stored transactions and reports the first
+mismatch. `tests/model.rs` drives the pool and a naive model through random admissions, blocks,
+rewinds, environment changes and reports, and compares every answer and the full state after
+each step. Raise the number of cases with `PROPTEST_CASES`.
+
+`cargo bench -p base-mempool --features test-utils` measures admission, block application and
+reading the Ready list on a pool of 11,000 transactions.
