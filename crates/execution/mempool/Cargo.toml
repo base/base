@@ -19,6 +19,12 @@ thiserror.workspace = true
 [dev-dependencies]
 base-mempool = { path = ".", features = ["test-utils"] }
 proptest.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "pool"
+harness = false
+required-features = ["test-utils"]
 
 [[test]]
 name = "model"
