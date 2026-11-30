@@ -3,19 +3,25 @@
 //!
 //! Proves that both validity (predicate-gated) transactions and standard transactions flow freely
 //! through [`BaseTransactionPool`] selection under realistic pool compositions and a bounded
-//! iterator-side non-eligible work budget, without either class starving the other.
+//! consecutive no-progress work cap, without either class starving the other.
 //!
 //! Scope and design notes:
-//! - This file validates the **pool selection contract** on [`ParkableTransactionPool`]: snapshot-
-//!   phase holds (used by snapshot set-aside designs such as `#6677`/`#6734`) are recorded
-//!   separately from iterator-side holds (`best.next()`), and all modes share the same bounded
-//!   iterator-side work budget (`MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD`) rather than a
-//!   dormancy-specific zero-work assumption.
-//! - The primary, fully implementation-agnostic end-to-end production gate lives in
+//! - This file validates the **pool selection contract** on [`ParkableTransactionPool`]: consecutive
+//!   no-progress work inside `best.next()` (holds and non-eligible parks since the last eligible
+//!   commit) is bounded uniformly by `MAX_CONSECUTIVE_NO_PROGRESS_WORK` (512). Cumulative holds
+//!   across turns are NOT capped, so pool dormancy (`#6439`), snapshot set-aside (`#6677`/`#6734`),
+//!   and bounded per-turn hold-cap designs (modeled in
+//!   [`per_turn_hold_cap_design_passes_progress_invariant`]) all pass.
+//! - Snapshot-phase holds (inside `best_transactions_with_attributes_and_parking`) are recorded
+//!   separately from iterator-side consecutive no-progress holds because snapshot set-aside designs
+//!   (`#6677`/`#6734`) intentionally perform one `O(N_resting)` upfront filtering pass before selection
+//!   starts so `best.next()` incurs zero holds. Snapshot-time finalization under a 40k resting
+//!   backlog is measured separately in `crates/execution/payload/tests/builder_tx_flow.rs`.
+//! - The end-to-end production builder gate lives in
 //!   `crates/execution/payload/tests/builder_tx_flow.rs`, which drives real `Builder::build`
 //!   (mirroring `BasePayloadBuilder::try_build`, plus a direct `try_build` smoke test) with the
-//!   production `RestingHold` / `DormancyBuild` path so pool-side, snapshot-side, and builder-only
-//!   fixes are all evaluated identically.
+//!   production `RestingHold` / `DormancyBuild` path (`#6256` moved the resting walk into the
+//!   iterator and entered release ancestry via `#6403`).
 //! - Bulk 4k fixtures use EIP-1559 transactions carrying distinct-address
 //!   [`ValidityPredicate::Balance`] predicates; [`native_eip8130_base_tx_and_standard_tx_flow_together`]
 //!   exercises native EIP-8130 (`TxBase`, type `0x7d`) transactions directly.
@@ -25,6 +31,7 @@
 //!   failing regression gates.
 
 use std::{
+    collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -58,9 +65,9 @@ use reth_primitives_traits::Recovered;
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use reth_tasks::Runtime;
 use reth_transaction_pool::{
-    BestTransactionsAttributes, Pool, PoolConfig, PoolTransaction, SubPoolLimit, TransactionOrigin,
-    TransactionPool, ValidPoolTransaction, blobstore::InMemoryBlobStore,
-    validate::EthTransactionValidatorBuilder,
+    BestTransactions, BestTransactionsAttributes, Pool, PoolConfig, PoolTransaction, SubPoolLimit,
+    TransactionOrigin, TransactionPool, ValidPoolTransaction, blobstore::InMemoryBlobStore,
+    error::InvalidPoolTransactionError, validate::EthTransactionValidatorBuilder,
 };
 use revm::{
     database::TransitionState,
@@ -76,10 +83,11 @@ const BLOCK_TIMESTAMP: u64 = 1_700_000_000;
 
 /// Full validity-pool size for fast deterministic CI tests (scales up to 40k in `benches/tx_flow`).
 const FULL_VALIDITY_COUNT: usize = 4_000;
-/// Maximum iterator-side non-eligible holds/parks allowed inside `best.next()` before the first
-/// eligible standard or valid-validity transaction yields. Applies uniformly across pool modes so
-/// pool dormancy (`#6439`), snapshot set-aside (`#6677`/`#6734`), and bounded hold caps all pass.
-const MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD: u64 = 512;
+/// Maximum consecutive non-eligible holds/parks allowed inside `best.next()` without an eligible
+/// commit. Resets to zero on every committed standard or valid-validity transaction so bounded
+/// per-turn hold caps, pool dormancy (`#6439`), and snapshot set-aside (`#6677`/`#6734`) all pass
+/// while unbounded resting walks (`v1.5.7-rc.5` / default `Resting`) fail deterministically.
+const MAX_CONSECUTIVE_NO_PROGRESS_WORK: u64 = 512;
 /// Target number of eligible user transactions for one block's selection window.
 const BLOCK_SELECTION_TARGET: usize = 60;
 
@@ -225,27 +233,38 @@ async fn insert_all(pool: &TestPool, txs: Vec<BasePooledTransaction>) {
     }
 }
 
+fn record_no_progress(consecutive: &AtomicU64, max_consecutive: &AtomicU64) -> u64 {
+    let current = consecutive.fetch_add(1, Ordering::Relaxed) + 1;
+    max_consecutive.fetch_max(current, Ordering::Relaxed);
+    current
+}
+
 /// Deterministic hold matching the production `RestingHold` contract while distinguishing
 /// snapshot-phase holds (inside `best_transactions_with_attributes_and_parking`) from iterator-side
-/// holds (inside `best.next()`). Only iterator-side holds count toward the per-yield work interrupt
-/// so snapshot set-aside designs (`#6677`/`#6734`) are evaluated accurately without false positives.
+/// holds (inside `best.next()`). Interrupts only when consecutive no-progress work since the last
+/// eligible commit reaches `interrupt_after_consecutive_no_progress`.
 #[derive(Debug)]
 struct CountingHold {
     resting: Arc<B256Set>,
     in_selection_loop: Arc<AtomicBool>,
     snapshot_holds: Arc<AtomicU64>,
     iter_holds: Arc<AtomicU64>,
-    interrupt_after_iter_holds: Option<u64>,
+    consecutive_no_progress: Arc<AtomicU64>,
+    max_consecutive_no_progress: Arc<AtomicU64>,
+    interrupt_after_consecutive_no_progress: Option<u64>,
     interrupted: Arc<AtomicBool>,
 }
 
 impl CountingHold {
+    #[expect(clippy::too_many_arguments)]
     const fn new(
         resting: Arc<B256Set>,
         in_selection_loop: Arc<AtomicBool>,
         snapshot_holds: Arc<AtomicU64>,
         iter_holds: Arc<AtomicU64>,
-        interrupt_after_iter_holds: Option<u64>,
+        consecutive_no_progress: Arc<AtomicU64>,
+        max_consecutive_no_progress: Arc<AtomicU64>,
+        interrupt_after_consecutive_no_progress: Option<u64>,
         interrupted: Arc<AtomicBool>,
     ) -> Self {
         Self {
@@ -253,7 +272,9 @@ impl CountingHold {
             in_selection_loop,
             snapshot_holds,
             iter_holds,
-            interrupt_after_iter_holds,
+            consecutive_no_progress,
+            max_consecutive_no_progress,
+            interrupt_after_consecutive_no_progress,
             interrupted,
         }
     }
@@ -263,8 +284,15 @@ impl BestTransactionsHold<BasePooledTransaction> for CountingHold {
     fn hold(&mut self, transaction: &ValidPoolTransaction<BasePooledTransaction>) -> bool {
         if self.resting.contains(transaction.hash()) {
             if self.in_selection_loop.load(Ordering::Acquire) {
-                let total = self.iter_holds.fetch_add(1, Ordering::Relaxed) + 1;
-                if self.interrupt_after_iter_holds.is_some_and(|limit| total >= limit) {
+                self.iter_holds.fetch_add(1, Ordering::Relaxed);
+                let consecutive = record_no_progress(
+                    &self.consecutive_no_progress,
+                    &self.max_consecutive_no_progress,
+                );
+                if self
+                    .interrupt_after_consecutive_no_progress
+                    .is_some_and(|limit| consecutive >= limit)
+                {
                     self.interrupted.store(true, Ordering::Relaxed);
                 }
             } else {
@@ -289,6 +317,7 @@ struct SelectionReport {
     snapshot_holds: u64,
     iter_holds: u64,
     parked_total: u64,
+    max_consecutive_no_progress: u64,
     iter_non_eligible_before_first_standard: Option<u64>,
     iter_non_eligible_before_first_valid_validity: Option<u64>,
     interrupted: bool,
@@ -311,12 +340,14 @@ fn run_steady_state_selection(
     standard_hashes: &B256Set,
     valid_validity_hashes: &B256Set,
     target_yields: usize,
-    interrupt_after_iter_non_eligible: Option<u64>,
+    interrupt_after_consecutive_no_progress: Option<u64>,
 ) -> SelectionReport {
     let mut dormancy_build: Option<DormancyBuild> = None;
     let in_selection_loop = Arc::new(AtomicBool::new(false));
     let snapshot_holds = Arc::new(AtomicU64::new(0));
     let iter_holds = Arc::new(AtomicU64::new(0));
+    let consecutive_no_progress = Arc::new(AtomicU64::new(0));
+    let max_consecutive_no_progress = Arc::new(AtomicU64::new(0));
     let interrupted = Arc::new(AtomicBool::new(false));
 
     let mut best: Box<dyn ParkableBestTransactions<BasePooledTransaction>> = match dormancy_mode {
@@ -348,7 +379,9 @@ fn run_steady_state_selection(
                 Arc::clone(&in_selection_loop),
                 Arc::clone(&snapshot_holds),
                 Arc::clone(&iter_holds),
-                interrupt_after_iter_non_eligible,
+                Arc::clone(&consecutive_no_progress),
+                Arc::clone(&max_consecutive_no_progress),
+                interrupt_after_consecutive_no_progress,
                 Arc::clone(&interrupted),
             );
             pool.best_transactions_with_attributes_and_parking(
@@ -361,6 +394,37 @@ fn run_steady_state_selection(
     // Snapshot construction is complete; subsequent hold calls occur inside `best.next()`.
     in_selection_loop.store(true, Ordering::Release);
 
+    let report = drive_selection_loop(
+        &mut *best,
+        &snapshot_holds,
+        &iter_holds,
+        &consecutive_no_progress,
+        &max_consecutive_no_progress,
+        &interrupted,
+        standard_hashes,
+        valid_validity_hashes,
+        target_yields,
+        interrupt_after_consecutive_no_progress,
+    );
+    if let Some(build) = dormancy_build {
+        build.seal(block_hash(2));
+    }
+    report
+}
+
+#[expect(clippy::too_many_arguments)]
+fn drive_selection_loop(
+    best: &mut dyn ParkableBestTransactions<BasePooledTransaction>,
+    snapshot_holds: &AtomicU64,
+    iter_holds: &AtomicU64,
+    consecutive_no_progress: &AtomicU64,
+    max_consecutive_no_progress: &AtomicU64,
+    interrupted: &AtomicBool,
+    standard_hashes: &B256Set,
+    valid_validity_hashes: &B256Set,
+    target_yields: usize,
+    interrupt_after_consecutive_no_progress: Option<u64>,
+) -> SelectionReport {
     let mut report = SelectionReport::default();
     while report.yielded_standard + report.yielded_valid_validity < target_yields {
         let Some(tx) = best.next() else {
@@ -372,16 +436,18 @@ fn run_steady_state_selection(
             report.iter_non_eligible_before_first_standard.get_or_insert(iter_non_eligible);
             report.yielded_standard += 1;
             best.mark_committed(&tx);
+            consecutive_no_progress.store(0, Ordering::Relaxed);
         } else if valid_validity_hashes.contains(&hash) {
             report.iter_non_eligible_before_first_valid_validity.get_or_insert(iter_non_eligible);
             report.yielded_valid_validity += 1;
             best.mark_committed(&tx);
+            consecutive_no_progress.store(0, Ordering::Relaxed);
         } else {
             best.park(&tx);
             report.parked_total += 1;
-            if interrupt_after_iter_non_eligible.is_some_and(|limit| {
-                iter_holds.load(Ordering::Relaxed) + report.parked_total >= limit
-            }) {
+            let consecutive =
+                record_no_progress(consecutive_no_progress, max_consecutive_no_progress);
+            if interrupt_after_consecutive_no_progress.is_some_and(|limit| consecutive >= limit) {
                 interrupted.store(true, Ordering::Relaxed);
                 break;
             }
@@ -389,10 +455,8 @@ fn run_steady_state_selection(
     }
     report.snapshot_holds = snapshot_holds.load(Ordering::Relaxed);
     report.iter_holds = iter_holds.load(Ordering::Relaxed);
+    report.max_consecutive_no_progress = max_consecutive_no_progress.load(Ordering::Relaxed);
     report.interrupted = interrupted.load(Ordering::Relaxed);
-    if let Some(build) = dormancy_build {
-        build.seal(block_hash(2));
-    }
     report
 }
 
@@ -457,7 +521,7 @@ async fn seed_scenario(
 fn check_both_classes_flow(
     label: &str,
     report: &SelectionReport,
-    max_iter_work: u64,
+    max_consecutive_work: u64,
 ) -> Result<(), String> {
     if report.yielded_standard == 0 {
         return Err(format!(
@@ -475,29 +539,22 @@ fn check_both_classes_flow(
             report.yielded_standard + report.yielded_valid_validity,
         ));
     }
-    let std_work = report.iter_non_eligible_before_first_standard.expect("standard tx yielded");
-    let val_work =
-        report.iter_non_eligible_before_first_valid_validity.expect("valid validity tx yielded");
-    if std_work > max_iter_work {
+    if report.max_consecutive_no_progress > max_consecutive_work {
         return Err(format!(
-            "{label}: iterator non-eligible work before first standard tx ({std_work}) exceeded budget ({max_iter_work}): {report:?}"
-        ));
-    }
-    if val_work > max_iter_work {
-        return Err(format!(
-            "{label}: iterator non-eligible work before first valid validity tx ({val_work}) exceeded budget ({max_iter_work}): {report:?}"
+            "{label}: consecutive no-progress iterator work ({}) exceeded budget ({max_consecutive_work}): {report:?}",
+            report.max_consecutive_no_progress,
         ));
     }
     if report.interrupted {
         return Err(format!(
-            "{label}: selection hit iterator non-eligible work interrupt unexpectedly: {report:?}"
+            "{label}: selection hit consecutive no-progress work interrupt unexpectedly: {report:?}"
         ));
     }
     Ok(())
 }
 
-fn assert_both_classes_flow(label: &str, report: &SelectionReport, max_iter_work: u64) {
-    if let Err(err) = check_both_classes_flow(label, report, max_iter_work) {
+fn assert_both_classes_flow(label: &str, report: &SelectionReport, max_consecutive_work: u64) {
+    if let Err(err) = check_both_classes_flow(label, report, max_consecutive_work) {
         panic!("{err}");
     }
 }
@@ -513,7 +570,7 @@ async fn empty_pool_yields_nothing() {
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
+        Some(MAX_CONSECUTIVE_NO_PROGRESS_WORK),
     );
     assert_eq!(report.yielded_standard, 0);
     assert_eq!(report.yielded_valid_validity, 0);
@@ -533,7 +590,7 @@ async fn standard_only_yields_all_with_zero_holds() {
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
+        Some(MAX_CONSECUTIVE_NO_PROGRESS_WORK),
     );
     assert_eq!(report.yielded_standard, BLOCK_SELECTION_TARGET);
     assert_eq!(report.yielded_valid_validity, 0);
@@ -552,7 +609,7 @@ async fn valid_validity_only_yields_all_with_zero_holds() {
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
+        Some(MAX_CONSECUTIVE_NO_PROGRESS_WORK),
     );
     assert_eq!(report.yielded_standard, 0);
     assert_eq!(report.yielded_valid_validity, BLOCK_SELECTION_TARGET);
@@ -576,9 +633,9 @@ async fn balanced_mixed_yields_both_classes_without_starvation() {
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
+        Some(MAX_CONSECUTIVE_NO_PROGRESS_WORK),
     );
-    assert_both_classes_flow("balanced_mixed", &report, MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD);
+    assert_both_classes_flow("balanced_mixed", &report, MAX_CONSECUTIVE_NO_PROGRESS_WORK);
 }
 
 #[tokio::test]
@@ -599,12 +656,12 @@ async fn mostly_standard_does_not_starve_competitive_validity() {
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
+        Some(MAX_CONSECUTIVE_NO_PROGRESS_WORK),
     );
     assert_both_classes_flow(
         "mostly_standard_with_valid_validity",
         &report,
-        MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD,
+        MAX_CONSECUTIVE_NO_PROGRESS_WORK,
     );
 }
 
@@ -625,9 +682,9 @@ async fn resting_validity_below_standard_tips_does_not_delay_eligible_txs() {
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
+        Some(MAX_CONSECUTIVE_NO_PROGRESS_WORK),
     );
-    assert_both_classes_flow("resting_low_tip", &report, MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD);
+    assert_both_classes_flow("resting_low_tip", &report, MAX_CONSECUTIVE_NO_PROGRESS_WORK);
 }
 
 #[tokio::test]
@@ -690,7 +747,7 @@ async fn eviction_under_validity_churn_preserves_pending_standard_txs() {
         &standard_hashes,
         &B256Set::default(),
         50,
-        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
+        Some(MAX_CONSECUTIVE_NO_PROGRESS_WORK),
     );
     assert_eq!(report.yielded_standard, 50);
     assert!(!report.interrupted);
@@ -767,12 +824,12 @@ async fn dormancy_pool_full_validity_mixed_tips_flows_freely() {
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
+        Some(MAX_CONSECUTIVE_NO_PROGRESS_WORK),
     );
     assert_both_classes_flow(
         "dormancy_pool/full_validity_mixed_tips",
         &report,
-        MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD,
+        MAX_CONSECUTIVE_NO_PROGRESS_WORK,
     );
 }
 
@@ -793,12 +850,12 @@ async fn dormancy_pool_full_validity_high_tip_resting_avoids_starvation_under_bu
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
+        Some(MAX_CONSECUTIVE_NO_PROGRESS_WORK),
     );
     assert_both_classes_flow(
         "dormancy_pool/full_validity_high_tip_resting",
         &report,
-        MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD,
+        MAX_CONSECUTIVE_NO_PROGRESS_WORK,
     );
 }
 
@@ -872,12 +929,12 @@ async fn native_eip8130_base_tx_and_standard_tx_flow_together() {
         &standard_hashes,
         &valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
+        Some(MAX_CONSECUTIVE_NO_PROGRESS_WORK),
     );
     assert_both_classes_flow(
         "native_eip8130_base_tx/dormancy_pool",
         &report,
-        MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD,
+        MAX_CONSECUTIVE_NO_PROGRESS_WORK,
     );
 }
 
@@ -887,15 +944,16 @@ fn enforce_default_resting_probes() -> bool {
 }
 
 fn report_default_resting_probe(label: &str, report: &SelectionReport) {
-    let check = check_both_classes_flow(label, report, MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD);
+    let check = check_both_classes_flow(label, report, MAX_CONSECUTIVE_NO_PROGRESS_WORK);
     let status = if check.is_ok() { "OK" } else { "STARVED" };
     eprintln!(
         "[txpool_flow_probe] scenario={label} status={status} std={} val={} \
-         snapshot_holds={} iter_holds={} parked={} interrupted={}",
+         snapshot_holds={} iter_holds={} max_consecutive_no_progress={} parked={} interrupted={}",
         report.yielded_standard,
         report.yielded_valid_validity,
         report.snapshot_holds,
         report.iter_holds,
+        report.max_consecutive_no_progress,
         report.parked_total,
         report.interrupted,
     );
@@ -925,7 +983,7 @@ async fn default_resting_full_validity_high_tip_resting_bounds_work_and_avoids_e
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
+        Some(MAX_CONSECUTIVE_NO_PROGRESS_WORK),
     );
     report_default_resting_probe("default_resting/full_validity_high_tip_resting", &report);
 }
@@ -950,7 +1008,145 @@ async fn default_resting_full_validity_mixed_tips_bounds_work_and_avoids_empty_s
         &scenario.standard_hashes,
         &scenario.valid_validity_hashes,
         BLOCK_SELECTION_TARGET,
-        Some(MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD),
+        Some(MAX_CONSECUTIVE_NO_PROGRESS_WORK),
     );
     report_default_resting_probe("default_resting/full_validity_mixed_tips", &report);
+}
+
+/// Test-only iterator double modeling a valid per-turn hold-cap design: performs at most
+/// `holds_per_turn` resting holds before yielding one eligible transaction on each turn.
+struct PerTurnHoldCapTransactions {
+    resting: Vec<Arc<ValidPoolTransaction<BasePooledTransaction>>>,
+    eligible: VecDeque<Arc<ValidPoolTransaction<BasePooledTransaction>>>,
+    hold: CountingHold,
+    holds_per_turn: usize,
+    resting_cursor: usize,
+}
+
+impl Iterator for PerTurnHoldCapTransactions {
+    type Item = Arc<ValidPoolTransaction<BasePooledTransaction>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        for _ in 0..self.holds_per_turn {
+            if self.resting.is_empty() {
+                break;
+            }
+            let tx = &self.resting[self.resting_cursor % self.resting.len()];
+            self.resting_cursor += 1;
+            let _ = self.hold.hold(tx);
+            if self.hold.is_interrupted() {
+                return None;
+            }
+        }
+        self.eligible.pop_front()
+    }
+}
+
+impl BestTransactions for PerTurnHoldCapTransactions {
+    fn mark_invalid(&mut self, _transaction: &Self::Item, _kind: InvalidPoolTransactionError) {}
+
+    fn no_updates(&mut self) {}
+
+    fn set_skip_blobs(&mut self, _skip_blobs: bool) {}
+}
+
+impl ParkableBestTransactions<BasePooledTransaction> for PerTurnHoldCapTransactions {
+    fn park(&mut self, _transaction: &Arc<ValidPoolTransaction<BasePooledTransaction>>) {}
+
+    fn promote(&mut self, _transaction_hash: alloy_primitives::TxHash) -> bool {
+        false
+    }
+
+    fn discard_parked(
+        &mut self,
+        _transaction_hash: alloy_primitives::TxHash,
+        _kind: InvalidPoolTransactionError,
+    ) -> bool {
+        false
+    }
+
+    fn mark_committed(&mut self, _transaction: &Arc<ValidPoolTransaction<BasePooledTransaction>>) {}
+}
+
+/// Design-neutrality guard: a valid per-turn hold-cap iterator that spends 32 resting holds per
+/// turn and yields one eligible transaction each turn (alternating standard and valid-validity)
+/// accumulates >512 holds across 60 turns (1,920 total), yet never stalls for more than 32
+/// consecutive no-progress holds and must pass the progress invariant.
+#[tokio::test]
+async fn per_turn_hold_cap_design_passes_progress_invariant() {
+    let scenario = seed_scenario(
+        ValidityDormancyMode::Resting,
+        1_024,
+        &[(40, 50)],
+        &[(40, 50)],
+        &[(256, 500)],
+    )
+    .await;
+
+    let resting: Vec<_> = scenario
+        .resting_predicates
+        .keys()
+        .map(|h| scenario.pool.get(h).expect("resting tx in pool"))
+        .collect();
+    let mut std_iter =
+        scenario.standard_hashes.iter().map(|h| scenario.pool.get(h).expect("standard tx in pool"));
+    let mut val_iter = scenario
+        .valid_validity_hashes
+        .iter()
+        .map(|h| scenario.pool.get(h).expect("valid validity tx in pool"));
+    let mut eligible = VecDeque::with_capacity(80);
+    for _ in 0..40 {
+        if let Some(s) = std_iter.next() {
+            eligible.push_back(s);
+        }
+        if let Some(v) = val_iter.next() {
+            eligible.push_back(v);
+        }
+    }
+
+    let in_selection_loop = Arc::new(AtomicBool::new(true));
+    let snapshot_holds = Arc::new(AtomicU64::new(0));
+    let iter_holds = Arc::new(AtomicU64::new(0));
+    let consecutive_no_progress = Arc::new(AtomicU64::new(0));
+    let max_consecutive_no_progress = Arc::new(AtomicU64::new(0));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let hold = CountingHold::new(
+        Arc::new(scenario.resting_predicates.keys().copied().collect()),
+        Arc::clone(&in_selection_loop),
+        Arc::clone(&snapshot_holds),
+        Arc::clone(&iter_holds),
+        Arc::clone(&consecutive_no_progress),
+        Arc::clone(&max_consecutive_no_progress),
+        Some(MAX_CONSECUTIVE_NO_PROGRESS_WORK),
+        Arc::clone(&interrupted),
+    );
+    let mut best = PerTurnHoldCapTransactions {
+        resting,
+        eligible,
+        hold,
+        holds_per_turn: 32,
+        resting_cursor: 0,
+    };
+
+    let report = drive_selection_loop(
+        &mut best,
+        &snapshot_holds,
+        &iter_holds,
+        &consecutive_no_progress,
+        &max_consecutive_no_progress,
+        &interrupted,
+        &scenario.standard_hashes,
+        &scenario.valid_validity_hashes,
+        BLOCK_SELECTION_TARGET,
+        Some(MAX_CONSECUTIVE_NO_PROGRESS_WORK),
+    );
+    assert!(
+        report.iter_holds > MAX_CONSECUTIVE_NO_PROGRESS_WORK,
+        "test must exercise cumulative holds exceeding the consecutive no-progress cap: {report:?}",
+    );
+    assert_eq!(
+        report.max_consecutive_no_progress, 32,
+        "consecutive no-progress work must reset on each eligible commit: {report:?}",
+    );
+    assert_both_classes_flow("per_turn_hold_cap_double", &report, MAX_CONSECUTIVE_NO_PROGRESS_WORK);
 }

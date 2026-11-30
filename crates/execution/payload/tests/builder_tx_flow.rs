@@ -9,15 +9,26 @@
 //!   in `crates/execution/payload/src/builder.rs` and wired directly into the production
 //!   [`SharedRestingPredicates::iterator_hold`] + [`CancelOnDrop::request_finalization`] +
 //!   `execute_best_transactions` path.
-//! - Each late-start build fires `request_finalization()` once at whichever comes first:
-//!   1. `MAX_PRE_YIELD_ITER_HOLDS` (512, = `2 * HOLD_INTERRUPT_INTERVAL`) iterator-side holds before
-//!      eligible transactions fill the window (starvation path, catching resting hold walls), or
-//!   2. `FINALIZE_AFTER_NEXT_CALLS` (20) candidate deliveries into the build loop (late-start
-//!      cutover path, proving the production build loop observes finalization and preserves
-//!      both classes).
-//! - Snapshot-phase holds (used by snapshot set-aside designs such as `#6677`/`#6734`) are recorded
-//!   separately from iterator-side holds so pool dormancy (`#6439`), snapshot set-aside, and bounded
-//!   per-turn hold caps are all evaluated identically against the same design-neutral contract.
+//! - Each late-start build separates two orthogonal invariants on `CancelOnDrop::request_finalization()`:
+//!   1. **Consecutive no-progress work bound (`MAX_CONSECUTIVE_NO_PROGRESS_WORK = 512`, = `2 * HOLD_INTERRUPT_INTERVAL`):**
+//!      tracks consecutive iterator-side holds/parks since the last eligible commit and resets to
+//!      zero on every committed transaction (`mark_current_committed`). Unbounded resting walks
+//!      (`v1.5.7-rc.5` / default `Resting`, where `#6256` moved the resting walk into the iterator
+//!      and entered release ancestry via `#6403`) hit 512 consecutive holds with zero progress,
+//!      whereas pool dormancy (`#6439`), snapshot set-aside (`#6677`/`#6734`), and per-turn hold
+//!      caps (verified in [`per_turn_hold_cap_design_passes_builder_progress_invariant`]) stay below
+//!      the consecutive bound even when cumulative holds exceed 512 across turns.
+//!   2. **Positive late-start finalization cutover (`FINALIZE_AFTER_NEXT_CALLS = 20`):** requests
+//!      finalization on call 21 with an otherwise-eligible sentinel candidate in hand and proves
+//!      `execute_best_transactions` halts immediately without processing or parking that sentinel
+//!      and without polling `next()` again (`late_start_no_signal_control_fails_finalization_observation`
+//!      proves suppressing the request causes the sentinel to be included and the check to fail).
+//! - Snapshot-phase holds (inside `best_transactions_with_attributes_and_parking`) are recorded
+//!   separately from per-turn iterator consecutive no-progress holds because snapshot set-aside
+//!   designs (`#6677`/`#6734`) intentionally perform one `O(N_resting)` upfront filtering pass before
+//!   the build loop begins so `next()` pays zero holds. Snapshot-time finalization under a full
+//!   resting backlog is measured explicitly in
+//!   [`snapshot_phase_finalization_probe_records_behavior_under_full_resting_backlog`].
 //! - Wall-clock `observational_elapsed` is recorded strictly as diagnostic output, never as a
 //!   pass/fail gate.
 //! - Bulk 4k/40k fixtures use EIP-1559 transactions carrying distinct-address
@@ -28,6 +39,7 @@
 //!   promote starvation into failing regression gates.
 
 use std::{
+    collections::VecDeque,
     sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -103,16 +115,19 @@ const FULL_VALIDITY_COUNT: usize = if cfg!(debug_assertions) { 4_000 } else { 40
 /// Generous predicate evaluation cutoff used in Block 1 warmup so 100% of resting transactions
 /// settle into resting/dormancy (never deferring via `BudgetExhausted`) before Block 2 runs.
 const WARMUP_EVAL_CUTOFF: Duration = Duration::from_secs(60);
-/// Iterator-side resting holds before firing deterministic late-start finalization (`2 * 256`).
-const MAX_PRE_YIELD_ITER_HOLDS: u64 = 2 * HOLD_INTERRUPT_INTERVAL as u64;
+/// Maximum consecutive iterator-side resting holds/parks allowed without an eligible commit
+/// (`2 * 256`). Resets to zero on every committed transaction so bounded per-turn hold caps pass.
+const MAX_CONSECUTIVE_NO_PROGRESS_WORK: u64 = 2 * HOLD_INTERRUPT_INTERVAL as u64;
 /// Number of candidate deliveries before firing deterministic late-start finalization on the
 /// `(FINALIZE_AFTER_NEXT_CALLS + 1)`-th `next()` call. With 40 standard + 40 valid validity txs
 /// interleaved at tips `50..59` (4 of each per tip level), the top 20 yields include both classes.
 const FINALIZE_AFTER_NEXT_CALLS: usize = 20;
 
 const DEFAULT_LATE_START_MILESTONE: FinalizationMilestone = FinalizationMilestone {
-    max_iter_holds: MAX_PRE_YIELD_ITER_HOLDS,
+    max_consecutive_no_progress: MAX_CONSECUTIVE_NO_PROGRESS_WORK,
     finalize_after_next_calls: FINALIZE_AFTER_NEXT_CALLS,
+    send_signal: true,
+    interrupt_during_snapshot_at: None,
 };
 
 const fn chain_id() -> u64 {
@@ -253,19 +268,28 @@ fn instant_state_root_handle() -> PayloadStateRootHandle {
 /// Deterministic selection milestone that requests payload finalization without wall-clock timers.
 #[derive(Debug, Clone, Copy)]
 struct FinalizationMilestone {
-    /// Fire `request_finalization()` when iterator-side resting holds hit this budget before
-    /// eligible candidates fill the block (starvation path).
-    max_iter_holds: u64,
+    /// Fire `request_finalization()` when consecutive iterator-side holds/parks without an
+    /// eligible commit reach this bound (starvation path).
+    max_consecutive_no_progress: u64,
     /// Fire `request_finalization()` on the `(finalize_after_next_calls + 1)`-th `next()` call
-    /// (preservation / late-start cutover path).
+    /// (positive late-start cutover path).
     finalize_after_next_calls: usize,
+    /// Whether to actually call `CancelOnDrop::request_finalization()` when the milestone hits.
+    /// Set to `false` only in the negative-control test verifying that signal observation fails
+    /// when no finalization signal is sent.
+    send_signal: bool,
+    /// Optional snapshot-phase hold count at which to fire `request_finalization()` during
+    /// `best_transactions_with_attributes_and_parking` (used by the snapshot-time finalization
+    /// probe to record `#6677`/`#6734` behavior under a full resting backlog).
+    interrupt_during_snapshot_at: Option<u64>,
 }
 
 /// Which selection milestone fired `CancelOnDrop::request_finalization()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FinalizationTrigger {
-    IterHoldBudget(u64),
-    NextCallMilestone(usize),
+    SnapshotHoldMilestone { snapshot_holds: u64 },
+    ConsecutiveNoProgressBudget { consecutive: u64, iter_holds: u64, next_call: usize },
+    NextCallMilestone { call: usize, sentinel_tx: Option<TxHash> },
 }
 
 /// Shared deterministic milestone controller kept alive across `Builder::build` so its
@@ -275,9 +299,12 @@ struct MilestoneState {
     in_selection_loop: AtomicBool,
     snapshot_holds: AtomicU64,
     iter_holds: AtomicU64,
+    consecutive_no_progress: AtomicU64,
+    max_consecutive_no_progress: AtomicU64,
     next_calls: AtomicUsize,
     next_yields: AtomicUsize,
     park_calls: AtomicUsize,
+    parked_hashes: Mutex<B256Set>,
     hold_interrupt_observed: AtomicBool,
     trigger: Mutex<Option<FinalizationTrigger>>,
     cancel: CancelOnDrop,
@@ -285,14 +312,17 @@ struct MilestoneState {
 }
 
 impl MilestoneState {
-    const fn new(cancel: CancelOnDrop, milestone: Option<FinalizationMilestone>) -> Self {
+    fn new(cancel: CancelOnDrop, milestone: Option<FinalizationMilestone>) -> Self {
         Self {
             in_selection_loop: AtomicBool::new(false),
             snapshot_holds: AtomicU64::new(0),
             iter_holds: AtomicU64::new(0),
+            consecutive_no_progress: AtomicU64::new(0),
+            max_consecutive_no_progress: AtomicU64::new(0),
             next_calls: AtomicUsize::new(0),
             next_yields: AtomicUsize::new(0),
             park_calls: AtomicUsize::new(0),
+            parked_hashes: Mutex::new(B256Set::default()),
             hold_interrupt_observed: AtomicBool::new(false),
             trigger: Mutex::new(None),
             cancel,
@@ -300,11 +330,23 @@ impl MilestoneState {
         }
     }
 
+    fn record_no_progress(&self) -> u64 {
+        let current = self.consecutive_no_progress.fetch_add(1, Ordering::Relaxed) + 1;
+        self.max_consecutive_no_progress.fetch_max(current, Ordering::Relaxed);
+        current
+    }
+
+    fn reset_consecutive_no_progress(&self) {
+        self.consecutive_no_progress.store(0, Ordering::Relaxed);
+    }
+
     fn request_finalization_once(&self, kind: FinalizationTrigger) {
         let mut slot = self.trigger.lock().unwrap();
         if slot.is_none() {
             *slot = Some(kind);
-            self.cancel.request_finalization();
+            if self.milestone.is_none_or(|m| m.send_signal) {
+                self.cancel.request_finalization();
+            }
         }
     }
 }
@@ -325,15 +367,31 @@ impl<T: BasePooledTx> BestTransactionsHold<T> for ObservingHold<T> {
         let held = self.inner.hold(transaction);
         if held {
             if self.state.in_selection_loop.load(Ordering::Acquire) {
-                let count = self.state.iter_holds.fetch_add(1, Ordering::Relaxed) + 1;
+                let iter_holds = self.state.iter_holds.fetch_add(1, Ordering::Relaxed) + 1;
+                let consecutive = self.state.record_no_progress();
                 if let Some(milestone) = self.state.milestone
-                    && count >= milestone.max_iter_holds
+                    && consecutive >= milestone.max_consecutive_no_progress
                 {
-                    self.state
-                        .request_finalization_once(FinalizationTrigger::IterHoldBudget(count));
+                    let next_call = self.state.next_calls.load(Ordering::Relaxed);
+                    self.state.request_finalization_once(
+                        FinalizationTrigger::ConsecutiveNoProgressBudget {
+                            consecutive,
+                            iter_holds,
+                            next_call,
+                        },
+                    );
                 }
             } else {
-                self.state.snapshot_holds.fetch_add(1, Ordering::Relaxed);
+                let snapshot_holds = self.state.snapshot_holds.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(milestone) = self.state.milestone
+                    && milestone
+                        .interrupt_during_snapshot_at
+                        .is_some_and(|limit| snapshot_holds >= limit)
+                {
+                    self.state.request_finalization_once(
+                        FinalizationTrigger::SnapshotHoldMilestone { snapshot_holds },
+                    );
+                }
             }
         }
         held
@@ -357,6 +415,7 @@ impl<T: BasePooledTx> BestTransactionsHold<T> for ObservingHold<T> {
 struct MilestonePayloadTransactions<T: BasePooledTx> {
     inner: ParkableBestPayloadTransactions<T>,
     state: Arc<MilestoneState>,
+    last_yielded_hash: Option<TxHash>,
 }
 
 impl<T: BasePooledTx> PayloadTransactions for MilestonePayloadTransactions<T> {
@@ -364,14 +423,18 @@ impl<T: BasePooledTx> PayloadTransactions for MilestonePayloadTransactions<T> {
 
     fn next(&mut self, ctx: ()) -> Option<Self::Transaction> {
         let call = self.state.next_calls.fetch_add(1, Ordering::Relaxed) + 1;
+        let next = self.inner.next(ctx);
+        self.last_yielded_hash = next.as_ref().map(|tx| *tx.transaction.hash());
+        if next.is_some() {
+            self.state.next_yields.fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(milestone) = self.state.milestone
             && call > milestone.finalize_after_next_calls
         {
-            self.state.request_finalization_once(FinalizationTrigger::NextCallMilestone(call));
-        }
-        let next = self.inner.next(ctx);
-        if next.is_some() {
-            self.state.next_yields.fetch_add(1, Ordering::Relaxed);
+            self.state.request_finalization_once(FinalizationTrigger::NextCallMilestone {
+                call,
+                sentinel_tx: self.last_yielded_hash,
+            });
         }
         next
     }
@@ -386,10 +449,28 @@ impl<T: BasePooledTx> ParkablePayloadTransactions for MilestonePayloadTransactio
 
     fn park_current(&mut self) {
         self.state.park_calls.fetch_add(1, Ordering::Relaxed);
+        if let Some(hash) = self.last_yielded_hash {
+            self.state.parked_hashes.lock().unwrap().insert(hash);
+        }
+        let consecutive = self.state.record_no_progress();
+        if let Some(milestone) = self.state.milestone
+            && consecutive >= milestone.max_consecutive_no_progress
+        {
+            let next_call = self.state.next_calls.load(Ordering::Relaxed);
+            let iter_holds = self.state.iter_holds.load(Ordering::Relaxed);
+            self.state.request_finalization_once(
+                FinalizationTrigger::ConsecutiveNoProgressBudget {
+                    consecutive,
+                    iter_holds,
+                    next_call,
+                },
+            );
+        }
         self.inner.park_current();
     }
 
     fn mark_current_committed(&mut self) {
+        self.state.reset_consecutive_no_progress();
         self.inner.mark_current_committed();
     }
 
@@ -555,6 +636,7 @@ impl FlowHarness {
             MilestonePayloadTransactions {
                 inner: ParkableBestPayloadTransactions::new(iter),
                 state: state_for_best,
+                last_yielded_hash: None,
             }
         })
         .with_permanent_eviction(move |hashes| {
@@ -600,22 +682,48 @@ impl FlowHarness {
         self.client.add_header(block_hash, header.clone());
         self.parent = Arc::new(SealedHeader::new(header, block_hash));
 
-        let user_txs_included = tx_hashes.len().saturating_sub(1);
+        let next_calls = state.next_calls.load(Ordering::Relaxed);
         let next_yields = state.next_yields.load(Ordering::Relaxed);
         let park_calls = state.park_calls.load(Ordering::Relaxed);
+        let parked_hashes = state.parked_hashes.lock().unwrap().clone();
         let hold_interrupt_observed = state.hold_interrupt_observed.load(Ordering::Relaxed);
         let trigger = *state.trigger.lock().unwrap();
-        let build_loop_early_exit = user_txs_included + park_calls < next_yields;
-        let signal_observed = hold_interrupt_observed || build_loop_early_exit;
+        let signal_observed = match trigger {
+            Some(FinalizationTrigger::NextCallMilestone {
+                call,
+                sentinel_tx: Some(sentinel_hash),
+            }) => {
+                // Finalization fired with an otherwise-eligible candidate in hand:
+                // `execute_best_transactions` must break on `is_finalization_requested()` before
+                // executing or parking `sentinel_hash` and without issuing another `next()` call.
+                next_calls == call
+                    && !tx_hashes.contains(&sentinel_hash)
+                    && !parked_hashes.contains(&sentinel_hash)
+            }
+            Some(FinalizationTrigger::NextCallMilestone { sentinel_tx: None, .. }) | None => false,
+            Some(FinalizationTrigger::ConsecutiveNoProgressBudget { next_call, .. }) => {
+                // Starvation path: production `RestingHold::is_interrupted()` observed the signal
+                // and `execute_best_transactions` did not advance past the interrupted `next()` call.
+                hold_interrupt_observed && next_calls == next_call
+            }
+            Some(FinalizationTrigger::SnapshotHoldMilestone { .. }) => {
+                // Snapshot-phase finalization probe: observed either by snapshot-side
+                // `RestingHold::is_interrupted()` or by `execute_best_transactions` breaking on the
+                // very first candidate (`next_calls <= 1`, deposit-only).
+                hold_interrupt_observed || (next_calls <= 1 && tx_hashes.len() <= 1)
+            }
+        };
 
         BlockResult {
             tx_hashes,
             observational_elapsed,
             snapshot_holds: state.snapshot_holds.load(Ordering::Relaxed),
             iter_holds: state.iter_holds.load(Ordering::Relaxed),
-            next_calls: state.next_calls.load(Ordering::Relaxed),
+            max_consecutive_no_progress: state.max_consecutive_no_progress.load(Ordering::Relaxed),
+            next_calls,
             next_yields,
             park_calls,
+            parked_hashes,
             trigger,
             hold_interrupt_observed,
             signal_observed,
@@ -630,9 +738,11 @@ struct BlockResult {
     observational_elapsed: Duration,
     snapshot_holds: u64,
     iter_holds: u64,
+    max_consecutive_no_progress: u64,
     next_calls: usize,
     next_yields: usize,
     park_calls: usize,
+    parked_hashes: B256Set,
     trigger: Option<FinalizationTrigger>,
     hold_interrupt_observed: bool,
     signal_observed: bool,
@@ -655,11 +765,14 @@ fn enforce_default_resting_probes() -> bool {
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+#[expect(clippy::too_many_arguments)]
 fn check_late_start_block(
     label: &str,
     dormancy: ValidityDormancyMode,
     high_tip_resting_count: usize,
     block: &BlockResult,
+    std_hashes: &B256Set,
+    val_hashes: &B256Set,
     std_included: usize,
     val_included: usize,
     milestone: FinalizationMilestone,
@@ -675,6 +788,31 @@ fn check_late_start_block(
             block.next_yields,
             block.park_calls,
         ));
+    }
+    if let Some(FinalizationTrigger::NextCallMilestone { call, sentinel_tx }) = block.trigger {
+        let Some(sentinel_hash) = sentinel_tx else {
+            return Err(format!(
+                "{label}: milestone call {call} yielded no sentinel candidate (trigger={:?})",
+                block.trigger
+            ));
+        };
+        if !std_hashes.contains(&sentinel_hash) && !val_hashes.contains(&sentinel_hash) {
+            return Err(format!(
+                "{label}: milestone sentinel {sentinel_hash} was not an eligible standard or valid-validity candidate"
+            ));
+        }
+        if block.tx_hashes.contains(&sentinel_hash) || block.parked_hashes.contains(&sentinel_hash)
+        {
+            return Err(format!(
+                "{label}: first eligible candidate past milestone ({sentinel_hash}) was processed instead of halted by finalization"
+            ));
+        }
+        if block.next_calls != call {
+            return Err(format!(
+                "{label}: builder continued calling next() after finalization milestone (next_calls={}, milestone_call={call})",
+                block.next_calls
+            ));
+        }
     }
     if block.is_deposit_only() {
         return Err(format!(
@@ -698,13 +836,15 @@ fn check_late_start_block(
             block.trigger, block.snapshot_holds, block.iter_holds, block.observational_elapsed,
         ));
     }
-    if block.iter_holds >= milestone.max_iter_holds {
+    if block.max_consecutive_no_progress >= milestone.max_consecutive_no_progress {
         return Err(format!(
-            "{label}: iterator-side resting holds ({}) reached starvation milestone ({}) \
-             (std={std_included}, val={val_included}, snapshot_holds={}, observational_elapsed={:?})",
-            block.iter_holds,
-            milestone.max_iter_holds,
+            "{label}: consecutive no-progress iterator work ({}) reached starvation bound ({}) \
+             (std={std_included}, val={val_included}, snapshot_holds={}, iter_holds={}, \
+              observational_elapsed={:?})",
+            block.max_consecutive_no_progress,
+            milestone.max_consecutive_no_progress,
             block.snapshot_holds,
+            block.iter_holds,
             block.observational_elapsed,
         ));
     }
@@ -893,7 +1033,8 @@ async fn resting_validity_below_standard_tips_does_not_starve_block() {
     }
     harness.insert_all(resting_txs).await;
     // Block 1 populates the resting set.
-    let _block1 = harness.build_next_block(None);
+    let block1 = harness.build_next_block(None);
+    assert_warmup_populated("resting_low_tip", &block1, 1_000);
 
     let mut std_hashes = B256Set::default();
     let mut val_hashes = B256Set::default();
@@ -919,6 +1060,8 @@ async fn resting_validity_below_standard_tips_does_not_starve_block() {
         ValidityDormancyMode::Resting,
         0,
         &block2,
+        &std_hashes,
+        &val_hashes,
         std_included,
         val_included,
         DEFAULT_LATE_START_MILESTONE,
@@ -987,7 +1130,9 @@ async fn run_full_validity_late_start_scenario(
         resting_txs.push(tx.clone());
     }
     harness.insert_all(resting_txs).await;
-    let _block1 = harness.build_next_block(None);
+    let total_resting = high_tip_resting_count + low_tip_resting_count;
+    let block1 = harness.build_next_block(None);
+    assert_warmup_populated(label, &block1, total_resting);
 
     // Add eligible Block 2 demand: both standard and satisfied validity transactions at normal tips.
     let mut std_hashes = B256Set::default();
@@ -1013,6 +1158,8 @@ async fn run_full_validity_late_start_scenario(
         dormancy,
         high_tip_resting_count,
         &block2,
+        &std_hashes,
+        &val_hashes,
         std_included,
         val_included,
         DEFAULT_LATE_START_MILESTONE,
@@ -1021,15 +1168,17 @@ async fn run_full_validity_late_start_scenario(
     eprintln!(
         "[builder_flow_probe] scenario={label} status={status} mode={dormancy:?} \
          std={std_included} val={val_included} deposit_only={} signal_observed={} \
-         trigger={:?} snapshot_holds={} iter_holds={} next_calls={} next_yields={} \
-         observational_elapsed_ms={:.3}",
+         trigger={:?} snapshot_holds={} iter_holds={} max_consecutive_no_progress={} \
+         next_calls={} next_yields={} park_calls={} observational_elapsed_ms={:.3}",
         block2.is_deposit_only(),
         block2.signal_observed,
         block2.trigger,
         block2.snapshot_holds,
         block2.iter_holds,
+        block2.max_consecutive_no_progress,
         block2.next_calls,
         block2.next_yields,
+        block2.park_calls,
         block2.observational_elapsed.as_secs_f64() * 1_000.0,
     );
     // Always verify that the finalization milestone fired and was observed by the production
@@ -1038,6 +1187,12 @@ async fn run_full_validity_late_start_scenario(
         block2.trigger.is_some() && block2.signal_observed,
         "{label}: finalization milestone did not fire or was not observed: {block2:?}",
     );
+    if check.is_ok() {
+        assert_eq!(
+            block2.park_calls, 0,
+            "{label}: resting txs must not leak past resting/dormancy into block 2 re-evaluation (proving warmup populated all resting entries): {block2:?}",
+        );
+    }
     if enforce && let Err(err) = check {
         panic!("{err}");
     }
@@ -1095,4 +1250,428 @@ async fn default_resting_full_validity_mixed_tips_avoids_empty_block_under_late_
         enforce_default_resting_probes(),
     )
     .await;
+}
+
+/// Negative control for deterministic late-start finalization: if `request_finalization()` is NOT
+/// sent at the milestone, signal observation must report `false` and `check_late_start_block` must
+/// reject the build (proving ordinary gas-limit skips cannot masquerade as finalization).
+#[tokio::test]
+async fn late_start_no_signal_control_fails_finalization_observation() {
+    let mut harness = FlowHarness::new_with_eval_cutoff(
+        FULL_VALIDITY_COUNT,
+        ValidityDormancyMode::Pool,
+        WARMUP_EVAL_CUTOFF,
+    );
+    let high_tip_resting_count = FULL_VALIDITY_COUNT - 40;
+    let mut resting_txs = Vec::with_capacity(high_tip_resting_count);
+    for (addr, tx) in cached_resting_txs().iter().take(high_tip_resting_count) {
+        harness.client.add_account(*addr, ExtendedAccount::new(0, U256::from(ONE_ETHER)));
+        resting_txs.push(tx.clone());
+    }
+    harness.insert_all(resting_txs).await;
+    let block1 = harness.build_next_block(None);
+    assert_warmup_populated("no_signal_control", &block1, high_tip_resting_count);
+
+    let mut std_hashes = B256Set::default();
+    let mut val_hashes = B256Set::default();
+    let mut block2_txs = Vec::with_capacity(80);
+    for i in 0..40 {
+        let s = seeded_signer(&harness.client, 32, i);
+        let stx = standard_tx(&s, 0, 50 + (i as u128 % 10), Address::repeat_byte(0xEE), U256::ZERO);
+        std_hashes.insert(*stx.hash());
+        block2_txs.push(stx);
+
+        let v = seeded_signer(&harness.client, 33, i);
+        let vtx = valid_validity_tx(&v, 0, 50 + (i as u128 % 10));
+        val_hashes.insert(*vtx.hash());
+        block2_txs.push(vtx);
+    }
+    harness.insert_all(block2_txs).await;
+
+    let no_signal_milestone =
+        FinalizationMilestone { send_signal: false, ..DEFAULT_LATE_START_MILESTONE };
+    let block2 = harness.build_next_block(Some(no_signal_milestone));
+    let (std_included, val_included) = block2.counts(&std_hashes, &val_hashes);
+    let check = check_late_start_block(
+        "no_signal_control",
+        ValidityDormancyMode::Pool,
+        high_tip_resting_count,
+        &block2,
+        &std_hashes,
+        &val_hashes,
+        std_included,
+        val_included,
+        no_signal_milestone,
+    );
+    let sentinel_hash = match block2.trigger {
+        Some(FinalizationTrigger::NextCallMilestone { sentinel_tx: Some(hash), .. }) => hash,
+        other => panic!("expected NextCallMilestone with eligible sentinel, got {other:?}"),
+    };
+    assert!(
+        std_hashes.contains(&sentinel_hash) || val_hashes.contains(&sentinel_hash),
+        "sentinel candidate {sentinel_hash} must be an eligible standard or valid-validity tx",
+    );
+    assert!(
+        block2.tx_hashes.contains(&sentinel_hash),
+        "without request_finalization(), the otherwise-eligible sentinel {sentinel_hash} must be included",
+    );
+    assert!(
+        block2.next_calls > no_signal_milestone.finalize_after_next_calls + 1,
+        "without request_finalization(), builder must continue polling past milestone call {} (got {})",
+        no_signal_milestone.finalize_after_next_calls + 1,
+        block2.next_calls,
+    );
+    assert!(
+        !block2.signal_observed,
+        "no-signal control must NOT report signal_observed=true when request_finalization() was suppressed: {block2:?}",
+    );
+    assert!(
+        check.is_err(),
+        "no-signal control must fail check_late_start_block when request_finalization() was suppressed: {block2:?}",
+    );
+}
+
+/// Test-only payload-transactions double modeling a valid per-turn hold-cap design on top of the
+/// real production `RestingHold` + `ObservingHold` + `Builder::build` path: performs 32 resting
+/// holds per turn before yielding one eligible candidate, accumulating >512 cumulative holds over
+/// 20 turns while never exceeding 32 consecutive no-progress holds.
+struct PerTurnHoldCapPayloadTransactions {
+    resting: Vec<Arc<ValidPoolTransaction<BasePooledTransaction>>>,
+    eligible: VecDeque<Arc<ValidPoolTransaction<BasePooledTransaction>>>,
+    hold: Box<dyn BestTransactionsHold<BasePooledTransaction>>,
+    holds_per_turn: usize,
+    resting_cursor: usize,
+    state: Arc<MilestoneState>,
+    last_yielded_hash: Option<TxHash>,
+}
+
+impl PayloadTransactions for PerTurnHoldCapPayloadTransactions {
+    type Transaction = Arc<ValidPoolTransaction<BasePooledTransaction>>;
+
+    fn next(&mut self, _ctx: ()) -> Option<Self::Transaction> {
+        let call = self.state.next_calls.fetch_add(1, Ordering::Relaxed) + 1;
+        for _ in 0..self.holds_per_turn {
+            let tx = &self.resting[self.resting_cursor % self.resting.len()];
+            self.resting_cursor += 1;
+            let _ = self.hold.hold(tx);
+            if self.hold.is_interrupted() {
+                self.last_yielded_hash = None;
+                return None;
+            }
+        }
+        let next = self.eligible.pop_front();
+        self.last_yielded_hash = next.as_ref().map(|tx| *tx.transaction.hash());
+        if next.is_some() {
+            self.state.next_yields.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(milestone) = self.state.milestone
+            && call > milestone.finalize_after_next_calls
+        {
+            self.state.request_finalization_once(FinalizationTrigger::NextCallMilestone {
+                call,
+                sentinel_tx: self.last_yielded_hash,
+            });
+        }
+        next
+    }
+
+    fn mark_invalid(&mut self, _sender: Address, _nonce: u64) {}
+}
+
+impl ParkablePayloadTransactions for PerTurnHoldCapPayloadTransactions {
+    type Pooled = BasePooledTransaction;
+
+    fn park_current(&mut self) {
+        self.state.park_calls.fetch_add(1, Ordering::Relaxed);
+        if let Some(hash) = self.last_yielded_hash {
+            self.state.parked_hashes.lock().unwrap().insert(hash);
+        }
+        let consecutive = self.state.record_no_progress();
+        if let Some(milestone) = self.state.milestone
+            && consecutive >= milestone.max_consecutive_no_progress
+        {
+            let next_call = self.state.next_calls.load(Ordering::Relaxed);
+            let iter_holds = self.state.iter_holds.load(Ordering::Relaxed);
+            self.state.request_finalization_once(
+                FinalizationTrigger::ConsecutiveNoProgressBudget {
+                    consecutive,
+                    iter_holds,
+                    next_call,
+                },
+            );
+        }
+    }
+
+    fn mark_current_committed(&mut self) {
+        self.state.reset_consecutive_no_progress();
+    }
+
+    fn promote(&mut self, _transaction_hash: TxHash) -> bool {
+        false
+    }
+
+    fn discard_parked(&mut self, _transaction_hash: TxHash) -> bool {
+        false
+    }
+}
+
+/// Design-neutrality guard on real `Builder::build`: a valid per-turn hold-cap iterator that runs
+/// 32 resting holds through production `RestingHold` before each eligible candidate accumulates
+/// 640+ cumulative holds across 20 commits (>512), yet never exceeds 32 consecutive no-progress
+/// holds and must pass `check_late_start_block`.
+#[tokio::test]
+async fn per_turn_hold_cap_design_passes_builder_progress_invariant() {
+    let mut harness =
+        FlowHarness::new_with_eval_cutoff(1_024, ValidityDormancyMode::Resting, WARMUP_EVAL_CUTOFF);
+    let resting_count = 256;
+    let mut resting_hashes = Vec::with_capacity(resting_count);
+    let mut resting_txs = Vec::with_capacity(resting_count);
+    for (addr, tx) in cached_resting_txs().iter().take(resting_count) {
+        harness.client.add_account(*addr, ExtendedAccount::new(0, U256::from(ONE_ETHER)));
+        resting_hashes.push(*tx.hash());
+        resting_txs.push(tx.clone());
+    }
+    harness.insert_all(resting_txs).await;
+    let block1 = harness.build_next_block(None);
+    assert_warmup_populated("per_turn_hold_cap_double", &block1, resting_count);
+
+    let mut std_hashes = B256Set::default();
+    let mut val_hashes = B256Set::default();
+    let mut eligible_hashes = Vec::with_capacity(80);
+    let mut block2_txs = Vec::with_capacity(80);
+    for i in 0..40 {
+        let s = seeded_signer(&harness.client, 34, i);
+        let stx = standard_tx(&s, 0, 50 + (i as u128 % 10), Address::repeat_byte(0xEE), U256::ZERO);
+        std_hashes.insert(*stx.hash());
+        eligible_hashes.push(*stx.hash());
+        block2_txs.push(stx);
+
+        let v = seeded_signer(&harness.client, 35, i);
+        let vtx = valid_validity_tx(&v, 0, 50 + (i as u128 % 10));
+        val_hashes.insert(*vtx.hash());
+        eligible_hashes.push(*vtx.hash());
+        block2_txs.push(vtx);
+    }
+    harness.insert_all(block2_txs).await;
+
+    let resting_pool_txs: Vec<_> =
+        resting_hashes.iter().map(|h| harness.pool.get(h).expect("resting tx")).collect();
+    let eligible_pool_txs: VecDeque<_> =
+        eligible_hashes.iter().map(|h| harness.pool.get(h).expect("eligible tx")).collect();
+
+    let block_number = harness.parent.number + 1;
+    let timestamp = DENIM_TIMESTAMP + block_number;
+    let payload_id = PayloadId::new(block_number.to_be_bytes());
+    let attributes = BasePayloadBuilderAttributes {
+        payload_attributes: EthPayloadBuilderAttributes {
+            id: payload_id,
+            parent: harness.parent.hash(),
+            timestamp,
+            suggested_fee_recipient: Address::repeat_byte(0x99),
+            prev_randao: B256::ZERO,
+            withdrawals: Default::default(),
+            parent_beacon_block_root: Some(B256::ZERO),
+            has_withdrawals: false,
+            slot_number: None,
+        },
+        transactions: vec![deposit_tx(block_number)],
+        no_tx_pool: false,
+        gas_limit: Some(BLOCK_GAS_LIMIT),
+        eip_1559_params: None,
+        min_base_fee: None,
+    };
+    let config = PayloadConfig::new(Arc::clone(&harness.parent), attributes, payload_id);
+    let cancel = CancelOnDrop::default();
+    let state = Arc::new(MilestoneState::new(cancel.clone(), Some(DEFAULT_LATE_START_MILESTONE)));
+    let ctx = BasePayloadBuilderCtx {
+        evm_config: harness.evm_config.clone(),
+        builder_config: harness.builder_config.clone(),
+        chain_spec: harness.client.chain_spec(),
+        config,
+        cancel,
+        best_payload: None,
+    };
+    let state_for_best = Arc::clone(&state);
+    let builder = Builder::new(move |_attrs, resting, _dormancy| {
+        let hold = Box::new(ObservingHold {
+            inner: SharedRestingPredicates::iterator_hold(
+                resting.expect("resting mode must pass SharedRestingPredicates"),
+            ),
+            state: Arc::clone(&state_for_best),
+        }) as Box<dyn BestTransactionsHold<BasePooledTransaction>>;
+        state_for_best.in_selection_loop.store(true, Ordering::Release);
+        PerTurnHoldCapPayloadTransactions {
+            resting: resting_pool_txs,
+            eligible: eligible_pool_txs,
+            hold,
+            holds_per_turn: 32,
+            resting_cursor: 0,
+            state: state_for_best,
+            last_yielded_hash: None,
+        }
+    })
+    .with_resting_predicates(harness.resting_predicates.clone());
+
+    let state_provider = BuilderStateProvider::new(
+        harness.client.state_by_block_hash(ctx.parent().hash()).expect("parent state"),
+        None,
+        harness.builder_config.state_provider_metrics,
+    );
+    let state_db = StateProviderDatabase::new(state_provider.provider());
+    let proof_provider =
+        harness.client.state_by_block_hash(ctx.parent().hash()).expect("proof state");
+    let mut cached_reads = CachedReads::default();
+    let start = Instant::now();
+    let outcome = builder
+        .build(
+            cached_reads.as_db_mut(state_db),
+            proof_provider.as_ref(),
+            Some(instant_state_root_handle()),
+            ctx,
+        )
+        .expect("Builder::build must succeed");
+    let observational_elapsed = start.elapsed();
+    let payload: BaseBuiltPayload<BasePrimitives> = match outcome {
+        BuildOutcomeKind::Freeze(payload) | BuildOutcomeKind::Better { payload } => payload,
+        other => panic!("expected built payload, got {other:?}"),
+    };
+    let tx_hashes: Vec<TxHash> =
+        payload.block().body().transactions.iter().map(|tx| tx.tx_hash()).collect();
+    let next_calls = state.next_calls.load(Ordering::Relaxed);
+    let next_yields = state.next_yields.load(Ordering::Relaxed);
+    let park_calls = state.park_calls.load(Ordering::Relaxed);
+    let parked_hashes = state.parked_hashes.lock().unwrap().clone();
+    let hold_interrupt_observed = state.hold_interrupt_observed.load(Ordering::Relaxed);
+    let trigger = *state.trigger.lock().unwrap();
+    let signal_observed = match trigger {
+        Some(FinalizationTrigger::NextCallMilestone { call, sentinel_tx: Some(sentinel_hash) }) => {
+            next_calls == call
+                && !tx_hashes.contains(&sentinel_hash)
+                && !parked_hashes.contains(&sentinel_hash)
+        }
+        Some(FinalizationTrigger::NextCallMilestone { sentinel_tx: None, .. }) | None => false,
+        Some(FinalizationTrigger::ConsecutiveNoProgressBudget { next_call, .. }) => {
+            hold_interrupt_observed && next_calls == next_call
+        }
+        Some(FinalizationTrigger::SnapshotHoldMilestone { .. }) => {
+            hold_interrupt_observed || (next_calls <= 1 && tx_hashes.len() <= 1)
+        }
+    };
+    let block2 = BlockResult {
+        tx_hashes,
+        observational_elapsed,
+        snapshot_holds: state.snapshot_holds.load(Ordering::Relaxed),
+        iter_holds: state.iter_holds.load(Ordering::Relaxed),
+        max_consecutive_no_progress: state.max_consecutive_no_progress.load(Ordering::Relaxed),
+        next_calls,
+        next_yields,
+        park_calls,
+        parked_hashes,
+        trigger,
+        hold_interrupt_observed,
+        signal_observed,
+    };
+    let (std_included, val_included) = block2.counts(&std_hashes, &val_hashes);
+    assert!(
+        block2.iter_holds > DEFAULT_LATE_START_MILESTONE.max_consecutive_no_progress,
+        "per-turn hold-cap test must exceed cumulative 512 holds across 20 turns: {block2:?}",
+    );
+    assert_eq!(
+        block2.max_consecutive_no_progress, 32,
+        "consecutive no-progress count must reset on every committed tx: {block2:?}",
+    );
+    if let Err(err) = check_late_start_block(
+        "per_turn_hold_cap_double",
+        ValidityDormancyMode::Resting,
+        resting_count,
+        &block2,
+        &std_hashes,
+        &val_hashes,
+        std_included,
+        val_included,
+        DEFAULT_LATE_START_MILESTONE,
+    ) {
+        panic!("{err}");
+    }
+}
+
+fn assert_warmup_populated(label: &str, block1: &BlockResult, expected_resting: usize) {
+    assert!(block1.is_deposit_only(), "{label}: warmup block 1 must seal deposit-only");
+    assert_eq!(
+        block1.park_calls, expected_resting,
+        "{label}: warmup block 1 must evaluate and park all {expected_resting} resting validity txs",
+    );
+    assert!(
+        block1.observational_elapsed < WARMUP_EVAL_CUTOFF,
+        "{label}: warmup block 1 elapsed ({:?}) reached WARMUP_EVAL_CUTOFF ({WARMUP_EVAL_CUTOFF:?}), \
+         risking BudgetExhausted deferrals instead of resting/dormancy population",
+        block1.observational_elapsed,
+    );
+}
+
+/// Snapshot-phase finalization probe: requests finalization DURING snapshot construction
+/// (`snapshot_holds == 512`) on a full high-tip resting backlog (`4k` debug / `40k` release).
+///
+/// Records what snapshot set-aside designs (`#6677`/`#6734`) do when `request_finalization()`
+/// arrives mid-snapshot (whether snapshot filtering aborts early at 512 holds and whether standard
+/// transactions still make it into the block or the block seals deposit-only), while verifying
+/// `Resting` mode observes the finalization signal in whichever phase holds occur.
+#[tokio::test]
+async fn snapshot_phase_finalization_probe_records_behavior_under_full_resting_backlog() {
+    let mut harness = FlowHarness::new_with_eval_cutoff(
+        FULL_VALIDITY_COUNT,
+        ValidityDormancyMode::Resting,
+        WARMUP_EVAL_CUTOFF,
+    );
+    let high_tip_resting_count = FULL_VALIDITY_COUNT - 40;
+    let mut resting_txs = Vec::with_capacity(high_tip_resting_count);
+    for (addr, tx) in cached_resting_txs().iter().take(high_tip_resting_count) {
+        harness.client.add_account(*addr, ExtendedAccount::new(0, U256::from(ONE_ETHER)));
+        resting_txs.push(tx.clone());
+    }
+    harness.insert_all(resting_txs).await;
+    let block1 = harness.build_next_block(None);
+    assert_warmup_populated("snapshot_phase_finalization_probe", &block1, high_tip_resting_count);
+
+    let mut std_hashes = B256Set::default();
+    let mut val_hashes = B256Set::default();
+    let mut block2_txs = Vec::with_capacity(80);
+    for i in 0..40 {
+        let s = seeded_signer(&harness.client, 36, i);
+        let stx = standard_tx(&s, 0, 50 + (i as u128 % 10), Address::repeat_byte(0xEE), U256::ZERO);
+        std_hashes.insert(*stx.hash());
+        block2_txs.push(stx);
+
+        let v = seeded_signer(&harness.client, 37, i);
+        let vtx = valid_validity_tx(&v, 0, 50 + (i as u128 % 10));
+        val_hashes.insert(*vtx.hash());
+        block2_txs.push(vtx);
+    }
+    harness.insert_all(block2_txs).await;
+
+    let snapshot_milestone = FinalizationMilestone {
+        interrupt_during_snapshot_at: Some(MAX_CONSECUTIVE_NO_PROGRESS_WORK),
+        ..DEFAULT_LATE_START_MILESTONE
+    };
+    let block2 = harness.build_next_block(Some(snapshot_milestone));
+    let (std_included, val_included) = block2.counts(&std_hashes, &val_hashes);
+    eprintln!(
+        "[builder_snapshot_probe] resting={high_tip_resting_count} std={std_included} \
+         val={val_included} deposit_only={} signal_observed={} hold_interrupt_observed={} \
+         trigger={:?} snapshot_holds={} iter_holds={} next_calls={} next_yields={} \
+         observational_elapsed_ms={:.3}",
+        block2.is_deposit_only(),
+        block2.signal_observed,
+        block2.hold_interrupt_observed,
+        block2.trigger,
+        block2.snapshot_holds,
+        block2.iter_holds,
+        block2.next_calls,
+        block2.next_yields,
+        block2.observational_elapsed.as_secs_f64() * 1_000.0,
+    );
+    assert!(
+        block2.trigger.is_some() && block2.signal_observed,
+        "snapshot-phase finalization probe must trigger and observe finalization: {block2:?}",
+    );
 }
