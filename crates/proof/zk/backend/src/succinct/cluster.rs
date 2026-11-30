@@ -336,37 +336,28 @@ impl ClusterZkProver {
         )))
     }
 
-    /// Build the cluster range proof id for a prover-service session attempt.
+    /// Build the first-attempt cluster range proof id for a prover-service session.
     ///
     /// `fingerprint` comes from [`Self::range_proof_fingerprint`], so a session id reused with
-    /// different inputs gets its own ids and attempt counter.
-    pub fn proof_id_for_attempt(
-        request_session_id: &str,
-        fingerprint: &str,
-        attempt: u64,
-    ) -> String {
-        let base_proof_id = format!("prover_service_{request_session_id}_{fingerprint}");
-        if attempt == 0 {
-            return base_proof_id;
-        }
-
-        format!("{base_proof_id}_retry_{attempt}")
+    /// different inputs gets its own ids and attempt counter. Later attempts add a retry suffix
+    /// with [`Self::with_retry`].
+    pub fn range_base_proof_id(request_session_id: &str, fingerprint: &str) -> String {
+        format!("prover_service_{request_session_id}_{fingerprint}")
     }
 
-    /// Build the cluster aggregation proof id for a prover-service session attempt.
+    /// Build the first-attempt cluster aggregation proof id for a prover-service session.
     ///
     /// `fingerprint` comes from [`Self::aggregation_proof_fingerprint`].
-    pub fn aggregation_proof_id_for_attempt(
-        request_session_id: &str,
-        fingerprint: &str,
-        attempt: u64,
-    ) -> String {
-        let base_proof_id =
-            format!("prover_service_{request_session_id}_aggregation_{fingerprint}");
-        if attempt == 0 {
-            return base_proof_id;
-        }
+    pub fn aggregation_base_proof_id(request_session_id: &str, fingerprint: &str) -> String {
+        format!("prover_service_{request_session_id}_aggregation_{fingerprint}")
+    }
 
+    /// Cluster proof id for `attempt` of a base proof id: the base id itself for the first
+    /// attempt, then `{base}_retry_{attempt}`.
+    pub fn with_retry(base_proof_id: &str, attempt: u64) -> String {
+        if attempt == 0 {
+            return base_proof_id.to_owned();
+        }
         format!("{base_proof_id}_retry_{attempt}")
     }
 
@@ -717,9 +708,10 @@ impl ClusterZkProver {
             self.config.range_vk.bytes32_raw(),
             self.config.rollup_config_hash,
         );
+        let base_proof_id = Self::range_base_proof_id(request_session_id, &fingerprint);
         let (proof_id, existing_backend_session_id) = self
             .find_available_proof_id(request_session_id, "range", |attempt| {
-                Self::proof_id_for_attempt(request_session_id, &fingerprint, attempt)
+                Self::with_retry(&base_proof_id, attempt)
             })
             .await?;
         if let Some(backend_session_id) = existing_backend_session_id {
@@ -895,9 +887,10 @@ impl ClusterZkProver {
             self.config.aggregation_vk,
             self.config.rollup_config_hash,
         );
+        let base_proof_id = Self::aggregation_base_proof_id(request_session_id, &fingerprint);
         let (proof_id, existing_backend_session_id) = self
             .find_available_proof_id(request_session_id, "aggregation", |attempt| {
-                Self::aggregation_proof_id_for_attempt(request_session_id, &fingerprint, attempt)
+                Self::with_retry(&base_proof_id, attempt)
             })
             .await?;
         if let Some(backend_session_id) = existing_backend_session_id {
@@ -952,7 +945,7 @@ impl ClusterZkProver {
 impl ZkProver for ClusterZkProver {
     /// Submit the initial range (STARK) proof for a request. Range proof ids are keyed on
     /// `request_session_id` plus a fingerprint of the request inputs; aggregation runs later
-    /// under a distinct `_aggregation` proof id (see `aggregation_proof_id_for_attempt`).
+    /// under a distinct `_aggregation` proof id (see `aggregation_base_proof_id`).
     async fn submit(
         &self,
         request: &ZkProofRequest,
@@ -1097,7 +1090,10 @@ mod tests {
             );
             (0..ClusterZkProver::MAX_SUBMIT_ATTEMPTS)
                 .map(|attempt| {
-                    ClusterZkProver::proof_id_for_attempt("session-1", &fingerprint, attempt)
+                    ClusterZkProver::with_retry(
+                        &ClusterZkProver::range_base_proof_id("session-1", &fingerprint),
+                        attempt,
+                    )
                 })
                 .collect()
         }
@@ -1117,9 +1113,8 @@ mod tests {
             );
             (0..ClusterZkProver::MAX_SUBMIT_ATTEMPTS)
                 .map(|attempt| {
-                    ClusterZkProver::aggregation_proof_id_for_attempt(
-                        "session-1",
-                        &fingerprint,
+                    ClusterZkProver::with_retry(
+                        &ClusterZkProver::aggregation_base_proof_id("session-1", &fingerprint),
                         attempt,
                     )
                 })
@@ -1153,18 +1148,20 @@ mod tests {
     }
 
     #[test]
-    fn proof_id_for_attempt_uses_retry_suffix_after_first_attempt() {
-        let first = ClusterZkProver::proof_id_for_attempt("session-1", "abcd", 0);
-        let retry = ClusterZkProver::proof_id_for_attempt("session-1", "abcd", 2);
+    fn range_proof_id_uses_retry_suffix_after_first_attempt() {
+        let base = ClusterZkProver::range_base_proof_id("session-1", "abcd");
+        let first = ClusterZkProver::with_retry(&base, 0);
+        let retry = ClusterZkProver::with_retry(&base, 2);
 
         assert_eq!(first, "prover_service_session-1_abcd");
         assert_eq!(retry, "prover_service_session-1_abcd_retry_2");
     }
 
     #[test]
-    fn aggregation_proof_id_for_attempt_uses_stage_suffix() {
-        let first = ClusterZkProver::aggregation_proof_id_for_attempt("session-1", "abcd", 0);
-        let retry = ClusterZkProver::aggregation_proof_id_for_attempt("session-1", "abcd", 2);
+    fn aggregation_proof_id_uses_stage_suffix() {
+        let base = ClusterZkProver::aggregation_base_proof_id("session-1", "abcd");
+        let first = ClusterZkProver::with_retry(&base, 0);
+        let retry = ClusterZkProver::with_retry(&base, 2);
 
         assert_eq!(first, "prover_service_session-1_aggregation_abcd");
         assert_eq!(retry, "prover_service_session-1_aggregation_abcd_retry_2");
