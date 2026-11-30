@@ -205,7 +205,8 @@ impl Facts {
     /// Builds the facts of one transaction, checking that they are consistent.
     ///
     /// The budget follows from the conditions: a transaction with user conditions is a validity
-    /// transaction, so the caller cannot place it in the wrong budget.
+    /// transaction, so the caller cannot place it in the wrong budget. An equality on time or
+    /// block number is stored as two bounds (see [`Cond::split_monotone_equalities`]).
     pub fn new(
         hash: TxHash,
         size: u32,
@@ -241,6 +242,7 @@ impl Facts {
         {
             return Err(FactsError::SenderNotCharged);
         }
+        let conds = Cond::split_monotone_equalities(conds);
         if conds.len() > MAX_CONDITIONS {
             return Err(FactsError::TooManyConditions);
         }

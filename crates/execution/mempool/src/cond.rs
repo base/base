@@ -194,6 +194,26 @@ impl Cond {
             Op::Ne => Test::NotEqual(v),
         }
     }
+
+    /// Rewrites each equality on a value that only grows (time, block number) as `>=` and `<=`.
+    ///
+    /// A growing value can jump over the expected one, which an equality test never sees flip;
+    /// the upper bound flips when the value passes it, so the transaction expires on time.
+    pub fn split_monotone_equalities(conds: Vec<Self>) -> Vec<Self> {
+        if !conds.iter().any(|cond| cond.op == Op::Eq && cond.subject.key().is_monotone()) {
+            return conds;
+        }
+        let mut split = Vec::with_capacity(conds.len() + 1);
+        for cond in conds {
+            if cond.op == Op::Eq && cond.subject.key().is_monotone() {
+                split.push(Self { op: Op::Ge, ..cond });
+                split.push(Self { op: Op::Le, ..cond });
+            } else {
+                split.push(cond);
+            }
+        }
+        split
+    }
 }
 
 /// A comparison in normal form. Ordered tests share one threshold form, so a change of the
