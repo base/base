@@ -2,7 +2,7 @@
 
 use std::{error::Error as StdError, fmt, num::NonZeroU64, sync::Arc};
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, keccak256};
 use base_l1_head::{L1HeadCalculator, L1HeadError};
 use base_proof_host::Metrics;
 use base_proof_zk_utils::boot::BootInfoStruct;
@@ -155,6 +155,19 @@ impl OpSuccinctWitnessProvider {
         info!("initializing Succinct witness provider with Ethereum DA");
         let host = Arc::new(SuccinctHost::new(fetcher));
         Self { host, default_sequence_window, l1_node_url, base_consensus_url }
+    }
+
+    /// Sequence window used for requests that leave `sequence_window` unset.
+    pub const fn default_sequence_window(&self) -> u64 {
+        self.default_sequence_window
+    }
+
+    /// Keccak256 of the JSON rollup config this provider serves to the range program.
+    ///
+    /// The fetcher loads the config once at startup, so the hash is fixed for this provider. It
+    /// covers the upgrade activation timestamps the program pins into `scheduleId`.
+    pub fn rollup_config_hash(&self) -> Result<B256, serde_json::Error> {
+        serde_json::to_vec(&self.host.fetcher.rollup_config).map(keccak256)
     }
 
     /// Generate a range witness, using a pinned L1 head or calculating it from the sequence window.
