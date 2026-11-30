@@ -56,6 +56,61 @@ pub struct AncestorScan {
     fallbacks: Vec<Address>,
     /// The games in `fallbacks`.
     fallback_set: HashSet<Address>,
+    /// Games directly below a stalled ancestor, mapped to that ancestor.
+    stall_points: HashMap<Address, Address>,
+    /// Stalled ancestors seen in this scan, mapped to the reads of newer ancestors past them.
+    stall_windows: HashMap<Address, StallWindow>,
+}
+
+/// The `resolvedAt` reads one scan makes of the ancestors newer than one stalled ancestor.
+///
+/// Every walk of a scan that reaches the same stalled ancestor shares one window. The ancestors
+/// past the stall are numbered in walk order, skipping the game directly below the stall and
+/// each owned game's direct parent, which are always read. The window reads up to
+/// [`AncestorResolver::MAX_READS_PER_WALK`] consecutive ones, starting where the previous scan
+/// stopped, so across scans every ancestor between the stall and the owned games is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StallWindow {
+    /// Position the window starts reading at.
+    start: usize,
+    /// Positions passed so far in this scan.
+    position: usize,
+    /// Next position to read.
+    next: usize,
+    /// Whether a read failed or was refused, which ends the window for this scan.
+    closed: bool,
+}
+
+impl StallWindow {
+    /// Creates a window that starts reading at position `start`.
+    pub const fn new(start: usize) -> Self {
+        Self { start, position: 0, next: start, closed: false }
+    }
+
+    /// Passes the next ancestor past the stall and returns whether its resolution is read.
+    pub const fn admit(&mut self) -> bool {
+        let position = self.position;
+        self.position += 1;
+        !self.closed
+            && position == self.next
+            && self.next - self.start < AncestorResolver::MAX_READS_PER_WALK
+    }
+
+    /// Records the outcome of an admitted read: a read that returned moves the window on, and
+    /// one that failed or was refused ends it for this scan.
+    pub const fn record(&mut self, read: bool) {
+        if read {
+            self.next += 1;
+        } else {
+            self.closed = true;
+        }
+    }
+
+    /// Returns the position the next scan starts at: where this one stopped, or the first
+    /// position when this scan read up to the last one.
+    pub const fn resume_at(&self) -> usize {
+        if self.next < self.position { self.next } else { 0 }
+    }
 }
 
 impl AncestorScan {
@@ -125,6 +180,9 @@ pub struct AncestorResolver {
     resolved_games: HashMap<Address, Duration>,
     /// Position in a scan's fallback candidates where the next scan starts admitting fallbacks.
     fallback_cursor: usize,
+    /// Stalled ancestors seen in the previous scan, mapped to the [`StallWindow`] position the
+    /// next scan starts at. Bounded by [`Self::MAX_STALL_CURSORS`].
+    stall_cursors: HashMap<Address, usize>,
 }
 
 impl AncestorResolver {
@@ -150,6 +208,10 @@ impl AncestorResolver {
     /// budget remains. A walk that reaches this cap stops for the scan as if the scan budget ran
     /// out; its cached parent links let it go further in the next scan. Ancestors older than the
     /// owned game's direct parent leave one of these reads for the parent's `resolvedAt`.
+    ///
+    /// It also caps the `resolvedAt` reads of the ancestors newer than one stalled ancestor,
+    /// across every walk of a scan that reaches it (see [`StallWindow`]), so owned games on one
+    /// long stalled chain do not spend the scan's budget before later chains.
     pub const MAX_READS_PER_WALK: usize = 32;
 
     /// Maximum number of cached parent links.
@@ -178,6 +240,13 @@ impl AncestorResolver {
     /// so every candidate is tried even when earlier ones keep failing.
     pub const MAX_FALLBACK_RESOLVES_PER_SCAN: usize = 16;
 
+    /// Maximum number of stalled ancestors whose [`StallWindow`] position is kept across scans.
+    ///
+    /// Only the stalls seen in the previous scan are kept, and confirming a stall takes a
+    /// `gameOver` read, so a scan sees at most [`Self::MAX_ANCESTOR_READS_PER_SCAN`] of them. When
+    /// the map is full it is cleared, which only restarts those windows at the first position.
+    pub const MAX_STALL_CURSORS: usize = Self::MAX_ANCESTOR_READS_PER_SCAN;
+
     /// Creates a resolver with empty caches for the chain anchored at `anchor_state_registry`.
     pub fn new(anchor_state_registry: Address) -> Self {
         Self {
@@ -185,6 +254,7 @@ impl AncestorResolver {
             parent_links: HashMap::new(),
             resolved_games: HashMap::new(),
             fallback_cursor: 0,
+            stall_cursors: HashMap::new(),
         }
     }
 
@@ -254,7 +324,11 @@ impl AncestorResolver {
     /// `resolve()` only when the stored status is not `CHALLENGER_WINS`.
     ///
     /// Past a stalled ancestor the walk keeps reading the `resolvedAt` of newer ancestors: a
-    /// resolved one clears the stall, and queuing continues from it. A chain that stays stalled
+    /// resolved one clears the stall, and queuing continues from it. Those reads come from one
+    /// [`StallWindow`] per stalled ancestor, shared by every walk of the scan that reaches it and
+    /// capped at [`Self::MAX_READS_PER_WALK`]; the next scan resumes where it stopped, so every
+    /// ancestor past the stall is checked across scans. The game directly below the stall and
+    /// the owned game's direct parent are read outside the window. A chain that stays stalled
     /// gets one fallback resolve ([`BondAction::FallbackResolve`]) for the game directly below its
     /// stalled ancestor, which succeeds when that ancestor is blacklisted or retired. Its
     /// `resolve()` is simulated before sending; a simulation that reverts with
@@ -299,6 +373,8 @@ impl AncestorResolver {
             resolves: Vec::new(),
             fallbacks: Vec::new(),
             fallback_set: HashSet::new(),
+            stall_points: HashMap::new(),
+            stall_windows: HashMap::new(),
         };
 
         let resolve_count = resolves.len();
@@ -320,6 +396,15 @@ impl AncestorResolver {
             {
                 scan.fallbacks.push(target);
             }
+        }
+
+        self.stall_cursors.clear();
+        for (stalled, window) in &scan.stall_windows {
+            if self.stall_cursors.len() >= Self::MAX_STALL_CURSORS {
+                debug!("stall cursor map full, clearing it");
+                self.stall_cursors.clear();
+            }
+            self.stall_cursors.insert(*stalled, window.resume_at());
         }
 
         let mut ordered = std::mem::take(&mut scan.resolves);
@@ -362,6 +447,9 @@ impl AncestorResolver {
     /// the older ancestors are. So a chain that stalls or waits because a budget ran out before
     /// the walk reached the parent still reads the parent, rather than recheck the same older
     /// ancestors in every scan.
+    ///
+    /// Past a stalled ancestor, the ancestors other than the game directly below it and the
+    /// direct parent are read only when the stall's [`StallWindow`] admits them.
     pub async fn queue_chain(
         &mut self,
         game_address: Address,
@@ -376,7 +464,12 @@ impl AncestorResolver {
             let is_parent = index + 1 == chain.len();
             parent_unread = is_parent && state == ChainState::Waiting;
             let reserved = !is_parent && scan.reserve_read();
-            state = self.advance_ancestor(*ancestor, child, state, scan, verifier_client).await;
+            state = match state {
+                ChainState::Stalled(target) if !is_parent && *ancestor != target => {
+                    self.read_past_stall(*ancestor, target, scan, verifier_client).await
+                }
+                _ => self.advance_ancestor(*ancestor, child, state, scan, verifier_client).await,
+            };
             if reserved {
                 scan.release_read();
             }
@@ -442,6 +535,7 @@ impl AncestorResolver {
                 }
                 // The game directly below a stalled game is the one that can resolve.
                 break if scan.stalled.contains(&parent) {
+                    self.record_stall(scan, game, parent);
                     ChainState::Stalled(game)
                 } else {
                     handled
@@ -514,6 +608,7 @@ impl AncestorResolver {
                 }
                 debug!(game = %ancestor, "ancestor game not over, deferring descendant resolve");
                 scan.stalled.insert(ancestor);
+                self.record_stall(scan, child, ancestor);
                 ChainState::Stalled(child)
             }
             Err(e) => {
@@ -522,6 +617,41 @@ impl AncestorResolver {
                 ChainState::Waiting
             }
         }
+    }
+
+    /// Returns the chain state after `ancestor`, a game newer than the stalled ancestor directly
+    /// above `target` and neither `target` nor the owned game's direct parent.
+    ///
+    /// Reads `ancestor`'s resolution only when the stall's [`StallWindow`] admits it. A resolved
+    /// ancestor clears the stall; anything else keeps it.
+    pub async fn read_past_stall(
+        &mut self,
+        ancestor: Address,
+        target: Address,
+        scan: &mut AncestorScan,
+        verifier_client: &dyn AggregateVerifierClient,
+    ) -> ChainState {
+        let stalled_state = ChainState::Stalled(target);
+        let Some(stalled) = scan.stall_points.get(&target).copied() else {
+            return stalled_state;
+        };
+        if !scan.stall_windows.get_mut(&stalled).is_some_and(StallWindow::admit) {
+            return stalled_state;
+        }
+        let resolved = self.is_resolved(ancestor, scan, verifier_client).await;
+        if let Some(window) = scan.stall_windows.get_mut(&stalled) {
+            window.record(resolved.is_some());
+        }
+        if resolved == Some(true) { ChainState::Ready } else { stalled_state }
+    }
+
+    /// Records that `target` is the game directly below the stalled ancestor `stalled`, and opens
+    /// the stall's [`StallWindow`] where the previous scan left it.
+    pub fn record_stall(&self, scan: &mut AncestorScan, target: Address, stalled: Address) {
+        scan.stall_points.insert(target, stalled);
+        scan.stall_windows.entry(stalled).or_insert_with(|| {
+            StallWindow::new(self.stall_cursors.get(&stalled).copied().unwrap_or(0))
+        });
     }
 
     /// Returns whether `game_address`'s parent is resolved and makes the game resolve as

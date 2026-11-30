@@ -2140,9 +2140,12 @@ mod tests {
 
     #[tokio::test]
     async fn scan_delays_later_chain_behind_spaced_owned_games_only_while_links_are_learned() {
-        // Four owned games sit on one long uncached chain whose oldest game is not over, each
-        // more than a walk's cap of ancestors below the next, so every walk reads a fresh
-        // segment. A ready chain needing uncached reads follows them in factory order.
+        // `addr(0)` tops one long uncached chain whose oldest game is not over, and is walked
+        // first. Owned games `addr(1)..=addr(3)` hang off that chain as side branches, each more
+        // than a walk's cap of ancestors below the previous one, so every walk learns a fresh
+        // segment of links. A ready chain needing uncached reads follows them in factory order.
+        // This covers only the cost of learning links; owned games on the chain itself are
+        // covered by `scan_resolves_later_chain_behind_owned_games_on_one_cached_stalled_chain`.
         let spacing = AncestorResolver::MAX_READS_PER_WALK + 8;
         let owned_count = 4u64;
         let depth = spacing * owned_count as usize + 1;
@@ -2204,6 +2207,133 @@ mod tests {
             let before = chain_reads(&verifier);
             mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
             let reads = chain_reads(&verifier) - before;
+            assert!(
+                reads <= AncestorResolver::MAX_ANCESTOR_READS_PER_SCAN,
+                "scan {scans} made {reads} ancestor reads"
+            );
+            mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
+            scans += 1;
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_resolves_later_chain_behind_owned_games_on_one_cached_stalled_chain() {
+        // One linear chain whose oldest game is not over carries four owned games, each
+        // `spacing` unowned ancestors newer than the previous one, oldest owned game first in
+        // factory order. Every link is cached. A ready chain needing uncached reads follows.
+        let spacing = AncestorResolver::MAX_READS_PER_WALK + 8;
+        let owned_count = 4u64;
+        let other = Address::repeat_byte(0xDD);
+        let owned = |index: u64| addr(2_000 + index);
+        let stalled = addr(1_000);
+        let mut stalled_state =
+            child_game(registry_addr(), game_state(other, Address::ZERO, 0, false));
+        stalled_state.game_over = false;
+        let mut games = HashMap::from([(stalled, stalled_state)]);
+        let mut links = vec![(stalled, registry_addr())];
+        let mut unowned = HashSet::from([stalled]);
+        let mut previous = stalled;
+        for index in 0..owned_count {
+            for offset in 0..spacing {
+                let game = addr(1_001 + index * spacing as u64 + offset as u64);
+                games
+                    .insert(game, child_game(previous, game_state(other, Address::ZERO, 0, false)));
+                links.push((game, previous));
+                unowned.insert(game);
+                previous = game;
+            }
+            games.insert(
+                owned(index),
+                child_game(previous, game_state(other, claim_addr(), 0, false)),
+            );
+            links.push((owned(index), previous));
+            previous = owned(index);
+        }
+        let ready_parent = addr(3_000);
+        let ready_tip = addr(3_001);
+        games.insert(
+            ready_parent,
+            child_game(registry_addr(), game_state(other, Address::ZERO, 0, false)),
+        );
+        games
+            .insert(ready_tip, child_game(ready_parent, game_state(other, claim_addr(), 0, false)));
+        let verifier = Arc::new(MockAggregateVerifier::new(games));
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(100));
+        let mut mgr = manager_with_games(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+            (0..owned_count)
+                .map(|index| base_proof_contracts::GameAtIndex {
+                    proxy: owned(index),
+                    ..factory_game(index, 0)
+                })
+                .chain(std::iter::once(base_proof_contracts::GameAtIndex {
+                    proxy: ready_tip,
+                    ..factory_game(owned_count, 0)
+                }))
+                .collect(),
+        );
+        for (game, parent) in links {
+            mgr.ancestors.record_parent_link(game, parent);
+        }
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        let targets = recorded_targets(&tx_manager);
+        assert!(targets.contains(&ready_tip), "{targets:?}");
+        let chain_reads = verifier
+            .parent_address_reads
+            .lock()
+            .unwrap()
+            .iter()
+            .chain(verifier.resolution_reads.lock().unwrap().iter())
+            .filter(|read| unowned.contains(*read))
+            .count();
+        // Past the stalled game the walks share one allowance of `MAX_READS_PER_WALK` reads.
+        // On top of it: the stalled game's `resolvedAt` and that of the game directly below
+        // it, which find the stall, and each owned game's direct parent.
+        assert!(
+            chain_reads <= AncestorResolver::MAX_READS_PER_WALK + 2 + owned_count as usize,
+            "chain read {chain_reads} times"
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_reads_every_ancestor_past_a_stall_across_scans() {
+        // A long cached chain whose oldest game is not over and whose owned tip's direct parent
+        // is unresolved and game-over. An ancestor beyond the first `MAX_READS_PER_WALK`
+        // ancestors past the stall resolves on its own.
+        let depth = 200;
+        let (verifier, ancestors) = backlog(depth);
+        let resolved = depth * 3 / 4;
+        {
+            let mut games = verifier.games.lock().unwrap();
+            games.get_mut(&ancestors[0]).unwrap().game_over = false;
+            games.get_mut(&ancestors[resolved]).unwrap().resolved_at = 1;
+        }
+        let (submitter, tx_manager) = bond_submitter(many_receipts(100));
+        let mut mgr = manager(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+        mgr.ancestors.record_parent_link(addr(0), ancestors[depth - 1]);
+        mgr.ancestors.record_parent_link(ancestors[0], registry_addr());
+        for pair in ancestors.windows(2) {
+            mgr.ancestors.record_parent_link(pair[1], pair[0]);
+        }
+
+        let segment_len = depth - 1;
+        let bound = segment_len.div_ceil(AncestorResolver::MAX_READS_PER_WALK) + 1;
+        let mut scans = 0;
+        while !recorded_targets(&tx_manager).contains(&ancestors[resolved + 1]) {
+            assert!(scans < bound, "game below the resolved ancestor waited {scans} scans");
+            let before = ancestor_read_count(&verifier);
+            mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+            let reads = ancestor_read_count(&verifier) - before;
             assert!(
                 reads <= AncestorResolver::MAX_ANCESTOR_READS_PER_SCAN,
                 "scan {scans} made {reads} ancestor reads"
