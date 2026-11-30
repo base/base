@@ -57,6 +57,7 @@ reth-provider.workspace = true
 reth-node-core.workspace = true
 base-node-core.workspace = true
 reth-ethereum-forks.workspace = true
+reth-primitives-traits.workspace = true
 base-execution-rpc.workspace = true
 base-execution-txpool.workspace = true
 base-execution-chainspec.workspace = true
@@ -153,9 +154,6 @@ base-optimism-rpc.workspace = true
 # execution
 base-shadow-indexer.workspace = true
 base-shadow-indexer-db.workspace = true
-
-# reth
-reth-primitives-traits.workspace = true
 
 # database
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "chrono", "json", "migrate", "macros", "tls-rustls-ring"] }
