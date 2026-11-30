@@ -22,7 +22,7 @@ mod dispute_attempt;
 pub use dispute_attempt::{
     Action, AttemptLimits, AttemptPhase, AttemptProofSource, AttemptReprove, AttemptSource,
     AttemptUpdate, DisputeAttempt, DisputeIntent, DisputeTarget, DropReason, Event, IgnoreReason,
-    Need, RetryReason, TeeAttempt, TeeSubmissionFailure, ZkAttempt, ZkFallback,
+    Need, RetryReason, SessionReset, TeeAttempt, TeeSubmissionFailure, ZkAttempt, ZkFallback,
 };
 
 mod attempt_reporter;

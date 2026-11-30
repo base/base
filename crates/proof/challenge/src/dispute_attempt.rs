@@ -335,6 +335,20 @@ pub enum AttemptPhase {
     Done,
 }
 
+/// Whether a retry-exhausted prover session may still be deleted and resubmitted.
+///
+/// The prover service refuses to requeue a failed session once its own retry
+/// budget is spent. Deleting the session lets the same deterministic session id
+/// be proved again after a prover outage. Each session gets one reset per
+/// attempt, so a prover that keeps failing falls back to the attempt's retry policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionReset {
+    /// The session has not been reset in this attempt.
+    Available,
+    /// The session was reset, or its reset was tried, in this attempt.
+    Spent,
+}
+
 /// One game's dispute attempt across prover sessions and proof sources.
 #[derive(Debug)]
 pub struct DisputeAttempt {
@@ -342,6 +356,7 @@ pub struct DisputeAttempt {
     limits: AttemptLimits,
     source: AttemptSource,
     phase: AttemptPhase,
+    zk_session_reset: SessionReset,
     tick: Option<Instant>,
     polled: bool,
     checked_chain: bool,
@@ -368,6 +383,7 @@ impl DisputeAttempt {
             polled: false,
             checked_chain: false,
             phase: AttemptPhase::Awaiting { session_id, started_at: now },
+            zk_session_reset: SessionReset::Available,
         }
     }
 
@@ -388,7 +404,20 @@ impl DisputeAttempt {
             polled: false,
             checked_chain: false,
             phase: AttemptPhase::Awaiting { session_id, started_at: now },
+            zk_session_reset: SessionReset::Available,
         }
+    }
+
+    /// Records whether the ZK session's reset was already used before the attempt started.
+    #[must_use]
+    pub const fn with_zk_session_reset(mut self, reset: SessionReset) -> Self {
+        self.zk_session_reset = reset;
+        self
+    }
+
+    /// Returns the ZK session's reset state, which reprove execution consumes.
+    pub const fn zk_session_reset_mut(&mut self) -> &mut SessionReset {
+        &mut self.zk_session_reset
     }
 
     /// Requests the next step, applying timeout at tick start before any prover I/O.

@@ -79,6 +79,7 @@ humantime.workspace = true
 
 # Test utilities (optional)
 serde_json = { workspace = true, optional = true }
+jsonrpsee = { workspace = true, features = ["http-client"], optional = true }
 
 [dev-dependencies]
 rstest.workspace = true
@@ -97,5 +98,6 @@ test-utils = [
 	"base-proof-submission/test-utils",
 	"base-protocol/test-utils",
 	"base-runtime/test-utils",
+	"jsonrpsee",
 	"serde_json",
 ]

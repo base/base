@@ -30,6 +30,7 @@ use base_prover_service_protocol::{
     ZkProofResult, ZkVm,
 };
 use base_tx_manager::{SendHandle, SendResponse, TxCandidate, TxManager};
+use jsonrpsee::{core::client::Error as JsonRpcClientError, types::ErrorObjectOwned};
 
 /// Discovery interval used in tests (5 minutes).
 pub const TEST_DISCOVERY_INTERVAL: Duration = Duration::from_secs(300);
@@ -667,6 +668,22 @@ pub struct MockZkProofState {
     pub error_message: Option<String>,
     /// Every [`ProveBlockRangeRequest`] received by `prove_block_range`, in call order.
     pub prove_block_range_log: Vec<ProveBlockRangeRequest>,
+    /// JSON-RPC error codes returned by successive `prove_block_range` calls, in order.
+    /// Calls succeed once the queue is empty.
+    pub prove_error_codes: VecDeque<i32>,
+    /// Session id of every `delete_proof_request` call, in call order.
+    pub delete_log: Vec<String>,
+    /// JSON-RPC error codes returned by successive `delete_proof_request` calls, in order.
+    /// Calls succeed once the queue is empty.
+    pub delete_error_codes: VecDeque<i32>,
+}
+
+impl MockZkProofState {
+    /// Builds the JSON-RPC call error the prover-service client reports for `code`.
+    pub fn rpc_error(code: i32) -> ProverServiceClientError {
+        JsonRpcClientError::Call(ErrorObjectOwned::owned(code, "mock prover error", None::<()>))
+            .into()
+    }
 }
 
 impl Default for MockZkProofState {
@@ -678,6 +695,9 @@ impl Default for MockZkProofState {
             omit_result_on_success: false,
             error_message: None,
             prove_block_range_log: Vec::new(),
+            prove_error_codes: VecDeque::new(),
+            delete_log: Vec::new(),
+            delete_error_codes: VecDeque::new(),
         }
     }
 }
@@ -689,7 +709,11 @@ impl ProofRequesterProvider for MockZkProofProvider {
         request: ProveBlockRangeRequest,
     ) -> Result<ProveBlockRangeResponse, ProverServiceClientError> {
         let session_id = request.proof.session_id.clone();
-        self.state.lock().unwrap().prove_block_range_log.push(request);
+        let mut state = self.state.lock().unwrap();
+        state.prove_block_range_log.push(request);
+        if let Some(code) = state.prove_error_codes.pop_front() {
+            return Err(MockZkProofState::rpc_error(code));
+        }
         Ok(ProveBlockRangeResponse { session_id })
     }
 
@@ -727,7 +751,10 @@ impl ProofRequesterProvider for MockZkProofProvider {
         request: DeleteProofRequest,
     ) -> Result<(), ProverServiceClientError> {
         let mut state = self.state.lock().unwrap();
-        state.prove_block_range_log.retain(|entry| entry.proof.session_id != request.session_id);
+        state.delete_log.push(request.session_id);
+        if let Some(code) = state.delete_error_codes.pop_front() {
+            return Err(MockZkProofState::rpc_error(code));
+        }
         Ok(())
     }
 

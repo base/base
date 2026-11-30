@@ -15,9 +15,10 @@ use alloy_primitives::{Address, B256};
 use base_proof_contracts::AggregateVerifierClient;
 use base_proof_primitives::ProofRequest as TeeProofRequest;
 use base_proof_rpc::{L1Provider, L2Provider};
-use base_prover_service_client::ProofRequesterProvider;
+use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
 use base_prover_service_protocol::{
-    GetProofRequest, SnarkPlonkProofRequest, ZkBackend, ZkProofRequest, ZkVm,
+    DeleteProofRequest, GetProofRequest, ProveBlockRangeRequest, ProveBlockRangeResponse,
+    SnarkPlonkProofRequest, ZkBackend, ZkProofRequest, ZkVm,
 };
 use base_tx_manager::TxManager;
 use tracing::{info, warn};
@@ -25,7 +26,7 @@ use tracing::{info, warn};
 use crate::{
     Action, AttemptLimits, AttemptReporter, CandidateGame, ChallengeSubmitter, ChallengerMetrics,
     ChallengerProofAdapter, DisputeAttempt, DisputeIntent, DisputeTarget, Event, Need,
-    OutputValidator, ZkFallback,
+    OutputValidator, SessionReset, ZkFallback,
 };
 
 /// Manages dispute attempts for invalid games.
@@ -176,7 +177,14 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                         invalid_index,
                         tee_request,
                     );
-                    match self.proof_requester.prove_block_range(request).await {
+                    let mut tee_reset = SessionReset::Available;
+                    match Self::prove_block_range(
+                        self.proof_requester.as_ref(),
+                        request,
+                        &mut tee_reset,
+                    )
+                    .await
+                    {
                         Ok(response) => {
                             info!(
                                 game = %game_address,
@@ -239,7 +247,9 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
             proof_request.clone(),
         );
 
-        let prove_response = self.proof_requester.prove_block_range(request).await?;
+        let mut zk_reset = SessionReset::Available;
+        let prove_response =
+            Self::prove_block_range(self.proof_requester.as_ref(), request, &mut zk_reset).await?;
 
         info!(
             game = %game_address,
@@ -256,10 +266,44 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                 intent,
                 self.attempt_limits(),
                 Instant::now(),
-            ),
+            )
+            .with_zk_session_reset(zk_reset),
         );
 
         Ok(())
+    }
+
+    /// Submits a prove request, resetting its session once if it is retry-exhausted.
+    ///
+    /// The prover service refuses to requeue a failed session whose retry budget
+    /// is spent, and challenger session ids are deterministic, so every later
+    /// request would be refused even after the provers recover. When `reset` is
+    /// still available, this deletes the session and resubmits the request once.
+    /// A delete failure returns the original refusal.
+    async fn prove_block_range(
+        proof_requester: &P,
+        request: ProveBlockRangeRequest,
+        reset: &mut SessionReset,
+    ) -> Result<ProveBlockRangeResponse, ProverServiceClientError> {
+        let error = match proof_requester.prove_block_range(request.clone()).await {
+            Err(error) if error.is_retry_exhausted() && *reset == SessionReset::Available => error,
+            result => return result,
+        };
+        *reset = SessionReset::Spent;
+        let session_id = request.proof.session_id.clone();
+        if let Err(delete_error) = proof_requester
+            .delete_proof_request(DeleteProofRequest { session_id: session_id.clone() })
+            .await
+        {
+            warn!(
+                session_id = %session_id,
+                error = %delete_error,
+                "Failed to delete retry-exhausted proof request"
+            );
+            return Err(error);
+        }
+        info!(session_id = %session_id, "Deleted retry-exhausted proof request for resubmission");
+        proof_requester.prove_block_range(request).await
     }
 
     async fn build_tee_request(
@@ -380,11 +424,14 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                             reprove.request,
                         );
                         Event::ReproveStarted(
-                            self.proof_requester
-                                .prove_block_range(request)
-                                .await
-                                .map(|response| response.session_id)
-                                .map_err(Into::into),
+                            Self::prove_block_range(
+                                self.proof_requester.as_ref(),
+                                request,
+                                attempt.zk_session_reset_mut(),
+                            )
+                            .await
+                            .map(|response| response.session_id)
+                            .map_err(Into::into),
                         )
                     }
                     Action::Drop(_) => {
@@ -581,6 +628,59 @@ mod tests {
                     None
                 });
             assert_eq!(count, Some(1), "ZK InvalidProof must increment its counter once");
+        }
+
+        #[test]
+        fn retry_exhausted_delete_failure_warns_and_returns_refusal() {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let subscriber = Registry::default().with(CaptureEvents(Arc::clone(&events)));
+            let _subscriber = tracing::subscriber::set_default(subscriber);
+            let provider = MockZkProofProvider {
+                state: Mutex::new(MockZkProofState {
+                    prove_error_codes: [ProverServiceClientError::ERROR_RESOURCE_EXHAUSTED].into(),
+                    delete_error_codes: [ProverServiceClientError::ERROR_UNAVAILABLE].into(),
+                    ..Default::default()
+                }),
+            };
+            let request = ChallengerProofAdapter::snark_plonk_prove_block_range_request(
+                addr(42),
+                7,
+                SnarkPlonkProofRequest {
+                    proof: ZkProofRequest {
+                        start_block_number: 0,
+                        number_of_blocks_to_prove: 1,
+                        sequence_window: None,
+                        l1_head: None,
+                        schedule_l2_block_number: None,
+                        intermediate_block_interval: NonZeroU64::MIN,
+                        zk_vm: ZkVm::Sp1,
+                        zk_backend: ZkBackend::Cluster,
+                    },
+                    prover_address: Address::ZERO,
+                },
+            );
+            let session_id = request.proof.session_id.clone();
+            let mut reset = SessionReset::Available;
+
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let result =
+                runtime.block_on(TestManager::prove_block_range(&provider, request, &mut reset));
+
+            assert!(result.unwrap_err().is_retry_exhausted());
+            assert_eq!(reset, SessionReset::Spent);
+            let state = provider.state.lock().unwrap();
+            assert_eq!(state.delete_log, vec![session_id.clone()]);
+            assert_eq!(state.prove_block_range_log.len(), 1);
+            let events = events.lock().unwrap();
+            let warnings: Vec<_> =
+                events.iter().filter(|event| event.level == Level::WARN).collect();
+            assert_eq!(warnings.len(), 1, "expected one WARN event, got {events:?}");
+            assert_eq!(
+                warnings[0].fields["message"],
+                "Failed to delete retry-exhausted proof request"
+            );
+            assert_eq!(warnings[0].fields["session_id"], session_id);
         }
 
         #[test]
