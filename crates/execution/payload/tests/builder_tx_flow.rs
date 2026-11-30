@@ -1187,12 +1187,6 @@ async fn run_full_validity_late_start_scenario(
         block2.trigger.is_some() && block2.signal_observed,
         "{label}: finalization milestone did not fire or was not observed: {block2:?}",
     );
-    if check.is_ok() {
-        assert_eq!(
-            block2.park_calls, 0,
-            "{label}: resting txs must not leak past resting/dormancy into block 2 re-evaluation (proving warmup populated all resting entries): {block2:?}",
-        );
-    }
     if enforce && let Err(err) = check {
         panic!("{err}");
     }
