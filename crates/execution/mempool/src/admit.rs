@@ -131,11 +131,12 @@ impl<T> Pool<T> {
         Admission::Held
     }
 
-    /// Whether every storage slot the facts read has room for the fields they read.
+    /// Whether every storage slot the facts watch has room for the fields they read. A
+    /// condition that holds or fails for every value is never watched, so it takes no room.
     fn has_field_room(&self, facts: &Facts) -> bool {
         let mut new_fields = HashSet::<(Key, crate::Field)>::default();
-        for subject in facts.subjects() {
-            let (key, field) = (subject.key(), subject.field());
+        for cond in facts.conds().iter().filter(|cond| !matches!(cond.test(), Test::Always(_))) {
+            let (key, field) = (cond.subject.key(), cond.subject.field());
             if matches!(key, Key::Storage(_)) && !self.watches.reads_field(key, field) {
                 new_fields.insert((key, field));
             }
