@@ -38,9 +38,6 @@ pub struct AncestorScan {
     reads_left: usize,
     /// RPC reads the current walk may still make, within `reads_left`.
     walk_reads_left: usize,
-    /// Whether a read of the current walk was refused because `reads_left` or `walk_reads_left`
-    /// was empty.
-    read_denied: bool,
     /// Games walked in this scan, mapped to the state of their chain.
     visited: HashMap<Address, ChainState>,
     /// Ancestors read as not game-over in this scan.
@@ -120,33 +117,11 @@ impl AncestorScan {
     /// Spends one read from the scan's and the current walk's budget, or returns `None` when
     /// either has none left.
     pub fn take_read(&mut self) -> Option<()> {
-        let Some((reads_left, walk_reads_left)) =
-            self.reads_left.checked_sub(1).zip(self.walk_reads_left.checked_sub(1))
-        else {
-            self.read_denied = true;
-            return None;
-        };
+        let (reads_left, walk_reads_left) =
+            self.reads_left.checked_sub(1).zip(self.walk_reads_left.checked_sub(1))?;
         self.reads_left = reads_left;
         self.walk_reads_left = walk_reads_left;
         Some(())
-    }
-
-    /// Sets one read aside from the scan's and the current walk's budget, so later reads cannot
-    /// spend it. Returns whether a read was set aside; [`Self::release_read`] gives it back.
-    pub const fn reserve_read(&mut self) -> bool {
-        if self.reads_left == 0 || self.walk_reads_left == 0 {
-            return false;
-        }
-        self.reads_left -= 1;
-        self.walk_reads_left -= 1;
-        true
-    }
-
-    /// Returns a read set aside by [`Self::reserve_read`] to the scan's and the current walk's
-    /// budget.
-    pub const fn release_read(&mut self) {
-        self.reads_left += 1;
-        self.walk_reads_left += 1;
     }
 
     /// Returns the [`BondAction::Resolve`] for `game`, owned when the scan lists `game` as owned.
@@ -223,8 +198,8 @@ impl AncestorResolver {
     /// Keeps one long chain from spending the whole [`Self::MAX_ANCESTOR_READS_PER_SCAN`] budget,
     /// so later chains still get reads in the same scan. The last walk of a scan may use whatever
     /// budget remains. A walk that reaches this cap stops for the scan as if the scan budget ran
-    /// out; its cached parent links let it go further in the next scan. Ancestors older than the
-    /// owned game's direct parent leave one of these reads for the parent's `resolvedAt`.
+    /// out; its cached parent links let it go further in the next scan. The owned game's direct
+    /// parent's `resolvedAt` is read before the older ancestors, so they cannot spend its read.
     ///
     /// It also caps the `resolvedAt` reads of the ancestors newer than one stalled ancestor,
     /// across every walk of a scan that reaches it (see [`StallWindow`]), so owned games on one
@@ -353,9 +328,9 @@ impl AncestorResolver {
     /// `resolve_tx_outcome_total{status="fallback_rejected"}`, and is logged at debug level. Any
     /// other simulation failure, and any failure to send an accepted fallback, counts as `error`.
     /// The stall is kept when the read budget runs out or a read fails later in the walk. The
-    /// resolution of the owned game's direct parent is always read when a budget ran out before
-    /// the walk reached it, because a resolved parent makes the chain ready whatever lies
-    /// below.
+    /// resolution of the owned game's direct parent is read before the older ancestors, because
+    /// a resolved parent makes the chain ready whatever lies below, and the older ancestors are
+    /// then not walked.
     /// Fallbacks are deduplicated, capped by [`Self::MAX_FALLBACK_RESOLVES_PER_SCAN`] with the
     /// admitted ones rotating across scans, sent after the capped resolves and not counted against
     /// them. A chain whose state is unknown because no stalled ancestor was confirmed (a read
@@ -384,7 +359,6 @@ impl AncestorResolver {
             now,
             reads_left: Self::MAX_ANCESTOR_READS_PER_SCAN,
             walk_reads_left: Self::MAX_ANCESTOR_READS_PER_SCAN,
-            read_denied: false,
             visited: HashMap::new(),
             // Discovery read the owned games as unresolved in this scan.
             unresolved: owned.clone(),
@@ -454,12 +428,13 @@ impl AncestorResolver {
     /// [`Self::MAX_RESOLVES_PER_SCAN`] is deferred, not stalled. Records the state of every walked
     /// game in `scan`.
     ///
-    /// The ancestors older than the direct parent leave one read of the walk's and the scan's
-    /// budget for the direct parent's `resolvedAt`. The parent can resolve on its own, for example
-    /// because its own parent is blacklisted, and a resolved parent makes the chain ready whatever
-    /// the older ancestors are. So a chain that stalls or waits because a budget ran out before
-    /// the walk reached the parent still reads the parent, rather than recheck the same older
-    /// ancestors in every scan.
+    /// When the link walk ends ready or stalled, the direct parent's `resolvedAt` is read before
+    /// the older ancestors, from the same walk and scan budget. The parent can resolve on its
+    /// own, for example because its own parent is blacklisted, and a resolved parent makes the
+    /// chain ready whatever the older ancestors are, so they are not walked. Reading it first
+    /// means a budget spent on older ancestors cannot keep the parent unread, so the same older
+    /// ancestors are not rechecked in every scan. When that read fails or is refused, the older
+    /// ancestors are still walked, and a chain they leave ready waits.
     ///
     /// Past a stalled ancestor, the ancestors other than the game directly below it and the
     /// direct parent are read only when the stall's [`StallWindow`] admits them.
@@ -469,36 +444,48 @@ impl AncestorResolver {
         scan: &mut AncestorScan,
         verifier_client: &dyn AggregateVerifierClient,
     ) -> ChainState {
-        scan.read_denied = false;
         let (chain, stop, mut state) = self.walk_links(game_address, scan, verifier_client).await;
-        let mut parent_unread = false;
-        for (index, ancestor) in chain.iter().enumerate() {
-            let child = chain.get(index + 1).copied().unwrap_or(game_address);
-            let parent = index.checked_sub(1).and_then(|older| chain.get(older).copied()).or(stop);
-            let is_parent = index + 1 == chain.len();
-            parent_unread = is_parent && state == ChainState::Waiting;
-            let reserved = !is_parent && scan.reserve_read();
-            state = match state {
-                ChainState::Stalled(target) if !is_parent && *ancestor != target => {
-                    self.read_past_stall(*ancestor, target, scan, verifier_client).await
-                }
-                _ => {
-                    self.advance_ancestor(*ancestor, parent, child, state, scan, verifier_client)
-                        .await
-                }
-            };
-            if reserved {
-                scan.release_read();
+        let parent_resolved = match chain.last() {
+            Some(parent) if matches!(state, ChainState::Ready | ChainState::Stalled(_)) => {
+                Some(self.is_resolved(*parent, scan, verifier_client).await)
             }
-            scan.visited.insert(*ancestor, state);
-        }
-        if parent_unread
-            && scan.read_denied
-            && let Some(parent) = chain.last().copied()
-            && self.is_resolved(parent, scan, verifier_client).await == Some(true)
+            _ => None,
+        };
+        if parent_resolved == Some(Some(true))
+            && let Some(parent) = chain.last()
         {
             state = ChainState::Ready;
-            scan.visited.insert(parent, state);
+            scan.visited.insert(*parent, state);
+        } else {
+            for (index, ancestor) in chain.iter().enumerate() {
+                let child = chain.get(index + 1).copied().unwrap_or(game_address);
+                let parent =
+                    index.checked_sub(1).and_then(|older| chain.get(older).copied()).or(stop);
+                let is_parent = index + 1 == chain.len();
+                state = match state {
+                    ChainState::Stalled(target) if !is_parent && *ancestor != target => {
+                        self.read_past_stall(*ancestor, target, scan, verifier_client).await
+                    }
+                    // The parent's read failed or was refused: a ready chain waits, and any other
+                    // state is kept.
+                    ChainState::Ready if is_parent && parent_resolved == Some(None) => {
+                        ChainState::Waiting
+                    }
+                    _ if is_parent && parent_resolved == Some(None) => state,
+                    _ => {
+                        self.advance_ancestor(
+                            *ancestor,
+                            parent,
+                            child,
+                            state,
+                            scan,
+                            verifier_client,
+                        )
+                        .await
+                    }
+                };
+                scan.visited.insert(*ancestor, state);
+            }
         }
         if state == ChainState::Ready && scan.resolves.len() < Self::MAX_RESOLVES_PER_SCAN {
             scan.queue_resolve(game_address, chain.last().copied().or(stop));
