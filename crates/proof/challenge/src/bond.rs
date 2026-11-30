@@ -1107,6 +1107,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_skips_descendant_when_later_walk_clears_the_parent_link_cache() {
+        let other = Address::repeat_byte(0xDD);
+        let (parent, child) = (addr(100), addr(0));
+        let (later_parent, later_child) = (addr(101), addr(1));
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (parent, child_game(registry_addr(), game_state(other, Address::ZERO, 0, false))),
+            (child, child_game(parent, game_state(other, claim_addr(), 0, false))),
+            (later_parent, child_game(registry_addr(), game_state(other, Address::ZERO, 0, false))),
+            (later_child, child_game(later_parent, game_state(other, claim_addr(), 0, false))),
+        ])));
+        let (submitter, tx_manager) = resolving_submitter(
+            &verifier,
+            vec![
+                Ok(receipt_with_status(false, B256::ZERO)),
+                Ok(receipt_with_status(true, B256::ZERO)),
+                Ok(receipt_with_status(true, B256::ZERO)),
+                Ok(receipt_with_status(true, B256::ZERO)),
+            ],
+        );
+        let mut mgr = manager_with_games(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+            vec![factory_game(0, 0), factory_game(1, 0)],
+        );
+        // The first walk learns two links and fills the cache; the second walk's first link
+        // clears it, after `parent` and `child` are queued.
+        for index in 0..AncestorResolver::MAX_CACHED_PARENT_LINKS as u64 - 2 {
+            mgr.ancestors.record_parent_link(addr(1_000_000 + index), addr(2_000_000 + index));
+        }
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        assert_eq!(recorded_targets(&tx_manager), vec![parent, later_parent, later_child]);
+    }
+
+    #[tokio::test]
     async fn scan_skips_descendant_when_queued_ancestor_send_succeeds_without_resolving() {
         // `resolve()` can succeed without setting `resolvedAt`, for example when a nullified
         // proof makes `_updateProofCount` return early. A submitter that does not apply the

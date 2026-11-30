@@ -52,6 +52,9 @@ pub struct AncestorScan {
     owned: HashSet<Address>,
     /// Resolves queued in this scan, oldest first.
     resolves: Vec<BondAction>,
+    /// Queued games mapped to their parent, when the parent's resolve was queued earlier in
+    /// this scan.
+    dependencies: HashMap<Address, Address>,
     /// Games directly below a stalled ancestor, in walk order, each listed once.
     fallbacks: Vec<Address>,
     /// The games in `fallbacks`.
@@ -156,6 +159,17 @@ impl AncestorScan {
         } else {
             BondAction::ResolveAncestor(game)
         }
+    }
+
+    /// Queues the resolve of `game`, whose parent is `parent` when known, and records that it
+    /// depends on the parent's resolve when that was queued earlier in this scan.
+    pub fn queue_resolve(&mut self, game: Address, parent: Option<Address>) {
+        if let Some(parent) = parent
+            && self.resolves.iter().any(|action| action.game_address() == parent)
+        {
+            self.dependencies.insert(game, parent);
+        }
+        self.resolves.push(self.resolve_action(game));
     }
 
     /// Returns the [`BondAction::FallbackResolve`] for `game`, the game directly below a stalled
@@ -348,8 +362,10 @@ impl AncestorResolver {
     /// error.
     ///
     /// The dependencies map a queued game to its parent, when that parent's resolve is queued
-    /// earlier in the same scan. A descendant's `resolve()` reverts unless that parent resolved,
-    /// so the caller sends it only after confirming the parent's resolution.
+    /// earlier in the same scan. Each is recorded as the game is queued, from the walked chain,
+    /// so it does not depend on the parent-link cache keeping the link. A descendant's
+    /// `resolve()` reverts unless that parent resolved, so the caller sends it only after
+    /// confirming the parent's resolution.
     pub async fn with_ancestor_resolves(
         &mut self,
         actions: Vec<BondAction>,
@@ -371,6 +387,7 @@ impl AncestorResolver {
             owned,
             stalled: HashSet::new(),
             resolves: Vec::new(),
+            dependencies: HashMap::new(),
             fallbacks: Vec::new(),
             fallback_set: HashSet::new(),
             stall_points: HashMap::new(),
@@ -408,19 +425,11 @@ impl AncestorResolver {
         }
 
         let mut ordered = std::mem::take(&mut scan.resolves);
-        let queued: HashSet<Address> = ordered.iter().map(|action| action.game_address()).collect();
-        let dependencies = queued
-            .iter()
-            .filter_map(|game| {
-                let parent = self.parent_links.get(game)?;
-                queued.contains(parent).then_some((*game, *parent))
-            })
-            .collect();
         ordered.extend(
             self.admit_fallbacks(&scan.fallbacks).map(|target| scan.fallback_action(target)),
         );
         ordered.extend(others);
-        (ordered, dependencies)
+        (ordered, scan.dependencies)
     }
 
     /// Returns up to [`Self::MAX_FALLBACK_RESOLVES_PER_SCAN`] of `candidates`, starting at the
@@ -457,10 +466,11 @@ impl AncestorResolver {
         verifier_client: &dyn AggregateVerifierClient,
     ) -> ChainState {
         scan.read_denied = false;
-        let (chain, mut state) = self.walk_links(game_address, scan, verifier_client).await;
+        let (chain, stop, mut state) = self.walk_links(game_address, scan, verifier_client).await;
         let mut parent_unread = false;
         for (index, ancestor) in chain.iter().enumerate() {
             let child = chain.get(index + 1).copied().unwrap_or(game_address);
+            let parent = index.checked_sub(1).and_then(|older| chain.get(older).copied()).or(stop);
             let is_parent = index + 1 == chain.len();
             parent_unread = is_parent && state == ChainState::Waiting;
             let reserved = !is_parent && scan.reserve_read();
@@ -468,7 +478,10 @@ impl AncestorResolver {
                 ChainState::Stalled(target) if !is_parent && *ancestor != target => {
                     self.read_past_stall(*ancestor, target, scan, verifier_client).await
                 }
-                _ => self.advance_ancestor(*ancestor, child, state, scan, verifier_client).await,
+                _ => {
+                    self.advance_ancestor(*ancestor, parent, child, state, scan, verifier_client)
+                        .await
+                }
             };
             if reserved {
                 scan.release_read();
@@ -484,14 +497,15 @@ impl AncestorResolver {
             scan.visited.insert(parent, state);
         }
         if state == ChainState::Ready && scan.resolves.len() < Self::MAX_RESOLVES_PER_SCAN {
-            scan.resolves.push(BondAction::Resolve(game_address));
+            scan.queue_resolve(game_address, chain.last().copied().or(stop));
         }
         scan.visited.insert(game_address, state);
         state
     }
 
     /// Follows parent links from `game_address` toward the root and returns the ancestors passed,
-    /// oldest first, and the chain state of the game the walk stopped at: the root or a resolved
+    /// oldest first, the game the walk stopped at (the parent of the oldest one passed, or `None`
+    /// when a link read failed), and the chain state of that game: the root or a resolved
     /// game (ready), or a game handled earlier in this scan. A handled game that is neither ready
     /// nor deferred and whose resolution this scan has not read, such as one an earlier capped
     /// walk recorded without reading, costs a read of its resolution, and is ready when that
@@ -508,14 +522,17 @@ impl AncestorResolver {
         game_address: Address,
         scan: &mut AncestorScan,
         verifier_client: &dyn AggregateVerifierClient,
-    ) -> (Vec<Address>, ChainState) {
+    ) -> (Vec<Address>, Option<Address>, ChainState) {
         let mut chain = Vec::new();
         let mut game = game_address;
+        let mut stop;
         let state = loop {
             let cached = self.parent_links.contains_key(&game);
             let Some(parent) = self.parent_link(game, scan, verifier_client).await else {
+                stop = None;
                 break ChainState::Waiting;
             };
+            stop = Some(parent);
             // The first game after the anchor has the `AnchorStateRegistry` as its parent.
             if parent.is_zero()
                 || parent == self.anchor_state_registry
@@ -553,10 +570,11 @@ impl AncestorResolver {
             game = parent;
         };
         chain.reverse();
-        (chain, state)
+        (chain, stop, state)
     }
 
-    /// Returns the chain state after `ancestor`, whose child on the walked chain is `child`.
+    /// Returns the chain state after `ancestor`, whose parent is `parent` when known and whose
+    /// child on the walked chain is `child`.
     ///
     /// A resolved ancestor clears any stall. An unresolved game-over one is queued while the
     /// chain is ready, and so is an unresolved one that is not game-over when its parent resolved
@@ -566,6 +584,7 @@ impl AncestorResolver {
     pub async fn advance_ancestor(
         &mut self,
         ancestor: Address,
+        parent: Option<Address>,
         child: Address,
         state: ChainState,
         scan: &mut AncestorScan,
@@ -595,7 +614,7 @@ impl AncestorResolver {
         match verifier_client.game_over(ancestor).await {
             Ok(true) => {
                 if state == ChainState::Ready {
-                    scan.resolves.push(scan.resolve_action(ancestor));
+                    scan.queue_resolve(ancestor, parent);
                 }
                 state
             }
@@ -603,7 +622,7 @@ impl AncestorResolver {
                 if state == ChainState::Ready
                     && self.parent_lost(ancestor, scan, verifier_client).await
                 {
-                    scan.resolves.push(scan.resolve_action(ancestor));
+                    scan.queue_resolve(ancestor, parent);
                     return state;
                 }
                 debug!(game = %ancestor, "ancestor game not over, deferring descendant resolve");
