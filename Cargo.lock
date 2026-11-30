@@ -4898,6 +4898,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-mempool"
+version = "0.0.0"
+dependencies = [
+ "alloy-eips 2.5.0",
+ "alloy-primitives",
+ "base-mempool",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "base-metering"
 version = "0.0.0"
 dependencies = [
