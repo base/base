@@ -1218,8 +1218,10 @@ mod tests {
             proof: ZkProofRequest { l1_head: Some(B256::repeat_byte(9)), ..range_request() },
             ..aggregation_request()
         };
-        let other_range_proof =
+        let other_range_output =
             ClusterSessionId { proof_output_id: "output-2".to_owned(), ..range_session() };
+        let other_range_request =
+            ClusterSessionId { proof_id: "range-2".to_owned(), ..range_session() };
 
         assert_disjoint(
             &base,
@@ -1233,8 +1235,13 @@ mod tests {
         );
         assert_disjoint(
             &base,
-            &Binding::BASE.aggregation_ids(&aggregation_request(), &other_range_proof),
-            "range proof",
+            &Binding::BASE.aggregation_ids(&aggregation_request(), &other_range_output),
+            "range proof output",
+        );
+        assert_disjoint(
+            &base,
+            &Binding::BASE.aggregation_ids(&aggregation_request(), &other_range_request),
+            "range proof request",
         );
         assert_disjoint(
             &base,
