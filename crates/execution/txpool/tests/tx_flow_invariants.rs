@@ -12,9 +12,10 @@
 //!   iterator-side work budget (`MAX_ITER_NON_ELIGIBLE_BEFORE_FIRST_YIELD`) rather than a
 //!   dormancy-specific zero-work assumption.
 //! - The primary, fully implementation-agnostic end-to-end production gate lives in
-//!   `crates/execution/payload/tests/builder_tx_flow.rs`, which drives real
-//!   `BasePayloadBuilder::try_build` with the production `RestingHold` / `DormancyBuild` path so
-//!   pool-side, snapshot-side, and builder-only fixes are all evaluated identically.
+//!   `crates/execution/payload/tests/builder_tx_flow.rs`, which drives real `Builder::build`
+//!   (mirroring `BasePayloadBuilder::try_build`, plus a direct `try_build` smoke test) with the
+//!   production `RestingHold` / `DormancyBuild` path so pool-side, snapshot-side, and builder-only
+//!   fixes are all evaluated identically.
 //! - Bulk 4k fixtures use EIP-1559 transactions carrying distinct-address
 //!   [`ValidityPredicate::Balance`] predicates; [`native_eip8130_base_tx_and_standard_tx_flow_together`]
 //!   exercises native EIP-8130 (`TxBase`, type `0x7d`) transactions directly.

@@ -253,8 +253,8 @@ impl SteadyStateBench {
                 )
                 .with_validity_dormancy(dormancy);
 
-            // Build resting txs before warmup; they are admitted in per-block batches below the
-            // default 10ms `predicate_eval_hard_cutoff` so every tx actually rests/becomes dormant.
+            // Build resting txs before Block 1 warmup; all resting txs are admitted in a single
+            // batch and parked during Block 1 under the 60s `predicate_eval_hard_cutoff` below.
             let mut resting_txs = Vec::new();
             let mut r_idx = 0usize;
             for &(count, tip) in resting_spec {
@@ -294,8 +294,8 @@ impl SteadyStateBench {
             valid_validity_hashes: B256Set::default(),
         };
 
-        // Warm the resting set / pool dormancy index across realistic per-block arrival batches
-        // so all resting txs are evaluated and parked without hitting the 10ms eval cutoff.
+        // Warm the resting set / pool dormancy index in a single Block 1 pass under the 60s
+        // `predicate_eval_hard_cutoff` so every seeded resting tx is evaluated and parked.
         if !resting_txs.is_empty() {
             bench.runtime.block_on(async {
                 for res in pool.add_transactions(TransactionOrigin::External, resting_txs).await {
