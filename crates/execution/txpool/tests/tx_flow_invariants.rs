@@ -57,8 +57,8 @@ use base_execution_evm::BaseEvmConfig;
 use base_execution_txpool::{
     BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, BaseTransactionPool,
     BaseTransactionValidator, BestTransactionsHold, DormancyBuild, GuardLimits,
-    ParkableBestTransactions, ParkableTransactionPool, ValidityDormancyMode, ValidityOperator,
-    ValidityPoolLimits, ValidityPredicate,
+    HOLD_INTERRUPT_INTERVAL, ParkableBestTransactions, ParkableTransactionPool,
+    ValidityDormancyMode, ValidityOperator, ValidityPoolLimits, ValidityPredicate,
 };
 use base_test_utils::build_test_genesis_everest;
 use reth_primitives_traits::Recovered;
@@ -956,6 +956,17 @@ fn report_default_resting_probe(label: &str, report: &SelectionReport) {
         report.max_consecutive_no_progress,
         report.parked_total,
         report.interrupted,
+    );
+    // Always verify that selection either flowed both classes within budget or terminated via
+    // the consecutive-no-progress interrupt (never returning silently starved or looping past the
+    // hold-interrupt window), even on nonblocking probes.
+    assert!(
+        check.is_ok()
+            || (report.interrupted
+                && report.max_consecutive_no_progress
+                    < MAX_CONSECUTIVE_NO_PROGRESS_WORK + u64::from(HOLD_INTERRUPT_INTERVAL)),
+        "{label}: selection neither satisfied flow checks nor stopped cleanly at the no-progress \
+         interrupt: {report:?}",
     );
     if enforce_default_resting_probes()
         && let Err(err) = check

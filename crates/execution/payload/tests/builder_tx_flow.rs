@@ -682,6 +682,33 @@ impl FlowHarness {
         self.client.add_header(block_hash, header.clone());
         self.parent = Arc::new(SealedHeader::new(header, block_hash));
 
+        BlockResult::from_state(&state, tx_hashes, observational_elapsed)
+    }
+}
+
+#[derive(Debug)]
+struct BlockResult {
+    tx_hashes: Vec<TxHash>,
+    /// Observational wall-clock duration for diagnostics only (never used for pass/fail gating).
+    observational_elapsed: Duration,
+    snapshot_holds: u64,
+    iter_holds: u64,
+    max_consecutive_no_progress: u64,
+    next_calls: usize,
+    next_yields: usize,
+    park_calls: usize,
+    parked_hashes: B256Set,
+    trigger: Option<FinalizationTrigger>,
+    hold_interrupt_observed: bool,
+    signal_observed: bool,
+}
+
+impl BlockResult {
+    fn from_state(
+        state: &MilestoneState,
+        tx_hashes: Vec<TxHash>,
+        observational_elapsed: Duration,
+    ) -> Self {
         let next_calls = state.next_calls.load(Ordering::Relaxed);
         let next_yields = state.next_yields.load(Ordering::Relaxed);
         let park_calls = state.park_calls.load(Ordering::Relaxed);
@@ -714,7 +741,7 @@ impl FlowHarness {
             }
         };
 
-        BlockResult {
+        Self {
             tx_hashes,
             observational_elapsed,
             snapshot_holds: state.snapshot_holds.load(Ordering::Relaxed),
@@ -729,26 +756,7 @@ impl FlowHarness {
             signal_observed,
         }
     }
-}
 
-#[derive(Debug)]
-struct BlockResult {
-    tx_hashes: Vec<TxHash>,
-    /// Observational wall-clock duration for diagnostics only (never used for pass/fail gating).
-    observational_elapsed: Duration,
-    snapshot_holds: u64,
-    iter_holds: u64,
-    max_consecutive_no_progress: u64,
-    next_calls: usize,
-    next_yields: usize,
-    park_calls: usize,
-    parked_hashes: B256Set,
-    trigger: Option<FinalizationTrigger>,
-    hold_interrupt_observed: bool,
-    signal_observed: bool,
-}
-
-impl BlockResult {
     fn counts(&self, standard: &B256Set, valid_validity: &B256Set) -> (usize, usize) {
         let std_count = self.tx_hashes.iter().filter(|h| standard.contains(*h)).count();
         let val_count = self.tx_hashes.iter().filter(|h| valid_validity.contains(*h)).count();
@@ -1531,40 +1539,7 @@ async fn per_turn_hold_cap_design_passes_builder_progress_invariant() {
     };
     let tx_hashes: Vec<TxHash> =
         payload.block().body().transactions.iter().map(|tx| tx.tx_hash()).collect();
-    let next_calls = state.next_calls.load(Ordering::Relaxed);
-    let next_yields = state.next_yields.load(Ordering::Relaxed);
-    let park_calls = state.park_calls.load(Ordering::Relaxed);
-    let parked_hashes = state.parked_hashes.lock().unwrap().clone();
-    let hold_interrupt_observed = state.hold_interrupt_observed.load(Ordering::Relaxed);
-    let trigger = *state.trigger.lock().unwrap();
-    let signal_observed = match trigger {
-        Some(FinalizationTrigger::NextCallMilestone { call, sentinel_tx: Some(sentinel_hash) }) => {
-            next_calls == call
-                && !tx_hashes.contains(&sentinel_hash)
-                && !parked_hashes.contains(&sentinel_hash)
-        }
-        Some(FinalizationTrigger::NextCallMilestone { sentinel_tx: None, .. }) | None => false,
-        Some(FinalizationTrigger::ConsecutiveNoProgressBudget { next_call, .. }) => {
-            hold_interrupt_observed && next_calls == next_call
-        }
-        Some(FinalizationTrigger::SnapshotHoldMilestone { .. }) => {
-            hold_interrupt_observed || (next_calls <= 1 && tx_hashes.len() <= 1)
-        }
-    };
-    let block2 = BlockResult {
-        tx_hashes,
-        observational_elapsed,
-        snapshot_holds: state.snapshot_holds.load(Ordering::Relaxed),
-        iter_holds: state.iter_holds.load(Ordering::Relaxed),
-        max_consecutive_no_progress: state.max_consecutive_no_progress.load(Ordering::Relaxed),
-        next_calls,
-        next_yields,
-        park_calls,
-        parked_hashes,
-        trigger,
-        hold_interrupt_observed,
-        signal_observed,
-    };
+    let block2 = BlockResult::from_state(&state, tx_hashes, observational_elapsed);
     let (std_included, val_included) = block2.counts(&std_hashes, &val_hashes);
     assert!(
         block2.iter_holds > DEFAULT_LATE_START_MILESTONE.max_consecutive_no_progress,
