@@ -422,20 +422,30 @@ impl ClusterZkProver {
         request: &ZkProofRequest,
         default_sequence_window: u64,
     ) {
-        preimage.extend_from_slice(&request.start_block_number.to_be_bytes());
-        preimage.extend_from_slice(&request.number_of_blocks_to_prove.to_be_bytes());
-        preimage.extend_from_slice(&request.intermediate_block_interval.get().to_be_bytes());
-        preimage.extend_from_slice(
-            &request.sequence_window.unwrap_or(default_sequence_window).to_be_bytes(),
-        );
-        match request.schedule_l2_block_number {
+        // Destructured exhaustively so a new request field must be bound or ignored here.
+        let ZkProofRequest {
+            start_block_number,
+            number_of_blocks_to_prove,
+            sequence_window,
+            l1_head,
+            schedule_l2_block_number,
+            intermediate_block_interval,
+            zk_vm: _,
+            zk_backend: _,
+        } = request;
+        preimage.extend_from_slice(&start_block_number.to_be_bytes());
+        preimage.extend_from_slice(&number_of_blocks_to_prove.to_be_bytes());
+        preimage.extend_from_slice(&intermediate_block_interval.get().to_be_bytes());
+        preimage
+            .extend_from_slice(&sequence_window.unwrap_or(default_sequence_window).to_be_bytes());
+        match schedule_l2_block_number {
             Some(value) => {
                 preimage.push(1);
                 preimage.extend_from_slice(&value.to_be_bytes());
             }
             None => preimage.push(0),
         }
-        match request.l1_head {
+        match l1_head {
             Some(l1_head) => {
                 preimage.push(1);
                 preimage.extend_from_slice(l1_head.as_slice());
