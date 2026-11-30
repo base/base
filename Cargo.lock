@@ -4904,6 +4904,7 @@ dependencies = [
  "alloy-eips 2.5.0",
  "alloy-primitives",
  "base-mempool",
+ "proptest",
  "thiserror 2.0.21",
 ]
 
