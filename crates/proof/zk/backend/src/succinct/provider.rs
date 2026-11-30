@@ -47,6 +47,17 @@ impl L1HeadSource {
     }
 }
 
+/// Errors raised while hashing the rollup config bound into cluster proof ids.
+#[derive(Debug, Error)]
+pub enum RollupConfigHashError {
+    /// The witness fetcher has no rollup config.
+    #[error("rollup config is not loaded")]
+    Missing,
+    /// The rollup config could not be serialized.
+    #[error("failed to serialize rollup config")]
+    Serialize(#[from] serde_json::Error),
+}
+
 /// Errors raised while generating Succinct witness stdin.
 #[derive(Debug, Error)]
 pub enum WitnessError {
@@ -166,8 +177,12 @@ impl OpSuccinctWitnessProvider {
     ///
     /// The fetcher loads the config once at startup, so the hash is fixed for this provider. It
     /// covers the upgrade activation timestamps the program pins into `scheduleId`.
-    pub fn rollup_config_hash(&self) -> Result<B256, serde_json::Error> {
-        serde_json::to_vec(&self.host.fetcher.rollup_config).map(keccak256)
+    /// Fails when the fetcher has no rollup config, which would otherwise hash to a constant and
+    /// drop the config out of the cluster proof ids.
+    pub fn rollup_config_hash(&self) -> Result<B256, RollupConfigHashError> {
+        let config =
+            self.host.fetcher.rollup_config.as_ref().ok_or(RollupConfigHashError::Missing)?;
+        Ok(keccak256(serde_json::to_vec(config)?))
     }
 
     /// Generate a range witness, using a pinned L1 head or calculating it from the sequence window.
@@ -406,6 +421,11 @@ mod tests {
             l1_config_path: None,
         };
         OpSuccinctWitnessProvider::new(Arc::new(fetcher), 50, url.to_string(), url.to_string())
+    }
+
+    #[test]
+    fn rollup_config_hash_fails_without_a_rollup_config() {
+        assert!(matches!(provider().rollup_config_hash(), Err(RollupConfigHashError::Missing)));
     }
 
     #[tokio::test]
