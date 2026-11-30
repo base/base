@@ -2,9 +2,10 @@
 
 use std::{borrow::Cow, sync::OnceLock};
 
-use alloy_primitives::U256;
+use alloy_primitives::{B256, U256, keccak256};
+use alloy_sol_types::SolStruct;
 
-use crate::{PredicateContext, ValidityOperator, ValidityPredicate};
+use crate::{PredicateContext, ValidityAuthorization, ValidityOperator, ValidityPredicate};
 
 /// Inclusive timing bounds compiled once from a conjunction of predicates.
 ///
@@ -126,6 +127,7 @@ impl ValidityBounds {
 /// ordering uses it, even when redundant bounds collapse.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ValidityConditions {
+    predicate_hash: Option<B256>,
     block: ValidityBounds,
     /// Block and flashblock predicates as submitted, in wire order.
     ///
@@ -162,7 +164,17 @@ impl ValidityConditions {
                 ValidityPredicate::FlashblockIndex { .. } => timing_count += 1,
             }
         }
-        let mut conditions = Self::default();
+        // Hash the submitted multiset, not the reduced bounds: conjunction order is irrelevant,
+        // but a changed field or an extra predicate identifies a different submission.
+        let predicate_hash = (!predicates.is_empty()).then(|| {
+            let mut hashes: Vec<_> = predicates
+                .iter()
+                .map(|p| ValidityAuthorization::predicate_data(p).eip712_hash_struct().0)
+                .collect();
+            hashes.sort_unstable();
+            keccak256(hashes.as_flattened())
+        });
+        let mut conditions = Self { predicate_hash, ..Self::default() };
         conditions.timing.reserve_exact(timing_count);
         conditions.balance.reserve_exact(balance_count);
         conditions.nonce.reserve_exact(nonce_count);
@@ -202,6 +214,11 @@ impl ValidityConditions {
     /// by struct hash before hashing.
     pub fn submitted(&self) -> impl Iterator<Item = &ValidityPredicate> {
         self.timing.iter().chain(self.state_predicates())
+    }
+
+    /// Order-independent digest of the submitted predicates, or `None` for ordinary transactions.
+    pub const fn predicate_hash(&self) -> Option<B256> {
+        self.predicate_hash
     }
 
     /// Block-number bounds.
@@ -280,6 +297,20 @@ mod tests {
         },
         ValidityPredicate,
     };
+
+    #[test]
+    fn predicate_hash_is_independent_of_order_but_retains_redundant_bounds() {
+        let bound = |n| ValidityPredicate::BlockNumber {
+            op: ValidityOperator::LessThanOrEqual,
+            value: U256::from(n),
+        };
+        let digest = |bounds| ValidityConditions::new(bounds).predicate_hash();
+        let original = digest(vec![bound(1), bound(2)]).unwrap();
+        assert_eq!(digest(vec![bound(2), bound(1)]), Some(original));
+        assert_ne!(digest(vec![bound(1), bound(3)]), Some(original));
+        assert_ne!(digest(vec![bound(1), bound(2), bound(2)]), Some(original));
+        assert_eq!(digest(vec![]), None);
+    }
 
     #[test]
     fn compiled_comparisons_cover_operators_and_full_width_boundaries() {

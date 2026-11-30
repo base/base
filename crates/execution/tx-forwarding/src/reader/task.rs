@@ -22,7 +22,7 @@ use url::Url;
 use super::{
     LaneMix, LaneScheduler, config::ReaderConfig, metrics::Metrics, validator::RecentlySent,
 };
-use crate::forwarder::InsertValidatedTransaction;
+use crate::forwarder::{ForwardingKey, InsertValidatedTransaction};
 
 /// Pool transactions from one snapshot, ranked by the builder's tip ordering and sequenced by
 /// nonce lane.
@@ -101,8 +101,7 @@ impl<P: TransactionPool> ReaderPool for P {
 /// Each pass waits until at least half of the destination queue is free, refreshes its lanes, and
 /// fills the free slots from two lanes: a configured percentage of picks goes to the oldest pending
 /// transaction and the rest to the highest tip-per-gas bid (see [`LaneMix`] and [`LaneScheduler`]).
-/// Transactions recently accepted by this destination's queue are skipped, unless the pool has
-/// since admitted them again (see [`RecentlySent`]).
+/// Transactions recently accepted by this destination's queue are skipped.
 ///
 /// The lanes come from a full `best_transactions()` read about every [`Self::FULL_READ_INTERVAL`].
 /// In between, the reader looks up the transactions the pool announces as pending and adds them to
@@ -135,8 +134,8 @@ pub(crate) struct DestinationReader<P: ReaderPool, E = NoExtensions> {
     pool: P,
     config: ReaderConfig,
     recently_sent: RecentlySent,
-    /// Hashes whose forward to this destination failed, reported by its forwarder.
-    failures: Option<mpsc::Receiver<TxHash>>,
+    /// Submission keys whose forward to this destination failed, reported by its forwarder.
+    failures: Option<mpsc::Receiver<ForwardingKey>>,
     /// Highest nonce of each sequence added to the current lanes since the last full read.
     queued: HashMap<BestTransactionLane, u64>,
     /// See [`Self::FULL_READ_INTERVAL`]; a field so tests can pin it.
@@ -209,7 +208,7 @@ where
 
     /// Puts transactions whose forward failed, as reported on `failures`, back on the standard
     /// resend schedule. A validity transaction is otherwise never resent on a timer.
-    pub(crate) fn with_failure_reports(mut self, failures: mpsc::Receiver<TxHash>) -> Self {
+    pub(crate) fn with_failure_reports(mut self, failures: mpsc::Receiver<ForwardingKey>) -> Self {
         self.failures = Some(failures);
         self
     }
@@ -219,7 +218,7 @@ where
         let Some(failures) = self.failures.as_mut() else { return };
         loop {
             match failures.try_recv() {
-                Ok(hash) => self.recently_sent.mark_failed(&hash),
+                Ok(key) => self.recently_sent.mark_failed(&key),
                 Err(mpsc::error::TryRecvError::Empty) => return,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     self.failures = None;
@@ -322,7 +321,8 @@ where
             }
 
             txs_read += 1;
-            if self.recently_sent.was_recently_sent(tx.hash(), tx.timestamp) {
+            let key = ForwardingKey::from_pooled(&tx.transaction);
+            if self.recently_sent.was_recently_sent(&key) {
                 txs_ignored += 1;
                 continue;
             }
@@ -332,11 +332,10 @@ where
             // it ages from when it became due rather than from its old pool timestamp, so it goes
             // after transactions that were already waiting then, and ahead of later arrivals. The
             // resends a full read finds all at once therefore cannot jump the existing backlog.
-            let (arrived, priority) =
-                self.recently_sent.resend_due(tx.hash(), tx.timestamp).map_or_else(
-                    || (tx.timestamp, ordering.priority(&tx.transaction, base_fee)),
-                    |due| (due, Priority::None),
-                );
+            let (arrived, priority) = self.recently_sent.resend_due(&key).map_or_else(
+                || (tx.timestamp, ordering.priority(&tx.transaction, base_fee)),
+                |due| (due, Priority::None),
+            );
             if let Some(sequence) = sequence {
                 self.queued.insert(sequence, tx.nonce());
             }
@@ -373,7 +372,8 @@ where
         txs.sort_unstable_by_key(|tx| (tx.sender(), tx.nonce(), *tx.hash()));
         txs.dedup_by_key(|tx| *tx.hash());
         for tx in txs {
-            if self.recently_sent.was_recently_sent(tx.hash(), tx.timestamp) {
+            let key = ForwardingKey::from_pooled(&tx.transaction);
+            if self.recently_sent.was_recently_sent(&key) {
                 continue;
             }
             let sequence = BestTransactionLane::for_transaction(&tx);
@@ -415,9 +415,11 @@ where
         if sequence.nonce_key != U256::ZERO {
             return false;
         }
-        self.pool
-            .get_transaction_by_sender_and_nonce(sequence.sender, previous)
-            .is_none_or(|previous| self.recently_sent.was_sent(previous.hash(), previous.timestamp))
+        self.pool.get_transaction_by_sender_and_nonce(sequence.sender, previous).is_none_or(
+            |previous| {
+                self.recently_sent.was_sent(&ForwardingKey::from_pooled(&previous.transaction))
+            },
+        )
     }
 
     /// Moves transactions from `lanes` into the destination queue until it is full or `lanes` is
@@ -428,18 +430,21 @@ where
         let (mut standard_resent, mut validity_resent) = (0u64, 0u64);
         while self.sender.capacity() > 0 {
             let Some(tx) = lanes.pop(self.lane_mix.next_lane()) else { break };
-            let hash = *tx.hash();
+            let key = ForwardingKey::from_pooled(&tx.transaction);
             // An announcement can repeat a transaction a full read already put in the lanes.
-            if self.recently_sent.was_recently_sent(&hash, tx.timestamp) {
+            if self.recently_sent.was_recently_sent(&key) {
                 continue;
             }
             match self.try_enqueue(&tx) {
                 Ok(()) => {
-                    let is_validity = Self::is_validity(&tx);
-                    if self.recently_sent.was_sent(&hash, tx.timestamp) {
-                        if is_validity { validity_resent += 1 } else { standard_resent += 1 }
+                    if self.recently_sent.was_sent(&key) {
+                        if key.predicate_hash.is_some() {
+                            validity_resent += 1
+                        } else {
+                            standard_resent += 1
+                        }
                     }
-                    self.recently_sent.mark_sent(hash, tx.timestamp, is_validity);
+                    self.recently_sent.mark_sent(key);
                     txs_sent += 1;
                 }
                 // Only this reader produces into the queue, so capacity cannot shrink between the
@@ -529,12 +534,6 @@ where
         }
     }
 
-    /// Returns whether `transaction` carries validity predicates, which hold it for
-    /// [`ReaderConfig::validity_hold`] instead of resending it after the standard window.
-    fn is_validity(transaction: &ValidPoolTransaction<P::Transaction>) -> bool {
-        !transaction.transaction.validity_conditions().is_empty()
-    }
-
     /// Attempts to queue the transaction without waiting on a stale pool snapshot.
     fn try_enqueue(
         &self,
@@ -559,7 +558,7 @@ where
                 metering: transaction.transaction.metering().cloned(),
                 extensions: E::extract(transaction),
             },
-            tx_hash: *transaction.transaction.hash(),
+            key: ForwardingKey::from_pooled(&transaction.transaction),
         }
     }
 }
@@ -688,7 +687,7 @@ mod tests {
 
         let converted = TestReader::to_wire(&transaction);
 
-        assert_eq!(converted.tx_hash, *transaction.hash());
+        assert_eq!(converted.key.tx_hash, *transaction.hash());
         assert_eq!(converted.transaction.sender, *transaction.sender_ref());
         assert!(converted.transaction.metering.is_none());
         assert!(!converted.transaction.raw.is_empty(), "the envelope must be encoded");
@@ -702,7 +701,7 @@ mod tests {
         let reader = reader(sender, CancellationToken::new());
 
         assert!(matches!(reader.try_enqueue(&expected), Err(mpsc::error::TrySendError::Full(()))));
-        assert_eq!(receiver.try_recv().unwrap().tx_hash, wire(0).tx_hash);
+        assert_eq!(receiver.try_recv().unwrap().key.tx_hash, wire(0).key.tx_hash);
         assert!(receiver.try_recv().is_err());
     }
 
@@ -813,7 +812,7 @@ mod tests {
         }
         let mut delivered = Vec::new();
         while let Ok(forwarded) = queue.try_recv() {
-            delivered.push(forwarded.tx_hash);
+            delivered.push(forwarded.key.tx_hash);
         }
         delivered.sort();
         let mut expected: Vec<_> = txs.iter().map(|tx| *tx.hash()).collect();
@@ -844,7 +843,8 @@ mod tests {
         let mut delivered = Vec::new();
         time::timeout(Duration::from_secs(5), async {
             while delivered.len() < BACKLOG {
-                delivered.push(queue.recv().await.expect("the reader keeps forwarding").tx_hash);
+                delivered
+                    .push(queue.recv().await.expect("the reader keeps forwarding").key.tx_hash);
                 time::sleep(Duration::from_millis(1)).await;
             }
         })
@@ -894,7 +894,7 @@ mod tests {
         cancel.cancel();
         time::timeout(Duration::from_secs(5), run).await.expect("reader exits").unwrap();
 
-        assert_eq!(forwarded.tx_hash, *tx.hash());
+        assert_eq!(forwarded.key.tx_hash, *tx.hash());
         assert!(reads.try_recv().is_err(), "no second full read was needed");
     }
 
@@ -919,7 +919,7 @@ mod tests {
         reader.push_announced(&mut lanes, &mut vec![*next.hash()]);
         assert!(lanes.is_empty(), "held back while the predecessor is unsent");
 
-        reader.recently_sent.mark_sent(*previous.hash(), previous.timestamp, false);
+        reader.recently_sent.mark_sent(ForwardingKey::from_pooled(&previous.transaction));
         reader.push_announced(&mut lanes, &mut vec![*next.hash()]);
         assert_eq!(lanes.pop(Lane::Priority).map(|tx| *tx.hash()), Some(*next.hash()));
     }
@@ -990,7 +990,7 @@ mod tests {
         cancel.cancel();
         time::timeout(Duration::from_secs(5), run).await.expect("reader exits").unwrap();
 
-        assert_eq!(forwarded.tx_hash, *tx.hash());
+        assert_eq!(forwarded.key.tx_hash, *tx.hash());
     }
 
     /// The resends a full read finds rank below fresh transactions, so a burst of them cannot
@@ -1016,7 +1016,7 @@ mod tests {
             CancellationToken::new(),
             "http://builder.test".parse().unwrap(),
         );
-        reader.recently_sent.mark_sent(*resend.hash(), resend.timestamp, false);
+        reader.recently_sent.mark_sent(ForwardingKey::from_pooled(&resend.transaction));
 
         let mut lanes = reader.take_snapshot().unwrap();
 
@@ -1039,6 +1039,29 @@ mod tests {
             origin: tx.origin,
             authority_ids: None,
         })
+    }
+
+    #[test]
+    fn readmission_with_identical_predicates_stays_held() {
+        let original = with_validity(&from_sender(0xaa, 0, 1));
+        let mut readmitted = with_validity(&from_sender(0xaa, 0, 1));
+        Arc::get_mut(&mut readmitted).unwrap().timestamp =
+            original.timestamp + Duration::from_secs(1);
+        let hash = *original.hash();
+        let mut pool = MockReaderPool::new();
+        pool.expect_block_info().returning(BlockInfo::default);
+        pool.expect_best_transactions()
+            .once()
+            .return_once(move || Box::new(std::iter::once(original)));
+        pool.expect_get().with(mockall::predicate::eq(hash)).return_once(move |_| Some(readmitted));
+        let (sender, mut queue) = mpsc::channel(4);
+        let mut reader = paced_reader(pool, sender, CancellationToken::new());
+        let mut lanes = reader.take_snapshot().unwrap();
+        reader.fill_queue(&mut lanes);
+        assert_eq!(queue.try_recv().unwrap().key.tx_hash, hash);
+        reader.push_announced(&mut lanes, &mut vec![hash]);
+        reader.fill_queue(&mut lanes);
+        assert!(matches!(queue.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     }
 
     /// A validity transaction is not resent on a timer, while a standard transaction sent with it
@@ -1076,59 +1099,19 @@ mod tests {
 
         let mut lanes = reader.take_snapshot().unwrap();
         assert_eq!(reader.fill_queue(&mut lanes), Some(1));
-        assert_eq!(queue.try_recv().unwrap().tx_hash, *standard.hash());
+        assert_eq!(queue.try_recv().unwrap().key.tx_hash, *standard.hash());
         assert!(queue.try_recv().is_err(), "the validity transaction is held");
 
-        report.try_send(*validity.hash()).unwrap();
+        report.try_send(ForwardingKey::from_pooled(&validity.transaction)).unwrap();
         reader.drain_failures();
         let mut lanes = reader.take_snapshot().unwrap();
         assert_eq!(reader.fill_queue(&mut lanes), Some(2));
-        let mut resent = vec![queue.try_recv().unwrap().tx_hash, queue.try_recv().unwrap().tx_hash];
+        let mut resent =
+            vec![queue.try_recv().unwrap().key.tx_hash, queue.try_recv().unwrap().key.tx_hash];
         resent.sort();
         let mut expected = vec![*standard.hash(), *validity.hash()];
         expected.sort();
         assert_eq!(resent, expected, "the failed validity transaction is resent");
-    }
-
-    /// A held validity transaction that expired and was resubmitted with the same signed bytes,
-    /// and so the same hash, is forwarded again: the destination dropped the first copy at its
-    /// block expiry. The copy that was already sent stays held.
-    #[test]
-    fn a_resubmitted_validity_transaction_is_forwarded_again() {
-        let first = with_validity(&from_sender(0xbb, 0, 2));
-        let resubmitted = Arc::new(ValidPoolTransaction {
-            transaction_id: first.transaction_id,
-            transaction: first.transaction.clone(),
-            propagate: first.propagate,
-            timestamp: first.timestamp + Duration::from_secs(1),
-            origin: first.origin,
-            authority_ids: None,
-        });
-        assert_eq!(first.hash(), resubmitted.hash());
-        let mut pool = MockReaderPool::new();
-        pool.expect_block_info().returning(BlockInfo::default);
-        let mut reads = vec![
-            Arc::clone(&resubmitted),
-            Arc::clone(&resubmitted),
-            Arc::clone(&first),
-            Arc::clone(&first),
-        ];
-        pool.expect_best_transactions().returning(move || Box::new(reads.pop().into_iter()));
-        let (sender, mut queue) = mpsc::channel(4);
-        let mut reader = paced_reader(pool, sender, CancellationToken::new());
-
-        for (read, expected) in [("first send", 1), ("first copy again", 0)] {
-            let mut lanes = reader.take_snapshot().unwrap();
-            assert_eq!(reader.fill_queue(&mut lanes), Some(expected), "{read}");
-        }
-        let mut lanes = reader.take_snapshot().unwrap();
-        assert_eq!(reader.fill_queue(&mut lanes), Some(1), "the resubmission is forwarded");
-        let mut lanes = reader.take_snapshot().unwrap();
-        assert_eq!(reader.fill_queue(&mut lanes), Some(0), "the resubmission is then held");
-
-        let forwarded: Vec<_> = std::iter::from_fn(|| queue.try_recv().ok()).collect();
-        assert_eq!(forwarded.len(), 2);
-        assert!(forwarded.iter().all(|tx| tx.tx_hash == *first.hash()));
     }
 
     /// Cancelling while the reader waits out the gap after an expensive snapshot must end the

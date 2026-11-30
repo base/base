@@ -285,6 +285,59 @@ async fn forwards_validity_to_every_builder(
     Ok(())
 }
 
+/// The signed bytes stay identical across expiry; only the off-chain block bound changes.
+#[tokio::test]
+async fn forwards_readmitted_transaction_with_new_expiry() -> Result<()> {
+    let (sent, mut received) = mpsc::unbounded_channel();
+    let builder = MockBuilder::spawn(sent, None, None, None).await?;
+    let harness = TestHarness::builder()
+        .with_ext::<SendRawTransactionValidityExtension>(Default::default())
+        .with_ext::<TxForwardingExtension>(TxForwardingConfig::new(vec![builder.url.clone()]))
+        .with_chain_spec(Arc::new(BaseChainSpec::from_genesis(build_test_genesis())))
+        .build()
+        .await?;
+    let raw = signed_eip1559_transaction();
+    let client = harness.rpc_client()?;
+    for bound in [1, 2] {
+        let expected = vec![ValidityPredicate::BlockNumber {
+            op: ValidityOperator::LessThanOrEqual,
+            value: U256::from(bound),
+        }];
+        let hash: TxHash = client
+            .request(
+                "base_sendRawTransactionValidity",
+                (
+                    &raw,
+                    SendRawTransactionValidityOptions {
+                        validity: expected.clone(),
+                        validity_signature: None,
+                    },
+                ),
+            )
+            .await?;
+        assert_eq!(hash, keccak256(&raw));
+        let forwarded = timeout(WAIT_TIMEOUT, received.recv())
+            .await
+            .wrap_err("builder missed validity submission")?
+            .expect("builder is running");
+        assert_eq!(forwarded.raw, raw);
+        assert_eq!(forwarded.extensions.validity, expected);
+        if bound == 1 {
+            harness.build_block_from_transactions(Vec::new()).await?;
+            timeout(WAIT_TIMEOUT, async {
+                while harness.provider().get_transaction_by_hash(hash).await?.is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                eyre::Ok(())
+            })
+            .await
+            .wrap_err("original validity submission did not expire")??;
+        }
+    }
+    drop(harness);
+    builder.shutdown().await
+}
+
 /// Sends a backlog of cheap transfers and then one high bid to a destination that is stalled, and
 /// returns the order the destination received them in once it recovers, as hashes.
 ///

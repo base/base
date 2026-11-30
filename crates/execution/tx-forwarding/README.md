@@ -11,6 +11,8 @@ This crate provides:
 - **Per-destination delivery**: Each builder has an independent bounded queue and deduplication cache
 - **Resend logic**: Automatically resends transactions that haven't been included after a configurable window; validity transactions are resent only after a failed forward, because they are expected to wait in the pool until their predicates hold and the builder keeps them until their block expiry
 
+Within the validity hold, each destination deduplicates by signed transaction hash and a digest of the submitted predicates. Reordering the same predicates does not trigger another forward. If the pool readmits the same signed bytes with a different predicate (including a new expiry), the reader forwards them as a fresh submission.
+
 ## Forwarding order
 
 Each reader fills its builder's queue from two lanes. A configured percentage of picks

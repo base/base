@@ -304,7 +304,7 @@ mod tests {
                 metering: None,
                 extensions: Default::default(),
             },
-            tx_hash: B256::repeat_byte(byte),
+            key: crate::ForwardingKey { tx_hash: B256::repeat_byte(byte), predicate_hash: None },
         }
     }
 
