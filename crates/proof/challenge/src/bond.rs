@@ -23,21 +23,20 @@ use crate::{
 #[derive(Debug, Clone, Copy)]
 pub enum BondAction {
     /// Resolve the game.
-    Resolve(Address),
-    /// Resolve a game the challenger does not claim, sent only so an owned descendant can
-    /// resolve. Its bond is never unlocked or claimed, and its resolution is not a finality
-    /// sample.
-    ResolveAncestor(Address),
-    /// A speculative resolve of the game directly below a stalled ancestor. `resolve()` is
-    /// simulated first and the transaction is sent only when the simulation succeeds, which it
-    /// does when that ancestor is blacklisted or retired. A simulation that reverts with
-    /// `ParentGameNotResolved()` is expected and is not an error. Its bond is never unlocked or
-    /// claimed, and its resolution is a finality sample only when the challenger owns the game.
-    FallbackResolve {
-        /// The game directly below the stalled ancestor.
+    ///
+    /// A game the challenger does not claim is resolved only so an owned descendant can resolve;
+    /// its bond is never unlocked or claimed. Only an owned game's resolution is a finality
+    /// sample. A speculative resolve is sent for the game directly below a stalled ancestor:
+    /// `resolve()` is simulated first and the transaction is sent only when the simulation
+    /// succeeds, which it does when that ancestor is blacklisted or retired. A simulation that
+    /// reverts with `ParentGameNotResolved()` is expected and is not an error.
+    Resolve {
+        /// The game to resolve.
         game_address: Address,
         /// Whether the challenger claims the game's bond.
         owned: bool,
+        /// Whether `resolve()` is simulated before the transaction is sent.
+        speculative: bool,
     },
     /// Unlock the game's bond.
     Unlock(Address),
@@ -73,9 +72,7 @@ impl BondAction {
     /// Returns the game the action applies to.
     pub const fn game_address(self) -> Address {
         match self {
-            Self::Resolve(game_address)
-            | Self::ResolveAncestor(game_address)
-            | Self::FallbackResolve { game_address, .. }
+            Self::Resolve { game_address, .. }
             | Self::Unlock(game_address)
             | Self::WithdrawIfReady { game_address, .. } => game_address,
         }
@@ -302,7 +299,14 @@ impl<C: Clock> BondManager<C> {
                 }
             };
 
-            return (game_over.then_some(BondAction::Resolve(game_address)), Some(game_address));
+            return (
+                game_over.then_some(BondAction::Resolve {
+                    game_address,
+                    owned: true,
+                    speculative: false,
+                }),
+                Some(game_address),
+            );
         }
 
         let bond_recipient = match verifier_client.bond_recipient(game_address).await {
@@ -379,24 +383,10 @@ impl<C: Clock> BondManager<C> {
     ) -> (bool, Option<(Address, u64)>) {
         let game_address = action.game_address();
         let result = match action {
-            BondAction::Resolve(game_address) => self
-                .try_resolve(game_address, submitter)
-                .await
-                .map(Some)
-                .map_err(|e| eyre::eyre!(e)),
-            BondAction::ResolveAncestor(game_address) => self
-                .try_resolve(game_address, submitter)
-                .await
-                .map(|_| None)
-                .map_err(|e| eyre::eyre!(e)),
-            BondAction::FallbackResolve { game_address, owned } => {
-                match verifier_client.simulate_resolve(game_address).await {
-                    Ok(()) => self
-                        .try_resolve(game_address, submitter)
-                        .await
-                        .map(|confirmed_at| owned.then_some(confirmed_at))
-                        .map_err(|e| eyre::eyre!(e)),
-                    Err(e) if e.is_revert_with(parent_game_not_resolved_selector()) => {
+            BondAction::Resolve { game_address, owned, speculative } => 'resolve: {
+                if speculative && let Err(e) = verifier_client.simulate_resolve(game_address).await
+                {
+                    if e.is_revert_with(parent_game_not_resolved_selector()) {
                         debug!(game = %game_address, "fallback resolve not accepted");
                         ChallengerMetrics::resolve_tx_outcome_total(
                             ChallengerMetrics::STATUS_FALLBACK_REJECTED,
@@ -404,14 +394,14 @@ impl<C: Clock> BondManager<C> {
                         .increment(1);
                         return (false, None);
                     }
-                    Err(e) => {
-                        ChallengerMetrics::resolve_tx_outcome_total(
-                            ChallengerMetrics::STATUS_ERROR,
-                        )
+                    ChallengerMetrics::resolve_tx_outcome_total(ChallengerMetrics::STATUS_ERROR)
                         .increment(1);
-                        Err(eyre::eyre!(e))
-                    }
+                    break 'resolve Err(eyre::eyre!(e));
                 }
+                self.try_resolve(game_address, submitter)
+                    .await
+                    .map(|confirmed_at| owned.then_some(confirmed_at))
+                    .map_err(|e| eyre::eyre!(e))
             }
             BondAction::Unlock(game_address) => {
                 Self::send_claim_credit(game_address, "unlock", submitter)
@@ -432,7 +422,7 @@ impl<C: Clock> BondManager<C> {
             Ok(_) => (true, None),
             Err(e) => {
                 warn!(game = %game_address, error = %e, "failed to advance bond claim");
-                if matches!(action, BondAction::Resolve(_) | BondAction::ResolveAncestor(_)) {
+                if matches!(action, BondAction::Resolve { speculative: false, .. }) {
                     self.ancestors.forget_resolved_ancestors(game_address);
                 }
                 (false, None)

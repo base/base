@@ -149,15 +149,14 @@ impl AncestorScan {
         self.walk_reads_left += 1;
     }
 
-    /// Returns the resolve action for `game`: [`BondAction::Resolve`] for an owned game and
-    /// [`BondAction::ResolveAncestor`] for any other.
+    /// Returns the [`BondAction::Resolve`] for `game`, owned when the scan lists `game` as owned.
     ///
     /// A fallback target is sent as [`Self::fallback_action`] instead.
     pub fn resolve_action(&self, game: Address) -> BondAction {
-        if self.owned.contains(&game) {
-            BondAction::Resolve(game)
-        } else {
-            BondAction::ResolveAncestor(game)
+        BondAction::Resolve {
+            game_address: game,
+            owned: self.owned.contains(&game),
+            speculative: false,
         }
     }
 
@@ -172,10 +171,14 @@ impl AncestorScan {
         self.resolves.push(self.resolve_action(game));
     }
 
-    /// Returns the [`BondAction::FallbackResolve`] for `game`, the game directly below a stalled
-    /// ancestor.
+    /// Returns the speculative [`BondAction::Resolve`] for `game`, the game directly below a
+    /// stalled ancestor.
     pub fn fallback_action(&self, game: Address) -> BondAction {
-        BondAction::FallbackResolve { game_address: game, owned: self.owned.contains(&game) }
+        BondAction::Resolve {
+            game_address: game,
+            owned: self.owned.contains(&game),
+            speculative: true,
+        }
     }
 }
 
@@ -311,13 +314,13 @@ impl AncestorResolver {
     ///
     /// `resolve()` reverts while the parent game is unresolved, unless the parent is blacklisted
     /// or retired, so an unresolved parent with another bond recipient would otherwise keep every
-    /// descendant unresolved. Ancestors that are not owned are queued as
-    /// [`BondAction::ResolveAncestor`]: they are only resolved here, and their bonds are never
-    /// unlocked or claimed.
+    /// descendant unresolved. Ancestors that are not owned are queued as a [`BondAction::Resolve`]
+    /// that is not owned: they are only resolved here, and their bonds are never unlocked or
+    /// claimed.
     ///
     /// `owned` holds the unresolved games discovery found the challenger owns, game-over or not,
-    /// so an owned ancestor queued by a walk is resolved as [`BondAction::Resolve`] and records a
-    /// finality sample. The games of `actions`' resolves are owned whether or not `owned` lists
+    /// so an owned ancestor queued by a walk is resolved as an owned [`BondAction::Resolve`] and
+    /// records a finality sample. The games of `actions`' resolves are owned whether or not `owned` lists
     /// them.
     ///
     /// `now` is the scan's monotonic time; cached resolutions older than
@@ -343,7 +346,7 @@ impl AncestorResolver {
     /// capped at [`Self::MAX_READS_PER_WALK`]; the next scan resumes where it stopped, so every
     /// ancestor past the stall is checked across scans. The game directly below the stall and
     /// the owned game's direct parent are read outside the window. A chain that stays stalled
-    /// gets one fallback resolve ([`BondAction::FallbackResolve`]) for the game directly below its
+    /// gets one fallback resolve (a speculative [`BondAction::Resolve`]) for the game directly below its
     /// stalled ancestor, which succeeds when that ancestor is blacklisted or retired. Its
     /// `resolve()` is simulated before sending; a simulation that reverts with
     /// `ParentGameNotResolved()` sends nothing, is counted in
@@ -373,8 +376,9 @@ impl AncestorResolver {
         now: Duration,
         verifier_client: &dyn AggregateVerifierClient,
     ) -> (Vec<BondAction>, HashMap<Address, Address>) {
-        let (resolves, others): (Vec<_>, Vec<_>) =
-            actions.into_iter().partition(|action| matches!(action, BondAction::Resolve(_)));
+        let (resolves, others): (Vec<_>, Vec<_>) = actions.into_iter().partition(|action| {
+            matches!(action, BondAction::Resolve { owned: true, speculative: false, .. })
+        });
         owned.extend(resolves.iter().map(|action| action.game_address()));
         let mut scan = AncestorScan {
             now,
