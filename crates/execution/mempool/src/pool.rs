@@ -11,7 +11,7 @@ use alloy_primitives::{
 use crate::{
     AccountIdx, AccountState, Alert, Arena, Budget, CondRef, Config, Effects, EntryId, Env, Facts,
     Fees, Key, LaneIdx, LaneKey, Newcomer, Order, Place, Predicate, Prices, Reads, Removal,
-    Removed, Slot, Status, Terms, Wait, Waits, Watches,
+    Removed, Slot, Standing, Status, Terms, Wait, Waits, Watches,
 };
 
 /// How a condition affects its transaction.
@@ -161,6 +161,19 @@ pub struct TxInfo<'a, T> {
     pub waits: Waits,
 }
 
+/// A pooled transaction with its place in the order, as the builder reads it.
+#[derive(Debug)]
+pub struct Ranked<'a, T> {
+    /// Its hash.
+    pub hash: TxHash,
+    /// The transaction.
+    pub tx: &'a Arc<T>,
+    /// Where it stands in the order, as a Ready transaction.
+    pub standing: Standing,
+    /// Its conditions.
+    pub conds: &'a [LiveCond],
+}
+
 /// The pool: every transaction either Ready for the next block or Parked with its reasons.
 ///
 /// Only [`Pool::admit`], [`Pool::extend`], [`Pool::rewind`], [`Pool::set_env`] and
@@ -251,11 +264,48 @@ impl<T> Pool<T> {
     }
 
     /// Ready transactions, best first. Every lane appears in nonce order.
-    pub fn ready(&self) -> impl Iterator<Item = (TxHash, &Arc<T>)> + '_ {
-        self.order.best().map(|id| {
+    pub fn ready(&self) -> impl Iterator<Item = Ranked<'_, T>> + '_ {
+        self.order.best().map(|id| self.ranked(id))
+    }
+
+    /// The Parked transactions a block being built on the head can make Ready by writing
+    /// state, in no particular order: each is the first Parked transaction of its lane, and
+    /// waits only on user conditions on state keys. Their standing is the one they take once
+    /// Ready. Walks the Parked validity budget, the only one with user conditions.
+    pub fn wakeable(&self) -> impl Iterator<Item = Ranked<'_, T>> + '_ {
+        self.order.worst(Budget::Validity, Status::Parked).filter_map(|id| {
             let entry = &self.entries[id];
-            (entry.hash, &entry.tx)
+            let lane = &self.lanes[entry.lane];
+            let first_parked = lane.txs.get(usize::from(lane.ready)) == Some(&id)
+                && lane.in_order(usize::from(lane.ready), entry.nonce);
+            let only_state_conditions = entry.waits() == Waits::from(Wait::Condition)
+                && entry.conds.iter().all(|live| {
+                    live.holds || (live.kind == CondKind::User && live.pred.key.is_state())
+                });
+            (first_parked && only_state_conditions).then(|| {
+                let mut ranked = self.ranked(id);
+                ranked.standing.ready = true;
+                ranked
+            })
         })
+    }
+
+    /// Every pooled transaction, in arrival order, for checking them all again.
+    pub fn txs_by_arrival(&self) -> Vec<Arc<T>> {
+        let mut txs: Vec<(u64, &Arc<T>)> =
+            self.entries.iter().map(|(_, entry)| (entry.seq, &entry.tx)).collect();
+        txs.sort_unstable_by_key(|(seq, _)| *seq);
+        txs.into_iter().map(|(_, tx)| Arc::clone(tx)).collect()
+    }
+
+    fn ranked(&self, id: EntryId) -> Ranked<'_, T> {
+        let entry = &self.entries[id];
+        Ranked {
+            hash: entry.hash,
+            tx: &entry.tx,
+            standing: self.order.standing(&entry.place),
+            conds: &entry.conds,
+        }
     }
 
     /// Number of Ready transactions. Walks them all.
@@ -513,7 +563,7 @@ mod tests {
     }
 
     fn ready(pool: &Pool<()>) -> Vec<TxHash> {
-        pool.ready().map(|(hash, _)| hash).collect()
+        pool.ready().map(|ranked| ranked.hash).collect()
     }
 
     fn removed(fx: &Effects<()>) -> Vec<(TxHash, Removal)> {
@@ -1052,5 +1102,35 @@ mod tests {
             Prices { l1: Ratio { num: U256::from(10), den: NonZeroU64::MIN }, ..Prices::ZERO };
         set_env(&mut pool, Env { prices, ..world.env });
         assert!(status(&pool, 0).unwrap().1.contains(Wait::Funds));
+    }
+
+    /// Only the first Parked transaction of a lane, waiting only on user conditions on state
+    /// keys, can be woken by a block's writes; it stands as it would once Ready.
+    #[test]
+    fn wakeable_lists_lane_heads_waiting_only_on_state_conditions() {
+        let (mut world, mut pool) = setup(Config::default(), &[ALICE, BOB, CAROL]);
+        let slot = StorageSlot { address: BOB, slot: U256::from(7) };
+        let on_slot =
+            Cond { subject: Subject::Storage(slot, Field::FULL), op: Op::Eq, value: U256::from(1) };
+        let mut waiting = TestTx::new(0, ALICE, 0);
+        waiting.conds = vec![on_slot];
+        let mut behind = TestTx::new(1, ALICE, 1);
+        behind.conds = vec![on_slot];
+        let mut later = TestTx::new(2, BOB, 0);
+        later.conds = vec![Cond { subject: Subject::Number, op: Op::Ge, value: U256::from(1_000) }];
+        let mut gapped = TestTx::new(3, CAROL, 1);
+        gapped.conds = vec![on_slot];
+        for tx in [&waiting, &behind, &later, &gapped] {
+            assert_eq!(admit(&world, &mut pool, tx), Admission::Held);
+        }
+        let wakeable: Vec<_> =
+            pool.wakeable().map(|ranked| (ranked.hash, ranked.standing.ready)).collect();
+        assert_eq!(wakeable, vec![(tx_hash(0), true)]);
+        assert_eq!(pool.txs_by_arrival().len(), 4, "every pooled transaction, Ready or Parked");
+
+        let edits = Edits { storage: vec![(slot, U256::from(1))], ..Default::default() };
+        extend(&mut world, &mut pool, edits);
+        assert_eq!(ready(&pool), vec![tx_hash(0), tx_hash(1)]);
+        assert_eq!(pool.wakeable().count(), 0);
     }
 }
