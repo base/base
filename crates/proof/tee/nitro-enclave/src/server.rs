@@ -25,9 +25,11 @@ const PCR0_LENGTH: usize = 48;
 
 /// Number of preimages kept by the proof client's oracle cache in the enclave.
 ///
-/// The enclave oracle is an in-memory map whose preimages are checked once when it is built, so a
-/// cache miss costs the same as a hit. A larger cache would only duplicate preimages that are
-/// already resident in the enclave's fixed memory allocation.
+/// 1,024 entries is enough because a miss stays local. The enclave oracle is an in-memory map
+/// whose preimages are checked once when it is built, so a cache miss costs no channel round trip
+/// and no second verification: it reads the map, copies the preimage and inserts it into the
+/// cache. A larger cache would only duplicate preimages that are already resident in the
+/// enclave's fixed memory allocation.
 const ENCLAVE_ORACLE_CACHE_SIZE: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
 /// Per-chain config hashes derived from [`ChainConfig::all`] at first access.

@@ -44,10 +44,11 @@ where
     /// target (131,072 hash table buckets, each a key pointer and an entry pointer plus one
     /// control byte), and about half that on a 32-bit target. Each cached entry also holds a
     /// full copy of its preimage, so payload memory is bounded only by the entry count and the
-    /// sizes of the preimages the proof reads, which depend on the workload; contract code
-    /// preimages can be much larger than trie nodes (at most 532 bytes) and headers (about 600
-    /// bytes). As a workload-dependent estimate, a full cache of mostly trie nodes and headers
-    /// holds about 45 MB.
+    /// sizes of the preimages the proof reads, which depend on the workload. Account and storage
+    /// trie nodes are at most 532 bytes and headers about 600 bytes. Contract code and
+    /// transaction and receipt trie leaves, which hold full encoded transactions and receipts,
+    /// have no such bound and can be much larger. As a workload-dependent estimate, a full cache
+    /// of mostly account and storage trie nodes and headers holds about 45 MB.
     pub const DEFAULT_ORACLE_CACHE_SIZE: NonZeroUsize = NonZeroUsize::new(1 << 16).unwrap();
 
     /// Creates a new prologue whose oracle cache holds
