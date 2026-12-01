@@ -54,6 +54,19 @@ impl ParentRead {
     }
 }
 
+/// The outcome of a read a [`StallWindow`] admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StallWindowRead {
+    /// The read returned, so the window moves to the next position.
+    Read,
+    /// The walk had no reads left of its own while the scan still had some. The window keeps
+    /// its position and reads nothing more in this scan, but stays open, so later walks still
+    /// charge the direct-parent reads it numbers to it.
+    WalkCapped,
+    /// The read failed or the scan's read budget ran out, which ends the window for this scan.
+    Failed,
+}
+
 /// Per-scan state shared by every ancestor walk of one discovery scan.
 #[derive(Debug)]
 pub struct AncestorScan {
@@ -92,12 +105,12 @@ pub struct AncestorScan {
 /// Every walk of a scan that reaches the same stalled ancestor shares one window. The ancestors
 /// past the stall are numbered in walk order, skipping the game directly below the stall, which
 /// is always read. An owned game's direct parent is numbered too when its cached links reach a
-/// stall this scan already confirmed and no read of the window failed or was refused; otherwise
-/// it is read outside the window. The window reads
+/// stall this scan already confirmed and no read of the window failed or found the scan's
+/// budget empty; otherwise it is read outside the window. The window reads
 /// up to [`AncestorResolver::MAX_READS_PER_WALK`] consecutive ones, starting where the previous
-/// scan stopped, so across scans every ancestor between the stall and the owned games, and every
-/// such direct parent, is checked. A direct parent the window skips leaves its owned game's
-/// chain stalled for the scan.
+/// scan stopped, and stops early, still open, when a walk runs out of its own reads, so across
+/// scans every ancestor between the stall and the owned games, and every such direct parent, is
+/// checked. A direct parent the window skips leaves its owned game's chain stalled for the scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StallWindow {
     /// Position the window starts reading at.
@@ -106,7 +119,8 @@ pub struct StallWindow {
     position: usize,
     /// Next position to read.
     next: usize,
-    /// Whether a read failed or was refused, which ends the window for this scan.
+    /// Whether a read failed or found the scan's budget empty, which ends the window for this
+    /// scan.
     closed: bool,
 }
 
@@ -125,17 +139,16 @@ impl StallWindow {
             && self.next - self.start < AncestorResolver::MAX_READS_PER_WALK
     }
 
-    /// Records the outcome of an admitted read: a read that returned moves the window on, and
-    /// one that failed or was refused ends it for this scan.
-    pub const fn record(&mut self, read: bool) {
-        if read {
-            self.next += 1;
-        } else {
-            self.closed = true;
+    /// Records the outcome of an admitted read (see [`StallWindowRead`]).
+    pub const fn record(&mut self, read: StallWindowRead) {
+        match read {
+            StallWindowRead::Read => self.next += 1,
+            StallWindowRead::WalkCapped => {}
+            StallWindowRead::Failed => self.closed = true,
         }
     }
 
-    /// Returns whether no read has failed or been refused in this scan.
+    /// Returns whether no read has failed or found the scan's budget empty in this scan.
     pub const fn is_open(&self) -> bool {
         !self.closed
     }
@@ -156,6 +169,12 @@ impl AncestorScan {
         self.reads_left = reads_left;
         self.walk_reads_left = walk_reads_left;
         Some(())
+    }
+
+    /// Returns whether the current walk has no reads left of its own while the scan still has
+    /// some, so [`Self::take_read`] refuses only because of the walk's cap.
+    pub const fn walk_capped(&self) -> bool {
+        self.walk_reads_left == 0 && self.reads_left > 0
     }
 
     /// Returns the [`BondAction::Resolve`] for `game`, owned when the scan lists `game` as owned.
@@ -553,9 +572,13 @@ impl AncestorResolver {
     /// game's direct parent: the stall this scan already confirmed for the first walked game that
     /// `parent`'s cached links reach. Returns `None` when the links reach the root, a game cached
     /// as resolved, an uncached link, or a walked game whose chain is not stalled, when `parent`
-    /// is the game directly below that stall, which is read outside the window, and when a read
-    /// of the window failed or was refused in this scan. A window closed that way, for example
-    /// by an earlier capped walk, would otherwise keep a resolved parent unread for the scan.
+    /// is the game directly below that stall, which is read outside the window, when `parent`
+    /// itself was walked earlier in this scan, whose window position is then already passed, and
+    /// when a read of the window failed or found the scan's budget empty in this scan. A window closed that
+    /// way would otherwise keep a resolved parent unread for the scan. A window that stopped
+    /// because a walk ran out of its own reads stays open, so the direct parents it numbers
+    /// keep being charged to it rather than to the scan's budget, and the next scan resumes
+    /// reading them where it stopped.
     ///
     /// Follows cached links only, so it makes no reads.
     pub fn known_stall(&self, parent: Address, scan: &AncestorScan) -> Option<Address> {
@@ -563,7 +586,9 @@ impl AncestorResolver {
         loop {
             if let Some(state) = scan.visited.get(&game) {
                 return match state {
-                    ChainState::Stalled(target) if *target != parent => {
+                    // An earlier walk of this scan passed `parent` without reading it, so the
+                    // window would not admit it again.
+                    ChainState::Stalled(target) if *target != parent && game != parent => {
                         scan.stall_points.get(target).copied().filter(|stalled| {
                             scan.stall_windows.get(stalled).is_some_and(StallWindow::is_open)
                         })
@@ -754,9 +779,16 @@ impl AncestorResolver {
         if !scan.stall_windows.get_mut(&stalled).is_some_and(StallWindow::admit) {
             return None;
         }
+        // With no walk reads left, a `None` below means the read was never attempted.
+        let walk_capped = scan.walk_capped();
         let resolved = self.is_resolved(game, scan, verifier_client).await;
+        let read = match resolved {
+            Some(_) => StallWindowRead::Read,
+            None if walk_capped => StallWindowRead::WalkCapped,
+            None => StallWindowRead::Failed,
+        };
         if let Some(window) = scan.stall_windows.get_mut(&stalled) {
-            window.record(resolved.is_some());
+            window.record(read);
         }
         resolved
     }
