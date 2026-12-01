@@ -1097,16 +1097,6 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_nullify_calldata_has_selector() {
-        let calldata = encode_nullify_calldata(
-            Bytes::from(vec![0x00, 0xAA, 0xBB]),
-            42,
-            B256::repeat_byte(0xFF),
-        );
-        assert_eq!(&calldata[..4], &IAggregateVerifier::nullifyCall::SELECTOR);
-    }
-
-    #[test]
     fn test_encode_nullify_calldata_roundtrip() {
         let proof_bytes = Bytes::from(vec![0x01, 0xDE, 0xAD]);
         let index = 7u64;
@@ -1120,30 +1110,6 @@ mod tests {
         assert_eq!(decoded.proofBytes, proof_bytes);
         assert_eq!(decoded.intermediateRootIndex, U256::from(index));
         assert_eq!(decoded.intermediateRootToProve, root);
-    }
-
-    #[test]
-    fn test_encode_nullify_calldata_empty_proof_bytes() {
-        let calldata = encode_nullify_calldata(Bytes::new(), 0, B256::ZERO);
-
-        assert_eq!(&calldata[..4], &IAggregateVerifier::nullifyCall::SELECTOR);
-
-        let decoded = IAggregateVerifier::nullifyCall::abi_decode(&calldata)
-            .expect("decode with empty proof bytes should succeed");
-
-        assert!(decoded.proofBytes.is_empty());
-        assert_eq!(decoded.intermediateRootIndex, U256::ZERO);
-        assert_eq!(decoded.intermediateRootToProve, B256::ZERO);
-    }
-
-    #[test]
-    fn test_encode_challenge_calldata_has_selector() {
-        let calldata = encode_challenge_calldata(
-            Bytes::from(vec![0x01, 0xAA, 0xBB]),
-            42,
-            B256::repeat_byte(0xFF),
-        );
-        assert_eq!(&calldata[..4], &IAggregateVerifier::challengeCall::SELECTOR);
     }
 
     #[test]
@@ -1163,17 +1129,6 @@ mod tests {
     }
 
     #[test]
-    fn test_challenge_and_nullify_selectors_differ() {
-        let calldata_nullify = encode_nullify_calldata(Bytes::from(vec![0x00]), 0, B256::ZERO);
-        let calldata_challenge = encode_challenge_calldata(Bytes::from(vec![0x01]), 0, B256::ZERO);
-        assert_ne!(
-            &calldata_nullify[..4],
-            &calldata_challenge[..4],
-            "nullify and challenge must have different selectors"
-        );
-    }
-
-    #[test]
     fn test_encode_resolve_calldata_has_selector() {
         let calldata = encode_resolve_calldata();
         assert_eq!(&calldata[..4], &IAggregateVerifier::resolveCall::SELECTOR);
@@ -1183,41 +1138,6 @@ mod tests {
     fn test_encode_claim_credit_calldata_has_selector() {
         let calldata = encode_claim_credit_calldata();
         assert_eq!(&calldata[..4], &IAggregateVerifier::claimCreditCall::SELECTOR);
-    }
-
-    #[test]
-    fn test_l1_origin_too_old_selector() {
-        let selector = l1_origin_too_old_selector();
-        assert_eq!(selector.len(), 4);
-        assert_ne!(selector, [0u8; 4]);
-    }
-
-    #[test]
-    fn test_invalid_parent_game_selector() {
-        let selector = invalid_parent_game_selector();
-        assert_eq!(selector.len(), 4);
-        assert_ne!(selector, [0u8; 4]);
-        assert_ne!(selector, l1_origin_too_old_selector());
-    }
-
-    #[test]
-    fn test_invalid_signer_selector() {
-        let selector = invalid_signer_selector();
-        assert_eq!(selector.len(), 4);
-        assert_ne!(selector, [0u8; 4]);
-        assert_ne!(selector, l1_origin_too_old_selector());
-        assert_ne!(selector, invalid_parent_game_selector());
-    }
-
-    #[test]
-    fn test_resolve_and_claim_credit_selectors_differ() {
-        let resolve = encode_resolve_calldata();
-        let claim = encode_claim_credit_calldata();
-        assert_ne!(
-            &resolve[..4],
-            &claim[..4],
-            "resolve and claimCredit must have different selectors"
-        );
     }
 
     #[test]

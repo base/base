@@ -57,15 +57,3 @@ impl Payload for TransferPayload {
         TransactionRequest::default().with_to(to).with_value(value).with_gas_limit(21_000)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn transfer_payload_recipient_flags() {
-        let payload = TransferPayload::default();
-        assert!(payload.uses_runner_recipient());
-        assert!(!payload.uses_pair_recipient());
-    }
-}

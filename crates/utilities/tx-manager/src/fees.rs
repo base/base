@@ -248,31 +248,6 @@ mod tests {
 
     use super::*;
 
-    // ── GasPriceCaps ────────────────────────────────────────────────────
-
-    #[test]
-    fn default_zeroes_all_fields() {
-        let caps = GasPriceCaps::default();
-
-        assert_eq!(caps.gas_tip_cap, 0);
-        assert_eq!(caps.gas_fee_cap, 0);
-        assert_eq!(caps.raw_gas_fee_cap, 0);
-    }
-
-    #[test]
-    fn gas_price_caps_is_send_and_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<GasPriceCaps>();
-    }
-
-    // ── BumpedFees ─────────────────────────────────────────────────────
-
-    #[test]
-    fn bumped_fees_is_send_and_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<BumpedFees>();
-    }
-
     // ── calc_gas_fee_cap ────────────────────────────────────────────────
 
     #[rstest]

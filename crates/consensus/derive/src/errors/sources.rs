@@ -90,15 +90,7 @@ impl From<BlobProviderError> for PipelineErrorKind {
 
 #[cfg(test)]
 mod tests {
-    use core::error::Error;
-
     use super::*;
-
-    #[test]
-    fn test_blob_decoding_error_source() {
-        let err: BlobProviderError = BlobDecodingError::InvalidFieldElement.into();
-        assert!(err.source().is_some());
-    }
 
     #[test]
     fn test_from_blob_provider_error() {

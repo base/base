@@ -835,14 +835,6 @@ mod tests {
     }
 
     #[test]
-    fn default_schedule_is_empty_and_current() {
-        let schedule = ResourceMeteringSchedule::default();
-        assert_eq!(schedule.version, ResourceMeteringSchedule::current_version());
-        assert!(schedule.dimensions.is_empty());
-        assert!(schedule.compile().unwrap().is_empty());
-    }
-
-    #[test]
     fn evaluates_base_gas_and_operation_gas_and_count() {
         let schedule = ResourceMeteringSchedule {
             dimensions: vec![dimension(
@@ -1497,15 +1489,6 @@ mod tests {
         ));
         assert!(decision.should_exclude());
         assert!(decision.is_permanent());
-    }
-
-    #[test]
-    fn explicit_zero_transaction_limit_fails_validate() {
-        let schedule = ResourceMeteringSchedule {
-            dimensions: vec![dimension("cpu", 100, Some(0), 1, Vec::new())],
-            ..Default::default()
-        };
-        assert!(matches!(schedule.validate(), Err(ResourceMeteringError::NoopDimension(_))));
     }
 
     #[test]

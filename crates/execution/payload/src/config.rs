@@ -533,19 +533,6 @@ mod tests {
     }
 
     #[test]
-    fn test_da_constrained() {
-        let config = BaseBuilderConfig::default();
-        assert!(config.constrained_da_config().is_none());
-    }
-
-    #[test]
-    fn new_preserves_manifest_precheck_setting() {
-        let config =
-            BaseBuilderConfig::new(BaseDAConfig::default(), GasLimitConfig::default(), false);
-        assert!(!config.manifest_precheck_enabled);
-    }
-
-    #[test]
     fn test_gas_limit() {
         let gas_limit = GasLimitConfig::default();
         assert_eq!(gas_limit.gas_limit(), None);

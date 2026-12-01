@@ -1657,20 +1657,6 @@ mod tests {
     // --- reads ---
 
     #[test]
-    fn currency_reads_storage() {
-        let tok = token();
-        assert_eq!(LOGIC.currency(&tok).unwrap(), "USD");
-    }
-
-    #[test]
-    fn is_initialized_reflects_storage() {
-        let mut tok = token();
-        assert!(LOGIC.is_initialized(&tok).unwrap());
-        tok.accounting_mut().initialized = false;
-        assert!(!LOGIC.is_initialized(&tok).unwrap());
-    }
-
-    #[test]
     fn domain_separator_is_deterministic_and_chain_specific() {
         let tok = token();
         assert_eq!(

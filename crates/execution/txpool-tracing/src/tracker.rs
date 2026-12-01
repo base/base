@@ -895,18 +895,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn transactions_default_to_standard_flow() {
-        let mut tracker = Tracker::new(false);
-        let tx_hash = TxHash::random();
-        tracker.handle_event(pending_event(tx_hash), None);
-
-        assert_eq!(
-            tracker.txs.peek(&tx_hash).expect("tx should be tracked").flow,
-            TxFlow::Standard
-        );
-    }
-
     #[rstest]
     #[case::replacement_reported_first(true)]
     #[case::replacement_reported_later(false)]

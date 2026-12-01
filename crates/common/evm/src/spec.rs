@@ -277,11 +277,6 @@ mod tests {
     }
 
     #[test]
-    fn default_base_spec_id() {
-        assert_eq!(BaseSpecId::default().upgrade(), BaseUpgrade::LATEST);
-    }
-
-    #[test]
     fn semantic_features_preserve_execution_order_including_contract_only_specs() {
         let cases = [
             (BaseFeature::DepositNonce, BaseUpgrade::Regolith),

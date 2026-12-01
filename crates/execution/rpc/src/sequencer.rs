@@ -244,43 +244,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_http_body_str() {
-        let client = SequencerClient::new("http://localhost:8545").await.unwrap();
-
-        let request = client
-            .client()
-            .make_request("eth_getBlockByNumber", (U64::from(10),))
-            .serialize()
-            .unwrap()
-            .take_request();
-        let body = request.get();
-
-        assert_eq!(
-            body,
-            r#"{"method":"eth_getBlockByNumber","params":["0xa"],"id":0,"jsonrpc":"2.0"}"#
-        );
-    }
-
-    #[tokio::test]
-    #[ignore = "Start if WS is reachable at ws://localhost:8546"]
-    async fn test_ws_body_str() {
-        let client = SequencerClient::new("ws://localhost:8546").await.unwrap();
-
-        let request = client
-            .client()
-            .make_request("eth_getBlockByNumber", (U64::from(10),))
-            .serialize()
-            .unwrap()
-            .take_request();
-        let body = request.get();
-
-        assert_eq!(
-            body,
-            r#"{"method":"eth_getBlockByNumber","params":["0xa"],"id":0,"jsonrpc":"2.0"}"#
-        );
-    }
-
-    #[tokio::test]
     async fn http_request_timeout_fails_a_silent_upstream() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();

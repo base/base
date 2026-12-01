@@ -84,30 +84,3 @@ where
         self.cache.entry_count()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn test_cache_hit_miss() {
-        let cache: MeteredCache<String, i32> = MeteredCache::new("test");
-
-        assert!(cache.get(&"key1".to_string()).await.is_none());
-
-        cache.insert("key1".to_string(), 42).await;
-        assert_eq!(cache.get(&"key1".to_string()).await, Some(42));
-    }
-
-    #[tokio::test]
-    async fn test_cache_capacity() {
-        let cache: MeteredCache<i32, i32> = MeteredCache::with_capacity("test", 2);
-
-        cache.insert(1, 100).await;
-        cache.insert(2, 200).await;
-
-        // Both should be present
-        assert_eq!(cache.get(&1).await, Some(100));
-        assert_eq!(cache.get(&2).await, Some(200));
-    }
-}

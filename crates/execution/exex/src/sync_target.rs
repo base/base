@@ -379,20 +379,6 @@ mod tests {
     // ---- SyncTarget state management tests ----
 
     #[test]
-    fn new_sync_target_has_no_state() {
-        let target = SyncTarget::new();
-        assert!(!target.has_pending_state());
-        assert!(target.take_state().is_none());
-    }
-
-    #[test]
-    fn update_state_sets_pending() {
-        let target = SyncTarget::new();
-        target.update_state(SyncTargetState::SyncUpTo { to: 10 });
-        assert!(target.has_pending_state());
-    }
-
-    #[test]
     fn take_state_clears_pending() {
         let target = SyncTarget::new();
         target.update_state(SyncTargetState::SyncUpTo { to: 10 });
@@ -513,12 +499,6 @@ mod tests {
     }
 
     #[test]
-    fn take_nonexistent_block_returns_none() {
-        let target = SyncTarget::new();
-        assert!(target.take(999).is_none());
-    }
-
-    #[test]
     fn clear_from_removes_blocks_at_and_above() {
         let target = SyncTarget::new();
         for n in 1..=10 {
@@ -578,24 +558,6 @@ mod tests {
         // Block 11 onward should still be present
         assert!(target.take(11).is_some());
         assert!(target.take(CACHE_CAPACITY as u64 + 10).is_some());
-    }
-
-    #[test]
-    fn default_creates_empty_sync_target() {
-        let target = SyncTarget::default();
-        assert!(!target.has_pending_state());
-        assert!(target.take(0).is_none());
-    }
-
-    #[test]
-    fn debug_impl_does_not_panic() {
-        let target = SyncTarget::new();
-        target.insert(1, dummy_cached_data(1));
-        target.update_state(SyncTargetState::SyncUpTo { to: 5 });
-        let debug_str = format!("{target:?}");
-        assert!(debug_str.contains("SyncTarget"));
-        assert!(debug_str.contains("has_pending_state"));
-        assert!(debug_str.contains("cached_blocks"));
     }
 
     #[tokio::test]

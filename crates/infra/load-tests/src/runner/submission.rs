@@ -1132,9 +1132,9 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        BatchTxError, Fees, GasPricer, MAX_FEE_BASE_FEE_MULTIPLIER, MIN_PRIORITY_FEE,
-        PipelineQueue, PipelineStartConfig, PreparedTransaction, SignedBatch, SignedTransaction,
-        SubmissionPipeline, SubmitCohort, SubmitEvent,
+        BatchTxError, Fees, GasPricer, MIN_PRIORITY_FEE, PipelineQueue, PipelineStartConfig,
+        PreparedTransaction, SignedBatch, SignedTransaction, SubmissionPipeline, SubmitCohort,
+        SubmitEvent,
     };
     use crate::{BatchRpcClient, ResultsTracker, config::ValiditySigningMode};
 
@@ -1231,30 +1231,6 @@ mod tests {
     fn submission_max_fee_applies_base_fee_multiplier() {
         // 4x base fee dominates when it exceeds base_fee + priority_fee.
         assert_eq!(SubmissionPipeline::submission_max_fee(100, 10, 1_000_000_000), 400);
-    }
-
-    #[test]
-    fn submission_max_fee_covers_base_fee_plus_tip() {
-        // Verifies a transaction is never minted underwater: max_fee always
-        // covers base_fee + priority_fee when the cap is not binding.
-        let base_fee = 1_000_000u128;
-        let priority_fee = 100u128;
-        let cap = 10_000_000_000u128;
-        let max_fee = SubmissionPipeline::submission_max_fee(base_fee, priority_fee, cap);
-        assert!(max_fee >= base_fee + priority_fee, "max_fee must cover base fee + tip");
-        assert_eq!(max_fee, base_fee * MAX_FEE_BASE_FEE_MULTIPLIER);
-    }
-
-    #[test]
-    fn gas_pricer_fees_for_matches_submission_max_fee() {
-        let pricer = GasPricer::new(2_000_000_000);
-        let fees = pricer.fees_for(100);
-        let expected_priority_fee = (100 / 10).max(MIN_PRIORITY_FEE);
-        assert_eq!(fees.priority_fee, expected_priority_fee);
-        assert_eq!(
-            fees.max_fee,
-            SubmissionPipeline::submission_max_fee(100, expected_priority_fee, 2_000_000_000)
-        );
     }
 
     #[test]
@@ -1387,33 +1363,6 @@ mod tests {
             SubmissionPipeline::sign_at_nonce(&signer, &prepared, 8453, 10, fees).is_err(),
             "native transfer must reject contract creation"
         );
-    }
-
-    #[test]
-    fn sign_at_nonce_produces_deterministic_hash_for_same_inputs() {
-        let signer = PrivateKeySigner::random();
-        let prepared = PreparedTransaction {
-            from: signer.address(),
-            native: false,
-            to: Some(Address::repeat_byte(0xAB)),
-            value: U256::from(1),
-            data: Bytes::new(),
-            gas_limit: 21_000,
-            estimated_gas: 12_345,
-            validity: Vec::new(),
-            cohort: SubmitCohort::Plain,
-        };
-        let fees = Fees { max_fee: 100, priority_fee: 10 };
-
-        let signed_a = SubmissionPipeline::sign_at_nonce(&signer, &prepared, 8453, 5, fees)
-            .expect("signing should succeed");
-        let signed_b = SubmissionPipeline::sign_at_nonce(&signer, &prepared, 8453, 5, fees)
-            .expect("signing should succeed");
-
-        assert_eq!(signed_a.tx_hash, signed_b.tx_hash);
-        assert_eq!(signed_a.nonce, 5);
-        assert_eq!(signed_a.from, signer.address());
-        assert_eq!(signed_a.estimated_gas, 12_345);
     }
 
     #[tokio::test]

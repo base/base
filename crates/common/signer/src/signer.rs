@@ -186,13 +186,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn address_returns_configured_address() {
-        let address = Address::repeat_byte(0x42);
-        let signer = test_signer(address);
-        assert_eq!(signer.address(), address);
-    }
-
     fn test_signer(address: Address) -> RemoteSigner {
         RemoteSigner::new(Url::parse("http://127.0.0.1:1").unwrap(), address).unwrap()
     }

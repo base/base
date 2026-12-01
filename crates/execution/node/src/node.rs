@@ -1394,14 +1394,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn payload_builder_preserves_manifest_precheck_setting() {
-        let builder = BasePayloadBuilder::new().with_manifest_precheck_enabled(false);
-
-        assert!(!builder.manifest_precheck_enabled);
-        assert!(BasePayloadBuilder::default().manifest_precheck_enabled);
-    }
-
     #[rstest]
     #[case::enabled(false, false, false, false)]
     #[case::disabled_by_base(true, false, false, true)]

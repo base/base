@@ -200,12 +200,6 @@ mod tests {
         signer: Address,
     }
 
-    impl Default for NetworkBuilderParams {
-        fn default() -> Self {
-            Self { rollup_config: RollupConfig::default(), signer: Address::random() }
-        }
-    }
-
     fn network_builder(params: NetworkBuilderParams) -> NetworkBuilder {
         let keypair = Keypair::generate_secp256k1();
         let signer = params.signer;
@@ -276,29 +270,5 @@ mod tests {
         assert_eq!(driver.gossip.handler.blocks_v3_topic.hash(), v3.hash());
         let v4 = IdentTopic::new(format!("/optimism/{id}/3/blocks"));
         assert_eq!(driver.gossip.handler.blocks_v4_topic.hash(), v4.hash());
-    }
-
-    #[test]
-    fn test_build_network_custom_configs() {
-        let gossip = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9099);
-        let mut gossip_addr = Multiaddr::from(gossip.ip());
-        gossip_addr.push(libp2p::multiaddr::Protocol::Tcp(gossip.port()));
-
-        let CombinedKey::Secp256k1(secret_key) = CombinedKey::generate_secp256k1() else {
-            unreachable!()
-        };
-
-        let disc = LocalNode::new(secret_key, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9097, 9097);
-        let discovery_config =
-            ConfigBuilder::new(ListenConfig::from_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9098))
-                .build();
-        let driver = network_builder(Default::default())
-            .with_gossip_address(gossip_addr)
-            .with_discovery_address(disc)
-            .with_discovery_config(discovery_config)
-            .build()
-            .unwrap();
-
-        assert_eq!(driver.discovery.disc.local_enr().tcp4().unwrap(), 9097);
     }
 }

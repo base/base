@@ -853,12 +853,6 @@ mod tests {
     }
 
     #[test]
-    fn test_p2p_args() {
-        let args = MockCommand::parse_from(["test"]);
-        assert_eq!(args.p2p, P2PArgs::default());
-    }
-
-    #[test]
     fn test_p2p_args_randomized() {
         let args = MockCommand::parse_from(["test", "--p2p.discovery.randomize", "10"]);
         assert_eq!(args.p2p.discovery_randomize, Some(10));
@@ -1101,23 +1095,6 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("99999"));
-    }
-
-    #[test]
-    fn test_p2p_args_unsafe_block_signer_retry_defaults() {
-        let args = MockCommand::parse_from(["test"]).p2p;
-        assert_eq!(
-            args.unsafe_block_signer_retry_max_attempts,
-            base_retry::DEFAULT_BOUNDED_MAX_ATTEMPTS
-        );
-        assert_eq!(
-            args.unsafe_block_signer_retry_initial_delay,
-            base_retry::DEFAULT_BOUNDED_INITIAL_DELAY.as_millis() as u64
-        );
-        assert_eq!(
-            args.unsafe_block_signer_retry_max_delay,
-            base_retry::DEFAULT_BOUNDED_MAX_DELAY.as_millis() as u64
-        );
     }
 
     #[test]

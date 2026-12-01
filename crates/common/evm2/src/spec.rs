@@ -58,15 +58,3 @@ impl From<BaseSpecId> for SpecId {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn round_trips_the_wrapped_upgrade() {
-        let spec = BaseSpecId::new(BaseUpgrade::Fjord);
-        assert_eq!(spec.upgrade(), BaseUpgrade::Fjord);
-        assert_eq!(BaseSpecId::from(BaseUpgrade::Fjord), spec);
-    }
-}

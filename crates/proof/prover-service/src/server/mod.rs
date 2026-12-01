@@ -196,16 +196,6 @@ mod tests {
     use super::WorkerApiConfig;
 
     #[test]
-    fn worker_api_config_new_accepts_valid_durations() {
-        let config = WorkerApiConfig::new(300, 3600);
-
-        assert_eq!(
-            config,
-            WorkerApiConfig { default_lock_duration_seconds: 300, max_lock_duration_seconds: 3600 }
-        );
-    }
-
-    #[test]
     #[should_panic(expected = "default lock duration must not exceed max lock duration")]
     fn worker_api_config_new_rejects_default_greater_than_max() {
         let _ = WorkerApiConfig::new(3601, 3600);

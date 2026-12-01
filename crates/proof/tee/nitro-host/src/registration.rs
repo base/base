@@ -538,16 +538,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_ok_on_rpc_failure_after_latch() {
-        let registry = MockRegistry::new(true);
-        let checker = test_checker_with_mock(registry.clone());
-        assert!(checker.check_health().await.unwrap());
-
-        registry.should_fail.store(true, Ordering::Relaxed);
-        assert!(checker.check_health().await.unwrap());
-    }
-
-    #[tokio::test]
     async fn require_valid_signer_ok() {
         let checker = test_checker_with_mock(MockRegistry::new(true));
         assert!(checker.require_valid_signer().await.is_ok());

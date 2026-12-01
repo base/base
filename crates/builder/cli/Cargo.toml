@@ -28,12 +28,7 @@ eyre.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-# workspace
-base-bundles.workspace = true
-
-# misc
 rstest.workspace = true
 metrics.workspace = true
 tempfile.workspace = true
-alloy-primitives.workspace = true
 metrics-exporter-prometheus.workspace = true

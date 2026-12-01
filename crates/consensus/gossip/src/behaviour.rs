@@ -134,14 +134,6 @@ mod tests {
     }
 
     #[test]
-    fn test_behaviour_no_handlers() {
-        let key = libp2p::identity::Keypair::generate_secp256k1();
-        let cfg = config::default_config();
-        let handlers = vec![];
-        let _ = Behaviour::new(key.public(), cfg, &handlers).unwrap();
-    }
-
-    #[test]
     fn startup_after_isthmus_only_subscribes_to_v4() {
         let key = libp2p::identity::Keypair::generate_secp256k1();
         let (_, recv) = tokio::sync::watch::channel(Address::ZERO);

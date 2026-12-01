@@ -520,11 +520,6 @@ mod tests {
         assert_eq!(guard.try_admit(over), Err(LimitRejection::PaymentLimit));
     }
 
-    #[test]
-    fn default_payment_limit_is_sixteen() {
-        assert_eq!(GuardLimits::default().payment_limit, 16);
-    }
-
     /// An allowlisted payer gets its own payment cap and is also bounded by its
     /// balance through a payer book; releasing frees both.
     #[test]

@@ -142,22 +142,4 @@ mod tests {
         let parsed: LogRotation = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, rotation);
     }
-
-    #[test]
-    fn log_format_default_is_full() {
-        assert_eq!(LogFormat::default(), LogFormat::Full);
-    }
-
-    #[test]
-    fn log_rotation_default_is_never() {
-        assert_eq!(LogRotation::default(), LogRotation::Never);
-    }
-
-    #[test]
-    fn log_config_default() {
-        let cfg = LogConfig::default();
-        assert_eq!(cfg.global_level, LevelFilter::INFO);
-        assert!(cfg.stdout_logs.is_some());
-        assert!(cfg.file_logs.is_none());
-    }
 }

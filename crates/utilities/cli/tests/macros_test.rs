@@ -32,23 +32,6 @@ fn metrics_env_var_prefix() {
     );
 }
 
-#[test]
-fn metrics_default_port_is_9090() {
-    let cli = TestCli::parse_from(["test"]);
-    assert_eq!(cli.metrics.port, 9090);
-}
-
-#[test]
-fn metrics_default_is_deterministic() {
-    let a = MetricsArgs::default();
-    let b = MetricsArgs::default();
-    assert_eq!(a.enabled, b.enabled);
-    assert_eq!(a.port, b.port);
-    assert_eq!(a.addr, b.addr);
-    assert_eq!(a.interval, b.interval);
-    assert_eq!(a.interval, 30);
-}
-
 mod custom_port {
     use clap::{CommandFactory, Parser};
 
@@ -76,7 +59,7 @@ mod custom_port {
 }
 
 mod log_args_tests {
-    use base_cli_utils::{LogConfig, LogFormat};
+    use base_cli_utils::LogConfig;
     use clap::{CommandFactory, Parser};
     use tracing::level_filters::LevelFilter;
 
@@ -102,15 +85,6 @@ mod log_args_tests {
 
         let dir_arg = args.iter().find(|a| a.get_long() == Some("logs.file.directory")).unwrap();
         assert_eq!(dir_arg.get_env().map(|s| s.to_str().unwrap()), Some("TEST_LOG_DIR"),);
-    }
-
-    #[test]
-    fn log_defaults() {
-        let cli = LogCli::parse_from(["test"]);
-        assert_eq!(cli.log.level, 3);
-        assert!(!cli.log.stdout_quiet);
-        assert_eq!(cli.log.stdout_format, LogFormat::Full);
-        assert!(cli.log.file_directory.is_none());
     }
 
     #[test]

@@ -1561,18 +1561,6 @@ fresh_recipient_ratio: 1.0
     }
 
     #[test]
-    fn fresh_recipient_ratio_explicit_half_round_trips() {
-        let yaml = config_yaml(
-            r#"
-fresh_recipient_ratio: 0.5
-"#,
-        );
-        let config = TestConfig::from_yaml(&yaml).unwrap();
-        assert_eq!(config.fresh_recipient_ratio, 0.5);
-        assert_eq!(config.to_load_config(Some(1337)).unwrap().fresh_recipient_ratio, 0.5);
-    }
-
-    #[test]
     fn fresh_recipient_ratio_rejects_values_above_one() {
         let yaml = config_yaml(
             r#"

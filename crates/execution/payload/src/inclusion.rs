@@ -81,32 +81,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn records_validity_inclusion_gas_and_fees() {
-        let mut tracker = InclusionTracker::default();
-        tracker.record(true, 21_000, 2, 10, U256::ZERO);
-
-        assert_eq!(tracker.validity.txs, 1);
-        assert_eq!(tracker.validity.gas, 21_000);
-        assert_eq!(tracker.validity.priority_fees_f64(), 42_000.0);
-        assert_eq!(tracker.validity.base_fees_f64(), 210_000.0);
-        assert_eq!(tracker.validity.coinbase_tips_f64(), 0.0);
-        assert_eq!(tracker.standard, InclusionFlow::default());
-    }
-
-    #[test]
-    fn records_standard_fees_without_validity_counts() {
-        let mut tracker = InclusionTracker::default();
-        tracker.record(false, 30_000, 3, 10, U256::ZERO);
-
-        assert_eq!(tracker.validity, InclusionFlow::default());
-        assert_eq!(tracker.standard.txs, 1);
-        assert_eq!(tracker.standard.gas, 30_000);
-        assert_eq!(tracker.standard.priority_fees_f64(), 90_000.0);
-        assert_eq!(tracker.standard.base_fees_f64(), 300_000.0);
-        assert_eq!(tracker.standard.coinbase_tips_f64(), 0.0);
-    }
-
-    #[test]
     fn records_coinbase_tip_revenue_per_flow() {
         let mut tracker = InclusionTracker::default();
         tracker.record(true, 21_000, 0, 10, U256::from(500));

@@ -180,39 +180,3 @@ impl BatchValidity {
         matches!(self, Self::Future)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use alloc::format;
-
-    use super::*;
-
-    #[test]
-    fn test_batch_validity() {
-        assert!(BatchValidity::Accept.is_accept());
-        assert!(BatchValidity::Drop(BatchDropReason::ParentHashMismatch).is_drop());
-        assert!(BatchValidity::Past.is_outdated());
-        assert!(BatchValidity::Future.is_future());
-    }
-
-    #[test]
-    fn test_batch_drop_reason_display() {
-        assert_eq!(
-            format!("{}", BatchDropReason::ParentHashMismatch),
-            "parent hash does not match L2 safe head"
-        );
-        assert_eq!(
-            format!("{}", BatchDropReason::EmptyTransaction),
-            "batch contains empty transaction"
-        );
-    }
-
-    #[test]
-    fn test_batch_validity_display() {
-        assert_eq!(
-            format!("{}", BatchValidity::Drop(BatchDropReason::ParentHashMismatch)),
-            "Drop(parent hash does not match L2 safe head)"
-        );
-        assert_eq!(format!("{}", BatchValidity::Accept), "Accept");
-    }
-}

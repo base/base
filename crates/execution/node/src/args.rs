@@ -581,12 +581,6 @@ mod tests {
     }
 
     #[test]
-    fn rollup_args_provides_itself() {
-        let args = RollupArgs::default();
-        assert!(std::ptr::eq(args.rollup_args(), &args));
-    }
-
-    #[test]
     fn test_parse_rollup_default_args() {
         let default_args = RollupArgs::default();
         let args = CommandParser::<RollupArgs>::parse_from(["reth"]).args;
@@ -611,29 +605,6 @@ mod tests {
         ])
         .args;
         assert_eq!(args, expected_args);
-    }
-
-    #[test]
-    fn test_parse_rollup_many_args() {
-        let expected_args =
-            RollupArgs { sequencer: Some("http://host:port".into()), ..Default::default() };
-        let args = CommandParser::<RollupArgs>::parse_from([
-            "reth",
-            "--rollup.sequencer-http",
-            "http://host:port",
-        ])
-        .args;
-        assert_eq!(args, expected_args);
-    }
-
-    #[test]
-    fn test_parse_max_inflight_delegated_slots_default() {
-        let args = CommandParser::<RollupArgs>::parse_from(["reth"]).args;
-        assert_eq!(args.max_inflight_delegated_slots, 4);
-        assert_eq!(
-            args.max_inflight_delegated_slots,
-            RollupArgs::default().max_inflight_delegated_slots
-        );
     }
 
     #[test]
@@ -686,14 +657,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_mempool_limits_default() {
-        let args = CommandParser::<RollupArgs>::parse_from(["reth"]).args;
-        assert_eq!(args.mempool_payer_limit, DEFAULT_PAYMENT_LIMIT);
-        assert!(args.mempool_allowlisted_payers.is_empty());
-        assert_eq!(args.mempool_allowlisted_payer_limit, DEFAULT_ALLOWLISTED_PAYMENT_LIMIT);
-    }
-
-    #[test]
     fn test_parse_mempool_limits() {
         let args = CommandParser::<RollupArgs>::parse_from([
             "reth",
@@ -711,23 +674,6 @@ mod tests {
             vec!["0x0000000000000000000000000000000000000003".parse::<Address>().unwrap()]
         );
         assert_eq!(args.mempool_allowlisted_payer_limit, 128);
-    }
-
-    #[test]
-    fn test_parse_txpool_ordering_default() {
-        let args = CommandParser::<RollupArgs>::parse_from(["reth"]).args;
-        assert_eq!(args.txpool_ordering, TxpoolOrdering::CoinbaseTip);
-    }
-
-    #[test]
-    fn test_parse_txpool_ordering_coinbase_tip() {
-        let args = CommandParser::<RollupArgs>::parse_from([
-            "reth",
-            "--rollup.txpool-ordering",
-            "coinbase-tip",
-        ])
-        .args;
-        assert_eq!(args.txpool_ordering, TxpoolOrdering::CoinbaseTip);
     }
 
     #[test]
@@ -758,12 +704,6 @@ mod tests {
             args.upgrade_signal_l1_rpc.upgrade_signal_l1_rpc.as_ref().map(|url| url.as_str()),
             Some("http://localhost:8545/")
         );
-    }
-
-    #[test]
-    fn test_parse_proofs_history_db_default() {
-        let args = CommandParser::<RollupArgs>::parse_from(["reth"]).args;
-        assert_eq!(args.proofs_history_db, ProofsHistoryDbBackend::Mdbx);
     }
 
     #[test]

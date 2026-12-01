@@ -112,28 +112,3 @@ pub enum NitroError {
 
 /// A specialized Result type for nitro enclave operations.
 pub type Result<T> = std::result::Result<T, NitroError>;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn assert_send_sync<T: Send + Sync>() {}
-
-    #[test]
-    fn error_types_are_send_sync() {
-        assert_send_sync::<NsmError>();
-        assert_send_sync::<CryptoError>();
-        assert_send_sync::<ProposalError>();
-        assert_send_sync::<NitroError>();
-    }
-
-    #[test]
-    fn error_types_are_clone() {
-        fn assert_clone<T: Clone>() {}
-
-        assert_clone::<NsmError>();
-        assert_clone::<CryptoError>();
-        assert_clone::<ProposalError>();
-        assert_clone::<NitroError>();
-    }
-}

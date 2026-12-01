@@ -182,13 +182,6 @@ mod tests {
     }
 
     #[test]
-    fn test_slot_size() {
-        assert_eq!(size_of::<Slot<'_, U256>>(), 72);
-        assert_eq!(size_of::<Slot<'_, Address>>(), 72);
-        assert_eq!(size_of::<Slot<'_, bool>>(), 72);
-    }
-
-    #[test]
     fn test_slot_read_write_types() -> crate::error::Result<()> {
         let (mut storage, address) = setup_storage();
         StorageCtx::enter(&mut storage, |ctx| {

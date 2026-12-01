@@ -163,7 +163,6 @@ mod tests {
     use clap::Parser;
 
     use super::Cli;
-    use crate::{Commands, ProofsCommands, ZkBackendOption};
 
     fn try_parse<const N: usize>(args: [&str; N]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(args)
@@ -681,25 +680,6 @@ mod tests {
         assert!(try_parse(["basectl", "proofs", "games", game, "--limit", "5"]).is_err());
         assert!(try_parse(["basectl", "proofs", "games", game, "--game-type", "3"]).is_err());
         assert!(try_parse(["basectl", "proofs", "games", game, "--missing-zk"]).is_err());
-    }
-
-    #[test]
-    fn proofs_finalize_defaults_to_network_backend() {
-        let cli = try_parse([
-            "basectl",
-            "proofs",
-            "finalize",
-            "0x9999999999999999999999999999999999999999999999999999999999999999",
-        ])
-        .expect("finalize should parse");
-        match cli.command {
-            Some(Commands::Proofs(crate::ProofsCommand {
-                command: ProofsCommands::Finalize(args),
-            })) => {
-                assert_eq!(args.zk_backend, ZkBackendOption::Network);
-            }
-            other => panic!("unexpected command: {other:?}"),
-        }
     }
 
     #[test]

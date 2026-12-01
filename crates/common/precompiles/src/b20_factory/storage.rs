@@ -40,20 +40,12 @@ impl<'a> B20FactoryStorage<'a> {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::{Address, B256, Bytes, address, keccak256};
+    use alloy_primitives::{Address, B256, Bytes, keccak256};
     use base_precompile_storage::{HashMapStorageProvider, StorageCtx};
     use revm::state::Bytecode;
 
     use super::FACTORY_MARKER_CODE_HASH;
     use crate::{B20FactoryStorage, B20Variant};
-
-    #[test]
-    fn factory_address_matches_canonical_precompile_address() {
-        assert_eq!(
-            B20FactoryStorage::ADDRESS,
-            address!("B20F000000000000000000000000000000000000")
-        );
-    }
 
     #[test]
     fn test_token_variant_compute_address_encodes_variant_and_hash_tail() {
@@ -139,14 +131,5 @@ mod tests {
                 "arbitrary code at B20-prefix address must not be reported as factory-initialized"
             );
         });
-    }
-
-    #[test]
-    fn variant_supported_versions_are_nonzero() {
-        // Each variant has its own match arm in supported_version() so adding a new
-        // variant without an explicit version is a compile error, preventing silent
-        // constant sharing.
-        assert!(B20Variant::Stablecoin.supported_version() > 0);
-        assert!(B20Variant::Asset.supported_version() > 0);
     }
 }

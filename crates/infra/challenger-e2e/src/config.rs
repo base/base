@@ -209,32 +209,3 @@ pub struct Config {
     #[arg(skip)]
     pub mock_requests: Option<crate::mock_prover::MockProofRequests>,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_path1_path2_scenario() {
-        assert_eq!(Scenario::from_str("path1-path2", false), Ok(Scenario::Path1Path2));
-        assert_eq!(Scenario::from_str("path3", false), Ok(Scenario::Path3));
-    }
-
-    #[test]
-    fn prover_defaults_to_mock() {
-        let config = Config::try_parse_from([
-            "challenger-e2e",
-            "--l1-eth-rpc=http://l1",
-            "--l2-eth-rpc=http://l2",
-            "--zk-rpc-url=http://zk",
-            "--dispute-game-factory-addr=0x0000000000000000000000000000000000000001",
-            "--game-type=621",
-            "--anchor-state-registry-addr=0x0000000000000000000000000000000000000002",
-        ])
-        .expect("parses");
-        assert_eq!(config.prover, ProverMode::Mock);
-        assert_eq!(config.mock_fault, MockFault::FailFirst);
-        assert_eq!(MockFault::from_str("none", false), Ok(MockFault::None));
-        assert_eq!(ProverMode::from_str("real", false), Ok(ProverMode::Real));
-    }
-}

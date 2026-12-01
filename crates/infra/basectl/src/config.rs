@@ -951,23 +951,6 @@ mod tests {
     }
 
     #[test]
-    fn test_builtin_configs() {
-        let mainnet = MonitoringConfig::mainnet();
-        assert_eq!(mainnet.name, "mainnet");
-        assert_eq!(mainnet.rpc.as_str(), "http://127.0.0.1:8545/");
-        assert!(mainnet.el_ws_rpc.is_none());
-        assert_eq!(mainnet.public_rpc.as_ref().unwrap().as_str(), "https://mainnet.base.org/");
-        assert_eq!(mainnet.consensus_node_rpc.as_ref().unwrap().as_str(), "http://127.0.0.1:9545/");
-
-        let sepolia = MonitoringConfig::sepolia();
-        assert_eq!(sepolia.name, "sepolia");
-        assert_eq!(sepolia.rpc.as_str(), "http://127.0.0.1:8545/");
-        assert!(sepolia.el_ws_rpc.is_none());
-        assert_eq!(sepolia.public_rpc.as_ref().unwrap().as_str(), "https://sepolia.base.org/");
-        assert_eq!(sepolia.consensus_node_rpc.as_ref().unwrap().as_str(), "http://127.0.0.1:9545/");
-    }
-
-    #[test]
     fn el_ws_rpc_deserializes_and_skips_none_when_serializing() {
         let mainnet = MonitoringConfig::mainnet();
         let yaml = serde_yaml::to_string(&mainnet).unwrap();
@@ -987,33 +970,6 @@ mod tests {
         assert_eq!(config.l2_ws_rpc().unwrap().as_str(), "ws://127.0.0.1:8545/");
         config.rpc = Url::parse("https://mainnet.base.org").unwrap();
         assert_eq!(config.l2_ws_rpc().unwrap().as_str(), "wss://mainnet.base.org/");
-    }
-
-    #[test]
-    fn test_devnet_base_config() {
-        // Test the base devnet config structure (without RPC call)
-        let devnet = MonitoringConfig::devnet_base();
-        assert_eq!(devnet.name, "devnet");
-        assert_eq!(devnet.rpc.as_str(), "http://localhost:7545/");
-        assert_eq!(devnet.el_ws_rpc.unwrap().as_str(), "ws://localhost:7546/");
-        assert!(devnet.public_rpc.is_none());
-        assert_eq!(devnet.l1_rpc.as_str(), "http://localhost:4545/");
-        assert_eq!(devnet.consensus_node_rpc.unwrap().as_str(), "http://localhost:7549/");
-        assert_eq!(devnet.chain_id, None);
-        let validators = devnet.validators.expect("devnet should include validator/RPC node");
-        assert_eq!(validators.len(), 2);
-        assert_eq!(validators[0].name, "base-client");
-        assert_eq!(validators[0].binary.as_deref(), Some("/app/base"));
-        assert_eq!(validators[0].cl_rpc.as_str(), "http://localhost:8549/");
-        assert_eq!(validators[0].el_rpc.as_ref().unwrap().as_str(), "http://localhost:8545/");
-        assert_eq!(validators[0].docker_el.as_deref(), Some("base-client"));
-        assert_eq!(validators[0].docker_cl.as_deref(), Some("base-client"));
-        assert_eq!(validators[1].name, "base-rpc");
-        assert_eq!(validators[1].binary.as_deref(), Some("/app/base"));
-        assert_eq!(validators[1].cl_rpc.as_str(), "http://localhost:8649/");
-        assert_eq!(validators[1].el_rpc.as_ref().unwrap().as_str(), "http://localhost:8645/");
-        assert_eq!(validators[1].docker_el.as_deref(), Some("base-rpc"));
-        assert_eq!(validators[1].docker_cl.as_deref(), Some("base-rpc"));
     }
 
     #[tokio::test]

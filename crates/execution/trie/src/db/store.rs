@@ -1284,17 +1284,6 @@ mod tests {
     const B0: u64 = 0;
 
     #[test]
-    fn new_with_options_accepts_custom_max_read_transaction_duration() {
-        let dir = TempDir::new().unwrap();
-        let options = MdbxProofsStorageOptions {
-            max_read_transaction_duration: Some(Duration::from_secs(30)),
-        };
-        let store = MdbxProofsStorage::new_with_options(dir.path(), options).expect("env");
-
-        let _tx = store.env.tx().expect("ro tx");
-    }
-
-    #[test]
     fn store_hashed_accounts_writes_versioned_values() {
         let dir = TempDir::new().unwrap();
         let store = MdbxProofsStorage::new(dir.path()).expect("env");

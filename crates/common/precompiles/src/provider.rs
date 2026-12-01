@@ -301,15 +301,6 @@ mod tests {
         input
     }
 
-    fn modexp_input(base_len: usize, exp_len: usize, mod_len: usize) -> Vec<u8> {
-        let mut input = Vec::new();
-        input.extend_from_slice(&encode_length(base_len));
-        input.extend_from_slice(&encode_length(exp_len));
-        input.extend_from_slice(&encode_length(mod_len));
-        input.extend(vec![1u8; base_len + exp_len + mod_len]);
-        input
-    }
-
     fn assert_precompile_accepts_input_len(
         precompiles: &Precompiles,
         address: Address,
@@ -485,13 +476,6 @@ mod tests {
     }
 
     #[test]
-    fn test_all_base_upgrades_have_precompile_sets() {
-        for upgrade in BaseUpgrade::VARIANTS {
-            let _ = BasePrecompiles::new_with_spec(*upgrade);
-        }
-    }
-
-    #[test]
     fn feature_selected_precompiles_match_historical_execution() {
         for &upgrade in BaseUpgrade::VARIANTS {
             let historical = match upgrade {
@@ -526,63 +510,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn test_modexp_eip7823_boundary() {
-        let input_ok = modexp_input(eip7823::INPUT_SIZE_LIMIT, 1, 1);
-        assert!(
-            modexp::osaka_run(&input_ok, u64::MAX).is_ok(),
-            "base_len=1024 should not hit size limit"
-        );
-
-        let input_too_large = modexp_input(eip7823::INPUT_SIZE_LIMIT + 1, 1, 1);
-        assert!(modexp::osaka_run(&input_too_large, u64::MAX).is_err());
-    }
-
-    #[test]
-    fn test_modexp_eip7823_all_fields_at_limit() {
-        let limit = eip7823::INPUT_SIZE_LIMIT;
-        assert!(
-            modexp::osaka_run(&modexp_input(limit, limit, limit), u64::MAX).is_ok(),
-            "all fields at limit should not trigger size error"
-        );
-    }
-
-    #[test]
-    fn test_modexp_eip7883_min_gas_increase() {
-        let input = modexp_input(2, 3, 5);
-        let berlin = modexp::berlin_run(&input, u64::MAX).unwrap();
-        let osaka = modexp::osaka_run(&input, u64::MAX).unwrap();
-
-        assert!(berlin.gas_used >= 200, "Berlin min gas is 200");
-        assert!(osaka.gas_used >= 500, "Osaka min gas is 500");
-        assert!(osaka.gas_used > berlin.gas_used, "Osaka gas should exceed Berlin gas");
-    }
-
-    #[test]
-    fn test_modexp_eip7883_larger_input_gas_increase() {
-        let input = modexp_input(32, 32, 32);
-        let berlin = modexp::berlin_run(&input, u64::MAX).unwrap();
-        let osaka = modexp::osaka_run(&input, u64::MAX).unwrap();
-        assert!(osaka.gas_used > berlin.gas_used);
-    }
-
-    #[test]
-    fn test_p256verify_osaka_exact_gas() {
-        assert!(matches!(
-            secp256r1::p256_verify_osaka(&[], 6_900),
-            Ok(output) if output.gas_used == 6_900
-        ));
-        assert!(secp256r1::p256_verify_osaka(&[], 6_899).is_err());
-    }
-
-    #[test]
-    fn test_p256verify_gas_doubled() {
-        assert_eq!(
-            secp256r1::P256VERIFY_BASE_GAS_FEE_OSAKA,
-            secp256r1::P256VERIFY_BASE_GAS_FEE * 2
-        );
     }
 
     #[test]

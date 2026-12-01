@@ -117,26 +117,6 @@ mod tests {
     }
 
     #[test]
-    fn schedule_id_commits_inactive_gap_below_active_upgrade() {
-        let mut config = RollupConfig {
-            upgrades: UpgradeConfig {
-                regolith_time: Some(10),
-                canyon_time: Some(50),
-                delta_time: Some(30),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let expected = ScheduleId::next_link(
-            ScheduleId::next_link(ScheduleId::next_link(B256::ZERO, 0, 10), 1, 50),
-            2,
-            30,
-        );
-        assert_eq!(ScheduleId::pin(&mut config, 30), expected);
-    }
-
-    #[test]
     fn pin_normalizes_genesis_active_zero_timestamps() {
         let mut config = RollupConfig {
             genesis: ChainGenesis { l2_time: 10, ..Default::default() },

@@ -121,17 +121,12 @@ mod tests {
 
     use clap::Parser;
 
-    use super::{L1_RPC_TIMEOUT, L1ClientArgs};
+    use super::L1ClientArgs;
 
     #[derive(Parser)]
     struct Command {
         #[command(flatten)]
         args: L1ClientArgs,
-    }
-
-    #[test]
-    fn defaults_l1_rpc_timeout_to_fifteen_seconds() {
-        assert_eq!(L1ClientArgs::default().l1_rpc_timeout, L1_RPC_TIMEOUT);
     }
 
     #[test]
@@ -148,20 +143,6 @@ mod tests {
         .args;
 
         assert_eq!(args.l1_rpc_timeout, Duration::from_millis(2500));
-    }
-
-    #[test]
-    fn finalized_poll_interval_defaults_to_none() {
-        let args = Command::parse_from([
-            "base-consensus",
-            "--l1-eth-rpc",
-            "http://localhost:8545",
-            "--l1-beacon",
-            "http://localhost:5052",
-        ])
-        .args;
-
-        assert_eq!(args.l1_finalized_poll_interval, None);
     }
 
     #[test]

@@ -16,12 +16,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_bundle_default() {
-        let bundle = Bundle::default();
-        assert!(bundle.txs.is_empty());
-    }
-
-    #[test]
     fn test_bundle_serialization() {
         let bundle = Bundle { txs: vec![] };
 
@@ -42,13 +36,5 @@ mod tests {
 
         let bundle: Bundle = serde_json::from_str(json).unwrap();
         assert!(bundle.txs.is_empty());
-    }
-
-    #[test]
-    fn test_bundle_clone_and_eq() {
-        let bundle = Bundle { txs: vec![] };
-
-        let cloned = bundle.clone();
-        assert_eq!(bundle, cloned);
     }
 }

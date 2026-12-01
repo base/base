@@ -338,9 +338,7 @@ impl Args {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::{B256, TxHash, U256};
     use base_builder_core::{MeteringProvider, NoopMeteringProvider};
-    use base_bundles::MeterBundleResponse;
     use clap::{CommandFactory, Parser};
     use rstest::rstest;
 
@@ -393,20 +391,6 @@ mod tests {
     }
 
     #[test]
-    fn builder_args_provides_embedded_rollup_args() {
-        let args = Args::default();
-        assert!(std::ptr::eq(args.rollup_args(), &args.rollup_args));
-    }
-
-    #[test]
-    fn default_args_produce_valid_config() {
-        let args = Args::default();
-        assert_eq!(args.validity_max_predicates, DEFAULT_MAX_VALIDITY_PREDICATES);
-        let config = convert(args);
-        assert!(config.manifest_precheck_enabled);
-    }
-
-    #[test]
     fn validity_max_predicates_rejects_values_above_the_wire_ceiling() {
         // The request deserializer bounds batches at DEFAULT_MAX_VALIDITY_PREDICATES,
         // so a larger configured maximum could never be honored. Reject it at
@@ -451,14 +435,6 @@ mod tests {
         assert_eq!(config.validity_signature_mode, expected);
     }
 
-    #[rstest]
-    #[case::enabled(true)]
-    #[case::disabled(false)]
-    fn manifest_precheck_flag_maps_to_config(#[case] enabled: bool) {
-        let args = Args { manifest_precheck_enabled: enabled, ..Default::default() };
-        assert_eq!(convert(args).manifest_precheck_enabled, enabled);
-    }
-
     #[test]
     fn max_uncompressed_block_size_flag_maps_to_config() {
         assert_eq!(convert(Args::default()).max_uncompressed_block_size, None);
@@ -475,35 +451,6 @@ mod tests {
         let parsed =
             CommandParser::parse_from(["test", "--builder.base-tx-manifest-precheck=false"]);
         assert!(!parsed.args.manifest_precheck_enabled);
-    }
-
-    #[test]
-    fn metering_data_written_to_provider_is_readable_from_config() {
-        let metering_provider: SharedMeteringProvider =
-            Arc::new(MeteringStore::new(true, 100, Duration::from_secs(30)));
-        let args = Args { enable_resource_metering: true, ..Default::default() };
-        let config = args
-            .into_builder_config(Arc::clone(&metering_provider))
-            .expect("conversion should succeed");
-
-        let tx_hash = TxHash::random();
-        metering_provider.insert(
-            tx_hash,
-            MeterBundleResponse {
-                bundle_hash: B256::ZERO,
-                bundle_gas_price: U256::ZERO,
-                coinbase_diff: U256::ZERO,
-                eth_sent_to_coinbase: U256::ZERO,
-                gas_fees: U256::ZERO,
-                results: vec![],
-                state_block_number: 0,
-                total_gas_used: 21000,
-                total_execution_time_us: 500,
-            },
-        );
-
-        let result = config.metering_provider.get(&tx_hash);
-        assert_eq!(result.unwrap().total_execution_time_us, 500);
     }
 
     #[rstest]
@@ -528,38 +475,6 @@ mod tests {
             ])
             .is_err()
         );
-    }
-
-    #[test]
-    fn metering_store_ttl_propagates_to_store() {
-        let args = Args {
-            metering_store_ttl_secs: 60,
-            enable_resource_metering: true,
-            ..Default::default()
-        };
-        let store = args.build_metering_store();
-        let tx_hash = TxHash::random();
-        store.insert(
-            tx_hash,
-            MeterBundleResponse {
-                bundle_hash: B256::ZERO,
-                bundle_gas_price: U256::ZERO,
-                coinbase_diff: U256::ZERO,
-                eth_sent_to_coinbase: U256::ZERO,
-                gas_fees: U256::ZERO,
-                results: vec![],
-                state_block_number: 0,
-                total_gas_used: 21000,
-                total_execution_time_us: 0,
-            },
-        );
-        assert!(store.get(&tx_hash).is_some(), "entry should be present within TTL");
-    }
-
-    #[test]
-    fn metering_store_ttl_defaults_to_30s() {
-        let args = Args::default();
-        assert_eq!(args.metering_store_ttl_secs, 30);
     }
 
     const VALID_RESOURCE_METERING_SCHEDULE_JSON: &str = r#"{

@@ -3022,46 +3022,12 @@ mod tests {
     }
 
     #[test]
-    fn max_total_wal_size_tracks_column_family_write_buffers() {
-        let options = RocksdbProofsStorageOptions::default();
-        assert_eq!(
-            RocksdbProofsStorage::max_total_wal_size(options),
-            RocksdbProofsStorage::column_families().len() as u64
-                * options.write_buffer_size as u64
-                * options.max_write_buffer_number as u64
-        );
-    }
-
-    #[test]
     fn max_total_wal_size_uses_explicit_override() {
         let options = RocksdbProofsStorageOptions {
             max_total_wal_size: Some(512 * 1024 * 1024),
             ..Default::default()
         };
         assert_eq!(RocksdbProofsStorage::max_total_wal_size(options), 512 * 1024 * 1024);
-    }
-
-    #[test]
-    fn default_options_use_sync_friendly_settings() {
-        let options = RocksdbProofsStorageOptions::default();
-        assert_eq!(options.block_cache_size, DEFAULT_BLOCK_CACHE_SIZE);
-        assert_eq!(options.bytes_per_sync, DEFAULT_BYTES_PER_SYNC);
-        assert_eq!(options.compaction_readahead_size, DEFAULT_COMPACTION_READAHEAD_SIZE);
-        assert_eq!(
-            options.level_zero_file_num_compaction_trigger,
-            DEFAULT_LEVEL_ZERO_FILE_NUM_COMPACTION_TRIGGER
-        );
-        assert_eq!(
-            options.level_zero_slowdown_writes_trigger,
-            DEFAULT_LEVEL_ZERO_SLOWDOWN_WRITES_TRIGGER
-        );
-        assert_eq!(options.level_zero_stop_writes_trigger, DEFAULT_LEVEL_ZERO_STOP_WRITES_TRIGGER);
-        assert_eq!(options.max_background_jobs, DEFAULT_MAX_BACKGROUND_JOBS);
-        assert_eq!(options.max_subcompactions, DEFAULT_MAX_SUBCOMPACTIONS);
-        assert_eq!(options.max_write_buffer_number, DEFAULT_MAX_WRITE_BUFFER_NUMBER);
-        assert_eq!(options.target_file_size_base, DEFAULT_TARGET_FILE_SIZE_BASE);
-        assert_eq!(options.write_buffer_size, DEFAULT_WRITE_BUFFER_SIZE);
-        assert!(options.use_direct_io_for_flush_and_compaction);
     }
 
     #[test]

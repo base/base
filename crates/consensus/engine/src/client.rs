@@ -482,27 +482,6 @@ mod tests {
                 .unwrap();
     }
 
-    /// `rpc_client` with a `wss://` URL uses the same WS branch as `ws://`; confirm the
-    /// scheme match is not accidentally limited to the plain `ws` variant.
-    #[tokio::test]
-    async fn rpc_client_wss_scheme_uses_ws_branch() {
-        // We can't complete a TLS handshake in a unit test without certificates, so instead
-        // we verify that an `https://`-normalised URL builds without issue (proving the
-        // scheme-match logic covers both ws/wss) and that a `wss://` URL triggers the WS
-        // branch (which would panic with a different message than the HTTP path if it tried
-        // to connect to a non-existent server).
-        //
-        // The non-TLS `ws://` path is already exercised in `rpc_client_ws_scheme_connects`.
-        // Here we just assert the branch selection is correct by building the HTTP fallback
-        // for an `https://` URL — demonstrating the else-arm handles it rather than the ws arm.
-        let addr: Url = "https://127.0.0.1:9999".parse().unwrap();
-        let jwt = JwtSecret::random();
-        let _provider =
-            BaseEngineClient::<RootProvider, RootProvider<Base>>::rpc_client::<Base>(addr, jwt)
-                .await
-                .unwrap();
-    }
-
     /// `EngineClientBuilder::build` with an `http://` L2 URL must succeed without a live server.
     #[tokio::test]
     async fn engine_client_builder_http_builds() {

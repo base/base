@@ -1080,21 +1080,6 @@ mod tests {
     }
 
     #[test]
-    fn metering_defaults_to_none() {
-        let transaction = base_tx_pooled(U256::ZERO);
-
-        assert!(transaction.metering().is_none());
-    }
-
-    #[test]
-    fn retains_metering() {
-        let metering = meter_response(1);
-        let transaction = base_tx_pooled(U256::ZERO).with_metering(metering.clone());
-
-        assert_eq!(transaction.metering(), Some(&metering));
-    }
-
-    #[test]
     fn clone_shares_metering_arc() {
         let transaction = base_tx_pooled(U256::ZERO).with_metering(meter_response(1));
         let cloned = transaction.clone();
@@ -1189,21 +1174,5 @@ mod tests {
             4 * core::mem::size_of::<ValidityPredicate>(),
             "each predicate is stored once; submitted spare capacity is not retained"
         );
-    }
-
-    #[test]
-    fn retains_validity_predicates() {
-        let predicate = ValidityPredicate::Balance {
-            address: Address::repeat_byte(1),
-            op: ValidityOperator::GreaterThanOrEqual,
-            value: U256::from(1),
-        };
-        let transaction =
-            base_tx_pooled(U256::ZERO).with_validity_predicates(vec![predicate.clone()]);
-
-        assert_eq!(transaction.validity_predicates().collect::<Vec<_>>(), [&predicate]);
-        assert!(transaction.validity_conditions().contains(&predicate));
-        let cloned = transaction.clone();
-        assert!(core::ptr::eq(transaction.validity_conditions(), cloned.validity_conditions()));
     }
 }

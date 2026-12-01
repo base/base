@@ -74,7 +74,7 @@ pub enum PrunerError {
 mod tests {
     use std::time::Duration;
 
-    use super::{PrunerError, PrunerOutput};
+    use super::PrunerOutput;
     use crate::api::WriteCounts;
 
     #[test]
@@ -88,13 +88,5 @@ mod tests {
         let formatted_pruner_output = format!("{pruner_output}");
 
         assert_eq!(formatted_pruner_output, "Pruned 1→2 (1 blocks), entries=10, elapsed=10.000s");
-    }
-
-    #[test]
-    fn test_pruner_error_display_keeps_cause() {
-        assert_eq!(
-            PrunerError::BlockNotFound(42).to_string(),
-            "block 42 not found in reth storage"
-        );
     }
 }

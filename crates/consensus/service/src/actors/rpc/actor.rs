@@ -254,27 +254,4 @@ mod tests {
         let result = launch_rpc_server(&launcher, RpcModule::new(())).await;
         assert!(result.is_ok());
     }
-
-    #[tokio::test]
-    async fn test_launch_with_modules() {
-        let launcher = RpcBuilder {
-            socket: SocketAddr::from(([127, 0, 0, 1], 8081)),
-            no_restart: false,
-            enable_admin: false,
-            admin_persistence: None,
-            ws_enabled: false,
-            dev_enabled: false,
-            http_timeout: Duration::from_secs(60),
-            max_concurrent_requests: NonZeroUsize::new(1024).expect("nonzero"),
-            execution_forwarding_endpoint: None,
-        };
-        let mut modules = RpcModule::new(());
-
-        modules.merge(RpcModule::new(())).expect("module merge");
-        modules.merge(RpcModule::new(())).expect("module merge");
-        modules.merge(RpcModule::new(())).expect("module merge");
-
-        let result = launch_rpc_server(&launcher, modules).await;
-        assert!(result.is_ok());
-    }
 }

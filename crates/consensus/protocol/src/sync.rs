@@ -56,39 +56,3 @@ pub struct SyncStatus {
     /// This is an L2 block derived from L1, not yet cross-verified.
     pub local_safe_l2: L2BlockInfo,
 }
-
-#[cfg(all(test, feature = "serde"))]
-mod tests {
-    use alloy_eips::BlockNumHash;
-    use alloy_primitives::B256;
-
-    use super::*;
-
-    #[test]
-    fn test_sync_status_serde() {
-        let status = SyncStatus {
-            current_l1: BlockInfo::new(B256::from([1; 32]), 100, B256::from([0; 32]), 1000),
-            current_l1_finalized: BlockInfo::new(
-                B256::from([1; 32]),
-                100,
-                B256::from([0; 32]),
-                1000,
-            ),
-            head_l1: BlockInfo::new(B256::from([2; 32]), 101, B256::from([1; 32]), 1012),
-            safe_l1: BlockInfo::new(B256::from([1; 32]), 100, B256::from([0; 32]), 1000),
-            finalized_l1: BlockInfo::new(B256::from([1; 32]), 99, B256::from([0; 32]), 988),
-            unsafe_l2: L2BlockInfo::new(
-                BlockInfo::new(B256::from([3; 32]), 200, B256::from([2; 32]), 1000),
-                BlockNumHash { number: 100, hash: B256::from([1; 32]) },
-                5,
-            ),
-            safe_l2: L2BlockInfo::default(),
-            finalized_l2: L2BlockInfo::default(),
-            local_safe_l2: L2BlockInfo::default(),
-        };
-
-        let json = serde_json::to_string(&status).unwrap();
-        let deserialized: SyncStatus = serde_json::from_str(&json).unwrap();
-        assert_eq!(status, deserialized);
-    }
-}

@@ -459,11 +459,6 @@ mod tests {
     }
 
     #[test]
-    fn proofs_default_to_disabled() {
-        assert!(!parse_config(&[]).proofs);
-    }
-
-    #[test]
     fn applies_da_batch_inbox_override() {
         let inbox = address!("3333333333333333333333333333333333333333");
         let config = parse_config(&[

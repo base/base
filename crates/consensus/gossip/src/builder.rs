@@ -323,10 +323,4 @@ mod tests {
         assert_eq!(configured.ban_threshold, -100.0);
         assert_eq!(configured.ban_duration, Duration::from_secs(60 * 60));
     }
-
-    #[tokio::test]
-    async fn build_leaves_peer_monitoring_unset_by_default() {
-        let (driver, _signer_tx) = test_builder().build().unwrap();
-        assert!(driver.peer_monitoring.is_none());
-    }
 }

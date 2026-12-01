@@ -34,35 +34,3 @@ impl ShadowSequencingState {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use alloy_primitives::B256;
-    use base_protocol::{BlockInfo, L2BlockInfo};
-
-    use super::ShadowSequencingState;
-
-    fn head(number: u64) -> L2BlockInfo {
-        L2BlockInfo {
-            block_info: BlockInfo {
-                number,
-                hash: B256::with_last_byte(number as u8),
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn new_state_is_not_awaiting_reconciliation() {
-        let state = ShadowSequencingState::new(head(0)).unwrap();
-        assert!(!state.is_awaiting_reconciliation());
-    }
-
-    #[test]
-    fn abort_reconciliation_is_a_no_op_without_a_task() {
-        let mut state = ShadowSequencingState::new(head(0)).unwrap();
-        state.abort_reconciliation();
-        assert!(state.reconciliation_task.is_none());
-    }
-}

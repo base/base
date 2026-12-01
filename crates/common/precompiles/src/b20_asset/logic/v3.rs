@@ -2153,22 +2153,6 @@ mod tests {
 
     // --- reads ---
 
-    #[test]
-    fn decimals_reads_storage() {
-        let mut tok = token();
-        assert_eq!(LOGIC.decimals(&tok).unwrap(), 6);
-        tok.accounting_mut().decimals = 18;
-        assert_eq!(LOGIC.decimals(&tok).unwrap(), 18);
-    }
-
-    #[test]
-    fn is_initialized_reflects_storage() {
-        let mut tok = token();
-        assert!(LOGIC.is_initialized(&tok).unwrap());
-        tok.accounting_mut().initialized = false;
-        assert!(!LOGIC.is_initialized(&tok).unwrap());
-    }
-
     // --- ERC-8056 scheduled multiplier (V2 divergences) ---
 
     #[test]

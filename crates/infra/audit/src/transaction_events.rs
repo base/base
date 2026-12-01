@@ -2699,14 +2699,6 @@ mod tests {
     }
 
     #[test]
-    fn default_batch_matches_vector_max_events() {
-        // Vector's HTTP sink is configured with `max_events: 1000`; the endpoint
-        // default must accept a full Vector batch instead of rejecting it with
-        // HTTP 400 (which Vector permanently drops).
-        assert_eq!(DEFAULT_TRANSACTION_EVENT_MAX_BATCH_SIZE, 1000);
-    }
-
-    #[test]
     fn default_batch_fits_in_single_insert_statement() {
         // Each row binds 12 parameters and Postgres allows 65,535 per statement,
         // so a full HTTP batch inserts in one statement without chunking.

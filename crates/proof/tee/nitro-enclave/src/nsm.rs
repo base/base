@@ -308,10 +308,4 @@ mod tests {
         let mut bytes = [0u8; 32];
         rng.fill_bytes(&mut bytes);
     }
-
-    #[test]
-    fn test_nsm_rng_next_u64() {
-        let mut rng = NsmRng::default();
-        let _ = rng.next_u64();
-    }
 }

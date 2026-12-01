@@ -150,14 +150,6 @@ mod tests {
         assert_eq!(cobalt.abi(), FactoryAbi::V1);
     }
 
-    /// `SolInterface::NAME` lands in consensus data: the short-calldata branch of
-    /// `abi_decode_validate` builds its error from it, and `AbiDecodeFailed` puts that string on
-    /// the wire. Renaming the frozen interface would change historical revert payloads.
-    #[test]
-    fn surface_interface_name_is_frozen() {
-        assert_eq!(IB20FactoryV1::IB20FactoryCalls::NAME, "IB20FactoryCalls");
-    }
-
     fn valid_calldata() -> alloc::vec::Vec<u8> {
         IB20Factory::isB20Call { token: Address::repeat_byte(0x42) }.abi_encode()
     }

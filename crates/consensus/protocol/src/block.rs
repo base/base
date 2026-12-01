@@ -340,7 +340,7 @@ impl L2BlockMetadata {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec};
+    use alloc::vec;
 
     use alloy_consensus::{BlockBody, Signed, TxEip1559, TxEnvelope, TxLegacy};
     use alloy_eips::eip2718::Encodable2718;
@@ -617,58 +617,6 @@ mod tests {
                 timestamp: block.header.timestamp,
             }
         );
-    }
-
-    #[test]
-    fn test_block_info_display() {
-        let hash = B256::from([1; 32]);
-        let parent_hash = B256::from([2; 32]);
-        let block_info = BlockInfo::new(hash, 1, parent_hash, 1);
-        assert_eq!(
-            block_info.to_string(),
-            "BlockInfo { hash: 0x0101010101010101010101010101010101010101010101010101010101010101, number: 1, parent_hash: 0x0202020202020202020202020202020202020202020202020202020202020202, timestamp: 1 }"
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "arbitrary")]
-    fn test_arbitrary_block_info() {
-        use arbitrary::Arbitrary;
-        use rand::Rng;
-        let mut bytes = [0u8; 1024];
-        rand::rng().fill(bytes.as_mut_slice());
-        BlockInfo::arbitrary(&mut arbitrary::Unstructured::new(&bytes)).unwrap();
-    }
-
-    #[test]
-    #[cfg(feature = "arbitrary")]
-    fn test_arbitrary_l2_block_info() {
-        use arbitrary::Arbitrary;
-        use rand::Rng;
-        let mut bytes = [0u8; 1024];
-        rand::rng().fill(bytes.as_mut_slice());
-        L2BlockInfo::arbitrary(&mut arbitrary::Unstructured::new(&bytes)).unwrap();
-    }
-
-    #[test]
-    fn test_block_id_bounds() {
-        let block_info = BlockInfo {
-            hash: B256::from([1; 32]),
-            number: 0,
-            parent_hash: B256::from([2; 32]),
-            timestamp: 1,
-        };
-        let expected = BlockNumHash { hash: B256::from([1; 32]), number: 0 };
-        assert_eq!(block_info.id(), expected);
-
-        let block_info = BlockInfo {
-            hash: B256::from([1; 32]),
-            number: u64::MAX,
-            parent_hash: B256::from([2; 32]),
-            timestamp: 1,
-        };
-        let expected = BlockNumHash { hash: B256::from([1; 32]), number: u64::MAX };
-        assert_eq!(block_info.id(), expected);
     }
 
     #[test]

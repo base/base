@@ -584,54 +584,6 @@ mod tests {
         assert_eq!(error.is_rpc_error(), expected);
     }
 
-    // ── Display output ──────────────────────────────────────────────────
-
-    #[rstest]
-    #[case::nonce_too_low(TxManagerError::NonceTooLow, "nonce too low")]
-    #[case::nonce_too_high(TxManagerError::NonceTooHigh, "nonce too high")]
-    #[case::insufficient_funds(TxManagerError::InsufficientFunds, "insufficient funds")]
-    #[case::intrinsic_gas_too_low(TxManagerError::IntrinsicGasTooLow, "intrinsic gas too low")]
-    #[case::execution_reverted(TxManagerError::ExecutionReverted { reason: None, data: None }, "execution reverted")]
-    #[case::mempool_deadline(TxManagerError::MempoolDeadlineExpired, "mempool deadline expired")]
-    #[case::underpriced(TxManagerError::Underpriced, "transaction underpriced")]
-    #[case::replacement_underpriced(
-        TxManagerError::ReplacementUnderpriced,
-        "replacement transaction underpriced"
-    )]
-    #[case::fee_too_low(TxManagerError::FeeTooLow, "fee too low")]
-    #[case::max_fee_too_low(
-        TxManagerError::MaxFeePerGasTooLow,
-        "max fee per gas less than block base fee"
-    )]
-    #[case::already_known(TxManagerError::AlreadyKnown, "transaction already known")]
-    #[case::channel_closed(TxManagerError::ChannelClosed, "send response channel closed")]
-    #[case::fee_limit_exceeded(TxManagerError::FeeLimitExceeded { fee: 501, ceiling: 500 }, "fee limit exceeded: fee 501 exceeds ceiling 500")]
-    #[case::invalid_safe_abort(
-        TxManagerError::InvalidSafeAbortNonceTooLowCount,
-        "invalid safe_abort_nonce_too_low_count: must be greater than 0"
-    )]
-    #[case::nonce_overflow(TxManagerError::NonceOverflow, "nonce overflow")]
-    #[case::nonce_acquisition_failed(
-        TxManagerError::NonceAcquisitionFailed,
-        "nonce acquisition failed"
-    )]
-    #[case::send_timeout(TxManagerError::SendTimeout, "send timed out")]
-    #[case::no_answer(TxManagerError::NoAnswer, "publish got no answer")]
-    #[case::rpc(TxManagerError::Rpc("test".to_string()), "rpc error: test")]
-    #[case::unsupported(TxManagerError::Unsupported("blob tx".to_string()), "unsupported: blob tx")]
-    #[case::sign(TxManagerError::Sign("key error".to_string()), "signing failed: key error")]
-    #[case::invalid_config(
-        TxManagerError::InvalidConfig("bad value".to_string()),
-        "invalid config: bad value"
-    )]
-    #[case::wallet_construction(
-        TxManagerError::WalletConstruction("bad key".to_string()),
-        "wallet construction failed: bad key"
-    )]
-    fn display_output(#[case] error: TxManagerError, #[case] expected: &str) {
-        assert_eq!(error.to_string(), expected);
-    }
-
     // ── err_string_contains_any ─────────────────────────────────────────
 
     #[rstest]

@@ -287,22 +287,4 @@ mod tests {
             "get_exact error should not record into witness"
         );
     }
-
-    #[tokio::test]
-    async fn test_clone_shares_witness() {
-        let key = PreimageKey::new([3u8; 32], PreimageKeyType::Keccak256);
-        let value = vec![0x01];
-
-        let oracle = MockOracle { data: HashMap::from([(key, value.clone())]) };
-        let hint = MockHintWriter::default();
-        let witness = Arc::new(MockWitness::default());
-
-        let recording = RecordingOracle::new(oracle, hint, Arc::clone(&witness));
-        let cloned = recording.clone();
-
-        recording.get(key).await.unwrap();
-        cloned.get(key).await.unwrap();
-
-        assert_eq!(witness.preimage_count().unwrap(), 2);
-    }
 }

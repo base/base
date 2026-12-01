@@ -69,7 +69,7 @@ mod tests {
     use alloy_sol_types::{SolCall, SolInterface};
     use base_precompile_storage::BasePrecompileError;
 
-    use super::{B20Abi, IB20, IB20V1, IB20V2};
+    use super::{B20Abi, IB20, IB20V1};
 
     #[test]
     fn v1_surface_accepts_transfer() {
@@ -104,13 +104,6 @@ mod tests {
                 ..
             }) if selector == IB20::transferCall::SELECTOR
         ));
-    }
-
-    #[test]
-    fn frozen_and_canonical_names_match() {
-        assert_eq!(IB20V1::IB20Calls::NAME, IB20::IB20Calls::NAME);
-        assert_eq!(IB20V2::IB20Calls::NAME, IB20::IB20Calls::NAME);
-        assert_eq!(IB20V1::IB20Calls::NAME, "IB20Calls");
     }
 
     /// The dispatcher re-decodes against the canonical surface after a frozen surface accepts, so

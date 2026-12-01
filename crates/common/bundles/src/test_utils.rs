@@ -77,8 +77,6 @@ pub fn create_test_meter_bundle_response() -> MeterBundleResponse {
 
 #[cfg(test)]
 mod tests {
-    use alloy_consensus::Transaction;
-
     use super::*;
     use crate::traits::BundleExtensions;
 
@@ -87,38 +85,5 @@ mod tests {
         let bundle = create_bundle_from_txn_data();
         assert_eq!(bundle.txs.len(), 1);
         assert_eq!(bundle.txn_hashes()[0], TXN_HASH);
-    }
-
-    #[test]
-    fn test_create_transaction() {
-        let alice = PrivateKeySigner::random();
-        let bob = PrivateKeySigner::random();
-
-        let tx = create_transaction(alice, 5, bob.address(), U256::from(1000));
-
-        assert_eq!(tx.gas_limit(), 21_000);
-    }
-
-    #[test]
-    fn test_create_test_bundle() {
-        let alice = PrivateKeySigner::random();
-        let bob = PrivateKeySigner::random();
-
-        let tx1 = create_transaction(alice.clone(), 1, bob.address(), U256::from(100));
-        let tx2 = create_transaction(alice, 2, bob.address(), U256::from(200));
-
-        let bundle = create_test_bundle(vec![tx1, tx2]);
-
-        assert_eq!(bundle.txs.len(), 2);
-    }
-
-    #[test]
-    fn test_create_test_meter_bundle_response() {
-        let response = create_test_meter_bundle_response();
-
-        assert_eq!(response.bundle_gas_price, U256::ZERO);
-        assert_eq!(response.coinbase_diff, U256::ZERO);
-        assert!(response.results.is_empty());
-        assert_eq!(response.state_block_number, 0);
     }
 }

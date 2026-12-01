@@ -1134,18 +1134,6 @@ mod tests {
     // --- reads ---
 
     #[rstest]
-    fn currency_reads_storage(#[from(token)] tok: Tok) {
-        assert_eq!(LOGIC.currency(&tok).unwrap(), "USD");
-    }
-
-    #[rstest]
-    fn is_initialized_reflects_storage(#[from(token)] mut tok: Tok) {
-        assert!(LOGIC.is_initialized(&tok).unwrap());
-        tok.accounting_mut().initialized = false;
-        assert!(!LOGIC.is_initialized(&tok).unwrap());
-    }
-
-    #[rstest]
     fn domain_separator_is_deterministic_and_chain_specific(#[from(token)] tok: Tok) {
         assert_eq!(
             LOGIC.domain_separator(&tok, CHAIN_ID).unwrap(),

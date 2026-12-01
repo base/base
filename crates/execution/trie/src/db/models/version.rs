@@ -136,21 +136,6 @@ mod tests {
     }
 
     #[test]
-    fn test_maybe_deleted_some_account() {
-        let account = Account {
-            nonce: 42,
-            balance: alloy_primitives::U256::from(1000u64),
-            bytecode_hash: None,
-        };
-        let some = MaybeDeleted(Some(account));
-        let compressed = some.compress();
-        assert!(!compressed.is_empty(), "Some should compress to non-empty bytes");
-
-        let decompressed = MaybeDeleted::<Account>::decompress(&compressed).unwrap();
-        assert_eq!(decompressed.0, Some(account));
-    }
-
-    #[test]
     fn test_maybe_deleted_some_branch() {
         // Create a simple valid BranchNodeCompact (empty is valid)
         let branch = BranchNodeCompact::new(

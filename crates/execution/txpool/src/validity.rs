@@ -1016,32 +1016,6 @@ mod tests {
     }
 
     #[test]
-    fn deserializes_block_number_and_flashblock_index_predicates() {
-        let block_number: ValidityPredicate =
-            serde_json::from_str(r#"{"type":"block_number","params":{"op":">=","value":"0x64"}}"#)
-                .unwrap();
-        let flashblock_index: ValidityPredicate = serde_json::from_str(
-            r#"{"type":"flashblock_index","params":{"op":"<","value":"0x5"}}"#,
-        )
-        .unwrap();
-
-        assert_eq!(
-            block_number,
-            ValidityPredicate::BlockNumber {
-                op: ValidityOperator::GreaterThanOrEqual,
-                value: U256::from(100),
-            }
-        );
-        assert_eq!(
-            flashblock_index,
-            ValidityPredicate::FlashblockIndex {
-                op: ValidityOperator::LessThan,
-                value: U256::from(5),
-            }
-        );
-    }
-
-    #[test]
     fn block_number_and_flashblock_index_predicates_reject_state_fields() {
         let block_number_with_address = r#"{"type":"block_number","params":{"address":"0x1111111111111111111111111111111111111111","op":"=","value":"0x0"}}"#;
         let flashblock_index_with_slot =

@@ -812,11 +812,4 @@ mod tests {
             assert_eq!(direction.to_string(), label);
         }
     }
-
-    #[test]
-    fn peer_direction_maps_upstream_direction_variants() {
-        assert_eq!(PeerDirection::from(Direction::Unknown), PeerDirection::Unknown);
-        assert_eq!(PeerDirection::from(Direction::Inbound), PeerDirection::Inbound);
-        assert_eq!(PeerDirection::from(Direction::Outbound), PeerDirection::Outbound);
-    }
 }

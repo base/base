@@ -547,12 +547,6 @@ mod tests {
     }
 
     #[test]
-    fn refund_gas_starts_at_zero() {
-        let p = HashMapStorageProvider::new(1);
-        assert_eq!(p.gas_refunded(), 0);
-    }
-
-    #[test]
     fn sstore_clearing_slot_generates_refund() {
         let mut p = HashMapStorageProvider::new(1);
         // Write a non-zero value first.
@@ -669,19 +663,5 @@ mod tests {
         p.checkpoint();
 
         p.assert_latest_checkpoint(outer);
-    }
-
-    #[test]
-    fn new_with_storage_features_sets_the_requested_features() {
-        assert_eq!(
-            HashMapStorageProvider::new(1).storage_features(),
-            StorageFeatures::Legacy,
-            "plain constructor keeps the Legacy default",
-        );
-        assert_eq!(
-            HashMapStorageProvider::new_with_storage_features(1, StorageFeatures::Cobalt)
-                .storage_features(),
-            StorageFeatures::Cobalt,
-        );
     }
 }

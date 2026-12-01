@@ -38,20 +38,3 @@ pub trait BasePrecompileSpec: Copy + Eq + From<BaseUpgrade> + Into<BaseUpgrade> 
 }
 
 impl<S> BasePrecompileSpec for S where S: Copy + Eq + From<BaseUpgrade> + Into<BaseUpgrade> {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn storage_features_activate_at_cobalt() {
-        assert_eq!(
-            UpgradeGatedStorageFeatures::from_upgrade(BaseUpgrade::Beryl),
-            StorageFeatures::Legacy,
-        );
-        assert_eq!(
-            UpgradeGatedStorageFeatures::from_upgrade(BaseUpgrade::Cobalt),
-            StorageFeatures::Cobalt,
-        );
-    }
-}

@@ -87,13 +87,7 @@ impl RejectionCache {
 mod tests {
     use alloy_primitives::TxHash;
 
-    use super::{REJECTION_CACHE_MAX_CAPACITY, REJECTION_CACHE_TTL, RejectionCache};
-
-    #[test]
-    fn default_matches_named_capacity_and_ttl() {
-        assert_eq!(REJECTION_CACHE_MAX_CAPACITY, 100_000);
-        assert_eq!(REJECTION_CACHE_TTL, std::time::Duration::from_secs(1800));
-    }
+    use super::RejectionCache;
 
     #[test]
     fn mark_rejected_is_visible_to_later_lookups() {

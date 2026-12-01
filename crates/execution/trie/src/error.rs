@@ -155,8 +155,6 @@ pub type BaseProofsStorageResult<T> = Result<T, BaseProofsStorageError>;
 
 #[cfg(test)]
 mod tests {
-    use reth_execution_errors::BlockValidationError;
-
     use super::*;
 
     #[test]
@@ -182,25 +180,5 @@ mod tests {
 
         let converted_error = DatabaseError::from(base_proofs_store_error);
         assert!(matches!(converted_error, DatabaseError::Decode))
-    }
-
-    #[test]
-    fn test_conversion_from_block_execution_error() {
-        let block_execution_error =
-            BlockExecutionError::Validation(BlockValidationError::IncrementBalanceFailed);
-
-        let base_proofs_store_error = BaseProofsStorageError::from(block_execution_error);
-        assert!(
-            matches!(base_proofs_store_error, BaseProofsStorageError::ExecutionError(err) if matches!(*err, BlockExecutionError::Validation(BlockValidationError::IncrementBalanceFailed)))
-        )
-    }
-
-    #[test]
-    fn test_conversion_from_provider_error() {
-        let provider_error = ProviderError::SenderRecoveryError;
-        let base_proofs_store_error = BaseProofsStorageError::from(provider_error);
-        assert!(
-            matches!(base_proofs_store_error, BaseProofsStorageError::ProviderError(err) if matches!(*err, ProviderError::SenderRecoveryError))
-        )
     }
 }

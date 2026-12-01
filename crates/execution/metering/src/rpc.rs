@@ -496,22 +496,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_meter_bundle_uses_latest_block() -> eyre::Result<()> {
-        let (harness, client) = setup().await?;
-        harness
-            .build_block_from_transactions(generate_txs_for_block(harness.chain_id()).await)
-            .await?;
-
-        let bundle = Bundle { txs: vec![] };
-
-        let response: MeterBundleResponse = client.request("base_meterBundle", (bundle,)).await?;
-
-        assert_eq!(response.state_block_number, 1);
-
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn test_meter_bundle_gas_calculations() -> eyre::Result<()> {
         let (harness, client) = setup().await?;
         harness

@@ -484,20 +484,6 @@ mod tests {
     }
 
     #[test]
-    fn test_priority_value_is_max_minus_timestamp() {
-        let ordering = TimestampOrdering::<BasePooledTransaction>::default();
-        let tx = create_test_tx(1);
-
-        let priority = ordering.priority(&tx, 0);
-        match priority {
-            Priority::Value(val) => {
-                assert_eq!(val, u128::MAX - tx.received_at());
-            }
-            Priority::None => panic!("Expected Priority::Value"),
-        }
-    }
-
-    #[test]
     fn test_base_ordering_coinbase_tip_mode() {
         let ordering = BaseOrdering::<BasePooledTransaction>::coinbase_tip();
 

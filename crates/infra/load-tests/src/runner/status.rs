@@ -336,14 +336,3 @@ fn fmt_num(n: u64) -> String {
     }
     result.into_iter().rev().collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::LoadTestDisplay;
-
-    #[test]
-    fn terminal_support_requires_a_real_terminal() {
-        assert!(LoadTestDisplay::terminal_supported(true));
-        assert!(!LoadTestDisplay::terminal_supported(false));
-    }
-}

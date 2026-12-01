@@ -53,26 +53,6 @@ mod tests {
     };
 
     #[test]
-    fn test_accepted_bundle_new() {
-        let alice = PrivateKeySigner::random();
-        let bob = PrivateKeySigner::random();
-
-        let tx = create_transaction(alice, 1, bob.address(), U256::from(10_000));
-        let tx_hash = tx.tx_hash();
-        let tx_bytes = tx.encoded_2718();
-
-        let bundle = Bundle { txs: vec![tx_bytes.into()] };
-
-        let parsed: ParsedBundle = bundle.try_into().unwrap();
-        let meter_response = create_test_meter_bundle_response();
-        let accepted = AcceptedBundle::new(parsed, meter_response);
-
-        assert!(!accepted.uuid().is_nil());
-        assert_eq!(accepted.txs.len(), 1);
-        assert_eq!(accepted.txs[0].tx_hash(), tx_hash);
-    }
-
-    #[test]
     fn test_accepted_bundle_to_parsed_bundle() {
         let alice = PrivateKeySigner::random();
         let bob = PrivateKeySigner::random();

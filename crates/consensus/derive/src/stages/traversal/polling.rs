@@ -203,13 +203,6 @@ pub(super) mod tests {
     use super::*;
     use crate::{errors::PipelineErrorKind, test_utils::TraversalTestHelper};
 
-    #[test]
-    fn test_l1_traversal_batcher_address() {
-        let mut traversal = TraversalTestHelper::new_populated();
-        traversal.system_config.batcher_address = TraversalTestHelper::L1_SYS_CONFIG_ADDR;
-        assert_eq!(traversal.batcher_addr(), TraversalTestHelper::L1_SYS_CONFIG_ADDR);
-    }
-
     #[tokio::test]
     async fn test_l1_traversal_flush_channel() {
         let blocks = vec![BlockInfo::default(), BlockInfo::default()];

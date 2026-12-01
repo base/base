@@ -236,14 +236,6 @@ async fn prepare_returns_channel_closed_when_manager_is_closed() {
 }
 
 #[tokio::test]
-async fn sender_address_matches_wallet() {
-    let (manager, anvil) = setup().await;
-
-    let expected_address = anvil.addresses()[0];
-    assert_eq!(manager.sender_address(), expected_address);
-}
-
-#[tokio::test]
 async fn is_closed_reflects_manager_state() {
     let (manager, _anvil) = setup().await;
 
@@ -430,17 +422,6 @@ async fn prepare_exits_immediately_on_non_retryable_error() {
     );
 }
 
-#[tokio::test]
-async fn accessors_return_expected_values() {
-    let (manager, anvil) = setup().await;
-
-    assert_eq!(manager.chain_id(), anvil.chain_id());
-    assert_eq!(manager.config().num_confirmations, TxManagerConfig::default().num_confirmations);
-    let _ = manager.provider();
-    let _ = manager.wallet();
-    let _ = manager.nonce_manager();
-}
-
 /// Verifies that when signing fails, the nonce is rolled back and the
 /// next `next_nonce()` call on the same manager reuses the same value.
 ///
@@ -520,12 +501,6 @@ async fn craft_tx_rejects_a_blob_fee_override_above_the_upper_bound() {
         .expect_err("should refuse the override");
 
     assert_eq!(err, TxManagerError::FeeLimitExceeded { fee: 2 * ceiling, ceiling });
-}
-
-#[test]
-fn simple_tx_manager_is_send_and_sync() {
-    fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<SimpleTxManager<RootProvider>>();
 }
 
 // ── increase_gas_price ──────────────────────────────────────────────

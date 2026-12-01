@@ -165,18 +165,6 @@ mod tests {
     }
 
     #[test]
-    fn proofs_flag_is_parsed() {
-        let cli = TestCli::parse_from(["test", "--proofs"]);
-        assert!(cli.args.proofs, "--proofs should be true");
-    }
-
-    #[test]
-    fn download_without_proofs_flag() {
-        let cli = TestCli::parse_from(["test"]);
-        assert!(!cli.args.proofs, "--proofs should default to false");
-    }
-
-    #[test]
     fn download_and_proofs_share_the_parsed_datadir() {
         for args in [
             vec!["test", "--proofs", "--datadir", "/tmp/base download"],

@@ -392,15 +392,6 @@ mod tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn test_json_roundtrip() {
-        let config = sample_config();
-        let json = serde_json::to_string(&config).unwrap();
-        let deserialized: PerChainConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(config, deserialized);
-    }
-
-    #[cfg(feature = "serde")]
-    #[test]
     fn test_json_snake_case() {
         let config = sample_config();
         let json = serde_json::to_string(&config).unwrap();

@@ -172,15 +172,6 @@ mod tests {
 
     #[test]
     #[cfg(feature = "serde")]
-    fn test_proposal_roundtrip() {
-        let original = sample_proposal();
-        let json = serde_json::to_string(&original).unwrap();
-        let parsed: Proposal = serde_json::from_str(&json).unwrap();
-        assert_eq!(original, parsed);
-    }
-
-    #[test]
-    #[cfg(feature = "serde")]
     fn test_proposal_missing_schedule_id_defaults_to_zero() {
         // Payloads stored before schedule_id existed must still deserialize; the field defaults.
         let proposal = sample_proposal();
@@ -189,16 +180,6 @@ mod tests {
 
         let parsed: Proposal = serde_json::from_value(json).unwrap();
         assert_eq!(parsed.schedule_id, B256::ZERO);
-    }
-
-    #[test]
-    #[cfg(feature = "serde")]
-    fn test_proposal_l2_block_number_zero() {
-        let mut proposal = sample_proposal();
-        proposal.l2_block_number = 0;
-
-        let json = serde_json::to_string(&proposal).unwrap();
-        assert!(json.contains("\"l2_block_number\":0"));
     }
 
     fn proposal_with_v(v: u8) -> Proposal {

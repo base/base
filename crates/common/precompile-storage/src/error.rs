@@ -247,15 +247,6 @@ mod tests {
     }
 
     #[test]
-    fn into_precompile_result_zero_refund_on_success() {
-        let ok: Result<Bytes> = Ok(Bytes::new());
-        let out = ok.into_precompile_result(0, 0, 0, StorageFeatures::Legacy, |b| b).unwrap();
-
-        assert!(out.is_success());
-        assert_eq!(out.gas_refunded, 0);
-    }
-
-    #[test]
     fn into_precompile_result_error_path_uses_features_without_refund() {
         let selector = [0xde, 0xad, 0xbe, 0xef];
         let err: Result<Bytes> =

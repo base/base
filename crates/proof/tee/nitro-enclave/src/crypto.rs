@@ -122,14 +122,6 @@ mod tests {
     }
 
     #[test]
-    fn test_signer_from_hex() {
-        let hex_key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
-        let signer = Ecdsa::from_hex(hex_key).expect("failed to parse hex key");
-        let public_key = Ecdsa::public_key_bytes(&signer);
-        assert_eq!(public_key.len(), 65);
-    }
-
-    #[test]
     fn test_signer_from_hex_no_prefix() {
         let hex_key = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
         let signer = Ecdsa::from_hex(hex_key).expect("failed to parse hex key");

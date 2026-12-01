@@ -178,25 +178,10 @@ mod tests {
     // --- PackedPolicy value-type unit tests ---
 
     #[test]
-    fn packed_policy_new_roundtrips_admin() {
-        let p = PackedPolicy::new(ADMIN);
-        assert_eq!(p.admin(), ADMIN);
-        assert!(p.exists());
-    }
-
-    #[test]
     fn packed_policy_zero_signals_never_created() {
         let p = PackedPolicy::from_raw(U256::ZERO);
         assert!(!p.exists());
         assert_eq!(p.admin(), Address::ZERO, "zero word admin must be Address::ZERO");
-    }
-
-    #[test]
-    fn packed_policy_zero_admin_is_non_zero() {
-        // Exists flag at bit 255 keeps the word non-zero even with zero admin.
-        let p = PackedPolicy::new(Address::ZERO);
-        assert!(p.exists());
-        assert_eq!(p.admin(), Address::ZERO);
     }
 
     #[test]
@@ -205,12 +190,6 @@ mod tests {
         let p2 = PackedPolicy::from_raw(p.into_u256());
         assert_eq!(p, p2);
         assert_eq!(p2.admin(), ADMIN);
-    }
-
-    #[test]
-    fn packed_policy_different_admins_produce_different_words() {
-        let other = address!("0x2000000000000000000000000000000000000002");
-        assert_ne!(PackedPolicy::new(ADMIN), PackedPolicy::new(other));
     }
 
     #[test]

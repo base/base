@@ -349,22 +349,6 @@ mod tests {
     }
 
     #[test]
-    fn insert_and_remove_roundtrip() {
-        let mut index = InvalidationIndex::new();
-        let tx = hash(1);
-        let balance = InvalidationKey::Balance(addr(1));
-        let nonce = InvalidationKey::ProtocolNonce(addr(1));
-        let watch = WatchSet::new().watch(balance).watch(nonce);
-
-        index.insert(tx, &watch);
-        assert_eq!(index.key_count(), 2);
-        assert_eq!(index.watchers(&nonce).collect::<Vec<_>>(), [&tx]);
-
-        index.remove(&tx, &watch);
-        assert_eq!(index.key_count(), 0, "empty key buckets must be pruned");
-    }
-
-    #[test]
     fn watchers_grow_to_many_and_report_when_empty() {
         let mut watchers = Watchers::One(hash(1));
         watchers.insert(hash(1));

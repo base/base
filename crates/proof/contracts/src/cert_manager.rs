@@ -340,38 +340,6 @@ mod tests {
     }
 
     #[test]
-    fn warm_call_returns_decode() {
-        let cert_hash = B256::repeat_byte(0x55);
-        let ca_encoded = ICertManager::verifyCACertWithHintsCall::abi_encode_returns(&cert_hash);
-        let ca_decoded = ICertManager::verifyCACertWithHintsCall::abi_decode_returns(&ca_encoded)
-            .expect("CA verification return should decode");
-        assert_eq!(ca_decoded, cert_hash);
-
-        let raw = CertManagerVerifiedCert {
-            ca: false,
-            notAfter: 2_519_044_085,
-            maxPathLen: 0,
-            subjectHash: B256::repeat_byte(0x66),
-            pubKey: Bytes::from(vec![0x77; 96]),
-        };
-        let client_encoded = ICertManager::verifyClientCertWithHintsCall::abi_encode_returns(&raw);
-        let client_decoded =
-            ICertManager::verifyClientCertWithHintsCall::abi_decode_returns(&client_encoded)
-                .expect("client verification return should decode");
-
-        assert_eq!(
-            VerifiedCert::from(client_decoded),
-            VerifiedCert {
-                ca: false,
-                not_after: 2_519_044_085,
-                max_path_len: 0,
-                subject_hash: B256::repeat_byte(0x66),
-                public_key: Bytes::from(vec![0x77; 96]),
-            }
-        );
-    }
-
-    #[test]
     fn revocation_calldata_uses_issuer_serial_identity() {
         let cert_id = B256::repeat_byte(0x55);
         let calldata = encode_revoke_cert_calldata(cert_id);

@@ -870,20 +870,13 @@ impl InMemorySize for BaseTxEnvelope {
 mod tests {
     use alloc::vec;
 
-    use alloy_consensus::{SignableTransaction, Transaction};
+    use alloy_consensus::SignableTransaction;
     use alloy_primitives::{Address, Bytes, Signature, TxKind, U256, hex};
     #[cfg(feature = "reth")]
     use reth_codecs::Compact;
 
     use super::*;
     use crate::test_utils::{sample_deposit, sample_signed_base_tx};
-
-    #[test]
-    fn test_tx_gas_limit() {
-        let tx = TxDeposit { gas_limit: 1, ..Default::default() };
-        let tx_envelope = BaseTxEnvelope::Deposit(tx.seal_slow());
-        assert_eq!(tx_envelope.gas_limit(), 1);
-    }
 
     #[test]
     fn test_deposit() {

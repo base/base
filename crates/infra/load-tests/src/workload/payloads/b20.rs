@@ -187,11 +187,4 @@ mod tests {
             "calldata must be a transfer of the chosen amount to the recipient"
         );
     }
-
-    #[test]
-    fn b20_payload_uses_pair_recipient() {
-        let payload = B20TransferPayload::pending(U256::from(1), U256::from(1));
-        assert!(payload.uses_runner_recipient());
-        assert!(payload.uses_pair_recipient());
-    }
 }

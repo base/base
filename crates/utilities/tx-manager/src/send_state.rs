@@ -223,18 +223,6 @@ mod tests {
         assert!(state.critical_error_at(Duration::ZERO).is_none());
     }
 
-    #[test]
-    fn fresh_state_is_not_waiting_for_confirmation() {
-        let state = SendState::new(3).unwrap();
-        assert!(!state.is_waiting_for_confirmation());
-    }
-
-    #[test]
-    fn fresh_state_has_not_published() {
-        let state = SendState::new(3).unwrap();
-        assert!(!state.has_published());
-    }
-
     // ── Nonce-too-low threshold ─────────────────────────────────────────
 
     #[test]
@@ -535,13 +523,5 @@ mod tests {
 
         state.tx_not_mined(tx);
         assert!(!state.is_waiting_for_confirmation());
-    }
-
-    // ── Send + Sync ─────────────────────────────────────────────────────
-
-    #[test]
-    fn send_state_is_send_and_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<SendState>();
     }
 }

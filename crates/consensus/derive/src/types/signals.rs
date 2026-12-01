@@ -54,20 +54,3 @@ impl ActivationSignal {
         Signal::Activation(self)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_reset_signal() {
-        let signal = ResetSignal::default();
-        assert_eq!(signal.signal(), Signal::Reset(signal));
-    }
-
-    #[test]
-    fn test_activation_signal() {
-        let signal = ActivationSignal::default();
-        assert_eq!(signal.signal(), Signal::Activation(signal));
-    }
-}

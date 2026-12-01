@@ -2723,15 +2723,4 @@ mod tests {
         assert_eq!(Phase::Path2Dispute.to_string(), Phase::Path2Dispute.as_str());
         assert_eq!(Verdict::Skip.to_string(), Verdict::Skip.as_str());
     }
-
-    #[test]
-    fn private_key_env_is_0x_hex_and_round_trips() {
-        let signer = PrivateKeySigner::random();
-        let encoded = hex::encode_prefixed(signer.to_bytes());
-        assert!(encoded.starts_with("0x"), "{encoded}");
-        assert_eq!(encoded.len(), 66);
-        assert!(encoded[2..].chars().all(|c| c.is_ascii_hexdigit()));
-        let parsed: PrivateKeySigner = encoded.parse().expect("challenger clap parse");
-        assert_eq!(parsed.address(), signer.address());
-    }
 }

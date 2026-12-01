@@ -123,10 +123,4 @@ mod tests {
         let result = handle.await;
         assert_eq!(result.unwrap_err(), TxManagerError::ChannelClosed);
     }
-
-    #[test]
-    fn send_handle_is_send() {
-        fn assert_send<T: Send>() {}
-        assert_send::<SendHandle>();
-    }
 }

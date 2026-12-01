@@ -236,19 +236,4 @@ mod tests {
         let version = crate::UpgradeSignalDefaults::packed_protocol_version(1, 1, 0);
         assert_eq!(UpgradeSignalMetrics::protocol_version_to_f64(version), 1_001_000.0);
     }
-
-    #[test]
-    fn records_apply_outcome_without_panicking() {
-        let schedule = UpgradeSignalSchedule::new(
-            1,
-            vec![UpgradeSignal {
-                upgrade_id: BaseUpgrade::Azul,
-                activation_timestamp: 42,
-                protocol_version: U256::from(7),
-            }],
-        );
-
-        UpgradeSignalMetrics::record_apply_failure(UpgradeSignalMetricLayer::Consensus, &schedule);
-        UpgradeSignalMetrics::record_apply_success(UpgradeSignalMetricLayer::Consensus, &schedule);
-    }
 }

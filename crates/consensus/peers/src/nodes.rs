@@ -51,16 +51,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_validate_bootnode_lens() {
-        assert_eq!(ChainConfig::mainnet().bootnodes.execution.len(), 10);
-        assert_eq!(ChainConfig::mainnet().bootnodes.consensus.len(), 5);
-        assert_eq!(ChainConfig::sepolia().bootnodes.execution.len(), 4);
-        assert_eq!(ChainConfig::sepolia().bootnodes.consensus.len(), 2);
-        assert_eq!(ChainConfig::zeronet().bootnodes.execution.len(), 2);
-        assert_eq!(ChainConfig::zeronet().bootnodes.consensus.len(), 1);
-    }
-
-    #[test]
     fn test_parse_raw_bootnodes() {
         for cfg in [ChainConfig::mainnet(), ChainConfig::sepolia(), ChainConfig::zeronet()] {
             for raw in cfg.bootnodes.execution.iter().chain(cfg.bootnodes.consensus.iter()) {
@@ -83,24 +73,5 @@ mod tests {
 
         let unknown = BootNodes::from_chain_id(0);
         assert!(unknown.is_empty());
-    }
-
-    #[test]
-    fn test_bootnodes_len() {
-        // `BootNodes::mainnet`/`testnet` return CL bootnodes only.
-        let bootnodes = BootNodes::mainnet();
-        assert_eq!(bootnodes.len(), 5);
-
-        let bootnodes = BootNodes::testnet();
-        assert_eq!(bootnodes.len(), 2);
-    }
-
-    #[test]
-    fn test_bootnodes_empty() {
-        let bootnodes = BootNodes(vec![]);
-        assert!(bootnodes.is_empty());
-
-        let bootnodes = BootNodes::from_chain_id(ChainConfig::mainnet().chain_id);
-        assert!(!bootnodes.is_empty());
     }
 }

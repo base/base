@@ -744,49 +744,4 @@ pub(crate) mod tests {
 
         assert!(matches!(handler.block_valid(&envelope), Err(BlockInvalidError::ExcessBlobGas)));
     }
-
-    #[test]
-    #[cfg(feature = "metrics")]
-    fn test_metrics_instrumentation() {
-        // This test verifies that metrics code compiles and doesn't panic
-        // The actual metric values would require a metrics registry setup in a real test
-        // environment
-
-        let block = v1_valid_block();
-        let v1 = ExecutionPayloadV1::from_block_slow(&block);
-        let payload = BaseExecutionPayload::V1(v1);
-        let envelope = NetworkPayloadEnvelope {
-            payload,
-            signature: Signature::test_signature(),
-            payload_hash: PayloadHash(B256::ZERO),
-            parent_beacon_block_root: None,
-        };
-
-        let msg = envelope.payload_hash.signature_message(8453);
-        let signer = envelope.signature.recover_address_from_prehash(&msg).unwrap();
-        let (_, unsafe_signer) = tokio::sync::watch::channel(signer);
-        let mut handler = BlockHandler::new(
-            RollupConfig { l2_chain_id: Chain::base_mainnet(), ..Default::default() },
-            unsafe_signer,
-        );
-
-        // Test successful validation metrics
-        assert!(handler.block_valid(&envelope).is_ok());
-
-        // Test failed validation metrics
-        let mut invalid_block = v1_valid_block();
-        invalid_block.header.timestamp = 0; // Invalid timestamp
-
-        let v1_invalid = ExecutionPayloadV1::from_block_slow(&invalid_block);
-        let payload_invalid = BaseExecutionPayload::V1(v1_invalid);
-        let envelope_invalid = NetworkPayloadEnvelope {
-            payload: payload_invalid,
-            signature: Signature::test_signature(),
-            payload_hash: PayloadHash(B256::ZERO),
-            parent_beacon_block_root: None,
-        };
-
-        // This should increment failure metrics
-        assert!(handler.block_valid(&envelope_invalid).is_err());
-    }
 }

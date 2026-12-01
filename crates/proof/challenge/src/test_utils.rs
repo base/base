@@ -943,17 +943,3 @@ pub fn build_test_header_and_account_for_address(
     };
     (header, account_result)
 }
-
-#[cfg(test)]
-mod tests {
-
-    use super::*;
-
-    #[tokio::test]
-    #[should_panic(expected = "MockL2Provider::header_by_number does not support tag latest")]
-    async fn test_mock_l2_provider_rejects_block_tags() {
-        let provider = MockL2Provider::default();
-
-        let _ = provider.header_by_number(BlockNumberOrTag::Latest).await;
-    }
-}

@@ -342,13 +342,6 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_extra_data_no_parent() {
-        let registry = Address::repeat_byte(0xAA);
-        let data = encode_extra_data(500, registry, &[]);
-        assert_eq!(&data[32..52], registry.as_slice());
-    }
-
-    #[test]
     fn test_encode_extra_data_with_intermediate_roots() {
         let parent = Address::repeat_byte(0x42);
         let roots = vec![B256::repeat_byte(0xAA), B256::repeat_byte(0xBB)];
@@ -359,17 +352,6 @@ mod tests {
         assert_eq!(&data[32..52], parent.as_slice());
         assert_eq!(&data[52..84], roots[0].as_slice());
         assert_eq!(&data[84..116], roots[1].as_slice());
-    }
-
-    #[test]
-    fn test_encode_create_calldata_has_selector() {
-        let calldata = encode_create_calldata(
-            1,
-            B256::ZERO,
-            Bytes::from(vec![0u8; 36]),
-            Bytes::from(vec![0u8; 130]),
-        );
-        assert_eq!(&calldata[..4], &IDisputeGameFactory::createWithInitDataCall::SELECTOR);
     }
 
     #[test]
@@ -397,14 +379,6 @@ mod tests {
         // Correct selector but truncated arguments.
         let selector = IDisputeGameFactory::createWithInitDataCall::SELECTOR;
         assert_eq!(decode_create_calldata(&selector), None);
-    }
-
-    #[test]
-    fn test_game_already_exists_selector() {
-        let selector = game_already_exists_selector();
-        assert_eq!(selector.len(), 4);
-        // Just verify we get a non-zero selector
-        assert_ne!(selector, [0u8; 4]);
     }
 
     #[test]

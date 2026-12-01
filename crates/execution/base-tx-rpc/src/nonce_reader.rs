@@ -150,13 +150,6 @@ mod tests {
     }
 
     #[test]
-    fn decode_low_byte_value() {
-        // Slot containing the u64 `42` right-aligned (Solidity packing).
-        let slot_value = U256::from(42u64);
-        assert_eq!(ChannelNonceReader::decode_channel_nonce(slot_value), U256::from(42u64));
-    }
-
-    #[test]
     fn decode_at_u64_max() {
         let slot_value = U256::from(u64::MAX);
         assert_eq!(ChannelNonceReader::decode_channel_nonce(slot_value), U256::from(u64::MAX));

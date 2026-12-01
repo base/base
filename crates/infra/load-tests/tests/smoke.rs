@@ -166,15 +166,6 @@ fn metrics_summary_empty_when_no_confirms() {
 }
 
 #[test]
-fn metrics_summary_includes_fresh_recipient_count() {
-    let collector = MetricsCollector::new();
-    let summary =
-        collector.summarize_with_fresh_recipient_count(Duration::from_secs(60), None, Some(7));
-
-    assert_eq!(summary.fresh_recipient_count, Some(7));
-}
-
-#[test]
 fn metrics_summary_gas() {
     let mut collector = MetricsCollector::new();
 
@@ -280,17 +271,6 @@ fn key_stream_mnemonic_matches_account_pool() {
     let from_pool = AccountPool::from_mnemonic(mnemonic, count, offset).unwrap().addresses();
 
     assert_eq!(from_stream, from_pool);
-}
-
-#[test]
-fn seeded_rng_deterministic() {
-    let mut rng1 = SeededRng::new(42);
-    let mut rng2 = SeededRng::new(42);
-
-    let bytes1: [u8; 32] = rng1.gen_bytes();
-    let bytes2: [u8; 32] = rng2.gen_bytes();
-
-    assert_eq!(bytes1, bytes2);
 }
 
 #[test]

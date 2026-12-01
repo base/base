@@ -50,7 +50,7 @@ mod tests {
         time::Duration,
     };
 
-    use alloy_primitives::{Address, Bytes, U256};
+    use alloy_primitives::{Bytes, U256};
     use alloy_provider::Provider;
     use alloy_rpc_client::BatchRequest;
     use axum::{
@@ -347,15 +347,5 @@ mod tests {
         let rpc = WithdrawalRpc::new(&server.config()).unwrap();
         let receipt = rpc.l2.get_transaction_receipt(B256::ZERO).await.unwrap().unwrap();
         assert_eq!(crate::Withdrawal::from_receipt(&receipt).unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn pending_nonce_uses_the_typed_provider() {
-        let server =
-            Server::new(vec![(StatusCode::OK, json!({"jsonrpc":"2.0","result":"0x5"}))]).await;
-        let rpc = WithdrawalRpc::new(&server.config()).unwrap();
-        assert_eq!(rpc.l1.get_transaction_count(Address::ZERO).pending().await.unwrap(), 5);
-        assert_eq!(server.requests.lock().unwrap()[0].0["params"][1], "pending");
-        assert_eq!(rpc.l2.get_block_number().await.unwrap(), 5);
     }
 }

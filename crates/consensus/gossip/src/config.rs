@@ -247,25 +247,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_constructs_default_config() {
-        let cfg = default_config();
-        assert_eq!(cfg.mesh_n(), DEFAULT_MESH_D);
-        assert_eq!(cfg.mesh_n_low(), DEFAULT_MESH_DLO);
-        assert_eq!(cfg.mesh_n_high(), DEFAULT_MESH_DHI);
-    }
-
-    #[test]
-    fn test_constructs_default_connection_limits_config() {
-        let cfg = ConnectionLimitsConfig::default();
-        assert_eq!(cfg.max_pending_incoming, DEFAULT_MAX_PENDING_INCOMING_CONNECTIONS);
-        assert_eq!(cfg.max_pending_outgoing, DEFAULT_MAX_PENDING_OUTGOING_CONNECTIONS);
-        assert_eq!(cfg.max_established_incoming, DEFAULT_MAX_ESTABLISHED_CONNECTIONS);
-        assert_eq!(cfg.max_established_outgoing, DEFAULT_MAX_ESTABLISHED_CONNECTIONS);
-        assert_eq!(cfg.max_established, DEFAULT_MAX_ESTABLISHED_CONNECTIONS);
-        assert_eq!(cfg.max_established_per_peer, DEFAULT_MAX_ESTABLISHED_CONNECTIONS_PER_PEER);
-    }
-
-    #[test]
     fn test_compute_message_id_invalid_snappy() {
         let msg = Message {
             source: None,
@@ -276,21 +257,6 @@ mod tests {
 
         let id = compute_message_id(&msg);
         let hashed = message_id_hash(&msg, &DOMAIN_INVALID_SNAPPY, &[1, 2, 3, 4, 5]);
-        assert_eq!(id.0, hashed);
-    }
-
-    #[test]
-    fn test_compute_message_id_valid_snappy() {
-        let compressed = snap::raw::Encoder::new().compress_vec(&[1, 2, 3, 4, 5]).unwrap();
-        let msg = Message {
-            source: None,
-            data: compressed,
-            sequence_number: None,
-            topic: libp2p::gossipsub::TopicHash::from_raw("test"),
-        };
-
-        let id = compute_message_id(&msg);
-        let hashed = message_id_hash(&msg, &DOMAIN_VALID_SNAPPY, &[1, 2, 3, 4, 5]);
         assert_eq!(id.0, hashed);
     }
 

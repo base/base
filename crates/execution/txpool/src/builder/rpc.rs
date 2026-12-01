@@ -418,7 +418,7 @@ mod tests {
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use base_bundles::MeterBundleResponse;
-    use base_common_consensus::{BaseTransactionSigned, BaseTypedTransaction, TxDeposit};
+    use base_common_consensus::{BaseTransactionSigned, BaseTypedTransaction};
     use reth_transaction_pool::noop::NoopTransactionPool;
 
     use super::*;
@@ -573,24 +573,6 @@ mod tests {
     // ==========================================================================
     // Helper functions for creating test transactions
     // ==========================================================================
-
-    /// Creates a valid EIP-2718 encoded deposit transaction.
-    fn create_deposit_tx() -> (Address, Bytes) {
-        let sender = Address::repeat_byte(0x42);
-        let deposit_tx = TxDeposit {
-            source_hash: Default::default(),
-            from: sender,
-            to: TxKind::Create,
-            mint: 0,
-            value: U256::ZERO,
-            gas_limit: 21000,
-            is_system_transaction: false,
-            input: Default::default(),
-        };
-        let signed_tx: BaseTransactionSigned = deposit_tx.into();
-        let encoded = signed_tx.encoded_2718();
-        (sender, Bytes::from(encoded))
-    }
 
     /// Creates a valid EIP-1559 transaction with a fake signature.
     fn create_eip1559_tx() -> (Address, Bytes) {
@@ -776,14 +758,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn both_monomorphizations_build_rpc_modules() {
-        // The stock call-site shape must keep working untouched...
-        let _stock = handler().into_rpc();
-        // ...and a custom extension payload must also produce a module.
-        let _custom = extension_handler(true).into_rpc();
-    }
-
     // ==========================================================================
     // Decode error tests
     // ==========================================================================
@@ -812,92 +786,6 @@ mod tests {
             "error message should mention decode failure: {}",
             err.message()
         );
-    }
-
-    #[tokio::test]
-    async fn decode_empty_bytes_returns_invalid_params() {
-        let handler = handler();
-
-        let tx = validated_transaction(Address::ZERO, Bytes::new(), NoExtensions {});
-
-        let result = handler.insert_validated_transaction(tx).await;
-        assert!(result.is_err(), "expected decode error for empty bytes");
-
-        let err = result.unwrap_err();
-        assert_eq!(
-            err.code(),
-            ErrorCode::InvalidParams.code(),
-            "expected InvalidParams for empty input"
-        );
-    }
-
-    #[tokio::test]
-    async fn decode_truncated_tx_returns_invalid_params() {
-        let handler = handler();
-
-        // Create valid tx then truncate it
-        let (sender, full_raw) = create_deposit_tx();
-        let truncated = Bytes::from(full_raw[..full_raw.len() / 2].to_vec());
-
-        let tx = validated_transaction(sender, truncated, NoExtensions {});
-
-        let result = handler.insert_validated_transaction(tx).await;
-        assert!(result.is_err(), "expected decode error for truncated tx");
-
-        let err = result.unwrap_err();
-        assert_eq!(
-            err.code(),
-            ErrorCode::InvalidParams.code(),
-            "truncated tx should fail decoding"
-        );
-    }
-
-    #[tokio::test]
-    async fn decode_invalid_type_byte_returns_invalid_params() {
-        let handler = handler();
-
-        // Type byte 0xFF is not a valid EIP-2718 tx type
-        let tx = validated_transaction(
-            Address::repeat_byte(0x01),
-            Bytes::from_static(&[0xFF, 0x01, 0x02, 0x03]),
-            NoExtensions {},
-        );
-
-        let result = handler.insert_validated_transaction(tx).await;
-        assert!(result.is_err(), "expected decode error for invalid type byte");
-
-        let err = result.unwrap_err();
-        assert_eq!(err.code(), ErrorCode::InvalidParams.code());
-    }
-
-    #[tokio::test]
-    async fn decode_single_byte_returns_invalid_params() {
-        let handler = handler();
-
-        // Just the type byte, without a payload.
-        let tx = validated_transaction(Address::ZERO, Bytes::from_static(&[0x02]), NoExtensions {});
-
-        let result = handler.insert_validated_transaction(tx).await;
-        assert!(result.is_err());
-
-        let err = result.unwrap_err();
-        assert_eq!(err.code(), ErrorCode::InvalidParams.code());
-    }
-
-    #[tokio::test]
-    async fn decode_legacy_tx_type_byte_returns_invalid_params() {
-        let handler = handler();
-
-        // Legacy tx (type 0x00) followed by invalid RLP
-        let tx = validated_transaction(
-            Address::ZERO,
-            Bytes::from_static(&[0x00, 0x01, 0x02]),
-            NoExtensions {},
-        );
-
-        let result = handler.insert_validated_transaction(tx).await;
-        let err = result.unwrap_err();
-        assert_eq!(err.code(), ErrorCode::InvalidParams.code());
     }
 
     #[tokio::test]

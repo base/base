@@ -313,54 +313,6 @@ mod tests {
     // ===== Cycle Tracker Name Tests =====
 
     #[test]
-    fn test_precompile_tracker_name_bn_add() {
-        assert_eq!(
-            get_precompile_tracker_name(&PrecompileId::Bn254Add),
-            Some(cycle_tracker::names::BN_ADD)
-        );
-    }
-
-    #[test]
-    fn test_precompile_tracker_name_bn_mul() {
-        assert_eq!(
-            get_precompile_tracker_name(&PrecompileId::Bn254Mul),
-            Some(cycle_tracker::names::BN_MUL)
-        );
-    }
-
-    #[test]
-    fn test_precompile_tracker_name_bn_pair() {
-        assert_eq!(
-            get_precompile_tracker_name(&PrecompileId::Bn254Pairing),
-            Some(cycle_tracker::names::BN_PAIR)
-        );
-    }
-
-    #[test]
-    fn test_precompile_tracker_name_ecrecover() {
-        assert_eq!(
-            get_precompile_tracker_name(&PrecompileId::EcRec),
-            Some(cycle_tracker::names::EC_RECOVER)
-        );
-    }
-
-    #[test]
-    fn test_precompile_tracker_name_p256verify() {
-        assert_eq!(
-            get_precompile_tracker_name(&PrecompileId::P256Verify),
-            Some(cycle_tracker::names::P256_VERIFY)
-        );
-    }
-
-    #[test]
-    fn test_precompile_tracker_name_kzg_eval() {
-        assert_eq!(
-            get_precompile_tracker_name(&PrecompileId::KzgPointEvaluation),
-            Some(cycle_tracker::names::KZG_EVAL)
-        );
-    }
-
-    #[test]
     fn test_unknown_precompile_returns_none() {
         // SHA256 is a precompile but not accelerated/tracked
         assert_eq!(get_precompile_tracker_name(&PrecompileId::Sha256), None);

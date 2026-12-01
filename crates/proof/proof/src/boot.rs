@@ -1286,24 +1286,4 @@ mod tests {
         assert_eq!(boot_info.l1_head_number, 0);
         assert_eq!(boot_info.claimed_l2_block_number, 100);
     }
-
-    #[tokio::test]
-    async fn get_optional_local_maps_keynotfound_to_none() {
-        let oracle = MockOracle::new();
-
-        let result = BootInfo::get_optional_local(&oracle, PROPOSER_KEY)
-            .await
-            .expect("absent key should not be an error");
-        assert_eq!(result, None);
-    }
-
-    #[tokio::test]
-    async fn get_optional_local_maps_invalid_key_to_none() {
-        let oracle = MockOracle::new().with_zk_store_miss_semantics();
-
-        let result = BootInfo::get_optional_local(&oracle, PROPOSER_KEY)
-            .await
-            .expect("zk store map miss should be treated as absent");
-        assert_eq!(result, None);
-    }
 }

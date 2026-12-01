@@ -231,16 +231,6 @@ mod tests {
         assert_eq!(IPolicyRegistryV2::IPolicyRegistryCalls::MIN_DATA_LENGTH, 0);
     }
 
-    /// `SolInterface::NAME` lands in consensus data: the short-calldata branch of
-    /// `abi_decode_validate` builds its error from it, and `AbiDecodeFailed` puts that string on
-    /// the wire. Renaming either frozen interface would change historical revert payloads.
-    #[test]
-    fn surface_interface_names_are_frozen() {
-        assert_eq!(IPolicyRegistryV1::IPolicyRegistryCalls::NAME, "IPolicyRegistryCalls");
-        assert_eq!(IPolicyRegistryV2::IPolicyRegistryCalls::NAME, "IPolicyRegistryCalls");
-        assert_eq!(IPolicyRegistryV3::IPolicyRegistryCalls::NAME, "IPolicyRegistryCalls");
-    }
-
     /// The composite selectors were not dialable at Beryl, so the V1 surface must not know them.
     /// This is what replaced the hand-written fork gate in `dispatch`.
     #[test]

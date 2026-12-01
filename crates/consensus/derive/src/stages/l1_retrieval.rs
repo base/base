@@ -278,15 +278,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_l1_retrieval_origin() {
-        let traversal = TraversalTestHelper::new_populated();
-        let dap = TestDAP { results: vec![] };
-        let retrieval = L1Retrieval::new(traversal, dap);
-        let expected = BlockInfo::default();
-        assert_eq!(retrieval.origin(), Some(expected));
-    }
-
-    #[tokio::test]
     async fn test_l1_retrieval_next_data() {
         let traversal = TraversalTestHelper::new_populated();
         let results = vec![Err(PipelineError::Eof.temp()), Ok(Bytes::default())];

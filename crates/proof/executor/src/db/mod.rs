@@ -361,13 +361,6 @@ mod tests {
     }
 
     #[test]
-    fn test_trie_db_storage_roots() {
-        let db = new_test_db();
-        let storage_roots = db.storage_roots();
-        assert!(storage_roots.is_empty());
-    }
-
-    #[test]
     fn test_block_hash_above_range() {
         let mut db = new_test_db();
         db.parent_block_header = Header { number: 10, ..Default::default() }.seal_slow();

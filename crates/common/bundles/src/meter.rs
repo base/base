@@ -163,16 +163,6 @@ mod tests {
     }
 
     #[test]
-    fn test_meter_bundle_response_default() {
-        let response = MeterBundleResponse::default();
-        assert_eq!(response.bundle_gas_price, U256::ZERO);
-        assert_eq!(response.coinbase_diff, U256::ZERO);
-        assert!(response.results.is_empty());
-        assert_eq!(response.state_block_number, 0);
-        assert_eq!(response.total_gas_used, 0);
-    }
-
-    #[test]
     fn test_meter_bundle_response_serialization() {
         let response = MeterBundleResponse {
             bundle_gas_price: U256::from(1000000000),

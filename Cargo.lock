@@ -3161,10 +3161,8 @@ dependencies = [
 name = "base-builder-cli"
 version = "0.0.0"
 dependencies = [
- "alloy-primitives",
  "base-builder-core",
  "base-builder-metering",
- "base-bundles",
  "base-execution-cli",
  "base-node-core",
  "base-observability-events",
@@ -4942,7 +4940,6 @@ dependencies = [
  "humantime",
  "reth-chain-state",
  "reth-chainspec",
- "reth-codecs",
  "reth-consensus",
  "reth-db",
  "reth-db-api",
@@ -4961,7 +4958,6 @@ dependencies = [
  "reth-payload-primitives",
  "reth-primitives-traits",
  "reth-provider",
- "reth-prune-types",
  "reth-revm",
  "reth-rpc",
  "reth-rpc-api",
@@ -5758,7 +5754,6 @@ dependencies = [
  "iai-callgrind",
  "miniz_oxide 0.9.1",
  "proptest",
- "rand 0.9.5",
  "rstest",
  "serde",
  "serde_json",

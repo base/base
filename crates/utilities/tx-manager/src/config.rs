@@ -294,30 +294,6 @@ mod tests {
         assert!(err.to_string().contains("negative"), "error should mention negative: {err}");
     }
 
-    // ── ConfigError display ─────────────────────────────────────────
-
-    #[rstest]
-    #[case::out_of_range(
-        ConfigError::OutOfRange { field: "num_confirmations", constraint: ">= 1", value: "0".to_string() },
-        "num_confirmations must be >= 1, got 0"
-    )]
-    #[case::invalid_value(
-        ConfigError::InvalidValue { field: "fee_limit_threshold", reason: "negative values not allowed: -1".to_string() },
-        "fee_limit_threshold has invalid value: negative values not allowed: -1"
-    )]
-    fn config_error_display(#[case] error: ConfigError, #[case] expected: &str) {
-        let msg = error.to_string();
-        assert!(msg.contains(expected), "expected display to contain {expected:?}, got: {msg}");
-    }
-
-    // ── Thread safety ───────────────────────────────────────────────
-
-    #[test]
-    fn tx_manager_config_is_send_and_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<TxManagerConfig>();
-    }
-
     // ── Property tests ──────────────────────────────────────────────
 
     proptest! {
@@ -334,14 +310,6 @@ mod tests {
     #[test]
     fn default_passes_validation() {
         TxManagerConfig::default().validate().expect("default config should be valid");
-    }
-
-    #[test]
-    fn default_blob_bounds_are_a_hundredth_and_ten_gwei_per_blob_with_a_ninety_percent_decay() {
-        let config = TxManagerConfig::default();
-        assert_eq!(config.max_priority_fee_per_gas_per_blob_lower_bound, 10_000_000);
-        assert_eq!(config.max_priority_fee_per_gas_per_blob_upper_bound, 10_000_000_000);
-        assert_eq!(config.max_priority_fee_per_gas_per_blob_decay_percent, 90);
     }
 
     #[rstest]

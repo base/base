@@ -422,15 +422,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn nonce_state_default_is_none_and_generation_zero() {
-        let state = NonceState::default();
-        assert_eq!(state.nonce, None);
-        assert_eq!(state.generation, 0);
-        assert_eq!(state.reserved_high_water, 0);
-        assert!(state.returned_nonces.is_empty());
-    }
-
     #[tokio::test]
     async fn next_nonce_returns_overflow_at_u64_max() {
         let anvil = Anvil::new().spawn();

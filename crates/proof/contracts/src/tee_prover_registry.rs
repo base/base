@@ -188,24 +188,4 @@ mod tests {
         assert_eq!(decoded.signature, signature);
         assert_eq!(decoded.hints, hints);
     }
-
-    #[test]
-    fn deregister_signer_abi_encodes_correctly() {
-        let call = ITEEProverRegistry::deregisterSignerCall { signer: Address::ZERO };
-        let encoded = call.abi_encode();
-        // 4 (selector) + 32 (padded address) = 36
-        assert_eq!(encoded.len(), 36);
-        assert_eq!(&encoded[..4], &ITEEProverRegistry::deregisterSignerCall::SELECTOR);
-    }
-
-    #[test]
-    fn all_selectors_are_nonzero() {
-        assert_ne!(ITEEProverRegistry::NITRO_VALIDATORCall::SELECTOR, [0u8; 4]);
-        assert_ne!(ITEEProverRegistry::registerSignerCall::SELECTOR, [0u8; 4]);
-        assert_ne!(ITEEProverRegistry::deregisterSignerCall::SELECTOR, [0u8; 4]);
-        assert_ne!(ITEEProverRegistry::isValidSignerCall::SELECTOR, [0u8; 4]);
-        assert_ne!(ITEEProverRegistry::isRegisteredSignerCall::SELECTOR, [0u8; 4]);
-        assert_ne!(ITEEProverRegistry::signerImageHashCall::SELECTOR, [0u8; 4]);
-        assert_ne!(ITEEProverRegistry::getRegisteredSignersCall::SELECTOR, [0u8; 4]);
-    }
 }

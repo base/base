@@ -89,8 +89,6 @@ reth-rpc.workspace = true
 reth-tasks.workspace = true
 reth-db-api.workspace = true
 reth-db-common.workspace = true
-reth-codecs = { workspace = true, features = ["test-utils"] }
-reth-prune-types.workspace = true
 reth-trie.workspace = true
 reth-trie-db.workspace = true
 reth-stages-types.workspace = true

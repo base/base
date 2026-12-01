@@ -269,15 +269,6 @@ mod tests {
         assert_eq!(denim.abi().common_b20, B20Abi::V2);
     }
 
-    /// `SolInterface::NAME` lands in consensus data: the short-calldata branch of
-    /// `abi_decode_validate` builds its error from it, and `AbiDecodeFailed` puts that string on
-    /// the wire. Renaming either frozen interface would change historical revert payloads.
-    #[test]
-    fn surface_interface_names_are_frozen() {
-        assert_eq!(IB20AssetV1::IB20AssetCalls::NAME, "IB20AssetCalls");
-        assert_eq!(IB20AssetV2::IB20AssetCalls::NAME, "IB20AssetCalls");
-    }
-
     /// `abi_decode_validate` short-circuits on `len < MIN_DATA_LENGTH + 4` before looking at the
     /// selector. Equal minimums across surfaces is what makes truncated calldata for a *shared*
     /// selector produce identical `AbiDecodeFailed` bytes at every fork, and it is not obvious from

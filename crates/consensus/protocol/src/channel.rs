@@ -242,20 +242,6 @@ mod tests {
     }
 
     #[test]
-    fn test_channel_accessors() {
-        let id = [0xFF; 16];
-        let block = BlockInfo { number: 42, timestamp: 0, ..Default::default() };
-        let channel = Channel::new(id, block);
-
-        assert_eq!(channel.id(), id);
-        assert_eq!(channel.open_block_number(), block.number);
-        assert_eq!(channel.size(), 0);
-        assert_eq!(channel.len(), 0);
-        assert!(channel.is_empty());
-        assert!(!channel.is_ready());
-    }
-
-    #[test]
     fn test_frame_validity() {
         let id = [0xFF; 16];
         let test_cases = [

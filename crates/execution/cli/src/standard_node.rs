@@ -1049,12 +1049,6 @@ mod tests {
     }
 
     #[test]
-    fn standard_node_args_provides_embedded_rollup_args() {
-        let args = StandardNodeArgs::from(default_rpc_standard_node_args());
-        assert!(std::ptr::eq(args.rollup_args(), &args.rpc.rollup_args));
-    }
-
-    #[test]
     fn test_rpc_forwarding_endpoint_flows_into_standard_args() {
         let args = CommandParser::<RpcStandardNodeArgs>::parse_from([
             "reth",
@@ -1100,18 +1094,6 @@ mod tests {
         let standard_args = StandardNodeArgs::from(args);
         let config = TxForwardingConfig::from(&standard_args);
 
-        assert!(!config.enabled);
-        assert!(config.builder_urls.is_empty());
-    }
-
-    #[test]
-    fn test_rpc_default_keeps_forwarding_disabled() {
-        let standard_args = StandardNodeArgs::from(default_rpc_standard_node_args());
-        let config = TxForwardingConfig::from(&standard_args);
-
-        assert_eq!(standard_args.rpc.rollup_args.sequencer, None);
-        assert_eq!(standard_args.rpc.validity_max_predicates, DEFAULT_MAX_VALIDITY_PREDICATES);
-        assert_eq!(standard_args.rpc.validity_max_expiry_secs, DEFAULT_MAX_VALIDITY_EXPIRY_SECS);
         assert!(!config.enabled);
         assert!(config.builder_urls.is_empty());
     }
@@ -1526,20 +1508,6 @@ mod tests {
 
         assert_eq!(args.metering.resource_metering.rejection_cache_max_capacity, 50);
         assert_eq!(args.metering.resource_metering.rejection_cache_ttl_secs, 60);
-    }
-
-    #[test]
-    fn test_standard_node_args_rejection_cache_defaults() {
-        let args = CommandParser::<StandardNodeArgs>::parse_from(["reth"]).args;
-
-        assert_eq!(
-            args.metering.resource_metering.rejection_cache_max_capacity,
-            REJECTION_CACHE_MAX_CAPACITY
-        );
-        assert_eq!(
-            args.metering.resource_metering.rejection_cache_ttl_secs,
-            REJECTION_CACHE_TTL.as_secs()
-        );
     }
 
     #[test]

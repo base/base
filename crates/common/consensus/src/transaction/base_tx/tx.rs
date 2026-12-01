@@ -1036,13 +1036,6 @@ mod tests {
     }
 
     #[test]
-    fn ty_byte_matches_constant() {
-        assert_eq!(sample_tx().ty(), TxBaseConstants::BASE_TX_TYPE);
-        assert!(<TxBase as IsTyped2718>::is_type(TxBaseConstants::BASE_TX_TYPE));
-        assert!(!<TxBase as IsTyped2718>::is_type(0x00));
-    }
-
-    #[test]
     fn nested_calls_roundtrip() {
         let tx = TxBase {
             chain_id: 1,

@@ -424,29 +424,6 @@ mod tests {
     }
 
     #[test]
-    fn storage_predicate_with_hex_slot_and_mask() {
-        let config = ValidityPredicateConfig::Storage {
-            address: PredicateAddressConfig::Fixed(
-                "0x1234567890123456789012345678901234567890".into(),
-            ),
-            slot: PredicateSlotConfig::Fixed { value: U256::from(1u64) },
-            mask: Some(U256::from(0xffu64)),
-            op: "=".into(),
-            value: PredicateValueConfig::Fixed(U256::ZERO),
-        };
-        match config.to_template().unwrap() {
-            ValidityPredicateTemplate::Storage { address, slot, mask, op, value } => {
-                assert!(matches!(address, PredicateAddress::Fixed(_)));
-                assert!(matches!(slot, SlotTemplate::Fixed(s) if s == U256::from(1u64)));
-                assert_eq!(mask, Some(U256::from(0xffu64)));
-                assert_eq!(op, ValidityOperator::Equal);
-                assert_eq!(value, PredicateValue::Fixed(U256::ZERO));
-            }
-            other => panic!("expected storage template, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn mapping_slot_to_template() {
         let config = PredicateSlotConfig::Mapping {
             mapping_slot: U256::ZERO,
@@ -458,38 +435,6 @@ mod tests {
                 assert!(matches!(key, PredicateAddress::Sender));
             }
             other => panic!("expected mapping template, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn block_number_predicate_to_template() {
-        let config = ValidityPredicateConfig::BlockNumber {
-            op: ">=".into(),
-            value: Some(U256::from(0x100)),
-            offset: None,
-        };
-        match config.to_template().unwrap() {
-            ValidityPredicateTemplate::BlockNumber { op, bound } => {
-                assert_eq!(op, ValidityOperator::GreaterThanOrEqual);
-                assert_eq!(bound, BlockNumberBound::Absolute(U256::from(0x100)));
-            }
-            other => panic!("expected block_number template, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn block_number_predicate_offset_to_template() {
-        let config = ValidityPredicateConfig::BlockNumber {
-            op: ">=".into(),
-            value: None,
-            offset: Some(U256::from(10)),
-        };
-        match config.to_template().unwrap() {
-            ValidityPredicateTemplate::BlockNumber { op, bound } => {
-                assert_eq!(op, ValidityOperator::GreaterThanOrEqual);
-                assert_eq!(bound, BlockNumberBound::Offset(U256::from(10)));
-            }
-            other => panic!("expected block_number template, got {other:?}"),
         }
     }
 

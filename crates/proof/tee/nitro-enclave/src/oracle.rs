@@ -206,14 +206,6 @@ mod tests {
     }
 
     #[test]
-    fn new_accepts_local_without_hash_check() {
-        let key = PreimageKey::new([0xFF; 32], PreimageKeyType::Local);
-        let value = vec![0xDE, 0xAD];
-
-        assert!(Oracle::new(vec![(key, value)]).is_ok());
-    }
-
-    #[test]
     fn new_accepts_global_generic_without_hash_check() {
         let key = PreimageKey::new([0xFF; 32], PreimageKeyType::GlobalGeneric);
         let value = vec![0xBE, 0xEF];

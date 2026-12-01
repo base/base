@@ -216,15 +216,6 @@ mod tests {
     }
 
     #[test]
-    fn base_header_response_preserves_header_field_access() {
-        let inner = Header::new(ConsensusHeader { timestamp: 42, number: 7, ..Default::default() });
-        let response = BaseHeaderResponse::with_timestamp_ms(inner, Some(42_200));
-
-        assert_eq!(response.timestamp, 42);
-        assert_eq!(response.number, 7);
-    }
-
-    #[test]
     fn base_header_response_round_trips_through_json() {
         let inner = Header::new(ConsensusHeader { timestamp: 42, ..Default::default() });
         let original = BaseHeaderResponse::with_timestamp_ms(inner, Some(42_200));

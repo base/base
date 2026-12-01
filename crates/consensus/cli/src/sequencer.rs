@@ -155,7 +155,7 @@ mod tests {
     use base_consensus_node::ShadowFunding;
     use clap::{Parser, error::ErrorKind};
 
-    use super::{SequencerArgs, SequencerConfig};
+    use super::SequencerArgs;
     use crate::L1ClientArgs;
 
     #[derive(Parser)]
@@ -164,14 +164,6 @@ mod tests {
         l1: L1ClientArgs,
         #[command(flatten)]
         sequencer: SequencerArgs,
-    }
-
-    #[test]
-    fn defaults_l1_rpc_timeout_to_five_hundred_milliseconds() {
-        let args = SequencerArgs::default();
-
-        assert_eq!(args.l1_rpc_timeout, SequencerConfig::DEFAULT_L1_RPC_TIMEOUT);
-        assert_eq!(args.config().l1_rpc_timeout, SequencerConfig::DEFAULT_L1_RPC_TIMEOUT);
     }
 
     #[test]

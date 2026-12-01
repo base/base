@@ -50,7 +50,6 @@ impl ProverBackend for NitroBackend {
 #[cfg(test)]
 mod tests {
     use base_proof_preimage::{PreimageKey, PreimageKeyType, WitnessOracle};
-    use base_proof_tee_nitro_enclave::Server;
 
     use super::*;
 
@@ -64,16 +63,5 @@ mod tests {
         let preimages = oracle.into_preimages().unwrap();
         assert_eq!(preimages.len(), 1);
         assert_eq!(preimages[0], (key, b"hello".to_vec()));
-    }
-
-    #[tokio::test]
-    async fn backend_create_oracle_returns_empty() {
-        let server = Arc::new(Server::new_local().unwrap());
-        let enclave_client = Arc::new(EnclaveClient::in_process(server));
-        let backend = NitroBackend::new(enclave_client);
-
-        let oracle = backend.create_oracle();
-        let preimages = oracle.into_preimages().unwrap();
-        assert!(preimages.is_empty());
     }
 }

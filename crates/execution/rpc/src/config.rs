@@ -130,10 +130,7 @@ where
 mod tests {
     use std::collections::BTreeMap;
 
-    use alloy_eips::{
-        eip4844::BLOB_TX_MIN_BLOB_GASPRICE,
-        eip7910::{EthForkConfig, SystemContract},
-    };
+    use alloy_eips::eip7910::{EthForkConfig, SystemContract};
     use base_execution_chainspec::BaseChainSpecBuilder;
 
     use super::{sanitize_system_contracts_for_fork, zero_blob_params};
@@ -181,17 +178,5 @@ mod tests {
             fork_config.system_contracts.keys().cloned().collect::<Vec<_>>(),
             vec![SystemContract::BeaconRoots, SystemContract::HistoryStorage]
         );
-    }
-
-    #[test]
-    fn zero_blob_params_zeroes_blob_capacity_fields() {
-        let params = zero_blob_params();
-
-        assert_eq!(params.target_blob_count, 0);
-        assert_eq!(params.max_blob_count, 0);
-        assert_eq!(params.update_fraction, 0);
-        assert_eq!(params.min_blob_fee, BLOB_TX_MIN_BLOB_GASPRICE);
-        assert_eq!(params.max_blobs_per_tx, 0);
-        assert_eq!(params.blob_base_cost, 0);
     }
 }

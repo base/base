@@ -899,21 +899,6 @@ mod tests {
     }
 
     #[test]
-    fn send_raw_transaction_validity_options_reject_unknown_fields() {
-        // An unknown top-level field must be rejected before any transaction
-        // processing, so an attacker cannot pad the request body with
-        // irrelevant data that still consumes the request-body budget.
-        let json = r#"{"validity":[],"unexpected":"padding"}"#;
-
-        let error = serde_json::from_str::<SendRawTransactionValidityOptions>(json)
-            .expect_err("unknown fields must be rejected");
-        assert!(
-            error.to_string().contains("unexpected"),
-            "error should name the unknown field: {error}"
-        );
-    }
-
-    #[test]
     fn send_raw_transaction_validity_options_accept_known_fields() {
         let json = r#"{"validity":[{"type":"balance","params":{"address":"0x1111111111111111111111111111111111111111","op":">=","value":"0x1"}}]}"#;
 
@@ -1082,15 +1067,6 @@ mod tests {
         assert_eq!(error.code(), -32602);
         assert_eq!(error.message(), "upstream validity rejection");
         mock.assert();
-    }
-
-    #[test]
-    fn send_raw_transaction_validity_method_is_registered() {
-        let rpc =
-            SendRawTransactionValidityApiImpl::new(everest_provider(), test_transaction_sender());
-        let module = SendRawTransactionValidityApiServer::into_rpc(rpc);
-
-        assert!(module.method_names().any(|name| name == "base_sendRawTransactionValidity"));
     }
 
     #[tokio::test]

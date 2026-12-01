@@ -118,27 +118,9 @@ impl From<TxBaseSigned> for BaseTxEnvelope {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::{Address, TxKind};
-    use base_common_consensus::{BASE_TX_TYPE_ID, DEPOSIT_TX_TYPE_ID, TxBase};
+    use base_common_consensus::{BASE_TX_TYPE_ID, TxBase};
 
     use super::*;
-
-    fn sample_deposit() -> TxDeposit {
-        TxDeposit {
-            from: Address::repeat_byte(0x11),
-            to: TxKind::Call(Address::repeat_byte(0x22)),
-            gas_limit: 100_000,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn deposit_reports_type_byte() {
-        let tx = BaseTxEnvelope::Deposit(sample_deposit());
-        assert_eq!(tx.ty(), DEPOSIT_TX_TYPE_ID);
-        assert!(tx.is_deposit());
-        assert!(tx.as_deposit().is_some());
-    }
 
     #[test]
     fn base_tx_reports_type_byte_and_gas_limit() {

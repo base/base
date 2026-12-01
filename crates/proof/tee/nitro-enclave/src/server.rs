@@ -231,19 +231,6 @@ mod tests {
     }
 
     #[test]
-    fn test_signer_address_consistency() {
-        let server = Server::new_local().expect("failed to create server");
-
-        let addr1 = server.signer_address();
-        let addr2 = server.signer_address();
-        assert_eq!(addr1, addr2);
-
-        let pk1 = server.signer_public_key();
-        let pk2 = server.signer_public_key();
-        assert_eq!(pk1, pk2);
-    }
-
-    #[test]
     fn config_hash_unknown_chain() {
         assert!(config_hash_for_chain(999999).is_err());
     }

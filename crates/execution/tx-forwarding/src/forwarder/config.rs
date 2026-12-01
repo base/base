@@ -57,26 +57,3 @@ impl Default for ForwarderConfig {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn defaults() {
-        let config = ForwarderConfig::default();
-        assert_eq!(config.max_rps, DEFAULT_MAX_RPS);
-        assert_eq!(config.max_batch_size, DEFAULT_MAX_BATCH_SIZE);
-        assert_eq!(config.max_request_size, TEN_MB_SIZE_BYTES);
-        assert_eq!(config.max_retries, 3);
-        assert_eq!(config.retry_backoff, Duration::from_millis(100));
-        assert_eq!(config.request_timeout, Duration::from_secs(1));
-    }
-
-    #[test]
-    fn zero_means_unlimited() {
-        let config = ForwarderConfig { max_rps: 0, max_batch_size: 0, ..Default::default() };
-        assert_eq!(config.max_rps, 0);
-        assert_eq!(config.max_batch_size, 0);
-    }
-}

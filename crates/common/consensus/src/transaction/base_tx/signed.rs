@@ -717,7 +717,6 @@ impl Transaction for TxBaseSigned {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::address;
     #[cfg(feature = "reth")]
     use reth_codecs::Compact;
     use rstest::rstest;
@@ -810,34 +809,12 @@ mod tests {
     }
 
     #[test]
-    fn hash_is_deterministic() {
-        let signed = sample_signed_base_tx(false);
-        assert_eq!(signed.hash(), signed.hash());
-    }
-
-    #[test]
-    fn ty_byte() {
-        let signed = sample_signed_base_tx(false);
-        assert_eq!(signed.ty(), TxBaseConstants::BASE_TX_TYPE);
-        assert_eq!(signed.type_flag(), Some(TxBaseConstants::BASE_TX_TYPE));
-    }
-
-    #[test]
     fn typed_decode_rejects_wrong_type() {
         let signed = sample_signed_base_tx(false);
         let mut buf = Vec::new();
         signed.rlp_encode_signed(&mut buf);
         let res = TxBaseSigned::typed_decode(0x00, &mut buf.as_slice());
         assert!(res.is_err());
-    }
-
-    #[test]
-    fn explicit_sender_returns_field() {
-        let signed = sample_signed_base_tx(false);
-        assert_eq!(
-            signed.explicit_sender(),
-            Some(address!("0x00000000000000000000000000000000000000aa"))
-        );
     }
 
     #[test]

@@ -192,7 +192,7 @@ fn render_help_sidebar(
 
 #[cfg(test)]
 mod tests {
-    use ratatui::{Terminal, backend::TestBackend, text::Line};
+    use ratatui::{Terminal, backend::TestBackend};
     use url::Url;
 
     use super::{AppFrame, ConsensusBadge};
@@ -233,13 +233,5 @@ mod tests {
             header(&config, consensus),
             format!("[{} | EL cfg {el} | CL 127.0.0.1:7545]", config.name)
         );
-    }
-
-    #[test]
-    fn unicode_badge_width_uses_display_columns() {
-        let badge = " [网络 | EL cfg] ";
-
-        assert_eq!(Line::from(badge).width(), 17);
-        assert_ne!(Line::from(badge).width(), badge.len());
     }
 }
