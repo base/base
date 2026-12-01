@@ -310,12 +310,9 @@ impl TxBaseSigned {
         // stays `0` (disabled), so the "is this bound set?" checks below are
         // unaffected by normalization.
         let valid_after = tx.valid_after_ms();
-        let valid_before = tx.valid_before_ms();
         if tx.nonce_key == TxBaseConstants::NONCE_KEY_MAX {
             // Structural precondition first (independent of `now`).
-            if tx.nonce_sequence != 0 || valid_before == 0 {
-                return Err(TxBaseTimestampError::NonceFreeMalformed);
-            }
+            self.validate_nonce_free_shape()?;
             if valid_after != 0 && now < valid_after {
                 return Err(TxBaseTimestampError::NotYetValid);
             }
@@ -324,9 +321,7 @@ impl TxBaseSigned {
             if tx.is_expired_at(now) {
                 return Err(TxBaseTimestampError::NonceFreeExpired);
             }
-            if valid_before > now.saturating_add(TxBaseConstants::NONCE_FREE_MAX_EXPIRY_WINDOW) {
-                return Err(TxBaseTimestampError::NonceFreeExpiryTooFar);
-            }
+            self.validate_nonce_free_horizon(now)?;
         } else {
             if valid_after != 0 && now < valid_after {
                 return Err(TxBaseTimestampError::NotYetValid);
@@ -336,6 +331,31 @@ impl TxBaseSigned {
             if tx.is_expired_at(now) {
                 return Err(TxBaseTimestampError::Expired);
             }
+        }
+        Ok(())
+    }
+
+    /// Validates the shape of a nonce-free transaction, which does not depend on
+    /// any reference time: a zero `nonce_sequence` and a non-zero `valid_before`.
+    ///
+    /// The caller checks that the transaction is nonce-free
+    /// (`nonce_key == NONCE_KEY_MAX`).
+    pub const fn validate_nonce_free_shape(&self) -> Result<(), TxBaseTimestampError> {
+        if self.tx.nonce_sequence != 0 || self.tx.valid_before == 0 {
+            return Err(TxBaseTimestampError::NonceFreeMalformed);
+        }
+        Ok(())
+    }
+
+    /// Validates that a nonce-free transaction's window ends within
+    /// [`TxBaseConstants::NONCE_FREE_MAX_EXPIRY_WINDOW`] of `now`, in
+    /// milliseconds: the nonce manager records its one-time id only then.
+    /// A later `now` may accept a transaction this refuses.
+    pub const fn validate_nonce_free_horizon(&self, now: u64) -> Result<(), TxBaseTimestampError> {
+        if self.tx.valid_before_ms()
+            > now.saturating_add(TxBaseConstants::NONCE_FREE_MAX_EXPIRY_WINDOW)
+        {
+            return Err(TxBaseTimestampError::NonceFreeExpiryTooFar);
         }
         Ok(())
     }
