@@ -428,13 +428,15 @@ impl AncestorResolver {
     /// [`Self::MAX_RESOLVES_PER_SCAN`] is deferred, not stalled. Records the state of every walked
     /// game in `scan`.
     ///
-    /// When the link walk ends ready or stalled, the direct parent's `resolvedAt` is read before
-    /// the older ancestors, from the same walk and scan budget. The parent can resolve on its
-    /// own, for example because its own parent is blacklisted, and a resolved parent makes the
-    /// chain ready whatever the older ancestors are, so they are not walked. Reading it first
-    /// means a budget spent on older ancestors cannot keep the parent unread, so the same older
-    /// ancestors are not rechecked in every scan. When that read fails or is refused, the older
-    /// ancestors are still walked, and a chain they leave ready waits.
+    /// The direct parent's `resolvedAt` is read before any older parent link is followed, from
+    /// the same walk and scan budget, once the game's own link is known (cached or just read).
+    /// The parent can resolve on its own, for example because its own parent is blacklisted,
+    /// and a resolved parent makes the chain ready whatever the older ancestors are, so they are
+    /// not walked. Reading it first means older links that cannot be read, or a budget spent on
+    /// older ancestors, cannot keep the parent unread, so the same older ancestors are not
+    /// rechecked in every scan. When that read fails or is refused, a parent whose link was
+    /// just read or whose cached resolution expired leaves the chain waiting; otherwise the
+    /// older ancestors are still walked, and a chain they leave ready waits.
     ///
     /// Past a stalled ancestor, the ancestors other than the game directly below it and the
     /// direct parent are read only when the stall's [`StallWindow`] admits them.
@@ -444,54 +446,71 @@ impl AncestorResolver {
         scan: &mut AncestorScan,
         verifier_client: &dyn AggregateVerifierClient,
     ) -> ChainState {
-        let (chain, stop, mut state) = self.walk_links(game_address, scan, verifier_client).await;
-        let parent_resolved = match chain.last() {
-            Some(parent) if matches!(state, ChainState::Ready | ChainState::Stalled(_)) => {
-                Some(self.is_resolved(*parent, scan, verifier_client).await)
-            }
-            _ => None,
+        let link_cached = self.parent_links.contains_key(&game_address);
+        let Some(direct_parent) = self.parent_link(game_address, scan, verifier_client).await
+        else {
+            scan.visited.insert(game_address, ChainState::Waiting);
+            return ChainState::Waiting;
         };
-        if parent_resolved == Some(Some(true))
-            && let Some(parent) = chain.last()
-        {
-            state = ChainState::Ready;
-            scan.visited.insert(*parent, state);
+        // A new link, or an expired cached resolution, is a parent whose state the walk would
+        // have had to read before going further.
+        let unknown_parent = (!link_cached || self.resolved_games.contains_key(&direct_parent))
+            && !scan.visited.contains_key(&direct_parent);
+        let parent_resolved = if self.walk_reads_parent(direct_parent, scan) {
+            Some(self.is_resolved(direct_parent, scan, verifier_client).await)
         } else {
-            for (index, ancestor) in chain.iter().enumerate() {
-                let child = chain.get(index + 1).copied().unwrap_or(game_address);
-                let parent =
-                    index.checked_sub(1).and_then(|older| chain.get(older).copied()).or(stop);
-                let is_parent = index + 1 == chain.len();
-                state = match state {
-                    ChainState::Stalled(target) if !is_parent && *ancestor != target => {
-                        self.read_past_stall(*ancestor, target, scan, verifier_client).await
-                    }
-                    // The parent's read failed or was refused: a ready chain waits, and any other
-                    // state is kept.
-                    ChainState::Ready if is_parent && parent_resolved == Some(None) => {
-                        ChainState::Waiting
-                    }
-                    _ if is_parent && parent_resolved == Some(None) => state,
-                    _ => {
-                        self.advance_ancestor(
-                            *ancestor,
-                            parent,
-                            child,
-                            state,
-                            scan,
-                            verifier_client,
-                        )
-                        .await
-                    }
-                };
-                scan.visited.insert(*ancestor, state);
+            None
+        };
+        if parent_resolved == Some(None) && unknown_parent {
+            scan.visited.insert(game_address, ChainState::Waiting);
+            return ChainState::Waiting;
+        }
+        if parent_resolved == Some(Some(true)) {
+            scan.visited.insert(direct_parent, ChainState::Ready);
+            if scan.resolves.len() < Self::MAX_RESOLVES_PER_SCAN {
+                scan.queue_resolve(game_address, Some(direct_parent));
             }
+            scan.visited.insert(game_address, ChainState::Ready);
+            return ChainState::Ready;
+        }
+        let (chain, stop, mut state) =
+            self.walk_links(game_address, parent_resolved.is_some(), scan, verifier_client).await;
+        for (index, ancestor) in chain.iter().enumerate() {
+            let child = chain.get(index + 1).copied().unwrap_or(game_address);
+            let parent = index.checked_sub(1).and_then(|older| chain.get(older).copied()).or(stop);
+            let is_parent = index + 1 == chain.len();
+            state = match state {
+                ChainState::Stalled(target) if !is_parent && *ancestor != target => {
+                    self.read_past_stall(*ancestor, target, scan, verifier_client).await
+                }
+                // The parent's read failed or was refused: a ready chain waits, and any other
+                // state is kept.
+                ChainState::Ready if is_parent && parent_resolved == Some(None) => {
+                    ChainState::Waiting
+                }
+                _ if is_parent && parent_resolved == Some(None) => state,
+                _ => {
+                    self.advance_ancestor(*ancestor, parent, child, state, scan, verifier_client)
+                        .await
+                }
+            };
+            scan.visited.insert(*ancestor, state);
         }
         if state == ChainState::Ready && scan.resolves.len() < Self::MAX_RESOLVES_PER_SCAN {
             scan.queue_resolve(game_address, chain.last().copied().or(stop));
         }
         scan.visited.insert(game_address, state);
         state
+    }
+
+    /// Returns whether the walk from an owned game reads its direct parent `parent`: the parent
+    /// is neither the root nor cached as resolved, and no earlier walk of this scan queued it
+    /// or deferred its chain. Those cases end the walk at `parent` without reading it.
+    pub fn walk_reads_parent(&self, parent: Address, scan: &AncestorScan) -> bool {
+        !(parent.is_zero()
+            || parent == self.anchor_state_registry
+            || self.cached_resolved(parent, scan.now)
+            || matches!(scan.visited.get(&parent), Some(ChainState::Ready | ChainState::Deferred)))
     }
 
     /// Follows parent links from `game_address` toward the root and returns the ancestors passed,
@@ -508,9 +527,12 @@ impl AncestorResolver {
     /// A cached link costs nothing. An uncached link costs a read, plus a read of the new
     /// ancestor's resolution so the walk ends at the first resolved ancestor. A cached link to an
     /// ancestor whose cached resolution expired also costs a read of that resolution.
+    /// `parent_checked` means the caller already read the resolution of `game_address`'s direct
+    /// parent in this scan, so the walk does not read it again.
     pub async fn walk_links(
         &mut self,
         game_address: Address,
+        parent_checked: bool,
         scan: &mut AncestorScan,
         verifier_client: &dyn AggregateVerifierClient,
     ) -> (Vec<Address>, Option<Address>, ChainState) {
@@ -519,6 +541,7 @@ impl AncestorResolver {
         let mut stop;
         let state = loop {
             let cached = self.parent_links.contains_key(&game);
+            let unread = !(parent_checked && game == game_address);
             let Some(parent) = self.parent_link(game, scan, verifier_client).await else {
                 stop = None;
                 break ChainState::Waiting;
@@ -534,7 +557,8 @@ impl AncestorResolver {
             if let Some(handled) = scan.visited.get(&parent).copied() {
                 // A capped walk records ancestors whose resolution it never read. A resolved
                 // one makes this chain ready whatever lies below it.
-                if !matches!(handled, ChainState::Ready | ChainState::Deferred)
+                if unread
+                    && !matches!(handled, ChainState::Ready | ChainState::Deferred)
                     && !scan.unresolved.contains(&parent)
                     && self.is_resolved(parent, scan, verifier_client).await == Some(true)
                 {
@@ -550,7 +574,7 @@ impl AncestorResolver {
                 };
             }
             // An expired cached resolution may have been undone by an L1 reorg; read it again.
-            if !cached || self.resolved_games.contains_key(&parent) {
+            if unread && (!cached || self.resolved_games.contains_key(&parent)) {
                 match self.is_resolved(parent, scan, verifier_client).await {
                     Some(true) => break ChainState::Ready,
                     Some(false) => {}

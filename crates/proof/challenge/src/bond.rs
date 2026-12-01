@@ -2085,6 +2085,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_resolves_owned_game_whose_resolved_direct_parent_has_an_unreadable_ancestor() {
+        // The owned game's link to its resolved parent is cached. The parent's own link is not,
+        // and it leads to a game whose resolution cannot be read.
+        let other = Address::repeat_byte(0xDD);
+        let parent = addr(7);
+        let unreadable = addr(8);
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (parent, child_game(unreadable, game_state(other, Address::ZERO, 1, false))),
+            (addr(0), child_game(parent, game_state(other, claim_addr(), 0, false))),
+        ])));
+        let (submitter, tx_manager) = bond_submitter(many_receipts(1));
+        let mut mgr = manager(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+        mgr.ancestors.record_parent_link(addr(0), parent);
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        assert_eq!(recorded_targets(&tx_manager), vec![addr(0)]);
+    }
+
+    #[tokio::test]
     async fn scan_reads_direct_parent_recorded_but_not_read_by_an_earlier_capped_walk() {
         // `addr(0)` sits on a cached chain longer than one capped walk can read, whose oldest
         // game is not over. `addr(1)`'s direct parent is a resolved ancestor in the middle of that
