@@ -6507,6 +6507,7 @@ dependencies = [
  "base-common-genesis",
  "base-metrics",
  "base-retry",
+ "base-upgrade-signal-types",
  "clap",
  "eyre",
  "futures",
@@ -6515,13 +6516,21 @@ dependencies = [
  "metrics-util",
  "reqwest 0.13.4",
  "rstest",
- "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tower 0.5.3",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "base-upgrade-signal-types"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "serde",
+ "tracing",
 ]
 
 [[package]]
@@ -6780,7 +6789,7 @@ dependencies = [
  "base-prover-service-client",
  "base-prover-service-protocol",
  "base-tx-manager",
- "base-upgrade-signal",
+ "base-upgrade-signal-types",
  "base64 0.22.1",
  "chrono",
  "clap",
