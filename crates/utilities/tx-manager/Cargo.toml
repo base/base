@@ -19,10 +19,10 @@ alloy-consensus.workspace = true
 alloy-transport.workspace = true
 alloy-primitives.workspace = true
 alloy-signer-local.workspace = true
-alloy-transport-http.workspace = true
 alloy-sol-types = { workspace = true, features = ["std"] }
 alloy-eips = { workspace = true, features = ["std", "kzg"] }
 alloy-rpc-types-eth = { workspace = true, features = ["std"] }
+alloy-transport-http = { workspace = true, features = ["reqwest", "reqwest-rustls-tls"] }
 
 # base
 base-metrics.workspace = true

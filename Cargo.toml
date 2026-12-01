@@ -318,7 +318,6 @@ alloy-signer-local = "2.5.0"
 alloy-transport-ws = "2.3.0"
 alloy-signer-ledger = "2.5.0"
 alloy-node-bindings = "2.5.0"
-alloy-transport-http = "2.3.0"
 alloy-rpc-types-beacon = "2.5.0"
 alloy-rlp = { version = "0.3.16", default-features = false }
 alloy-trie = { version = "0.9.8", default-features = false }
@@ -333,6 +332,7 @@ revm-inspectors = { version = "0.44.3", default-features = false }
 alloy-primitives = { version = "1.6.1", default-features = false }
 alloy-rpc-types-eth = { version = "2.5.0", default-features = false }
 alloy-rpc-types-debug = { version = "2.5.0", default-features = false }
+alloy-transport-http = { version = "2.3.0", default-features = false }
 alloy-rpc-types-txpool = { version = "2.5.0", default-features = false }
 alloy-rpc-types-engine = { version = "2.5.0", default-features = false }
 alloy-network-primitives = { version = "2.3.0", default-features = false }
