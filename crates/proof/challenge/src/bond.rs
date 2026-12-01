@@ -194,8 +194,10 @@ impl<C: Clock> BondManager<C> {
             }
             let (sent, record) = self.process_action(action, verifier_client, submitter).await;
             // A confirmed resolve can leave the game unresolved. A game that a later resolve
-            // depends on is checked anyway, and one found unresolved records no finality sample.
-            let resolved = !awaited.contains(&game_address)
+            // depends on, or one that would record a finality sample, is checked, and one found
+            // unresolved neither unblocks its descendants nor records a sample.
+            let needs_check = awaited.contains(&game_address) || record.is_some();
+            let resolved = !needs_check
                 || (sent && Self::confirm_resolved(game_address, verifier_client).await);
             if !resolved {
                 unresolved.insert(game_address);
@@ -882,7 +884,9 @@ mod tests {
         let claim_addr = claim_addr();
         let state = game_state(Address::repeat_byte(0xDD), claim_addr, 0, false);
         let verifier = verifier(state);
-        let (submitter, _) = bond_submitter(vec![Ok(receipt_with_status(true, B256::ZERO))]);
+        // The resolve transaction resolves the game onchain, so its `resolvedAt` is set.
+        let (submitter, _) =
+            resolving_submitter(&verifier, vec![Ok(receipt_with_status(true, B256::ZERO))]);
         let mut mgr = manager(
             claim_addr,
             "http://localhost:8545".parse().unwrap(),
@@ -1391,6 +1395,30 @@ mod tests {
         );
 
         assert_eq!(sent, vec![owned_ancestor]);
+        assert_eq!(samples, 0);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn scan_records_no_finality_sample_for_owned_tip_whose_resolve_left_it_unresolved() {
+        // A lone owned game with no queued descendant: its resolve transaction succeeds without
+        // setting `resolvedAt`, as `resolve()` does when it returns `IN_PROGRESS`.
+        let other = Address::repeat_byte(0xDD);
+        let owned_tip = addr(1);
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([(
+            owned_tip,
+            child_game(registry_addr(), game_state(other, claim_addr(), 0, false)),
+        )])));
+        let (submitter, tx_manager) = bond_submitter(many_receipts(1));
+
+        let (sent, samples) = scan_counting_finality_samples(
+            &verifier,
+            &submitter,
+            &tx_manager,
+            vec![factory_game(1, 0)],
+        );
+
+        assert_eq!(sent, vec![owned_tip]);
         assert_eq!(samples, 0);
     }
 
