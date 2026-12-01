@@ -7,7 +7,7 @@ use base_common_genesis::RollupConfig;
 use base_consensus_gossip::{PeerDump, PeerInfo, PeerStats};
 use base_consensus_rpc::{AdminApiClient, BaseApiClient, BaseP2PApiClient, RollupNodeApiClient};
 use base_protocol::SyncStatus;
-use base_upgrade_signal::UpgradeReadiness;
+use base_upgrade_signal_types::UpgradeReadiness;
 use jsonrpsee::{
     core::client::Error as JsonRpcClientError,
     http_client::{HttpClient, HttpClientBuilder},

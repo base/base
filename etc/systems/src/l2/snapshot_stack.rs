@@ -15,6 +15,7 @@ use base_execution_chainspec::BaseChainSpec;
 use base_execution_txpool::ValiditySignatureMode;
 use eyre::{Result, WrapErr, ensure};
 use reth_ethereum_forks::ForkCondition;
+use reth_primitives_traits::SealedHeader;
 use url::Url;
 
 use super::{
@@ -128,11 +129,19 @@ impl SnapshotL2Stack {
             first_block_timestamp,
             block_interval,
         )?);
+        // The builder starts before the boundary is known; the client validates the produced range,
+        // so it needs the execution schedule anchored like the rollup config.
+        let client_chain_spec = Arc::new(Self::anchored_chain_spec(
+            (*chain.chain_spec).clone(),
+            boundary.head.number,
+            first_block_timestamp,
+            block_interval,
+        )?);
 
         let builder_rpc_url = builder.rpc_url()?.to_string();
         let client_config = config.snapshot.client_datadir.map(|datadir| InProcessClientConfig {
             runtime: InProcessNodeRuntime::Host,
-            chain_spec: ChainSpecSource::Parsed(chain_spec),
+            chain_spec: ChainSpecSource::Parsed(client_chain_spec),
             datadir: Some(datadir),
             jwt_secret,
             builder_rpc_url,
@@ -323,6 +332,49 @@ impl SnapshotL2Stack {
         };
         chain_spec.set_fork(BaseUpgrade::Denim, denim);
         chain_spec
+    }
+
+    /// Builds the execution chain specification that validates a local snapshot continuation.
+    ///
+    /// [`Self::chain_spec`] only moves Denim, but the execution layer counts its block timestamp
+    /// schedule from the genesis header timestamp. At the 200ms cadence this shifts that
+    /// timestamp like [`Self::anchored_rollup_config`] shifts `genesis.l2_time`, so both layers
+    /// expect the first local block at the anchor. The genesis hash is kept: a restored datadir
+    /// must still match it, and the timestamp schedule is the only reader of this field.
+    pub fn anchored_chain_spec(
+        chain_spec: BaseChainSpec,
+        boundary_number: u64,
+        first_block_timestamp: u64,
+        block_interval: DevnetBlockInterval,
+    ) -> Result<BaseChainSpec> {
+        let mut chain_spec = Self::chain_spec(chain_spec, first_block_timestamp, block_interval);
+        if block_interval == DevnetBlockInterval::TwoSeconds {
+            return Ok(chain_spec);
+        }
+        let first_block_number = boundary_number
+            .checked_add(1)
+            .ok_or_else(|| eyre::eyre!("snapshot boundary block number overflow"))?;
+        let genesis = &chain_spec.inner.genesis_header;
+        let legacy_block_time = chain_spec
+            .block_time
+            .ok_or_else(|| eyre::eyre!("chain spec has no legacy block time"))?;
+        let legacy_elapsed = first_block_number
+            .checked_sub(genesis.number)
+            .and_then(|blocks| blocks.checked_mul(legacy_block_time))
+            .ok_or_else(|| eyre::eyre!("snapshot boundary predates the chain spec genesis"))?;
+        let mut header = genesis.header().clone();
+        header.timestamp = first_block_timestamp
+            .checked_sub(legacy_elapsed)
+            .ok_or_else(|| eyre::eyre!("snapshot is too far ahead to anchor locally"))?;
+        chain_spec.inner.genesis_header = SealedHeader::new(header, genesis.hash());
+        let planned = chain_spec
+            .denim_timestamp_schedule()?
+            .map(|schedule| schedule.block_timestamp_parts(first_block_number));
+        ensure!(
+            planned == Some((first_block_timestamp, 0)),
+            "failed to anchor the execution schedule at the first local snapshot descendant"
+        );
+        Ok(chain_spec)
     }
 
     /// Applies local snapshot overrides to the recovered system configuration.
@@ -567,6 +619,39 @@ mod tests {
         assert!(!chain_spec.is_denim_active_at_timestamp(activation - 1));
         assert!(chain_spec.is_denim_active_at_timestamp(activation));
         assert_eq!(chain_spec.fork(BaseUpgrade::Denim), ForkCondition::Timestamp(activation));
+    }
+
+    /// Mainnet block 62,736,129 anchored at 2026-11-27T19:32:28Z: before anchoring the genesis
+    /// timestamp, the execution layer expected 1,797,453,314 and rejected every replayed block.
+    #[test]
+    fn subsecond_cl_and_el_agree_on_every_local_block_timestamp() {
+        let (boundary, anchor) = (62_736_128, 1_795_807_948);
+        let rollup = SnapshotL2Stack::anchored_rollup_config(
+            ChainConfig::mainnet().rollup_config(),
+            boundary,
+            anchor,
+            DevnetBlockInterval::TwoHundredMilliseconds,
+        )
+        .unwrap();
+        let chain_spec = SnapshotL2Stack::anchored_chain_spec(
+            BaseChainSpec::mainnet(),
+            boundary,
+            anchor,
+            DevnetBlockInterval::TwoHundredMilliseconds,
+        )
+        .unwrap();
+        let schedule = chain_spec.denim_timestamp_schedule().unwrap().unwrap();
+
+        assert_eq!(chain_spec.genesis_hash(), BaseChainSpec::mainnet().genesis_hash());
+        assert!(!schedule.is_subsecond_active_at_block(boundary));
+        for number in boundary + 1..boundary + 12 {
+            assert!(schedule.is_subsecond_active_at_block(number));
+            assert_eq!(
+                schedule.block_timestamp_parts(number),
+                rollup.l2_block_timestamp_parts(number)
+            );
+        }
+        assert_eq!(schedule.block_timestamp_parts(boundary + 1), (anchor, 0));
     }
 
     #[test]

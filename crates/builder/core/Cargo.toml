@@ -37,10 +37,8 @@ reth-engine-tree.workspace = true
 reth-payload-util.workspace = true
 reth-node-builder.workspace = true
 reth-tracing-otlp.workspace = true
-reth-cli-commands.workspace = true
 reth-network-peers.workspace = true
 base-execution-evm.workspace = true
-reth-node-ethereum.workspace = true
 reth-rpc-eth-types.workspace = true
 reth-rpc-engine-api.workspace = true
 reth-execution-types.workspace = true
@@ -67,13 +65,11 @@ alloy-evm.workspace = true
 alloy-signer.workspace = true
 alloy-network.workspace = true
 alloy-provider.workspace = true
-alloy-contract.workspace = true
 alloy-json-rpc.workspace = true
 alloy-transport.workspace = true
 alloy-rpc-client.workspace = true
 alloy-primitives.workspace = true
 alloy-signer-local.workspace = true
-alloy-transport-http.workspace = true
 alloy-rpc-types-beacon.workspace = true
 alloy-eips = { workspace = true, features = ["std"] }
 alloy-serde = { workspace = true, features = ["std"] }
@@ -223,7 +219,6 @@ test-utils = [
 	"reth-execution-cache/test-utils",
 	"reth-ipc",
 	"reth-node-builder/test-utils",
-	"reth-node-ethereum/test-utils",
 	"reth-payload-builder/test-utils",
 	"reth-primitives-traits/test-utils",
 	"reth-provider/test-utils",
