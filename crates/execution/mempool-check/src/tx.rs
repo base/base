@@ -71,4 +71,14 @@ impl PooledTx {
     pub const fn validity(&self) -> &Validity {
         &self.validity
     }
+
+    /// It as a trusted submission, to check again at another head: its sender and predicates
+    /// were verified when it was first checked.
+    pub fn resubmission(&self) -> Submission {
+        Submission {
+            raw: self.raw.clone(),
+            sender: Some(self.sender),
+            validity: self.validity.clone(),
+        }
+    }
 }

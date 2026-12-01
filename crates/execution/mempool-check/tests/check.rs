@@ -22,8 +22,8 @@ use base_mempool::{
     AccountState, Budget, Charge, Checked, CodeHash, FactsError, Op, Slot, StorageSlot, Window,
 };
 use base_mempool_check::{
-    Check, CheckConfig, CheckError, Head, Invalid, PooledTx, Predicate, SignatureMode, Submission,
-    Validity, ValidityError, test_utils::MemoryState,
+    Check, CheckConfig, CheckError, Head, Invalid, PooledTx, Predicate, Retryable, SignatureMode,
+    State, StateError, Submission, Validity, ValidityError, test_utils::MemoryState,
 };
 
 const CHAIN_ID: u64 = 8453;
@@ -95,7 +95,16 @@ fn accept(submission: Submission) -> Checked<PooledTx> {
 fn refuse_with(check: &Check, head: &Head, state: &MemoryState, submission: Submission) -> Invalid {
     match check.check(head, state, submission) {
         Err(CheckError::Invalid(invalid)) => invalid,
-        Err(CheckError::State(error)) => panic!("state error {error}"),
+        Err(error) => panic!("not final: {error}"),
+        Ok(checked) => panic!("accepted {:?}", checked.facts()),
+    }
+}
+
+/// The refusal of a transaction a later head may accept.
+fn retry_with(head: &Head, state: &MemoryState, submission: Submission) -> Retryable {
+    match check().check(head, state, submission) {
+        Err(CheckError::Retryable(retryable)) => retryable,
+        Err(error) => panic!("not retryable: {error}"),
         Ok(checked) => panic!("accepted {:?}", checked.facts()),
     }
 }
@@ -216,7 +225,11 @@ fn legacy_and_eip2930_price_by_their_gas_price() {
 }
 
 fn authorization(signer: &PrivateKeySigner, chain_id: u64) -> SignedAuthorization {
-    let authorization = Authorization { chain_id: U256::from(chain_id), address: BOB, nonce: 0 };
+    authorization_at(signer, chain_id, 0)
+}
+
+fn authorization_at(signer: &PrivateKeySigner, chain_id: u64, nonce: u64) -> SignedAuthorization {
+    let authorization = Authorization { chain_id: U256::from(chain_id), address: BOB, nonce };
     let signature = signer.sign_hash_sync(&authorization.signature_hash()).unwrap();
     authorization.into_signed(signature)
 }
@@ -255,6 +268,32 @@ fn eip7702_names_its_authorities() {
     assert!(checked.reads().account(carol.address()).is_some());
 }
 
+/// An authorization names its authority only if execution would apply it at the head: its
+/// nonce is the authority's current nonce, and the authority holds no code but a delegation.
+/// A replayed or stale authorization names nobody, so it cannot fill another account's quota.
+#[test]
+fn eip7702_names_only_authorities_it_can_apply() {
+    let (carol, dave, erin, frank) = (signer(0xc0), signer(0xd0), signer(0xe0), signer(0xf0));
+    let mut state = MemoryState::default();
+    state.set_nonce(carol.address(), 1);
+    state.set_nonce(dave.address(), 1);
+    state.set_code(erin.address(), Bytes::from_static(&[0x60, 0x00]));
+    let mut designator = vec![0xef, 0x01, 0x00];
+    designator.extend_from_slice(BOB.as_slice());
+    state.set_code(frank.address(), designator.into());
+    let list = vec![
+        authorization_at(&carol, CHAIN_ID, 0),
+        authorization_at(&dave, CHAIN_ID, 2),
+        authorization_at(&dave, CHAIN_ID, 1),
+        authorization(&erin, CHAIN_ID),
+        authorization(&frank, CHAIN_ID),
+    ];
+    let checked = run(&head(), &state, submit(sign(&alice(), eip7702(list)))).unwrap();
+    let accounts: Vec<Address> =
+        checked.facts().charges().iter().map(|charge| charge.account).collect();
+    assert_eq!(accounts, vec![alice().address(), dave.address(), frank.address()]);
+}
+
 #[test]
 fn eip7702_rules() {
     let one = vec![authorization(&signer(0xc0), CHAIN_ID)];
@@ -266,8 +305,8 @@ fn eip7702_rules() {
     let jovian_raw = sign(&alice(), eip7702(one));
     let holocene = head_at(BaseUpgrade::Holocene);
     assert_eq!(
-        refuse_with(&check(), &holocene, &MemoryState::default(), submit(jovian_raw)),
-        Invalid::UnsupportedType
+        retry_with(&holocene, &MemoryState::default(), submit(jovian_raw)),
+        Retryable::TypeNotActive
     );
     assert_eq!(
         refuse(submit(sign(&alice(), eip7702(Vec::new())))),
@@ -390,8 +429,8 @@ fn gas_caps() {
     let jovian = head_at(BaseUpgrade::Jovian);
     assert!(run(&jovian, &MemoryState::default(), submit(at(cap + 1))).is_ok());
     assert_eq!(
-        refuse_with(&check(), &jovian, &MemoryState::default(), submit(at(BLOCK_GAS + 1))),
-        Invalid::GasAboveBlockLimit { gas: BLOCK_GAS + 1, limit: BLOCK_GAS }
+        retry_with(&jovian, &MemoryState::default(), submit(at(BLOCK_GAS + 1))),
+        Retryable::GasAboveBlockLimit { gas: BLOCK_GAS + 1, limit: BLOCK_GAS }
     );
     let node = Check::new(CheckConfig { max_tx_gas: Some(40_000), ..CheckConfig::new(CHAIN_ID) });
     assert_eq!(
@@ -420,8 +459,8 @@ fn da_footprint_fits_the_block() {
     let footprint = small.da_footprint(&raw);
     assert!(footprint > 200_000);
     assert_eq!(
-        refuse_with(&check(), &small, &MemoryState::default(), submit(raw.clone())),
-        Invalid::DaFootprint { footprint, limit: 200_000 }
+        retry_with(&small, &MemoryState::default(), submit(raw.clone())),
+        Retryable::DaFootprint { footprint, limit: 200_000 }
     );
     let isthmus = Head::new(HEAD, NOW_MS, 200_000, BaseUpgrade::Isthmus, l1_fees()).unwrap();
     assert!(run(&isthmus, &MemoryState::default(), submit(raw)).is_ok());
@@ -449,6 +488,17 @@ fn trusted_senders_are_not_recovered_again() {
     let checked = accept(forwarded);
     assert_eq!(checked.facts().sender(), BOB);
     assert!(checked.reads().account(BOB).is_some());
+}
+
+/// A pooled transaction checks again at another head as a trusted submission, to the same
+/// facts.
+#[test]
+fn pooled_transactions_resubmit_to_the_same_facts() {
+    for raw in [sign(&alice(), eip1559()), encode(eoa(base_tx()))] {
+        let checked = accept(submit(raw));
+        let again = accept(checked.tx().resubmission());
+        assert_eq!(again.facts(), checked.facts());
+    }
 }
 
 // Base transactions (type 0x79).
@@ -507,7 +557,7 @@ fn base_transaction_reduces_to_its_facts_and_reads() {
     let checked = run(&head(), &state, submit(encode(eoa(tx)))).unwrap();
     let facts = checked.facts();
     assert_eq!(facts.slot(), Slot::Nonce { key: U256::ZERO, nonce: 4 });
-    assert_eq!(facts.charges(), &[Charge { account: alice().address(), value: U256::from(500) }]);
+    assert_eq!(facts.charges(), &[Charge { account: alice().address(), value: U256::ZERO }]);
     assert_eq!(facts.fee_payer(), alice().address());
     assert_eq!(facts.fees().gas_limit, 200_000);
     assert_eq!(
@@ -520,8 +570,9 @@ fn base_transaction_reduces_to_its_facts_and_reads() {
 }
 
 /// A sponsored transaction charges the payer every fee on the gas limit plus the payer
-/// authentication, and the sender the coinbase tip and the value of its calls: exactly what
-/// execution can debit from each.
+/// authentication, and the sender the coinbase tip: exactly what execution prepays from each.
+/// Call values are not charged: a call the sender cannot fund reverts, and the transaction is
+/// still included.
 #[test]
 fn sponsored_cost_is_what_execution_charges_each_account() {
     let tx = TxBase {
@@ -546,7 +597,7 @@ fn sponsored_cost_is_what_execution_charges_each_account() {
     assert_eq!(facts.fees().gas_limit, gas);
     assert_eq!(facts.fees().coinbase_tip, U256::from(777));
     assert_eq!(facts.fee_payer(), carol().address());
-    assert_eq!(facts.cost(0, &prices), U256::from(777 + 500), "the sender sends every call value");
+    assert_eq!(facts.cost(0, &prices), U256::from(777), "the sender prepays the tip only");
     assert_eq!(facts.cost(1, &prices), execution_fees(&head(), &raw, gas, 10 * GWEI));
     assert!(checked.reads().account(carol().address()).is_some());
 }
@@ -603,8 +654,13 @@ fn nonce_free_transactions_use_their_one_time_id() {
     assert_eq!(checked.facts().window(), Window { first_ms: 0, last_ms: NOW_MS + window - 1 });
     assert_eq!(checked.reads().lane_nonce, None);
 
-    let too_far = Invalid::Window(TxBaseTimestampError::NonceFreeExpiryTooFar);
-    assert_eq!(refuse(submit(encode(eoa(nonce_free(NOW_MS + window + 1))))), too_far);
+    let too_far = submit(encode(eoa(nonce_free(NOW_MS + window + 1))));
+    assert_eq!(
+        retry_with(&head(), &MemoryState::default(), too_far.clone()),
+        Retryable::NonceFreeExpiryTooFar
+    );
+    let later = Head::new(HEAD, NOW_MS + 1, BLOCK_GAS, BaseUpgrade::Everest, l1_fees()).unwrap();
+    assert!(run(&later, &MemoryState::default(), too_far).is_ok(), "a later head accepts it");
     let malformed = Invalid::Window(TxBaseTimestampError::NonceFreeMalformed);
     assert_eq!(refuse(submit(encode(eoa(nonce_free(0))))), malformed);
     let sequenced = TxBase { nonce_sequence: 1, ..nonce_free(NOW_MS + 1_000) };
@@ -654,8 +710,8 @@ fn base_transaction_rules() {
     let refuse_tx = |tx: TxBase| refuse(submit(encode(eoa(tx))));
     let jovian = head_at(BaseUpgrade::Jovian);
     assert_eq!(
-        refuse_with(&check(), &jovian, &MemoryState::default(), submit(encode(eoa(base_tx())))),
-        Invalid::UnsupportedType
+        retry_with(&jovian, &MemoryState::default(), submit(encode(eoa(base_tx())))),
+        Retryable::TypeNotActive
     );
     assert_eq!(
         refuse_tx(TxBase { chain_id: 1, ..base_tx() }),
@@ -815,5 +871,44 @@ fn signed_predicates() {
             node.check(&head(), &state, forwarded).is_ok(),
             "trusted forwards are not re-verified"
         );
+    }
+}
+
+/// State that cannot be read: a check that gets past its stateless rules fails on it.
+struct Unreadable;
+
+impl State for Unreadable {
+    fn account(&self, _address: Address) -> Result<AccountState, StateError> {
+        Err(StateError("unreadable".into()))
+    }
+
+    fn code(&self, _address: Address) -> Result<Bytes, StateError> {
+        Err(StateError("unreadable".into()))
+    }
+
+    fn storage(&self, _slot: StorageSlot) -> Result<U256, StateError> {
+        Err(StateError("unreadable".into()))
+    }
+}
+
+/// The predicates' signature is verified before any state read, so a forged one costs no read.
+#[test]
+fn predicate_signatures_are_verified_before_state() {
+    let node = Check::new(CheckConfig {
+        signature_mode: SignatureMode::Required,
+        ..CheckConfig::new(CHAIN_ID)
+    });
+    for raw in [sign(&alice(), eip1559()), encode(eoa(base_tx()))] {
+        let hash = *BasePooledTransaction::decode_2718_exact(&raw).unwrap().hash();
+        let digest = Validity::signing_hash(CHAIN_ID, hash, &predicates());
+        let forged = carol().sign_hash_sync(&digest).unwrap();
+        let submission = Submission {
+            validity: Validity { predicates: predicates(), signature: Some(forged) },
+            ..submit(raw)
+        };
+        assert!(matches!(
+            node.check(&head(), &Unreadable, submission),
+            Err(CheckError::Invalid(Invalid::Validity(ValidityError::InvalidSignature)))
+        ));
     }
 }

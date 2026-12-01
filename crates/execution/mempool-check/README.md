@@ -1,8 +1,10 @@
 # `base-mempool-check`
 
 The check of the Base mempool: transaction validation that turns a submitted transaction into
-the facts the pool admits (`Checked`), or refuses it for good (`Invalid`), by reading state at
-one head.
+the facts the pool admits (`Checked`), or refuses it, by reading state at one head. A refusal
+is final (`Invalid`) when no later head accepts the same bytes, and retryable (`Retryable`)
+when only this head refuses them: a fork not active yet, gas or a DA footprint above the head's
+block gas limit, or a nonce-free window that ends too far after the head.
 
 ## Overview
 
@@ -14,7 +16,7 @@ run in parallel. It does not depend on reth: a node provides the three reads of 
 
 The work is ordered from cheap to expensive: the encoded size is bounded before decoding, the
 predicate count before converting them, every stateless rule runs before a signature is
-recovered, and state is read last. The result carries the head it read at and every value it
+recovered, and state is read last, after the sender and the predicates' signature are verified. The result carries the head it read at and every value it
 read, so the pool decides readiness, funding, base fee and expiry on its own current values;
 the check refuses only what no later block can include.
 
@@ -23,9 +25,15 @@ Each transaction type reduces to the pool's five properties:
 | | Legacy, EIP-2930, EIP-1559, EIP-7702 | Base transaction (`0x79`) |
 | --- | --- | --- |
 | Slot | account nonce | 2D nonce `(key, sequence)`, or the one-time id of a nonce-free transaction |
-| Charges | sender: fees and value; EIP-7702 authorities named | payer: fees on gas plus payer authentication; sender: coinbase tip and call values |
+| Charges | sender: fees and value; EIP-7702 authorities named | payer: fees on gas plus payer authentication; sender: coinbase tip |
 | Window | none | `valid_after` to `valid_before`, inclusive, exclusive when nonce-free |
 | Conditions | validity predicates | validity predicates |
+
+Each account is charged what execution takes from it before running the transaction. A
+classic transaction's value is part of that (the protocol checks it up front); the calls of a
+Base transaction are not, since a call the sender cannot fund reverts and the transaction is
+still included. An EIP-7702 authority is named only when execution would apply its
+authorization at the head: on its current nonce, over no code but a delegation.
 
 Fees are the gas limit times the fee cap, plus the L1 data fee and the operator fee. `Head`
 reads their parameters from the L1 block predeploy the way execution does, and exposes them as

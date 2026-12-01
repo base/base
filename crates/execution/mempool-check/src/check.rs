@@ -4,26 +4,25 @@ use std::sync::Arc;
 
 use alloy_consensus::{Signed, Transaction, transaction::SignerRecoverable};
 use alloy_eips::eip2718::Decodable2718;
-use alloy_primitives::{Address, Bytes, U256};
-use base_common_base_tx::{IntrinsicGas, NonceManagerSlots};
+use alloy_primitives::{Address, B256, Bytes, U256};
+use base_common_base_tx::IntrinsicGas;
 use base_common_chains::BaseUpgradeExt;
 use base_common_consensus::{
     BasePooledTransaction, CoinbaseTip, TxBaseConstants, TxBaseSigned, TxBaseStructure,
-    TxBaseTimestampError,
 };
 use base_common_genesis::BaseFeature;
 use base_execution_base_tx::{
     DelegationEffect, FeeCheck, NonceValidator, ResolvedSender, TransactionAuthorizer,
 };
-use base_mempool::{
-    Accounts, Charge, Checked, Facts, Fees, MAX_ACCOUNTS, Slot, StorageSlot, Subject, Window,
-};
+use base_mempool::{Accounts, Charge, Checked, Facts, Fees, MAX_ACCOUNTS, Slot, Subject, Window};
 use revm::{
     context_interface::cfg::gas::calculate_initial_tx_gas,
     primitives::{eip3860, eip7825, hardfork::SpecId},
 };
 
-use crate::{CheckConfig, CheckError, Head, Invalid, PooledTx, Reader, State, Submission};
+use crate::{
+    CheckConfig, CheckError, Head, Invalid, PooledTx, Reader, Retryable, State, Submission,
+};
 
 /// What a transaction type reduces to before its predicates are added.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,8 +35,6 @@ pub struct Reduced {
     pub accounts: Accounts,
     /// Its protocol window.
     pub window: Window,
-    /// The chain it is signed for, if it names one.
-    pub chain_id: Option<u64>,
 }
 
 /// Checks submitted transactions against the protocol rules and the node's policy. It holds no
@@ -68,6 +65,9 @@ impl Check {
     /// Sizes are bounded before any decoding, the signatures recovered after every cheaper rule
     /// passed, and state read last. The result carries every value read, so the pool decides
     /// readiness, funding and expiry on its own current values.
+    ///
+    /// A refusal is [`CheckError::Invalid`] when no later head accepts the same bytes, and
+    /// [`CheckError::Retryable`] when only this head refuses them.
     pub fn check(
         &self,
         head: &Head,
@@ -88,29 +88,19 @@ impl Check {
                 self.reduce_base(head, &mut reader, signed, &submission)?
             }
             BasePooledTransaction::Legacy(signed) => {
-                self.reduce_classic(head, &mut reader, signed, &submission)?
+                self.reduce_classic(head, &mut reader, signed, *tx.hash(), &submission)?
             }
             BasePooledTransaction::Eip2930(signed) => {
-                self.reduce_classic(head, &mut reader, signed, &submission)?
+                self.reduce_classic(head, &mut reader, signed, *tx.hash(), &submission)?
             }
             BasePooledTransaction::Eip1559(signed) => {
-                self.reduce_classic(head, &mut reader, signed, &submission)?
+                self.reduce_classic(head, &mut reader, signed, *tx.hash(), &submission)?
             }
             BasePooledTransaction::Eip7702(signed) => {
-                self.reduce_classic(head, &mut reader, signed, &submission)?
+                self.reduce_classic(head, &mut reader, signed, *tx.hash(), &submission)?
             }
         };
         let sender = reduced.sender();
-        submission
-            .validity
-            .authorize(
-                self.config.signature_mode,
-                reduced.chain_id,
-                *tx.hash(),
-                sender,
-                submission.sender.is_some(),
-            )
-            .map_err(Invalid::from)?;
         for cond in &conds {
             match cond.subject {
                 Subject::Balance(address) | Subject::Nonce(address) => {
@@ -143,14 +133,16 @@ impl Check {
 
     /// Reduces a legacy, EIP-2930, EIP-1559 or EIP-7702 transaction.
     ///
-    /// The sender pays gas, L1 and operator fees, and the value; the lane is the account nonce.
-    /// The authorities of an EIP-7702 transaction are named so that their other transactions
-    /// see the nonce and code changes it makes.
-    pub fn reduce_classic<T: Transaction, S: State + ?Sized>(
+    /// The sender pays gas, L1 and operator fees, and the value, which the protocol requires
+    /// up front; the lane is the account nonce. The authorities an EIP-7702 transaction would
+    /// delegate at the head are named so that their other transactions see the nonce and code
+    /// changes it makes.
+    fn reduce_classic<T: Transaction, S: State + ?Sized>(
         &self,
         head: &Head,
         reader: &mut Reader<'_, S>,
         signed: &Signed<T>,
+        tx_hash: B256,
         submission: &Submission,
     ) -> Result<Reduced, CheckError>
     where
@@ -159,7 +151,7 @@ impl Check {
         let tx = signed.tx();
         if let Some(authorizations) = tx.authorization_list() {
             if !head.has(BaseFeature::Eip7702) {
-                return Err(Invalid::UnsupportedType.into());
+                return Err(Retryable::TypeNotActive.into());
             }
             if authorizations.is_empty() {
                 return Err(Invalid::EmptyAuthorizationList.into());
@@ -203,24 +195,44 @@ impl Check {
             Some(sender) => sender,
             None => signed.recover_signer().map_err(|_| Invalid::Signature)?,
         };
-        let account = reader.account(sender)?;
-        if account.code_hash.has_code() {
-            let code = reader.state().code(sender)?;
-            if !(head.has(BaseFeature::Eip7702) && Self::is_delegation(&code)) {
-                return Err(Invalid::SenderHasCode.into());
-            }
-        }
-        let mut others: Vec<Charge> = Vec::new();
+        self.authorize_predicates(submission, tx.chain_id(), tx_hash, sender)?;
+        // The authorities of the authorizations execution would not skip whatever the state:
+        // on this chain or any, with a valid signature. The sender is already named.
+        let mut authorizations: Vec<(Address, u64)> = Vec::new();
         for authorization in tx.authorization_list().unwrap_or_default() {
             let chain_id = authorization.chain_id();
             if !chain_id.is_zero() && *chain_id != U256::from(self.config.chain_id) {
                 continue;
             }
-            let Ok(authority) = authorization.recover_authority() else { continue };
-            if authority == sender || others.iter().any(|other| other.account == authority) {
+            if let Ok(authority) = authorization.recover_authority()
+                && authority != sender
+            {
+                authorizations.push((authority, authorization.nonce));
+            }
+        }
+
+        let account = reader.account(sender)?;
+        if account.code_hash.has_code() {
+            let code = reader.code(sender)?;
+            if !(head.has(BaseFeature::Eip7702) && Self::is_delegation(&code)) {
+                return Err(Invalid::SenderHasCode.into());
+            }
+        }
+        // Execution applies an authorization only on the authority's current nonce and over no
+        // code but a delegation. One it would skip names nobody, so a replayed authorization
+        // cannot fill its authority's quota. The first applicable one per authority counts.
+        let mut others: Vec<Charge> = Vec::new();
+        for (authority, nonce) in authorizations {
+            if others.iter().any(|other| other.account == authority) {
                 continue;
             }
-            reader.account(authority)?;
+            let state = reader.account(authority)?;
+            if nonce != state.nonce {
+                continue;
+            }
+            if state.code_hash.has_code() && !Self::is_delegation(&reader.code(authority)?) {
+                continue;
+            }
             others.push(Charge { account: authority, value: U256::ZERO });
         }
         reader.set_lane_nonce(account.nonce);
@@ -241,17 +253,17 @@ impl Check {
                 others,
             },
             window: Window::ANY,
-            chain_id: tx.chain_id(),
         })
     }
 
     /// Reduces a Base transaction (type `0x79`).
     ///
     /// The payer, when it is not the sender, pays gas, L1 and operator fees on the gas limit
-    /// plus the payer authentication; the sender pays the coinbase tip and the value of its
-    /// other calls. The slot is a position in a 2D nonce lane, or the one-time id of a
+    /// plus the payer authentication; the sender pays the coinbase tip. That is what execution
+    /// prepays: the value of the other calls is not, since a call the sender cannot fund
+    /// reverts and the transaction is still included. The slot is a position in a 2D nonce lane, or the one-time id of a
     /// nonce-free transaction, and the window is the transaction's own.
-    pub fn reduce_base<S: State + ?Sized>(
+    fn reduce_base<S: State + ?Sized>(
         &self,
         head: &Head,
         reader: &mut Reader<'_, S>,
@@ -260,22 +272,17 @@ impl Check {
     ) -> Result<Reduced, CheckError> {
         let tx = signed.tx();
         if !head.has(BaseFeature::TxBase) {
-            return Err(Invalid::UnsupportedType.into());
+            return Err(Retryable::TypeNotActive.into());
         }
         TxBaseStructure::validate(signed).map_err(Invalid::from)?;
         signed.validate_admission_static(self.config.chain_id).map_err(Invalid::from)?;
         let nonce_free = tx.nonce_key == TxBaseConstants::NONCE_KEY_MAX;
         if nonce_free {
-            if tx.nonce_sequence != 0 || tx.valid_before == 0 {
-                return Err(Invalid::from(TxBaseTimestampError::NonceFreeMalformed).into());
-            }
-            // The nonce manager records a one-time id only while its window ends within a
-            // bounded time of the including block, which is never earlier than the head.
-            let horizon =
-                head.timestamp_ms().saturating_add(TxBaseConstants::NONCE_FREE_MAX_EXPIRY_WINDOW);
-            if tx.valid_before_ms() > horizon {
-                return Err(Invalid::from(TxBaseTimestampError::NonceFreeExpiryTooFar).into());
-            }
+            signed.validate_nonce_free_shape().map_err(Invalid::from)?;
+            // The including block is never earlier than the head.
+            signed
+                .validate_nonce_free_horizon(head.timestamp_ms())
+                .map_err(|_| Retryable::NonceFreeExpiryTooFar)?;
         } else if tx.nonce_sequence == u64::MAX {
             return Err(Invalid::NonceSaturated.into());
         }
@@ -288,6 +295,7 @@ impl Check {
         if submission.sender.is_some_and(|forwarded| forwarded != sender) {
             return Err(Invalid::SenderMismatch.into());
         }
+        self.authorize_predicates(submission, Some(tx.chain_id), *signed.hash(), sender)?;
         let intrinsic = IntrinsicGas::compute(signed, sender);
         if tx.gas_limit < intrinsic.sender_floor()
             || intrinsic.execution_gas_available(tx.gas_limit).is_none()
@@ -300,7 +308,7 @@ impl Check {
 
         let account = reader.account(sender)?;
         if authorized.delegation.is_some() && account.code_hash.has_code() {
-            let code = reader.state().code(sender)?;
+            let code = reader.code(sender)?;
             if !DelegationEffect::can_replace_code(&code) {
                 return Err(Invalid::DelegationOverCode.into());
             }
@@ -313,12 +321,7 @@ impl Check {
         };
         let slot = if nonce_free {
             let id = tx.replay_id(sender);
-            let seen = StorageSlot {
-                address: NonceManagerSlots::ADDRESS,
-                slot: NonceManagerSlots::expiring_nonce_seen_slot(id),
-            };
-            let expiry_ms = reader.state().storage(seen)?.as_limbs()[0];
-            if expiry_ms > head.timestamp_ms() {
+            if reader.once_expiry_ms(id)? > head.timestamp_ms() {
                 return Err(Invalid::Replayed.into());
             }
             Slot::Once { id }
@@ -326,18 +329,11 @@ impl Check {
             reader.set_lane_nonce(account.nonce);
             Slot::Nonce { key: U256::ZERO, nonce: tx.nonce_sequence }
         } else {
-            let slot = NonceManagerSlots::nonce_slot(sender, tx.nonce_key)
-                .expect("a nonzero nonce key has a nonce manager slot");
-            let channel = reader
-                .state()
-                .storage(StorageSlot { address: NonceManagerSlots::ADDRESS, slot })?;
-            reader.set_lane_nonce(channel.as_limbs()[0]);
+            reader.read_channel_nonce(sender, tx.nonce_key)?;
             Slot::Nonce { key: tx.nonce_key, nonce: tx.nonce_sequence }
         };
 
         let coinbase_tip = CoinbaseTip::decode(tx).unwrap_or_default();
-        let sent =
-            tx.calls.iter().flatten().fold(U256::ZERO, |sum, call| sum.saturating_add(call.value));
         Ok(Reduced {
             slot,
             fees: Fees {
@@ -348,7 +344,7 @@ impl Check {
                 l1_units: head.l1_units(&submission.raw),
             },
             accounts: Accounts {
-                sender: Charge { account: sender, value: sent.saturating_sub(coinbase_tip) },
+                sender: Charge { account: sender, value: U256::ZERO },
                 sponsor,
                 others: Vec::new(),
             },
@@ -356,41 +352,58 @@ impl Check {
                 first_ms: tx.valid_after_ms(),
                 last_ms: tx.last_valid_ms().unwrap_or(u64::MAX),
             },
-            chain_id: Some(tx.chain_id),
         })
     }
 
     /// The gas rules every type shares, on `gas`, the most gas the transaction reserves in a
     /// block, and `tip`, its tip per gas.
-    pub const fn check_gas(&self, head: &Head, gas: u64, tip: u128) -> Result<(), Invalid> {
+    fn check_gas(&self, head: &Head, gas: u64, tip: u128) -> Result<(), CheckError> {
         if gas > head.gas_limit() {
-            return Err(Invalid::GasAboveBlockLimit { gas, limit: head.gas_limit() });
+            return Err(Retryable::GasAboveBlockLimit { gas, limit: head.gas_limit() }.into());
         }
         if head.has(BaseFeature::TransactionGasLimitCap) && gas > eip7825::TX_GAS_LIMIT_CAP {
-            return Err(Invalid::GasAboveTxCap { gas, cap: eip7825::TX_GAS_LIMIT_CAP });
+            return Err(Invalid::GasAboveTxCap { gas, cap: eip7825::TX_GAS_LIMIT_CAP }.into());
         }
         if let Some(cap) = self.config.max_tx_gas
             && gas > cap
         {
-            return Err(Invalid::GasAboveTxCap { gas, cap });
+            return Err(Invalid::GasAboveTxCap { gas, cap }.into());
         }
         if tip < self.config.min_priority_fee {
-            return Err(Invalid::PriorityFeeBelowMinimum);
+            return Err(Invalid::PriorityFeeBelowMinimum.into());
         }
         Ok(())
     }
 
     /// The DA footprint of the encoding `raw` must fit in a block.
-    pub fn check_da_footprint(head: &Head, raw: &Bytes) -> Result<(), Invalid> {
+    fn check_da_footprint(head: &Head, raw: &Bytes) -> Result<(), Retryable> {
         let footprint = head.da_footprint(raw);
         if footprint > head.gas_limit() {
-            return Err(Invalid::DaFootprint { footprint, limit: head.gas_limit() });
+            return Err(Retryable::DaFootprint { footprint, limit: head.gas_limit() });
         }
         Ok(())
     }
 
+    /// Verifies the signature over the submission's predicates, before any state is read.
+    fn authorize_predicates(
+        &self,
+        submission: &Submission,
+        chain_id: Option<u64>,
+        tx_hash: B256,
+        sender: Address,
+    ) -> Result<(), Invalid> {
+        submission.validity.authorize(
+            self.config.signature_mode,
+            chain_id,
+            tx_hash,
+            sender,
+            submission.sender.is_some(),
+        )?;
+        Ok(())
+    }
+
     /// Whether `code` is an EIP-7702 delegation designator, the only code a sender may hold.
-    pub fn is_delegation(code: &[u8]) -> bool {
+    fn is_delegation(code: &[u8]) -> bool {
         code.len() == TxBaseConstants::DELEGATION_INDICATOR_SIZE
             && code.starts_with(&TxBaseConstants::DELEGATION_INDICATOR_PREFIX)
     }
