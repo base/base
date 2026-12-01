@@ -207,7 +207,8 @@ pub struct AncestorResolver {
     /// Position in a scan's fallback candidates where the next scan starts admitting fallbacks.
     fallback_cursor: usize,
     /// Stalled ancestors seen in the previous scan, mapped to the [`StallWindow`] position the
-    /// next scan starts at. Bounded by [`Self::MAX_STALL_CURSORS`].
+    /// next scan starts at. Rebuilt every scan from that scan's windows; confirming a stall takes
+    /// a `gameOver` read, so it holds at most [`Self::MAX_ANCESTOR_READS_PER_SCAN`] entries.
     stall_cursors: HashMap<Address, usize>,
 }
 
@@ -266,13 +267,6 @@ impl AncestorResolver {
     /// than this, the next scan starts admitting where the previous one stopped, wrapping around,
     /// so every candidate is tried even when earlier ones keep failing.
     pub const MAX_FALLBACK_RESOLVES_PER_SCAN: usize = 16;
-
-    /// Maximum number of stalled ancestors whose [`StallWindow`] position is kept across scans.
-    ///
-    /// Only the stalls seen in the previous scan are kept, and confirming a stall takes a
-    /// `gameOver` read, so a scan sees at most [`Self::MAX_ANCESTOR_READS_PER_SCAN`] of them. When
-    /// the map is full it is cleared, which only restarts those windows at the first position.
-    pub const MAX_STALL_CURSORS: usize = Self::MAX_ANCESTOR_READS_PER_SCAN;
 
     /// Creates a resolver with empty caches for the chain anchored at `anchor_state_registry`.
     pub fn new(anchor_state_registry: Address) -> Self {
@@ -430,14 +424,11 @@ impl AncestorResolver {
             }
         }
 
-        self.stall_cursors.clear();
-        for (stalled, window) in &scan.stall_windows {
-            if self.stall_cursors.len() >= Self::MAX_STALL_CURSORS {
-                debug!("stall cursor map full, clearing it");
-                self.stall_cursors.clear();
-            }
-            self.stall_cursors.insert(*stalled, window.resume_at());
-        }
+        self.stall_cursors = scan
+            .stall_windows
+            .iter()
+            .map(|(stalled, window)| (*stalled, window.resume_at()))
+            .collect();
 
         let mut ordered = std::mem::take(&mut scan.resolves);
         ordered.extend(
