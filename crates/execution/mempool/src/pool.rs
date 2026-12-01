@@ -81,6 +81,8 @@ pub struct Entry<T> {
     /// without a scan; this copy keeps [`Self::waits`] a field read.
     pub(crate) unexplained: bool,
     pub(crate) flips: u16,
+    /// End of its lifetime, for a validity transaction; a replacement inherits it.
+    pub(crate) lifetime_ms: Option<u64>,
     pub(crate) terms: Terms,
     /// Where it is filed, which holds its status. A new entry is filed Parked until settled.
     pub(crate) place: Place,
@@ -308,14 +310,7 @@ impl<T> Pool<T> {
 
     /// Adds a transaction the admission accepted, filed Parked. Statuses are derived by
     /// [`Self::settle`].
-    pub(crate) fn link(
-        &mut self,
-        tx: Arc<T>,
-        facts: Facts,
-        reads: &Reads,
-        newcomer: Newcomer,
-        flips: u16,
-    ) {
+    pub(crate) fn link(&mut self, tx: Arc<T>, facts: Facts, reads: &Reads, newcomer: Newcomer) {
         let seq = self.next_seq;
         self.next_seq += 1;
         let lane_key = facts.lane_key();
@@ -387,7 +382,8 @@ impl<T> Pool<T> {
             unmet: newcomer.unmet,
             short: 0,
             unexplained: false,
-            flips,
+            flips: newcomer.flips,
+            lifetime_ms: newcomer.lifetime_ms,
             terms,
             place: order.place(budget, Status::Parked, terms, nonce, id),
         });
@@ -719,12 +715,11 @@ mod tests {
         assert!(fx.moved.is_empty());
         set(&mut world, &mut pool, 0x300);
         assert_eq!(pool.ready_len(), 1);
-        // From below the range to above it: both conditions flip, the key's verdict stays false
-        // then true again, and each key change counts once.
         set(&mut world, &mut pool, 0x100);
-        set(&mut world, &mut pool, 0x500);
         assert_eq!(pool.ready_len(), 0);
-        let fx = set(&mut world, &mut pool, 0x300);
+        // From below the range to above it: both conditions flip, and the key change counts
+        // once, the third.
+        let fx = set(&mut world, &mut pool, 0x500);
         assert_eq!(removed(&fx), vec![(tx_hash(0), Removal::Flapping)]);
     }
 
@@ -809,6 +804,155 @@ mod tests {
         let state = AccountState { code_hash: B256::repeat_byte(7), ..rich(0) };
         let fx = extend(&mut world, &mut pool, accounts(&[(ALICE, state)]));
         assert_eq!(removed(&fx), vec![(tx_hash(0), Removal::Recheck)]);
+    }
+
+    fn sorted_removed(fx: &Effects<()>) -> Vec<(TxHash, Removal)> {
+        let mut removed = removed(fx);
+        removed.sort();
+        removed
+    }
+
+    fn validity(mut tx: TestTx, holds: bool) -> TestTx {
+        let op = if holds { Op::Gt } else { Op::Eq };
+        tx.conds = vec![Cond { subject: Subject::Balance(tx.sender), op, value: U256::ZERO }];
+        tx
+    }
+
+    #[test]
+    fn eviction_takes_a_lane_suffix_across_budgets() {
+        let config = Config {
+            regular: BudgetLimits { max_count: 2, max_bytes: usize::MAX },
+            max_eviction_scan: 2,
+            ..Config::default()
+        };
+        let (world, mut pool) = setup(config, &[ALICE, BOB, CAROL]);
+        // Each regular head is followed by a validity transaction that waits, so no regular
+        // entry is a lane tail.
+        for (id, sender, tip) in [(0, ALICE, 1), (2, BOB, 2)] {
+            let mut head = TestTx::new(id, sender, 0);
+            head.tip = tip;
+            admit(&world, &mut pool, &head);
+            admit(&world, &mut pool, &validity(TestTx::new(id + 1, sender, 1), false));
+        }
+        let mut newcomer = TestTx::new(4, CAROL, 0);
+        newcomer.tip = 50;
+        let (admission, fx) = admit_fx(&world, &mut pool, &newcomer);
+        assert_eq!(admission, Admission::Held);
+        assert_eq!(
+            sorted_removed(&fx),
+            vec![(tx_hash(0), Removal::Evicted), (tx_hash(1), Removal::Evicted)]
+        );
+    }
+
+    #[test]
+    fn account_cap_eviction_takes_the_victim_lane_suffix() {
+        let config = Config { max_account_txs: NonZeroUsize::new(2).unwrap(), ..Config::default() };
+        let (world, mut pool) = setup(config, &[ALICE, BOB]);
+        // Alice sponsors Bob's nonce 0, which waits below the base fee; Bob's nonce 1 waits
+        // behind it.
+        let mut sponsored = TestTx::new(0, BOB, 0);
+        sponsored.sponsor = Some(ALICE);
+        sponsored.max_fee = 1;
+        sponsored.tip = 0;
+        admit(&world, &mut pool, &sponsored);
+        admit(&world, &mut pool, &TestTx::new(1, BOB, 1));
+        admit(&world, &mut pool, &TestTx::new(2, ALICE, 0));
+        let (admission, fx) = admit_fx(&world, &mut pool, &TestTx::new(3, ALICE, 1));
+        assert_eq!(admission, Admission::Held);
+        assert_eq!(
+            sorted_removed(&fx),
+            vec![(tx_hash(0), Removal::Evicted), (tx_hash(1), Removal::Evicted)]
+        );
+    }
+
+    #[test]
+    fn every_key_change_that_flips_a_condition_counts() {
+        let config = Config { max_flips: NonZeroU16::new(3).unwrap(), ..Config::default() };
+        let (mut world, mut pool) = setup(config, &[ALICE]);
+        let slot = StorageSlot { address: BOB, slot: U256::ZERO };
+        let subject = Subject::Storage(slot, Field::FULL);
+        // Conditions that never hold together: the verdict stays false while each change
+        // flips one of them.
+        let mut tx = TestTx::new(0, ALICE, 0);
+        tx.conds = vec![
+            Cond { subject, op: Op::Ge, value: U256::from(100) },
+            Cond { subject, op: Op::Lt, value: U256::from(100) },
+        ];
+        admit(&world, &mut pool, &tx);
+        for value in [150, 50] {
+            let edits = Edits { storage: vec![(slot, U256::from(value))], ..Default::default() };
+            assert!(extend(&mut world, &mut pool, edits).removed.is_empty());
+        }
+        let edits = Edits { storage: vec![(slot, U256::from(150))], ..Default::default() };
+        let fx = extend(&mut world, &mut pool, edits);
+        assert_eq!(removed(&fx), vec![(tx_hash(0), Removal::Flapping)]);
+    }
+
+    #[test]
+    fn report_ignores_a_transaction_that_is_not_ready() {
+        let (world, mut pool) = setup(Config::default(), &[ALICE]);
+        admit(&world, &mut pool, &TestTx::new(1, ALICE, 1));
+        let fx = pool.report(world.head.hash, tx_hash(1));
+        assert!(fx.alerts.is_empty());
+        assert_eq!(status(&pool, 1), Some((Status::Parked, Waits::NONE)));
+    }
+
+    #[test]
+    fn report_is_released_by_a_change_of_base_fee_or_prices() {
+        let (world, mut pool) = setup(Config::default(), &[ALICE]);
+        admit(&world, &mut pool, &TestTx::new(0, ALICE, 0));
+        pool.report(world.head.hash, tx_hash(0));
+        set_env(&mut pool, Env { base_fee: world.env.base_fee + 1, ..world.env });
+        assert_eq!(ready(&pool), vec![tx_hash(0)]);
+
+        pool.report(world.head.hash, tx_hash(0));
+        let prices = Prices { operator_constant: U256::from(1), ..Prices::ZERO };
+        let env = Env { prices, ..*pool.env() };
+        set_env(&mut pool, env);
+        assert_eq!(ready(&pool), vec![tx_hash(0)]);
+    }
+
+    #[test]
+    fn field_limit_ignores_the_fields_of_the_replaced_transaction() {
+        let config = Config { max_fields_per_slot: 1, ..Config::default() };
+        let (world, mut pool) = setup(config, &[ALICE]);
+        let slot = StorageSlot { address: CAROL, slot: U256::ZERO };
+        let cond = |offset| Cond {
+            subject: Subject::Storage(slot, Field::new(offset, 8).unwrap()),
+            op: Op::Eq,
+            value: U256::ZERO,
+        };
+        let mut old = TestTx::new(0, ALICE, 0);
+        old.conds = vec![cond(0)];
+        admit(&world, &mut pool, &old);
+        let mut new = TestTx::new(1, ALICE, 0);
+        new.max_fee = 200;
+        new.conds = vec![cond(8)];
+        assert_eq!(admit(&world, &mut pool, &new), Admission::Held);
+    }
+
+    #[test]
+    fn validity_replacement_keeps_the_lifetime_of_the_replaced() {
+        let config = Config { max_validity_lifetime_ms: 4_000, ..Config::default() };
+        let (mut world, mut pool) = setup(config, &[ALICE]);
+        admit(&world, &mut pool, &validity(TestTx::new(0, ALICE, 0), true));
+        extend(&mut world, &mut pool, Edits::default());
+        let mut bid = validity(TestTx::new(1, ALICE, 0), true);
+        bid.max_fee = 101;
+        assert_eq!(admit(&world, &mut pool, &bid), Admission::Held);
+        assert!(extend(&mut world, &mut pool, Edits::default()).removed.is_empty());
+        let fx = extend(&mut world, &mut pool, Edits::default());
+        assert_eq!(removed(&fx), vec![(tx_hash(1), Removal::Expired)]);
+    }
+
+    #[test]
+    fn account_divergence_names_the_value_that_differs() {
+        let (mut world, mut pool) = setup(Config::default(), &[ALICE]);
+        admit(&world, &mut pool, &TestTx::new(0, ALICE, 0));
+        let mut block = (*world.extend(accounts(&[(ALICE, rich(0))]))).clone();
+        block.changes.accounts[0].1.before.nonce = 5;
+        let fx = pool.extend(&block, world.env);
+        assert_eq!(fx.alerts, vec![Alert::Diverged(Key::Nonce(ALICE))]);
     }
 
     #[test]
