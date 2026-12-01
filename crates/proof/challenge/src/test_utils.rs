@@ -31,7 +31,12 @@ use base_prover_service_protocol::{
 };
 use base_tx_manager::{SendHandle, SendResponse, TxCandidate, TxManager};
 use jsonrpsee::{core::client::Error as JsonRpcClientError, types::ErrorObjectOwned};
-use tracing::{Event as TracingEvent, Level, field::Field, subscriber::DefaultGuard};
+use tracing::{
+    Event as TracingEvent, Level,
+    field::Field,
+    span::{Attributes, Id},
+    subscriber::DefaultGuard,
+};
 use tracing_subscriber::{Layer, Registry, layer::Context, prelude::*};
 
 /// Discovery interval used in tests (5 minutes).
@@ -998,7 +1003,8 @@ pub fn build_test_header_and_account_for_address(
 pub struct CapturedEvent {
     /// Level the event was emitted at.
     pub level: Level,
-    /// Event fields keyed by name, formatted with `Debug`. The message is under `message`.
+    /// Fields of the event and its enclosing spans keyed by name, formatted with `Debug`.
+    /// Event fields win over span fields of the same name. The message is under `message`.
     pub fields: HashMap<String, String>,
 }
 
@@ -1017,8 +1023,23 @@ impl CaptureEvents {
 }
 
 impl Layer<Registry> for CaptureEvents {
-    fn on_event(&self, event: &TracingEvent<'_>, _context: Context<'_, Registry>) {
+    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, context: Context<'_, Registry>) {
+        let mut fields = HashMap::<String, String>::new();
+        attrs.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
+            fields.insert(field.name().to_owned(), format!("{value:?}"));
+        });
+        if let Some(span) = context.span(id) {
+            span.extensions_mut().insert(fields);
+        }
+    }
+
+    fn on_event(&self, event: &TracingEvent<'_>, context: Context<'_, Registry>) {
         let mut fields = HashMap::new();
+        for span in context.event_scope(event).into_iter().flat_map(|scope| scope.from_root()) {
+            if let Some(span_fields) = span.extensions().get::<HashMap<String, String>>() {
+                fields.extend(span_fields.clone());
+            }
+        }
         event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
             fields.insert(field.name().to_owned(), format!("{value:?}"));
         });

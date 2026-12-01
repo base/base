@@ -419,6 +419,11 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
         }
     }
 
+    #[tracing::instrument(
+        name = "challenger.poll_or_submit",
+        skip_all,
+        fields(game = %game_address)
+    )]
     async fn poll_or_submit<T: TxManager>(
         &mut self,
         game_address: Address,

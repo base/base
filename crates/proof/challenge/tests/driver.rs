@@ -817,10 +817,21 @@ async fn test_step_retry_exhausted_reprove_resets_session() {
     assert_zk_requests(&zk, 1);
 
     zk.state.lock().unwrap().prove_error_codes.push_back(EXHAUSTED);
+    let (events, _subscriber) = CaptureEvents::install();
     driver.step().await.unwrap();
     assert_eq!(zk.state.lock().unwrap().delete_log, vec![zk_session()]);
     assert_zk_requests(&zk, 3);
     assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+
+    let events = events.lock().unwrap();
+    let resets: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.fields["message"] == "Deleted retry-exhausted proof request for resubmission"
+        })
+        .collect();
+    assert_eq!(resets.len(), 1, "expected one reset log, got {events:?}");
+    assert_eq!(resets[0].fields.get("game"), Some(&addr(0).to_string()));
 }
 
 #[tokio::test]
