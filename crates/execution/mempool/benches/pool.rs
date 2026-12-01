@@ -159,10 +159,10 @@ fn bench_ready(c: &mut Criterion) {
     let mut group = c.benchmark_group("ready");
     group.throughput(Throughput::Elements(pool.ready_len() as u64));
     group.bench_function("list", |b| {
-        b.iter(|| pool.ready().map(|(hash, _)| hash).collect::<Vec<_>>());
+        b.iter(|| pool.ready().map(|ranked| ranked.hash).collect::<Vec<_>>());
     });
     group.bench_function("first_100", |b| {
-        b.iter(|| pool.ready().take(100).map(|(hash, _)| hash).collect::<Vec<_>>());
+        b.iter(|| pool.ready().take(100).map(|ranked| ranked.hash).collect::<Vec<_>>());
     });
     group.finish();
 }

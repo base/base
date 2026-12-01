@@ -1000,8 +1000,15 @@ fn check(pool: &Pool<()>, model: &Model, world: &World) -> Result<(), TestCaseEr
     let mut ready: Vec<usize> =
         (0..model.txs.len()).filter(|i| derived.status[*i] == Status::Ready).collect();
     ready.sort_by_key(|i| Reverse(derived.standing[*i]));
-    let expected: Vec<TxHash> = ready.iter().map(|i| model.txs[*i].tx.hash()).collect();
-    let actual: Vec<TxHash> = pool.ready().map(|(hash, _)| hash).collect();
+    let expected: Vec<_> =
+        ready.iter().map(|i| (model.txs[*i].tx.hash(), derived.standing[*i])).collect();
+    let actual: Vec<_> = pool
+        .ready()
+        .map(|ranked| {
+            let standing = ranked.standing;
+            (ranked.hash, (standing.ready, standing.rank, standing.arrival, standing.nonce))
+        })
+        .collect();
     prop_assert_eq!(actual, expected);
     Ok(())
 }

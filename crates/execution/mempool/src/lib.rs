@@ -34,7 +34,7 @@ mod watch;
 pub use watch::{CondRef, Group, Watch, Watches};
 
 mod pool;
-pub use pool::{Account, CondKind, Entry, Lane, LiveCharge, LiveCond, Pool, TxInfo, Usage};
+pub use pool::{Account, CondKind, Entry, Lane, LiveCharge, LiveCond, Pool, Ranked, TxInfo, Usage};
 
 mod admit;
 pub use admit::{Newcomer, Room};
