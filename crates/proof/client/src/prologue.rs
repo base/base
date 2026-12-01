@@ -37,10 +37,17 @@ where
     /// Each block re-opens its state from the parent state root, so the trie nodes, code and
     /// headers shared by consecutive blocks are fetched again for every block. When a cache miss
     /// costs a round trip to a preimage server, as in host witness capture, the cache should hold
-    /// the preimages of several blocks. Most entries are trie nodes (at most 532 bytes) and headers
-    /// (about 600 bytes), so `1 << 16` entries take under 50 MB including cache bookkeeping;
-    /// contract code entries are larger. The cache only holds copies of preimages the proof reads,
-    /// so it never grows past the size of the witness.
+    /// the preimages of several blocks.
+    ///
+    /// The cache is bounded by entry count, not bytes. Its index is allocated for all `1 << 16`
+    /// entries when the cache is created, whatever the witness size: about 2.3 MB on a 64-bit
+    /// target (131,072 hash table buckets, each a key pointer and an entry pointer plus one
+    /// control byte), and about half that on a 32-bit target. Each cached entry also holds a
+    /// full copy of its preimage, so payload memory is bounded only by the entry count and the
+    /// sizes of the preimages the proof reads, which depend on the workload; contract code
+    /// preimages can be much larger than trie nodes (at most 532 bytes) and headers (about 600
+    /// bytes). As a workload-dependent estimate, a full cache of mostly trie nodes and headers
+    /// holds about 45 MB.
     pub const DEFAULT_ORACLE_CACHE_SIZE: NonZeroUsize = NonZeroUsize::new(1 << 16).unwrap();
 
     /// Creates a new prologue whose oracle cache holds
@@ -55,6 +62,11 @@ where
     }
 
     /// Sets the number of preimages kept by the oracle cache.
+    ///
+    /// The cap is an entry count, not a byte limit. The cache allocates its index for
+    /// `oracle_cache_size` entries up front, and each entry holds a full copy of its preimage, so
+    /// memory grows with the cap and the sizes of the preimages read. See
+    /// [`DEFAULT_ORACLE_CACHE_SIZE`](Self::DEFAULT_ORACLE_CACHE_SIZE).
     pub const fn with_oracle_cache_size(mut self, oracle_cache_size: NonZeroUsize) -> Self {
         self.oracle_cache_size = oracle_cache_size;
         self
