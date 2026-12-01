@@ -340,7 +340,9 @@ pub enum AttemptPhase {
 /// The prover service refuses to requeue a failed session once its own retry
 /// budget is spent. Deleting the session lets the same deterministic session id
 /// be proved again after a prover outage. Each session gets one reset per
-/// attempt, so a prover that keeps failing falls back to the attempt's retry policy.
+/// attempt, spent on the first such refusal whether the session is then deleted,
+/// replayed, or left alone, so a prover that keeps failing falls back to the
+/// attempt's retry policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionReset {
     /// The session has not been reset in this attempt.

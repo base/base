@@ -13,7 +13,7 @@ One proving job on the prover service, identified by its `session_id`. A dispute
 _Avoid_: Proof session, job
 
 **Session reset**:
-Deleting a prover session that the prover service refuses to retry and resubmitting the same request once, so its deterministic `session_id` can be proved again after a prover outage. A dispute attempt resets each prover session at most once.
+Recovering a prover session that the prover service refuses to retry: checking its status, deleting it if it is still failed, and resubmitting the same request once, so its deterministic `session_id` can be proved again after a prover outage. A session another challenger already requeued or finished is replayed instead of deleted. A dispute attempt resets each prover session at most once.
 _Avoid_: Retry
 
 **Proof source**:

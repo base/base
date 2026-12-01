@@ -25,9 +25,9 @@ use base_proof_contracts::{
 use base_proof_rpc::{BaseHeader, L1Provider, L2Provider, RpcError, RpcResult};
 use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
 use base_prover_service_protocol::{
-    DeleteProofRequest, GetProofRequest, GetProofResponse, ProofResult as ApiProofResult,
-    ProofStatus, ProveBlockRangeRequest, ProveBlockRangeResponse, SnarkPlonkProofResult,
-    ZkProofResult, ZkVm,
+    DeleteProofRequest, GetProofRequest, GetProofResponse, PROOF_REQUEST_NOT_FOUND_MESSAGE,
+    ProofResult as ApiProofResult, ProofStatus, ProveBlockRangeRequest, ProveBlockRangeResponse,
+    SnarkPlonkProofResult, ZkProofResult, ZkVm,
 };
 use base_tx_manager::{SendHandle, SendResponse, TxCandidate, TxManager};
 use jsonrpsee::{core::client::Error as JsonRpcClientError, types::ErrorObjectOwned};
@@ -676,13 +676,24 @@ pub struct MockZkProofState {
     /// JSON-RPC error codes returned by successive `delete_proof_request` calls, in order.
     /// Calls succeed once the queue is empty.
     pub delete_error_codes: VecDeque<i32>,
+    /// Scripted `get_proof` outcomes per session id, consumed in order. `Ok` overrides
+    /// [`proof_status`](Self::proof_status) for one call, and `Err` returns that JSON-RPC
+    /// error code. Calls fall back to `proof_status` once a session's queue is empty.
+    pub get_proof_results: HashMap<String, VecDeque<Result<ProofStatus, i32>>>,
 }
 
 impl MockZkProofState {
     /// Builds the JSON-RPC call error the prover-service client reports for `code`.
+    ///
+    /// [`ProverServiceClientError::ERROR_NOT_FOUND`] carries the prover service's
+    /// missing-session message, so the client classifies it as not found.
     pub fn rpc_error(code: i32) -> ProverServiceClientError {
-        JsonRpcClientError::Call(ErrorObjectOwned::owned(code, "mock prover error", None::<()>))
-            .into()
+        let message = if code == ProverServiceClientError::ERROR_NOT_FOUND {
+            PROOF_REQUEST_NOT_FOUND_MESSAGE
+        } else {
+            "mock prover error"
+        };
+        JsonRpcClientError::Call(ErrorObjectOwned::owned(code, message, None::<()>)).into()
     }
 }
 
@@ -698,6 +709,7 @@ impl Default for MockZkProofState {
             prove_error_codes: VecDeque::new(),
             delete_log: Vec::new(),
             delete_error_codes: VecDeque::new(),
+            get_proof_results: HashMap::new(),
         }
     }
 }
@@ -719,9 +731,17 @@ impl ProofRequesterProvider for MockZkProofProvider {
 
     async fn get_proof(
         &self,
-        _request: GetProofRequest,
+        request: GetProofRequest,
     ) -> Result<GetProofResponse, ProverServiceClientError> {
-        let state = self.state.lock().unwrap().clone();
+        let mut state = self.state.lock().unwrap();
+        let scripted =
+            state.get_proof_results.get_mut(&request.session_id).and_then(VecDeque::pop_front);
+        let mut state = state.clone();
+        match scripted {
+            Some(Ok(status)) => state.proof_status = status,
+            Some(Err(code)) => return Err(MockZkProofState::rpc_error(code)),
+            None => {}
+        }
         let result = if state.proof_status == ProofStatus::Succeeded {
             if state.omit_result_on_success {
                 None

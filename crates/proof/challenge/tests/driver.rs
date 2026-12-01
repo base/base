@@ -588,14 +588,75 @@ fn zk_session() -> String {
     ChallengerProofAdapter::snark_plonk_session_id(addr(0), 1)
 }
 
-/// A ZK prover whose `prove_block_range` calls fail with `prove_error_codes` in order.
-fn scripted_zk_prover(prove_error_codes: &[i32]) -> Arc<MockZkProofProvider> {
+fn tee_session() -> String {
+    ChallengerProofAdapter::tee_session_id(addr(0), 1)
+}
+
+/// A ZK prover whose `prove_block_range` calls fail with `prove_error_codes` in order,
+/// and whose `get_proof` calls for the ZK session return `zk_session_results` in order.
+fn scripted_zk_prover(
+    prove_error_codes: &[i32],
+    zk_session_results: &[Result<ProofStatus, i32>],
+) -> Arc<MockZkProofProvider> {
     Arc::new(MockZkProofProvider {
         state: Mutex::new(MockZkProofState {
             prove_error_codes: prove_error_codes.iter().copied().collect(),
+            get_proof_results: HashMap::from([(
+                zk_session(),
+                zk_session_results.iter().copied().collect(),
+            )]),
             ..Default::default()
         }),
     })
+}
+
+/// A driver for one invalid game with a TEE prover, so initiation tries TEE first.
+fn tee_driver(
+    prover: &Arc<MockZkProofProvider>,
+    factory: &Arc<MockDisputeGameFactory>,
+    tx: &MockTxManager,
+) -> Driver<MockL2Provider, MockZkProofProvider, MockTxManager> {
+    let (l2, _factory, root_15, _root_20) = base_game_mocks();
+    let verifier = single_game_verifier(MockGameState {
+        tee_prover: DEFAULT_TEE_PROVER,
+        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
+        ..game_state(20)
+    });
+    test_driver_with_l1_provider(
+        Arc::<MockDisputeGameFactory>::clone(factory),
+        verifier,
+        l2,
+        Arc::clone(prover),
+        tx.clone(),
+        Arc::new(MockL1::success(DEFAULT_L1_HEAD, 100)),
+    )
+}
+
+/// A TEE prover that refuses the first TEE request as retry-exhausted and reports
+/// `tee_session_results` for the TEE session's next `get_proof` calls.
+fn exhausted_tee_prover(
+    tee_session_results: &[Result<ProofStatus, i32>],
+) -> Arc<MockZkProofProvider> {
+    let (_l2, _factory, root_15, root_20) = base_game_mocks();
+    let prover = succeeded_tee_prover(tee_proposal(root_20, root_15));
+    {
+        let mut state = prover.state.lock().unwrap();
+        state.prove_error_codes.push_back(EXHAUSTED);
+        state
+            .get_proof_results
+            .insert(tee_session(), tee_session_results.iter().copied().collect());
+    }
+    prover
+}
+
+/// Asserts that every prove request so far targeted the TEE session, so no ZK fallback started.
+fn assert_tee_requests(prover: &MockZkProofProvider, count: usize) {
+    let state = prover.state.lock().unwrap();
+    assert_eq!(state.prove_block_range_log.len(), count);
+    for request in &state.prove_block_range_log {
+        assert_eq!(request.proof.session_id, tee_session());
+        assert!(matches!(request.proof.request, ProofRequestKind::Tee(_)));
+    }
 }
 
 fn zk_driver(
@@ -615,7 +676,7 @@ fn zk_driver(
 
 #[tokio::test]
 async fn test_step_retry_exhausted_zk_session_is_reset_and_resubmitted() {
-    let zk = scripted_zk_prover(&[EXHAUSTED]);
+    let zk = scripted_zk_prover(&[EXHAUSTED], &[Ok(ProofStatus::Failed)]);
     let factory = single_game_factory();
     let tx = default_tx_manager();
     let mut driver = zk_driver(&zk, &factory, &tx);
@@ -634,40 +695,109 @@ async fn test_step_retry_exhausted_zk_session_is_reset_and_resubmitted() {
 
 #[tokio::test]
 async fn test_step_retry_exhausted_tee_session_is_reset_and_resubmitted() {
-    let (l2, factory, root_15, root_20) = base_game_mocks();
-    let verifier = single_game_verifier(MockGameState {
-        tee_prover: DEFAULT_TEE_PROVER,
-        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
-        ..game_state(20)
-    });
-    let prover = succeeded_tee_prover(tee_proposal(root_20, root_15));
-    prover.state.lock().unwrap().prove_error_codes.push_back(EXHAUSTED);
+    let prover = exhausted_tee_prover(&[Ok(ProofStatus::Failed)]);
+    let factory = single_game_factory();
     let tx = default_tx_manager();
-    let mut driver = test_driver_with_l1_provider(
-        Arc::<MockDisputeGameFactory>::clone(&factory),
-        verifier,
-        l2,
-        Arc::clone(&prover),
-        tx.clone(),
-        Arc::new(MockL1::success(DEFAULT_L1_HEAD, 100)),
-    );
+    let mut driver = tee_driver(&prover, &factory, &tx);
 
     driver.step().await.unwrap();
-    {
-        let state = prover.state.lock().unwrap();
-        let tee_session = ChallengerProofAdapter::tee_session_id(addr(0), 1);
-        assert_eq!(state.delete_log, vec![tee_session.clone()]);
-        assert_eq!(state.prove_block_range_log.len(), 2);
-        for request in &state.prove_block_range_log {
-            assert_eq!(request.proof.session_id, tee_session);
-            assert!(matches!(request.proof.request, ProofRequestKind::Tee(_)));
-        }
-    }
+    assert_eq!(prover.state.lock().unwrap().delete_log, vec![tee_session()]);
+    assert_tee_requests(&prover, 2);
     assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
 
     factory.games.lock().unwrap().clear();
     driver.step().await.unwrap();
     assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Nullify)]);
+}
+
+#[rstest]
+#[case::queued(ProofStatus::Queued)]
+#[case::running(ProofStatus::Running)]
+#[tokio::test]
+async fn test_step_retry_exhausted_tee_session_recovered_by_peer_is_adopted(
+    #[case] peer_status: ProofStatus,
+) {
+    let prover = exhausted_tee_prover(&[Ok(peer_status)]);
+    let factory = single_game_factory();
+    let tx = default_tx_manager();
+    let mut driver = tee_driver(&prover, &factory, &tx);
+
+    driver.step().await.unwrap();
+    assert!(prover.state.lock().unwrap().delete_log.is_empty());
+    assert_tee_requests(&prover, 2);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+
+    factory.games.lock().unwrap().clear();
+    driver.step().await.unwrap();
+    assert_tee_requests(&prover, 2);
+    assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Nullify)]);
+}
+
+#[tokio::test]
+async fn test_step_retry_exhausted_session_succeeded_by_peer_uses_its_result() {
+    let zk = scripted_zk_prover(&[EXHAUSTED], &[Ok(ProofStatus::Succeeded)]);
+    complete_zk_proof(&zk);
+    let factory = single_game_factory();
+    let tx = default_tx_manager();
+    let mut driver = zk_driver(&zk, &factory, &tx);
+
+    driver.step().await.unwrap();
+    factory.games.lock().unwrap().clear();
+    driver.step().await.unwrap();
+    assert!(zk.state.lock().unwrap().delete_log.is_empty());
+    assert_zk_requests(&zk, 2);
+    assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+}
+
+#[tokio::test]
+async fn test_step_retry_exhausted_delete_of_requeued_session_replays_request() {
+    // A peer requeued the session between this replica's get_proof and its delete.
+    let prover = exhausted_tee_prover(&[Ok(ProofStatus::Failed)]);
+    prover
+        .state
+        .lock()
+        .unwrap()
+        .delete_error_codes
+        .push_back(ProverServiceClientError::ERROR_FAILED_PRECONDITION);
+    let factory = single_game_factory();
+    let tx = default_tx_manager();
+    let mut driver = tee_driver(&prover, &factory, &tx);
+
+    driver.step().await.unwrap();
+    assert_eq!(prover.state.lock().unwrap().delete_log, vec![tee_session()]);
+    assert_tee_requests(&prover, 2);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+
+    factory.games.lock().unwrap().clear();
+    driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Nullify)]);
+}
+
+#[tokio::test]
+async fn test_step_retry_exhausted_session_deleted_by_peer_is_resubmitted() {
+    let zk = scripted_zk_prover(&[EXHAUSTED], &[Err(ProverServiceClientError::ERROR_NOT_FOUND)]);
+    let factory = single_game_factory();
+    let tx = default_tx_manager();
+    let mut driver = zk_driver(&zk, &factory, &tx);
+
+    driver.step().await.unwrap();
+    assert!(zk.state.lock().unwrap().delete_log.is_empty());
+    assert_zk_requests(&zk, 2);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+}
+
+#[tokio::test]
+async fn test_step_retry_exhausted_inspection_failure_skips_reset() {
+    let zk = scripted_zk_prover(&[EXHAUSTED], &[Err(ProverServiceClientError::ERROR_UNAVAILABLE)]);
+    let factory = single_game_factory();
+    let tx = default_tx_manager();
+    let mut driver = zk_driver(&zk, &factory, &tx);
+
+    driver.step().await.unwrap();
+    assert!(zk.state.lock().unwrap().delete_log.is_empty());
+    assert_zk_requests(&zk, 1);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
 }
 
 #[tokio::test]
@@ -695,7 +825,7 @@ async fn test_step_retry_exhausted_reprove_resets_session() {
 #[tokio::test]
 async fn test_step_retry_exhausted_resubmit_refusal_does_not_reset_again() {
     // Initiation refused twice: one reset, then the request fails as before.
-    let zk = scripted_zk_prover(&[EXHAUSTED, EXHAUSTED]);
+    let zk = scripted_zk_prover(&[EXHAUSTED, EXHAUSTED], &[Ok(ProofStatus::Failed)]);
     let factory = single_game_factory();
     let tx = default_tx_manager();
     let mut driver = zk_driver(&zk, &factory, &tx);
@@ -706,7 +836,7 @@ async fn test_step_retry_exhausted_resubmit_refusal_does_not_reset_again() {
     assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
 
     // A reset spent at initiation also bounds the attempt's later reproves.
-    let zk = scripted_zk_prover(&[EXHAUSTED]);
+    let zk = scripted_zk_prover(&[EXHAUSTED], &[Ok(ProofStatus::Failed)]);
     let mut driver = zk_driver(&zk, &factory, &tx);
     driver.step().await.unwrap();
     assert_zk_requests(&zk, 2);
@@ -727,7 +857,7 @@ async fn test_step_retry_exhausted_resubmit_refusal_does_not_reset_again() {
 
 #[tokio::test]
 async fn test_step_retry_exhausted_delete_failure_skips_resubmit() {
-    let zk = scripted_zk_prover(&[EXHAUSTED]);
+    let zk = scripted_zk_prover(&[EXHAUSTED], &[Ok(ProofStatus::Failed)]);
     zk.state
         .lock()
         .unwrap()
@@ -750,7 +880,7 @@ async fn test_step_other_prove_errors_do_not_reset_session() {
         ProverServiceClientError::ERROR_FAILED_PRECONDITION,
         ProverServiceClientError::ERROR_NOT_FOUND,
     ] {
-        let zk = scripted_zk_prover(&[code]);
+        let zk = scripted_zk_prover(&[code], &[]);
         let factory = single_game_factory();
         let tx = default_tx_manager();
         let mut driver = zk_driver(&zk, &factory, &tx);
@@ -764,7 +894,10 @@ async fn test_step_other_prove_errors_do_not_reset_session() {
 
 #[tokio::test]
 async fn test_step_recreated_attempt_resets_exhausted_session_again() {
-    let zk = scripted_zk_prover(&[EXHAUSTED, EXHAUSTED]);
+    let zk = scripted_zk_prover(
+        &[EXHAUSTED, EXHAUSTED],
+        &[Ok(ProofStatus::Failed), Ok(ProofStatus::Failed)],
+    );
     let factory = single_game_factory();
     let tx = default_tx_manager();
     let mut driver = zk_driver(&zk, &factory, &tx);

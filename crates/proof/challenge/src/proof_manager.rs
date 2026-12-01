@@ -17,8 +17,8 @@ use base_proof_primitives::ProofRequest as TeeProofRequest;
 use base_proof_rpc::{L1Provider, L2Provider};
 use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
 use base_prover_service_protocol::{
-    DeleteProofRequest, GetProofRequest, ProveBlockRangeRequest, ProveBlockRangeResponse,
-    SnarkPlonkProofRequest, ZkBackend, ZkProofRequest, ZkVm,
+    DeleteProofRequest, GetProofRequest, ProofStatus, ProveBlockRangeRequest,
+    ProveBlockRangeResponse, SnarkPlonkProofRequest, ZkBackend, ZkProofRequest, ZkVm,
 };
 use base_tx_manager::TxManager;
 use tracing::{info, warn};
@@ -278,8 +278,22 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
     /// The prover service refuses to requeue a failed session whose retry budget
     /// is spent, and challenger session ids are deterministic, so every later
     /// request would be refused even after the provers recover. When `reset` is
-    /// still available, this deletes the session and resubmits the request once.
-    /// A delete failure returns the original refusal.
+    /// still available, this spends it, inspects the session with `get_proof`, and
+    /// resubmits the request once:
+    ///
+    /// - A failed session is deleted first. A delete refused because the session is
+    ///   no longer terminal means another replica requeued it, so the resubmission
+    ///   replays that session.
+    /// - A queued, running, or succeeded session was already recovered by another
+    ///   replica; the resubmission replays it without deleting it.
+    /// - A missing session was already deleted; the resubmission creates it again.
+    ///
+    /// An inspection or delete failure returns the original refusal.
+    ///
+    /// The delete has no failed-only precondition on the server, so a narrow race
+    /// remains: if another replica deletes, resubmits, and finishes the session
+    /// between this `get_proof` and this delete, the delete removes its succeeded
+    /// result and the resubmission proves the session again.
     async fn prove_block_range(
         proof_requester: &P,
         request: ProveBlockRangeRequest,
@@ -291,18 +305,48 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
         };
         *reset = SessionReset::Spent;
         let session_id = request.proof.session_id.clone();
-        if let Err(delete_error) = proof_requester
-            .delete_proof_request(DeleteProofRequest { session_id: session_id.clone() })
-            .await
-        {
-            warn!(
+        match proof_requester.get_proof(GetProofRequest { session_id: session_id.clone() }).await {
+            Ok(response) if response.status == ProofStatus::Failed => {
+                match proof_requester
+                    .delete_proof_request(DeleteProofRequest { session_id: session_id.clone() })
+                    .await
+                {
+                    Ok(()) => info!(
+                        session_id = %session_id,
+                        "Deleted retry-exhausted proof request for resubmission"
+                    ),
+                    Err(delete_error) if delete_error.is_failed_precondition() => info!(
+                        session_id = %session_id,
+                        "Retry-exhausted proof request was requeued before deletion, replaying it"
+                    ),
+                    Err(delete_error) => {
+                        warn!(
+                            session_id = %session_id,
+                            error = %delete_error,
+                            "Failed to delete retry-exhausted proof request"
+                        );
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(response) => info!(
                 session_id = %session_id,
-                error = %delete_error,
-                "Failed to delete retry-exhausted proof request"
-            );
-            return Err(error);
+                status = ?response.status,
+                "Retry-exhausted proof request was already recovered, replaying it"
+            ),
+            Err(get_error) if get_error.is_not_found() => info!(
+                session_id = %session_id,
+                "Retry-exhausted proof request was already deleted, resubmitting it"
+            ),
+            Err(get_error) => {
+                warn!(
+                    session_id = %session_id,
+                    error = %get_error,
+                    "Failed to inspect retry-exhausted proof request"
+                );
+                return Err(error);
+            }
         }
-        info!(session_id = %session_id, "Deleted retry-exhausted proof request for resubmission");
         proof_requester.prove_block_range(request).await
     }
 
@@ -660,6 +704,12 @@ mod tests {
                 },
             );
             let session_id = request.proof.session_id.clone();
+            provider
+                .state
+                .lock()
+                .unwrap()
+                .get_proof_results
+                .insert(session_id.clone(), [Ok(ProofStatus::Failed)].into());
             let mut reset = SessionReset::Available;
 
             let runtime =
