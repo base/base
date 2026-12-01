@@ -1,8 +1,12 @@
 //! `base-bench root-manifest`: records the store manifest that deferred state root (EIP-7862)
 //! experiment admission checks a restored snapshot datadir against.
 
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
+use alloy_primitives::B256;
 use base_common_consensus::BasePrimitives;
 use base_node_runner::{DeferredStateRootAdmission, DeferredStateRootSnapshot};
 use clap::Args;
@@ -41,15 +45,8 @@ impl RootManifestArgs {
             .resolve()?;
         let files = DeferredStateRootAdmission::store_digests(&self.datadir)
             .wrap_err("failed to hash snapshot stores")?;
-        let static_files = StaticFileProviderBuilder::read_only(self.datadir.join("static_files"))
-            .with_genesis_block_number(chain.chain_spec.genesis().number.unwrap_or_default())
-            .build::<BasePrimitives>()?;
-        let tip_number = static_files
-            .get_highest_static_file_block(StaticFileSegment::Headers)
-            .ok_or_else(|| eyre!("snapshot has no static-file headers"))?;
-        let tip_hash = static_files
-            .block_hash(tip_number)?
-            .ok_or_else(|| eyre!("snapshot tip header {tip_number} is missing"))?;
+        let (tip_number, tip_hash) =
+            Self::static_tip(&self.datadir, chain.chain_spec.genesis().number.unwrap_or_default())?;
         let manifest = DeferredStateRootSnapshot {
             provenance: self.provenance,
             genesis_hash: chain.chain_spec.genesis_hash(),
@@ -70,5 +67,20 @@ impl RootManifestArgs {
             self.output.display()
         );
         Ok(())
+    }
+
+    /// Reads a datadir's tip number and hash from its static-file headers without opening the
+    /// databases.
+    pub fn static_tip(datadir: &Path, genesis_number: u64) -> Result<(u64, B256)> {
+        let static_files = StaticFileProviderBuilder::read_only(datadir.join("static_files"))
+            .with_genesis_block_number(genesis_number)
+            .build::<BasePrimitives>()?;
+        let tip_number = static_files
+            .get_highest_static_file_block(StaticFileSegment::Headers)
+            .ok_or_else(|| eyre!("snapshot has no static-file headers"))?;
+        let tip_hash = static_files
+            .block_hash(tip_number)?
+            .ok_or_else(|| eyre!("snapshot tip header {tip_number} is missing"))?;
+        Ok((tip_number, tip_hash))
     }
 }
