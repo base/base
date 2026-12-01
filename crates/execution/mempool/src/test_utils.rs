@@ -7,8 +7,8 @@ use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, TxHash, U256, map::HashMap};
 
 use crate::{
-    AccountState, Accounts, Block, Change, Changes, Charge, Checked, Cond, Env, Facts, Fees, Key,
-    LaneId, LaneKey, Prices, Reads, Slot, StorageSlot, Window,
+    AccountState, Accounts, Block, Change, Changes, Charge, Checked, Cond, Env, Facts, FactsError,
+    Fees, Key, LaneId, LaneKey, Prices, Reads, Slot, StorageSlot, Window,
 };
 
 /// The hash of test transaction `id`.
@@ -120,6 +120,11 @@ impl TestTx {
 
     /// Its facts.
     pub fn facts(&self) -> Facts {
+        self.try_facts().expect("valid test facts")
+    }
+
+    /// Its facts, or why they are refused.
+    pub fn try_facts(&self) -> Result<Facts, FactsError> {
         Facts::new(
             self.hash(),
             self.size,
@@ -129,7 +134,6 @@ impl TestTx {
             self.window,
             &self.conds,
         )
-        .expect("valid test facts")
     }
 }
 

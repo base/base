@@ -912,6 +912,26 @@ mod tests {
         assert_eq!(removed(&fx), vec![(tx_hash(0), Removal::Flapping)]);
     }
 
+    /// `Ge 10`, `Lt 20` and `Eq 15` on the block number merge into `[15, 16)`: the merge drops
+    /// the `Ge 10` threshold, so crossing it flips nothing.
+    #[test]
+    fn ordered_conditions_on_one_field_merge_into_one_interval() {
+        let config = Config { max_flips: NonZeroU16::new(2).unwrap(), ..Config::default() };
+        let (world, mut pool) = setup(config, &[ALICE]);
+        let at = |op, value: u64| Cond { subject: Subject::Number, op, value: U256::from(value) };
+        let mut tx = TestTx::new(0, ALICE, 0);
+        tx.conds = vec![at(Op::Ge, 10), at(Op::Lt, 20), at(Op::Eq, 15)];
+        admit(&world, &mut pool, &tx);
+        for number in [9, 10, 14] {
+            let fx = set_env(&mut pool, Env { number, ..world.env });
+            assert!(fx.moved.is_empty() && fx.removed.is_empty(), "number {number}");
+        }
+        let fx = set_env(&mut pool, Env { number: 15, ..world.env });
+        assert_eq!(fx.moved, vec![(tx_hash(0), Status::Ready)]);
+        let fx = set_env(&mut pool, Env { number: 16, ..world.env });
+        assert_eq!(removed(&fx), vec![(tx_hash(0), Removal::Expired)]);
+    }
+
     #[test]
     fn report_ignores_a_transaction_that_is_not_ready() {
         let (world, mut pool) = setup(Config::default(), &[ALICE]);

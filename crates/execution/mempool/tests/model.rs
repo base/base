@@ -12,8 +12,8 @@ use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, TxHash, U256};
 use base_mempool::{
     AccountState, Admission, Alert, Block, BudgetLimits, CodeHash, Cond, Config, Effects, Env,
-    Field, Final, Key, LaneId, NotNow, Op, Pool, Prices, Ratio, Removal, Status, StorageSlot,
-    Subject, Wait, Waits, Window,
+    FactsError, Field, Final, Key, LaneId, NotNow, Op, Pool, Prices, Ratio, Removal, Status,
+    StorageSlot, Subject, Wait, Waits, Window,
     test_utils::{Edits, TestTx, World},
 };
 use proptest::prelude::*;
@@ -32,8 +32,104 @@ enum Check {
     After(u64),
     /// The block is at or before this time.
     Until(u64),
-    /// A condition the sender wrote.
-    User(Cond),
+    /// A condition the sender wrote, as the model reads it.
+    User(UserCheck),
+}
+
+/// A user condition as the model evaluates it. The model merges the ordered conditions on one
+/// subject itself: the highest lower bound and the lowest upper bound. An equality on a value
+/// that only grows is both bounds.
+#[derive(Debug, Clone, Copy)]
+enum UserCheck {
+    /// `value >= bound`.
+    AtLeast(Subject, U256),
+    /// `value < bound`.
+    Below(Subject, U256),
+    /// A comparison the pool does not merge.
+    Exact(Cond),
+}
+
+impl UserCheck {
+    /// The checks the conditions `conds` reduce to.
+    fn of(conds: &[Cond]) -> Vec<Self> {
+        let mut checks: Vec<Self> = Vec::new();
+        let mut bound = |check: Self| {
+            let merged = checks.iter_mut().find_map(|other| match (other, check) {
+                (Self::AtLeast(s, old), Self::AtLeast(subject, new)) if *s == subject => {
+                    *old = (*old).max(new);
+                    Some(())
+                }
+                (Self::Below(s, old), Self::Below(subject, new)) if *s == subject => {
+                    *old = (*old).min(new);
+                    Some(())
+                }
+                _ => None,
+            });
+            if merged.is_none() {
+                checks.push(check);
+            }
+        };
+        for cond in conds {
+            let (subject, value) = (cond.subject, cond.value);
+            let next = value.checked_add(U256::from(1));
+            match cond.op {
+                Op::Ge => bound(Self::AtLeast(subject, value)),
+                Op::Gt => bound(Self::AtLeast(
+                    subject,
+                    next.expect("conditions that never hold are dropped"),
+                )),
+                Op::Lt => bound(Self::Below(subject, value)),
+                Op::Le => {
+                    if let Some(next) = next {
+                        bound(Self::Below(subject, next));
+                    }
+                }
+                Op::Eq if subject.key().is_monotone() => {
+                    bound(Self::AtLeast(subject, value));
+                    if let Some(next) = next {
+                        bound(Self::Below(subject, next));
+                    }
+                }
+                Op::Eq | Op::Ne => bound(Self::Exact(*cond)),
+            }
+        }
+        checks
+    }
+
+    /// Whether checks from [`Self::of`] can never all hold: a subject's lower bound is at or
+    /// above its upper bound.
+    fn never(checks: &[Self]) -> bool {
+        checks.iter().any(|low| {
+            let Self::AtLeast(subject, from) = *low else { return false };
+            checks
+                .iter()
+                .any(|high| matches!(*high, Self::Below(s, to) if s == subject && from >= to))
+        })
+    }
+
+    const fn subject(&self) -> Subject {
+        match *self {
+            Self::AtLeast(subject, _) | Self::Below(subject, _) => subject,
+            Self::Exact(cond) => cond.subject,
+        }
+    }
+
+    fn holds(&self, world: &World) -> bool {
+        let value = read(self.subject(), world);
+        match *self {
+            Self::AtLeast(_, from) => value >= from,
+            Self::Below(_, to) => value < to,
+            Self::Exact(cond) => compare(value, cond.op, cond.value),
+        }
+    }
+
+    /// Whether it fails now and on every later block.
+    fn expired(&self, world: &World) -> bool {
+        match *self {
+            Self::Below(subject, to) if subject.key().is_monotone() => read(subject, world) >= to,
+            _ => false,
+        }
+    }
 }
 
 fn compare(value: U256, op: Op, rhs: U256) -> bool {
@@ -47,8 +143,8 @@ fn compare(value: U256, op: Op, rhs: U256) -> bool {
     }
 }
 
-fn read(cond: &Cond, world: &World) -> U256 {
-    cond.subject.field().read(world.value(cond.subject.key()))
+fn read(subject: Subject, world: &World) -> U256 {
+    subject.field().read(world.value(subject.key()))
 }
 
 impl Check {
@@ -59,7 +155,7 @@ impl Check {
             Self::Gas(gas) => env.tx_gas_limit >= gas,
             Self::After(time) => env.timestamp_ms >= time,
             Self::Until(time) => env.timestamp_ms <= time,
-            Self::User(cond) => compare(read(&cond, world), cond.op, cond.value),
+            Self::User(check) => check.holds(world),
         }
     }
 
@@ -67,14 +163,7 @@ impl Check {
     fn expired(&self, world: &World) -> bool {
         match *self {
             Self::Until(time) => world.env.timestamp_ms > time,
-            Self::User(cond) if matches!(cond.subject, Subject::Timestamp | Subject::Number) => {
-                let value = read(&cond, world);
-                match cond.op {
-                    Op::Lt => value >= cond.value,
-                    Op::Le | Op::Eq => value > cond.value,
-                    Op::Ne | Op::Gt | Op::Ge => false,
-                }
-            }
+            Self::User(check) => check.expired(world),
             _ => false,
         }
     }
@@ -147,7 +236,7 @@ fn checks(tx: &TestTx, lifetime: Option<u64>) -> Vec<Check> {
     [Check::BaseFee(tx.max_fee), Check::Gas(tx.gas), Check::After(tx.window.first_ms)]
         .into_iter()
         .chain((until != u64::MAX).then_some(Check::Until(until)))
-        .chain(tx.conds.iter().map(|cond| Check::User(*cond)))
+        .chain(UserCheck::of(&tx.conds).into_iter().map(Check::User))
         .collect()
 }
 
@@ -277,7 +366,7 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
 }
 
 fn truths(tx: &TestTx, world: &World) -> Vec<bool> {
-    tx.conds.iter().map(|cond| Check::User(*cond).holds(world)).collect()
+    UserCheck::of(&tx.conds).iter().map(|check| check.holds(world)).collect()
 }
 
 fn allows_replacement(config: &Config, old: &TestTx, new: &TestTx) -> bool {
@@ -459,19 +548,18 @@ impl Model {
     fn count_flips(&mut self, world: &World, keys: impl Fn(Key) -> bool + Copy) {
         for tx in &mut self.txs {
             let now = truths(&tx.tx, world);
-            let mut flipped: Vec<Key> = tx
-                .tx
-                .conds
+            let checks = UserCheck::of(&tx.tx.conds);
+            let mut flipped: Vec<Key> = checks
                 .iter()
                 .zip(tx.truths.iter().zip(&now))
-                .filter(|(cond, (before, after))| keys(cond.subject.key()) && before != after)
-                .map(|(cond, _)| cond.subject.key())
+                .filter(|(check, (before, after))| keys(check.subject().key()) && before != after)
+                .map(|(check, _)| check.subject().key())
                 .collect();
             flipped.sort();
             flipped.dedup();
             tx.flips += flipped.len() as u16;
-            for (i, cond) in tx.tx.conds.iter().enumerate() {
-                if keys(cond.subject.key()) {
+            for (i, check) in checks.iter().enumerate() {
+                if keys(check.subject().key()) {
                     tx.truths[i] = now[i];
                 }
             }
@@ -872,22 +960,6 @@ fn test_tx(id: u64, spec: &AdmitSpec, world: &World) -> TestTx {
         })
         .filter(|cond| !never(cond))
         .collect();
-    // Facts merge the ordered conditions on one field into one interval; keeping one per subject
-    // lets the model count flips on the conditions as written.
-    let ordered = |cond: &Cond| match cond.op {
-        Op::Lt | Op::Le | Op::Gt | Op::Ge => true,
-        Op::Eq => cond.subject.key().is_monotone(),
-        Op::Ne => false,
-    };
-    let mut kept: Vec<Cond> = Vec::new();
-    for cond in tx.conds.drain(..) {
-        if !(ordered(&cond)
-            && kept.iter().any(|other| other.subject == cond.subject && ordered(other)))
-        {
-            kept.push(cond);
-        }
-    }
-    tx.conds = kept;
     tx
 }
 
@@ -1028,6 +1100,10 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
             Action::Admit(spec) => {
                 let tx = test_tx(next_id, &spec, &world);
                 next_id += 1;
+                if UserCheck::never(&UserCheck::of(&tx.conds)) {
+                    prop_assert_eq!(tx.try_facts().err(), Some(FactsError::NeverHolds));
+                    continue;
+                }
                 let checked = if spec.stale {
                     let at = BlockNumHash { number: world.head.number, hash: B256::repeat_byte(5) };
                     world.check_at(&tx, at)
