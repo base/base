@@ -85,18 +85,7 @@ pub enum TrieNode {
     /// An empty [`TrieNode`] is represented as an [`EMPTY_STRING_CODE`] (0x80).
     Empty,
     /// A blinded node is a node that has been blinded by a [keccak256] commitment.
-    Blinded {
-        /// The commitment that blinds the node.
-        commitment: B256,
-        /// The node decoded from the commitment's preimage, once opened. It must only be read:
-        /// [`TrieNode::insert`] and [`TrieNode::delete`] replace the blinded node with it before
-        /// modifying it, so `commitment` always commits to this node.
-        ///
-        /// This is a cache that is not part of the serialized form, so a deserialized node is
-        /// unopened.
-        #[cfg_attr(feature = "serde", serde(skip))]
-        opened: Option<Box<Self>>,
-    },
+    Blinded(BlindedNode),
     /// A leaf node is a 2-item node with the encoding `rlp([encoded_path, value])`
     Leaf {
         /// The key of the leaf node
@@ -119,6 +108,44 @@ pub enum TrieNode {
     },
 }
 
+/// The payload of a [`TrieNode::Blinded`] node: a [keccak256] commitment and, once opened, the
+/// node decoded from the commitment's preimage.
+///
+/// The fields are private on purpose. Only the trie's own open path sets the opened node, from
+/// the commitment's preimage, and [`TrieNode::insert`] and [`TrieNode::delete`] replace the
+/// blinded node with it before modifying it. A caller that could set or mutate the opened node
+/// would make [`TrieNode::blind`] return a commitment to a different node, so callers get
+/// read-only accessors instead.
+///
+/// The opened node is a cache that is not part of the serialized form, so a deserialized node is
+/// unopened. The serialized form is the commitment only.
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BlindedNode {
+    /// The commitment that blinds the node.
+    commitment: B256,
+    /// The node decoded from the commitment's preimage, once opened.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    opened: Option<Box<TrieNode>>,
+}
+
+impl BlindedNode {
+    /// Creates an unopened blinded node with the given commitment.
+    pub const fn new(commitment: B256) -> Self {
+        Self { commitment, opened: None }
+    }
+
+    /// Returns the commitment that blinds the node.
+    pub const fn commitment(&self) -> B256 {
+        self.commitment
+    }
+
+    /// Returns the node decoded from the commitment's preimage, if it has been opened.
+    pub fn opened(&self) -> Option<&TrieNode> {
+        self.opened.as_deref()
+    }
+}
+
 impl TrieNode {
     /// Creates a new [`TrieNode::Blinded`] node.
     ///
@@ -128,14 +155,14 @@ impl TrieNode {
     /// ## Returns
     /// - `Self` - The new blinded [`TrieNode`].
     pub const fn new_blinded(commitment: B256) -> Self {
-        Self::Blinded { commitment, opened: None }
+        Self::Blinded(BlindedNode::new(commitment))
     }
 
     /// Blinds the [`TrieNode`].. Alternatively, if the [`TrieNode`] is a [`TrieNode::Blinded`] node
     /// already, its commitment is returned directly.
     pub fn blind(&self) -> B256 {
         match self {
-            Self::Blinded { commitment, .. } => *commitment,
+            Self::Blinded(blinded) => blinded.commitment,
             Self::Empty => EMPTY_ROOT_HASH,
             _ => {
                 let mut rlp_buf = Vec::with_capacity(self.length());
@@ -148,10 +175,10 @@ impl TrieNode {
     /// Replaces the [`TrieNode`] with its decoded node if it is a [`TrieNode::Blinded`] node,
     /// dropping the commitment. The node is fetched unless it has already been opened.
     pub fn unblind<F: TrieProvider>(&mut self, fetcher: &F) -> TrieNodeResult<()> {
-        if let Self::Blinded { commitment, opened } = self {
-            *self = match opened.take() {
+        if let Self::Blinded(blinded) = self {
+            *self = match blinded.opened.take() {
                 Some(node) => *node,
-                None => Self::fetch_blinded(*commitment, fetcher)?,
+                None => Self::fetch_blinded(blinded.commitment, fetcher)?,
             };
         }
         Ok(())
@@ -164,7 +191,7 @@ impl TrieNode {
     /// commitment. Any other fetched node replaces `self`, as its parent would not refer to it
     /// by hash.
     fn open_blinded<F: TrieProvider>(&mut self, fetcher: &F) -> TrieNodeResult<()> {
-        if let Self::Blinded { commitment, opened: opened @ None } = self {
+        if let Self::Blinded(BlindedNode { commitment, opened: opened @ None }) = self {
             let node = Self::fetch_blinded(*commitment, fetcher)?;
             if matches!(node, Self::Leaf { .. } | Self::Extension { .. } | Self::Branch { .. })
                 && node.length() >= B256::ZERO.len()
@@ -236,7 +263,7 @@ impl TrieNode {
     ) -> TrieNodeResult<Option<&'a Bytes>> {
         // Only the handling of a blinded node differs between the modes. Retaining an opened
         // node leaves `self` blinded with the node in `opened`, which the match below follows.
-        if let Self::Blinded { opened, .. } = self {
+        if let Self::Blinded(BlindedNode { opened, .. }) = self {
             match mode {
                 OpenMode::RetainCommitments if opened.is_none() => self.open_blinded(fetcher)?,
                 OpenMode::RetainCommitments => {}
@@ -262,8 +289,12 @@ impl TrieNode {
                     Ok(None)
                 }
             }
-            Self::Blinded { opened: Some(node), .. } => node.open_with_mode(path, fetcher, mode),
-            Self::Blinded { opened: None, .. } => self.open_with_mode(path, fetcher, mode),
+            Self::Blinded(BlindedNode { opened: Some(node), .. }) => {
+                node.open_with_mode(path, fetcher, mode)
+            }
+            Self::Blinded(BlindedNode { opened: None, .. }) => {
+                self.open_with_mode(path, fetcher, mode)
+            }
             Self::Empty => Ok(None),
         }
     }
@@ -382,7 +413,7 @@ impl TrieNode {
                 let branch_nibble = path.get(0).ok_or(TrieNodeError::PathTooShort)? as usize;
                 stack[branch_nibble].insert(&path.slice(BRANCH_NODE_NIBBLES..), value, fetcher)
             }
-            Self::Blinded { .. } => {
+            Self::Blinded(_) => {
                 // If a blinded node is approached, reveal the node and continue the insertion
                 // recursion.
                 self.unblind(fetcher)?;
@@ -432,7 +463,7 @@ impl TrieNode {
                 // Simplify the branch if possible after the deletion
                 self.collapse_if_possible(fetcher)
             }
-            Self::Blinded { .. } => {
+            Self::Blinded(_) => {
                 self.unblind(fetcher)?;
                 self.delete(path, fetcher)
             }
@@ -505,7 +536,7 @@ impl TrieNode {
                                 node: Box::new(non_empty_node.clone()),
                             };
                         }
-                        Self::Blinded { opened: Some(node), .. }
+                        Self::Blinded(BlindedNode { opened: Some(node), .. })
                             if matches!(node.as_ref(), Self::Branch { .. }) =>
                         {
                             // The branch is unchanged, so it moves under the new extension with
@@ -515,11 +546,11 @@ impl TrieNode {
                                 node: Box::new(mem::replace(non_empty_node, Self::Empty)),
                             };
                         }
-                        Self::Blinded { opened: Some(_), .. } => {
+                        Self::Blinded(BlindedNode { opened: Some(_), .. }) => {
                             non_empty_node.unblind(fetcher)?;
                             self.collapse_if_possible(fetcher)?;
                         }
-                        Self::Blinded { commitment, opened: None } => {
+                        Self::Blinded(BlindedNode { commitment, opened: None }) => {
                             let commitment = *commitment;
                             let node = Self::fetch_blinded(commitment, fetcher)?;
                             if matches!(node, Self::Branch { .. })
@@ -529,10 +560,10 @@ impl TrieNode {
                                 // with its commitment.
                                 *self = Self::Extension {
                                     prefix: Nibbles::from_nibbles_unchecked([*index as u8]),
-                                    node: Box::new(Self::Blinded {
+                                    node: Box::new(Self::Blinded(BlindedNode {
                                         commitment,
                                         opened: Some(Box::new(node)),
-                                    }),
+                                    })),
                                 };
                             } else {
                                 // A leaf or extension merges into the new node, so its
@@ -591,7 +622,7 @@ impl TrieNode {
     pub(crate) fn payload_length(&self) -> usize {
         match self {
             Self::Empty => 0,
-            Self::Blinded { commitment, .. } => commitment.len(),
+            Self::Blinded(blinded) => blinded.commitment.len(),
             Self::Leaf { prefix, value } => {
                 let mut encoded_key_len = prefix.len() / 2 + 1;
                 if encoded_key_len != 1 {
@@ -636,7 +667,7 @@ impl Encodable for TrieNode {
         let payload_length = self.payload_length();
         match self {
             Self::Empty => out.put_u8(EMPTY_STRING_CODE),
-            Self::Blinded { commitment, .. } => commitment.encode(out),
+            Self::Blinded(blinded) => blinded.commitment.encode(out),
             Self::Leaf { prefix, value } => {
                 // Encode the leaf node's header and key-value pair.
                 Header { list: true, payload_length }.encode(out);
@@ -674,7 +705,7 @@ impl Encodable for TrieNode {
     fn length(&self) -> usize {
         match self {
             Self::Empty => 1,
-            Self::Blinded { commitment, .. } => commitment.length(),
+            Self::Blinded(blinded) => blinded.commitment.length(),
             Self::Leaf { .. } | Self::Extension { .. } | Self::Branch { .. } => {
                 let payload_length = self.payload_length();
                 Header { list: true, payload_length }.length() + payload_length
@@ -951,7 +982,7 @@ mod tests {
 
     fn relabel(node: TrieNode) -> TrieNode {
         match node {
-            TrieNode::Blinded { commitment, .. } => TrieNode::new_blinded(label(commitment)),
+            TrieNode::Blinded(blinded) => TrieNode::new_blinded(label(blinded.commitment())),
             TrieNode::Extension { prefix, node } => {
                 TrieNode::Extension { prefix, node: Box::new(relabel(*node)) }
             }
@@ -1253,9 +1284,10 @@ mod tests {
         let TrieNode::Branch { stack } = fetcher.trie_node_by_hash(label(root)).unwrap() else {
             panic!("root is not a branch");
         };
-        let TrieNode::Blinded { commitment: branch_label, .. } = stack[1] else {
+        let TrieNode::Blinded(blinded) = &stack[1] else {
             panic!("nibble 1 is not blinded");
         };
+        let branch_label = blinded.commitment();
         let expected = TrieNode::Extension {
             prefix: Nibbles::from_nibbles_unchecked([1]),
             node: Box::new(TrieNode::new_blinded(branch_label)),
@@ -1319,7 +1351,7 @@ mod tests {
 
         let TrieNode::Branch { stack } = &trie else { panic!("root is not open: {trie:?}") };
         assert!(matches!(stack[1], TrieNode::Branch { .. }), "nibble 1: {:?}", stack[1]);
-        assert!(matches!(stack[9], TrieNode::Blinded { opened: None, .. }));
+        assert!(matches!(&stack[9], TrieNode::Blinded(blinded) if blinded.opened().is_none()));
     }
 
     #[cfg(feature = "serde")]
@@ -1331,7 +1363,7 @@ mod tests {
         let fetcher = TrieNodeProvider::new(preimages);
         let mut opened = TrieNode::new_blinded(root);
         opened.open(&Nibbles::unpack(keys[0]), &fetcher).unwrap();
-        assert!(matches!(opened, TrieNode::Blinded { opened: Some(_), .. }));
+        assert!(matches!(&opened, TrieNode::Blinded(blinded) if blinded.opened().is_some()));
 
         let config = bincode::config::standard();
         for node in [TrieNode::new_blinded(root), opened] {
@@ -1341,6 +1373,41 @@ mod tests {
             assert_eq!(read, encoded.len());
             assert_eq!(decoded, TrieNode::new_blinded(root));
         }
+    }
+
+    // The serialized form of a blinded node predates `BlindedNode`, when `TrieNode::Blinded` was a
+    // struct variant holding the commitment and a skipped opened node. Bytes encoded that way must
+    // still decode, and a blinded node must encode to the same bytes.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn test_blinded_node_bincode_matches_struct_variant_encoding() {
+        /// The variants of `TrieNode` up to `Blinded`, in their original order and shape.
+        #[derive(serde::Serialize)]
+        enum StructVariantTrieNode {
+            Empty,
+            Blinded { commitment: B256 },
+        }
+
+        let commitment =
+            b256!("0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
+        let config = bincode::config::standard();
+        let old_bytes =
+            bincode::serde::encode_to_vec(StructVariantTrieNode::Blinded { commitment }, config)
+                .unwrap();
+
+        let (decoded, read): (TrieNode, usize) =
+            bincode::serde::decode_from_slice(&old_bytes, config).unwrap();
+        assert_eq!(read, old_bytes.len());
+        assert_eq!(decoded, TrieNode::new_blinded(commitment));
+        assert_eq!(
+            bincode::serde::encode_to_vec(TrieNode::new_blinded(commitment), config).unwrap(),
+            old_bytes
+        );
+        // The variant index of `Blinded` follows `Empty`, which also keeps its encoding.
+        assert_eq!(
+            bincode::serde::encode_to_vec(TrieNode::Empty, config).unwrap(),
+            bincode::serde::encode_to_vec(StructVariantTrieNode::Empty, config).unwrap()
+        );
     }
 
     proptest::proptest! {

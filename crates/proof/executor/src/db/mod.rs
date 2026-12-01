@@ -744,7 +744,7 @@ mod tests {
         fn path_keeps_commitment(mut node: &TrieNode, mut path: Nibbles) -> bool {
             loop {
                 match node {
-                    TrieNode::Blinded { opened: Some(_), .. } => return true,
+                    TrieNode::Blinded(blinded) if blinded.opened().is_some() => return true,
                     TrieNode::Branch { stack } => {
                         node = &stack[path.get(0).unwrap() as usize];
                         path = path.slice(1..);
