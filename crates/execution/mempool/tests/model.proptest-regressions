@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 5c3843094e9417a8678ecd5ae5090db5609b5365a3d1711eb19bcbcd2134d7b0 # shrinks to actions = [Admit(AdmitSpec { sender: 0, sponsor: None, named: [], key: 0, nonce: 0, once: None, window: None, max_fee: 1, tip: 0, gas: 21000, value: 0, coinbase: 0, size: 50, l1: 0, conds: [(4, Gt, 2), (4, Lt, 1)], stale: false })]

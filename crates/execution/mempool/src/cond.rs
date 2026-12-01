@@ -187,19 +187,17 @@ impl Cond {
         let v = self.value;
         let max = self.subject.field().max();
         match self.op {
+            Op::Lt | Op::Ne if v > max => Form::Constant(true),
+            Op::Ge | Op::Eq if v > max => Form::Constant(false),
             Op::Lt if v.is_zero() => Form::Constant(false),
-            Op::Lt if v > max => Form::Constant(true),
             Op::Lt => Form::Test(Test::Below(v)),
             Op::Le if v >= max => Form::Constant(true),
             Op::Le => Form::Test(Test::Below(v + U256::from(1))),
             Op::Gt if v >= max => Form::Constant(false),
             Op::Gt => Form::Test(Test::NotBelow(v + U256::from(1))),
             Op::Ge if v.is_zero() => Form::Constant(true),
-            Op::Ge if v > max => Form::Constant(false),
             Op::Ge => Form::Test(Test::NotBelow(v)),
-            Op::Eq if v > max => Form::Constant(false),
             Op::Eq => Form::Test(Test::Equal(v)),
-            Op::Ne if v > max => Form::Constant(true),
             Op::Ne => Form::Test(Test::NotEqual(v)),
         }
     }
