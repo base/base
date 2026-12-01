@@ -14,7 +14,7 @@
 use core::cmp::{Ordering, Reverse};
 use std::collections::{BTreeSet, btree_set};
 
-use crate::{Budget, EntryId, Status};
+use crate::{Budget, EntryId, Fees, MAX_RANK_TERM, Status};
 
 /// What a transaction's rank is computed from: prefix minimums over its lane, and the arrival
 /// of the newest transaction in that prefix.
@@ -30,6 +30,26 @@ pub struct Terms {
 }
 
 impl Terms {
+    /// The terms of one transaction alone, arrived at `seq`.
+    pub fn own(fees: &Fees, seq: u64) -> Self {
+        let coinbase = fees.coinbase_tip_per_gas();
+        Self {
+            tip: fees.max_priority_fee_per_gas.min(MAX_RANK_TERM) + coinbase,
+            cap: fees.max_fee_per_gas.min(MAX_RANK_TERM) + coinbase,
+            arrival: seq,
+        }
+    }
+
+    /// The terms of a transaction with terms `own` placed after a lane prefix with these terms.
+    #[must_use]
+    pub fn then(self, own: Self) -> Self {
+        Self {
+            tip: self.tip.min(own.tip),
+            cap: self.cap.min(own.cap),
+            arrival: self.arrival.max(own.arrival),
+        }
+    }
+
     /// Rank per gas at `base_fee`. Exact: terms are bounded by [`crate::MAX_RANK_TERM`].
     pub fn rank(&self, base_fee: u64) -> i128 {
         (self.tip as i128).min(self.cap as i128 - i128::from(base_fee))
@@ -168,7 +188,7 @@ impl Order {
         };
         self.base_fee = base_fee;
         self.thresholds
-            .range((u128::from(low), EntryId(0))..(u128::from(high), EntryId(0)))
+            .range((u128::from(low), EntryId::MIN)..(u128::from(high), EntryId::MIN))
             .map(|(_, id)| *id)
             .collect()
     }
@@ -209,7 +229,7 @@ impl Order {
             budget,
             status,
             band,
-            key: OrderKey { term: 0, arrival: Reverse(0), nonce: Reverse(0), id: EntryId(0) },
+            key: OrderKey { term: 0, arrival: Reverse(0), nonce: Reverse(0), id: EntryId::MIN },
             threshold: 0,
         };
         Stream { status, band, iter: self.sets[probe.set()].iter(), head: None }

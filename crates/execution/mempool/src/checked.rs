@@ -86,16 +86,13 @@ impl<T> Checked<T> {
                 return Err(CheckedError::MissingAccount(charge.account));
             }
         }
-        if facts
-            .subjects()
-            .any(|subject| subject.key().is_state() && reads.value(subject.key()).is_none())
-        {
+        if facts.keys().any(|key| key.is_state() && reads.value(key).is_none()) {
             return Err(CheckedError::MissingKey);
         }
-        if let Slot::Nonce { lane, .. } = facts.slot() {
+        if let Slot::Nonce { key, .. } = facts.slot() {
             let nonce = reads.lane_nonce.ok_or(CheckedError::LaneNonce)?;
-            if lane.key.is_zero()
-                && reads.account(lane.sender).map(|state| state.nonce) != Some(nonce)
+            if key.is_zero()
+                && reads.account(facts.sender()).map(|state| state.nonce) != Some(nonce)
             {
                 return Err(CheckedError::LaneNonce);
             }

@@ -2,10 +2,14 @@
 
 use alloy_primitives::{Address, B256, TxHash, U256};
 
-use crate::{Cond, Prices, Subject};
+use crate::{Cond, Key, Predicate, Prices};
 
-/// Most user conditions one transaction may carry.
+/// Most user conditions one transaction may carry, after normalization.
 pub const MAX_CONDITIONS: usize = 64;
+
+/// Most accounts one transaction may name. Each named account is charged and counts toward
+/// that account's transaction cap, and funding walks each one.
+pub const MAX_ACCOUNTS: usize = 16;
 
 /// Fee terms are clamped to this bound before ranking. A fee per gas this high can never be
 /// funded, so the clamp changes no outcome, and it keeps every rank computation exact in `i128`.
@@ -31,31 +35,23 @@ impl LaneId {
 /// What inclusion consumes. Two transactions with the same slot cannot both be included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
-    /// A position in a nonce sequence.
+    /// A position in one of the sender's nonce sequences.
     Nonce {
-        /// The sequence.
-        lane: LaneId,
+        /// Nonce key; zero is the account nonce.
+        key: U256,
         /// Position in the sequence.
         nonce: u64,
     },
-    /// A one-time id. It carries a deadline, so it cannot occupy the pool forever.
+    /// A one-time id. The protocol records it in one chain-wide set, and the id commits to the
+    /// sender, so the id alone names the slot. The transaction's window must end, so it cannot
+    /// occupy the pool forever.
     Once {
         /// The id inclusion records on chain.
         id: B256,
-        /// Last block timestamp, in milliseconds, at which the transaction can be included.
-        deadline_ms: u64,
     },
 }
 
 impl Slot {
-    /// The lane the slot belongs to.
-    pub const fn lane_key(&self) -> LaneKey {
-        match *self {
-            Self::Nonce { lane, .. } => LaneKey::Nonce(lane),
-            Self::Once { id, .. } => LaneKey::Once(id),
-        }
-    }
-
     /// Position in its lane; zero for a one-time id, which is alone in its lane.
     pub const fn nonce(&self) -> u64 {
         match *self {
@@ -126,33 +122,67 @@ impl Fees {
             .saturating_add(prices.operator.apply(gas))
             .saturating_add(prices.operator_constant)
     }
+
+    /// The most a transaction can take from one account at `prices`: the value it transfers
+    /// out, the rollup fees if the account pays them, and the coinbase tip if the account is
+    /// the sender. This is the only cost function of the pool.
+    pub fn cost(&self, value: U256, pays_fees: bool, is_sender: bool, prices: &Prices) -> U256 {
+        let mut cost = value;
+        if pays_fees {
+            cost = cost.saturating_add(self.rollup_cost(prices));
+        }
+        if is_sender {
+            cost = cost.saturating_add(self.coinbase_tip);
+        }
+        cost
+    }
 }
 
-/// What one transaction can take from one account. Every account the transaction names has
-/// exactly one charge, possibly empty (an authority that pays nothing).
+/// One account a transaction names, and the value it transfers out of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Charge {
     /// The account.
     pub account: Address,
     /// Value transferred out of the account.
     pub value: U256,
-    /// Whether this account pays gas, L1 and operator fees.
-    pub pays_fees: bool,
-    /// Whether this account pays the coinbase tip.
-    pub pays_coinbase_tip: bool,
 }
 
-impl Charge {
-    /// The most this charge can take at `prices`. This is the only cost function of the pool.
-    pub fn cost(&self, fees: &Fees, prices: &Prices) -> U256 {
-        let mut cost = self.value;
-        if self.pays_fees {
-            cost = cost.saturating_add(fees.rollup_cost(prices));
-        }
-        if self.pays_coinbase_tip {
-            cost = cost.saturating_add(fees.coinbase_tip);
-        }
-        cost
+/// Every account a transaction names, by role. The sender pays the value it sends and the
+/// coinbase tip; the fee payer (the sponsor, or else the sender) pays gas, L1 and operator fees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Accounts {
+    /// The sender.
+    pub sender: Charge,
+    /// The account paying the fees instead of the sender, if any.
+    pub sponsor: Option<Charge>,
+    /// Other named accounts, such as authorities that pay nothing.
+    pub others: Vec<Charge>,
+}
+
+impl Accounts {
+    /// A sender paying for itself and naming no other account.
+    pub const fn sender(account: Address, value: U256) -> Self {
+        Self { sender: Charge { account, value }, sponsor: None, others: Vec::new() }
+    }
+}
+
+/// The block timestamps, in milliseconds, at which the protocol lets a transaction be included.
+/// Both bounds are inclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    /// First valid timestamp.
+    pub first_ms: u64,
+    /// Last valid timestamp.
+    pub last_ms: u64,
+}
+
+impl Window {
+    /// Every timestamp.
+    pub const ANY: Self = Self { first_ms: 0, last_ms: u64::MAX };
+
+    /// Whether the window has an end.
+    pub const fn ends(&self) -> bool {
+        self.last_ms != u64::MAX
     }
 }
 
@@ -165,27 +195,24 @@ pub enum FactsError {
     /// The gas limit is zero.
     #[error("zero gas limit")]
     ZeroGasLimit,
-    /// No charge, or not exactly one charge pays the fees.
-    #[error("exactly one charge must pay the fees")]
-    FeePayer,
-    /// A coinbase tip without a payer, or more than one payer.
-    #[error("a coinbase tip needs exactly one payer")]
-    CoinbaseTipPayer,
     /// Two charges name the same account.
     #[error("account charged twice")]
     DuplicateAccount,
-    /// The slot's sender is not among the charges.
-    #[error("sender not charged")]
-    SenderNotCharged,
+    /// More than [`MAX_ACCOUNTS`] named accounts.
+    #[error("too many accounts")]
+    TooManyAccounts,
     /// More than [`MAX_CONDITIONS`] user conditions.
     #[error("too many conditions")]
     TooManyConditions,
-    /// A user condition on a value only the pool sets (base fee, gas limit).
-    #[error("condition on a pool-owned value")]
-    PoolOwnedSubject,
-    /// User conditions in the regular budget, or none in the validity budget.
-    #[error("budget does not match conditions")]
-    BudgetMismatch,
+    /// A user condition no value satisfies.
+    #[error("condition can never hold")]
+    NeverHolds,
+    /// The window ends before it starts.
+    #[error("empty time window")]
+    EmptyWindow,
+    /// A one-time id with a window that never ends.
+    #[error("one-time id without an end of window")]
+    UnboundedOnce,
 }
 
 /// The five properties check reduces a transaction to; the pool rules read nothing else.
@@ -194,27 +221,30 @@ pub struct Facts {
     hash: TxHash,
     size: u32,
     slot: Slot,
-    sender: Address,
     fees: Fees,
+    /// The sender first, then the sponsor if any, then the other named accounts.
     charges: Vec<Charge>,
-    conds: Vec<Cond>,
+    sponsored: bool,
+    window: Window,
+    preds: Vec<Predicate>,
     budget: Budget,
 }
 
 impl Facts {
     /// Builds the facts of one transaction, checking that they are consistent.
     ///
-    /// The budget follows from the conditions: a transaction with user conditions is a validity
-    /// transaction, so the caller cannot place it in the wrong budget. An equality on time or
-    /// block number is stored as two bounds (see [`Cond::split_monotone_equalities`]).
+    /// User conditions are stored in normal form (see [`Cond::predicates`]): one that holds for
+    /// every value is dropped and one that never holds is refused. The budget follows from the
+    /// remaining conditions, so the caller cannot place a transaction in the wrong budget. The
+    /// protocol window is not a user condition: it leaves the transaction in its budget.
     pub fn new(
         hash: TxHash,
         size: u32,
         slot: Slot,
-        sender: Address,
         fees: Fees,
-        charges: Vec<Charge>,
-        conds: Vec<Cond>,
+        accounts: Accounts,
+        window: Window,
+        conds: &[Cond],
     ) -> Result<Self, FactsError> {
         if fees.max_priority_fee_per_gas > fees.max_fee_per_gas {
             return Err(FactsError::TipAboveFeeCap);
@@ -222,35 +252,34 @@ impl Facts {
         if fees.gas_limit == 0 {
             return Err(FactsError::ZeroGasLimit);
         }
-        if charges.iter().filter(|charge| charge.pays_fees).count() != 1 {
-            return Err(FactsError::FeePayer);
-        }
-        let tip_payers = charges.iter().filter(|charge| charge.pays_coinbase_tip).count();
-        if tip_payers > 1 || (tip_payers == 0 && !fees.coinbase_tip.is_zero()) {
-            return Err(FactsError::CoinbaseTipPayer);
+        let sponsored = accounts.sponsor.is_some();
+        let mut charges = Vec::with_capacity(2 + accounts.others.len());
+        charges.push(accounts.sender);
+        charges.extend(accounts.sponsor);
+        charges.extend(accounts.others);
+        if charges.len() > MAX_ACCOUNTS {
+            return Err(FactsError::TooManyAccounts);
         }
         for (index, charge) in charges.iter().enumerate() {
             if charges[..index].iter().any(|other| other.account == charge.account) {
                 return Err(FactsError::DuplicateAccount);
             }
         }
-        if !charges.iter().any(|charge| charge.account == sender) {
-            return Err(FactsError::SenderNotCharged);
+        if window.first_ms > window.last_ms {
+            return Err(FactsError::EmptyWindow);
         }
-        if let Slot::Nonce { lane, .. } = slot
-            && lane.sender != sender
-        {
-            return Err(FactsError::SenderNotCharged);
+        if matches!(slot, Slot::Once { .. }) && !window.ends() {
+            return Err(FactsError::UnboundedOnce);
         }
-        let conds = Cond::split_monotone_equalities(conds);
-        if conds.len() > MAX_CONDITIONS {
+        let mut preds = Vec::with_capacity(conds.len());
+        for cond in conds {
+            preds.extend(cond.predicates().ok_or(FactsError::NeverHolds)?);
+        }
+        if preds.len() > MAX_CONDITIONS {
             return Err(FactsError::TooManyConditions);
         }
-        if conds.iter().any(|cond| cond.subject.is_pool_owned()) {
-            return Err(FactsError::PoolOwnedSubject);
-        }
-        let budget = if conds.is_empty() { Budget::Regular } else { Budget::Validity };
-        Ok(Self { hash, size, slot, sender, fees, charges, conds, budget })
+        let budget = if preds.is_empty() { Budget::Regular } else { Budget::Validity };
+        Ok(Self { hash, size, slot, fees, charges, sponsored, window, preds, budget })
     }
 
     /// Transaction hash.
@@ -269,8 +298,21 @@ impl Facts {
     }
 
     /// The sender.
-    pub const fn sender(&self) -> Address {
-        self.sender
+    pub fn sender(&self) -> Address {
+        self.charges[0].account
+    }
+
+    /// The account paying gas, L1 and operator fees.
+    pub fn fee_payer(&self) -> Address {
+        self.charges[usize::from(self.sponsored)].account
+    }
+
+    /// The lane the slot belongs to.
+    pub fn lane_key(&self) -> LaneKey {
+        match self.slot {
+            Slot::Nonce { key, .. } => LaneKey::Nonce(LaneId { sender: self.sender(), key }),
+            Slot::Once { id } => LaneKey::Once(id),
+        }
     }
 
     /// Fee fields.
@@ -278,14 +320,29 @@ impl Facts {
         &self.fees
     }
 
-    /// One charge per named account.
+    /// One charge per named account: the sender first, then the sponsor if any.
     pub fn charges(&self) -> &[Charge] {
         &self.charges
     }
 
-    /// User conditions.
-    pub fn conds(&self) -> &[Cond] {
-        &self.conds
+    /// Whether the charge at `index` pays the fees.
+    pub const fn pays_fees(&self, index: usize) -> bool {
+        index == self.sponsored as usize
+    }
+
+    /// The most the charge at `index` can take at `prices`.
+    pub fn cost(&self, index: usize, prices: &Prices) -> U256 {
+        self.fees.cost(self.charges[index].value, self.pays_fees(index), index == 0, prices)
+    }
+
+    /// The protocol window.
+    pub const fn window(&self) -> Window {
+        self.window
+    }
+
+    /// User conditions, in normal form.
+    pub fn preds(&self) -> &[Predicate] {
+        &self.preds
     }
 
     /// The budget it uses.
@@ -293,13 +350,102 @@ impl Facts {
         self.budget
     }
 
-    /// Moves the parts the pool stores out of the facts.
-    pub fn into_parts(self) -> (Vec<Charge>, Vec<Cond>) {
-        (self.charges, self.conds)
+    /// Every key a user condition reads.
+    pub fn keys(&self) -> impl Iterator<Item = Key> + '_ {
+        self.preds.iter().map(|pred| pred.key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Field, Op, StorageSlot, Subject, Test};
+
+    const ALICE: Address = Address::repeat_byte(0xa1);
+    const BOB: Address = Address::repeat_byte(0xb0);
+
+    fn fees() -> Fees {
+        Fees {
+            gas_limit: 21_000,
+            max_fee_per_gas: 10,
+            max_priority_fee_per_gas: 1,
+            coinbase_tip: U256::from(5),
+            l1_units: 0,
+        }
     }
 
-    /// Every state key a user condition reads.
-    pub fn subjects(&self) -> impl Iterator<Item = Subject> + '_ {
-        self.conds.iter().map(|cond| cond.subject)
+    fn facts_of(accounts: Accounts, window: Window, conds: &[Cond]) -> Result<Facts, FactsError> {
+        let slot = Slot::Nonce { key: U256::ZERO, nonce: 0 };
+        Facts::new(TxHash::ZERO, 100, slot, fees(), accounts, window, conds)
+    }
+
+    #[test]
+    fn roles_set_who_pays_what() {
+        let accounts = Accounts {
+            sender: Charge { account: ALICE, value: U256::from(7) },
+            sponsor: Some(Charge { account: BOB, value: U256::ZERO }),
+            others: Vec::new(),
+        };
+        let facts = facts_of(accounts, Window::ANY, &[]).unwrap();
+        assert_eq!((facts.sender(), facts.fee_payer()), (ALICE, BOB));
+        let prices = Prices::ZERO;
+        assert_eq!(facts.cost(0, &prices), U256::from(7 + 5));
+        assert_eq!(facts.cost(1, &prices), U256::from(21_000 * 10));
+        let alone = facts_of(Accounts::sender(ALICE, U256::ZERO), Window::ANY, &[]).unwrap();
+        assert_eq!(alone.cost(0, &prices), U256::from(21_000 * 10 + 5));
+    }
+
+    #[test]
+    fn named_accounts_are_distinct_and_bounded() {
+        let mut accounts = Accounts::sender(ALICE, U256::ZERO);
+        accounts.others = vec![Charge { account: ALICE, value: U256::ZERO }];
+        assert_eq!(facts_of(accounts.clone(), Window::ANY, &[]), Err(FactsError::DuplicateAccount));
+        accounts.others = (1..MAX_ACCOUNTS as u8 + 1)
+            .map(|i| Charge { account: Address::repeat_byte(i), value: U256::ZERO })
+            .collect();
+        assert_eq!(facts_of(accounts, Window::ANY, &[]), Err(FactsError::TooManyAccounts));
+    }
+
+    #[test]
+    fn conditions_are_normalized_once() {
+        let sender = || Accounts::sender(ALICE, U256::ZERO);
+        let always = Cond { subject: Subject::Balance(ALICE), op: Op::Ge, value: U256::ZERO };
+        let regular = facts_of(sender(), Window::ANY, &[always]).unwrap();
+        assert_eq!(regular.budget(), Budget::Regular);
+        assert!(regular.preds().is_empty());
+
+        let never = Cond { subject: Subject::Number, op: Op::Lt, value: U256::ZERO };
+        assert_eq!(facts_of(sender(), Window::ANY, &[never]), Err(FactsError::NeverHolds));
+
+        let at = Cond { subject: Subject::Number, op: Op::Eq, value: U256::from(9) };
+        let slot = StorageSlot { address: BOB, slot: U256::ZERO };
+        let field = Field::new(0, 8).unwrap();
+        let storage = Cond { subject: Subject::Storage(slot, field), op: Op::Eq, value: U256::ONE };
+        let validity = facts_of(sender(), Window::ANY, &[at, storage]).unwrap();
+        assert_eq!(validity.budget(), Budget::Validity);
+        let tests: Vec<Test> = validity.preds().iter().map(|pred| pred.test).collect();
+        assert_eq!(
+            tests,
+            vec![
+                Test::NotBelow(U256::from(9)),
+                Test::Below(U256::from(10)),
+                Test::Equal(U256::ONE)
+            ]
+        );
+    }
+
+    #[test]
+    fn window_stays_out_of_the_budget() {
+        let sender = || Accounts::sender(ALICE, U256::ZERO);
+        let window = Window { first_ms: 10, last_ms: 20 };
+        assert_eq!(facts_of(sender(), window, &[]).unwrap().budget(), Budget::Regular);
+        let empty = Window { first_ms: 21, last_ms: 20 };
+        assert_eq!(facts_of(sender(), empty, &[]), Err(FactsError::EmptyWindow));
+        let once = |window| {
+            let slot = Slot::Once { id: B256::repeat_byte(1) };
+            Facts::new(TxHash::ZERO, 100, slot, fees(), sender(), window, &[])
+        };
+        assert_eq!(once(Window::ANY), Err(FactsError::UnboundedOnce));
+        assert!(once(window).is_ok());
     }
 }

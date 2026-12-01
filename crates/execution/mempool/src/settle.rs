@@ -3,7 +3,7 @@
 
 use alloy_primitives::U256;
 
-use crate::{Effects, EntryId, Pool, Status, Terms};
+use crate::{AccountIdx, Effects, EntryId, LaneIdx, Pool, Status, Terms};
 
 impl<T> Pool<T> {
     /// Recomputes everything derived for the lanes and accounts the input touched, in
@@ -24,20 +24,17 @@ impl<T> Pool<T> {
         }
     }
 
-    /// Prefix minimums of the rank terms and prefix maximum of arrival, along the lane.
-    fn derive_terms(&mut self, lane: crate::LaneIdx) {
-        let Some(state) = self.lanes.get(lane.0) else { return };
+    /// Prefix minimums of the rank terms and prefix maximum of arrival, along the lane. An
+    /// arrival change reorders the charges of the transaction's accounts.
+    fn derive_terms(&mut self, lane: LaneIdx) {
+        let Some(state) = self.lanes.get(lane) else { return };
         let mut prefix: Option<Terms> = None;
         let mut moved_accounts = Vec::new();
         for id in &state.txs {
-            let entry = &mut self.entries[id.0];
-            let own = crate::Entry::<T>::own_terms(&entry.fees, entry.seq);
-            let terms = prefix.map_or(own, |prefix| Terms {
-                tip: prefix.tip.min(own.tip),
-                cap: prefix.cap.min(own.cap),
-                arrival: prefix.arrival.max(own.arrival),
-            });
-            if entry.terms.arrival != terms.arrival || entry.status.is_none() {
+            let entry = &mut self.entries[*id];
+            let own = Terms::own(&entry.fees, entry.seq);
+            let terms = prefix.map_or(own, |prefix| prefix.then(own));
+            if entry.terms.arrival != terms.arrival {
                 moved_accounts.extend(entry.charges.iter().map(|live| live.account));
             }
             entry.terms = terms;
@@ -51,19 +48,19 @@ impl<T> Pool<T> {
     /// Walks the charges on one account in funding order (arrival, then nonce) and marks the
     /// ones its balance no longer covers. Every pooled charge counts, Ready or Parked, so the
     /// rule has no fixed point to solve.
-    fn fund(&mut self, account: crate::AccountIdx) {
-        let Some(state) = self.accounts.get_mut(account.0) else { return };
+    fn fund(&mut self, account: AccountIdx) {
+        let Some(state) = self.accounts.get_mut(account) else { return };
         state.dirty = false;
         let entries = &self.entries;
         state.charged.sort_unstable_by_key(|(id, _)| {
-            let entry = &entries[id.0];
+            let entry = &entries[*id];
             (entry.terms.arrival, entry.nonce)
         });
         let balance = state.state.balance;
         let mut sum = U256::ZERO;
         let mut changed: Vec<EntryId> = Vec::new();
-        for &(id, index) in &self.accounts[account.0].charged {
-            let entry = &mut self.entries[id.0];
+        for &(id, index) in &self.accounts[account].charged {
+            let entry = &mut self.entries[id];
             let live = &mut entry.charges[index as usize];
             sum = sum.saturating_add(live.cost);
             let short = sum > balance;
@@ -81,39 +78,36 @@ impl<T> Pool<T> {
             }
         }
         for id in changed {
-            let lane = self.entries[id.0].lane;
+            let lane = self.entries[id].lane;
             self.touch_lane(lane);
         }
     }
 
     /// The Ready prefix of a lane, and every member's status and place in the order.
-    fn derive_readiness(&mut self, lane: crate::LaneIdx, fx: &mut Effects<T>) {
-        let Some(state) = self.lanes.get_mut(lane.0) else { return };
+    fn derive_readiness(&mut self, lane: LaneIdx, fx: &mut Effects<T>) {
+        let Some(state) = self.lanes.get_mut(lane) else { return };
         state.dirty = false;
-        let mut ready = 0u16;
+        let ready = state
+            .txs
+            .iter()
+            .enumerate()
+            .take_while(|(index, id)| {
+                let entry = &self.entries[**id];
+                state.in_order(*index, entry.nonce) && entry.waits().is_empty()
+            })
+            .count();
+        state.ready = ready as u16;
         for (index, id) in state.txs.iter().enumerate() {
-            let entry = &self.entries[id.0];
-            let in_order = state.next.is_none_or(|next| entry.nonce == next + index as u64);
-            if !in_order || !entry.waits().is_empty() {
-                break;
-            }
-            ready += 1;
-        }
-        state.ready = ready;
-        for (index, id) in state.txs.iter().enumerate() {
-            let status = if index < usize::from(ready) { Status::Ready } else { Status::Parked };
-            let entry = &mut self.entries[id.0];
+            let status = if index < ready { Status::Ready } else { Status::Parked };
+            let entry = &mut self.entries[*id];
             let place = self.order.place(entry.budget, status, entry.terms, entry.nonce, *id);
-            if entry.place != Some(place) {
-                if let Some(old) = entry.place {
-                    self.order.remove(old);
-                }
+            if entry.place != place {
+                self.order.remove(entry.place);
                 self.order.insert(place);
-                entry.place = Some(place);
-            }
-            if entry.status != Some(status) {
-                entry.status = Some(status);
-                fx.moved.push((entry.hash, status));
+                if entry.place.status != status {
+                    fx.moved.push((entry.hash, status));
+                }
+                entry.place = place;
             }
         }
     }

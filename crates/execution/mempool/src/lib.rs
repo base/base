@@ -1,17 +1,18 @@
 #![doc = include_str!("../README.md")]
 
 mod arena;
-pub use arena::{AccountIdx, Arena, EntryId, LaneIdx};
+pub use arena::{AccountIdx, Arena, ArenaId, EntryId, LaneIdx};
 
 mod cond;
-pub use cond::{Cond, Field, Key, Op, StorageSlot, Subject, Test};
+pub use cond::{Cond, Field, Form, Key, Op, Predicate, StorageSlot, Subject, Test};
 
 mod env;
 pub use env::{Env, Prices, Ratio};
 
 mod facts;
 pub use facts::{
-    Budget, Charge, Facts, FactsError, Fees, LaneId, LaneKey, MAX_CONDITIONS, MAX_RANK_TERM, Slot,
+    Accounts, Budget, Charge, Facts, FactsError, Fees, LaneId, LaneKey, MAX_ACCOUNTS,
+    MAX_CONDITIONS, MAX_RANK_TERM, Slot, Window,
 };
 
 mod checked;
@@ -21,9 +22,7 @@ mod chain;
 pub use chain::{Block, Change, Changes, Direction};
 
 mod io;
-pub use io::{
-    Admission, Alert, Effects, Final, Input, NotNow, Removal, Removed, Status, Wait, Waits,
-};
+pub use io::{Admission, Alert, Effects, Final, NotNow, Removal, Removed, Status, Wait, Waits};
 
 mod config;
 pub use config::{BudgetLimits, Config};
@@ -38,10 +37,9 @@ mod pool;
 pub use pool::{Account, CondKind, Entry, Lane, LiveCharge, LiveCond, Pool, TxInfo, Usage};
 
 mod admit;
-pub use admit::Room;
+pub use admit::{Newcomer, Room};
 
 mod follow;
-pub use follow::StepScratch;
 
 mod settle;
 

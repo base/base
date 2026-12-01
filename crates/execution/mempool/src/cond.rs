@@ -102,7 +102,7 @@ impl Key {
     }
 }
 
-/// What a condition reads: a key, and for storage, one field of the slot.
+/// What a user condition reads: a key, and for storage, one field of the slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Subject {
     /// Account balance.
@@ -115,10 +115,6 @@ pub enum Subject {
     Timestamp,
     /// Number of the next block.
     Number,
-    /// Base fee of the next block. Set by the pool only.
-    BaseFee,
-    /// Most gas one transaction of the next block can use. Set by the pool only.
-    TxGasLimit,
 }
 
 impl Subject {
@@ -130,8 +126,6 @@ impl Subject {
             Self::Storage(slot, _) => Key::Storage(slot),
             Self::Timestamp => Key::Timestamp,
             Self::Number => Key::Number,
-            Self::BaseFee => Key::BaseFee,
-            Self::TxGasLimit => Key::TxGasLimit,
         }
     }
 
@@ -141,11 +135,6 @@ impl Subject {
             Self::Storage(_, field) => field,
             _ => Field::FULL,
         }
-    }
-
-    /// Whether only the pool may put conditions on this subject.
-    pub const fn is_pool_owned(self) -> bool {
-        matches!(self, Self::BaseFee | Self::TxGasLimit)
     }
 }
 
@@ -177,42 +166,55 @@ pub struct Cond {
     pub value: U256,
 }
 
+/// What a comparison reduces to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// It holds for every value, or for none.
+    Constant(bool),
+    /// It depends on the value.
+    Test(Test),
+}
+
 impl Cond {
     /// The comparison in normal form.
-    pub fn test(&self) -> Test {
+    pub fn form(&self) -> Form {
         let v = self.value;
         match self.op {
-            Op::Lt if v.is_zero() => Test::Always(false),
-            Op::Lt => Test::Below(v),
-            Op::Le if v == U256::MAX => Test::Always(true),
-            Op::Le => Test::Below(v + U256::from(1)),
-            Op::Gt if v == U256::MAX => Test::Always(false),
-            Op::Gt => Test::NotBelow(v + U256::from(1)),
-            Op::Ge if v.is_zero() => Test::Always(true),
-            Op::Ge => Test::NotBelow(v),
-            Op::Eq => Test::Equal(v),
-            Op::Ne => Test::NotEqual(v),
+            Op::Lt if v.is_zero() => Form::Constant(false),
+            Op::Lt => Form::Test(Test::Below(v)),
+            Op::Le if v == U256::MAX => Form::Constant(true),
+            Op::Le => Form::Test(Test::Below(v + U256::from(1))),
+            Op::Gt if v == U256::MAX => Form::Constant(false),
+            Op::Gt => Form::Test(Test::NotBelow(v + U256::from(1))),
+            Op::Ge if v.is_zero() => Form::Constant(true),
+            Op::Ge => Form::Test(Test::NotBelow(v)),
+            Op::Eq => Form::Test(Test::Equal(v)),
+            Op::Ne => Form::Test(Test::NotEqual(v)),
         }
     }
 
-    /// Rewrites each equality on a value that only grows (time, block number) as `>=` and `<=`.
+    /// The predicates this condition stands for, or `None` if it can never hold.
     ///
-    /// A growing value can jump over the expected one, which an equality test never sees flip;
-    /// the upper bound flips when the value passes it, so the transaction expires on time.
-    pub fn split_monotone_equalities(conds: Vec<Self>) -> Vec<Self> {
-        if !conds.iter().any(|cond| cond.op == Op::Eq && cond.subject.key().is_monotone()) {
-            return conds;
-        }
-        let mut split = Vec::with_capacity(conds.len() + 1);
-        for cond in conds {
-            if cond.op == Op::Eq && cond.subject.key().is_monotone() {
-                split.push(Self { op: Op::Ge, ..cond });
-                split.push(Self { op: Op::Le, ..cond });
-            } else {
-                split.push(cond);
+    /// A condition that holds for every value stands for no predicate. An equality on a value
+    /// that only grows (time, block number) stands for `>=` and `<=`: a growing value can jump
+    /// over the expected one, which an equality test never sees flip, while the upper bound
+    /// flips when the value passes it, so the transaction expires on time.
+    pub fn predicates(&self) -> Option<impl Iterator<Item = Predicate> + use<>> {
+        let (key, field) = (self.subject.key(), self.subject.field());
+        let parts = if self.op == Op::Eq && key.is_monotone() {
+            [Some(Self { op: Op::Ge, ..*self }), Some(Self { op: Op::Le, ..*self })]
+        } else {
+            [Some(*self), None]
+        };
+        let mut tests = [None, None];
+        for (test, part) in tests.iter_mut().zip(parts.into_iter().flatten()) {
+            match part.form() {
+                Form::Constant(false) => return None,
+                Form::Constant(true) => {}
+                Form::Test(form) => *test = Some(form),
             }
         }
-        split
+        Some(tests.into_iter().flatten().map(move |test| Predicate { key, field, test }))
     }
 }
 
@@ -229,8 +231,6 @@ pub enum Test {
     Equal(U256),
     /// `x != v`
     NotEqual(U256),
-    /// Holds or fails for every value.
-    Always(bool),
 }
 
 impl Test {
@@ -241,7 +241,6 @@ impl Test {
             Self::NotBelow(t) => x >= t,
             Self::Equal(v) => x == v,
             Self::NotEqual(v) => x != v,
-            Self::Always(holds) => holds,
         }
     }
 
@@ -250,9 +249,33 @@ impl Test {
         match self {
             Self::Below(t) => x >= t,
             Self::Equal(v) => x > v,
-            Self::Always(holds) => !holds,
             Self::NotBelow(_) | Self::NotEqual(_) => false,
         }
+    }
+}
+
+/// A condition in the form the pool stores: one field of one value, and a test on it that
+/// depends on the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Predicate {
+    /// The value read.
+    pub key: Key,
+    /// The part of the value read.
+    pub field: Field,
+    /// The test.
+    pub test: Test,
+}
+
+impl Predicate {
+    /// Whether the predicate holds when its key has value `value`.
+    pub fn holds(&self, value: U256) -> bool {
+        self.test.holds(self.field.read(value))
+    }
+
+    /// Whether the predicate fails at `value` and can never hold again: its key only grows and
+    /// the test needs a lower value.
+    pub fn expired(&self, value: U256) -> bool {
+        self.key.is_monotone() && self.test.fails_from(self.field.read(value))
     }
 }
 
@@ -283,7 +306,7 @@ mod tests {
         let ops = [Op::Lt, Op::Le, Op::Eq, Op::Ne, Op::Gt, Op::Ge];
         for op in ops {
             for value in values {
-                let test = Cond { subject: Subject::Number, op, value }.test();
+                let form = Cond { subject: Subject::Number, op, value }.form();
                 for x in values {
                     let expected = match op {
                         Op::Lt => x < value,
@@ -293,7 +316,11 @@ mod tests {
                         Op::Gt => x > value,
                         Op::Ge => x >= value,
                     };
-                    assert_eq!(test.holds(x), expected, "{op:?} {value} at {x}");
+                    let holds = match form {
+                        Form::Constant(holds) => holds,
+                        Form::Test(test) => test.holds(x),
+                    };
+                    assert_eq!(holds, expected, "{op:?} {value} at {x}");
                 }
             }
         }
