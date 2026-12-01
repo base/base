@@ -4,10 +4,9 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
 use base_batcher_cli::BatcherArgs;
-use base_cli_utils::{LogConfig, MetricsConfig, RuntimeManager};
+use base_cli_utils::{LogConfig, MetricsConfig, RuntimeManager, TraceArgs};
 use clap::Parser;
 use eyre::WrapErr;
-use reth_node_core::args::TraceArgs;
 
 base_cli_utils::define_log_args!("BASE_NODE");
 base_cli_utils::define_metrics_args!("BASE_NODE", 9090);
