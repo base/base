@@ -167,12 +167,17 @@ where
     }
 
     /// Fetches the L2 to L1 message passer account from the cache or underlying trie.
+    ///
+    /// Both callers read after the block's state root is sealed, so the trie read does not retain
+    /// commitments. The proof executor builds a new [`StatelessL2Builder`] for each block, so the
+    /// trie is not sealed again. A caller that builds another block with the same builder still
+    /// gets the right state root, but rehashes the nodes on this path.
     fn message_passer_account(&mut self, block_number: u64) -> Result<B256, TrieDBError> {
         match self.trie_db.storage_roots().get(&Predeploys::L2_TO_L1_MESSAGE_PASSER) {
             Some(storage_root) => Ok(storage_root.blind()),
             None => Ok(self
                 .trie_db
-                .get_trie_account(&Predeploys::L2_TO_L1_MESSAGE_PASSER, block_number)?
+                .get_trie_account_unsealed(&Predeploys::L2_TO_L1_MESSAGE_PASSER, block_number)?
                 .ok_or(TrieDBError::MissingAccountInfo)?
                 .storage_root),
         }
