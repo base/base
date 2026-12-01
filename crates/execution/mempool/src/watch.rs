@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 use alloy_primitives::{U256, map::HashMap};
 
-use crate::{EntryId, Field, Key, Test};
+use crate::{EntryId, Field, Key, Predicate, Test};
 
 /// One condition of one transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -23,8 +23,8 @@ pub struct CondRef {
 }
 
 impl CondRef {
-    const MIN: Self = Self { entry: EntryId(0), index: 0 };
-    const MAX: Self = Self { entry: EntryId(u32::MAX), index: u8::MAX };
+    const MIN: Self = Self { entry: EntryId::MIN, index: 0 };
+    const MAX: Self = Self { entry: EntryId::MAX, index: u8::MAX };
 }
 
 /// Conditions on one field of one value.
@@ -40,13 +40,10 @@ impl Group {
         Self { field, ordered: BTreeSet::new(), equal: BTreeSet::new() }
     }
 
-    const fn bucket(&mut self, test: Test) -> Option<(&mut BTreeSet<(U256, CondRef)>, U256)> {
+    const fn bucket(&mut self, test: Test) -> (&mut BTreeSet<(U256, CondRef)>, U256) {
         match test {
-            Test::Below(threshold) | Test::NotBelow(threshold) => {
-                Some((&mut self.ordered, threshold))
-            }
-            Test::Equal(value) | Test::NotEqual(value) => Some((&mut self.equal, value)),
-            Test::Always(_) => None,
+            Test::Below(threshold) | Test::NotBelow(threshold) => (&mut self.ordered, threshold),
+            Test::Equal(value) | Test::NotEqual(value) => (&mut self.equal, value),
         }
     }
 
@@ -95,24 +92,18 @@ impl Watches {
         self.map.get(&key).map(|watch| watch.value)
     }
 
-    /// Whether conditions on `key` read `field`.
-    pub fn reads_field(&self, key: Key, field: Field) -> bool {
+    /// The fields conditions read in `key`, each with its number of conditions.
+    pub fn fields(&self, key: Key) -> impl Iterator<Item = (Field, usize)> + '_ {
         self.map
             .get(&key)
-            .is_some_and(|watch| watch.groups.iter().any(|group| group.field == field))
-    }
-
-    /// Number of distinct fields conditions read in `key`.
-    pub fn fields(&self, key: Key) -> usize {
-        self.map.get(&key).map_or(0, |watch| watch.groups.len())
+            .into_iter()
+            .flat_map(|watch| watch.groups.iter().map(|group| (group.field, group.len())))
     }
 
     /// Indexes a condition. `value` is the key's current value, used if the key is not watched
-    /// yet. Tests that hold or fail for every value are not indexed.
-    pub fn insert(&mut self, key: Key, value: U256, field: Field, test: Test, cond: CondRef) {
-        if matches!(test, Test::Always(_)) {
-            return;
-        }
+    /// yet.
+    pub fn insert(&mut self, pred: Predicate, value: U256, cond: CondRef) {
+        let Predicate { key, field, test } = pred;
         let watch = self.map.entry(key).or_insert_with(|| Watch { value, groups: Vec::new() });
         let position = match watch.groups.iter().position(|group| group.field == field) {
             Some(position) => position,
@@ -121,24 +112,23 @@ impl Watches {
                 watch.groups.len() - 1
             }
         };
-        let (bucket, threshold) = watch.groups[position].bucket(test).expect("indexed test");
+        let (bucket, threshold) = watch.groups[position].bucket(test);
         bucket.insert((threshold, cond));
     }
 
     /// Removes a condition from the index.
-    pub fn remove(&mut self, key: Key, field: Field, test: Test, cond: CondRef) {
-        let Some(watch) = self.map.get_mut(&key) else { return };
-        let Some(position) = watch.groups.iter().position(|group| group.field == field) else {
+    pub fn remove(&mut self, pred: Predicate, cond: CondRef) {
+        let Some(watch) = self.map.get_mut(&pred.key) else { return };
+        let Some(position) = watch.groups.iter().position(|group| group.field == pred.field) else {
             return;
         };
         let group = &mut watch.groups[position];
-        if let Some((bucket, threshold)) = group.bucket(test) {
-            bucket.remove(&(threshold, cond));
-        }
+        let (bucket, threshold) = group.bucket(pred.test);
+        bucket.remove(&(threshold, cond));
         if group.is_empty() {
             watch.groups.swap_remove(position);
             if watch.groups.is_empty() {
-                self.map.remove(&key);
+                self.map.remove(&pred.key);
             }
         }
     }
@@ -167,21 +157,20 @@ impl Watches {
         self.map.is_empty()
     }
 
-    /// Whether `cond` is indexed under `key`, `field` and `test`.
-    pub fn contains(&self, key: Key, field: Field, test: Test, cond: CondRef) -> bool {
+    /// Whether `cond` is indexed under `pred`.
+    pub fn contains(&self, pred: Predicate, cond: CondRef) -> bool {
         let Some(group) = self
             .map
-            .get(&key)
-            .and_then(|watch| watch.groups.iter().find(|group| group.field == field))
+            .get(&pred.key)
+            .and_then(|watch| watch.groups.iter().find(|group| group.field == pred.field))
         else {
             return false;
         };
-        match test {
+        match pred.test {
             Test::Below(threshold) | Test::NotBelow(threshold) => {
                 group.ordered.contains(&(threshold, cond))
             }
             Test::Equal(value) | Test::NotEqual(value) => group.equal.contains(&(value, cond)),
-            Test::Always(_) => false,
         }
     }
 }
@@ -189,44 +178,52 @@ impl Watches {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Cond, Op, Subject};
+    use crate::{Arena, Cond, Op, Subject};
 
-    fn cond(entry: u32) -> CondRef {
-        CondRef { entry: EntryId(entry), index: 0 }
+    fn conds(n: usize) -> Vec<CondRef> {
+        let mut arena = Arena::<EntryId, ()>::default();
+        (0..n).map(|_| CondRef { entry: arena.insert(()), index: 0 }).collect()
     }
 
     #[test]
     fn set_visits_only_flipped_conditions() {
         let mut watches = Watches::default();
-        let key = Key::Number;
+        let slot =
+            crate::StorageSlot { address: alloy_primitives::Address::ZERO, slot: U256::ZERO };
+        let key = Key::Storage(slot);
         let tests = [(Op::Lt, 10), (Op::Ge, 20), (Op::Eq, 15), (Op::Ne, 30), (Op::Gt, 100)];
+        let cond = conds(tests.len());
         for (entry, (op, value)) in tests.into_iter().enumerate() {
-            let test = Cond { subject: Subject::Number, op, value: U256::from(value) }.test();
-            watches.insert(key, U256::from(5), Field::FULL, test, cond(entry as u32));
+            let subject = Subject::Storage(slot, Field::FULL);
+            let pred = Cond { subject, op, value: U256::from(value) }.predicates().unwrap().next();
+            watches.insert(pred.unwrap(), U256::from(5), cond[entry]);
         }
         let mut flipped = Vec::new();
         assert_eq!(watches.set(key, U256::from(15), &mut flipped), Some(U256::from(5)));
         flipped.sort();
-        assert_eq!(flipped, vec![cond(0), cond(2)]);
+        assert_eq!(flipped, vec![cond[0], cond[2]]);
         flipped.clear();
         watches.set(key, U256::from(25), &mut flipped);
         flipped.sort();
-        assert_eq!(flipped, vec![cond(1), cond(2)]);
+        assert_eq!(flipped, vec![cond[1], cond[2]]);
     }
 
     #[test]
     fn field_change_outside_condition_bits_visits_nothing() {
         let mut watches = Watches::default();
-        let field = Field::new(8, 8).unwrap();
-        let test = Test::Equal(U256::from(1));
-        let key = Key::Number;
-        watches.insert(key, U256::ZERO, field, test, cond(0));
+        let pred = Predicate {
+            key: Key::Number,
+            field: Field::new(8, 8).unwrap(),
+            test: Test::Equal(U256::from(1)),
+        };
+        let cond = conds(1)[0];
+        watches.insert(pred, U256::ZERO, cond);
         let mut flipped = Vec::new();
-        watches.set(key, U256::from(0xff), &mut flipped);
+        watches.set(pred.key, U256::from(0xff), &mut flipped);
         assert!(flipped.is_empty());
-        watches.set(key, U256::from(0x1ff), &mut flipped);
-        assert_eq!(flipped, vec![cond(0)]);
-        watches.remove(key, field, test, cond(0));
+        watches.set(pred.key, U256::from(0x1ff), &mut flipped);
+        assert_eq!(flipped, vec![cond]);
+        watches.remove(pred, cond);
         assert!(watches.is_empty());
     }
 }

@@ -3,7 +3,7 @@
 
 use alloy_primitives::U256;
 
-use crate::{CondKind, CondRef, Key, Pool, Status, Terms, Test};
+use crate::{CondKind, CondRef, Env, Key, Pool, Status, Terms, Usage};
 
 /// A derived value the pool maintains differs from its recomputation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -23,10 +23,9 @@ impl<T> Pool<T> {
     pub fn audit(&self) -> Result<(), AuditError> {
         ensure!(self.dirty_lanes.is_empty() && self.dirty_accounts.is_empty(), "unsettled input");
         ensure!(self.by_hash.len() == self.entries.len(), "hash index size");
-        let mut usage = [crate::Usage::default(); 2];
+        let mut usage = [Usage::default(); 2];
         let mut indexed = 0;
         for (id, entry) in self.entries.iter() {
-            let id = crate::EntryId(id);
             ensure!(self.by_hash.get(&entry.hash) == Some(&id), "hash index of {id:?}");
             let used = &mut usage[entry.budget.index()];
             used.count += 1;
@@ -38,21 +37,16 @@ impl<T> Pool<T> {
 
             let (mut below_base_fee, mut unmet) = (false, 0);
             for (index, live) in entry.conds.iter().enumerate() {
-                let key = live.cond.subject.key();
-                ensure!(live.test == live.cond.test(), "normal form of {id:?}");
+                let key = live.pred.key;
                 let value = self.watches.value(key).or_else(|| self.env.value(key));
-                let holds = match (live.test, value) {
-                    (Test::Always(holds), _) => holds,
-                    (test, Some(value)) => test.holds(live.cond.subject.field().read(value)),
-                    (_, None) => return Err(AuditError(format!("unwatched key of {id:?}"))),
+                let Some(value) = value else {
+                    return Err(AuditError(format!("unwatched key of {id:?}")));
                 };
+                let holds = live.pred.holds(value);
                 ensure!(live.holds == holds, "truth of condition {index} of {id:?}");
-                if !matches!(live.test, Test::Always(_)) {
-                    indexed += 1;
-                    let cond = CondRef { entry: id, index: index as u8 };
-                    let field = live.cond.subject.field();
-                    ensure!(self.watches.contains(key, field, live.test, cond), "index of {id:?}");
-                }
+                indexed += 1;
+                let cond = CondRef { entry: id, index: index as u8 };
+                ensure!(self.watches.contains(live.pred, cond), "index of {id:?}");
                 match live.kind {
                     CondKind::BaseFee => below_base_fee |= !holds,
                     CondKind::Builtin | CondKind::User => unmet += u16::from(!holds),
@@ -65,43 +59,34 @@ impl<T> Pool<T> {
 
             let mut short = 0;
             for (index, live) in entry.charges.iter().enumerate() {
-                let account = self.accounts.get(live.account.0);
-                ensure!(
-                    account.is_some_and(|account| account.address == live.charge.account),
-                    "account of {id:?}"
-                );
+                let account = self.accounts.get(live.account);
+                ensure!(account.is_some(), "account of {id:?}");
                 ensure!(
                     account.is_some_and(|account| account.charged.contains(&(id, index as u8))),
                     "charge list of {id:?}"
                 );
-                ensure!(
-                    live.cost == live.charge.cost(&entry.fees, &self.env.prices),
-                    "cost of {id:?}"
-                );
+                ensure!(live.cost == live.cost_at(&entry.fees, &self.env.prices), "cost of {id:?}");
                 short += u8::from(live.short);
             }
             ensure!(entry.short == short, "short count of {id:?}");
             ensure!(
-                self.lanes.get(entry.lane.0).is_some_and(|lane| lane.txs.contains(&id)),
+                self.lanes.get(entry.lane).is_some_and(|lane| lane.txs.contains(&id)),
                 "lane of {id:?}"
             );
         }
         ensure!(usage == self.usage, "budget usage");
         ensure!(indexed == self.watches.len(), "condition index size");
 
-        for key in crate::Env::KEYS {
+        for key in Env::KEYS {
             if let Some(value) = self.watches.value(key) {
                 ensure!(Some(value) == self.env.value(key), "watched {key:?}");
             }
         }
 
         for (index, account) in self.accounts.iter() {
-            ensure!(
-                self.account_ids.get(&account.address).map(|id| id.0) == Some(index),
-                "account index"
-            );
+            ensure!(self.account_ids.get(&account.address) == Some(&index), "account index");
             ensure!(!account.charged.is_empty(), "empty account {:?}", account.address);
-            ensure!(account.charged.len() <= self.config.max_account_txs, "account cap");
+            ensure!(account.charged.len() <= self.config.max_account_txs.get(), "account cap");
             for key in [Key::Balance(account.address), Key::Nonce(account.address)] {
                 if let Some(value) = self.watches.value(key) {
                     let state = match key {
@@ -113,12 +98,12 @@ impl<T> Pool<T> {
             }
             let mut charged = account.charged.clone();
             charged.sort_unstable_by_key(|(id, _)| {
-                let entry = &self.entries[id.0];
+                let entry = &self.entries[*id];
                 (entry.terms.arrival, entry.nonce)
             });
             let mut sum = U256::ZERO;
             for (id, index) in charged {
-                let live = &self.entries[id.0].charges[index as usize];
+                let live = &self.entries[id].charges[index as usize];
                 sum = sum.saturating_add(live.cost);
                 ensure!(live.short == (sum > account.state.balance), "funding of {id:?}");
             }
@@ -126,36 +111,27 @@ impl<T> Pool<T> {
         ensure!(self.account_ids.len() == self.accounts.len(), "account index size");
 
         for (index, lane) in self.lanes.iter() {
-            ensure!(self.lane_ids.get(&lane.key).map(|id| id.0) == Some(index), "lane index");
+            ensure!(self.lane_ids.get(&lane.key) == Some(&index), "lane index");
             ensure!(!lane.txs.is_empty(), "empty lane");
             ensure!(lane.next.is_some() || lane.txs.len() == 1, "one-time lane size");
             let mut prefix: Option<Terms> = None;
             let mut ready = 0;
             let mut blocked = false;
             for (position, id) in lane.txs.iter().enumerate() {
-                let entry = &self.entries[id.0];
-                ensure!(entry.lane.0 == index, "lane back-reference of {id:?}");
+                let entry = &self.entries[*id];
+                ensure!(entry.lane == index, "lane back-reference of {id:?}");
                 if position > 0 {
-                    ensure!(
-                        self.entries[lane.txs[position - 1].0].nonce < entry.nonce,
-                        "lane order"
-                    );
+                    ensure!(self.entries[lane.txs[position - 1]].nonce < entry.nonce, "lane order");
                 }
-                let own = crate::Entry::<T>::own_terms(&entry.fees, entry.seq);
-                let terms = prefix.map_or(own, |prefix| Terms {
-                    tip: prefix.tip.min(own.tip),
-                    cap: prefix.cap.min(own.cap),
-                    arrival: prefix.arrival.max(own.arrival),
-                });
+                let own = Terms::own(&entry.fees, entry.seq);
+                let terms = prefix.map_or(own, |prefix| prefix.then(own));
                 ensure!(entry.terms == terms, "terms of {id:?}");
                 prefix = Some(terms);
-                let in_order = lane.next.is_none_or(|next| entry.nonce == next + position as u64);
-                blocked |= !in_order || !entry.waits().is_empty();
+                blocked |= !lane.in_order(position, entry.nonce) || !entry.waits().is_empty();
                 let status = if blocked { Status::Parked } else { Status::Ready };
                 ready += usize::from(!blocked);
-                ensure!(entry.status == Some(status), "status of {id:?}");
                 let place = self.order.place(entry.budget, status, terms, entry.nonce, *id);
-                ensure!(entry.place == Some(place), "place of {id:?}");
+                ensure!(entry.place == place, "place of {id:?}");
             }
             ensure!(usize::from(lane.ready) == ready, "ready prefix");
         }

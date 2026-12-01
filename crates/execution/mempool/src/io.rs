@@ -2,40 +2,9 @@
 
 use std::sync::Arc;
 
-use alloy_primitives::{B256, TxHash};
+use alloy_primitives::TxHash;
 
-use crate::{Block, Checked, Env, Key};
-
-/// One step of the pool. The pool is a function of the sequence of inputs it applied.
-#[derive(Debug)]
-pub enum Input<T> {
-    /// Admit a checked transaction.
-    Admit(Box<Checked<T>>),
-    /// Apply a block whose parent is the head, then the environment of the block after it.
-    Extend {
-        /// The block.
-        block: Arc<Block>,
-        /// Environment of the next block.
-        env: Env,
-    },
-    /// Undo the head block, then set the environment of the block after its parent.
-    Rewind {
-        /// The head block.
-        block: Arc<Block>,
-        /// Environment of the next block.
-        env: Env,
-    },
-    /// Replace the environment of the next block, for example with a build's real attributes.
-    Env(Env),
-    /// The builder failed to include a Ready transaction on `parent`, and its own block does
-    /// not explain why.
-    Report {
-        /// The parent the build was on.
-        parent: B256,
-        /// The transaction.
-        hash: TxHash,
-    },
-}
+use crate::Key;
 
 /// The answer to an admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +43,9 @@ pub enum Final {
 
 /// Why a transaction left the pool. There is no variant for a builder failure: a report parks
 /// a transaction, it never removes one.
+///
+/// When one input gives a transaction several reasons, the first in declaration order is
+/// reported: a transaction a block both expired and made flap is reported as expired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Removal {
     /// A block included it.
@@ -144,10 +116,23 @@ impl Waits {
         self.0 & wait as u8 != 0
     }
 
-    /// Adds `wait` if `set`.
-    #[must_use]
-    pub const fn with(self, wait: Wait, set: bool) -> Self {
-        if set { Self(self.0 | wait as u8) } else { self }
+    /// Adds `wait`.
+    pub const fn insert(&mut self, wait: Wait) {
+        self.0 |= wait as u8;
+    }
+}
+
+impl From<Wait> for Waits {
+    fn from(wait: Wait) -> Self {
+        Self(wait as u8)
+    }
+}
+
+impl core::ops::BitOr<Wait> for Waits {
+    type Output = Self;
+
+    fn bitor(self, wait: Wait) -> Self {
+        Self(self.0 | wait as u8)
     }
 }
 
@@ -163,9 +148,8 @@ pub enum Alert {
 /// Everything an input changed, for the read table, listeners, the forwarder and metrics.
 #[derive(Debug)]
 pub struct Effects<T> {
-    /// The answer, for an admission.
-    pub admission: Option<Admission>,
-    /// Transactions whose status changed, and new transactions with their first status.
+    /// Transactions whose status changed. A new transaction is listed only if it is Ready: the
+    /// [`Admission::Held`] answer already says it is in the pool, Parked until listed.
     pub moved: Vec<(TxHash, Status)>,
     /// Transactions that left.
     pub removed: Vec<Removed<T>>,
@@ -175,6 +159,15 @@ pub struct Effects<T> {
 
 impl<T> Default for Effects<T> {
     fn default() -> Self {
-        Self { admission: None, moved: Vec::new(), removed: Vec::new(), alerts: Vec::new() }
+        Self { moved: Vec::new(), removed: Vec::new(), alerts: Vec::new() }
+    }
+}
+
+impl<T> Effects<T> {
+    /// Raises `alert` once per input.
+    pub(crate) fn alert(&mut self, alert: Alert) {
+        if !self.alerts.contains(&alert) {
+            self.alerts.push(alert);
+        }
     }
 }

@@ -5,11 +5,11 @@
 //! validity transactions that watch 64 storage slots, about the shape of a busy pool. Pools are
 //! built in setup, so only the measured operation is timed.
 
-use std::{hint::black_box, sync::Arc};
+use std::hint::black_box;
 
 use alloy_primitives::{Address, U256};
 use base_mempool::{
-    AccountState, BudgetLimits, Cond, Config, Field, Input, Op, Pool, StorageSlot, Subject,
+    AccountState, BudgetLimits, Checked, Cond, Config, Field, Op, Pool, StorageSlot, Subject,
     test_utils::{Edits, TestTx, World},
 };
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
@@ -72,7 +72,7 @@ fn world() -> (World, Vec<TestTx>) {
     (world, txs)
 }
 
-fn newcomers(world: &World) -> Vec<Input<()>> {
+fn newcomers(world: &World) -> Vec<Checked<()>> {
     let first = ACCOUNTS * NONCES + VALIDITY;
     (0..NEWCOMERS)
         .map(|i| {
@@ -80,7 +80,7 @@ fn newcomers(world: &World) -> Vec<Input<()>> {
             // Outbids most of the pool, so a full pool evicts for every newcomer.
             tx.max_fee = 200;
             tx.tip = 50;
-            world.admit(&tx)
+            world.check(&tx)
         })
         .collect()
 }
@@ -88,7 +88,7 @@ fn newcomers(world: &World) -> Vec<Input<()>> {
 fn filled(config: Config, world: &World, txs: &[TestTx]) -> Pool<()> {
     let mut pool = Pool::new(config, world.head, world.env);
     for tx in txs {
-        pool.apply(world.admit(tx));
+        pool.admit(world.check(tx));
     }
     pool
 }
@@ -106,9 +106,9 @@ fn bench_admit(c: &mut Criterion) {
         group.bench_function(name, |b| {
             b.iter_batched(
                 || (filled(config, &world, &txs), newcomers(&world)),
-                |(mut pool, inputs)| {
-                    for input in inputs {
-                        black_box(pool.apply(input));
+                |(mut pool, newcomers)| {
+                    for checked in newcomers {
+                        black_box(pool.admit(checked));
                     }
                     pool
                 },
@@ -134,7 +134,8 @@ fn bench_extend(c: &mut Criterion) {
         edits.txs.push(txs[(account * NONCES) as usize].hash());
     }
     edits.storage = (0..SLOTS).map(|i| (slot(i), U256::from(spread(i + 7, 4)))).collect();
-    let Input::Extend { block, env } = world.extend(edits) else { unreachable!() };
+    let block = world.extend(edits);
+    let env = world.env;
 
     let mut group = c.benchmark_group("extend");
     group.sample_size(20);
@@ -143,7 +144,7 @@ fn bench_extend(c: &mut Criterion) {
         b.iter_batched(
             || filled(Config::default(), &pool_world, &txs),
             |mut pool| {
-                black_box(pool.apply(Input::Extend { block: Arc::clone(&block), env }));
+                black_box(pool.extend(&block, env));
                 pool
             },
             BatchSize::PerIteration,

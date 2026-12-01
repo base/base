@@ -7,8 +7,8 @@ use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, TxHash, U256, map::HashMap};
 
 use crate::{
-    AccountState, Block, Change, Changes, Charge, Checked, Cond, Env, Facts, Fees, Input, Key,
-    LaneId, Prices, Reads, Slot, StorageSlot,
+    AccountState, Accounts, Block, Change, Changes, Charge, Checked, Cond, Env, Facts, Fees, Key,
+    LaneId, LaneKey, Prices, Reads, Slot, StorageSlot, Window,
 };
 
 /// The hash of test transaction `id`.
@@ -27,8 +27,10 @@ pub struct TestTx {
     pub key: U256,
     /// Nonce, unless `once` is set.
     pub nonce: u64,
-    /// One-time id and deadline, instead of a nonce.
-    pub once: Option<(B256, u64)>,
+    /// One-time id, instead of a nonce. Needs a window that ends.
+    pub once: Option<B256>,
+    /// Protocol time window.
+    pub window: Window,
     /// Fee cap.
     pub max_fee: u128,
     /// Tip cap.
@@ -37,8 +39,10 @@ pub struct TestTx {
     pub gas: u64,
     /// Value sent.
     pub value: U256,
-    /// Sponsor paying the fees, if not the sender.
-    pub payer: Option<Address>,
+    /// Sponsor paying the fees instead of the sender.
+    pub sponsor: Option<Address>,
+    /// Other named accounts, which pay nothing.
+    pub named: Vec<Address>,
     /// Coinbase tip, paid by the sender.
     pub coinbase_tip: U256,
     /// Encoded size.
@@ -58,11 +62,13 @@ impl TestTx {
             key: U256::ZERO,
             nonce,
             once: None,
+            window: Window::ANY,
             max_fee: 100,
             tip: 10,
             gas: 21_000,
             value: U256::ZERO,
-            payer: None,
+            sponsor: None,
+            named: Vec::new(),
             coinbase_tip: U256::ZERO,
             size: 100,
             l1_units: 0,
@@ -78,11 +84,16 @@ impl TestTx {
     /// Its slot.
     pub const fn slot(&self) -> Slot {
         match self.once {
-            Some((id, deadline_ms)) => Slot::Once { id, deadline_ms },
-            None => Slot::Nonce {
-                lane: LaneId { sender: self.sender, key: self.key },
-                nonce: self.nonce,
-            },
+            Some(id) => Slot::Once { id },
+            None => Slot::Nonce { key: self.key, nonce: self.nonce },
+        }
+    }
+
+    /// Its lane.
+    pub const fn lane_key(&self) -> LaneKey {
+        match self.once {
+            Some(id) => LaneKey::Once(id),
+            None => LaneKey::Nonce(LaneId { sender: self.sender, key: self.key }),
         }
     }
 
@@ -97,30 +108,13 @@ impl TestTx {
         }
     }
 
-    /// Its charges.
-    pub fn charges(&self) -> Vec<Charge> {
-        let tip = !self.coinbase_tip.is_zero();
-        match self.payer {
-            Some(payer) if payer != self.sender => vec![
-                Charge {
-                    account: self.sender,
-                    value: self.value,
-                    pays_fees: false,
-                    pays_coinbase_tip: tip,
-                },
-                Charge {
-                    account: payer,
-                    value: U256::ZERO,
-                    pays_fees: true,
-                    pays_coinbase_tip: false,
-                },
-            ],
-            _ => vec![Charge {
-                account: self.sender,
-                value: self.value,
-                pays_fees: true,
-                pays_coinbase_tip: tip,
-            }],
+    /// The accounts it names.
+    pub fn accounts(&self) -> Accounts {
+        let zero = |account| Charge { account, value: U256::ZERO };
+        Accounts {
+            sender: Charge { account: self.sender, value: self.value },
+            sponsor: self.sponsor.map(zero),
+            others: self.named.iter().copied().map(zero).collect(),
         }
     }
 
@@ -130,10 +124,10 @@ impl TestTx {
             self.hash(),
             self.size,
             self.slot(),
-            self.sender,
             self.fees(),
-            self.charges(),
-            self.conds.clone(),
+            self.accounts(),
+            self.window,
+            &self.conds,
         )
         .expect("valid test facts")
     }
@@ -229,8 +223,8 @@ impl World {
         let mut accounts: Vec<Address> =
             facts.charges().iter().map(|charge| charge.account).collect();
         let mut storage = Vec::new();
-        for subject in facts.subjects() {
-            match subject.key() {
+        for key in facts.keys() {
+            match key {
                 Key::Balance(address) | Key::Nonce(address) => accounts.push(address),
                 Key::Storage(slot) => storage.push((slot, self.value(Key::Storage(slot)))),
                 _ => {}
@@ -238,28 +232,25 @@ impl World {
         }
         accounts.sort();
         accounts.dedup();
+        storage.sort();
+        storage.dedup();
         let reads = Reads {
             accounts: accounts
                 .into_iter()
                 .map(|address| (address, self.account(address)))
                 .collect(),
             storage,
-            lane_nonce: match facts.slot() {
-                Slot::Nonce { lane, .. } => Some(self.lane_nonce(lane)),
-                Slot::Once { .. } => None,
+            lane_nonce: match tx.lane_key() {
+                LaneKey::Nonce(lane) => Some(self.lane_nonce(lane)),
+                LaneKey::Once(_) => None,
             },
         };
         Checked::new(Arc::new(()), at, facts, reads).expect("consistent test reads")
     }
 
-    /// The admission input for `tx`, checked at the head.
-    pub fn admit(&self, tx: &TestTx) -> Input<()> {
-        Input::Admit(Box::new(self.check(tx)))
-    }
-
-    /// Builds the next block from `edits`, applies it to the world and returns the input that
-    /// applies it to a pool.
-    pub fn extend(&mut self, edits: Edits) -> Input<()> {
+    /// Builds the next block from `edits`, applies it to the world and returns it. The
+    /// environment of the block after it is then [`Self::env`].
+    pub fn extend(&mut self, edits: Edits) -> Arc<Block> {
         let mut changes = Changes::default();
         for (address, after) in edits.accounts {
             match changes.accounts.iter_mut().find(|(changed, _)| *changed == address) {
@@ -308,11 +299,12 @@ impl World {
             timestamp_ms: previous.timestamp_ms + 2_000,
             ..previous
         });
-        Input::Extend { block, env: self.env }
+        block
     }
 
-    /// Undoes the head block and returns the input that undoes it in a pool, if any.
-    pub fn rewind(&mut self) -> Option<Input<()>> {
+    /// Undoes the head block and returns it, if any. The environment of the block after its
+    /// parent is then [`Self::env`].
+    pub fn rewind(&mut self) -> Option<Arc<Block>> {
         let (block, env) = self.blocks.pop()?;
         for (address, change) in &block.changes.accounts {
             self.accounts.insert(*address, change.before);
@@ -325,7 +317,7 @@ impl World {
         }
         self.head = block.parent_id();
         self.env = env;
-        Some(Input::Rewind { block, env })
+        Some(block)
     }
 }
 
