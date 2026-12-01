@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use alloy_primitives::TxHash;
+use alloy_primitives::{Address, TxHash};
 
 use crate::Key;
 
@@ -143,6 +143,8 @@ pub enum Alert {
     Unexplained(TxHash),
     /// A value the pool tracks differed from what a block or a check said it was.
     Diverged(Key),
+    /// The code hash the pool tracks for an account differed from what a block said it was.
+    CodeDiverged(Address),
 }
 
 /// Everything an input changed, for the read table, listeners, the forwarder and metrics.

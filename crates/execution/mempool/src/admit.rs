@@ -2,7 +2,10 @@
 
 use core::cmp::Reverse;
 
-use alloy_primitives::{U256, map::HashSet};
+use alloy_primitives::{
+    U256,
+    map::{HashMap, HashSet},
+};
 
 use crate::{
     Admission, Budget, Checked, CondKind, Effects, EntryId, Facts, Field, Final, Key, LaneIdx,
@@ -22,6 +25,10 @@ pub struct Newcomer {
     pub below_base_fee: bool,
     /// Number of conditions that do not hold.
     pub unmet: u16,
+    /// Flips counted so far.
+    pub flips: u16,
+    /// End of its lifetime, for a validity transaction.
+    pub lifetime_ms: Option<u64>,
 }
 
 impl Newcomer {
@@ -64,17 +71,24 @@ impl Newcomer {
 }
 
 /// What admission decided to remove to make room for a newcomer.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Room {
     /// The transaction holding the newcomer's slot.
     pub replaced: Option<EntryId>,
-    /// Transactions to evict.
+    /// Transactions to evict, in the order they were picked.
     pub victims: Vec<EntryId>,
+    /// The replaced transaction and every victim.
+    pub freed: HashSet<EntryId>,
 }
 
 impl Room {
+    /// Room that frees only `replaced`.
+    pub fn new(replaced: Option<EntryId>) -> Self {
+        Self { replaced, victims: Vec::new(), freed: replaced.into_iter().collect() }
+    }
+
     fn frees(&self, id: EntryId) -> bool {
-        self.replaced == Some(id) || self.victims.contains(&id)
+        self.freed.contains(&id)
     }
 }
 
@@ -105,11 +119,24 @@ impl<T> Pool<T> {
             return Admission::Final(Final::SlotConsumed);
         }
 
-        let lifetime_ms = (facts.budget() == Budget::Validity)
-            .then(|| self.env.timestamp_ms.saturating_add(self.config.max_validity_lifetime_ms));
-        let mut newcomer = Newcomer::default();
+        let mut room = Room::new(lane.and_then(|lane| {
+            self.lanes[lane].txs.iter().copied().find(|id| self.entries[*id].nonce == nonce)
+        }));
+
+        // A replacement inherits the flips and the lifetime of the transaction it replaces, so
+        // re-bidding resets neither.
+        let replaced = room.replaced.map(|id| &self.entries[id]);
+        let mut newcomer = Newcomer {
+            flips: replaced.map_or(0, |old| old.flips),
+            lifetime_ms: (facts.budget() == Budget::Validity).then(|| {
+                replaced.and_then(|old| old.lifetime_ms).unwrap_or_else(|| {
+                    self.env.timestamp_ms.saturating_add(self.config.max_validity_lifetime_ms)
+                })
+            }),
+            ..Newcomer::default()
+        };
         let users = facts.preds().iter().map(|pred| (*pred, CondKind::User));
-        for (pred, kind) in Newcomer::builtins(&facts, lifetime_ms).chain(users) {
+        for (pred, kind) in Newcomer::builtins(&facts, newcomer.lifetime_ms).chain(users) {
             let value = self.value(pred.key, &reads, fx);
             if pred.expired(value) {
                 return Admission::Final(Final::Expired);
@@ -123,12 +150,6 @@ impl<T> Pool<T> {
             newcomer.values.push(value);
         }
 
-        let mut room = Room {
-            replaced: lane.and_then(|lane| {
-                self.lanes[lane].txs.iter().copied().find(|id| self.entries[*id].nonce == nonce)
-            }),
-            victims: Vec::new(),
-        };
         if let Some(old) = room.replaced {
             let old = &self.entries[old];
             if !self.config.allows_replacement(old.budget, &old.fees, facts.budget(), facts.fees())
@@ -137,7 +158,7 @@ impl<T> Pool<T> {
             }
         }
 
-        if !self.has_field_room(&facts) {
+        if !self.has_field_room(&facts, room.replaced) {
             return Admission::NotNow(NotNow::SlotFieldsFull);
         }
 
@@ -163,7 +184,7 @@ impl<T> Pool<T> {
                 })
                 .min();
             match victim {
-                Some((_, id)) => room.victims.push(id),
+                Some((_, id)) => self.evict(id, &mut room),
                 None => return Admission::NotNow(NotNow::AccountFull),
             }
         }
@@ -172,30 +193,45 @@ impl<T> Pool<T> {
             return Admission::NotNow(NotNow::PoolFull);
         }
 
-        let flips = room.replaced.map_or(0, |old| self.entries[old].flips);
         if let Some(old) = room.replaced {
             self.unlink(old, Removal::Replaced, fx);
         }
         for victim in room.victims {
             self.unlink(victim, Removal::Evicted, fx);
         }
-        self.link(tx, facts, &reads, newcomer, flips);
+        self.link(tx, facts, &reads, newcomer);
         Admission::Held
     }
 
-    /// Whether every storage slot the facts watch has room for the fields they read.
-    fn has_field_room(&self, facts: &Facts) -> bool {
-        let mut new_fields = HashSet::<(Key, Field)>::default();
-        for pred in facts.preds() {
-            if matches!(pred.key, Key::Storage(_))
-                && !self.watches.fields(pred.key).any(|(field, _)| field == pred.field)
-            {
-                new_fields.insert((pred.key, pred.field));
-            }
+    /// Whether every storage slot the facts watch has room for the fields they read, once the
+    /// transaction they replace, if any, has left.
+    fn has_field_room(&self, facts: &Facts, replaced: Option<EntryId>) -> bool {
+        let mut leaving = HashMap::<(Key, Field), usize>::default();
+        for live in replaced.iter().flat_map(|id| &self.entries[*id].conds) {
+            *leaving.entry((live.pred.key, live.pred.field)).or_default() += 1;
         }
-        new_fields.iter().all(|(key, _)| {
-            let added = new_fields.iter().filter(|(other, _)| other == key).count();
-            self.watches.fields(*key).count() + added <= self.config.max_fields_per_slot
+        let mut keys: Vec<Key> =
+            facts.keys().filter(|key| matches!(key, Key::Storage(_))).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys.into_iter().all(|key| {
+            let mut fields: Vec<Field> = facts
+                .preds()
+                .iter()
+                .filter(|pred| pred.key == key)
+                .map(|pred| pred.field)
+                .collect();
+            fields.extend(
+                self.watches
+                    .fields(key)
+                    .filter(|(field, readers)| {
+                        *readers > leaving.get(&(key, *field)).copied().unwrap_or_default()
+                    })
+                    .map(|(field, _)| field),
+            );
+            fields.sort_unstable();
+            fields.dedup();
+            fields.len() <= self.config.max_fields_per_slot
         })
     }
 
@@ -255,8 +291,8 @@ impl<T> Pool<T> {
     }
 
     /// Picks victims until the newcomer's budget has room, from the bottom of that budget's
-    /// order: Parked first, then Ready, each strictly below the newcomer. Only lane tails are
-    /// taken, so an eviction never opens a gap; the newcomer's own lane is never touched.
+    /// order: Parked first, then Ready, each strictly below the newcomer. The newcomer's own
+    /// lane is never touched.
     fn make_room(
         &self,
         facts: &Facts,
@@ -269,15 +305,16 @@ impl<T> Pool<T> {
         let mut usage = self.usage[budget.index()];
         usage.count += 1;
         usage.bytes += facts.size() as usize;
-        for id in room.replaced.iter().chain(&room.victims) {
+        let free = |usage: &mut Usage, id: &EntryId| {
             let entry = &self.entries[*id];
             if entry.budget == budget {
                 usage.count -= 1;
                 usage.bytes -= entry.size as usize;
             }
-        }
+        };
         let fits =
             |usage: &Usage| usage.count <= limits.max_count && usage.bytes <= limits.max_bytes;
+        room.freed.iter().for_each(|id| free(&mut usage, id));
         if fits(&usage) {
             return true;
         }
@@ -291,12 +328,12 @@ impl<T> Pool<T> {
             if self.order.standing(&entry.place) >= standing {
                 return false;
             }
-            if room.frees(id) || Some(entry.lane) == lane || !self.is_tail(id, room) {
+            if room.frees(id) || Some(entry.lane) == lane {
                 continue;
             }
-            room.victims.push(id);
-            usage.count -= 1;
-            usage.bytes -= entry.size as usize;
+            let picked = room.victims.len();
+            self.evict(id, room);
+            room.victims[picked..].iter().for_each(|id| free(&mut usage, id));
             if fits(&usage) {
                 return true;
             }
@@ -304,9 +341,16 @@ impl<T> Pool<T> {
         false
     }
 
-    /// Whether every transaction after `id` in its lane is already being removed.
-    fn is_tail(&self, id: EntryId, room: &Room) -> bool {
+    /// Adds `id` to the victims with every later transaction of its lane, so an eviction never
+    /// opens a gap. Each of them stands below `id`: lane terms are prefix minimums and the
+    /// Ready set is a prefix.
+    fn evict(&self, id: EntryId, room: &mut Room) {
         let lane = &self.lanes[self.entries[id].lane];
-        lane.txs.iter().rev().take_while(|other| **other != id).all(|other| room.frees(*other))
+        let start = lane.txs.iter().position(|other| *other == id).expect("entry in its lane");
+        for other in lane.txs.range(start..) {
+            if room.freed.insert(*other) {
+                room.victims.push(*other);
+            }
+        }
     }
 }

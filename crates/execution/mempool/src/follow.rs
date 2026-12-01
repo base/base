@@ -5,7 +5,7 @@ use alloy_primitives::{B256, TxHash, U256, map::HashSet};
 
 use crate::{
     AccountIdx, Alert, Block, CondKind, CondRef, Direction, Effects, EntryId, Env, Key, LaneId,
-    LaneIdx, LaneKey, LiveCond, Pool, Removal,
+    LaneIdx, LaneKey, Pool, Removal, Status,
 };
 
 impl<T> Pool<T> {
@@ -38,18 +38,23 @@ impl<T> Pool<T> {
     /// Replaces the environment of the next block, for example with a build's real attributes.
     pub fn set_env(&mut self, env: Env) -> Effects<T> {
         let mut fx = Effects::default();
+        if !self.unexplained.is_empty() {
+            let changed = self.env.changed_keys(&env).collect();
+            self.release_unexplained(&env, &changed, &HashSet::default());
+        }
         self.apply_env(env, &mut fx);
         self.settle(&mut fx);
         fx
     }
 
     /// Parks a transaction the builder failed to include on `parent` without a reason its own
-    /// block explains.
+    /// block explains. A report about a transaction that is no longer Ready is late: the pool
+    /// already parked it for a reason it knows, so the report is ignored.
     pub fn report(&mut self, parent: B256, hash: TxHash) -> Effects<T> {
         let mut fx = Effects::default();
         if parent == self.head.hash
             && let Some(&id) = self.by_hash.get(&hash)
-            && !self.entries[id].unexplained
+            && self.entries[id].status() == Status::Ready
         {
             let entry = &mut self.entries[id];
             entry.unexplained = true;
@@ -78,8 +83,14 @@ impl<T> Pool<T> {
             }
             if let Some(&id) = self.account_ids.get(address) {
                 let account = &mut self.accounts[id];
-                if account.state != expected {
+                if account.state.balance != expected.balance {
                     fx.alert(Alert::Diverged(Key::Balance(*address)));
+                }
+                if account.state.nonce != expected.nonce {
+                    fx.alert(Alert::Diverged(Key::Nonce(*address)));
+                }
+                if account.state.code_hash != expected.code_hash {
+                    fx.alert(Alert::CodeDiverged(*address));
                 }
                 let balance_changed = account.state.balance != value.balance;
                 if account.state.code_hash != value.code_hash {
@@ -151,14 +162,8 @@ impl<T> Pool<T> {
         }
 
         if track_unexplained {
-            self.release_unexplained(|pool, id| {
-                let entry = &pool.entries[id];
-                moved_lanes.contains(&entry.lane)
-                    || entry.charges.iter().any(|live| {
-                        changed_keys.contains(&Key::Balance(pool.accounts[live.account].address))
-                    })
-                    || entry.conds.iter().any(|live| changed_keys.contains(&live.pred.key))
-            });
+            changed_keys.extend(self.env.changed_keys(&env));
+            self.release_unexplained(&env, &changed_keys, &moved_lanes);
         }
         self.bury(doomed, &mut fx);
         self.apply_env(env, &mut fx);
@@ -166,10 +171,31 @@ impl<T> Pool<T> {
         fx
     }
 
-    /// Clears [`crate::Wait::Unexplained`] on the transactions `released` selects.
-    fn release_unexplained(&mut self, released: impl Fn(&Self, EntryId) -> bool) {
-        let released: Vec<EntryId> =
-            self.unexplained.iter().copied().filter(|id| released(self, *id)).collect();
+    /// Clears [`crate::Wait::Unexplained`] on the transactions that depend on a value about to
+    /// change: their lane's next nonce, the balance of an account they charge, a key one of
+    /// their conditions reads (the base fee and gas limit for every transaction), or the
+    /// rollup fee prices of `env`.
+    fn release_unexplained(
+        &mut self,
+        env: &Env,
+        changed: &HashSet<Key>,
+        moved_lanes: &HashSet<LaneIdx>,
+    ) {
+        let prices_changed = self.env.prices != env.prices;
+        let released: Vec<EntryId> = self
+            .unexplained
+            .iter()
+            .copied()
+            .filter(|id| {
+                let entry = &self.entries[*id];
+                prices_changed
+                    || moved_lanes.contains(&entry.lane)
+                    || entry.charges.iter().any(|live| {
+                        changed.contains(&Key::Balance(self.accounts[live.account].address))
+                    })
+                    || entry.conds.iter().any(|live| changed.contains(&live.pred.key))
+            })
+            .collect();
         for id in released {
             self.unexplained.remove(&id);
             self.entries[id].unexplained = false;
@@ -208,13 +234,6 @@ impl<T> Pool<T> {
             let id = run[0].entry;
             let max_flips = self.config.max_flips.get();
             let entry = &mut self.entries[id];
-            let user_holds = |conds: &[LiveCond]| {
-                conds
-                    .iter()
-                    .filter(|live| live.kind == CondKind::User && live.pred.key == key)
-                    .all(|live| live.holds)
-            };
-            let before = user_holds(&entry.conds);
             for cond in run {
                 let live = &mut entry.conds[cond.index as usize];
                 live.holds = !live.holds;
@@ -224,7 +243,8 @@ impl<T> Pool<T> {
                     CondKind::Builtin | CondKind::User => entry.unmet += 1,
                 }
             }
-            if user_holds(&entry.conds) != before {
+            // One flip per key change, however many of its conditions on the key flipped.
+            if run.iter().any(|cond| entry.conds[cond.index as usize].kind == CondKind::User) {
                 entry.flips = entry.flips.saturating_add(1);
             }
             let expired =

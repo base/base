@@ -106,8 +106,8 @@ struct ModelTx {
     unexplained: bool,
     /// Deadline the pool adds to a validity transaction at admission.
     lifetime: Option<u64>,
-    /// Last verdict of the transaction's user conditions, per key.
-    verdicts: BTreeMap<Key, bool>,
+    /// Whether each user condition held when last evaluated.
+    truths: Vec<bool>,
 }
 
 impl ModelTx {
@@ -261,16 +261,8 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
     Derived { status, waits, standing }
 }
 
-fn verdicts(tx: &TestTx, world: &World, keys: impl Fn(Key) -> bool) -> BTreeMap<Key, bool> {
-    let mut verdicts = BTreeMap::new();
-    for cond in tx.conds.iter().filter(|cond| !always(cond)) {
-        let key = cond.subject.key();
-        if keys(key) {
-            let verdict = verdicts.entry(key).or_insert(true);
-            *verdict &= Check::User(*cond).holds(world);
-        }
-    }
-    verdicts
+fn truths(tx: &TestTx, world: &World) -> Vec<bool> {
+    tx.conds.iter().map(|cond| Check::User(*cond).holds(world)).collect()
 }
 
 fn allows_replacement(config: &Config, old: &TestTx, new: &TestTx) -> bool {
@@ -314,12 +306,16 @@ impl Model {
             return refuse(Admission::Final(Final::SlotConsumed));
         }
         let validity = is_validity(tx);
-        let lifetime =
-            validity.then(|| world.env.timestamp_ms + self.config.max_validity_lifetime_ms);
+        let replaced = self.txs.iter().position(|other| same_slot(&other.tx, tx));
+        // The lifetime runs from the first admission into the slot, across replacements.
+        let lifetime = validity.then(|| {
+            replaced
+                .and_then(|old| self.txs[old].lifetime)
+                .unwrap_or_else(|| world.env.timestamp_ms + self.config.max_validity_lifetime_ms)
+        });
         if checks(tx, lifetime).iter().any(|check| check.expired(world)) {
             return refuse(Admission::Final(Final::Expired));
         }
-        let replaced = self.txs.iter().position(|other| same_slot(&other.tx, tx));
         if let Some(old) = replaced
             && !allows_replacement(&self.config, &self.txs[old].tx, tx)
         {
@@ -327,7 +323,8 @@ impl Model {
         }
 
         let mut wanted: BTreeMap<StorageSlot, Vec<Field>> = BTreeMap::new();
-        for cond in self.txs.iter().flat_map(|other| &other.tx.conds).chain(&tx.conds) {
+        let staying = self.txs.iter().enumerate().filter(|(i, _)| Some(*i) != replaced);
+        for cond in staying.flat_map(|(_, other)| &other.tx.conds).chain(&tx.conds) {
             // A condition that always holds is never watched, so its field takes no room.
             if let Subject::Storage(slot, field) = cond.subject
                 && !always(cond)
@@ -349,7 +346,7 @@ impl Model {
             flips: replaced.map_or(0, |old| self.txs[old].flips),
             unexplained: false,
             lifetime,
-            verdicts: verdicts(tx, world, |_| true),
+            truths: truths(tx, world),
         };
         let current = derive(&self.txs, world);
         let mut hypothetical: Vec<ModelTx> = self
@@ -379,7 +376,7 @@ impl Model {
                 .filter(|i| current.status[*i] == Status::Parked)
                 .min_by_key(|i| current.standing[*i]);
             match victim {
-                Some(victim) => victims.push(victim),
+                Some(victim) => self.evict(victim, &mut victims),
                 None => return refuse(Admission::NotNow(NotNow::AccountFull)),
             }
         }
@@ -402,15 +399,10 @@ impl Model {
                 if current.standing[i] >= standing {
                     break;
                 }
-                let tail = self.txs.iter().enumerate().all(|(j, other)| {
-                    other.lane() != self.txs[i].lane()
-                        || other.nonce() <= self.txs[i].nonce()
-                        || frees(&victims, j)
-                });
-                if frees(&victims, i) || self.txs[i].lane() == newcomer.lane() || !tail {
+                if frees(&victims, i) || self.txs[i].lane() == newcomer.lane() {
                     continue;
                 }
-                victims.push(i);
+                self.evict(i, &mut victims);
                 if fits(&victims) {
                     made_room = true;
                     break;
@@ -434,13 +426,37 @@ impl Model {
         (Admission::Held, removed)
     }
 
-    /// Counts the flips of the keys `keys` selects.
+    /// Adds transaction `i` and every transaction after it in its lane, in any budget.
+    fn evict(&self, i: usize, victims: &mut Vec<usize>) {
+        for (j, other) in self.txs.iter().enumerate() {
+            if other.lane() == self.txs[i].lane()
+                && other.nonce() >= self.txs[i].nonce()
+                && !victims.contains(&j)
+            {
+                victims.push(j);
+            }
+        }
+    }
+
+    /// Counts the flips of the keys `keys` selects: one per key on which at least one user
+    /// condition changed truth, whatever the conjunction does.
     fn count_flips(&mut self, world: &World, keys: impl Fn(Key) -> bool + Copy) {
         for tx in &mut self.txs {
-            for (key, verdict) in verdicts(&tx.tx, world, keys) {
-                let previous = tx.verdicts.insert(key, verdict);
-                if previous != Some(verdict) {
-                    tx.flips += 1;
+            let now = truths(&tx.tx, world);
+            let mut flipped: Vec<Key> = tx
+                .tx
+                .conds
+                .iter()
+                .zip(tx.truths.iter().zip(&now))
+                .filter(|(cond, (before, after))| keys(cond.subject.key()) && before != after)
+                .map(|(cond, _)| cond.subject.key())
+                .collect();
+            flipped.sort();
+            flipped.dedup();
+            tx.flips += flipped.len() as u16;
+            for (i, cond) in tx.tx.conds.iter().enumerate() {
+                if keys(cond.subject.key()) {
+                    tx.truths[i] = now[i];
                 }
             }
         }
@@ -460,7 +476,27 @@ impl Model {
         });
     }
 
-    fn env_stage(&mut self, world: &World, removed: &mut Removed) {
+    fn env_stage(&mut self, world: &World, old: &Env, removed: &mut Removed) {
+        let new = &world.env;
+        let every = old.prices != new.prices
+            || old.base_fee != new.base_fee
+            || old.tx_gas_limit != new.tx_gas_limit;
+        for tx in &mut self.txs {
+            let reads = |subject: Subject| {
+                tx.tx.conds.iter().any(|cond| cond.subject == subject && !always(cond))
+            };
+            let timed = tx.checks().iter().any(|check| match check {
+                Check::After(time) => *time > 0,
+                Check::Until(_) => true,
+                _ => false,
+            }) || reads(Subject::Timestamp);
+            if every
+                || old.timestamp_ms != new.timestamp_ms && timed
+                || old.number != new.number && reads(Subject::Number)
+            {
+                tx.unexplained = false;
+            }
+        }
         self.count_flips(world, |key| matches!(key, Key::Timestamp | Key::Number));
         let max_flips = self.config.max_flips.get();
         self.remove_where(removed, |tx| {
@@ -472,7 +508,7 @@ impl Model {
         });
     }
 
-    fn step(&mut self, world: &World, block: &Block, extend: bool) -> Removed {
+    fn step(&mut self, world: &World, old: &Env, block: &Block, extend: bool) -> Removed {
         let mut removed = Vec::new();
         self.count_flips(world, |key| {
             matches!(key, Key::Balance(_) | Key::Nonce(_) | Key::Storage(_))
@@ -561,7 +597,7 @@ impl Model {
         self.remove_where(&mut removed, |tx| {
             flapping.contains(&tx.tx.hash()).then_some(Removal::Flapping)
         });
-        self.env_stage(world, &mut removed);
+        self.env_stage(world, old, &mut removed);
         removed
     }
 
@@ -569,9 +605,10 @@ impl Model {
         if parent != world.head.hash {
             return Vec::new();
         }
-        match self.txs.iter_mut().find(|tx| tx.tx.hash() == hash) {
-            Some(tx) if !tx.unexplained => {
-                tx.unexplained = true;
+        let status = derive(&self.txs, world).status;
+        match self.txs.iter().position(|tx| tx.tx.hash() == hash) {
+            Some(i) if status[i] == Status::Ready => {
+                self.txs[i].unexplained = true;
                 vec![Alert::Unexplained(hash)]
             }
             _ => Vec::new(),
@@ -973,13 +1010,15 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
             }
             Action::Block(spec) => {
                 let edits = edits(&spec, &world, &model);
+                let old = world.env;
                 let block = world.extend(edits);
-                let removed = model.step(&world, &block, true);
+                let removed = model.step(&world, &old, &block, true);
                 (pool.extend(&block, world.env), Admission::Held, removed, Vec::new())
             }
             Action::Rewind => {
+                let old = world.env;
                 let Some(block) = world.rewind() else { continue };
-                let removed = model.step(&world, &block, false);
+                let removed = model.step(&world, &old, &block, false);
                 (pool.rewind(&block, world.env), Admission::Held, removed, Vec::new())
             }
             Action::Env(spec) => {
@@ -991,6 +1030,7 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                     },
                     operator_constant: U256::from(spec.operator * 1_000),
                 };
+                let old = world.env;
                 world.env = Env {
                     base_fee: spec.base_fee,
                     timestamp_ms: world.env.timestamp_ms + spec.time_ms,
@@ -999,7 +1039,7 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                     ..world.env
                 };
                 let mut removed = Vec::new();
-                model.env_stage(&world, &mut removed);
+                model.env_stage(&world, &old, &mut removed);
                 (pool.set_env(world.env), Admission::Held, removed, Vec::new())
             }
             Action::Report { pick, stale } => {
