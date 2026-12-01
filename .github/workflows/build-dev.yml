@@ -98,34 +98,70 @@ jobs:
           git -C "$RUNNER_TEMP/source" fetch --depth=1 --no-tags "https://github.com/$GITHUB_REPOSITORY.git" "$SHA"
           git -C "$RUNNER_TEMP/source" -c advice.detachedHead=false checkout --detach "$SHA"
 
+      # Branches cut before #6612 still link SP1 into basectl, which needs protoc and Go to build.
+      # shortcut: remove this step and the sp1-gated installs once no supported branch predates
+      # #6612.
+      - name: Detect SP1 build dependencies
+        id: sp1
+        if: matrix.binary == 'basectl'
+        run: |
+          if grep -qs 'dep:sp1-sdk' "$RUNNER_TEMP/source/crates/proof/submission/Cargo.toml"; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Go for basectl
+        if: matrix.binary == 'basectl' && steps.sp1.outputs.needed == 'true'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.24.x'
+          cache: false
+
       - name: Prepare build container
+        env:
+          SP1_NEEDED: ${{ steps.sp1.outputs.needed }}
         run: |
           set -euo pipefail
+          packages=(build-essential ca-certificates clang git libclang-dev pkg-config)
+          if [[ "$SP1_NEEDED" == "true" ]]; then
+            packages+=(protobuf-compiler)
+          fi
           mkdir "$RUNNER_TEMP/build-image"
-          docker build --tag base-dev-builder --file - "$RUNNER_TEMP/build-image" <<'DOCKERFILE'
+          docker build --tag base-dev-builder --build-arg "PACKAGES=${packages[*]}" --file - "$RUNNER_TEMP/build-image" <<'DOCKERFILE'
           FROM ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+          ARG PACKAGES
           RUN apt-get update && apt-get install -y --no-install-recommends \
-              build-essential ca-certificates clang git libclang-dev pkg-config \
+              $PACKAGES \
               && rm -rf /var/lib/apt/lists/*
           DOCKERFILE
 
       - name: Build and package binary in container
         env:
           BIN: ${{ matrix.binary }}
+          SP1_NEEDED: ${{ steps.sp1.outputs.needed }}
           TAG: ${{ needs.resolve.outputs.tag }}
           TRIPLE: ${{ matrix.target.triple }}
         run: |
           set -euo pipefail
           rustup_bin=$(command -v rustup)
           archive="${BIN}-${TAG}-${TRIPLE}.tar.gz"
+          docker_args=(
+            --rm --interactive --user "$(id -u):$(id -g)"
+            --cap-drop=ALL --security-opt=no-new-privileges
+            --mount "type=bind,src=$RUNNER_TEMP/source,dst=/source,readonly"
+            --mount "type=bind,src=$rustup_bin,dst=/usr/local/bin/rustup,readonly"
+            --env HOME=/tmp --env CARGO_TARGET_DIR=/tmp/target
+            --workdir /source
+          )
+          if [[ "$SP1_NEEDED" == "true" ]]; then
+            go_root=$(readlink -f "$(go env GOROOT)")
+            docker_args+=(
+              --mount "type=bind,src=$go_root,dst=/usr/local/go,readonly"
+              --env GOROOT=/usr/local/go
+            )
+          fi
           # Do not pass the runner environment, checkout credentials, or writable
           # host mounts to Cargo. Only the archive bytes come back to the runner.
-          docker run --rm --interactive --user "$(id -u):$(id -g)" \
-            --cap-drop=ALL --security-opt=no-new-privileges \
-            --mount "type=bind,src=$RUNNER_TEMP/source,dst=/source,readonly" \
-            --mount "type=bind,src=$rustup_bin,dst=/usr/local/bin/rustup,readonly" \
-            --env HOME=/tmp --env CARGO_TARGET_DIR=/tmp/target \
-            --workdir /source base-dev-builder bash -se -- "$BIN" "$TRIPLE" > "$archive" <<'BUILD'
+          docker run "${docker_args[@]}" base-dev-builder bash -se -- "$BIN" "$TRIPLE" > "$archive" <<'BUILD'
           set -euo pipefail
           # Use rustup's proxies so Cargo honors the checked-out rust-toolchain.toml.
           # Any toolchain installation and branch-controlled overrides stay in the container.
@@ -133,6 +169,9 @@ jobs:
           ln -s /usr/local/bin/rustup "$HOME/.cargo/bin/cargo"
           ln -s /usr/local/bin/rustup "$HOME/.cargo/bin/rustc"
           export PATH="$HOME/.cargo/bin:$PATH"
+          if [[ -d /usr/local/go/bin ]]; then
+            export PATH="/usr/local/go/bin:$PATH"
+          fi
           bin=$1
           triple=$2
           case "$triple:$bin" in
