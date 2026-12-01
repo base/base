@@ -893,13 +893,14 @@ mod tests {
         let config = Config { max_flips: NonZeroU16::new(3).unwrap(), ..Config::default() };
         let (mut world, mut pool) = setup(config, &[ALICE]);
         let slot = StorageSlot { address: BOB, slot: U256::ZERO };
-        let subject = Subject::Storage(slot, Field::FULL);
-        // Conditions that never hold together: the verdict stays false while each change
-        // flips one of them.
+        let low_byte = Subject::Storage(slot, Field::new(0, 8).unwrap());
+        let word = Subject::Storage(slot, Field::FULL);
+        // Conditions that never hold together, on two fields so they do not merge: the verdict
+        // stays false while each change flips one of them.
         let mut tx = TestTx::new(0, ALICE, 0);
         tx.conds = vec![
-            Cond { subject, op: Op::Ge, value: U256::from(100) },
-            Cond { subject, op: Op::Lt, value: U256::from(100) },
+            Cond { subject: low_byte, op: Op::Ge, value: U256::from(100) },
+            Cond { subject: word, op: Op::Lt, value: U256::from(100) },
         ];
         admit(&world, &mut pool, &tx);
         for value in [150, 50] {
