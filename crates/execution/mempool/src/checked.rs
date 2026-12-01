@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use alloy_eips::BlockNumHash;
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 
 use crate::{Facts, Key, Slot, StorageSlot};
 
@@ -15,8 +15,35 @@ pub struct AccountState {
     pub balance: U256,
     /// Nonce.
     pub nonce: u64,
-    /// Code hash; zero for no code.
-    pub code_hash: B256,
+    /// Code hash.
+    pub code_hash: CodeHash,
+}
+
+/// The hash of an account's code, with one value for "no code" whatever the node reports for
+/// it: zero or the hash of empty code. Every code hash enters the pool through
+/// [`CodeHash::new`], so creating an account never looks like a code change and an account
+/// without code is never taken for a contract.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct CodeHash(B256);
+
+impl CodeHash {
+    /// No code.
+    pub const NONE: Self = Self(B256::ZERO);
+
+    /// The code hash `hash`, read from a node: zero or [`KECCAK256_EMPTY`] is no code.
+    pub fn new(hash: B256) -> Self {
+        if hash == KECCAK256_EMPTY { Self::NONE } else { Self(hash) }
+    }
+
+    /// Whether the account holds code.
+    pub fn has_code(&self) -> bool {
+        *self != Self::NONE
+    }
+
+    /// The hash, zero for no code.
+    pub const fn get(&self) -> B256 {
+        self.0
+    }
 }
 
 /// The state values a check read at its head, for every key the transaction depends on.
@@ -123,5 +150,20 @@ impl<T> Checked<T> {
     /// Splits it into its parts.
     pub fn into_parts(self) -> (Arc<T>, Facts, Reads) {
         (self.tx, self.facts, self.reads)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::keccak256;
+
+    use super::*;
+
+    #[test]
+    fn empty_code_has_one_hash() {
+        assert_eq!(CodeHash::new(KECCAK256_EMPTY), CodeHash::NONE);
+        assert_eq!(CodeHash::new(keccak256([])), CodeHash::default());
+        assert!(!CodeHash::new(B256::ZERO).has_code());
+        assert!(CodeHash::new(keccak256([0x60])).has_code());
     }
 }

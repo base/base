@@ -1,10 +1,10 @@
 //! A state held in memory, for tests of the check and of what consumes it.
 
-use alloy_primitives::{Address, B256, Bytes, U256, keccak256, map::HashMap};
+use alloy_primitives::{Address, Bytes, U256, keccak256, map::HashMap};
 use base_common_consensus::Predeploys;
 use base_common_evm::L1BlockInfo;
 use base_common_l1_fees::L1FeeParams;
-use base_mempool::{AccountState, StorageSlot};
+use base_mempool::{AccountState, CodeHash, StorageSlot};
 
 use crate::{State, StateError};
 
@@ -32,8 +32,7 @@ impl MemoryState {
 
     /// Sets the code of `address`, and its code hash.
     pub fn set_code(&mut self, address: Address, code: Bytes) {
-        self.accounts.entry(address).or_default().code_hash =
-            if code.is_empty() { B256::ZERO } else { keccak256(&code) };
+        self.accounts.entry(address).or_default().code_hash = CodeHash::new(keccak256(&code));
         self.code.insert(address, code);
     }
 

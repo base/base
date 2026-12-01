@@ -16,7 +16,7 @@ pub use facts::{
 };
 
 mod checked;
-pub use checked::{AccountState, Checked, CheckedError, Reads};
+pub use checked::{AccountState, Checked, CheckedError, CodeHash, Reads};
 
 mod chain;
 pub use chain::{Block, Change, Changes, Direction};

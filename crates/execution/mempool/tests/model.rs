@@ -11,9 +11,9 @@ use std::{cmp::Reverse, collections::BTreeMap};
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, TxHash, U256};
 use base_mempool::{
-    AccountState, Admission, Alert, Block, BudgetLimits, Cond, Config, Effects, Env, Field, Final,
-    Key, LaneId, NotNow, Op, Pool, Prices, Ratio, Removal, Status, StorageSlot, Subject, Wait,
-    Waits, Window,
+    AccountState, Admission, Alert, Block, BudgetLimits, CodeHash, Cond, Config, Effects, Env,
+    Field, Final, Key, LaneId, NotNow, Op, Pool, Prices, Ratio, Removal, Status, StorageSlot,
+    Subject, Wait, Waits, Window,
     test_utils::{Edits, TestTx, World},
 };
 use proptest::prelude::*;
@@ -984,7 +984,10 @@ fn edits(spec: &BlockSpec, world: &World, model: &Model) -> Edits {
     }
     if let Some(address) = spec.code {
         let address = ADDRESSES[address];
-        let after = AccountState { code_hash: B256::repeat_byte(9), ..state(&edits, address) };
+        let after = AccountState {
+            code_hash: CodeHash::new(B256::repeat_byte(9)),
+            ..state(&edits, address)
+        };
         edits.accounts.push((address, after));
     }
     edits.onces = spec.onces.iter().map(|index| once_id(*index)).collect();
