@@ -443,9 +443,11 @@ pub trait AggregateVerifierClient: Send + Sync {
 
     /// Simulates `resolve()` on the game with an `eth_call`, without sending a transaction.
     ///
-    /// Returns an error when `resolve()` would revert; [`ContractError::is_revert_with`] tells
-    /// which custom error it reverted with.
-    async fn simulate_resolve(&self, game_address: Address) -> Result<(), ContractError>;
+    /// Returns the status `resolve()` would return, or an error when it would revert;
+    /// [`ContractError::is_revert_with`] tells which custom error it reverted with. A simulated
+    /// [`GameStatus::InProgress`] means `resolve()` would return without resolving the game, as
+    /// it does after clearing a nullified proof.
+    async fn simulate_resolve(&self, game_address: Address) -> Result<GameStatus, ContractError>;
 
     /// Returns the address that will receive the bond.
     async fn bond_recipient(&self, game_address: Address) -> Result<Address, ContractError>;
@@ -844,11 +846,17 @@ impl AggregateVerifierClient for AggregateVerifierContractClient {
         contract_call!(contract.resolvedAt().call(), "resolvedAt failed")
     }
 
-    async fn simulate_resolve(&self, game_address: Address) -> Result<(), ContractError> {
+    async fn simulate_resolve(&self, game_address: Address) -> Result<GameStatus, ContractError> {
         let contract =
             IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
 
-        contract_call!(contract.resolve().call(), "resolve simulation failed").map(|_| ())
+        let raw: u8 = contract_call!(contract.resolve().call(), "resolve simulation failed")?;
+
+        GameStatus::try_from(raw).map_err(|unknown| {
+            ContractError::validation(format!(
+                "game {game_address} simulated resolve returned unrecognized status {unknown}"
+            ))
+        })
     }
 
     async fn bond_recipient(&self, game_address: Address) -> Result<Address, ContractError> {

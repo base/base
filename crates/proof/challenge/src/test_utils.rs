@@ -73,6 +73,8 @@ pub struct MockGameState {
     pub anchor_root: AnchorRoot,
     /// Selector of the custom error a simulated `resolve()` reverts with (`None` succeeds).
     pub resolve_revert: Option<[u8; 4]>,
+    /// Status a simulated `resolve()` returns when it does not revert.
+    pub resolve_status: GameStatus,
 }
 
 impl Default for MockGameState {
@@ -100,6 +102,7 @@ impl Default for MockGameState {
             is_finalized: true,
             anchor_root: AnchorRoot { root: B256::ZERO, l2_block_number: 0 },
             resolve_revert: None,
+            resolve_status: GameStatus::ChallengerWins,
         }
     }
 }
@@ -454,10 +457,11 @@ impl AggregateVerifierClient for MockAggregateVerifier {
         self.get(game_address, |s| s.resolved_at)
     }
 
-    async fn simulate_resolve(&self, game_address: Address) -> Result<(), ContractError> {
+    async fn simulate_resolve(&self, game_address: Address) -> Result<GameStatus, ContractError> {
         self.resolve_simulations.lock().unwrap().push(game_address);
-        let Some(selector) = self.get(game_address, |s| s.resolve_revert)? else {
-            return Ok(());
+        let (revert, status) = self.get(game_address, |s| (s.resolve_revert, s.resolve_status))?;
+        let Some(selector) = revert else {
+            return Ok(status);
         };
         let data = format!(
             r#"{{"code":3,"message":"execution reverted","data":"{}"}}"#,

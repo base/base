@@ -6,7 +6,7 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::Address;
 use base_proof_contracts::{
     AggregateVerifierClient, DelayedWETHClient, DelayedWETHContractClient,
-    DisputeGameFactoryClient, encode_claim_credit_calldata, encode_resolve_calldata,
+    DisputeGameFactoryClient, GameStatus, encode_claim_credit_calldata, encode_resolve_calldata,
     parent_game_not_resolved_selector,
 };
 use base_proof_rpc::L2Provider;
@@ -24,7 +24,8 @@ use crate::{
 pub enum FallbackSimulation {
     /// `resolve()` would succeed, so the fallback is sent.
     Accepted,
-    /// `resolve()` reverts with `ParentGameNotResolved()`, the expected rejection; nothing is sent.
+    /// `resolve()` reverts with `ParentGameNotResolved()`, the expected rejection, or returns
+    /// `IN_PROGRESS` without resolving the game; nothing is sent.
     Rejected,
     /// The simulation failed for another reason; nothing is sent.
     Failed(eyre::Report),
@@ -39,8 +40,9 @@ pub enum BondAction {
     /// its bond is never unlocked or claimed. Only an owned game's resolution is a finality
     /// sample. A speculative resolve is sent for the game directly below a stalled ancestor:
     /// `resolve()` is simulated first and the transaction is sent only when the simulation
-    /// succeeds, which it does when that ancestor is blacklisted or retired. A simulation that
-    /// reverts with `ParentGameNotResolved()` is expected and is not an error.
+    /// returns a resolved status, which it does when that ancestor is blacklisted or retired. A
+    /// simulation that reverts with `ParentGameNotResolved()` or returns `IN_PROGRESS` is expected
+    /// and is not an error.
     Resolve {
         /// The game to resolve.
         game_address: Address,
@@ -191,13 +193,15 @@ impl<C: Clock> BondManager<C> {
                 continue;
             }
             let (sent, record) = self.process_action(action, verifier_client, submitter).await;
-            if let Some(record) = record {
-                finality_metric_records.push(record);
-            }
-            if awaited.contains(&game_address)
-                && !(sent && Self::confirm_resolved(game_address, verifier_client).await)
-            {
+            // A confirmed resolve can leave the game unresolved. A game that a later resolve
+            // depends on is checked anyway, and one found unresolved records no finality sample.
+            let resolved = !awaited.contains(&game_address)
+                || (sent && Self::confirm_resolved(game_address, verifier_client).await);
+            if !resolved {
                 unresolved.insert(game_address);
+            }
+            if let Some(record) = record.filter(|_| resolved) {
+                finality_metric_records.push(record);
             }
         }
 
@@ -440,13 +444,24 @@ impl<C: Clock> BondManager<C> {
     /// Simulates the `resolve()` of a speculative fallback before it is sent.
     ///
     /// A `ParentGameNotResolved()` revert is the expected rejection: it is logged at debug level
-    /// and counted as `fallback_rejected`. Any other simulation failure is counted as `error`.
+    /// and counted as `fallback_rejected`. A simulation that succeeds but returns `IN_PROGRESS`
+    /// is rejected the same way: `resolve()` would return without resolving the game, as it does
+    /// after clearing a nullified proof, so the transaction would not unblock anything. Any other
+    /// simulation failure is counted as `error`.
     pub async fn simulate_fallback(
         game_address: Address,
         verifier_client: &dyn AggregateVerifierClient,
     ) -> FallbackSimulation {
         match verifier_client.simulate_resolve(game_address).await {
-            Ok(()) => FallbackSimulation::Accepted,
+            Ok(status) if status != GameStatus::InProgress => FallbackSimulation::Accepted,
+            Ok(_) => {
+                debug!(game = %game_address, "fallback resolve would not resolve the game");
+                ChallengerMetrics::resolve_tx_outcome_total(
+                    ChallengerMetrics::STATUS_FALLBACK_REJECTED,
+                )
+                .increment(1);
+                FallbackSimulation::Rejected
+            }
             Err(e) if e.is_revert_with(parent_game_not_resolved_selector()) => {
                 debug!(game = %game_address, "fallback resolve not accepted");
                 ChallengerMetrics::resolve_tx_outcome_total(
@@ -1287,6 +1302,98 @@ mod tests {
         assert_eq!(verifier.game_info_read_count(owned_tip), 1);
     }
 
+    /// Runs one discovery scan of `games` with finality metrics on, under a local recorder, and
+    /// returns the targets of the sent transactions and the number of finality samples.
+    #[cfg(feature = "metrics")]
+    fn scan_counting_finality_samples(
+        verifier: &Arc<MockAggregateVerifier>,
+        submitter: &ChallengeSubmitter<MockTxManager>,
+        tx_manager: &MockTxManager,
+        games: Vec<base_proof_contracts::GameAtIndex>,
+    ) -> (Vec<Address>, usize) {
+        let mut mgr = manager_with_games(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            true,
+            games,
+        );
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+
+        metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime must build")
+                .block_on(async {
+                    mgr.discover_claimable_games(&**verifier, submitter).await.unwrap();
+                });
+        });
+        (recorded_targets(tx_manager), finality_sample_count(&snapshotter))
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn scan_does_not_resolve_owned_unfinished_ancestor_whose_simulated_resolve_stays_in_progress() {
+        // `owned_ancestor` is not game-over and its parent stores `DEFENDER_WINS`. Its simulated
+        // `resolve()` succeeds but returns `IN_PROGRESS`, as it does after clearing a nullified
+        // proof, so it would not resolve.
+        let other = Address::repeat_byte(0xDD);
+        let [parent, owned_ancestor, owned_tip] = [addr(8), addr(1), addr(2)];
+        let mut parent_state =
+            child_game(registry_addr(), game_state(other, Address::ZERO, 1, false));
+        parent_state.status = base_proof_contracts::GameStatus::DefenderWins;
+        let mut ancestor_state = child_game(parent, game_state(other, claim_addr(), 0, false));
+        ancestor_state.game_over = false;
+        ancestor_state.resolve_status = base_proof_contracts::GameStatus::InProgress;
+        let mut tip_state = child_game(owned_ancestor, game_state(other, claim_addr(), 0, false));
+        tip_state.resolve_revert = Some(base_proof_contracts::parent_game_not_resolved_selector());
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (parent, parent_state),
+            (owned_ancestor, ancestor_state),
+            (owned_tip, tip_state),
+        ])));
+        let (submitter, tx_manager) = bond_submitter(many_receipts(2));
+
+        let (sent, samples) = scan_counting_finality_samples(
+            &verifier,
+            &submitter,
+            &tx_manager,
+            vec![factory_game(1, 0), factory_game(2, 0)],
+        );
+
+        assert!(!sent.contains(&owned_ancestor), "{sent:?}");
+        assert_eq!(samples, 0);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn scan_records_no_finality_sample_for_owned_ancestor_whose_resolve_left_it_unresolved() {
+        // The owned ancestor's resolve transaction succeeds without setting `resolvedAt`, as
+        // `resolve()` does when it returns `IN_PROGRESS`.
+        let other = Address::repeat_byte(0xDD);
+        let [owned_ancestor, owned_tip] = [addr(1), addr(2)];
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (
+                owned_ancestor,
+                child_game(registry_addr(), game_state(other, claim_addr(), 0, false)),
+            ),
+            (owned_tip, child_game(owned_ancestor, game_state(other, claim_addr(), 0, false))),
+        ])));
+        let (submitter, tx_manager) = bond_submitter(many_receipts(1));
+
+        let (sent, samples) = scan_counting_finality_samples(
+            &verifier,
+            &submitter,
+            &tx_manager,
+            vec![factory_game(1, 0), factory_game(2, 0)],
+        );
+
+        assert_eq!(sent, vec![owned_ancestor]);
+        assert_eq!(samples, 0);
+    }
+
     /// Returns the number of `game_finality_time_seconds` samples recorded.
     #[cfg(feature = "metrics")]
     fn finality_sample_count(snapshotter: &metrics_util::debugging::Snapshotter) -> usize {
@@ -1942,6 +2049,20 @@ mod tests {
 
         assert_eq!(*verifier.resolve_simulations.lock().unwrap(), vec![addr(0)]);
         assert!(sent.is_empty(), "a rejected fallback is not sent: {sent:?}");
+        assert_eq!(resolve_outcomes(&snapshotter, "fallback_rejected"), 1);
+        assert_eq!(resolve_outcomes(&snapshotter, "error"), 0);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn scan_rejects_fallback_whose_simulated_resolve_stays_in_progress() {
+        let mut verifier = owned_game_below_stalled_ancestor(None);
+        verifier.games.get_mut().unwrap().get_mut(&addr(0)).unwrap().resolve_status =
+            base_proof_contracts::GameStatus::InProgress;
+
+        let (snapshotter, sent) = scan_counting_resolve_outcomes(&verifier);
+
+        assert!(sent.is_empty(), "a fallback that would not resolve is not sent: {sent:?}");
         assert_eq!(resolve_outcomes(&snapshotter, "fallback_rejected"), 1);
         assert_eq!(resolve_outcomes(&snapshotter, "error"), 0);
     }

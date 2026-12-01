@@ -324,7 +324,8 @@ impl AncestorResolver {
     /// gets one fallback resolve (a speculative [`BondAction::Resolve`]) for the game directly below its
     /// stalled ancestor, which succeeds when that ancestor is blacklisted or retired. Its
     /// `resolve()` is simulated before sending; a simulation that reverts with
-    /// `ParentGameNotResolved()` sends nothing, is counted in
+    /// `ParentGameNotResolved()`, or returns `IN_PROGRESS` without resolving, sends nothing, is
+    /// counted in
     /// `resolve_tx_outcome_total{status="fallback_rejected"}`, and is logged at debug level. Any
     /// other simulation failure, and any failure to send an accepted fallback, counts as `error`.
     /// The stall is kept when the read budget runs out or a read fails later in the walk. The
@@ -693,8 +694,10 @@ impl AncestorResolver {
     ///
     /// The contract treats a blacklisted or retired parent as `CHALLENGER_WINS` whatever status it
     /// stored, so a parent whose stored status is not `CHALLENGER_WINS` is checked by simulating
-    /// the game's own `resolve()`: it succeeds only for such a parent, because the game is not
-    /// game-over. Reads the parent's status only when the parent is cached as resolved, so the
+    /// the game's own `resolve()`: only a simulation that returns `CHALLENGER_WINS` counts. It
+    /// succeeds that way only for such a parent, because the game is not game-over; a successful
+    /// simulation that returns `IN_PROGRESS` means `resolve()` would clear a nullified proof and
+    /// return without resolving the game. Reads the parent's status only when the parent is cached as resolved, so the
     /// walks that do not reach this case make no extra reads. Each read counts against the scan's
     /// budget. Returns `false` when the parent is not resolved, the read budget ran out, or a read
     /// fails; a failed read is counted in `bond_evaluation_errors_total{error_type="ancestor_read"}`.
@@ -724,7 +727,7 @@ impl AncestorResolver {
             return false;
         }
         match verifier_client.simulate_resolve(game_address).await {
-            Ok(()) => true,
+            Ok(status) => status == GameStatus::ChallengerWins,
             Err(e) if e.is_execution_revert() => false,
             Err(e) => {
                 debug!(game = %game_address, error = %e, "failed to simulate ancestor resolve");
