@@ -30,4 +30,11 @@ base_metrics::define_metrics! {
     prune_runs: counter,
     #[describe("Archive read requests begun (one per RPC read or execution that reached the archive)")]
     requests: counter,
+    #[describe("Segments committed by archive backfill")]
+    backfill_segments: counter,
+    #[describe("Last segment of the running archive backfill")]
+    #[no_zero]
+    backfill_target_segment: gauge,
+    #[describe("Backfill segments being written or waiting for their ordered commit")]
+    backfill_in_flight: gauge,
 }

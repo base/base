@@ -73,6 +73,30 @@ pub enum ArchiveError {
         /// Parent hash of the segment's first block.
         parent_hash: B256,
     },
+    /// A speculative backfill segment's first block does not extend the source's own block
+    /// before it, so the source chain is inconsistent. Nothing of the segment is written.
+    #[error(
+        "segment {segment} first block parent {parent_hash} does not match the source's hash {source_hash} of block {}; backfill stopped",
+        block.saturating_sub(1)
+    )]
+    SourceLinkMismatch {
+        /// Segment being written.
+        segment: u64,
+        /// First block of the segment.
+        block: u64,
+        /// Source hash of block `block - 1`.
+        source_hash: B256,
+        /// Parent hash of block `block`.
+        parent_hash: B256,
+    },
+    /// A backfill was asked to start above the next segment, which would leave a gap.
+    #[error("backfill cannot start at segment {requested}: the next segment to publish is {next}")]
+    BackfillGap {
+        /// Requested first segment.
+        requested: u64,
+        /// Highest marker + 1, or the start segment.
+        next: u64,
+    },
     /// The segment ends above the node's finalized block.
     #[error("segment {segment} ends at block {last_block}, above finalized block {finalized:?}")]
     NotFinalized {

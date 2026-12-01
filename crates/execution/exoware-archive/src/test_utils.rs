@@ -412,6 +412,10 @@ pub struct FixtureNode {
     pub state_only_at: Option<u64>,
     /// Blocks of the account and storage reads asked of the node, in order.
     pub state_reads: Arc<std::sync::Mutex<Vec<u64>>>,
+    /// Blocks of the header reads asked of the source, in order.
+    pub header_reads: Arc<std::sync::Mutex<Vec<u64>>>,
+    /// Headers served instead of the fixture's, by block number. Only header reads see them.
+    pub header_overrides: BTreeMap<u64, Header>,
 }
 
 impl FixtureNode {
@@ -426,6 +430,8 @@ impl FixtureNode {
             senders_pruned: false,
             state_only_at: None,
             state_reads: Arc::default(),
+            header_reads: Arc::default(),
+            header_overrides: BTreeMap::new(),
         }
     }
 
@@ -456,6 +462,10 @@ impl BlockSource for FixtureNode {
     }
 
     fn header(&self, number: u64) -> Result<Option<Header>, ArchiveError> {
+        self.header_reads.lock().unwrap_or_else(PoisonError::into_inner).push(number);
+        if let Some(header) = self.header_overrides.get(&number) {
+            return Ok(Some(header.clone()));
+        }
         Ok(self.block(number).map(|b| b.header.clone()))
     }
 
@@ -527,7 +537,84 @@ pub enum PutMatch {
     AtOrAfter(usize),
     /// Any put that writes a segment marker.
     Marker,
+    /// Any put that writes marker `segment`.
+    MarkerOf(u64),
+    /// Any put with a block-family row of a block in `first..=last`.
+    BlockRows {
+        /// First block.
+        first: u64,
+        /// Last block.
+        last: u64,
+    },
+    /// Any put with an index row of segment `segment`.
+    IndexRowsOf(u64),
 }
+
+impl PutMatch {
+    /// Whether the `index`-th put (0-based), writing `rows`, matches.
+    pub fn matches(&self, index: usize, rows: &[(Bytes, Bytes)]) -> bool {
+        let any = |pred: &dyn Fn(crate::Family, u64) -> bool| {
+            rows.iter().any(|(key, _)| {
+                ArchiveKey::family(key)
+                    .zip(ArchiveKey::number(key))
+                    .is_some_and(|(family, number)| pred(family, number))
+            })
+        };
+        match *self {
+            Self::AtOrAfter(n) => index >= n,
+            Self::Marker => any(&|family, _| family == crate::Family::Marker),
+            Self::MarkerOf(segment) => {
+                any(&|family, number| family == crate::Family::Marker && number == segment)
+            }
+            Self::BlockRows { first, last } => {
+                any(&|family, number| family.keyed_by_block() && (first..=last).contains(&number))
+            }
+            Self::IndexRowsOf(segment) => {
+                any(&|family, number| crate::Family::INDEX.contains(&family) && number == segment)
+            }
+        }
+    }
+}
+
+/// Rows another writer puts into the real store right after a matching put is applied.
+#[derive(Debug, Clone)]
+pub struct Injection {
+    /// When it fires.
+    pub when: PutMatch,
+    /// Rows written.
+    pub rows: Vec<(Bytes, Bytes)>,
+    /// How many more times it fires.
+    pub times: usize,
+}
+
+/// Holds every matching put until a permit is added to `open`, for at most
+/// [`GATE_TIMEOUT`]; each held put takes one permit.
+#[derive(Debug, Clone)]
+pub struct PutGate {
+    /// Which puts wait.
+    pub when: PutMatch,
+    /// Permits release waiting puts.
+    pub open: Arc<tokio::sync::Semaphore>,
+    /// Puts that have reached the gate, released or not.
+    pub reached: Arc<AtomicUsize>,
+}
+
+impl PutGate {
+    /// Lets `puts` held puts through.
+    pub fn release(&self, puts: usize) {
+        self.open.add_permits(puts);
+    }
+
+    /// Waits until at least `puts` puts have reached the gate.
+    pub async fn reached(&self, puts: usize) {
+        while self.reached.load(Ordering::SeqCst) < puts {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+}
+
+/// Longest a gated put waits before it fails.
+pub const GATE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// What a [`PutFault`] does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -571,6 +658,10 @@ pub struct FaultyStore<S> {
     pub first_put_barrier: Option<Arc<tokio::sync::Barrier>>,
     /// Whether the first put has passed the barrier.
     pub barrier_passed: AtomicBool,
+    /// Rows injected after matching puts.
+    pub injections: Mutex<Vec<Injection>>,
+    /// Gates matching puts wait on.
+    pub gates: Mutex<Vec<PutGate>>,
 }
 
 impl<S> FaultyStore<S> {
@@ -586,7 +677,26 @@ impl<S> FaultyStore<S> {
             get_keys: Arc::new(Mutex::new(Vec::new())),
             first_put_barrier: None,
             barrier_passed: AtomicBool::new(false),
+            injections: Mutex::new(Vec::new()),
+            gates: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Adds an injection.
+    pub fn with_injection(self, injection: Injection) -> Self {
+        self.injections.lock().unwrap_or_else(PoisonError::into_inner).push(injection);
+        self
+    }
+
+    /// Adds a gate, initially closed, and returns it.
+    pub fn gate(&self, when: PutMatch) -> PutGate {
+        let gate = PutGate {
+            when,
+            open: Arc::new(tokio::sync::Semaphore::new(0)),
+            reached: Arc::default(),
+        };
+        self.gates.lock().unwrap_or_else(PoisonError::into_inner).push(gate.clone());
+        gate
     }
 
     /// Holds the first put until every party of `barrier` arrived.
@@ -690,38 +800,58 @@ impl<S: ArchiveStore> ArchiveStore for FaultyStore<S> {
         {
             barrier.wait().await;
         }
-        self.put_log.lock().unwrap_or_else(PoisonError::into_inner).push(rows.to_vec());
         let index = {
             let mut puts = self.puts.lock().unwrap_or_else(PoisonError::into_inner);
             *puts += 1;
             *puts - 1
         };
-        let has_marker =
-            rows.iter().any(|(k, _)| ArchiveKey::family(k) == Some(crate::Family::Marker));
-        let fired = {
-            let mut faults = self.faults.lock().unwrap_or_else(PoisonError::into_inner);
-            faults
-                .iter_mut()
-                .find(|f| {
-                    f.times > 0
-                        && match f.when {
-                            PutMatch::AtOrAfter(n) => index >= n,
-                            PutMatch::Marker => has_marker,
-                        }
-                })
-                .map(|f| {
-                    f.times -= 1;
-                    f.kind
-                })
-        };
-        match fired {
-            None => self.inner.put(rows).await,
-            Some(FaultKind::Fail) => Err(ArchiveError::store("put", "injected failure")),
-            Some(FaultKind::LostAck) => {
-                self.inner.put(rows).await?;
-                Err(ArchiveError::store("put", "injected lost acknowledgement"))
+        let gates: Vec<_> = self
+            .gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|g| g.when.matches(index, rows))
+            .cloned()
+            .collect();
+        for gate in gates {
+            gate.reached.fetch_add(1, Ordering::SeqCst);
+            match tokio::time::timeout(GATE_TIMEOUT, gate.open.acquire()).await {
+                Ok(Ok(permit)) => permit.forget(),
+                _ => return Err(ArchiveError::store("put", "gate timed out")),
             }
         }
+        self.put_log.lock().unwrap_or_else(PoisonError::into_inner).push(rows.to_vec());
+        let fired = {
+            let mut faults = self.faults.lock().unwrap_or_else(PoisonError::into_inner);
+            faults.iter_mut().find(|f| f.times > 0 && f.when.matches(index, rows)).map(|f| {
+                f.times -= 1;
+                f.kind
+            })
+        };
+        let result = match fired {
+            None => self.inner.put(rows).await,
+            Some(FaultKind::Fail) => Err(ArchiveError::store("put", "injected failure")),
+            Some(FaultKind::LostAck) => self
+                .inner
+                .put(rows)
+                .await
+                .and_then(|_| Err(ArchiveError::store("put", "injected lost acknowledgement"))),
+        };
+        let injected: Vec<_> = {
+            let mut injections = self.injections.lock().unwrap_or_else(PoisonError::into_inner);
+            injections
+                .iter_mut()
+                .filter(|i| i.times > 0 && i.when.matches(index, rows))
+                .map(|i| {
+                    i.times -= 1;
+                    i.rows.clone()
+                })
+                .collect()
+        };
+        for rows in injected {
+            self.inner.put(&rows).await?;
+        }
+        result
     }
 
     async fn prune(&self, policies: &[PrunePolicy]) -> Result<(), ArchiveError> {

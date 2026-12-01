@@ -7,6 +7,7 @@ Node wiring for `base-exoware-archive`:
 - The exporter: a supervised task that publishes finalized segments.
 - The archive-backed `eth_` reads behind `ArchiveRpcBoundary`.
 - The `--archive.exoware.*` arguments (`ExowareArchiveArgs`).
+- `ArchiveBackfill`, the `base-reth-node archive-backfill` job (`ArchiveBackfillArgs`).
 
 `ExowareArchiveExtension` is installed by `base-execution-cli` after `TxBaseRpcExtension`.
 Without `--archive.exoware.url` it is a no-op and the node is unchanged.
@@ -57,6 +58,81 @@ The exporter does not gate reth's pruning. If it lags the node's retention it ca
 the pruned blocks: it logs an error, keeps retrying, and `lag_blocks` (finalized block minus
 the last published block) grows. Alert on `lag_blocks`; another node with the blocks must
 publish the gap.
+
+## Backfill
+
+`base-reth-node archive-backfill` publishes the history of an archival reth datadir that the
+archive does not hold yet, then exits. It is the way to fill an archive whose live exporter
+started after the node had pruned, or to seed a new namespace.
+
+```sh
+base-reth-node archive-backfill --chain base --datadir /data/base \
+  --archive.exoware.url https://store --archive.exoware.namespace base-archive/ \
+  --archive.exoware.provision
+```
+
+It takes `--chain`, `--datadir` (with `--datadir.static-files` and `--datadir.rocksdb`) and
+the archive flags above. `--archive.exoware.url` is required. The live exporter's `export`,
+`prune-grace-segments` and `min-retention-margin` are hidden and refused. Leave
+`--archive.exoware.retain-segments` unset for a full-history archive: readers honor it as
+soon as the config row exists. Its own flags:
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--from-segment` | next segment | First segment to consider; below the next segment skips published ones, above it is a gap and is refused |
+| `--to-block` | unset | Cap on the highest block; never raises the target past persisted finality |
+| `--concurrency` | 1 | Segments written at once, 1..=64 |
+| `--verify-existing` | off | Rebuild published segments from `--from-segment` and compare them with their markers |
+
+The datadir is opened read-only (MDBX, static files and a `RocksDB` secondary) and may belong
+to a running node. The `RocksDB` directory must already exist; the secondary creates scratch
+files next to it. The target is frozen once per run: the lowest of the datadir's exact
+persisted finalized block (`ChainState` `LastFinalizedBlock`; a datadir with only a safe
+block has none and is refused), its persisted head and `--to-block`, rounded down to the last
+whole segment. A partial segment is never published.
+
+Before any write, provisioning included, it checks that the datadir's genesis is the chain's,
+that the plan starts at the archive's highest marker + 1 (or below it with
+`--verify-existing`), that the first segment's parent hash is the highest marker's last hash,
+and that the source can serve every block of the plan. Only a trusted archival source is
+supported: a contract-log receipt filter, any bodies, receipts or history pruning that has
+reached the range, a prune mode that would reach it at the source tip, or missing changeset
+static files with storage v2 each fail with the segment and family named. Pruned senders pass;
+they are recovered from signatures.
+
+With `--concurrency 1` segments are published one at a time as the exporter does, and the
+next batch is loaded and verified while the current one is written. With N > 1 up to N
+segments are in flight. Rows of later segments may be written before earlier markers; they are
+invisible until their marker exists, and each speculative segment's first parent hash is
+checked against the source's hash of the previous segment's last block before its first put.
+Markers are committed strictly in order, each only after marker k-1 exists with a matching
+last hash. Memory grows with N (one segment's batch, index rows and postings each) and
+throughput does not scale linearly.
+
+Any error stops the job: nothing is retried and no row is deleted. A marker is never written
+past a failed or missing predecessor. Ctrl-C stops launching segments and waits for the
+commit in flight; the command then exits with an error naming the committed count. A rerun
+resumes from the highest marker + 1. Rows left by an interrupted or failed run are rewritten
+byte-equal by the rerun. Run one publishing job per namespace at a time, live exporter
+included; a second writer is caught by the marker checks and stops.
+
+Handoff to the live exporter, in order:
+
+1. Provision with the archive's start block and layout (`--archive.exoware.provision` on the
+   first backfill run, or an existing row; the row must match byte for byte). Provisioning is
+   exclusive: one writer of the config row.
+2. Run `archive-backfill` until it exits 0 with no pending whole segment.
+3. Stop it, then start the serving or exporting nodes with the same archive flags. The
+   exporter continues from the highest marker + 1. The live node must hold readable state at
+   the archive head `H` and the source data of the next segment. Going back to backfill means
+   stopping the exporter first.
+
+A marker that differs from the rebuilt one is terminal: the job stops and the segment needs
+manual cleanup, or the archive a fresh namespace.
+
+The run logs blocks, bytes, puts, blocks per second and, on Linux, peak RSS. Metrics are the
+archive's (`backfill_segments`, `backfill_target_segment`, `backfill_in_flight`) when the
+`metrics` feature is on.
 
 ## Reads
 
@@ -161,5 +237,10 @@ cargo test -p base-execution-cli --lib standard_node
   hash-addressed block methods.
 - `unpruned_node_with_store_down_answers_locally`: misses and recent reads stay local.
 - `transaction_count_override_is_preserved`: `nonce_key` answers equal the Base override's.
+- `backfill_from_datadir_serves_a_pruned_reader`: the backfill job runs as a separate process
+  (this test binary, `backfill_child_process`) on a live unpruned node's storage v2 datadir,
+  once at three finalized segments and again near the tip with `--concurrency 3
+  --verify-existing`; a pruned reader with no exporter that built the same chain answers
+  every compared request exactly as the unpruned source.
 - Unit tests cover the error boundary, hash fallback, routing per checkpoint, the retention
-  cache and argument parsing.
+  cache, argument parsing, the exact finality read and source eligibility.

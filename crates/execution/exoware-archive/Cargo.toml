@@ -32,6 +32,7 @@ roaring.workspace = true
 
 # async
 async-trait.workspace = true
+futures.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 
 # misc

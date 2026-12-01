@@ -61,8 +61,10 @@ pub use source::{MockBlockSource, MockNodeState};
 
 mod publisher;
 pub use publisher::{
-    DEFAULT_EXPORT_BATCH_BLOCKS, DEFAULT_MAX_BATCH_BYTES, DEFAULT_MAX_BATCH_ROWS, MarkerCheck,
-    MarkerState, PublishOutcome, PublisherOptions, PutSize, SegmentPublisher, StepOutcome,
+    BackfillOutcome, BackfillPlan, BackfillRequest, BackfillStats, BatchLoading,
+    DEFAULT_BACKFILL_CONCURRENCY, DEFAULT_EXPORT_BATCH_BLOCKS, DEFAULT_MAX_BATCH_BYTES,
+    DEFAULT_MAX_BATCH_ROWS, MarkerCheck, MarkerState, PublishOutcome, PublisherOptions, PutSize,
+    RowAnchor, SegmentPublisher, StepOutcome, WindowSlot,
 };
 
 mod reader;

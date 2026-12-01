@@ -1620,3 +1620,241 @@ async fn transaction_count_override_is_preserved() {
     .await
     .expect("test timed out");
 }
+
+/// Environment variable naming the source datadir of [`backfill_child_process`].
+const BACKFILL_CHILD_DATADIR: &str = "ARCHIVE_BACKFILL_CHILD_DATADIR";
+
+/// Environment variable holding the space-separated `archive-backfill` flags of
+/// [`backfill_child_process`].
+const BACKFILL_CHILD_ARGS: &str = "ARCHIVE_BACKFILL_CHILD_ARGS";
+
+/// The `archive-backfill` job as its own OS process, started by
+/// [`backfill_from_datadir_serves_a_pruned_reader`] through this test binary. It parses the
+/// command's flags, opens the datadir read-only next to the running node and runs the job,
+/// printing whether the datadir uses storage v2 and the outcome. Without the environment
+/// variables (a plain `--ignored` run) it does nothing.
+#[test]
+#[ignore = "started as a child process by backfill_from_datadir_serves_a_pruned_reader"]
+fn backfill_child_process() {
+    use base_exoware_archive_rpc::{ArchiveBackfill, ArchiveBackfillArgs};
+    use clap::Parser;
+    use reth_provider::{StorageSettingsCache, providers::ReadOnlyConfig};
+
+    #[derive(Debug, Parser)]
+    struct Command {
+        #[command(flatten)]
+        args: ArchiveBackfillArgs,
+    }
+
+    let (Ok(datadir), Ok(flags)) =
+        (std::env::var(BACKFILL_CHILD_DATADIR), std::env::var(BACKFILL_CHILD_ARGS))
+    else {
+        return;
+    };
+    let datadir = std::path::PathBuf::from(datadir);
+    let args = Command::try_parse_from(
+        std::iter::once("archive-backfill").chain(flags.split_whitespace()),
+    )
+    .expect("archive-backfill flags parse")
+    .args;
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("rt");
+    runtime.block_on(async {
+        let chain_spec = Arc::new(BaseChainSpec::from_genesis(build_test_genesis()));
+        let (factory, provider) = ArchiveBackfill::open_source(
+            Arc::clone(&chain_spec),
+            ReadOnlyConfig::from_dirs(
+                &datadir,
+                datadir.join("static_files"),
+                datadir.join("rocksdb"),
+            ),
+            reth_tasks::Runtime::test(),
+        )
+        .expect("datadir opens read-only");
+        println!("storage_v2={}", factory.cached_storage_settings().is_v2());
+        let job = ArchiveBackfill { args, chain_spec };
+        let outcome = job.run(&factory, provider, std::future::pending()).await;
+        println!("outcome={outcome:?}");
+        outcome.expect("backfill runs");
+    });
+}
+
+/// Runs [`backfill_child_process`] on `datadir` with `flags` and returns its stdout. Panics
+/// with the child's output when it fails.
+async fn run_backfill_process(datadir: &std::path::Path, flags: String) -> String {
+    let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+    command
+        .args(["--ignored", "--exact", "backfill_child_process", "--nocapture", "--test-threads=1"])
+        .env(BACKFILL_CHILD_DATADIR, datadir)
+        .env(BACKFILL_CHILD_ARGS, flags);
+    let output = tokio::task::spawn_blocking(move || command.output())
+        .await
+        .expect("child joins")
+        .expect("child starts");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success(),
+        "archive-backfill process failed: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    stdout
+}
+
+/// Archive backfill, end to end. An unpruned source node and a pruned reader, both with no
+/// exporter, build the same chain block for block. The `archive-backfill` job runs as a
+/// separate process on the live source datadir (storage v2, with account and storage
+/// changesets): once when persisted finality covers three segments, then again near the tip
+/// with a window of three to resume, verifying the published segments first. The reader then
+/// prunes the compared blocks and serves each request from the backfilled archive exactly as
+/// the unpruned source answers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn backfill_from_datadir_serves_a_pruned_reader() {
+    use reth_storage_api::{ChangeSetReader, StorageChangeSetReader};
+
+    tokio::time::timeout(E2E_TIMEOUT, async {
+        let (simulator, url) = exoware_simulator::open_temp().await.expect("simulator starts");
+        let store = ExowareStore::connect(&url, NAMESPACE, Duration::from_secs(5)).expect("store");
+        let chain_spec = Arc::new(BaseChainSpec::from_genesis(build_test_genesis()));
+        let source = archive_node(
+            Arc::clone(&chain_spec),
+            LocalNodeRetention::default(),
+            archive_args(&url, false),
+            None,
+        )
+        .await;
+        let reader = archive_node(
+            Arc::clone(&chain_spec),
+            short_retention(),
+            archive_args(&url, false),
+            None,
+        )
+        .await;
+        let advance = |n: u64| {
+            let (source, reader) = (&source, &reader);
+            async move {
+                for _ in 0..n {
+                    source.advance_chain(1).await.expect("source advances");
+                    reader.advance_chain(1).await.expect("reader advances");
+                }
+                let (a, b) = (source.latest_block(), reader.latest_block());
+                assert_eq!(
+                    (a.number, a.hash()),
+                    (b.number, b.hash()),
+                    "both nodes hold the same chain"
+                );
+            }
+        };
+        let (contract, tx_hashes) = build_active_blocks(&source).await;
+        assert_eq!(
+            build_active_blocks(&reader).await,
+            (contract, tx_hashes.clone()),
+            "both nodes get the same active blocks"
+        );
+        advance(3 * BLOCKS_PER_SEGMENT + 2 - ACTIVE_BLOCKS).await;
+        let provider = source.blockchain_provider();
+        let changed = |n| {
+            (
+                provider.account_block_changeset(n).expect("account changes").len(),
+                provider.storage_changeset(n).expect("storage changes").len(),
+            )
+        };
+        let (accounts, slots) = changed(ACTIVE_BLOCKS);
+        assert!(
+            accounts > 0 && slots > 0,
+            "an active block changes accounts and storage, got {accounts} and {slots}"
+        );
+
+        let flags = |extra: &str| {
+            format!(
+                "--archive.exoware.url {url} --archive.exoware.namespace {NAMESPACE} \
+                 --archive.exoware.segment-blocks {BLOCKS_PER_SEGMENT} --archive.exoware.provision \
+                 {extra}"
+            )
+        };
+        // Finality is persisted by the engine after the head; retry until three segments are
+        // published, each run resuming from the highest marker.
+        let mut runs = 0;
+        loop {
+            let stdout = run_backfill_process(source.datadir(), flags("")).await;
+            assert!(stdout.contains("storage_v2=true"), "the source uses storage v2: {stdout}");
+            runs += 1;
+            let highest = ExowareArchive::<ExowareStore>::highest_marker(&store.session())
+                .await
+                .expect("marker read")
+                .map(|h| h.segment);
+            if highest >= Some(2) {
+                break;
+            }
+            assert!(runs < 20, "three segments are backfilled within 20 runs, got {highest:?}");
+            advance(1).await;
+        }
+
+        let blocks: Vec<(u64, B256)> = (1..=ACTIVE_BLOCKS + 2)
+            .map(|n| {
+                let block = provider.block_by_number(n).expect("read").expect("block exists");
+                (n, alloy_primitives::Sealable::hash_slow(&block.header))
+            })
+            .collect();
+        let requests: Vec<_> = number_requests(&blocks, contract, true)
+            .into_iter()
+            .chain(hash_requests(&blocks, &tx_hashes))
+            .collect();
+        let source_client = source.rpc_client().expect("source rpc client");
+        let mut expected = Vec::with_capacity(requests.len());
+        for (method, params) in &requests {
+            let value = call(&source_client, method, params.clone()).await;
+            assert!(
+                value.get("code").is_none() && value.get("transport").is_none() && !value.is_null(),
+                "{method} {params} must succeed on the unpruned source, got {value}"
+            );
+            expected.push(value);
+        }
+
+        // Grow past the reader's retention, then resume with a window of three, verifying the
+        // published segments first.
+        while source.latest_block().number < TIP {
+            advance(BLOCKS_PER_SEGMENT).await;
+        }
+        let stdout = run_backfill_process(
+            source.datadir(),
+            flags("--concurrency 3 --verify-existing --from-segment 0"),
+        )
+        .await;
+        assert!(stdout.contains("outcome=Ok(Completed"), "the resumed run publishes: {stdout}");
+        let highest = ExowareArchive::<ExowareStore>::highest_marker(&store.session())
+            .await
+            .expect("marker read")
+            .map(|h| h.segment);
+        assert!(
+            highest >= Some(TIP / BLOCKS_PER_SEGMENT - 3),
+            "the resumed run reaches the finalized head, got {highest:?}"
+        );
+
+        let reader_provider = reader.blockchain_provider();
+        for segment in [
+            PruneSegment::Bodies,
+            PruneSegment::Receipts,
+            PruneSegment::AccountHistory,
+            PruneSegment::StorageHistory,
+        ] {
+            let checkpoint = reader_provider
+                .get_prune_checkpoint(segment)
+                .expect("checkpoint read")
+                .and_then(|c| c.block_number);
+            assert!(
+                checkpoint.is_some_and(|c| c >= ACTIVE_BLOCKS + 2),
+                "the reader pruned {segment} through every compared block, got {checkpoint:?}"
+            );
+        }
+        let reader_client = reader.rpc_client().expect("reader rpc client");
+        for ((method, params), want) in requests.iter().zip(&expected) {
+            assert_eq!(
+                &call(&reader_client, method, params.clone()).await,
+                want,
+                "the pruned reader answers {method} {params} from the backfilled archive"
+            );
+        }
+        simulator.abort();
+    })
+    .await
+    .expect("test timed out");
+}

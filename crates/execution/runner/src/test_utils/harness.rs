@@ -1,6 +1,10 @@
 //! Unified test harness combining node and engine helpers.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use alloy_eips::{BlockHashOrNumber, eip7685::Requests};
 use alloy_primitives::{B64, B256, Bytes};
@@ -179,6 +183,11 @@ impl TestHarness {
     /// Access the low-level blockchain provider for direct database queries.
     pub fn blockchain_provider(&self) -> LocalNodeProvider {
         self.node.blockchain_provider()
+    }
+
+    /// Data directory of the harness node (see [`LocalNode::datadir`]).
+    pub fn datadir(&self) -> &Path {
+        self.node.datadir()
     }
 
     /// HTTP URL for sending JSON-RPC requests to the local node.

@@ -5,21 +5,33 @@
 //! marker is written, after every row is acknowledged and after marker `k − 1` exists.
 //! Marker checks before and during publication are diagnostics, not fencing: concurrent
 //! *incompatible* writers are unsupported without conditional writes.
+//!
+//! [`SegmentPublisher::backfill`] is the bulk path for history: a finite job over a frozen,
+//! finalized block cap. With a concurrency above one it writes rows of later segments ahead
+//! of earlier markers, which stay invisible until their marker; markers are still committed
+//! strictly in segment order, each after marker `k − 1` with a matching `last_hash`.
 
 use std::{
+    collections::BTreeMap,
     future::Future,
-    ops::Range,
+    ops::{Range, RangeInclusive},
     sync::Arc,
     time::{Duration, Instant},
 };
 
+use alloy_consensus::Header;
 use alloy_primitives::{B256, hex};
 use bytes::Bytes;
 use exoware_sdk::limits::{MAX_REQUEST_MESSAGE_BYTES, MAX_VALUE_LEN};
+use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::JoinHandle,
+};
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    ArchiveConfig, ArchiveError, ArchiveKey, ArchiveMetrics, ArchiveStore, BlockSource,
+    ArchiveConfig, ArchiveError, ArchiveKey, ArchiveMetrics, ArchiveStore, BlockData, BlockSource,
     BlockVerifier, DEFAULT_PRUNE_GRACE_SEGMENTS, ExowareArchive, SegmentBuilder, SegmentLoader,
     SegmentMarker, SegmentRows,
 };
@@ -209,6 +221,185 @@ pub enum MarkerCheck<'a> {
     Known(&'a SegmentMarker),
 }
 
+/// How a segment's first block is linked before its first row put.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowAnchor {
+    /// Marker `k − 1` must exist and its `last_hash` must equal the first block's parent. The
+    /// live exporter and a sequential backfill write this way.
+    PredecessorMarker,
+    /// A speculative backfill write: an existing marker `k − 1` is checked as above; while it
+    /// is absent, the first block's parent must equal the source's hash of the block before.
+    /// Marker `k − 1` is still required at the ordered commit.
+    SourcePredecessor,
+}
+
+/// When the next batch of a segment is loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchLoading {
+    /// After the current batch's rows are written; one batch of blocks is alive at a time.
+    Sequential,
+    /// While the current batch's rows are written: loading and verifying batch `i + 1`
+    /// overlaps batch `i`'s puts, so up to two batches of blocks are alive at once.
+    Prefetch,
+}
+
+/// A backfill window slot. Each blocking load or encode of a segment holds a clone until it
+/// ends, so the slot is free only once the segment is committed and none of its blocking work
+/// is still running, even work whose future was dropped.
+pub type WindowSlot = Option<Arc<OwnedSemaphorePermit>>;
+
+/// Whether a segment's row phase wrote its rows or found the segment already published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowsState {
+    /// Every row is acknowledged; the marker is not written yet.
+    Written,
+    /// An equal marker exists.
+    AlreadyPublished,
+}
+
+/// The row phase of one segment, bound to that segment: its built marker, first parent and
+/// put accounting. Only [`SegmentPublisher::write_rows`] builds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SegmentWrite {
+    /// Segment number.
+    pub(crate) segment: u64,
+    /// The locally built marker.
+    pub(crate) marker: SegmentMarker,
+    /// Parent hash of the segment's first block.
+    pub(crate) first_parent_hash: B256,
+    /// Data `Put`s issued, including replays.
+    pub(crate) puts: usize,
+    /// Encoded bytes of the acknowledged data `Put`s.
+    pub(crate) bytes: u64,
+    /// Outcome of the row phase.
+    pub(crate) state: RowsState,
+}
+
+/// Default `archive-backfill` concurrency: sequential, with no speculative writes.
+pub const DEFAULT_BACKFILL_CONCURRENCY: usize = 1;
+
+/// A finite backfill job over a frozen block cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackfillRequest {
+    /// First segment to consider; `None` starts at the next segment. A lower segment is
+    /// already published and is skipped; a higher one would leave a gap and is refused.
+    pub from_segment: Option<u64>,
+    /// Highest block the job may publish, at most the source's persisted finalized block.
+    /// Only whole segments at or below it are published.
+    pub target_block: u64,
+    /// Segments written at once, at least 1. Above 1, rows of later segments are written ahead
+    /// of earlier markers.
+    pub concurrency: usize,
+    /// Rebuild already published segments from `from_segment` and compare them with their
+    /// markers, writing nothing.
+    pub verify_existing: bool,
+}
+
+/// The segments a [`BackfillRequest`] covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackfillPlan {
+    /// Published segments to rebuild and compare (empty unless `verify_existing`).
+    pub verify: Range<u64>,
+    /// Segments to publish, in order, if any.
+    pub publish: Option<RangeInclusive<u64>>,
+}
+
+impl BackfillPlan {
+    /// Every segment the job reads from the source, verified or published, if any.
+    pub fn source_segments(&self) -> Option<RangeInclusive<u64>> {
+        let first = if self.verify.is_empty() {
+            self.publish.as_ref().map(|publish| *publish.start())?
+        } else {
+            self.verify.start
+        };
+        let last = self.publish.as_ref().map_or(self.verify.end.checked_sub(1)?, |p| *p.end());
+        Some(first..=last)
+    }
+}
+
+impl BackfillRequest {
+    /// Last whole segment of `config` at or below `target_block`, if any at or above the start
+    /// segment.
+    pub const fn last_whole_segment(config: &ArchiveConfig, target_block: u64) -> Option<u64> {
+        let segment = config.segment_of(target_block);
+        let last = if config.last_block(segment) == target_block {
+            segment
+        } else {
+            match segment.checked_sub(1) {
+                Some(previous) => previous,
+                None => return None,
+            }
+        };
+        if last < config.start_segment { None } else { Some(last) }
+    }
+
+    /// Plans the job when `next` is the next segment to publish. Fails with
+    /// [`ArchiveError::BackfillGap`] when `from_segment` is above `next`, and with
+    /// [`ArchiveError::InvalidConfig`] when `concurrency` is 0.
+    pub fn plan(&self, config: &ArchiveConfig, next: u64) -> Result<BackfillPlan, ArchiveError> {
+        if self.concurrency == 0 {
+            return Err(ArchiveError::InvalidConfig {
+                reason: "backfill concurrency must be at least 1".to_string(),
+            });
+        }
+        let from = self.from_segment.unwrap_or(next).max(config.start_segment);
+        if from > next {
+            return Err(ArchiveError::BackfillGap { requested: from, next });
+        }
+        let verify = if self.verify_existing { from..next } else { next..next };
+        let publish = Self::last_whole_segment(config, self.target_block)
+            .filter(|last| *last >= next)
+            .map(|last| next..=last);
+        Ok(BackfillPlan { verify, publish })
+    }
+}
+
+/// Totals of a backfill run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackfillStats {
+    /// Blocks in the committed segments.
+    pub blocks: u64,
+    /// Encoded bytes of the acknowledged data `Put`s.
+    pub bytes: u64,
+    /// Data `Put`s issued, including replays.
+    pub puts: u64,
+    /// Wall time of the run.
+    pub elapsed: Duration,
+}
+
+impl BackfillStats {
+    /// Committed blocks per second of wall time.
+    pub fn blocks_per_sec(&self) -> f64 {
+        self.blocks as f64 / self.elapsed.as_secs_f64().max(f64::EPSILON)
+    }
+}
+
+/// Result of [`SegmentPublisher::backfill`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackfillOutcome {
+    /// No whole finalized segment is pending.
+    NoWork {
+        /// Next segment to publish.
+        next: u64,
+        /// The frozen block cap.
+        target_block: u64,
+    },
+    /// Every planned segment is committed.
+    Completed {
+        /// Segments committed by this run (including ones found already published).
+        segments: u64,
+        /// Totals.
+        stats: BackfillStats,
+    },
+    /// Shutdown stopped the run; segments past `committed` have no marker from it.
+    Interrupted {
+        /// Segments committed before shutdown.
+        committed: u64,
+        /// Totals.
+        stats: BackfillStats,
+    },
+}
+
 /// Publishes segments from a [`BlockSource`] into an archive.
 ///
 /// The only public publication paths are [`Self::publish_segment`], [`Self::step`] and
@@ -273,16 +464,33 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
     /// most one batch of [`crate::BlockData`] is alive at a time.
     pub async fn build_batch(
         &self,
-        mut builder: SegmentBuilder,
+        builder: SegmentBuilder,
         first: u64,
         last: u64,
     ) -> Result<(SegmentBuilder, Vec<(Bytes, Bytes)>, B256), ArchiveError>
     where
         B: 'static,
     {
+        let blocks = Self::join_load(self.spawn_load(first, last, None)).await?;
+        self.encode_batch(builder, blocks, None).await
+    }
+
+    /// Starts loading and verifying blocks `first..=last` on the blocking pool. The task runs
+    /// to completion even if its handle is dropped; it holds `slot` until then, so a backfill
+    /// window counts it.
+    pub fn spawn_load(
+        &self,
+        first: u64,
+        last: u64,
+        slot: WindowSlot,
+    ) -> JoinHandle<Result<Vec<BlockData>, ArchiveError>>
+    where
+        B: 'static,
+    {
         let source = Arc::clone(&self.source);
         let verifier = self.verifier.clone();
         tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             let blocks = SegmentLoader::load_range(source.as_ref(), first, last)?;
             for block in &blocks {
                 verifier.verify_block(block).map_err(|e| ArchiveError::InvalidBlock {
@@ -290,12 +498,52 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
                     reason: e.to_string(),
                 })?;
             }
+            Ok(blocks)
+        })
+    }
+
+    /// Waits for a load started by [`Self::spawn_load`].
+    pub async fn join_load(
+        handle: JoinHandle<Result<Vec<BlockData>, ArchiveError>>,
+    ) -> Result<Vec<BlockData>, ArchiveError> {
+        handle.await.map_err(|e| ArchiveError::Local {
+            reason: format!("segment build task failed: {e}"),
+        })?
+    }
+
+    /// Pushes verified `blocks` into `builder` on the blocking pool and drops them. Returns the
+    /// builder, the batch's block-family rows and the parent hash of its first block.
+    pub async fn encode_batch(
+        &self,
+        mut builder: SegmentBuilder,
+        blocks: Vec<BlockData>,
+        slot: WindowSlot,
+    ) -> Result<(SegmentBuilder, Vec<(Bytes, Bytes)>, B256), ArchiveError> {
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             let parent = blocks.first().map(|b| b.header.parent_hash).unwrap_or_default();
             let rows = builder.push_batch(&blocks)?;
             Ok((builder, rows, parent))
         })
         .await
         .map_err(|e| ArchiveError::Local { reason: format!("segment build task failed: {e}") })?
+    }
+
+    /// Reads the source's header of block `number` on the blocking pool; a missing header is
+    /// [`ArchiveError::LocalDataPruned`].
+    pub async fn source_header(&self, number: u64) -> Result<Header, ArchiveError>
+    where
+        B: 'static,
+    {
+        let source = Arc::clone(&self.source);
+        tokio::task::spawn_blocking(move || source.header(number))
+            .await
+            .map_err(|e| ArchiveError::Local { reason: format!("header lookup failed: {e}") })??
+            .ok_or_else(|| ArchiveError::LocalDataPruned {
+                table: "headers",
+                block: number,
+                earliest: number.saturating_add(1),
+            })
     }
 
     /// Batch ranges of `segment`: `export_batch_blocks` consecutive blocks each.
@@ -383,39 +631,86 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
         B: 'static,
     {
         self.require_predecessor(segment, None).await?;
+        let written = self
+            .write_rows(segment, RowAnchor::PredecessorMarker, BatchLoading::Sequential, None)
+            .await?;
+        self.commit(written).await
+    }
+
+    /// Row phase of [`Self::publish_finalized`]: streams every block-family and index row of
+    /// `segment`, batch by batch, and returns the built marker and first parent. Marker `k` is
+    /// handled in every phase: present at the start, the segment is rebuilt without writes and
+    /// compared; appearing during block puts, writing stops and the rebuild is compared;
+    /// appearing during index puts, it is compared with the known marker. Before the first row,
+    /// the first block's parent is checked as `anchor` says. Marker `k − 1` is not required
+    /// here when `anchor` is [`RowAnchor::SourcePredecessor`]; [`Self::commit`] requires it.
+    pub(crate) async fn write_rows(
+        &self,
+        segment: u64,
+        anchor: RowAnchor,
+        loading: BatchLoading,
+        slot: WindowSlot,
+    ) -> Result<SegmentWrite, ArchiveError>
+    where
+        B: 'static,
+    {
         let session = self.archive.store.session();
         let stored = ExowareArchive::<S>::marker(&session, segment).await?;
         let prefix_len = self.archive.store.key_prefix_len();
+        let first_block = self.config.first_block(segment);
         let mut builder = SegmentBuilder::new(&self.config, segment);
         let mut writing = stored.is_none();
-        let mut puts = 0;
-        for (first, last) in self.batches(segment) {
-            let (next, rows, parent) = self.build_batch(builder, first, last).await?;
+        let (mut puts, mut bytes) = (0, 0);
+        let mut batches = self.batches(segment);
+        let start = |batches: &mut dyn Iterator<Item = (u64, u64)>| {
+            batches.next().map(|(first, last)| (first, self.spawn_load(first, last, slot.clone())))
+        };
+        let mut pending = start(&mut batches);
+        while let Some((first, handle)) = pending.take() {
+            let blocks = Self::join_load(handle).await?;
+            let (next, rows, parent) = self.encode_batch(builder, blocks, slot.clone()).await?;
             builder = next;
-            if first == self.config.first_block(segment) && writing {
-                self.require_predecessor(segment, Some(parent)).await?;
+            if loading == BatchLoading::Prefetch {
+                pending = start(&mut batches);
             }
-            if !writing {
-                continue;
+            if first == first_block && writing {
+                self.require_anchor(segment, anchor, parent).await?;
             }
-            for chunk in self.options.plan_row_chunks(segment, &rows, prefix_len)? {
-                match self.put_with_recovery(segment, MarkerCheck::Pending, &rows[chunk]).await? {
-                    (attempts, MarkerState::Absent) => puts += attempts,
-                    (attempts, _) => {
-                        // Marker `k` appeared mid-stream: stop writing, finish the rebuild
-                        // and compare below.
-                        puts += attempts;
-                        writing = false;
-                        break;
+            if writing {
+                for chunk in self.options.plan_row_chunks(segment, &rows, prefix_len)? {
+                    let chunk = &rows[chunk];
+                    match self.put_with_recovery(segment, MarkerCheck::Pending, chunk).await? {
+                        (attempts, MarkerState::Absent) => {
+                            puts += attempts;
+                            bytes += PutSize::rows_bytes(chunk);
+                        }
+                        (attempts, _) => {
+                            // Marker `k` appeared mid-stream: stop writing, finish the rebuild
+                            // and compare below.
+                            puts += attempts;
+                            writing = false;
+                            break;
+                        }
                     }
                 }
+            }
+            if loading == BatchLoading::Sequential {
+                pending = start(&mut batches);
             }
         }
         let tail = builder.finish()?;
         let marker = tail.marker;
+        let mut written = SegmentWrite {
+            segment,
+            marker,
+            first_parent_hash: tail.first_parent_hash,
+            puts,
+            bytes,
+            state: RowsState::AlreadyPublished,
+        };
         if !writing {
             return match self.marker_state(segment, &marker).await? {
-                MarkerState::Equal => Ok(PublishOutcome::AlreadyPublished),
+                MarkerState::Equal => Ok(written),
                 state => Err(ArchiveError::unavailable(
                     crate::Family::Marker,
                     format!("marker {segment} disappeared during publication: {state:?}"),
@@ -423,18 +718,35 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
             };
         }
         for chunk in self.options.plan_row_chunks(segment, &tail.index_rows, prefix_len)? {
-            match self
-                .put_with_recovery(segment, MarkerCheck::Known(&marker), &tail.index_rows[chunk])
-                .await?
-            {
-                (attempts, MarkerState::Absent) => puts += attempts,
-                _ => return Ok(PublishOutcome::AlreadyPublished),
+            let chunk = &tail.index_rows[chunk];
+            match self.put_with_recovery(segment, MarkerCheck::Known(&marker), chunk).await? {
+                (attempts, MarkerState::Absent) => {
+                    written.puts += attempts;
+                    written.bytes += PutSize::rows_bytes(chunk);
+                }
+                _ => return Ok(written),
             }
+        }
+        written.state = RowsState::Written;
+        Ok(written)
+    }
+
+    /// Commit phase of [`Self::publish_finalized`]: rereads marker `k` (equal is
+    /// [`PublishOutcome::AlreadyPublished`], different quarantines), requires marker `k − 1`
+    /// with a `last_hash` equal to the segment's first parent, then puts marker `k` with
+    /// lost-acknowledgement recovery.
+    pub(crate) async fn commit(
+        &self,
+        written: SegmentWrite,
+    ) -> Result<PublishOutcome, ArchiveError> {
+        let SegmentWrite { segment, marker, first_parent_hash, puts, state, .. } = written;
+        if state == RowsState::AlreadyPublished {
+            return Ok(PublishOutcome::AlreadyPublished);
         }
         if self.marker_state(segment, &marker).await? == MarkerState::Equal {
             return Ok(PublishOutcome::AlreadyPublished);
         }
-        self.require_predecessor(segment, Some(tail.first_parent_hash)).await?;
+        self.require_predecessor(segment, Some(first_parent_hash)).await?;
         let marker_row = [(ArchiveKey::marker(segment), Bytes::from(marker.encode()))];
         if self.put_with_recovery(segment, MarkerCheck::Known(&marker), &marker_row).await?.1
             == MarkerState::Equal
@@ -445,6 +757,39 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
         ArchiveMetrics::highest_marker().set(segment as f64);
         info!(segment, rows = marker.row_count, puts, digest = %marker.digest, "published segment");
         Ok(PublishOutcome::Published { puts, rows: marker.row_count })
+    }
+
+    /// Checks the first block's parent of `segment` before its first row, as `anchor` says.
+    /// With [`RowAnchor::SourcePredecessor`] and marker `k − 1` absent, the parent must equal
+    /// the source's hash of the block before, else [`ArchiveError::SourceLinkMismatch`].
+    pub async fn require_anchor(
+        &self,
+        segment: u64,
+        anchor: RowAnchor,
+        parent_hash: B256,
+    ) -> Result<(), ArchiveError>
+    where
+        B: 'static,
+    {
+        if anchor == RowAnchor::PredecessorMarker || segment <= self.config.start_segment {
+            return self.require_predecessor(segment, Some(parent_hash)).await;
+        }
+        let session = self.archive.store.session();
+        if ExowareArchive::<S>::marker(&session, segment - 1).await?.is_some() {
+            return self.require_predecessor(segment, Some(parent_hash)).await;
+        }
+        let block = self.config.first_block(segment);
+        let source_hash = self.source_header(block - 1).await?.hash_slow();
+        if source_hash != parent_hash {
+            error!(segment, %source_hash, %parent_hash, "segment does not extend the source chain");
+            return Err(ArchiveError::SourceLinkMismatch {
+                segment,
+                block,
+                source_hash,
+                parent_hash,
+            });
+        }
+        Ok(())
     }
 
     /// Fails with [`ArchiveError::Contiguity`] unless marker `segment − 1` exists or `segment`
@@ -688,6 +1033,188 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
             }
         }
     }
+
+    /// Publishes the whole finalized segments of `request` from the next segment on, then
+    /// returns. The job is finite: the block cap is frozen by the caller, the retention cutoff
+    /// is never moved (no prune), and any error stops it; a rerun resumes from the highest
+    /// marker + 1. `InvalidBlock` and `LocalDataPruned` are terminal here, unlike in
+    /// [`Self::run_until`].
+    ///
+    /// Before any put, the source must hold the first pending block and the last block of the
+    /// plan, and the first pending segment's first parent must equal the archive's highest
+    /// marker `last_hash`. With `concurrency` 1, segments are written and committed one after
+    /// another exactly like the live exporter, with the next batch loaded while the current one
+    /// is written. With `concurrency` N above 1, up to N segments are in the window at once,
+    /// counting segments being written, finished segments waiting for their commit, and
+    /// blocking work of dropped segments; their rows may land before earlier markers, but each
+    /// is anchored to marker `k − 1` or the source's own predecessor hash before its first put,
+    /// and markers are committed strictly in order. Memory is bounded per segment in the window
+    /// (one segment's index state plus one batch), not in bytes, so N multiplies it.
+    ///
+    /// Shutdown is raced while waiting for row phases, never during a marker commit, so an
+    /// interrupted run leaves no marker past the committed ones. Before returning, the window
+    /// waits for blocking work still running.
+    pub async fn backfill(
+        &self,
+        request: BackfillRequest,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<BackfillOutcome, ArchiveError>
+    where
+        B: 'static,
+    {
+        tokio::pin!(shutdown);
+        let started = Instant::now();
+        let next = self.next_segment().await?;
+        let plan = request.plan(&self.config, next)?;
+        let mut stats = BackfillStats::default();
+        for segment in plan.verify {
+            tokio::select! {
+                biased;
+                () = &mut shutdown => {
+                    stats.elapsed = started.elapsed();
+                    return Ok(BackfillOutcome::Interrupted { committed: 0, stats });
+                }
+                verified = self.verify_published(segment) => verified?,
+            }
+        }
+        let Some(publish) = plan.publish else {
+            return Ok(BackfillOutcome::NoWork { next, target_block: request.target_block });
+        };
+        let (start, end) = (*publish.start(), *publish.end());
+        self.backfill_preflight(start, end).await?;
+        ArchiveMetrics::backfill_target_segment().set(end as f64);
+        info!(start, end, concurrency = request.concurrency, "archive backfill started");
+        let window_size = request.concurrency;
+        let (anchor, loading) = if window_size == 1 {
+            (RowAnchor::PredecessorMarker, BatchLoading::Prefetch)
+        } else {
+            (RowAnchor::SourcePredecessor, BatchLoading::Sequential)
+        };
+        let window = Arc::new(Semaphore::new(window_size));
+        let mut running = FuturesUnordered::new();
+        let mut finished = BTreeMap::new();
+        let (mut launch, mut head, mut committed) = (start, start, 0u64);
+        let result = loop {
+            // A failed row phase ends the run at its turn; launch nothing new behind it.
+            let failed = finished.values().any(|(_, written): &(_, Result<_, _>)| written.is_err());
+            while launch <= end && !failed {
+                let Ok(permit) = Arc::clone(&window).try_acquire_owned() else { break };
+                let (segment, slot) = (launch, Arc::new(permit));
+                running.push(
+                    self.write_rows(segment, anchor, loading, Some(Arc::clone(&slot)))
+                        .map(move |written| (segment, slot, written)),
+                );
+                launch += 1;
+            }
+            ArchiveMetrics::backfill_in_flight().set((running.len() + finished.len()) as f64);
+            if head > end {
+                break Ok(BackfillOutcome::Completed { segments: committed, stats });
+            }
+            if let Some((slot, written)) = finished.remove(&head) {
+                let written: SegmentWrite = match written {
+                    Ok(written) => written,
+                    Err(err) => break Err(err),
+                };
+                // Later row phases keep running while the marker is committed.
+                let commit = self.commit(written);
+                tokio::pin!(commit);
+                let outcome = loop {
+                    tokio::select! {
+                        biased;
+                        outcome = &mut commit => break outcome,
+                        Some((segment, slot, written)) = running.next() => {
+                            finished.insert(segment, (slot, written));
+                        }
+                    }
+                };
+                drop(slot);
+                if let Err(err) = outcome {
+                    break Err(err);
+                }
+                committed += 1;
+                stats.blocks += self.config.blocks_per_segment;
+                stats.bytes += written.bytes;
+                stats.puts += written.puts as u64;
+                stats.elapsed = started.elapsed();
+                ArchiveMetrics::backfill_segments().increment(1);
+                let rate = stats.blocks_per_sec();
+                let remaining = end - head;
+                info!(
+                    segment = head,
+                    committed,
+                    remaining,
+                    blocks_per_sec = rate,
+                    eta_secs = (remaining * self.config.blocks_per_segment) as f64 / rate,
+                    "backfilled segment"
+                );
+                head += 1;
+                continue;
+            }
+            tokio::select! {
+                biased;
+                () = &mut shutdown => {
+                    break Ok(BackfillOutcome::Interrupted { committed, stats });
+                }
+                Some((segment, slot, written)) = running.next() => {
+                    finished.insert(segment, (slot, written));
+                }
+            }
+        };
+        drop(running);
+        drop(finished);
+        // Dropped row phases may still have a blocking load or encode running; each holds its
+        // slot until it ends.
+        let _drained = window.acquire_many(window_size as u32).await;
+        ArchiveMetrics::backfill_in_flight().set(0.0);
+        result.map(|outcome| match outcome {
+            BackfillOutcome::Completed { segments, mut stats } => {
+                stats.elapsed = started.elapsed();
+                BackfillOutcome::Completed { segments, stats }
+            }
+            BackfillOutcome::Interrupted { committed, mut stats } => {
+                stats.elapsed = started.elapsed();
+                BackfillOutcome::Interrupted { committed, stats }
+            }
+            other => other,
+        })
+    }
+
+    /// Checks, before any backfill put, that the source holds blocks
+    /// `first_block(start)..=last_block(end)` and that segment `start` extends the archive's
+    /// highest marker.
+    pub async fn backfill_preflight(&self, start: u64, end: u64) -> Result<(), ArchiveError>
+    where
+        B: 'static,
+    {
+        let (first, last) = (self.config.first_block(start), self.config.last_block(end));
+        let source = Arc::clone(&self.source);
+        let availability = tokio::task::spawn_blocking(move || source.availability())
+            .await
+            .map_err(|e| ArchiveError::Local { reason: format!("availability failed: {e}") })??;
+        SegmentLoader::check_available(&availability, first)?;
+        self.source_header(last).await?;
+        let parent = self.source_header(first).await?.parent_hash;
+        self.require_predecessor(start, Some(parent)).await
+    }
+
+    /// Rebuilds published segment `segment` without writing and compares it with its marker.
+    pub async fn verify_published(&self, segment: u64) -> Result<(), ArchiveError>
+    where
+        B: 'static,
+    {
+        let session = self.archive.store.session();
+        if ExowareArchive::<S>::marker(&session, segment).await?.is_none() {
+            return Err(ArchiveError::unavailable(
+                crate::Family::Marker,
+                format!("marker {segment} is missing below the highest marker"),
+            ));
+        }
+        let written = self
+            .write_rows(segment, RowAnchor::PredecessorMarker, BatchLoading::Sequential, None)
+            .await?;
+        debug_assert_eq!(written.state, RowsState::AlreadyPublished, "no row was written");
+        Ok(())
+    }
 }
 
 /// Protobuf `PutRequest` size accounting by length only.
@@ -712,6 +1239,11 @@ impl PutSize {
         let entry = key + value;
         1 + Self::varint_len(entry) + entry
     }
+
+    /// Logical key and value bytes of `rows`.
+    pub fn rows_bytes(rows: &[(Bytes, Bytes)]) -> u64 {
+        rows.iter().map(|(key, value)| (key.len() + value.len()) as u64).sum()
+    }
 }
 
 #[cfg(test)]
@@ -723,8 +1255,9 @@ mod tests {
         ArchiveReader, ArchiveStore, AuditFinding, BlockCodec, ExowareStore, FORMAT_VERSION,
         Family, LocalAvailability, ProvisionOutcome, ReaderLimits, SegmentAuditor, StoreSession,
         test_utils::{
-            ChainFixture, FaultKind, FaultyStore, FixtureNode, PutFault, PutMatch, TEST_N,
-            TEST_TIMEOUT, TestSimulator, dump, fast_options, publish_through, publisher, reader,
+            ChainFixture, FaultKind, FaultyStore, FixtureNode, Injection, PutFault, PutMatch,
+            TEST_N, TEST_TIMEOUT, TestSimulator, dump, fast_options, publish_through, publisher,
+            reader,
         },
     };
 
@@ -1918,5 +2451,704 @@ mod tests {
             1 + 1 + 1 + 1 + 10,
             "empty value omitted from the encoding"
         );
+    }
+
+    /// Block cap of the standard fixture's backfill tests: segments 0..=4 are whole, block 40
+    /// is the start of the partial segment 5.
+    const BACKFILL_TARGET: u64 = 40;
+
+    /// A backfill of the standard fixture from the next segment with `concurrency`.
+    const fn backfill_request(concurrency: usize) -> BackfillRequest {
+        BackfillRequest {
+            from_segment: None,
+            target_block: BACKFILL_TARGET,
+            concurrency,
+            verify_existing: false,
+        }
+    }
+
+    /// Opens a publisher for `node` over `faulty` with `options`.
+    async fn faulty_publisher(
+        faulty: &Arc<FaultyStore<ExowareStore>>,
+        node: FixtureNode,
+        config: ArchiveConfig,
+        options: PublisherOptions,
+    ) -> SegmentPublisher<FaultyStore<ExowareStore>, FixtureNode> {
+        let verifier = node.fixture.verifier();
+        SegmentPublisher::open(
+            ExowareArchive::new(Arc::clone(faulty)),
+            Arc::new(node),
+            verifier,
+            config,
+            options,
+        )
+        .await
+        .expect("publisher opens")
+    }
+
+    /// Polls `condition` every 2 ms until it holds.
+    async fn until(condition: impl Fn() -> bool) {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// Highest marker segment of `archive`, if any.
+    async fn highest<S: ArchiveStore>(archive: &ExowareArchive<S>) -> Option<u64> {
+        ExowareArchive::<S>::highest_marker(&archive.store.session())
+            .await
+            .expect("highest marker")
+            .map(|h| h.segment)
+    }
+
+    /// Whether any logged put wrote a row matching `when`.
+    fn any_put(faulty: &FaultyStore<ExowareStore>, when: PutMatch) -> bool {
+        faulty.put_rows().iter().any(|rows| when.matches(0, rows))
+    }
+
+    /// Number of logged puts writing a row matching `when`.
+    fn count_puts(faulty: &FaultyStore<ExowareStore>, when: PutMatch) -> usize {
+        faulty.put_rows().iter().filter(|rows| when.matches(0, rows)).count()
+    }
+
+    /// A10: backfill at N = 1 and N = 4 writes exactly the rows and markers of the sequential
+    /// step loop, and a second run has no work and issues no put.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn backfill_matches_sequential_export() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture.config(TEST_N, 0, None);
+            let clean = clean_dump(&sim, "bf-parity-clean/", &fixture, 4).await;
+            for concurrency in [1, 4] {
+                let plain = sim.archive(&format!("bf-parity-{concurrency}/"), &config).await;
+                let faulty = Arc::new(FaultyStore::new(Arc::clone(&plain.store), vec![]));
+                let options = PublisherOptions { export_batch_blocks: 3, ..fast_options() };
+                let node = FixtureNode::new(Arc::clone(&fixture));
+                let p = faulty_publisher(&faulty, node, config, options).await;
+                let outcome =
+                    p.backfill(backfill_request(concurrency), std::future::pending()).await;
+                let Ok(BackfillOutcome::Completed { segments, stats }) = outcome else {
+                    panic!("N = {concurrency}: backfill completes, got {outcome:?}");
+                };
+                assert_eq!(segments, 5, "N = {concurrency}: segments 0..=4 committed");
+                assert_eq!(stats.blocks, 5 * TEST_N, "N = {concurrency}: committed blocks");
+                assert_eq!(
+                    stats.puts as usize,
+                    faulty.put_count() - 5,
+                    "N = {concurrency}: every data put is counted (the 5 marker puts are not)"
+                );
+                assert!(
+                    dump(plain.store.as_ref()).await == clean,
+                    "N = {concurrency}: byte-identical to the sequential export"
+                );
+                let puts = faulty.put_count();
+                assert_eq!(
+                    p.backfill(backfill_request(concurrency), std::future::pending()).await,
+                    Ok(BackfillOutcome::NoWork { next: 5, target_block: BACKFILL_TARGET }),
+                    "N = {concurrency}: the partial segment 5 is never published"
+                );
+                assert_eq!(faulty.put_count(), puts, "N = {concurrency}: a rerun puts nothing");
+            }
+        })
+        .await;
+    }
+
+    /// A8 range semantics: the plan ends at the last whole segment, a start above the next
+    /// segment is a gap refused before any put, a lower start skips published segments, and
+    /// `verify_existing` rebuilds them without writing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn backfill_range_boundaries() {
+        bounded(async {
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture.config(TEST_N, 0, None);
+            let request = |target_block, from_segment| BackfillRequest {
+                from_segment,
+                target_block,
+                concurrency: 1,
+                verify_existing: false,
+            };
+            assert_eq!(
+                request(39, None).plan(&config, 0).unwrap(),
+                BackfillPlan { verify: 0..0, publish: Some(0..=4) },
+                "a cap on a segment's last block includes that segment"
+            );
+            assert_eq!(
+                request(38, None).plan(&config, 0).unwrap(),
+                BackfillPlan { verify: 0..0, publish: Some(0..=3) },
+                "a partial final segment is excluded"
+            );
+            assert_eq!(
+                request(6, None).plan(&config, 0).unwrap(),
+                BackfillPlan { verify: 0..0, publish: None },
+                "no whole segment below the cap"
+            );
+            assert_eq!(
+                request(39, Some(1)).plan(&config, 3).unwrap(),
+                BackfillPlan { verify: 3..3, publish: Some(3..=4) },
+                "a lower start skips published segments"
+            );
+            assert_eq!(
+                BackfillRequest { verify_existing: true, ..request(39, Some(1)) }
+                    .plan(&config, 3)
+                    .unwrap(),
+                BackfillPlan { verify: 1..3, publish: Some(3..=4) },
+                "verify_existing rebuilds published segments from the start"
+            );
+            assert_eq!(
+                request(39, Some(4)).plan(&config, 3).unwrap_err(),
+                ArchiveError::BackfillGap { requested: 4, next: 3 },
+                "a start above the next segment is a gap"
+            );
+            assert_eq!(
+                BackfillPlan { verify: 1..3, publish: Some(3..=4) }.source_segments(),
+                Some(1..=4),
+                "verified and published segments are read"
+            );
+            assert_eq!(
+                BackfillPlan { verify: 1..3, publish: None }.source_segments(),
+                Some(1..=2),
+                "verification alone reads the verified segments"
+            );
+            assert_eq!(
+                BackfillPlan { verify: 3..3, publish: None }.source_segments(),
+                None,
+                "nothing to read"
+            );
+            assert!(
+                matches!(
+                    BackfillRequest { concurrency: 0, ..request(39, None) }.plan(&config, 0),
+                    Err(ArchiveError::InvalidConfig { .. })
+                ),
+                "concurrency 0 is refused"
+            );
+
+            let sim = TestSimulator::start().await;
+            let plain = sim.archive("bf-range/", &config).await;
+            let faulty = Arc::new(FaultyStore::new(Arc::clone(&plain.store), vec![]));
+            let node = FixtureNode::new(Arc::clone(&fixture));
+            let p = faulty_publisher(&faulty, node, config, fast_options()).await;
+            assert_eq!(
+                p.backfill(
+                    BackfillRequest { from_segment: Some(1), ..backfill_request(1) },
+                    std::future::pending()
+                )
+                .await,
+                Err(ArchiveError::BackfillGap { requested: 1, next: 0 }),
+                "gap refused"
+            );
+            assert_eq!(faulty.put_count(), 0, "a refused gap issues no put");
+            let capped = BackfillRequest { target_block: 22, ..backfill_request(1) };
+            assert!(
+                matches!(
+                    p.backfill(capped, std::future::pending()).await,
+                    Ok(BackfillOutcome::Completed { segments: 2, .. })
+                ),
+                "cap 22 publishes segments 0 and 1"
+            );
+            assert_eq!(highest(&plain).await, Some(1), "nothing past the cap");
+            let puts = faulty.put_count();
+            let verify = BackfillRequest {
+                from_segment: Some(0),
+                target_block: 22,
+                concurrency: 1,
+                verify_existing: true,
+            };
+            assert_eq!(
+                p.backfill(verify, std::future::pending()).await,
+                Ok(BackfillOutcome::NoWork { next: 2, target_block: 22 }),
+                "verified segments are not counted as work"
+            );
+            assert_eq!(faulty.put_count(), puts, "verification writes nothing");
+        })
+        .await;
+    }
+
+    /// A10 barrier test: with marker 1 held at N = 4, rows of later segments are in the store
+    /// but no read sees them, state falls back at the old H, and the audit reports them
+    /// unmarked; releasing the marker completes byte-identically.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speculative_rows_stay_invisible() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture.config(TEST_N, 0, None);
+            let clean = clean_dump(&sim, "bf-invisible-clean/", &fixture, 4).await;
+            let plain = sim.archive("bf-invisible/", &config).await;
+            let faulty = Arc::new(FaultyStore::new(Arc::clone(&plain.store), vec![]));
+            let gate = faulty.gate(PutMatch::MarkerOf(1));
+            let node = FixtureNode::new(Arc::clone(&fixture));
+            let p = faulty_publisher(&faulty, node, config, fast_options()).await;
+            let observe = async {
+                gate.reached(1).await;
+                until(|| (2..=4).all(|segment| any_put(&faulty, PutMatch::IndexRowsOf(segment))))
+                    .await;
+                let stored = dump(plain.store.as_ref()).await;
+                assert!(
+                    stored.iter().any(|(key, _)| *key == ArchiveKey::block(Family::Header, 16)),
+                    "rows of segment 2 are in the store"
+                );
+                assert_eq!(highest(&plain).await, Some(0), "marker 1 is held");
+
+                let node = FixtureNode {
+                    state_only_at: Some(7),
+                    ..FixtureNode::new(Arc::clone(&fixture))
+                };
+                let state_reads = Arc::clone(&node.state_reads);
+                let r = reader(plain.clone(), node).await;
+                assert_eq!(
+                    r.block(16).await.unwrap_err(),
+                    ArchiveError::NotArchived { block: 16, highest: Some(7) },
+                    "number reads stop at H"
+                );
+                assert_eq!(
+                    r.block_number_by_hash(fixture.blocks[16].hash()).await.unwrap(),
+                    None,
+                    "hash locators stop at H"
+                );
+                assert_eq!(
+                    r.transaction_by_hash(fixture.blocks[16].body.transactions[0].tx_hash())
+                        .await
+                        .unwrap(),
+                    None,
+                    "tx locators stop at H"
+                );
+                let filter = crate::LogFilter {
+                    from: 16,
+                    to: 16,
+                    addresses: vec![],
+                    topics: Default::default(),
+                };
+                assert!(
+                    matches!(
+                        r.logs(&filter).await,
+                        Err(ArchiveError::NotArchived { block: 16, .. })
+                    ),
+                    "log ranges stop at H"
+                );
+                let sparse = fixture.sparse;
+                assert_eq!(
+                    r.account_at(sparse, 7).await.unwrap(),
+                    fixture.states[7].accounts.get(&sparse).copied(),
+                    "the state at H comes from the node"
+                );
+                assert_eq!(
+                    std::mem::take(&mut *state_reads.lock().unwrap()),
+                    vec![7],
+                    "state falls back at the old H = 7, ignoring the unmarked change at 8"
+                );
+                let auditor = SegmentAuditor::new(plain.clone(), config, fixture.verifier());
+                assert!(
+                    auditor.audit_segment(0).await.unwrap().is_clean(),
+                    "segment 0 audits clean though block 8's rows follow it"
+                );
+                for segment in 1..=4 {
+                    assert_eq!(
+                        auditor.audit_segment(segment).await.unwrap().findings,
+                        vec![AuditFinding::MarkerMissing],
+                        "segment {segment} is unmarked"
+                    );
+                }
+                gate.release(1);
+            };
+            let (outcome, ()) =
+                tokio::join!(p.backfill(backfill_request(4), std::future::pending()), observe);
+            assert!(
+                matches!(outcome, Ok(BackfillOutcome::Completed { segments: 5, .. })),
+                "completes after the release, got {outcome:?}"
+            );
+            assert!(dump(plain.store.as_ref()).await == clean, "byte-identical after release");
+        })
+        .await;
+    }
+
+    /// A3: an equal marker `k` written by someone else during block puts or during index puts
+    /// (seen by the recheck after an ambiguous put) or before the commit stops this writer's
+    /// puts for `k`, and the run completes; a differing one quarantines.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn backfill_marker_races() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture.config(TEST_N, 0, None);
+            let clean = clean_dump(&sim, "bf-race-clean/", &fixture, 4).await;
+            // The other writer publishes all of segment 1: its rows, then its marker.
+            let (marker_1, equal) = {
+                let probe = sim.archive("bf-race-probe/", &config).await;
+                let p = publisher(probe, FixtureNode::new(Arc::clone(&fixture)), config).await;
+                let rows = p.build_segment(1).await.unwrap();
+                let mut equal = rows.rows;
+                equal.push((ArchiveKey::marker(1), Bytes::from(rows.marker.encode())));
+                (rows.marker, equal)
+            };
+            let small =
+                PublisherOptions { export_batch_blocks: 2, max_batch_rows: 4, ..fast_options() };
+            let one_index_put = PublisherOptions { export_batch_blocks: 2, ..fast_options() };
+            let (first_block_put, first_index_put) =
+                (PutMatch::BlockRows { first: 8, last: 9 }, PutMatch::IndexRowsOf(1));
+            let segment_1_puts = |faulty: &FaultyStore<ExowareStore>| {
+                (
+                    count_puts(faulty, PutMatch::BlockRows { first: 8, last: 15 }),
+                    count_puts(faulty, PutMatch::IndexRowsOf(1)),
+                )
+            };
+            let (sim, fixture) = (&sim, &fixture);
+            let reference = |options| async move {
+                let plain =
+                    sim.archive(&format!("bf-race-ref-{}/", options == small), &config).await;
+                let faulty = Arc::new(FaultyStore::new(Arc::clone(&plain.store), vec![]));
+                let node = FixtureNode::new(Arc::clone(fixture));
+                let p = faulty_publisher(&faulty, node, config, options).await;
+                p.backfill(backfill_request(1), std::future::pending()).await.unwrap();
+                segment_1_puts(&faulty)
+            };
+            let (small_blocks, _) = reference(small).await;
+            let (one_index_blocks, one_index_puts) = reference(one_index_put).await;
+            assert_eq!(one_index_puts, 1, "segment 1's index rows fit in one put");
+            let fail_once = |when| vec![PutFault { when, kind: FaultKind::Fail, times: 1 }];
+            for (case, when, faults, options, expected) in [
+                ("block puts", first_block_put, fail_once(first_block_put), small, (1, 0)),
+                (
+                    "index puts",
+                    first_index_put,
+                    fail_once(first_index_put),
+                    small,
+                    (small_blocks, 1),
+                ),
+                ("before commit", first_index_put, vec![], one_index_put, (one_index_blocks, 1)),
+            ] {
+                let plain =
+                    sim.archive(&format!("bf-race-{}/", case.replace(' ', "-")), &config).await;
+                let faulty =
+                    Arc::new(
+                        FaultyStore::new(Arc::clone(&plain.store), faults)
+                            .with_injection(Injection { when, rows: equal.clone(), times: 1 }),
+                    );
+                let node = FixtureNode::new(Arc::clone(fixture));
+                let p = faulty_publisher(&faulty, node, config, options).await;
+                let outcome = p.backfill(backfill_request(1), std::future::pending()).await;
+                assert!(
+                    matches!(outcome, Ok(BackfillOutcome::Completed { segments: 5, .. })),
+                    "{case}: completes, got {outcome:?}"
+                );
+                assert!(dump(plain.store.as_ref()).await == clean, "{case}: byte-identical");
+                assert_eq!(
+                    count_puts(&faulty, PutMatch::MarkerOf(1)),
+                    0,
+                    "{case}: this writer never puts marker 1"
+                );
+                assert_eq!(
+                    segment_1_puts(&faulty),
+                    expected,
+                    "{case}: (block puts, index puts) of segment 1 stop where the marker was seen"
+                );
+            }
+
+            let plain = sim.archive("bf-race-differs/", &config).await;
+            let bogus = SegmentMarker { digest: B256::repeat_byte(0xbb), ..marker_1 };
+            let faulty = Arc::new(
+                FaultyStore::new(Arc::clone(&plain.store), fail_once(first_block_put))
+                    .with_injection(Injection {
+                        when: first_block_put,
+                        rows: vec![(ArchiveKey::marker(1), Bytes::from(bogus.encode()))],
+                        times: 1,
+                    }),
+            );
+            let node = FixtureNode::new(Arc::clone(fixture));
+            let p = faulty_publisher(&faulty, node, config, small).await;
+            assert_eq!(
+                p.backfill(backfill_request(1), std::future::pending()).await,
+                Err(ArchiveError::Quarantined {
+                    segment: 1,
+                    stored: bogus.digest,
+                    local: marker_1.digest
+                }),
+                "a differing marker quarantines"
+            );
+            assert_eq!(count_puts(&faulty, PutMatch::Marker), 1, "only marker 0 was put");
+        })
+        .await;
+    }
+
+    /// A3: a speculative segment whose first parent does not match the source's hash of the
+    /// block before is refused before its first put; earlier segments still commit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speculative_linkage_is_checked_before_rows() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture.config(TEST_N, 0, None);
+            let plain = sim.archive("bf-link/", &config).await;
+            let faulty = Arc::new(FaultyStore::new(Arc::clone(&plain.store), vec![]));
+            let gate = faulty.gate(PutMatch::MarkerOf(0));
+            let mut node = FixtureNode::new(Arc::clone(&fixture));
+            let mut forged = fixture.blocks[16].header.clone();
+            forged.parent_hash = B256::repeat_byte(0x77);
+            node.header_overrides.insert(16, forged);
+            let header_reads = Arc::clone(&node.header_reads);
+            let options = PublisherOptions { export_batch_blocks: 1, ..fast_options() };
+            let p = faulty_publisher(&faulty, node, config, options).await;
+            let release = async {
+                gate.reached(1).await;
+                until(|| header_reads.lock().unwrap().contains(&15)).await;
+                gate.release(1);
+            };
+            let (outcome, ()) =
+                tokio::join!(p.backfill(backfill_request(4), std::future::pending()), release);
+            assert_eq!(
+                outcome,
+                Err(ArchiveError::SourceLinkMismatch {
+                    segment: 2,
+                    block: 16,
+                    source_hash: fixture.blocks[15].hash(),
+                    parent_hash: B256::repeat_byte(0x77),
+                }),
+                "segment 2 is refused"
+            );
+            assert!(
+                !any_put(&faulty, PutMatch::BlockRows { first: 16, last: 23 })
+                    && !any_put(&faulty, PutMatch::IndexRowsOf(2)),
+                "no row of segment 2 was put"
+            );
+            assert_eq!(highest(&plain).await, Some(1), "markers stop at 1");
+        })
+        .await;
+    }
+
+    /// A3: exhausted write recovery fails the run with markers stopping at `k − 1`, and a lost
+    /// acknowledgement of a marker put is recovered by the recheck.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn backfill_write_recovery() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture.config(TEST_N, 0, None);
+            let clean = clean_dump(&sim, "bf-recovery-clean/", &fixture, 4).await;
+
+            let plain = sim.archive("bf-exhausted/", &config).await;
+            let fault = PutFault {
+                when: PutMatch::BlockRows { first: 16, last: 23 },
+                kind: FaultKind::Fail,
+                times: 100,
+            };
+            let faulty = Arc::new(FaultyStore::new(Arc::clone(&plain.store), vec![fault]));
+            let node = FixtureNode::new(Arc::clone(&fixture));
+            let p = faulty_publisher(&faulty, node, config, fast_options()).await;
+            assert_eq!(
+                p.backfill(backfill_request(4), std::future::pending()).await,
+                Err(ArchiveError::store("put", "injected failure")),
+                "exhausted recovery fails the run"
+            );
+            assert_eq!(highest(&plain).await, Some(1), "markers stop at 1");
+            assert_eq!(
+                count_puts(&faulty, PutMatch::BlockRows { first: 16, last: 23 }),
+                p.options.max_put_attempts,
+                "segment 2's first put is tried exactly max_put_attempts times"
+            );
+
+            let plain = sim.archive("bf-marker-ack/", &config).await;
+            let fault =
+                PutFault { when: PutMatch::MarkerOf(2), kind: FaultKind::LostAck, times: 1 };
+            let faulty = Arc::new(FaultyStore::new(Arc::clone(&plain.store), vec![fault]));
+            let node = FixtureNode::new(Arc::clone(&fixture));
+            let p = faulty_publisher(&faulty, node, config, fast_options()).await;
+            let outcome = p.backfill(backfill_request(4), std::future::pending()).await;
+            assert!(
+                matches!(outcome, Ok(BackfillOutcome::Completed { segments: 5, .. })),
+                "a lost marker ack is recovered, got {outcome:?}"
+            );
+            assert_eq!(count_puts(&faulty, PutMatch::MarkerOf(2)), 1, "marker 2 is not put again");
+            assert!(dump(plain.store.as_ref()).await == clean, "byte-identical");
+        })
+        .await;
+    }
+
+    /// A7: with a slow head-of-line segment, the window counts finished segments waiting for
+    /// their commit, so no segment past the first N is loaded or written until the head
+    /// commits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn backfill_window_is_bounded() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture.config(TEST_N, 0, None);
+            let plain = sim.archive("bf-window/", &config).await;
+            let faulty = Arc::new(FaultyStore::new(Arc::clone(&plain.store), vec![]));
+            let gate = faulty.gate(PutMatch::BlockRows { first: 0, last: 7 });
+            let node = FixtureNode::new(Arc::clone(&fixture));
+            let header_reads = Arc::clone(&node.header_reads);
+            let options = PublisherOptions { export_batch_blocks: 2, ..fast_options() };
+            let p = faulty_publisher(&faulty, node, config, options).await;
+            let observe = async {
+                gate.reached(1).await;
+                until(|| (1..=3).all(|segment| any_put(&faulty, PutMatch::IndexRowsOf(segment))))
+                    .await;
+                // Segments 1..=3 are finished and queued behind segment 0; give a wrongly
+                // freed slot time to launch segment 4.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let reads = header_reads.lock().unwrap().clone();
+                assert!(
+                    !reads.iter().any(|block| (32..39).contains(block)),
+                    "segment 4 is not loaded while 4 segments are in the window: {reads:?}"
+                );
+                assert!(
+                    !any_put(&faulty, PutMatch::BlockRows { first: 32, last: 39 }),
+                    "segment 4 is not written while 4 segments are in the window"
+                );
+                assert_eq!(highest(&plain).await, None, "nothing is committed");
+                gate.release(usize::MAX >> 4);
+            };
+            let (outcome, ()) =
+                tokio::join!(p.backfill(backfill_request(4), std::future::pending()), observe);
+            assert!(
+                matches!(outcome, Ok(BackfillOutcome::Completed { segments: 5, .. })),
+                "completes, got {outcome:?}"
+            );
+        })
+        .await;
+    }
+
+    /// A7: at N = 1 the next batch is loaded while the current batch's puts are in flight;
+    /// the live path loads it only after them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sequential_backfill_prefetches_next_batch() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture.config(TEST_N, 0, None);
+            let options = PublisherOptions { export_batch_blocks: 2, ..fast_options() };
+            for prefetch in [true, false] {
+                let plain = sim.archive(&format!("bf-prefetch-{prefetch}/"), &config).await;
+                let faulty = Arc::new(FaultyStore::new(Arc::clone(&plain.store), vec![]));
+                let gate = faulty.gate(PutMatch::BlockRows { first: 0, last: 1 });
+                let node = FixtureNode::new(Arc::clone(&fixture));
+                let header_reads = Arc::clone(&node.header_reads);
+                let p = faulty_publisher(&faulty, node, config, options).await;
+                let observe = async {
+                    gate.reached(1).await;
+                    if prefetch {
+                        until(|| header_reads.lock().unwrap().contains(&2)).await;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        assert!(
+                            !header_reads.lock().unwrap().contains(&2),
+                            "the live path does not load batch 2 during batch 1's puts"
+                        );
+                    }
+                    gate.release(1);
+                };
+                let run = async {
+                    if prefetch {
+                        let outcome = p.backfill(backfill_request(1), std::future::pending()).await;
+                        assert!(
+                            matches!(outcome, Ok(BackfillOutcome::Completed { segments: 5, .. })),
+                            "completes, got {outcome:?}"
+                        );
+                    } else {
+                        assert!(
+                            matches!(
+                                p.publish_segment(0).await,
+                                Ok(PublishOutcome::Published { .. })
+                            ),
+                            "the live path publishes segment 0"
+                        );
+                    }
+                };
+                tokio::join!(run, observe);
+            }
+        })
+        .await;
+    }
+
+    /// A10: shutdown while a put's outcome is unknown ends the run without a marker past the
+    /// committed ones, and a rerun completes byte-identically.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn backfill_shutdown_during_ambiguous_put() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture.config(TEST_N, 0, None);
+            let clean = clean_dump(&sim, "bf-shutdown-clean/", &fixture, 4).await;
+            let plain = sim.archive("bf-shutdown/", &config).await;
+            let fault = PutFault {
+                when: PutMatch::BlockRows { first: 16, last: 23 },
+                kind: FaultKind::LostAck,
+                times: 1,
+            };
+            let faulty = Arc::new(FaultyStore::new(Arc::clone(&plain.store), vec![fault]));
+            let slow = PublisherOptions {
+                initial_backoff: Duration::from_secs(30),
+                max_backoff: Duration::from_secs(30),
+                ..fast_options()
+            };
+            let node = FixtureNode::new(Arc::clone(&fixture));
+            let p = faulty_publisher(&faulty, node, config, slow).await;
+            let shutdown = async {
+                until(|| any_put(&faulty, PutMatch::BlockRows { first: 16, last: 23 })).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            let started = Instant::now();
+            let outcome = p.backfill(backfill_request(4), shutdown).await;
+            assert!(started.elapsed() < Duration::from_secs(20), "shutdown ends the 30 s backoff");
+            let Ok(BackfillOutcome::Interrupted { committed, .. }) = outcome else {
+                panic!("interrupted, got {outcome:?}");
+            };
+            assert!(committed <= 2, "segment 2 cannot commit, committed {committed}");
+            assert_eq!(
+                highest(&plain).await,
+                committed.checked_sub(1),
+                "no marker past the committed segments"
+            );
+            let p = faulty_publisher(
+                &faulty,
+                FixtureNode::new(Arc::clone(&fixture)),
+                config,
+                fast_options(),
+            )
+            .await;
+            let outcome = p.backfill(backfill_request(4), std::future::pending()).await;
+            assert!(
+                matches!(outcome, Ok(BackfillOutcome::Completed { segments, .. }) if segments == 5 - committed),
+                "the rerun completes the rest, got {outcome:?}"
+            );
+            assert!(dump(plain.store.as_ref()).await == clean, "byte-identical");
+        })
+        .await;
+    }
+
+    /// A5: missing local data fails before any put with the table and block named; pruned
+    /// senders are recovered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn backfill_source_eligibility() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture.config(TEST_N, 0, None);
+            let clean = clean_dump(&sim, "bf-source-clean/", &fixture, 4).await;
+            let plain = sim.archive("bf-source/", &config).await;
+            let faulty = Arc::new(FaultyStore::new(Arc::clone(&plain.store), vec![]));
+            let mut node = FixtureNode::new(Arc::clone(&fixture));
+            node.availability.receipts = 20;
+            let p = faulty_publisher(&faulty, node, config, fast_options()).await;
+            assert_eq!(
+                p.backfill(backfill_request(1), std::future::pending()).await,
+                Err(ArchiveError::LocalDataPruned { table: "receipts", block: 0, earliest: 20 }),
+                "pruned receipts fail"
+            );
+            assert_eq!(faulty.put_count(), 0, "no put");
+
+            let mut node = FixtureNode::new(Arc::clone(&fixture));
+            node.senders_pruned = true;
+            let p = faulty_publisher(&faulty, node, config, fast_options()).await;
+            assert!(
+                matches!(
+                    p.backfill(backfill_request(4), std::future::pending()).await,
+                    Ok(BackfillOutcome::Completed { segments: 5, .. })
+                ),
+                "pruned senders are recovered"
+            );
+            assert!(dump(plain.store.as_ref()).await == clean, "byte-identical");
+        })
+        .await;
     }
 }

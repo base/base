@@ -5,6 +5,12 @@
 mod args;
 pub use args::{DEFAULT_MIN_RETENTION_MARGIN, DEFAULT_SEGMENT_BLOCKS, ExowareArchiveArgs};
 
+mod backfill;
+pub use backfill::{
+    ArchiveBackfill, ArchiveBackfillArgs, BackfillError, MAX_BACKFILL_CONCURRENCY, PersistedHead,
+    SourceEligibility,
+};
+
 mod source;
 pub use source::{ArchiveProvider, ProviderSource};
 

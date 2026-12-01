@@ -34,6 +34,9 @@ reth-rpc-eth-types.workspace = true
 reth-primitives-traits = { workspace = true, features = ["rpc-compat"] }
 reth-transaction-pool.workspace = true
 reth-trie-common.workspace = true
+reth-db-api.workspace = true
+reth-provider.workspace = true
+reth-tasks.workspace = true
 
 # ethereum
 revm.workspace = true
@@ -55,6 +58,7 @@ clap = { workspace = true, features = ["derive"] }
 humantime.workspace = true
 eyre.workspace = true
 tracing.workspace = true
+thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
 
 [dev-dependencies]
@@ -68,6 +72,7 @@ base-node-runner = { workspace = true, features = ["test-utils"] }
 exoware-simulator.workspace = true
 reth-node-core.workspace = true
 reth-rpc.workspace = true
+reth-provider = { workspace = true, features = ["test-utils"] }
 alloy-genesis.workspace = true
 alloy-rpc-client.workspace = true
 serde_json = { workspace = true, features = ["std"] }

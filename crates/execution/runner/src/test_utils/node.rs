@@ -1,6 +1,12 @@
 //! Local node setup with Base Sepolia chainspec
 
-use std::{any::Any, fmt, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    any::Any,
+    fmt,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use alloy_provider::RootProvider;
 use alloy_rpc_client::RpcClient;
@@ -215,6 +221,12 @@ impl LocalNode {
     /// Build an Engine API client that talks to the node's IPC endpoint.
     pub fn engine_api(&self) -> Result<EngineApi<crate::test_utils::engine::IpcEngine>> {
         EngineApi::<crate::test_utils::engine::IpcEngine>::new(self.engine_ipc_path.clone())
+    }
+
+    /// Data directory of the node: MDBX lives in it directly, with `static_files/` and
+    /// `rocksdb/` inside it.
+    pub fn datadir(&self) -> &Path {
+        &self._db_path
     }
 
     /// Clone the underlying blockchain provider so callers can inspect chain state.
