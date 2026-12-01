@@ -29,6 +29,31 @@ pub enum ChainState {
     Stalled(Address),
 }
 
+/// What [`AncestorResolver::queue_chain`] learned about a game's direct parent before walking
+/// older ancestors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentRead {
+    /// The walk does not read the parent (see [`AncestorResolver::walk_reads_parent`]).
+    Skipped,
+    /// The read failed or was refused.
+    Unavailable,
+    /// The parent is resolved.
+    Resolved,
+    /// The parent is not resolved.
+    Unresolved,
+}
+
+impl ParentRead {
+    /// Converts the outcome of a parent read: `None` is a failed or refused read.
+    pub const fn from_read(resolved: Option<bool>) -> Self {
+        match resolved {
+            None => Self::Unavailable,
+            Some(true) => Self::Resolved,
+            Some(false) => Self::Unresolved,
+        }
+    }
+}
+
 /// Per-scan state shared by every ancestor walk of one discovery scan.
 #[derive(Debug)]
 pub struct AncestorScan {
@@ -471,18 +496,20 @@ impl AncestorResolver {
         // have had to read before going further.
         let unknown_parent = (!link_cached || self.resolved_games.contains_key(&direct_parent))
             && !scan.visited.contains_key(&direct_parent);
-        let parent_resolved = if !self.walk_reads_parent(direct_parent, scan) {
-            None
+        let parent_read = if !self.walk_reads_parent(direct_parent, scan) {
+            ParentRead::Skipped
         } else if let Some(stalled) = self.known_stall(direct_parent, scan) {
-            Some(self.read_in_stall_window(direct_parent, stalled, scan, verifier_client).await)
+            ParentRead::from_read(
+                self.read_in_stall_window(direct_parent, stalled, scan, verifier_client).await,
+            )
         } else {
-            Some(self.is_resolved(direct_parent, scan, verifier_client).await)
+            ParentRead::from_read(self.is_resolved(direct_parent, scan, verifier_client).await)
         };
-        if parent_resolved == Some(None) && unknown_parent {
+        if parent_read == ParentRead::Unavailable && unknown_parent {
             scan.visited.insert(game_address, ChainState::Waiting);
             return ChainState::Waiting;
         }
-        if parent_resolved == Some(Some(true)) {
+        if parent_read == ParentRead::Resolved {
             scan.visited.insert(direct_parent, ChainState::Ready);
             if scan.resolves.len() < Self::MAX_RESOLVES_PER_SCAN {
                 scan.queue_resolve(game_address, Some(direct_parent));
@@ -490,8 +517,9 @@ impl AncestorResolver {
             scan.visited.insert(game_address, ChainState::Ready);
             return ChainState::Ready;
         }
-        let (chain, stop, mut state) =
-            self.walk_links(game_address, parent_resolved.is_some(), scan, verifier_client).await;
+        let (chain, stop, mut state) = self
+            .walk_links(game_address, parent_read != ParentRead::Skipped, scan, verifier_client)
+            .await;
         for (index, ancestor) in chain.iter().enumerate() {
             let child = chain.get(index + 1).copied().unwrap_or(game_address);
             let parent = index.checked_sub(1).and_then(|older| chain.get(older).copied()).or(stop);
@@ -502,10 +530,10 @@ impl AncestorResolver {
                 }
                 // The parent's read failed or was refused: a ready chain waits, and any other
                 // state is kept.
-                ChainState::Ready if is_parent && parent_resolved == Some(None) => {
+                ChainState::Ready if is_parent && parent_read == ParentRead::Unavailable => {
                     ChainState::Waiting
                 }
-                _ if is_parent && parent_resolved == Some(None) => state,
+                _ if is_parent && parent_read == ParentRead::Unavailable => state,
                 _ => {
                     self.advance_ancestor(*ancestor, parent, child, state, scan, verifier_client)
                         .await
