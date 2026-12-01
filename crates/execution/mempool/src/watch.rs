@@ -177,8 +177,10 @@ impl Watches {
 
 #[cfg(test)]
 mod tests {
+    use alloy_primitives::Address;
+
     use super::*;
-    use crate::{Arena, Cond, Op, Subject};
+    use crate::{Arena, Cond, Op, StorageSlot, Subject};
 
     fn conds(n: usize) -> Vec<CondRef> {
         let mut arena = Arena::<EntryId, ()>::default();
@@ -188,8 +190,7 @@ mod tests {
     #[test]
     fn set_visits_only_flipped_conditions() {
         let mut watches = Watches::default();
-        let slot =
-            crate::StorageSlot { address: alloy_primitives::Address::ZERO, slot: U256::ZERO };
+        let slot = StorageSlot { address: Address::ZERO, slot: U256::ZERO };
         let key = Key::Storage(slot);
         let tests = [(Op::Lt, 10), (Op::Ge, 20), (Op::Eq, 15), (Op::Ne, 30), (Op::Gt, 100)];
         let cond = conds(tests.len());

@@ -443,13 +443,14 @@ impl<T> Pool<T> {
 
 #[cfg(test)]
 mod tests {
-    use core::num::{NonZeroU16, NonZeroUsize};
+    use core::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 
     use alloy_primitives::{Address, B256, U256};
 
     use super::*;
     use crate::{
-        Admission, BudgetLimits, Cond, Field, Final, NotNow, Op, StorageSlot, Subject, Window,
+        Admission, BudgetLimits, Cond, Field, Final, NotNow, Op, Ratio, StorageSlot, Subject,
+        Window,
         test_utils::{Edits, TestTx, World, tx_hash},
     };
 
@@ -965,10 +966,8 @@ mod tests {
         tx.l1_units = 100;
         admit(&world, &mut pool, &tx);
         assert_eq!(pool.ready_len(), 1);
-        let prices = Prices {
-            l1: crate::Ratio { num: U256::from(10), den: core::num::NonZeroU64::MIN },
-            ..Prices::ZERO
-        };
+        let prices =
+            Prices { l1: Ratio { num: U256::from(10), den: NonZeroU64::MIN }, ..Prices::ZERO };
         set_env(&mut pool, Env { prices, ..world.env });
         assert!(status(&pool, 0).unwrap().1.contains(Wait::Funds));
     }
