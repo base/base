@@ -40,7 +40,7 @@ impl<T> Pool<T> {
         let mut fx = Effects::default();
         if !self.unexplained.is_empty() {
             let changed = self.env.changed_keys(&env).collect();
-            self.release_unexplained(&env, &changed, &HashSet::default());
+            self.release_unexplained(&changed, &HashSet::default());
         }
         self.apply_env(env, &mut fx);
         self.settle(&mut fx);
@@ -71,6 +71,8 @@ impl<T> Pool<T> {
     fn step(&mut self, block: &Block, direction: Direction, env: Env) -> Effects<T> {
         let mut fx = Effects::default();
         let track_unexplained = !self.unexplained.is_empty();
+        // Balance and nonce of every account whose state changed, code included, and every
+        // storage slot that changed.
         let mut changed_keys = HashSet::<Key>::default();
         let mut moved_lanes = HashSet::<LaneIdx>::default();
         let mut doomed = Vec::new();
@@ -163,7 +165,7 @@ impl<T> Pool<T> {
 
         if track_unexplained {
             changed_keys.extend(self.env.changed_keys(&env));
-            self.release_unexplained(&env, &changed_keys, &moved_lanes);
+            self.release_unexplained(&changed_keys, &moved_lanes);
         }
         self.bury(doomed, &mut fx);
         self.apply_env(env, &mut fx);
@@ -171,31 +173,27 @@ impl<T> Pool<T> {
         fx
     }
 
-    /// Clears [`crate::Wait::Unexplained`] on the transactions that depend on a value about to
-    /// change: their lane's next nonce, the balance of an account they charge, a key one of
-    /// their conditions reads (the base fee and gas limit for every transaction), or the
-    /// rollup fee prices of `env`.
-    fn release_unexplained(
-        &mut self,
-        env: &Env,
-        changed: &HashSet<Key>,
-        moved_lanes: &HashSet<LaneIdx>,
-    ) {
-        let prices_changed = self.env.prices != env.prices;
-        let released: Vec<EntryId> = self
-            .unexplained
-            .iter()
-            .copied()
-            .filter(|id| {
-                let entry = &self.entries[*id];
-                prices_changed
-                    || moved_lanes.contains(&entry.lane)
-                    || entry.charges.iter().any(|live| {
-                        changed.contains(&Key::Balance(self.accounts[live.account].address))
-                    })
-                    || entry.conds.iter().any(|live| changed.contains(&live.pred.key))
-            })
-            .collect();
+    /// Clears [`crate::Wait::Unexplained`] on the transactions whose failure a change may
+    /// explain: their lane's next nonce moved, the state of an account they charge changed
+    /// (`changed` then holds its balance and nonce keys), or a key one of their user
+    /// conditions reads changed. The base fee, the gas limit, the window and the prices do not
+    /// release them: each has its own wait, so a change of it explains no failure.
+    fn release_unexplained(&mut self, changed: &HashSet<Key>, moved_lanes: &HashSet<LaneIdx>) {
+        let released: Vec<EntryId> =
+            self.unexplained
+                .iter()
+                .copied()
+                .filter(|id| {
+                    let entry = &self.entries[*id];
+                    moved_lanes.contains(&entry.lane)
+                        || entry.charges.iter().any(|live| {
+                            changed.contains(&Key::Balance(self.accounts[live.account].address))
+                        })
+                        || entry.conds.iter().any(|live| {
+                            live.kind == CondKind::User && changed.contains(&live.pred.key)
+                        })
+                })
+                .collect();
         for id in released {
             self.unexplained.remove(&id);
             self.entries[id].unexplained = false;

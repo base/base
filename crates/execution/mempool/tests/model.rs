@@ -80,16 +80,31 @@ impl Check {
     }
 }
 
-/// Whether a condition holds for every value.
-fn always(cond: &Cond) -> bool {
-    matches!((cond.op, cond.value), (Op::Ge, v) if v.is_zero())
-        || matches!((cond.op, cond.value), (Op::Le, v) if v == U256::MAX)
+/// The largest value a condition's field can read.
+fn field_max(cond: &Cond) -> U256 {
+    cond.subject.field().read(U256::MAX)
 }
 
-/// Whether a condition holds for no value.
+/// Whether a condition holds for every value its field can read.
+fn always(cond: &Cond) -> bool {
+    let (v, max) = (cond.value, field_max(cond));
+    match cond.op {
+        Op::Ge => v.is_zero(),
+        Op::Le => v >= max,
+        Op::Lt | Op::Ne => v > max,
+        Op::Gt | Op::Eq => false,
+    }
+}
+
+/// Whether a condition holds for no value its field can read.
 fn never(cond: &Cond) -> bool {
-    matches!((cond.op, cond.value), (Op::Lt, v) if v.is_zero())
-        || matches!((cond.op, cond.value), (Op::Gt, v) if v == U256::MAX)
+    let (v, max) = (cond.value, field_max(cond));
+    match cond.op {
+        Op::Lt => v.is_zero(),
+        Op::Gt => v >= max,
+        Op::Ge | Op::Eq => v > max,
+        Op::Le | Op::Ne => false,
+    }
 }
 
 /// Whether a transaction uses the validity budget: it has a condition that can fail.
@@ -371,10 +386,11 @@ impl Model {
             if !standing.0 {
                 return refuse(Admission::NotNow(NotNow::AccountFull));
             }
+            // Outside the newcomer's lane first: its own lane only when nothing else is Parked.
             let victim = named
                 .into_iter()
                 .filter(|i| current.status[*i] == Status::Parked)
-                .min_by_key(|i| current.standing[*i]);
+                .min_by_key(|i| (self.txs[*i].lane() == newcomer.lane(), current.standing[*i]));
             match victim {
                 Some(victim) => self.evict(victim, &mut victims),
                 None => return refuse(Admission::NotNow(NotNow::AccountFull)),
@@ -477,21 +493,14 @@ impl Model {
     }
 
     fn env_stage(&mut self, world: &World, old: &Env, removed: &mut Removed) {
+        // Only the user conditions on time and block number release an unexplained failure:
+        // the base fee, the gas limit, the window and the prices have their own waits.
         let new = &world.env;
-        let every = old.prices != new.prices
-            || old.base_fee != new.base_fee
-            || old.tx_gas_limit != new.tx_gas_limit;
         for tx in &mut self.txs {
             let reads = |subject: Subject| {
                 tx.tx.conds.iter().any(|cond| cond.subject == subject && !always(cond))
             };
-            let timed = tx.checks().iter().any(|check| match check {
-                Check::After(time) => *time > 0,
-                Check::Until(_) => true,
-                _ => false,
-            }) || reads(Subject::Timestamp);
-            if every
-                || old.timestamp_ms != new.timestamp_ms && timed
+            if old.timestamp_ms != new.timestamp_ms && reads(Subject::Timestamp)
                 || old.number != new.number && reads(Subject::Number)
             {
                 tx.unexplained = false;
@@ -729,7 +738,10 @@ fn admit_spec() -> impl Strategy<Value = AdmitSpec> {
         (50..300u32, 0..1_000u64),
         prop_oneof![
             2 => Just(Vec::new()),
-            1 => prop::collection::vec((0..15usize, op(), 0..6u64), 1..4),
+            1 => prop::collection::vec(
+                (0..15usize, op(), prop_oneof![9 => 0..6u64, 1 => prop::sample::select(vec![15u64, 16, 255, 256])]),
+                1..4,
+            ),
         ],
         prop::bool::weighted(0.05),
     )
