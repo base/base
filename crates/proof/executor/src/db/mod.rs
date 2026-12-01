@@ -386,11 +386,12 @@ mod tests {
 
     use alloy_consensus::Sealable;
     use alloy_primitives::{Bytes, U256, b256};
-    use alloy_trie::{HashBuilder, KECCAK_EMPTY, proof::ProofRetainer};
+    use alloy_trie::KECCAK_EMPTY;
     use base_proof_mpt::{NoopTrieHinter, NoopTrieProvider, TrieProvider};
     use revm::database::{AccountStatus, BundleAccount, states::StorageSlot as RvmStorageSlot};
 
     use super::*;
+    use crate::PreimageProvider;
 
     fn new_test_db() -> TrieDB<NoopTrieDBProvider, NoopTrieHinter> {
         TrieDB::new(Header::default().seal_slow(), NoopTrieDBProvider, NoopTrieHinter)
@@ -604,49 +605,6 @@ mod tests {
                 ))
                 .unwrap();
             assert_eq!(root, EMPTY_ROOT_HASH, "fresh {status:?} account must not appear in trie");
-        }
-    }
-
-    /// Serves trie node preimages from memory. Hand-rolled because it must decode nodes from a
-    /// preimage map built at runtime, which `mockall` expectations cannot express concisely.
-    #[derive(Debug, Default)]
-    struct PreimageProvider {
-        preimages: BTreeMap<B256, Bytes>,
-    }
-
-    impl PreimageProvider {
-        /// Adds every node of the trie holding `leaves` and returns the trie's root.
-        fn add_trie(&mut self, leaves: &BTreeMap<B256, Vec<u8>>) -> B256 {
-            let targets = leaves.keys().map(Nibbles::unpack).collect();
-            let mut hb = HashBuilder::default().with_proof_retainer(ProofRetainer::new(targets));
-            for (key, value) in leaves {
-                hb.add_leaf(Nibbles::unpack(key), value);
-            }
-            let root = hb.root();
-            for node in hb.take_proof_nodes().into_inner().into_values() {
-                self.preimages.insert(keccak256(&node), node);
-            }
-            root
-        }
-    }
-
-    impl TrieProvider for PreimageProvider {
-        type Error = String;
-
-        fn trie_node_by_hash(&self, key: B256) -> Result<TrieNode, Self::Error> {
-            let preimage =
-                self.preimages.get(&key).ok_or_else(|| "missing preimage".to_string())?;
-            TrieNode::decode(&mut preimage.as_ref()).map_err(|e| e.to_string())
-        }
-    }
-
-    impl TrieDBProvider for PreimageProvider {
-        fn bytecode_by_hash(&self, _code_hash: B256) -> Result<Bytes, String> {
-            Ok(Bytes::default())
-        }
-
-        fn header_by_hash(&self, _hash: B256) -> Result<Header, String> {
-            Ok(Header::default())
         }
     }
 

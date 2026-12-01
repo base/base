@@ -220,88 +220,15 @@ pub fn compute_receipts_root(
 
 #[cfg(test)]
 mod tests {
-    use alloc::{
-        collections::BTreeMap,
-        string::{String, ToString},
-    };
+    use alloc::collections::BTreeMap;
 
-    use alloy_primitives::{Address, Bytes, keccak256};
-    use alloy_rlp::{Decodable, Encodable};
-    use alloy_trie::{HashBuilder, KECCAK_EMPTY, Nibbles, TrieAccount, proof::ProofRetainer};
+    use alloy_primitives::{Address, keccak256};
+    use alloy_trie::{KECCAK_EMPTY, Nibbles, TrieAccount};
     use base_common_evm::BaseEvmFactory;
-    use base_proof_mpt::{NoopTrieHinter, TrieNode, TrieProvider};
+    use base_proof_mpt::{NoopTrieHinter, TrieNode};
 
     use super::*;
-
-    /// Serves trie nodes stored under, and referring to each other by, opaque labels instead of
-    /// their hashes. Sealing returns a label only for a node whose known commitment is reused;
-    /// re-deriving a commitment from a node's encoding yields a value that is not a label.
-    /// Hand-rolled because it must decode nodes from a preimage map built at runtime, which
-    /// `mockall` expectations cannot express concisely.
-    #[derive(Debug, Clone, Default)]
-    struct LabelledPreimageProvider {
-        preimages: BTreeMap<B256, Bytes>,
-    }
-
-    impl LabelledPreimageProvider {
-        /// Maps a commitment to an opaque label that is not the hash of any node encoding.
-        fn label(commitment: B256) -> B256 {
-            keccak256([commitment.as_slice(), b"label"].concat())
-        }
-
-        fn relabel(node: TrieNode) -> TrieNode {
-            match node {
-                TrieNode::Blinded(blinded) => {
-                    TrieNode::new_blinded(Self::label(blinded.commitment()))
-                }
-                TrieNode::Extension { prefix, node } => {
-                    TrieNode::Extension { prefix, node: Box::new(Self::relabel(*node)) }
-                }
-                TrieNode::Branch { stack } => {
-                    TrieNode::Branch { stack: stack.into_iter().map(Self::relabel).collect() }
-                }
-                other => other,
-            }
-        }
-
-        /// Stores every node of the trie holding `leaves` under its label and returns the label
-        /// of the trie's root.
-        fn add_trie(&mut self, leaves: &BTreeMap<B256, Vec<u8>>) -> B256 {
-            let targets = leaves.keys().map(Nibbles::unpack).collect();
-            let mut hb = HashBuilder::default().with_proof_retainer(ProofRetainer::new(targets));
-            for (key, value) in leaves {
-                hb.add_leaf(Nibbles::unpack(key), value);
-            }
-            let root = hb.root();
-            for rlp in hb.take_proof_nodes().into_inner().into_values() {
-                let node = Self::relabel(TrieNode::decode(&mut rlp.as_ref()).unwrap());
-                let mut buf = Vec::new();
-                node.encode(&mut buf);
-                self.preimages.insert(Self::label(keccak256(&rlp)), buf.into());
-            }
-            Self::label(root)
-        }
-    }
-
-    impl TrieProvider for LabelledPreimageProvider {
-        type Error = String;
-
-        fn trie_node_by_hash(&self, key: B256) -> Result<TrieNode, Self::Error> {
-            let preimage =
-                self.preimages.get(&key).ok_or_else(|| "missing preimage".to_string())?;
-            TrieNode::decode(&mut preimage.as_ref()).map_err(|e| e.to_string())
-        }
-    }
-
-    impl TrieDBProvider for LabelledPreimageProvider {
-        fn bytecode_by_hash(&self, _code_hash: B256) -> Result<Bytes, String> {
-            Ok(Bytes::default())
-        }
-
-        fn header_by_hash(&self, _hash: B256) -> Result<Header, String> {
-            Ok(Header::default())
-        }
-    }
+    use crate::PreimageProvider;
 
     // Computing the output root after the block's state root is sealed reads the message passer
     // account from a path no execution read opened. The read must not keep the commitments of the
@@ -325,7 +252,7 @@ mod tests {
             keccak256(Predeploys::L2_TO_L1_MESSAGE_PASSER),
             alloy_rlp::encode(account(message_passer_storage_root)),
         );
-        let mut provider = LabelledPreimageProvider::default();
+        let mut provider = PreimageProvider::labelled();
         let parent_root = provider.add_trie(&leaves);
         let parent =
             Header { number: 10, state_root: parent_root, ..Default::default() }.seal_slow();
