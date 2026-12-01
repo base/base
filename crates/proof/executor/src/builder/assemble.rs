@@ -217,3 +217,145 @@ pub fn compute_receipts_root(
         ordered_trie_with_encoder(receipts, |receipt, mut buf| receipt.encode_2718(&mut buf)).root()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::{
+        collections::BTreeMap,
+        string::{String, ToString},
+    };
+
+    use alloy_primitives::{Address, Bytes, keccak256};
+    use alloy_rlp::{Decodable, Encodable};
+    use alloy_trie::{HashBuilder, KECCAK_EMPTY, Nibbles, TrieAccount, proof::ProofRetainer};
+    use base_common_evm::BaseEvmFactory;
+    use base_proof_mpt::{NoopTrieHinter, TrieNode, TrieProvider};
+
+    use super::*;
+
+    /// Serves trie nodes stored under, and referring to each other by, opaque labels instead of
+    /// their hashes. Sealing returns a label only for a node whose known commitment is reused;
+    /// re-deriving a commitment from a node's encoding yields a value that is not a label.
+    /// Hand-rolled because it must decode nodes from a preimage map built at runtime, which
+    /// `mockall` expectations cannot express concisely.
+    #[derive(Debug, Clone, Default)]
+    struct LabelledPreimageProvider {
+        preimages: BTreeMap<B256, Bytes>,
+    }
+
+    impl LabelledPreimageProvider {
+        /// Maps a commitment to an opaque label that is not the hash of any node encoding.
+        fn label(commitment: B256) -> B256 {
+            keccak256([commitment.as_slice(), b"label"].concat())
+        }
+
+        fn relabel(node: TrieNode) -> TrieNode {
+            match node {
+                TrieNode::Blinded(blinded) => {
+                    TrieNode::new_blinded(Self::label(blinded.commitment()))
+                }
+                TrieNode::Extension { prefix, node } => {
+                    TrieNode::Extension { prefix, node: Box::new(Self::relabel(*node)) }
+                }
+                TrieNode::Branch { stack } => {
+                    TrieNode::Branch { stack: stack.into_iter().map(Self::relabel).collect() }
+                }
+                other => other,
+            }
+        }
+
+        /// Stores every node of the trie holding `leaves` under its label and returns the label
+        /// of the trie's root.
+        fn add_trie(&mut self, leaves: &BTreeMap<B256, Vec<u8>>) -> B256 {
+            let targets = leaves.keys().map(Nibbles::unpack).collect();
+            let mut hb = HashBuilder::default().with_proof_retainer(ProofRetainer::new(targets));
+            for (key, value) in leaves {
+                hb.add_leaf(Nibbles::unpack(key), value);
+            }
+            let root = hb.root();
+            for rlp in hb.take_proof_nodes().into_inner().into_values() {
+                let node = Self::relabel(TrieNode::decode(&mut rlp.as_ref()).unwrap());
+                let mut buf = Vec::new();
+                node.encode(&mut buf);
+                self.preimages.insert(Self::label(keccak256(&rlp)), buf.into());
+            }
+            Self::label(root)
+        }
+    }
+
+    impl TrieProvider for LabelledPreimageProvider {
+        type Error = String;
+
+        fn trie_node_by_hash(&self, key: B256) -> Result<TrieNode, Self::Error> {
+            let preimage =
+                self.preimages.get(&key).ok_or_else(|| "missing preimage".to_string())?;
+            TrieNode::decode(&mut preimage.as_ref()).map_err(|e| e.to_string())
+        }
+    }
+
+    impl TrieDBProvider for LabelledPreimageProvider {
+        fn bytecode_by_hash(&self, _code_hash: B256) -> Result<Bytes, String> {
+            Ok(Bytes::default())
+        }
+
+        fn header_by_hash(&self, _hash: B256) -> Result<Header, String> {
+            Ok(Header::default())
+        }
+    }
+
+    // Computing the output root after the block's state root is sealed reads the message passer
+    // account from a path no execution read opened. The read must not keep the commitments of the
+    // nodes it opens: a later seal rehashes them instead of reusing their labels.
+    #[test]
+    fn test_compute_output_root_reads_message_passer_without_retaining_commitments() {
+        let message_passer_storage_root = B256::repeat_byte(0x42);
+        let account = |storage_root| TrieAccount {
+            nonce: 1,
+            balance: U256::from(1),
+            storage_root,
+            code_hash: KECCAK_EMPTY,
+        };
+        let mut leaves = (1..=40u8)
+            .map(|i| {
+                let address = Address::repeat_byte(i);
+                (keccak256(address), alloy_rlp::encode(account(EMPTY_ROOT_HASH)))
+            })
+            .collect::<BTreeMap<_, _>>();
+        leaves.insert(
+            keccak256(Predeploys::L2_TO_L1_MESSAGE_PASSER),
+            alloy_rlp::encode(account(message_passer_storage_root)),
+        );
+        let mut provider = LabelledPreimageProvider::default();
+        let parent_root = provider.add_trie(&leaves);
+        let parent =
+            Header { number: 10, state_root: parent_root, ..Default::default() }.seal_slow();
+
+        let config = RollupConfig::default();
+        let mut builder = StatelessL2Builder::new(
+            &config,
+            BaseEvmFactory::default(),
+            provider.clone(),
+            NoopTrieHinter,
+            parent.clone(),
+        );
+        assert_eq!(builder.trie_db.state_root(&BundleState::default()).unwrap(), parent_root);
+
+        assert_eq!(
+            builder.compute_output_root().unwrap(),
+            OutputRoot::from_parts(parent_root, message_passer_storage_root, parent.seal()).hash()
+        );
+
+        // The same read through a trie that keeps no commitments on its path.
+        let mut unsealed = TrieNode::new_blinded(parent_root);
+        unsealed
+            .open_unsealed(
+                &Nibbles::unpack(keccak256(Predeploys::L2_TO_L1_MESSAGE_PASSER)),
+                &provider,
+            )
+            .unwrap()
+            .unwrap();
+        let rehashed_root = unsealed.blind();
+        assert_ne!(rehashed_root, parent_root);
+        assert_eq!(builder.trie_db.state_root(&BundleState::default()).unwrap(), rehashed_root);
+    }
+}
