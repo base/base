@@ -860,6 +860,22 @@ fn test_tx(id: u64, spec: &AdmitSpec, world: &World) -> TestTx {
         })
         .filter(|cond| !never(cond))
         .collect();
+    // Facts merge the ordered conditions on one field into one interval; keeping one per subject
+    // lets the model count flips on the conditions as written.
+    let ordered = |cond: &Cond| match cond.op {
+        Op::Lt | Op::Le | Op::Gt | Op::Ge => true,
+        Op::Eq => cond.subject.key().is_monotone(),
+        Op::Ne => false,
+    };
+    let mut kept: Vec<Cond> = Vec::new();
+    for cond in tx.conds.drain(..) {
+        if !(ordered(&cond)
+            && kept.iter().any(|other| other.subject == cond.subject && ordered(other)))
+        {
+            kept.push(cond);
+        }
+    }
+    tx.conds = kept;
     tx
 }
 
