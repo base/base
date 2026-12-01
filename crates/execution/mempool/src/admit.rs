@@ -292,7 +292,9 @@ impl<T> Pool<T> {
 
     /// Picks victims until the newcomer's budget has room, from the bottom of that budget's
     /// order: Parked first, then Ready, each strictly below the newcomer. The newcomer's own
-    /// lane is never touched.
+    /// lane is never touched. Every entry looked at, lane suffixes included, counts toward
+    /// [`Config::max_eviction_scan`](crate::Config::max_eviction_scan), so a refusal costs at
+    /// most that many steps.
     fn make_room(
         &self,
         facts: &Facts,
@@ -318,12 +320,12 @@ impl<T> Pool<T> {
         if fits(&usage) {
             return true;
         }
-        let candidates = self
-            .order
-            .worst(budget, Status::Parked)
-            .chain(self.order.worst(budget, Status::Ready))
-            .take(self.config.max_eviction_scan);
+        let mut scan = self.config.max_eviction_scan;
+        let candidates =
+            self.order.worst(budget, Status::Parked).chain(self.order.worst(budget, Status::Ready));
         for id in candidates {
+            let Some(left) = scan.checked_sub(1) else { return false };
+            scan = left;
             let entry = &self.entries[id];
             if self.order.standing(&entry.place) >= standing {
                 return false;
@@ -331,9 +333,15 @@ impl<T> Pool<T> {
             if room.frees(id) || Some(entry.lane) == lane {
                 continue;
             }
-            let picked = room.victims.len();
-            self.evict(id, room);
-            room.victims[picked..].iter().for_each(|id| free(&mut usage, id));
+            let suffix = self.lane_suffix(id);
+            let Some(left) = scan.checked_sub(suffix.len() - 1) else { return false };
+            scan = left;
+            for member in suffix {
+                if room.freed.insert(*member) {
+                    room.victims.push(*member);
+                    free(&mut usage, member);
+                }
+            }
             if fits(&usage) {
                 return true;
             }
@@ -345,12 +353,18 @@ impl<T> Pool<T> {
     /// opens a gap. Each of them stands below `id`: lane terms are prefix minimums and the
     /// Ready set is a prefix.
     fn evict(&self, id: EntryId, room: &mut Room) {
-        let lane = &self.lanes[self.entries[id].lane];
-        let start = lane.txs.iter().position(|other| *other == id).expect("entry in its lane");
-        for other in lane.txs.range(start..) {
+        for other in self.lane_suffix(id) {
             if room.freed.insert(*other) {
                 room.victims.push(*other);
             }
         }
+    }
+
+    /// `id` and every later transaction of its lane, found by binary search on the nonce.
+    fn lane_suffix(&self, id: EntryId) -> impl ExactSizeIterator<Item = &EntryId> {
+        let entry = &self.entries[id];
+        let txs = &self.lanes[entry.lane].txs;
+        let start = txs.partition_point(|other| self.entries[*other].nonce < entry.nonce);
+        txs.range(start..)
     }
 }

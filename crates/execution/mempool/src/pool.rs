@@ -846,6 +846,28 @@ mod tests {
     }
 
     #[test]
+    fn lane_suffixes_count_toward_the_eviction_scan() {
+        let attempt = |max_eviction_scan| {
+            let config = Config {
+                regular: BudgetLimits { max_count: 1, max_bytes: usize::MAX },
+                max_eviction_scan,
+                ..Config::default()
+            };
+            let (world, mut pool) = setup(config, &[ALICE, CAROL]);
+            admit(&world, &mut pool, &TestTx::new(0, ALICE, 0));
+            for nonce in 1..3 {
+                admit(&world, &mut pool, &validity(TestTx::new(nonce, ALICE, nonce), false));
+            }
+            let mut newcomer = TestTx::new(9, CAROL, 0);
+            newcomer.tip = 50;
+            admit_fx(&world, &mut pool, &newcomer).0
+        };
+        // Freeing Alice's head takes her three transactions: three steps.
+        assert_eq!(attempt(2), Admission::NotNow(NotNow::PoolFull));
+        assert_eq!(attempt(3), Admission::Held);
+    }
+
+    #[test]
     fn account_cap_eviction_takes_the_victim_lane_suffix() {
         let config = Config { max_account_txs: NonZeroUsize::new(2).unwrap(), ..Config::default() };
         let (world, mut pool) = setup(config, &[ALICE, BOB]);
