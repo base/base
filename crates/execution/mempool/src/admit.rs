@@ -164,6 +164,10 @@ impl<T> Pool<T> {
 
         let standing = self.newcomer_standing(&facts, &reads, lane, &room, newcomer.waits());
 
+        // At the account cap, a Ready newcomer evicts the lowest Parked transaction naming the
+        // account, with its whole lane suffix in any budget. A victim outside the newcomer's
+        // lane comes first, so the newcomer never evicts a transaction it would make Ready; its
+        // own lane is taken only when nothing else is Parked, so filling a gap stays possible.
         for charge in facts.charges() {
             let Some(account) = self.account(charge.account) else { continue };
             let held = account.charged.iter().filter(|(id, _)| !room.frees(*id)).count();
@@ -179,12 +183,14 @@ impl<T> Pool<T> {
                 .map(|(id, _)| *id)
                 .filter(|id| !room.frees(*id))
                 .filter_map(|id| {
-                    let place = self.entries[id].place;
-                    (place.status == Status::Parked).then(|| (self.order.standing(&place), id))
+                    let entry = &self.entries[id];
+                    let own = Some(entry.lane) == lane;
+                    (entry.place.status == Status::Parked)
+                        .then(|| (own, self.order.standing(&entry.place), id))
                 })
                 .min();
             match victim {
-                Some((_, id)) => self.evict(id, &mut room),
+                Some((_, _, id)) => self.evict(id, &mut room),
                 None => return Admission::NotNow(NotNow::AccountFull),
             }
         }
@@ -291,8 +297,10 @@ impl<T> Pool<T> {
     }
 
     /// Picks victims until the newcomer's budget has room, from the bottom of that budget's
-    /// order: Parked first, then Ready, each strictly below the newcomer. The newcomer's own
-    /// lane is never touched. Every entry looked at, lane suffixes included, counts toward
+    /// order: Parked first, then Ready, each strictly below the newcomer and outside its lane.
+    /// Each pick takes the victim's whole lane suffix, whatever the budget of its members, so
+    /// it can also remove Ready transactions and transactions of the other budget, each ranked
+    /// below the victim. Every entry looked at, lane suffixes included, counts toward
     /// [`Config::max_eviction_scan`](crate::Config::max_eviction_scan), so a refusal costs at
     /// most that many steps.
     fn make_room(

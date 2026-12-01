@@ -23,7 +23,8 @@ rules read nothing else.
 - **Order.** One fee order per budget, read from the top by the builder and from the bottom by
   eviction, Parked first. Evicting a transaction takes the rest of its lane, in any budget and
   at the account cap too, so eviction never opens a nonce gap; every entry an eviction looks
-  at, lane suffixes included, counts toward its scan limit. A base-fee move re-files only the transactions whose rank formula
+  at, lane suffixes included, counts toward its scan limit. At the account cap, the victim is
+  taken outside the newcomer's lane when possible. A base-fee move re-files only the transactions whose rank formula
   changes.
 - **Conditions.** Every condition is indexed by the value it reads and the threshold where its
   truth flips, so a block visits only the conditions its changes flip. Each key change that

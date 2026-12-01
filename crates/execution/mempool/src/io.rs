@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use alloy_primitives::{Address, TxHash};
+use alloy_primitives::{Address, TxHash, map::HashSet};
 
 use crate::Key;
 
@@ -137,7 +137,7 @@ impl core::ops::BitOr<Wait> for Waits {
 }
 
 /// Something an operator must look at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Alert {
     /// The builder reported a failure the pool cannot explain.
     Unexplained(TxHash),
@@ -155,20 +155,27 @@ pub struct Effects<T> {
     pub moved: Vec<(TxHash, Status)>,
     /// Transactions that left.
     pub removed: Vec<Removed<T>>,
-    /// Alerts.
+    /// Alerts, each once, in the order first raised.
     pub alerts: Vec<Alert>,
+    /// The alerts raised so far, so a repeat costs one lookup.
+    raised: HashSet<Alert>,
 }
 
 impl<T> Default for Effects<T> {
     fn default() -> Self {
-        Self { moved: Vec::new(), removed: Vec::new(), alerts: Vec::new() }
+        Self {
+            moved: Vec::new(),
+            removed: Vec::new(),
+            alerts: Vec::new(),
+            raised: HashSet::default(),
+        }
     }
 }
 
 impl<T> Effects<T> {
     /// Raises `alert` once per input.
     pub(crate) fn alert(&mut self, alert: Alert) {
-        if !self.alerts.contains(&alert) {
+        if self.raised.insert(alert) {
             self.alerts.push(alert);
         }
     }

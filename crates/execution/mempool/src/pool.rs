@@ -922,18 +922,57 @@ mod tests {
     }
 
     #[test]
-    fn report_is_released_by_a_change_of_base_fee_or_prices() {
+    fn report_is_not_released_by_the_environment_alone() {
         let (world, mut pool) = setup(Config::default(), &[ALICE]);
-        admit(&world, &mut pool, &TestTx::new(0, ALICE, 0));
-        pool.report(world.head.hash, tx_hash(0));
-        set_env(&mut pool, Env { base_fee: world.env.base_fee + 1, ..world.env });
-        assert_eq!(ready(&pool), vec![tx_hash(0)]);
-
+        let mut tx = TestTx::new(0, ALICE, 0);
+        tx.window = Window { first_ms: 0, last_ms: world.env.timestamp_ms + 10_000 };
+        admit(&world, &mut pool, &tx);
         pool.report(world.head.hash, tx_hash(0));
         let prices = Prices { operator_constant: U256::from(1), ..Prices::ZERO };
-        let env = Env { prices, ..*pool.env() };
+        let env = Env {
+            base_fee: world.env.base_fee + 1,
+            tx_gas_limit: world.env.tx_gas_limit - 1,
+            timestamp_ms: world.env.timestamp_ms + 2_000,
+            prices,
+            ..world.env
+        };
         set_env(&mut pool, env);
+        assert_eq!(status(&pool, 0), Some((Status::Parked, Waits::from(Wait::Unexplained))));
+    }
+
+    #[test]
+    fn report_is_released_by_a_key_of_a_user_condition() {
+        let (mut world, mut pool) = setup(Config::default(), &[ALICE]);
+        let slot = StorageSlot { address: BOB, slot: U256::ZERO };
+        let mut tx = TestTx::new(0, ALICE, 0);
+        tx.conds = vec![Cond {
+            subject: Subject::Storage(slot, Field::FULL),
+            op: Op::Lt,
+            value: U256::from(9),
+        }];
+        admit(&world, &mut pool, &tx);
+        pool.report(world.head.hash, tx_hash(0));
+        let edits = Edits { storage: vec![(slot, U256::from(1))], ..Default::default() };
+        extend(&mut world, &mut pool, edits);
         assert_eq!(ready(&pool), vec![tx_hash(0)]);
+    }
+
+    #[test]
+    fn account_cap_eviction_spares_the_newcomer_lane() {
+        let config = Config { max_account_txs: NonZeroUsize::new(3).unwrap(), ..Config::default() };
+        let (world, mut pool) = setup(config, &[ALICE, BOB]);
+        admit(&world, &mut pool, &TestTx::new(0, ALICE, 0));
+        // Alice's nonce 2 waits on the gap that the newcomer fills.
+        admit(&world, &mut pool, &TestTx::new(2, ALICE, 2));
+        // A sponsored transaction that waits on its condition but ranks above Alice's nonce 2.
+        let mut sponsored = validity(TestTx::new(3, BOB, 0), false);
+        sponsored.sponsor = Some(ALICE);
+        sponsored.tip = 50;
+        admit(&world, &mut pool, &sponsored);
+        let (admission, fx) = admit_fx(&world, &mut pool, &TestTx::new(1, ALICE, 1));
+        assert_eq!(admission, Admission::Held);
+        assert_eq!(removed(&fx), vec![(tx_hash(3), Removal::Evicted)]);
+        assert_eq!(ready(&pool), vec![tx_hash(0), tx_hash(1), tx_hash(2)]);
     }
 
     #[test]

@@ -64,6 +64,11 @@ impl Field {
         ones << self.offset
     }
 
+    /// The largest value the field holds.
+    pub fn max(self) -> U256 {
+        self.mask() >> self.offset
+    }
+
     /// This field of `word`, shifted down to bit zero.
     pub fn read(self, word: U256) -> U256 {
         if self.width == 256 { word } else { (word & self.mask()) >> self.offset }
@@ -176,19 +181,25 @@ pub enum Form {
 }
 
 impl Cond {
-    /// The comparison in normal form.
+    /// The comparison in normal form. It is constant when the value read, which lies between
+    /// zero and its field's maximum, cannot change its result.
     pub fn form(&self) -> Form {
         let v = self.value;
+        let max = self.subject.field().max();
         match self.op {
             Op::Lt if v.is_zero() => Form::Constant(false),
+            Op::Lt if v > max => Form::Constant(true),
             Op::Lt => Form::Test(Test::Below(v)),
-            Op::Le if v == U256::MAX => Form::Constant(true),
+            Op::Le if v >= max => Form::Constant(true),
             Op::Le => Form::Test(Test::Below(v + U256::from(1))),
-            Op::Gt if v == U256::MAX => Form::Constant(false),
+            Op::Gt if v >= max => Form::Constant(false),
             Op::Gt => Form::Test(Test::NotBelow(v + U256::from(1))),
             Op::Ge if v.is_zero() => Form::Constant(true),
+            Op::Ge if v > max => Form::Constant(false),
             Op::Ge => Form::Test(Test::NotBelow(v)),
+            Op::Eq if v > max => Form::Constant(false),
             Op::Eq => Form::Test(Test::Equal(v)),
+            Op::Ne if v > max => Form::Constant(true),
             Op::Ne => Form::Test(Test::NotEqual(v)),
         }
     }
@@ -297,6 +308,43 @@ mod tests {
         let field = Field::new(8, 8).unwrap();
         assert_eq!(field.read(U256::from(0xabcd)), U256::from(0xab));
         assert_eq!(Field::FULL.read(U256::MAX), U256::MAX);
+    }
+
+    #[test]
+    fn normal_form_is_constant_exactly_when_the_field_decides() {
+        let subject = Subject::Storage(
+            StorageSlot { address: Address::ZERO, slot: U256::ZERO },
+            Field::new(8, 8).unwrap(),
+        );
+        let ops = [Op::Lt, Op::Le, Op::Eq, Op::Ne, Op::Gt, Op::Ge];
+        for op in ops {
+            for value in [0u64, 1, 254, 255, 256, 1_000].map(U256::from) {
+                let form = Cond { subject, op, value }.form();
+                let truths: Vec<bool> = (0..=255u64)
+                    .map(U256::from)
+                    .map(|x| match op {
+                        Op::Lt => x < value,
+                        Op::Le => x <= value,
+                        Op::Eq => x == value,
+                        Op::Ne => x != value,
+                        Op::Gt => x > value,
+                        Op::Ge => x >= value,
+                    })
+                    .collect();
+                let expected = if truths.iter().all(|holds| *holds) {
+                    Form::Constant(true)
+                } else if truths.iter().all(|holds| !*holds) {
+                    Form::Constant(false)
+                } else {
+                    let Form::Test(test) = form else { panic!("{op:?} {value} is not constant") };
+                    for (x, holds) in truths.iter().enumerate() {
+                        assert_eq!(test.holds(U256::from(x)), *holds, "{op:?} {value} at {x}");
+                    }
+                    continue;
+                };
+                assert_eq!(form, expected, "{op:?} {value}");
+            }
+        }
     }
 
     #[test]
