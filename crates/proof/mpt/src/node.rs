@@ -38,6 +38,17 @@ const PREFIX_LEAF_ODD: u8 = 3;
 /// Nibble bit width.
 const NIBBLE_WIDTH: usize = 4;
 
+/// How a read through a [`TrieNode`] treats the blinded nodes on its path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenMode {
+    /// Keep each opened node next to its commitment, so sealing an unmodified subtree reuses the
+    /// commitment. Used by [`TrieNode::open`].
+    RetainCommitments,
+    /// Replace each blinded node with its decoded node, dropping the commitment. Used by
+    /// [`TrieNode::open_unsealed`].
+    DropCommitments,
+}
+
 /// A [`TrieNode`] is a node within a standard Ethereum Merkle Patricia Trie. In this
 /// implementation, keys are expected to be fixed-size nibble sequences, and values are arbitrary
 /// byte sequences.
@@ -193,30 +204,7 @@ impl TrieNode {
         path: &Nibbles,
         fetcher: &F,
     ) -> TrieNodeResult<Option<&'a Bytes>> {
-        match self {
-            Self::Branch { stack } => {
-                let branch_nibble = path.get(0).ok_or(TrieNodeError::PathTooShort)? as usize;
-                stack
-                    .get_mut(branch_nibble)
-                    .map(|node| node.open(&path.slice(BRANCH_NODE_NIBBLES..), fetcher))
-                    .unwrap_or(Ok(None))
-            }
-            Self::Leaf { prefix, value } => Ok((path == prefix).then_some(&*value)),
-            Self::Extension { prefix, node } => {
-                if path.slice(..prefix.len()) == *prefix {
-                    // Follow extension branch
-                    node.open(&path.slice(prefix.len()..), fetcher)
-                } else {
-                    Ok(None)
-                }
-            }
-            Self::Blinded { opened: Some(node), .. } => node.open(path, fetcher),
-            Self::Blinded { opened: None, .. } => {
-                self.open_blinded(fetcher)?;
-                self.open(path, fetcher)
-            }
-            Self::Empty => Ok(None),
-        }
+        self.open_with_mode(path, fetcher, OpenMode::RetainCommitments)
     }
 
     /// Walks down the trie to a leaf value with the given key, like [`TrieNode::open`], without
@@ -235,26 +223,47 @@ impl TrieNode {
         path: &Nibbles,
         fetcher: &F,
     ) -> TrieNodeResult<Option<&'a Bytes>> {
+        self.open_with_mode(path, fetcher, OpenMode::DropCommitments)
+    }
+
+    /// Walks down the trie to a leaf value with the given key, handling each blinded node on the
+    /// path as `mode` says. Backs [`TrieNode::open`] and [`TrieNode::open_unsealed`].
+    fn open_with_mode<'a, F: TrieProvider>(
+        &'a mut self,
+        path: &Nibbles,
+        fetcher: &F,
+        mode: OpenMode,
+    ) -> TrieNodeResult<Option<&'a Bytes>> {
+        // Only the handling of a blinded node differs between the modes. Retaining an opened
+        // node leaves `self` blinded with the node in `opened`, which the match below follows.
+        if let Self::Blinded { opened, .. } = self {
+            match mode {
+                OpenMode::RetainCommitments if opened.is_none() => self.open_blinded(fetcher)?,
+                OpenMode::RetainCommitments => {}
+                OpenMode::DropCommitments => self.unblind(fetcher)?,
+            }
+        }
         match self {
             Self::Branch { stack } => {
                 let branch_nibble = path.get(0).ok_or(TrieNodeError::PathTooShort)? as usize;
                 stack
                     .get_mut(branch_nibble)
-                    .map(|node| node.open_unsealed(&path.slice(BRANCH_NODE_NIBBLES..), fetcher))
+                    .map(|node| {
+                        node.open_with_mode(&path.slice(BRANCH_NODE_NIBBLES..), fetcher, mode)
+                    })
                     .unwrap_or(Ok(None))
             }
             Self::Leaf { prefix, value } => Ok((path == prefix).then_some(&*value)),
             Self::Extension { prefix, node } => {
                 if path.slice(..prefix.len()) == *prefix {
-                    node.open_unsealed(&path.slice(prefix.len()..), fetcher)
+                    // Follow extension branch
+                    node.open_with_mode(&path.slice(prefix.len()..), fetcher, mode)
                 } else {
                     Ok(None)
                 }
             }
-            Self::Blinded { .. } => {
-                self.unblind(fetcher)?;
-                self.open_unsealed(path, fetcher)
-            }
+            Self::Blinded { opened: Some(node), .. } => node.open_with_mode(path, fetcher, mode),
+            Self::Blinded { opened: None, .. } => self.open_with_mode(path, fetcher, mode),
             Self::Empty => Ok(None),
         }
     }
