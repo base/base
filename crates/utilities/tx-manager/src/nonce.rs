@@ -234,16 +234,32 @@ where
         // • `next_nonce` guard path (`send`): the mutex is held for the
         //   entire signing duration, so concurrent collision is impossible
         //   and `reserved_high_water` is irrelevant.
-        if let Some(returned) = guard.returned_nonces.pop_first() {
-            debug!(nonce = returned, "reissuing returned nonce");
-            return Ok(NonceGuard { guard: Some(guard), nonce: returned, recycled: true });
-        }
-
+        //
         // Ensure the nonce is at least as high as the high-water mark set
         // by previous reserve_nonce() calls. After a reset(), the chain
         // may return a nonce below reserved values; skipping past them
         // prevents duplicate nonce assignment.
         let effective = nonce.max(guard.reserved_high_water);
+
+        // A returned nonce at or above the cursor will be issued by the
+        // cursor itself. Reissuing it from the set would not advance the
+        // cursor, so the cursor would later hand out the same nonce again.
+        // This happens after a reset() re-fetches a chain nonce equal to an
+        // unpublished returned nonce.
+        let duplicates = guard.returned_nonces.split_off(&effective);
+        if !duplicates.is_empty() {
+            debug!(
+                dropped = duplicates.len(),
+                cursor = effective,
+                "dropped returned nonces at or above cursor"
+            );
+        }
+
+        if let Some(returned) = guard.returned_nonces.pop_first() {
+            debug!(nonce = returned, "reissuing returned nonce");
+            return Ok(NonceGuard { guard: Some(guard), nonce: returned, recycled: true });
+        }
+
         if effective != nonce {
             debug!(
                 chain_nonce = nonce,
