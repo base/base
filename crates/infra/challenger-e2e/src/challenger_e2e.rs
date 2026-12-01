@@ -655,9 +655,9 @@ impl ChallengerE2e {
     /// The deadlines are moved to now instead of waited out (see
     /// [`BondStorage`] for why time is not warped). Every patch is read back
     /// through the contract before the run relies on it. The parent is set
-    /// to `DEFENDER_WINS` because `resolve` requires a resolved parent and
-    /// the challenger, claiming for its own key only, never resolves a game
-    /// whose bond is someone else's.
+    /// to `DEFENDER_WINS` because `resolve` requires a resolved parent: the
+    /// fixture supplies one so the bond scenario doesn't depend on whether
+    /// or when the parent becomes resolvable.
     async fn run_bonds(
         config: &Config,
         fork_url: &Url,
