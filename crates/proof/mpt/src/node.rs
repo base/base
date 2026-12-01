@@ -187,21 +187,30 @@ impl TrieNode {
     /// Opens the [`TrieNode`] if it is a [`TrieNode::Blinded`] node that has not been opened yet,
     /// keeping its commitment.
     ///
-    /// A fetched node that is encoded in at least 32 bytes is kept in `opened`, next to its
-    /// commitment. Any other fetched node replaces `self`, as its parent would not refer to it
-    /// by hash.
+    /// See [`TrieNode::with_commitment`] for which fetched nodes keep their commitment.
     fn open_blinded<F: TrieProvider>(&mut self, fetcher: &F) -> TrieNodeResult<()> {
-        if let Self::Blinded(BlindedNode { commitment, opened: opened @ None }) = self {
-            let node = Self::fetch_blinded(*commitment, fetcher)?;
-            if matches!(node, Self::Leaf { .. } | Self::Extension { .. } | Self::Branch { .. })
-                && node.length() >= B256::ZERO.len()
-            {
-                *opened = Some(Box::new(node));
-            } else {
-                *self = node;
-            }
+        if let Self::Blinded(BlindedNode { commitment, opened: None }) = self {
+            let commitment = *commitment;
+            let node = Self::fetch_blinded(commitment, fetcher)?;
+            *self = Self::with_commitment(commitment, node, |node| {
+                matches!(node, Self::Leaf { .. } | Self::Extension { .. } | Self::Branch { .. })
+            });
         }
         Ok(())
+    }
+
+    /// Returns `node`, fetched for `commitment`, as a [`TrieNode::Blinded`] node that keeps the
+    /// commitment next to it in `opened`, if `keep` accepts the node and it is encoded in at least
+    /// 32 bytes. Any other node is returned as is, as its parent would not refer to it by hash.
+    ///
+    /// `keep` is checked first, so a node that does not need its commitment is neither encoded
+    /// for its length nor boxed.
+    fn with_commitment(commitment: B256, node: Self, keep: impl FnOnce(&Self) -> bool) -> Self {
+        if keep(&node) && node.length() >= B256::ZERO.len() {
+            Self::Blinded(BlindedNode { commitment, opened: Some(Box::new(node)) })
+        } else {
+            node
+        }
     }
 
     /// Fetches the node that `commitment` commits to. The empty root hash commits to an empty
@@ -551,26 +560,15 @@ impl TrieNode {
                             self.collapse_if_possible(fetcher)?;
                         }
                         Self::Blinded(BlindedNode { commitment, opened: None }) => {
+                            // Only a branch keeps its commitment: it is unchanged, so it moves
+                            // under the new extension below. A leaf or extension merges into the
+                            // new node, so its commitment is not needed.
                             let commitment = *commitment;
                             let node = Self::fetch_blinded(commitment, fetcher)?;
-                            if matches!(node, Self::Branch { .. })
-                                && node.length() >= B256::ZERO.len()
-                            {
-                                // The branch is unchanged, so it moves under the new extension
-                                // with its commitment.
-                                *self = Self::Extension {
-                                    prefix: Nibbles::from_nibbles_unchecked([*index as u8]),
-                                    node: Box::new(Self::Blinded(BlindedNode {
-                                        commitment,
-                                        opened: Some(Box::new(node)),
-                                    })),
-                                };
-                            } else {
-                                // A leaf or extension merges into the new node, so its
-                                // commitment is not needed.
-                                **non_empty_node = node;
-                                self.collapse_if_possible(fetcher)?;
-                            }
+                            **non_empty_node = Self::with_commitment(commitment, node, |node| {
+                                matches!(node, Self::Branch { .. })
+                            });
+                            self.collapse_if_possible(fetcher)?;
                         }
                         _ => {}
                     };
