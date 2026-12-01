@@ -18,7 +18,7 @@ mod tx;
 pub use tx::{PooledTx, Submission};
 
 mod error;
-pub use error::{CheckError, Invalid};
+pub use error::{CheckError, Invalid, Retryable};
 
 mod reader;
 pub use reader::Reader;

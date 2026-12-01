@@ -4,7 +4,7 @@
 use core::num::NonZeroU64;
 
 use alloy_eips::BlockNumHash;
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 use base_common_evm::{BaseSpecId, L1BlockInfo};
 use base_common_flz::{NON_ZERO_BYTE_COST, tx_estimated_size_fjord};
 use base_common_genesis::{BaseFeature, BaseUpgrade};
@@ -32,15 +32,24 @@ pub enum HeadError {
 }
 
 /// A view of [`State`] as the revm database the L1 fee parameters are read through. It serves
-/// storage only: reading them touches nothing else.
+/// accounts and storage, all that reading them touches, and refuses the other reads.
 #[derive(Debug)]
 pub struct StateDatabase<'a, S: ?Sized>(pub &'a S);
 
 impl<S: State + ?Sized> Database for StateDatabase<'_, S> {
     type Error = StateError;
 
-    fn basic(&mut self, _address: Address) -> Result<Option<AccountInfo>, StateError> {
-        Ok(None)
+    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, StateError> {
+        let account = self.0.account(address)?;
+        let code_hash =
+            if account.code_hash.has_code() { account.code_hash.get() } else { KECCAK256_EMPTY };
+        Ok(Some(AccountInfo {
+            balance: account.balance,
+            nonce: account.nonce,
+            code_hash,
+            code: None,
+            ..AccountInfo::default()
+        }))
     }
 
     fn code_by_hash(&mut self, _code_hash: B256) -> Result<Bytecode, StateError> {

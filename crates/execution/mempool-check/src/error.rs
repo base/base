@@ -7,7 +7,8 @@ use base_mempool::FactsError;
 use crate::{StateError, ValidityError};
 
 /// Why a transaction is invalid. Every variant is final: the same bytes are refused at any
-/// later head with the same rules.
+/// later head with the same rules and policy. A recorded one-time id ([`Self::Replayed`]) is
+/// recorded until the transaction's own window has ended.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Invalid {
     /// The encoding is larger than the limit; nothing was decoded.
@@ -21,9 +22,6 @@ pub enum Invalid {
     /// The bytes are not one canonical EIP-2718 encoding of a poolable transaction type.
     #[error("undecodable transaction")]
     Undecodable,
-    /// The transaction type is not active in the next block.
-    #[error("transaction type not supported")]
-    UnsupportedType,
     /// The transaction is for another chain.
     #[error("chain id mismatch")]
     ChainId,
@@ -33,14 +31,6 @@ pub enum Invalid {
     /// A contract creation whose init code exceeds the limit (EIP-3860).
     #[error("init code too large")]
     InitCodeTooLarge,
-    /// The gas the transaction reserves exceeds the head's block gas limit.
-    #[error("gas {gas} exceeds the block gas limit {limit}")]
-    GasAboveBlockLimit {
-        /// Gas reserved.
-        gas: u64,
-        /// Block gas limit.
-        limit: u64,
-    },
     /// The gas the transaction reserves exceeds the per-transaction cap: the protocol's
     /// (EIP-7825) or the node's.
     #[error("gas {gas} exceeds the per-transaction cap {cap}")]
@@ -56,14 +46,6 @@ pub enum Invalid {
     /// The tip is below the node's minimum.
     #[error("priority fee below the minimum")]
     PriorityFeeBelowMinimum,
-    /// The DA footprint exceeds the block gas limit.
-    #[error("DA footprint {footprint} exceeds the block gas limit {limit}")]
-    DaFootprint {
-        /// DA footprint.
-        footprint: u64,
-        /// Block gas limit.
-        limit: u64,
-    },
     /// The sender's signature does not recover.
     #[error("invalid signature")]
     Signature,
@@ -91,8 +73,7 @@ pub enum Invalid {
     /// A Base transaction whose nonce mode does not fit its content.
     #[error(transparent)]
     Nonce(#[from] NonceError),
-    /// A nonce-free Base transaction with a malformed window, or a window that ends too far
-    /// ahead.
+    /// A nonce-free Base transaction with a malformed window.
     #[error(transparent)]
     Window(#[from] TxBaseTimestampError),
     /// A nonce-free Base transaction whose one-time id is already recorded.
@@ -109,12 +90,44 @@ pub enum Invalid {
     Facts(#[from] FactsError),
 }
 
+/// Why the head a transaction was checked at refuses it, when a later head may accept the same
+/// bytes: one with a later timestamp, another block gas limit or DA scalar, or a later fork.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Retryable {
+    /// The transaction type is not active in the next block.
+    #[error("transaction type not active")]
+    TypeNotActive,
+    /// The gas the transaction reserves exceeds the head's block gas limit.
+    #[error("gas {gas} exceeds the block gas limit {limit}")]
+    GasAboveBlockLimit {
+        /// Gas reserved.
+        gas: u64,
+        /// Block gas limit.
+        limit: u64,
+    },
+    /// The DA footprint exceeds the head's block gas limit.
+    #[error("DA footprint {footprint} exceeds the block gas limit {limit}")]
+    DaFootprint {
+        /// DA footprint.
+        footprint: u64,
+        /// Block gas limit.
+        limit: u64,
+    },
+    /// A nonce-free Base transaction whose window ends further after the head than the nonce
+    /// manager records one-time ids for.
+    #[error("nonce-free transaction window ends too far ahead")]
+    NonceFreeExpiryTooFar,
+}
+
 /// Why a check produced no verdict or refused the transaction.
 #[derive(Debug, thiserror::Error)]
 pub enum CheckError {
-    /// The transaction is invalid.
+    /// The transaction is invalid at any head.
     #[error(transparent)]
     Invalid(#[from] Invalid),
+    /// This head refuses the transaction; a later one may accept it.
+    #[error(transparent)]
+    Retryable(#[from] Retryable),
     /// A state read failed; no verdict.
     #[error(transparent)]
     State(#[from] StateError),
