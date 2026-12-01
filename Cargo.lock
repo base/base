@@ -4908,6 +4908,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-mempool-check"
+version = "0.0.0"
+dependencies = [
+ "alloy-consensus 2.5.0",
+ "alloy-eips 2.5.0",
+ "alloy-primitives",
+ "alloy-signer 2.5.0",
+ "alloy-signer-local 2.5.0",
+ "alloy-sol-types",
+ "base-common-base-tx",
+ "base-common-chains",
+ "base-common-consensus",
+ "base-common-evm",
+ "base-common-flz",
+ "base-common-genesis",
+ "base-common-l1-fees",
+ "base-execution-base-tx",
+ "base-mempool",
+ "base-mempool-check",
+ "revm",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "base-metering"
 version = "0.0.0"
 dependencies = [
