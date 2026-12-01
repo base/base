@@ -9,7 +9,7 @@ use base_consensus_rpc_types::{
     RollupNodeApiClient,
 };
 use base_protocol::SyncStatus;
-use base_upgrade_signal::UpgradeReadiness;
+use base_upgrade_signal_types::UpgradeReadiness;
 use jsonrpsee::{
     core::client::Error as JsonRpcClientError,
     http_client::{HttpClient, HttpClientBuilder},

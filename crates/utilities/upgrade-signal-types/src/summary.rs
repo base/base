@@ -1,7 +1,7 @@
+//! Runtime upgrade signal application summary types.
+
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
-
-use crate::UpgradeSignalSchedule;
 
 /// Runtime action taken for one upgrade signal.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -53,12 +53,12 @@ pub struct UpgradeSignalApplySummary {
 
 impl UpgradeSignalApplySummary {
     /// Creates an empty runtime application summary.
-    pub const fn new(chain_id: u64, schedule: &UpgradeSignalSchedule) -> Self {
+    pub const fn new(chain_id: u64, l1_block_number: u64, configured_upgrades: usize) -> Self {
         Self {
             chain_id,
             committed: true,
-            l1_block_number: Some(schedule.l1_block_number),
-            configured_upgrades: schedule.signals.len(),
+            l1_block_number: Some(l1_block_number),
+            configured_upgrades,
             applied_upgrades: 0,
             cleared_upgrades: 0,
             ignored_upgrades: 0,

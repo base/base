@@ -63,7 +63,11 @@ impl UpgradeSignalRuntimeApplier {
         schedule: &UpgradeSignalSchedule,
         sink: &mut S,
     ) -> Result<UpgradeSignalApplySummary, S::Error> {
-        let mut summary = UpgradeSignalApplySummary::new(chain_id, schedule);
+        let mut summary = UpgradeSignalApplySummary::new(
+            chain_id,
+            schedule.l1_block_number,
+            schedule.signals.len(),
+        );
         let mut staged_sink = sink.clone();
 
         for signal in &schedule.signals {

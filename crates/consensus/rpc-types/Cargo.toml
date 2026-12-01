@@ -16,13 +16,14 @@ workspace = true
 base-protocol = { workspace = true, features = ["serde", "std"] }
 base-common-genesis = { workspace = true, features = ["serde", "std"], optional = true }
 base-common-rpc-types-engine = { workspace = true, features = ["serde", "std"], optional = true }
-base-upgrade-signal = { workspace = true, optional = true }
+base-upgrade-signal-types = { workspace = true, optional = true }
 
 # Alloy
 alloy-eips = { workspace = true, features = ["serde", "std"] }
 alloy-primitives = { workspace = true, features = ["map", "serde", "std"] }
 
 # Misc
+serde_repr.workspace = true
 ipnet = { workspace = true, features = ["serde"] }
 derive_more = { workspace = true, features = ["display"] }
 serde = { workspace = true, features = ["derive", "std"] }
@@ -42,7 +43,7 @@ default = []
 rpc-client = [
 	"dep:base-common-genesis",
 	"dep:base-common-rpc-types-engine",
-	"dep:base-upgrade-signal",
+	"dep:base-upgrade-signal-types",
 	"dep:getrandom",
 	"dep:jsonrpsee",
 	"jsonrpsee/async-client",
@@ -53,7 +54,7 @@ rpc-client = [
 rpc-server = [
 	"dep:base-common-genesis",
 	"dep:base-common-rpc-types-engine",
-	"dep:base-upgrade-signal",
+	"dep:base-upgrade-signal-types",
 	"dep:getrandom",
 	"dep:jsonrpsee",
 	"jsonrpsee/macros",

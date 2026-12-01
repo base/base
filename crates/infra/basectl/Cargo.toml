@@ -9,11 +9,11 @@ workspace = true
 
 [dependencies]
 dirs = { workspace = true }
+bs58 = { workspace = true }
 chrono = { workspace = true }
 anyhow = { workspace = true }
 base64 = { workspace = true }
 ratatui = { workspace = true }
-arboard = { workspace = true }
 futures = { workspace = true }
 crossterm = { workspace = true }
 serde_yaml = { workspace = true }
@@ -24,27 +24,24 @@ alloy-rpc-client = { workspace = true }
 alloy-signer-local = { workspace = true }
 base-common-chains = { workspace = true }
 base-common-network = { workspace = true }
-base-upgrade-signal = { workspace = true }
 base-proof-contracts = { workspace = true }
-alloy-transport-http = { workspace = true }
 alloy-rpc-types-txpool = { workspace = true }
-base-common-precompiles = { workspace = true }
+base-precompile-abi = { workspace = true, features = ["std"] }
 base-prover-service-client = { workspace = true }
+base-upgrade-signal-types = { workspace = true }
+base-consensus-peer-types = { workspace = true }
 base-prover-service-protocol = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 toml = { workspace = true, features = ["parse", "serde"] }
 url = { workspace = true, features = ["serde"] }
+enr = { workspace = true, features = ["k256"] }
+k256 = { workspace = true, features = ["ecdsa"] }
 serde = { workspace = true, features = ["std"] }
 tracing = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
-base-common-evm = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["fs", "macros", "net", "process", "time"] }
 alloy-eips = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
-enr = { workspace = true, features = ["k256"] }
-bs58 = { workspace = true }
-base-consensus-peer-types = { workspace = true }
-k256 = { workspace = true, features = ["ecdsa"] }
 alloy-sol-types = { workspace = true, features = ["std"] }
 jsonrpsee = { workspace = true, features = ["http-client"] }
 alloy-primitives = { workspace = true, features = ["getrandom", "serde"] }
@@ -56,6 +53,7 @@ alloy-consensus = { workspace = true, features = ["std", "k256"] }
 base-common-genesis = { workspace = true, features = ["serde", "std"] }
 base-proof-submission = { workspace = true, features = ["snark-receipt"] }
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+alloy-transport-http = { workspace = true, features = ["reqwest", "reqwest-rustls-tls"] }
 alloy-provider = { workspace = true, features = ["admin-api", "net-api", "pubsub", "txpool-api", "ws"] }
 
 [dev-dependencies]

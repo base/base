@@ -7,7 +7,7 @@ use alloy_primitives::B256;
 use base_common_genesis::RollupConfig;
 use base_common_rpc_types_engine::BaseExecutionPayloadEnvelope;
 use base_protocol::SyncStatus;
-use base_upgrade_signal::{UpgradeReadiness, UpgradeSignalApplySummary};
+use base_upgrade_signal_types::{UpgradeReadiness, UpgradeSignalApplySummary};
 #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(unused_imports))]
 use getrandom as _; // required for compiling wasm32-unknown-unknown
 use ipnet::IpNet;
@@ -386,7 +386,7 @@ mod tests {
     use base_common_genesis::RollupConfig;
     use base_common_rpc_types_engine::BaseExecutionPayloadEnvelope;
     use base_protocol::SyncStatus;
-    use base_upgrade_signal::UpgradeSignalApplySummary;
+    use base_upgrade_signal_types::UpgradeSignalApplySummary;
     use ipnet::IpNet;
     use jsonrpsee::{
         PendingSubscriptionSink,

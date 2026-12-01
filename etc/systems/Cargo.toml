@@ -57,6 +57,7 @@ reth-provider.workspace = true
 reth-node-core.workspace = true
 base-node-core.workspace = true
 reth-ethereum-forks.workspace = true
+reth-primitives-traits.workspace = true
 base-execution-rpc.workspace = true
 base-execution-txpool.workspace = true
 base-execution-chainspec.workspace = true
@@ -125,7 +126,7 @@ serde_json = { workspace = true, features = ["std", "raw_value"] }
 serde = { workspace = true, features = ["derive", "std"] }
 testcontainers-modules = { workspace = true, features = ["postgres"] }
 testcontainers = { workspace = true, features = ["blocking", "host-port-exposure"] }
-sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate", "macros", "tls-native-tls"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate", "macros", "tls-rustls-ring"] }
 
 [features]
 default = [ "upgrade-signal" ]
@@ -154,11 +155,8 @@ base-optimism-rpc.workspace = true
 base-shadow-indexer.workspace = true
 base-shadow-indexer-db.workspace = true
 
-# reth
-reth-primitives-traits.workspace = true
-
 # database
-sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "chrono", "json", "migrate", "macros", "tls-native-tls"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "chrono", "json", "migrate", "macros", "tls-rustls-ring"] }
 
 # misc
 anyhow.workspace = true

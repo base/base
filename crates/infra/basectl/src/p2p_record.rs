@@ -8,7 +8,6 @@ use std::str::FromStr;
 
 use base_consensus_peer_types::NodeRecord;
 use enr::{Enr, k256::ecdsa::SigningKey};
-use k256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
 
 /// A signed secp256k1 EIP-778 Ethereum Node Record.
 pub type EnrRecord = Enr<SigningKey>;
@@ -54,41 +53,22 @@ impl BootNode {
         Ok(Self::Enode(record))
     }
 
-    /// Formats this bootnode as a libp2p multiaddr string (matching
-    /// `base_consensus_peers::PeerUtils::enr_to_multiaddr`).
+    /// Formats an ENR bootnode as a libp2p multiaddr string (matching
+    /// `base_consensus_peers::PeerUtils::enr_to_multiaddr`). Returns `None` for `enode://` records.
     pub fn to_multiaddr_string(&self) -> Option<String> {
-        match self {
-            Self::Enode(record) => {
-                let mut uncompressed = [0u8; 65];
-                uncompressed[0] = 0x04;
-                uncompressed[1..].copy_from_slice(record.id.as_slice());
-                let point = k256::EncodedPoint::from_bytes(uncompressed).ok()?;
-                let pubkey: k256::PublicKey =
-                    Option::from(k256::PublicKey::from_encoded_point(&point))?;
-                let compressed = pubkey.to_encoded_point(true);
-                let peer_id = secp256k1_compressed_to_libp2p_peer_id(compressed.as_bytes())?;
-                let ip_proto = match record.address {
-                    std::net::IpAddr::V4(_) => "ip4",
-                    std::net::IpAddr::V6(_) => "ip6",
-                };
-                Some(format!(
-                    "/{ip_proto}/{}/udp/{}/tcp/{}/p2p/{peer_id}",
-                    record.address, record.udp_port, record.tcp_port
-                ))
-            }
-            Self::Enr(enr) => {
-                let (ip_proto, ip, port) = if let Some(socket) = enr.tcp4_socket() {
-                    ("ip4", socket.ip().to_string(), socket.port())
-                } else if let Some(socket) = enr.tcp6_socket() {
-                    ("ip6", socket.ip().to_string(), socket.port())
-                } else {
-                    return None;
-                };
-                let compressed = enr.public_key().to_encoded_point(true);
-                let peer_id = secp256k1_compressed_to_libp2p_peer_id(compressed.as_bytes())?;
-                Some(format!("/{ip_proto}/{ip}/tcp/{port}/p2p/{peer_id}"))
-            }
-        }
+        let Self::Enr(enr) = self else {
+            return None;
+        };
+        let (ip_proto, ip, port) = if let Some(socket) = enr.tcp4_socket() {
+            ("ip4", socket.ip().to_string(), socket.port())
+        } else if let Some(socket) = enr.tcp6_socket() {
+            ("ip6", socket.ip().to_string(), socket.port())
+        } else {
+            return None;
+        };
+        let compressed = enr.public_key().to_encoded_point(true);
+        let peer_id = secp256k1_compressed_to_libp2p_peer_id(compressed.as_bytes())?;
+        Some(format!("/{ip_proto}/{ip}/tcp/{port}/p2p/{peer_id}"))
     }
 }
 
@@ -164,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_enode_and_derives_multiaddr() {
+    fn parses_enode_bootnode() {
         let raw = "enode://2bd2e657bb3c8efffb8ff6db9071d9eb7be70d7c6d7d980ff80fc93b2629675c5f750bc0a5ef27cd788c2e491b8795a7e9a4a6e72178c14acc6753c0e5d77ae4@34.65.205.244:30305";
         let record = NodeRecord::from_str(raw).unwrap();
         assert_eq!(record.address, IpAddr::V4(Ipv4Addr::new(34, 65, 205, 244)));
@@ -172,10 +152,6 @@ mod tests {
         assert_eq!(record.udp_port, 30305);
         let bootnode = BootNode::parse_bootnode(raw).unwrap();
         assert!(matches!(bootnode, BootNode::Enode(_)));
-        let multiaddr = bootnode.to_multiaddr_string().unwrap();
-        assert_eq!(
-            multiaddr,
-            "/ip4/34.65.205.244/udp/30305/tcp/30305/p2p/16Uiu2HAkxNk2oMFzx5M1s95V4P7mtoRHcmGoVy1Ak8z16xnANyQF"
-        );
+        assert_eq!(bootnode.to_multiaddr_string(), None);
     }
 }

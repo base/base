@@ -14,7 +14,8 @@ mod schedule;
 pub use schedule::{StartupScheduleAction, UpgradeSignalConfig};
 
 mod types;
-pub use types::{UpgradeSignalBlockTag, UpgradeSignalMode, UpgradeSignalStartupMode};
+pub use base_upgrade_signal_types::UpgradeSignalMode;
+pub use types::{UpgradeSignalBlockTag, UpgradeSignalStartupMode};
 
 /// Default values used by the upgrade signal reader and runtime applier.
 #[derive(Debug)]

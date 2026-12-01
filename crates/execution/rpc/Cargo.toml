@@ -60,13 +60,13 @@ alloy-rpc-client.workspace = true
 base-common-chains.workspace = true
 alloy-rpc-types-eth.workspace = true
 base-common-network.workspace = true
-alloy-transport-http.workspace = true
 alloy-rpc-types-debug.workspace = true
 alloy-rpc-types-engine.workspace = true
 revm-inspectors.workspace = true
 base-common-consensus = { workspace = true, features = ["reth"] }
 base-common-rpc-types = { workspace = true, features = ["reth"] }
 base-common-rpc-types-engine = { workspace = true, features = ["reth"] }
+alloy-transport-http = { workspace = true, features = ["reqwest", "reqwest-rustls-tls"] }
 
 # async
 serde.workspace = true
@@ -96,6 +96,7 @@ metrics = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion.workspace = true
+tempfile.workspace = true
 alloy-signer.workspace = true
 reth-network-api.workspace = true
 alloy-signer-local.workspace = true

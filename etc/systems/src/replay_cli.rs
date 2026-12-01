@@ -733,11 +733,12 @@ impl ReplayBenchmarkArgs {
         let chain_spec = if manifest.source.is_some() {
             (*chain.chain_spec).clone()
         } else {
-            SnapshotL2Stack::chain_spec(
+            SnapshotL2Stack::anchored_chain_spec(
                 (*chain.chain_spec).clone(),
+                manifest.boundary_number,
                 manifest.first_block_timestamp,
                 block_interval,
-            )
+            )?
         };
         Ok((chain_spec, block_interval))
     }
@@ -1037,6 +1038,9 @@ mod tests {
         );
         assert!(!chain_spec.is_denim_active_at_timestamp(FIRST_BLOCK_TIMESTAMP - 1));
         assert!(chain_spec.is_denim_active_at_timestamp(FIRST_BLOCK_TIMESTAMP));
+        let schedule = chain_spec.denim_timestamp_schedule().unwrap().unwrap();
+        assert_eq!(schedule.block_timestamp_parts(30_000_001), (FIRST_BLOCK_TIMESTAMP, 0));
+        assert_eq!(schedule.block_timestamp_parts(30_000_002), (FIRST_BLOCK_TIMESTAMP, 200));
     }
 
     #[test]
