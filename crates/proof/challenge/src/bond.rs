@@ -2508,6 +2508,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_bounds_direct_parent_reads_of_owned_games_on_one_cached_stalled_chain() {
+        // One linear chain whose oldest game is not over carries 200 owned games, each with its
+        // own unowned direct parent, oldest owned game first in factory order. Every link is
+        // cached. A ready chain follows whose tip's link is uncached.
+        let owned_count = 200u64;
+        let other = Address::repeat_byte(0xDD);
+        let stalled = addr(1_000);
+        let parent_of = |index: u64| addr(1_001 + 2 * index);
+        let owned = |index: u64| addr(1_002 + 2 * index);
+        let mut stalled_state =
+            child_game(registry_addr(), game_state(other, Address::ZERO, 0, false));
+        stalled_state.game_over = false;
+        let mut games = HashMap::from([(stalled, stalled_state)]);
+        let mut links = vec![(stalled, registry_addr())];
+        let mut unowned = HashSet::from([stalled]);
+        let mut previous = stalled;
+        for index in 0..owned_count {
+            games.insert(
+                parent_of(index),
+                child_game(previous, game_state(other, Address::ZERO, 0, false)),
+            );
+            games.insert(
+                owned(index),
+                child_game(parent_of(index), game_state(other, claim_addr(), 0, false)),
+            );
+            links.push((parent_of(index), previous));
+            links.push((owned(index), parent_of(index)));
+            unowned.insert(parent_of(index));
+            previous = owned(index);
+        }
+        let ready_parent = addr(5_000);
+        let ready_tip = addr(5_001);
+        games.insert(
+            ready_parent,
+            child_game(registry_addr(), game_state(other, Address::ZERO, 1, false)),
+        );
+        games
+            .insert(ready_tip, child_game(ready_parent, game_state(other, claim_addr(), 0, false)));
+        unowned.insert(ready_parent);
+        let verifier = Arc::new(MockAggregateVerifier::new(games));
+        let (submitter, tx_manager) = bond_submitter(many_receipts(100));
+        let mut mgr = manager_with_games(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+            (0..owned_count)
+                .map(|index| base_proof_contracts::GameAtIndex {
+                    proxy: owned(index),
+                    ..factory_game(index, 0)
+                })
+                .chain(std::iter::once(base_proof_contracts::GameAtIndex {
+                    proxy: ready_tip,
+                    ..factory_game(owned_count, 0)
+                }))
+                .collect(),
+        );
+        for (game, parent) in links {
+            mgr.ancestors.record_parent_link(game, parent);
+        }
+        // Every parent-link read and every resolution read of an unowned game; the owned games'
+        // own reads come from bond evaluation.
+        let ancestor_reads = |verifier: &MockAggregateVerifier| {
+            verifier.parent_address_reads.lock().unwrap().len()
+                + verifier
+                    .resolution_reads
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|read| unowned.contains(*read))
+                    .count()
+        };
+
+        let scans = owned_count.div_ceil(AncestorResolver::MAX_READS_PER_WALK as u64) + 1;
+        let mut reads_per_scan = Vec::new();
+        for scan in 0..scans {
+            let before = ancestor_reads(&verifier);
+            mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+            reads_per_scan.push(ancestor_reads(&verifier) - before);
+            if scan == 0 {
+                let targets = recorded_targets(&tx_manager);
+                assert!(targets.contains(&ready_tip), "{targets:?}");
+            }
+            mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
+        }
+
+        assert!(
+            reads_per_scan
+                .iter()
+                .all(|reads| *reads <= AncestorResolver::MAX_ANCESTOR_READS_PER_SCAN),
+            "ancestor reads per scan: {reads_per_scan:?}"
+        );
+        let reads = verifier.resolution_reads.lock().unwrap().clone();
+        let unread: Vec<u64> =
+            (0..owned_count).filter(|index| !reads.contains(&parent_of(*index))).collect();
+        assert!(unread.is_empty(), "direct parents never read: {unread:?}");
+    }
+
+    #[tokio::test]
     async fn scan_reads_every_ancestor_past_a_stall_across_scans() {
         // A long cached chain whose oldest game is not over and whose owned tip's direct parent
         // is unresolved and game-over. An ancestor beyond the first `MAX_READS_PER_WALK`

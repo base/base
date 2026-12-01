@@ -65,10 +65,14 @@ pub struct AncestorScan {
 /// The `resolvedAt` reads one scan makes of the ancestors newer than one stalled ancestor.
 ///
 /// Every walk of a scan that reaches the same stalled ancestor shares one window. The ancestors
-/// past the stall are numbered in walk order, skipping the game directly below the stall and
-/// each owned game's direct parent, which are always read. The window reads up to
-/// [`AncestorResolver::MAX_READS_PER_WALK`] consecutive ones, starting where the previous scan
-/// stopped, so across scans every ancestor between the stall and the owned games is checked.
+/// past the stall are numbered in walk order, skipping the game directly below the stall, which
+/// is always read. An owned game's direct parent is numbered too when its cached links reach a
+/// stall this scan already confirmed and no read of the window failed or was refused; otherwise
+/// it is read outside the window. The window reads
+/// up to [`AncestorResolver::MAX_READS_PER_WALK`] consecutive ones, starting where the previous
+/// scan stopped, so across scans every ancestor between the stall and the owned games, and every
+/// such direct parent, is checked. A direct parent the window skips leaves its owned game's
+/// chain stalled for the scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StallWindow {
     /// Position the window starts reading at.
@@ -104,6 +108,11 @@ impl StallWindow {
         } else {
             self.closed = true;
         }
+    }
+
+    /// Returns whether no read has failed or been refused in this scan.
+    pub const fn is_open(&self) -> bool {
+        !self.closed
     }
 
     /// Returns the position the next scan starts at: where this one stopped, or the first
@@ -202,8 +211,9 @@ impl AncestorResolver {
     /// parent's `resolvedAt` is read before the older ancestors, so they cannot spend its read.
     ///
     /// It also caps the `resolvedAt` reads of the ancestors newer than one stalled ancestor,
-    /// across every walk of a scan that reaches it (see [`StallWindow`]), so owned games on one
-    /// long stalled chain do not spend the scan's budget before later chains.
+    /// across every walk of a scan that reaches it (see [`StallWindow`]), including the direct
+    /// parents of owned games whose cached links reach that stall, so owned games on one long
+    /// stalled chain do not spend the scan's budget before later chains.
     pub const MAX_READS_PER_WALK: usize = 32;
 
     /// Maximum number of cached parent links.
@@ -319,8 +329,9 @@ impl AncestorResolver {
     /// resolved one clears the stall, and queuing continues from it. Those reads come from one
     /// [`StallWindow`] per stalled ancestor, shared by every walk of the scan that reaches it and
     /// capped at [`Self::MAX_READS_PER_WALK`]; the next scan resumes where it stopped, so every
-    /// ancestor past the stall is checked across scans. The game directly below the stall and
-    /// the owned game's direct parent are read outside the window. A chain that stays stalled
+    /// ancestor past the stall is checked across scans. The game directly below the stall is
+    /// read outside the window, and so is the owned game's direct parent unless its cached links
+    /// reach a stall already confirmed in this scan. A chain that stays stalled
     /// gets one fallback resolve (a speculative [`BondAction::Resolve`]) for the game directly below its
     /// stalled ancestor, which succeeds when that ancestor is blacklisted or retired. Its
     /// `resolve()` is simulated before sending; a simulation that reverts with
@@ -440,7 +451,10 @@ impl AncestorResolver {
     /// older ancestors are still walked, and a chain they leave ready waits.
     ///
     /// Past a stalled ancestor, the ancestors other than the game directly below it and the
-    /// direct parent are read only when the stall's [`StallWindow`] admits them.
+    /// direct parent are read only when the stall's [`StallWindow`] admits them. The direct
+    /// parent is read from that window too when its cached links reach a stall already confirmed
+    /// in this scan (see [`Self::known_stall`]); when the window does not admit it, it is
+    /// treated as a refused read.
     pub async fn queue_chain(
         &mut self,
         game_address: Address,
@@ -457,10 +471,12 @@ impl AncestorResolver {
         // have had to read before going further.
         let unknown_parent = (!link_cached || self.resolved_games.contains_key(&direct_parent))
             && !scan.visited.contains_key(&direct_parent);
-        let parent_resolved = if self.walk_reads_parent(direct_parent, scan) {
-            Some(self.is_resolved(direct_parent, scan, verifier_client).await)
-        } else {
+        let parent_resolved = if !self.walk_reads_parent(direct_parent, scan) {
             None
+        } else if let Some(stalled) = self.known_stall(direct_parent, scan) {
+            Some(self.read_in_stall_window(direct_parent, stalled, scan, verifier_client).await)
+        } else {
+            Some(self.is_resolved(direct_parent, scan, verifier_client).await)
         };
         if parent_resolved == Some(None) && unknown_parent {
             scan.visited.insert(game_address, ChainState::Waiting);
@@ -512,6 +528,35 @@ impl AncestorResolver {
             || parent == self.anchor_state_registry
             || self.cached_resolved(parent, scan.now)
             || matches!(scan.visited.get(&parent), Some(ChainState::Ready | ChainState::Deferred)))
+    }
+
+    /// Returns the stalled ancestor whose [`StallWindow`] pays for reading `parent`, an owned
+    /// game's direct parent: the stall this scan already confirmed for the first walked game that
+    /// `parent`'s cached links reach. Returns `None` when the links reach the root, a game cached
+    /// as resolved, an uncached link, or a walked game whose chain is not stalled, when `parent`
+    /// is the game directly below that stall, which is read outside the window, and when a read
+    /// of the window failed or was refused in this scan. A window closed that way, for example
+    /// by an earlier capped walk, would otherwise keep a resolved parent unread for the scan.
+    ///
+    /// Follows cached links only, so it makes no reads.
+    pub fn known_stall(&self, parent: Address, scan: &AncestorScan) -> Option<Address> {
+        let mut game = parent;
+        loop {
+            if let Some(state) = scan.visited.get(&game) {
+                return match state {
+                    ChainState::Stalled(target) if *target != parent => {
+                        scan.stall_points.get(target).copied().filter(|stalled| {
+                            scan.stall_windows.get(stalled).is_some_and(StallWindow::is_open)
+                        })
+                    }
+                    _ => None,
+                };
+            }
+            if self.cached_resolved(game, scan.now) {
+                return None;
+            }
+            game = self.parent_links.get(&game).copied()?;
+        }
     }
 
     /// Follows parent links from `game_address` toward the root and returns the ancestors passed,
@@ -670,14 +715,31 @@ impl AncestorResolver {
         let Some(stalled) = scan.stall_points.get(&target).copied() else {
             return stalled_state;
         };
-        if !scan.stall_windows.get_mut(&stalled).is_some_and(StallWindow::admit) {
-            return stalled_state;
+        if self.read_in_stall_window(ancestor, stalled, scan, verifier_client).await == Some(true) {
+            ChainState::Ready
+        } else {
+            stalled_state
         }
-        let resolved = self.is_resolved(ancestor, scan, verifier_client).await;
+    }
+
+    /// Returns whether `game` is resolved, reading it as the next position of the
+    /// [`StallWindow`] of the stalled ancestor `stalled`. Returns `None` when the window does not
+    /// admit it, the read fails, or the read budget ran out.
+    pub async fn read_in_stall_window(
+        &mut self,
+        game: Address,
+        stalled: Address,
+        scan: &mut AncestorScan,
+        verifier_client: &dyn AggregateVerifierClient,
+    ) -> Option<bool> {
+        if !scan.stall_windows.get_mut(&stalled).is_some_and(StallWindow::admit) {
+            return None;
+        }
+        let resolved = self.is_resolved(game, scan, verifier_client).await;
         if let Some(window) = scan.stall_windows.get_mut(&stalled) {
             window.record(resolved.is_some());
         }
-        if resolved == Some(true) { ChainState::Ready } else { stalled_state }
+        resolved
     }
 
     /// Records that `target` is the game directly below the stalled ancestor `stalled`, and opens
