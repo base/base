@@ -292,6 +292,7 @@ base-upgrade-signal = { path = "crates/utilities/upgrade-signal" }
 base-balance-monitor = { path = "crates/utilities/balance-monitor" }
 base-metrics = { path = "crates/utilities/metrics", default-features = false }
 base-runtime = { path = "crates/utilities/runtime", default-features = false }
+base-upgrade-signal-types = { path = "crates/utilities/upgrade-signal-types" }
 
 # revm
 revm = { version = "43.0.3", default-features = false }
