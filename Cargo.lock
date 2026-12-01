@@ -1191,13 +1191,10 @@ dependencies = [
  "alloy-json-rpc 2.5.0",
  "alloy-transport",
  "itertools 0.14.0",
- "opentelemetry 0.31.0",
- "opentelemetry-http 0.31.0",
  "reqwest 0.13.4",
  "serde_json",
  "tower 0.5.3",
  "tracing",
- "tracing-opentelemetry 0.32.1",
  "url",
 ]
 
@@ -3876,7 +3873,7 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "opentelemetry 0.32.0",
- "opentelemetry-http 0.32.0",
+ "opentelemetry-http",
  "rand 0.9.5",
  "rstest",
  "serde",
@@ -4556,7 +4553,7 @@ dependencies = [
  "lru 0.16.4",
  "metrics",
  "opentelemetry 0.32.0",
- "opentelemetry-http 0.32.0",
+ "opentelemetry-http",
  "reth-basic-payload-builder",
  "reth-chain-state",
  "reth-chainspec",
@@ -13642,20 +13639,6 @@ dependencies = [
 
 [[package]]
 name = "opentelemetry"
-version = "0.31.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b84bcd6ae87133e903af7ef497404dda70c60d0ea14895fc8a5e6722754fc2a0"
-dependencies = [
- "futures-core",
- "futures-sink",
- "js-sys",
- "pin-project-lite",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "opentelemetry"
 version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b0142c63252a9e054e68a4c61a5778f7b14f576274d593f8ce883d191a099682"
@@ -13691,18 +13674,6 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "opentelemetry-http"
-version = "0.31.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7a6d09a73194e6b66df7c8f1b680f156d916a1a942abf2de06823dd02b7855d"
-dependencies = [
- "async-trait",
- "bytes",
- "http 1.4.2",
- "opentelemetry 0.31.0",
 ]
 
 [[package]]
@@ -13744,7 +13715,7 @@ checksum = "9966929966d17620d7c316c643ba62631826e10021409357772d5eea84f62c35"
 dependencies = [
  "http 1.4.2",
  "opentelemetry 0.32.0",
- "opentelemetry-http 0.32.0",
+ "opentelemetry-http",
  "opentelemetry-proto 0.32.0",
  "opentelemetry_sdk 0.32.1",
  "prost 0.14.4",
@@ -22953,22 +22924,6 @@ dependencies = [
  "once_cell",
  "opentelemetry 0.23.0",
  "opentelemetry_sdk 0.23.0",
- "smallvec",
- "tracing",
- "tracing-core",
- "tracing-log",
- "tracing-subscriber",
- "web-time",
-]
-
-[[package]]
-name = "tracing-opentelemetry"
-version = "0.32.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ac28f2d093c6c477eaa76b23525478f38de514fa9aeb1285738d4b97a9552fc"
-dependencies = [
- "js-sys",
- "opentelemetry 0.31.0",
  "smallvec",
  "tracing",
  "tracing-core",
