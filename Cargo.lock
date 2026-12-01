@@ -5587,6 +5587,7 @@ dependencies = [
  "base-proof-zk-witness",
  "base-prover-service-protocol",
  "bincode 2.0.1",
+ "chrono",
  "rkyv",
  "serde",
  "serde_cbor",

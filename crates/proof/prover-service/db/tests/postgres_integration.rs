@@ -464,6 +464,7 @@ async fn test_retry_or_fail_stuck_request_exhausted() {
     };
     assert_eq!(job.id, id);
     assert_eq!(job.job_status, ProofJobStatus::Failed);
+    assert_eq!(job.retry_count, 3, "the worker job reports every requeue");
     assert!(job.completed_at.is_some());
 
     let req = repo.get(id).await.unwrap().unwrap();
@@ -1200,6 +1201,8 @@ async fn test_claim_next_proof_job_expired_lock_lifecycle() {
     assert_eq!(second.attempt, 2);
     assert_eq!(second.worker_id.as_deref(), Some("worker-b"));
     assert_ne!(second.lock_id, first.lock_id, "a fresh fencing token is issued");
+    assert_eq!(second.retry_count, first.retry_count, "a reclaim is not a requeue");
+    assert_eq!(second.created_at, first.created_at);
 
     // Once attempts are exhausted (2 == max_attempts), an expired lock is not reclaimed.
     expire_lock(&pool, id).await;

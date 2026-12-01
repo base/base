@@ -9,7 +9,7 @@ use std::{fmt, sync::Arc, time::Duration};
 
 use alloy_primitives::B256;
 use async_trait::async_trait;
-use base_proof_zk_host::{ZkProver, ZkProverError, ZkSessionState};
+use base_proof_zk_host::{ProofJobAttempt, ZkProver, ZkProverError, ZkSessionState};
 use base_prover_service_protocol::{
     ProofResult, SessionType, SnarkPlonkProofRequest, SnarkPlonkProofResult, ZkProofRequest,
     ZkProofResult, ZkVm,
@@ -422,6 +422,7 @@ impl ZkProver for NetworkZkProver {
         &self,
         request: &ZkProofRequest,
         request_session_id: &str,
+        _job_attempt: &ProofJobAttempt,
     ) -> Result<String, ZkProverError> {
         self.submit_range_proof(request, request_session_id).await
     }
@@ -430,6 +431,7 @@ impl ZkProver for NetworkZkProver {
         &self,
         request: &SnarkPlonkProofRequest,
         request_session_id: &str,
+        _job_attempt: &ProofJobAttempt,
         completed_backend_session_id: &str,
     ) -> Result<String, ZkProverError> {
         self.submit_aggregation_proof(request, request_session_id, completed_backend_session_id)

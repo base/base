@@ -11,7 +11,7 @@ use std::{
 
 use alloy_primitives::{B256, hex, keccak256};
 use async_trait::async_trait;
-use base_proof_zk_host::{ZkProver, ZkProverError, ZkSessionState};
+use base_proof_zk_host::{ProofJobAttempt, ZkProver, ZkProverError, ZkSessionState};
 use base_prover_service_protocol::{
     ProofResult, SessionType, SnarkPlonkProofRequest, SnarkPlonkProofResult, ZkProofRequest,
     ZkProofResult, ZkVm,
@@ -366,13 +366,19 @@ impl ClusterZkProver {
     /// block, the range program verifying key, and the rollup config hash. Cycle and gas limits
     /// only bound execution, so they are left out; the VM and backend selectors are fixed for this
     /// backend.
+    ///
+    /// The prover-service job attempt is bound too (see [`Self::encode_job_attempt`]), so each
+    /// requeue or recreated request starts a fresh set of [`Self::MAX_SUBMIT_ATTEMPTS`] cluster
+    /// ids, while a reclaim or worker restart on the same job attempt reuses them.
     pub fn range_proof_fingerprint(
         request: &ZkProofRequest,
+        job_attempt: &ProofJobAttempt,
         default_sequence_window: u64,
         range_vk: [u8; 32],
         rollup_config_hash: B256,
     ) -> String {
         let mut preimage = b"range".to_vec();
+        Self::encode_job_attempt(&mut preimage, job_attempt);
         Self::encode_range_inputs(&mut preimage, request, default_sequence_window);
         preimage.extend_from_slice(&range_vk);
         preimage.extend_from_slice(rollup_config_hash.as_slice());
@@ -382,9 +388,11 @@ impl ClusterZkProver {
     /// Fingerprint of every input that determines an aggregation proof: the aggregated range
     /// proof, the range request inputs, the prover address, the range and aggregation program
     /// verifying keys, and the rollup config hash. The aggregation L1 head is derived from the
-    /// range proof.
+    /// range proof. The prover-service job attempt is bound as in
+    /// [`Self::range_proof_fingerprint`].
     pub fn aggregation_proof_fingerprint(
         request: &SnarkPlonkProofRequest,
+        job_attempt: &ProofJobAttempt,
         range_session: &ClusterSessionId,
         default_sequence_window: u64,
         range_vk: [u8; 32],
@@ -392,6 +400,7 @@ impl ClusterZkProver {
         rollup_config_hash: B256,
     ) -> String {
         let mut preimage = b"aggregation".to_vec();
+        Self::encode_job_attempt(&mut preimage, job_attempt);
         Self::encode_range_inputs(&mut preimage, &request.proof, default_sequence_window);
         preimage.extend_from_slice(request.prover_address.as_slice());
         preimage.extend_from_slice(&range_vk);
@@ -402,6 +411,14 @@ impl ClusterZkProver {
             preimage.extend_from_slice(field.as_bytes());
         }
         Self::fingerprint(&preimage)
+    }
+
+    /// Append the prover-service job attempt to a fingerprint preimage at a fixed width: the
+    /// request row's creation time as big-endian `i64` unix microseconds (the precision the
+    /// prover-service database stores), then the requeue count as big-endian `u32`.
+    pub fn encode_job_attempt(preimage: &mut Vec<u8>, job_attempt: &ProofJobAttempt) {
+        preimage.extend_from_slice(&job_attempt.created_at.timestamp_micros().to_be_bytes());
+        preimage.extend_from_slice(&job_attempt.retry_count.to_be_bytes());
     }
 
     /// Append the range request inputs to a fingerprint preimage with an unambiguous encoding.
@@ -701,9 +718,11 @@ impl ClusterZkProver {
         &self,
         request: &ZkProofRequest,
         request_session_id: &str,
+        job_attempt: &ProofJobAttempt,
     ) -> Result<String, ZkProverError> {
         let fingerprint = Self::range_proof_fingerprint(
             request,
+            job_attempt,
             self.provider.default_sequence_window(),
             self.config.range_vk.bytes32_raw(),
             self.config.rollup_config_hash,
@@ -876,11 +895,13 @@ impl ClusterZkProver {
         &self,
         request: &SnarkPlonkProofRequest,
         request_session_id: &str,
+        job_attempt: &ProofJobAttempt,
         range_backend_session_id: &str,
     ) -> Result<String, ZkProverError> {
         let range_session = ClusterSessionId::parse(range_backend_session_id)?;
         let fingerprint = Self::aggregation_proof_fingerprint(
             request,
+            job_attempt,
             &range_session,
             self.provider.default_sequence_window(),
             self.config.range_vk.bytes32_raw(),
@@ -944,14 +965,16 @@ impl ClusterZkProver {
 #[async_trait]
 impl ZkProver for ClusterZkProver {
     /// Submit the initial range (STARK) proof for a request. Range proof ids are keyed on
-    /// `request_session_id` plus a fingerprint of the request inputs; aggregation runs later
-    /// under a distinct `_aggregation` proof id (see `aggregation_base_proof_id`).
+    /// `request_session_id` plus a fingerprint of the request inputs and `job_attempt`;
+    /// aggregation runs later under a distinct `_aggregation` proof id (see
+    /// `aggregation_base_proof_id`).
     async fn submit(
         &self,
         request: &ZkProofRequest,
         request_session_id: &str,
+        job_attempt: &ProofJobAttempt,
     ) -> Result<String, ZkProverError> {
-        self.submit_range_proof(request, request_session_id).await
+        self.submit_range_proof(request, request_session_id, job_attempt).await
     }
 
     async fn poll(&self, backend_session_id: &str) -> Result<ZkSessionState, ZkProverError> {
@@ -1018,10 +1041,16 @@ impl ZkProver for ClusterZkProver {
         &self,
         request: &SnarkPlonkProofRequest,
         request_session_id: &str,
+        job_attempt: &ProofJobAttempt,
         completed_backend_session_id: &str,
     ) -> Result<String, ZkProverError> {
-        self.submit_aggregation_proof(request, request_session_id, completed_backend_session_id)
-            .await
+        self.submit_aggregation_proof(
+            request,
+            request_session_id,
+            job_attempt,
+            completed_backend_session_id,
+        )
+        .await
     }
 
     async fn download(
@@ -1060,13 +1089,22 @@ mod tests {
     use std::num::NonZeroU64;
 
     use alloy_primitives::{Address, B256};
+    use base_proof_zk_host::ProofJobAttempt;
     use base_prover_service_protocol::{SnarkPlonkProofRequest, ZkBackend, ZkProofRequest, ZkVm};
+    use chrono::DateTime;
 
     use super::{ClusterSessionId, ClusterZkProver};
+
+    /// Job attempt of a proof request row created at a fixed time and never requeued.
+    const FIRST_JOB_ATTEMPT: ProofJobAttempt = ProofJobAttempt {
+        created_at: DateTime::from_timestamp_nanos(1_700_000_000_123_456_000),
+        retry_count: 0,
+    };
 
     /// Prover-level inputs bound into every proof id, varied one at a time by the tests.
     #[derive(Clone, Copy)]
     struct Binding {
+        job_attempt: ProofJobAttempt,
         default_sequence_window: u64,
         range_vk: [u8; 32],
         aggregation_vk: [u8; 32],
@@ -1075,6 +1113,7 @@ mod tests {
 
     impl Binding {
         const BASE: Self = Self {
+            job_attempt: FIRST_JOB_ATTEMPT,
             default_sequence_window: 50,
             range_vk: [7; 32],
             aggregation_vk: [3; 32],
@@ -1084,6 +1123,7 @@ mod tests {
         fn range_ids(self, request: &ZkProofRequest) -> Vec<String> {
             let fingerprint = ClusterZkProver::range_proof_fingerprint(
                 request,
+                &self.job_attempt,
                 self.default_sequence_window,
                 self.range_vk,
                 self.rollup_config_hash,
@@ -1105,6 +1145,7 @@ mod tests {
         ) -> Vec<String> {
             let fingerprint = ClusterZkProver::aggregation_proof_fingerprint(
                 request,
+                &self.job_attempt,
                 range_session,
                 self.default_sequence_window,
                 self.range_vk,
@@ -1297,6 +1338,34 @@ mod tests {
             &other_default.aggregation_ids(&request, &range_session()),
             "default sequence window",
         );
+    }
+
+    #[test]
+    fn proof_ids_bind_the_job_attempt() {
+        let requeued = Binding {
+            job_attempt: ProofJobAttempt { retry_count: 1, ..FIRST_JOB_ATTEMPT },
+            ..Binding::BASE
+        };
+        let recreated = Binding {
+            job_attempt: ProofJobAttempt {
+                created_at: DateTime::from_timestamp_nanos(1_700_000_000_123_457_000),
+                ..FIRST_JOB_ATTEMPT
+            },
+            ..Binding::BASE
+        };
+
+        for (case, other) in [("requeued", requeued), ("recreated", recreated)] {
+            assert_disjoint(
+                &Binding::BASE.range_ids(&range_request()),
+                &other.range_ids(&range_request()),
+                case,
+            );
+            assert_disjoint(
+                &Binding::BASE.aggregation_ids(&aggregation_request(), &range_session()),
+                &other.aggregation_ids(&aggregation_request(), &range_session()),
+                case,
+            );
+        }
     }
 
     #[test]

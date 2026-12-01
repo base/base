@@ -6,7 +6,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use base_proof_zk_host::{ZkProver, ZkProverError, ZkSessionState};
+use base_proof_zk_host::{ProofJobAttempt, ZkProver, ZkProverError, ZkSessionState};
 use base_prover_service_protocol::{
     ExecutionStats, ProofResult, SessionType, SnarkPlonkProofRequest, SnarkPlonkProofResult,
     ZkProofRequest, ZkProofResult, ZkVm,
@@ -232,6 +232,7 @@ impl ZkProver for DryRunZkProver {
         &self,
         request: &ZkProofRequest,
         request_session_id: &str,
+        _job_attempt: &ProofJobAttempt,
     ) -> Result<String, ZkProverError> {
         let backend_session_id = Self::backend_session_id(request_session_id);
         let result = self.prove_range(request, request_session_id).await?;
@@ -247,6 +248,7 @@ impl ZkProver for DryRunZkProver {
         &self,
         _request: &SnarkPlonkProofRequest,
         request_session_id: &str,
+        _job_attempt: &ProofJobAttempt,
         completed_backend_session_id: &str,
     ) -> Result<String, ZkProverError> {
         let backend_session_id =
