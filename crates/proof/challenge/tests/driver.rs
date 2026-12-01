@@ -13,10 +13,10 @@ use base_challenger::{
     AnchorUpdater, ChallengeSubmitter, ChallengerProofAdapter, DisputeProofManager, Driver,
     DriverComponents, GameScanner, OutputValidator,
     test_utils::{
-        DEFAULT_L1_HEAD, DEFAULT_TEE_PROVER, MockAggregateVerifier, MockDisputeGameFactory,
-        MockGameState, MockL1, MockL2Provider, MockTxManager, MockZkProofProvider,
-        MockZkProofState, addr, build_test_header_and_account, factory_game, mock_anchor_registry,
-        receipt_with_status,
+        CaptureEvents, DEFAULT_L1_HEAD, DEFAULT_TEE_PROVER, MockAggregateVerifier,
+        MockDisputeGameFactory, MockGameState, MockL1, MockL2Provider, MockTxManager,
+        MockZkProofProvider, MockZkProofState, addr, build_test_header_and_account, factory_game,
+        mock_anchor_registry, receipt_with_status,
     },
 };
 use base_proof_contracts::{
@@ -35,6 +35,7 @@ use base_prover_service_protocol::{
 use base_tx_manager::TxManagerError;
 use rstest::rstest;
 use tokio_util::sync::CancellationToken;
+use tracing::Level;
 
 const STORAGE_HASH: B256 = B256::repeat_byte(0xBB);
 const ZK_PROVER_ADDR: Address = Address::new([0xCC; 20]);
@@ -866,11 +867,21 @@ async fn test_step_retry_exhausted_delete_failure_skips_resubmit() {
     let factory = single_game_factory();
     let tx = default_tx_manager();
     let mut driver = zk_driver(&zk, &factory, &tx);
+    let (events, _subscriber) = CaptureEvents::install();
 
     driver.step().await.unwrap();
     assert_eq!(zk.state.lock().unwrap().delete_log, vec![zk_session()]);
     assert_zk_requests(&zk, 1);
     assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+
+    let events = events.lock().unwrap();
+    let warnings: Vec<_> = events
+        .iter()
+        .filter(|event| event.fields["message"] == "Failed to delete retry-exhausted proof request")
+        .collect();
+    assert_eq!(warnings.len(), 1, "expected one delete-failure warning, got {events:?}");
+    assert_eq!(warnings[0].level, Level::WARN);
+    assert_eq!(warnings[0].fields["session_id"], zk_session());
 }
 
 #[tokio::test]

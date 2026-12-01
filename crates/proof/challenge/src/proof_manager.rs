@@ -551,39 +551,15 @@ mod tests {
             MetricKind,
             debugging::{DebugValue, DebuggingRecorder},
         };
-        use tracing::{Event as TracingEvent, Level, field::Field};
-        use tracing_subscriber::{Layer, Registry, layer::Context, prelude::*};
+        use tracing::Level;
 
         use super::*;
-        use crate::test_utils::{MockGameState, MockTxManager, MockZkProofState};
-
-        #[derive(Debug)]
-        struct CapturedEvent {
-            level: Level,
-            fields: HashMap<String, String>,
-        }
-
-        struct CaptureEvents(Arc<Mutex<Vec<CapturedEvent>>>);
-
-        impl Layer<Registry> for CaptureEvents {
-            fn on_event(&self, event: &TracingEvent<'_>, _context: Context<'_, Registry>) {
-                let mut fields = HashMap::new();
-                event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
-                    fields.insert(field.name().to_owned(), format!("{value:?}"));
-                });
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push(CapturedEvent { level: *event.metadata().level(), fields });
-            }
-        }
+        use crate::test_utils::{CaptureEvents, MockGameState, MockTxManager, MockZkProofState};
 
         #[test]
         fn poll_zk_invalid_proof_logs_error_counts_and_ignores_game() {
             let game = addr(42);
-            let events = Arc::new(Mutex::new(Vec::new()));
-            let subscriber = Registry::default().with(CaptureEvents(Arc::clone(&events)));
-            let _subscriber = tracing::subscriber::set_default(subscriber);
+            let (events, _subscriber) = CaptureEvents::install();
             let recorder = DebuggingRecorder::new();
             let snapshotter = recorder.snapshotter();
             metrics::with_local_recorder(&recorder, || {
@@ -672,65 +648,6 @@ mod tests {
                     None
                 });
             assert_eq!(count, Some(1), "ZK InvalidProof must increment its counter once");
-        }
-
-        #[test]
-        fn retry_exhausted_delete_failure_warns_and_returns_refusal() {
-            let events = Arc::new(Mutex::new(Vec::new()));
-            let subscriber = Registry::default().with(CaptureEvents(Arc::clone(&events)));
-            let _subscriber = tracing::subscriber::set_default(subscriber);
-            let provider = MockZkProofProvider {
-                state: Mutex::new(MockZkProofState {
-                    prove_error_codes: [ProverServiceClientError::ERROR_RESOURCE_EXHAUSTED].into(),
-                    delete_error_codes: [ProverServiceClientError::ERROR_UNAVAILABLE].into(),
-                    ..Default::default()
-                }),
-            };
-            let request = ChallengerProofAdapter::snark_plonk_prove_block_range_request(
-                addr(42),
-                7,
-                SnarkPlonkProofRequest {
-                    proof: ZkProofRequest {
-                        start_block_number: 0,
-                        number_of_blocks_to_prove: 1,
-                        sequence_window: None,
-                        l1_head: None,
-                        schedule_l2_block_number: None,
-                        intermediate_block_interval: NonZeroU64::MIN,
-                        zk_vm: ZkVm::Sp1,
-                        zk_backend: ZkBackend::Cluster,
-                    },
-                    prover_address: Address::ZERO,
-                },
-            );
-            let session_id = request.proof.session_id.clone();
-            provider
-                .state
-                .lock()
-                .unwrap()
-                .get_proof_results
-                .insert(session_id.clone(), [Ok(ProofStatus::Failed)].into());
-            let mut reset = SessionReset::Available;
-
-            let runtime =
-                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            let result =
-                runtime.block_on(TestManager::prove_block_range(&provider, request, &mut reset));
-
-            assert!(result.unwrap_err().is_retry_exhausted());
-            assert_eq!(reset, SessionReset::Spent);
-            let state = provider.state.lock().unwrap();
-            assert_eq!(state.delete_log, vec![session_id.clone()]);
-            assert_eq!(state.prove_block_range_log.len(), 1);
-            let events = events.lock().unwrap();
-            let warnings: Vec<_> =
-                events.iter().filter(|event| event.level == Level::WARN).collect();
-            assert_eq!(warnings.len(), 1, "expected one WARN event, got {events:?}");
-            assert_eq!(
-                warnings[0].fields["message"],
-                "Failed to delete retry-exhausted proof request"
-            );
-            assert_eq!(warnings[0].fields["session_id"], session_id);
         }
 
         #[test]

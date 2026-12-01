@@ -31,6 +31,8 @@ use base_prover_service_protocol::{
 };
 use base_tx_manager::{SendHandle, SendResponse, TxCandidate, TxManager};
 use jsonrpsee::{core::client::Error as JsonRpcClientError, types::ErrorObjectOwned};
+use tracing::{Event as TracingEvent, Level, field::Field, subscriber::DefaultGuard};
+use tracing_subscriber::{Layer, Registry, layer::Context, prelude::*};
 
 /// Discovery interval used in tests (5 minutes).
 pub const TEST_DISCOVERY_INTERVAL: Duration = Duration::from_secs(300);
@@ -989,6 +991,39 @@ pub fn build_test_header_and_account_for_address(
         storage_proof: vec![],
     };
     (header, account_result)
+}
+
+/// One tracing event recorded by [`CaptureEvents`].
+#[derive(Debug)]
+pub struct CapturedEvent {
+    /// Level the event was emitted at.
+    pub level: Level,
+    /// Event fields keyed by name, formatted with `Debug`. The message is under `message`.
+    pub fields: HashMap<String, String>,
+}
+
+/// Tracing layer that records every event it sees, for log assertions in tests.
+#[derive(Debug)]
+pub struct CaptureEvents(pub Arc<Mutex<Vec<CapturedEvent>>>);
+
+impl CaptureEvents {
+    /// Installs a capturing subscriber on the current thread until the guard drops,
+    /// and returns the events it records.
+    pub fn install() -> (Arc<Mutex<Vec<CapturedEvent>>>, DefaultGuard) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = Registry::default().with(Self(Arc::clone(&events)));
+        (events, tracing::subscriber::set_default(subscriber))
+    }
+}
+
+impl Layer<Registry> for CaptureEvents {
+    fn on_event(&self, event: &TracingEvent<'_>, _context: Context<'_, Registry>) {
+        let mut fields = HashMap::new();
+        event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
+            fields.insert(field.name().to_owned(), format!("{value:?}"));
+        });
+        self.0.lock().unwrap().push(CapturedEvent { level: *event.metadata().level(), fields });
+    }
 }
 
 #[cfg(test)]
