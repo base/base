@@ -14,8 +14,7 @@ impl revm::database_interface::DBErrorMarker for StateError {}
 /// Read access to the state at one block: the only thing a check needs from a node.
 ///
 /// A missing account reads as [`AccountState::default`], a missing slot as zero and missing
-/// code as empty. The code hash is zero for an account without code, so creating an account
-/// never looks like a code change.
+/// code as empty.
 pub trait State {
     /// The account at `address`.
     fn account(&self, address: Address) -> Result<AccountState, StateError>;

@@ -204,7 +204,7 @@ impl Check {
             None => signed.recover_signer().map_err(|_| Invalid::Signature)?,
         };
         let account = reader.account(sender)?;
-        if !account.code_hash.is_zero() {
+        if account.code_hash.has_code() {
             let code = reader.state().code(sender)?;
             if !(head.has(BaseFeature::Eip7702) && Self::is_delegation(&code)) {
                 return Err(Invalid::SenderHasCode.into());
@@ -299,7 +299,7 @@ impl Check {
         Self::check_da_footprint(head, &submission.raw)?;
 
         let account = reader.account(sender)?;
-        if authorized.delegation.is_some() && !account.code_hash.is_zero() {
+        if authorized.delegation.is_some() && account.code_hash.has_code() {
             let code = reader.state().code(sender)?;
             if !DelegationEffect::can_replace_code(&code) {
                 return Err(Invalid::DelegationOverCode.into());

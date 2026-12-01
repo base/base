@@ -449,8 +449,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        Admission, BudgetLimits, Cond, Field, Final, NotNow, Op, Ratio, StorageSlot, Subject,
-        Window,
+        Admission, BudgetLimits, CodeHash, Cond, Field, Final, NotNow, Op, Ratio, StorageSlot,
+        Subject, Window,
         test_utils::{Edits, TestTx, World, tx_hash},
     };
 
@@ -802,7 +802,7 @@ mod tests {
     fn code_change_removes_for_recheck() {
         let (mut world, mut pool) = setup(Config::default(), &[ALICE]);
         admit(&world, &mut pool, &TestTx::new(0, ALICE, 0));
-        let state = AccountState { code_hash: B256::repeat_byte(7), ..rich(0) };
+        let state = AccountState { code_hash: CodeHash::new(B256::repeat_byte(7)), ..rich(0) };
         let fx = extend(&mut world, &mut pool, accounts(&[(ALICE, state)]));
         assert_eq!(removed(&fx), vec![(tx_hash(0), Removal::Recheck)]);
     }

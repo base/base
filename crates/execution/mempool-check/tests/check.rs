@@ -7,7 +7,7 @@ use alloy_eips::{
     eip2930::{AccessList, AccessListItem},
     eip7702::{Authorization, SignedAuthorization},
 };
-use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, hex};
+use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, Signature, TxKind, U256, hex};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use base_common_base_tx::{IntrinsicGas, NonceManagerSlots};
@@ -19,7 +19,7 @@ use base_common_genesis::{BaseFeature, BaseUpgrade};
 use base_common_l1_fees::L1FeeParams;
 use base_execution_base_tx::{NonceError, TxAuthError};
 use base_mempool::{
-    AccountState, Budget, Charge, Checked, FactsError, Op, Slot, StorageSlot, Window,
+    AccountState, Budget, Charge, Checked, CodeHash, FactsError, Op, Slot, StorageSlot, Window,
 };
 use base_mempool_check::{
     Check, CheckConfig, CheckError, Head, Invalid, PooledTx, Predicate, SignatureMode, Submission,
@@ -286,13 +286,16 @@ fn eip7702_rules() {
 fn senders_hold_no_code_but_a_delegation() {
     let mut state = MemoryState::default();
     let raw = sign(&alice(), eip1559());
+    // A node reporting the hash of empty code for an account without code.
+    state.accounts.entry(alice().address()).or_default().code_hash = CodeHash::new(KECCAK256_EMPTY);
+    run(&head(), &state, submit(raw.clone())).unwrap();
     state.set_code(alice().address(), Bytes::from_static(&[0x60, 0x00]));
     assert_eq!(refuse_with(&check(), &head(), &state, submit(raw.clone())), Invalid::SenderHasCode);
     let mut designator = vec![0xef, 0x01, 0x00];
     designator.extend_from_slice(BOB.as_slice());
     state.set_code(alice().address(), designator.into());
     let checked = run(&head(), &state, submit(raw.clone())).unwrap();
-    assert!(!checked.reads().account(alice().address()).unwrap().code_hash.is_zero());
+    assert!(checked.reads().account(alice().address()).unwrap().code_hash.has_code());
     let holocene = head_at(BaseUpgrade::Holocene);
     assert_eq!(refuse_with(&check(), &holocene, &state, submit(raw)), Invalid::SenderHasCode);
 }
