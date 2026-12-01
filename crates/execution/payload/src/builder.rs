@@ -601,7 +601,7 @@ impl<Txs> Builder<'_, Txs> {
                 parent_hash: parent.parent_hash(),
                 number: parent.number(),
             };
-            Some(if let Some(data) = manager.get(key, PostStateRootSource::Validator)? {
+            Some(if let Some(data) = manager.wait_validator(key)? {
                 data.root
             } else {
                 let snapshot =

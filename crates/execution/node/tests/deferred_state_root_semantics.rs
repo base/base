@@ -494,16 +494,16 @@ impl Fixture {
                     number: sealed.header.number,
                 };
                 let data = manager
-                    .get(key, base_execution_payload_builder::PostStateRootSource::Validator)
+                    .wait_validator(key)
                     .unwrap()
-                    .expect("VALID must publish actual validator trie data");
+                    .expect("VALID must certify actual validator trie data");
                 assert_eq!(
                     data.root, self.root,
                     "VALID must publish the independently computed current MPT root, not the echoed parent commitment"
                 );
                 assert_eq!(
                     *data.updates, self.updates,
-                    "VALID must publish exact real current trie updates before admission"
+                    "VALID must publish exact real current trie updates"
                 );
             }
             if drain {
@@ -1795,9 +1795,10 @@ fn pre_fork_native_payload_parity() {
     );
 }
 
-/// Blocking the current-root worker delays validation, not immutable native payload assembly.
+/// Blocking the current-root worker delays neither native sealing nor validation; the validator
+/// adopts the exported builder's in-flight root instead of computing a second one.
 #[test]
-fn seal_does_not_wait_for_current_root() {
+fn seal_and_validation_do_not_wait_for_current_root() {
     let fixture = Fixture::new();
     let service = Arc::new(PostStateRootService { activation: Some(2), ..Default::default() });
     let manager = service.manager().unwrap();
@@ -1855,32 +1856,45 @@ fn seal_does_not_wait_for_current_root() {
         "sealing alone must publish zero current roots beyond the already released parent"
     );
     let commitment = payload.block().state_root;
+    let key = base_execution_payload_builder::PostStateRootKey {
+        hash: payload.block().hash(),
+        parent_hash: payload.block().parent_hash,
+        number: payload.block().number,
+    };
+    payload.select_candidate();
     let (result, response) = mpsc::channel();
     let validation = std::thread::spawn(move || {
         result.send(fixture.submit_with_service(commitment, service, false)).unwrap();
     });
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while manager.admitted.load(std::sync::atomic::Ordering::Acquire) < 3
+    while !manager.validators.lock().unwrap().contains_key(&key)
         && std::time::Instant::now() < deadline
     {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(
-        manager.admitted.load(std::sync::atomic::Ordering::Acquire),
-        3,
-        "barrier, detached builder and independent validator parent/root operation must all be admitted before checking acceptance"
+        manager.validators.lock().unwrap().get(&key),
+        Some(&base_execution_payload_builder::PostStateRootSource::Builder),
+        "validation must certify the block while its root is still blocked, adopting the builder's job"
+    );
+    assert!(
+        manager
+            .get(key, base_execution_payload_builder::PostStateRootSource::Validator)
+            .unwrap()
+            .is_none(),
+        "certification must not fabricate a root before the job completes"
     );
     assert_eq!(
-        response.try_recv(),
-        Err(mpsc::TryRecvError::Empty),
-        "validator must expose exactly zero Engine VALID responses while its actual root work is blocked"
+        manager.admitted.load(std::sync::atomic::Ordering::Acquire),
+        2,
+        "only the barrier and the builder's root are admitted; validation queues no duplicate"
     );
     release.send(()).unwrap();
     barrier.wait().unwrap();
     assert_eq!(
         response.recv_timeout(Duration::from_secs(10)).unwrap().status,
         alloy_rpc_types_engine::PayloadStatusEnum::Valid,
-        "after release, independent validation may publish complete current trie data"
+        "the adopted builder root must certify the actual current trie data"
     );
     validation.join().unwrap();
     manager.drain().unwrap();
