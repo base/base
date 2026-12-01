@@ -1191,13 +1191,10 @@ dependencies = [
  "alloy-json-rpc 2.5.0",
  "alloy-transport",
  "itertools 0.14.0",
- "opentelemetry 0.31.0",
- "opentelemetry-http 0.31.0",
  "reqwest 0.13.4",
  "serde_json",
  "tower 0.5.3",
  "tracing",
- "tracing-opentelemetry 0.32.1",
  "url",
 ]
 
@@ -2858,8 +2855,6 @@ dependencies = [
  "base-consensus-node",
  "base-execution-chainspec",
  "base-execution-cli",
- "base-execution-consensus",
- "base-execution-evm",
  "base-node-core",
  "base-node-runner",
  "base-observability-events",
@@ -2871,11 +2866,9 @@ dependencies = [
  "eyre",
  "figment",
  "reqwest 0.13.4",
- "reth-cli-commands",
  "reth-cli-runner",
  "reth-cli-util",
  "reth-config",
- "reth-node-core",
  "rstest",
  "serde",
  "serde_json",
@@ -3007,6 +3000,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-batcher-bin"
+version = "0.0.0"
+dependencies = [
+ "base-batcher-cli",
+ "base-cli-utils",
+ "clap",
+ "eyre",
+ "reth-node-core",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "base-batcher-cli"
 version = "0.0.0"
 dependencies = [
@@ -3099,7 +3105,7 @@ dependencies = [
  "base-common-consensus",
  "base-common-genesis",
  "base-common-network",
- "base-consensus-rpc",
+ "base-consensus-rpc-types",
  "base-metrics",
  "base-protocol",
  "base-retry",
@@ -3356,7 +3362,6 @@ dependencies = [
  "base-cli-utils",
  "clap",
  "eyre",
- "reth-node-core",
 ]
 
 [[package]]
@@ -3412,7 +3417,6 @@ dependencies = [
  "metrics-process",
  "opentelemetry 0.32.0",
  "opentelemetry_sdk 0.32.1",
- "reth-node-core",
  "reth-tracing-otlp",
  "rstest",
  "serde",
@@ -3422,6 +3426,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
@@ -3453,7 +3458,7 @@ dependencies = [
  "alloy-primitives",
  "auto_impl",
  "base-common-genesis",
- "revm",
+ "revm-primitives",
  "rstest",
  "spin 0.10.1",
 ]
@@ -3576,6 +3581,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-common-genesis-json"
+version = "0.0.0"
+dependencies = [
+ "base-common-chains",
+]
+
+[[package]]
 name = "base-common-l1-fees"
 version = "0.0.0"
 dependencies = [
@@ -3613,6 +3625,7 @@ dependencies = [
  "base-common-base-tx",
  "base-common-chains",
  "base-common-genesis",
+ "base-precompile-abi",
  "base-precompile-macros",
  "base-precompile-storage",
  "criterion",
@@ -3750,7 +3763,6 @@ dependencies = [
  "libp2p",
  "metrics",
  "reqwest 0.13.4",
- "reth-node-core",
  "rstest",
  "serde",
  "serde_json",
@@ -3848,7 +3860,7 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "opentelemetry 0.32.0",
- "opentelemetry-http 0.32.0",
+ "opentelemetry-http",
  "rand 0.9.5",
  "rstest",
  "serde",
@@ -3877,6 +3889,7 @@ dependencies = [
  "base-common-rpc-types-engine",
  "base-consensus-disc",
  "base-consensus-peers",
+ "base-consensus-rpc-types",
  "base-metrics",
  "base-protocol",
  "derive_more 2.1.1",
@@ -3891,9 +3904,7 @@ dependencies = [
  "multihash",
  "rand 0.9.5",
  "rstest",
- "serde",
  "serde_json",
- "serde_repr",
  "sha2 0.10.9",
  "snap",
  "tempfile",
@@ -3965,6 +3976,7 @@ dependencies = [
  "redb",
  "reqwest 0.13.4",
  "revm",
+ "revm-primitives",
  "rstest",
  "serde",
  "serde_json",
@@ -3981,6 +3993,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-consensus-peer-types"
+version = "0.0.0"
+dependencies = [
+ "alloy-primitives",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
 name = "base-consensus-peers"
 version = "0.0.0"
 dependencies = [
@@ -3989,6 +4010,7 @@ dependencies = [
  "arbitrary",
  "arbtest",
  "base-common-chains",
+ "base-consensus-peer-types",
  "derive_more 2.1.1",
  "dirs 6.0.0",
  "discv5",
@@ -4002,7 +4024,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "unsigned-varint 0.8.0",
- "url",
 ]
 
 [[package]]
@@ -4056,21 +4077,42 @@ dependencies = [
  "base-common-rpc-types-engine",
  "base-consensus-engine",
  "base-consensus-gossip",
+ "base-consensus-rpc-types",
  "base-consensus-safedb",
  "base-protocol",
  "base-upgrade-signal",
- "getrandom 0.4.3",
  "ipnet",
  "jsonrpsee",
  "libp2p",
  "mockall",
  "rstest",
- "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "base-consensus-rpc-types"
+version = "0.0.0"
+dependencies = [
+ "alloy-eips 2.5.0",
+ "alloy-primitives",
+ "async-trait",
+ "base-common-genesis",
+ "base-common-rpc-types-engine",
+ "base-protocol",
+ "base-upgrade-signal-types",
+ "derive_more 2.1.1",
+ "getrandom 0.4.3",
+ "ipnet",
+ "jsonrpsee",
+ "rstest",
+ "serde",
+ "serde_json",
+ "serde_repr",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4080,9 +4122,9 @@ dependencies = [
  "alloy-eips 2.5.0",
  "alloy-primitives",
  "async-trait",
+ "base-consensus-rpc-types",
  "base-protocol",
  "redb",
- "serde",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -4205,6 +4247,7 @@ dependencies = [
  "base-common-chains",
  "base-common-consensus",
  "base-common-genesis",
+ "base-common-genesis-json",
  "base-common-rpc-types",
  "base-protocol",
  "derive_more 2.1.1",
@@ -4340,6 +4383,7 @@ dependencies = [
  "base-common-consensus",
  "base-common-evm",
  "base-common-genesis",
+ "base-common-genesis-json",
  "base-common-rpc-types-engine",
  "base-consensus-upgrades",
  "base-execution-chainspec",
@@ -4370,11 +4414,13 @@ version = "0.0.0"
 dependencies = [
  "alloy-consensus 2.5.0",
  "alloy-eips 2.5.0",
+ "alloy-genesis",
  "base-execution-chainspec",
  "base-execution-trie",
  "base-node-core",
  "eyre",
  "futures",
+ "reth-chainspec",
  "reth-db",
  "reth-ethereum-primitives",
  "reth-execution-types",
@@ -4526,7 +4572,7 @@ dependencies = [
  "lru 0.16.4",
  "metrics",
  "opentelemetry 0.32.0",
- "opentelemetry-http 0.32.0",
+ "opentelemetry-http",
  "reth-basic-payload-builder",
  "reth-chain-state",
  "reth-chainspec",
@@ -4553,6 +4599,7 @@ dependencies = [
  "revm",
  "revm-inspectors",
  "serde",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tower 0.5.3",
@@ -5042,6 +5089,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-precompile-abi"
+version = "0.0.0"
+dependencies = [
+ "alloy-primitives",
+ "alloy-sol-types",
+]
+
+[[package]]
 name = "base-precompile-macros"
 version = "0.0.0"
 dependencies = [
@@ -5237,7 +5292,6 @@ dependencies = [
  "alloy-provider",
  "alloy-rlp",
  "alloy-rpc-types",
- "alloy-transport-http",
  "alloy-trie",
  "base-common-rpc-types-engine",
  "criterion",
@@ -5484,7 +5538,6 @@ dependencies = [
  "clap",
  "eyre",
  "humantime",
- "reth-node-core",
  "serde",
  "tokio",
  "url",
@@ -5700,7 +5753,6 @@ dependencies = [
  "base-proposer",
  "clap",
  "eyre",
- "reth-node-core",
  "tokio",
 ]
 
@@ -5763,7 +5815,6 @@ dependencies = [
  "base-prover-service-client",
  "clap",
  "eyre",
- "reth-node-core",
  "serde",
  "tokio",
  "tokio-util",
@@ -5800,7 +5851,6 @@ dependencies = [
  "clap",
  "eyre",
  "jsonrpsee",
- "reth-node-core",
  "serde",
  "tokio",
  "tracing",
@@ -5868,7 +5918,6 @@ dependencies = [
  "base-prover-service-client",
  "clap",
  "eyre",
- "reth-node-core",
  "serde",
  "tokio-util",
  "tracing",
@@ -5880,19 +5929,12 @@ dependencies = [
 name = "base-reth-cli"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "base-common-chains",
- "blake3",
- "humantime",
- "rayon",
+ "base-snapshot-manifest",
  "reth-cli-commands",
  "reth-node-core",
  "reth-prune-types",
  "serde_json",
- "tar",
- "tempfile",
- "tracing",
- "zstd",
 ]
 
 [[package]]
@@ -6067,6 +6109,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-snapshot-manifest"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "humantime",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "tracing",
+ "zstd",
+]
+
+[[package]]
 name = "base-snapshotter"
 version = "0.0.0"
 dependencies = [
@@ -6076,7 +6134,7 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-sdk-s3",
- "base-reth-cli",
+ "base-snapshot-manifest",
  "bollard",
  "bytes",
  "clap",
@@ -6476,6 +6534,7 @@ dependencies = [
  "base-common-genesis",
  "base-metrics",
  "base-retry",
+ "base-upgrade-signal-types",
  "clap",
  "eyre",
  "futures",
@@ -6484,13 +6543,21 @@ dependencies = [
  "metrics-util",
  "reqwest 0.13.4",
  "rstest",
- "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tower 0.5.3",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "base-upgrade-signal-types"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "serde",
+ "tracing",
 ]
 
 [[package]]
@@ -6736,27 +6803,28 @@ dependencies = [
  "axum 0.8.9",
  "base-common-chains",
  "base-common-consensus",
- "base-common-evm",
  "base-common-genesis",
  "base-common-network",
- "base-common-precompiles",
- "base-consensus-gossip",
- "base-consensus-peers",
- "base-consensus-rpc",
+ "base-consensus-peer-types",
+ "base-consensus-rpc-types",
+ "base-precompile-abi",
  "base-proof-contracts",
  "base-proof-submission",
  "base-protocol",
  "base-prover-service-client",
  "base-prover-service-protocol",
  "base-tx-manager",
- "base-upgrade-signal",
+ "base-upgrade-signal-types",
  "base64 0.22.1",
+ "bs58",
  "chrono",
  "clap",
  "crossterm",
  "dirs 6.0.0",
+ "enr",
  "futures",
  "jsonrpsee",
+ "k256 0.13.4",
  "mockall",
  "ratatui",
  "rstest",
@@ -13612,20 +13680,6 @@ dependencies = [
 
 [[package]]
 name = "opentelemetry"
-version = "0.31.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b84bcd6ae87133e903af7ef497404dda70c60d0ea14895fc8a5e6722754fc2a0"
-dependencies = [
- "futures-core",
- "futures-sink",
- "js-sys",
- "pin-project-lite",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "opentelemetry"
 version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b0142c63252a9e054e68a4c61a5778f7b14f576274d593f8ce883d191a099682"
@@ -13661,18 +13715,6 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "opentelemetry-http"
-version = "0.31.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7a6d09a73194e6b66df7c8f1b680f156d916a1a942abf2de06823dd02b7855d"
-dependencies = [
- "async-trait",
- "bytes",
- "http 1.4.2",
- "opentelemetry 0.31.0",
 ]
 
 [[package]]
@@ -13714,7 +13756,7 @@ checksum = "9966929966d17620d7c316c643ba62631826e10021409357772d5eea84f62c35"
 dependencies = [
  "http 1.4.2",
  "opentelemetry 0.32.0",
- "opentelemetry-http 0.32.0",
+ "opentelemetry-http",
  "opentelemetry-proto 0.32.0",
  "opentelemetry_sdk 0.32.1",
  "prost 0.14.4",
@@ -15452,7 +15494,6 @@ dependencies = [
  "instability",
  "ratatui-core",
  "ratatui-crossterm",
- "ratatui-macros",
  "ratatui-termina",
  "ratatui-termwiz",
  "ratatui-widgets",
@@ -15491,16 +15532,6 @@ dependencies = [
  "crossterm",
  "instability",
  "ratatui-core",
-]
-
-[[package]]
-name = "ratatui-macros"
-version = "0.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed7dc68daa7498a43e4d68e0eb078427e10c38fbcfbb1e42d955f1fa2140d814"
-dependencies = [
- "ratatui-core",
- "ratatui-widgets",
 ]
 
 [[package]]
@@ -21415,7 +21446,6 @@ dependencies = [
  "indexmap 2.14.0",
  "log",
  "memchr",
- "native-tls",
  "once_cell",
  "percent-encoding",
  "rustls 0.23.43",
@@ -22924,22 +22954,6 @@ dependencies = [
  "once_cell",
  "opentelemetry 0.23.0",
  "opentelemetry_sdk 0.23.0",
- "smallvec",
- "tracing",
- "tracing-core",
- "tracing-log",
- "tracing-subscriber",
- "web-time",
-]
-
-[[package]]
-name = "tracing-opentelemetry"
-version = "0.32.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ac28f2d093c6c477eaa76b23525478f38de514fa9aeb1285738d4b97a9552fc"
-dependencies = [
- "js-sys",
- "opentelemetry 0.31.0",
  "smallvec",
  "tracing",
  "tracing-core",

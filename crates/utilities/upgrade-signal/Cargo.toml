@@ -16,6 +16,7 @@ workspace = true
 base-retry.workspace = true
 base-metrics.workspace = true
 base-common-genesis = { workspace = true, features = ["std"] }
+base-upgrade-signal-types = { workspace = true, features = ["clap"] }
 
 # alloy
 alloy-json-rpc.workspace = true
@@ -38,7 +39,6 @@ reqwest = { workspace = true, features = ["json"] }
 thiserror = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
 clap = { workspace = true, features = ["derive", "env"] }
-serde = { workspace = true, features = ["derive", "std"] }
 
 [dev-dependencies]
 rstest.workspace = true
