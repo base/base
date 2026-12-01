@@ -275,6 +275,7 @@ impl From<u8> for Connectedness {
         }
     }
 }
+
 /// Direction represents the direction of a connection.
 #[derive(Debug, Clone, Display, Copy, PartialEq, Eq, Default)]
 pub enum Direction {
