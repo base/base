@@ -201,10 +201,10 @@ impl<T> Pool<T> {
         }
 
         if let Some(old) = room.replaced {
-            self.unlink(old, Removal::Replaced, fx);
+            self.remove(old, Removal::Replaced, fx);
         }
         for victim in room.victims {
-            self.unlink(victim, Removal::Evicted, fx);
+            self.remove(victim, Removal::Evicted, fx);
         }
         self.link(tx, facts, &reads, newcomer);
         Admission::Held
