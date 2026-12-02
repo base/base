@@ -9,7 +9,9 @@ Five methods change the pool: `admit` a checked transaction, `extend` or `rewind
 block, `set_env` for the next block, and `report` a transaction the builder could not include.
 Each returns exactly what it produced. None does I/O, reads a clock or takes a lock, so the pool
 is a deterministic function of the inputs it applied. The actor that owns it, the check that
-builds `Checked` transactions, and the reth adapter live elsewhere.
+builds `Checked` transactions, and the reth adapter live elsewhere. A build reads the Ready
+transactions best first with their standing (`Pool::ready`), and the Parked transactions its own
+writes can make Ready (`Pool::wakeable`).
 
 A transaction reaches the pool reduced to `Facts`: what inclusion consumes (`Slot`), the
 accounts it names and what each pays (`Accounts`), its protocol time window (`Window`), the

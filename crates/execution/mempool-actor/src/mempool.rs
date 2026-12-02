@@ -63,17 +63,17 @@ pub enum StartError {
 /// What the actor, the workers and the handles share.
 pub struct Shared {
     /// The actor's mailbox.
-    pub mailbox: Mailbox,
+    pub(crate) mailbox: Mailbox,
     /// The queue in front of the check workers.
-    pub checks: CheckQueue,
+    pub(crate) checks: CheckQueue,
     /// The pool's head, which checks read at.
-    pub head: Mutex<Head>,
+    pub(crate) head: Mutex<Head>,
     /// The read table.
-    pub table: ReadTable,
+    pub(crate) table: ReadTable,
     /// The chain.
-    pub chain: Arc<dyn ChainSource>,
+    pub(crate) chain: Arc<dyn ChainSource>,
     /// The check.
-    pub check: Check,
+    pub(crate) check: Check,
     /// Recheck jobs of the current rebuild still running.
     rebuild_jobs: AtomicUsize,
 }
@@ -89,25 +89,25 @@ impl fmt::Debug for Shared {
 
 impl Shared {
     /// Starts counting the `jobs` of a rebuild.
-    pub fn start_rebuild(&self, jobs: usize) {
+    pub(crate) fn start_rebuild(&self, jobs: usize) {
         self.rebuild_jobs.store(jobs, Ordering::Release);
     }
 
     /// Whether checks of the current rebuild are still running.
-    pub fn rebuild_pending(&self) -> bool {
+    pub(crate) fn rebuild_pending(&self) -> bool {
         self.rebuild_jobs.load(Ordering::Acquire) > 0
     }
 
     /// Counts one rebuild job done; the last one wakes the actor to finish the rebuild. A
     /// worker calls it after the actor answered the job's last admission.
-    pub fn rebuild_job_done(&self) {
+    pub(crate) fn rebuild_job_done(&self) {
         if self.rebuild_jobs.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.mailbox.chain();
         }
     }
 
     /// Stops the actor and the workers.
-    pub fn stop(&self) {
+    pub(crate) fn stop(&self) {
         self.mailbox.stop();
         self.checks.stop();
     }
