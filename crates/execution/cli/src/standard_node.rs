@@ -480,6 +480,12 @@ impl StandardNodeArgs {
         self.shadow_indexer = shadow_indexer;
         self
     }
+
+    /// Sets the Exoware archive arguments on this standard node configuration.
+    pub fn with_exoware_archive(mut self, exoware_archive: ExowareArchiveArgs) -> Self {
+        self.exoware_archive = exoware_archive;
+        self
+    }
 }
 
 impl TryFrom<&ShadowIndexerArgs> for ShadowIndexerConfig {
