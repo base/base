@@ -695,8 +695,12 @@ mod tests {
         let (boundary, anchor) = (64_032_128, 1_796_084_286);
         let mut chain = SnapshotChainConfig::default().resolve().unwrap();
         let genesis_hash = chain.chain_spec.genesis_hash();
-        SnapshotRootExperiment { cohort: PostStateRootCohort::Deferred, snapshot_manifest: None }
-            .apply(&mut chain, anchor);
+        SnapshotRootExperiment {
+            cohort: PostStateRootCohort::Deferred,
+            lag: 1,
+            snapshot_manifest: None,
+        }
+        .apply(&mut chain, anchor);
         let unanchored = SnapshotL2Stack::chain_spec(
             (*chain.chain_spec).clone(),
             anchor,

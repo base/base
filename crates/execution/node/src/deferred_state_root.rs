@@ -48,6 +48,8 @@ pub struct DeferredStateRootStaged {
     pub key: PostStateRootKey,
     /// How the actual current root is produced.
     pub root: DeferredStateRootPending,
+    /// Recovered activation-parent root, kept for the later headers that still commit to it.
+    pub activation_parent: Option<(PostStateRootKey, PostStateRootData)>,
 }
 
 /// The actual current root of a validated block, complete or still to be computed.
@@ -220,26 +222,37 @@ where
         base_execution_payload_builder::PostStateRootMetrics::validator_execution_duration()
             .record(self.execution_started.elapsed().as_secs_f64());
         let manager = self.state.service.manager()?;
+        let lag = self.state.service.lag;
+        let mut activation_parent = None;
         let parent_root = if !self.deferred {
             block.state_root
-        } else if let Some(parent) = manager.wait_validator(self.parent)? {
-            parent.root
         } else {
-            let factory = self.factory.clone();
-            // Persisted/evicted parent recovery reads actual MPT plus ordered overlays. It never
-            // reads delayed parent.header.state_root as an actual root.
-            manager
-                .enqueue(Box::new(move || {
-                    let provider = factory.database_provider_ro()?;
-                    let root = provider.state_root(HashedPostState::default())?;
-                    Ok(PostStateRootData::new(
-                        root,
-                        &HashedPostState::default(),
-                        Default::default(),
-                    ))
-                }))?
-                .wait()?
-                .root
+            let committed = manager.committed_ancestor(self.parent, lag)?;
+            if let Some(data) = manager.wait_validator(committed)? {
+                data.root
+            } else if committed != self.parent {
+                return Err(PostStateRootManager::error(
+                    "committed ancestor root is no longer retained",
+                ));
+            } else {
+                let factory = self.factory.clone();
+                // Persisted/evicted parent recovery reads actual MPT plus ordered overlays. It
+                // never reads delayed parent.header.state_root as an actual root.
+                let data = manager
+                    .enqueue(Box::new(move || {
+                        let provider = factory.database_provider_ro()?;
+                        let root = provider.state_root(HashedPostState::default())?;
+                        Ok(PostStateRootData::new(
+                            root,
+                            &HashedPostState::default(),
+                            Default::default(),
+                        ))
+                    }))?
+                    .wait()?;
+                let root = data.root;
+                activation_parent = (lag > 1).then_some((self.parent, data));
+                root
+            }
         };
         if parent_root != block.state_root {
             // The stock equality check must see the computed parent on mismatch, never an echo.
@@ -252,15 +265,15 @@ where
             number: block.number,
         };
         if self.deferred {
-            // The header commits only to the parent, so N's root runs while N+1 executes.
-            // Consumers of N's trie data wait for it after certification.
+            // The header commits only to an ancestor, so N's root runs while later blocks
+            // execute. Consumers of N's trie data wait for it after certification.
             let root = if manager.selected_builder_root(key, &hashed)? {
                 DeferredStateRootPending::Builder
             } else {
                 DeferredStateRootPending::Queue(self.current_root(hashed))
             };
             *self.state.staged.lock().map_err(PostStateRootManager::error)? =
-                Some(DeferredStateRootStaged { key, root });
+                Some(DeferredStateRootStaged { key, root, activation_parent });
             return Ok(StateRootJobOutcome::new(parent_root, Default::default()));
         }
         let data = manager.enqueue(self.current_root(hashed))?.wait()?;
@@ -269,7 +282,11 @@ where
         }
         let updates = Arc::clone(&data.updates);
         *self.state.staged.lock().map_err(PostStateRootManager::error)? =
-            Some(DeferredStateRootStaged { key, root: DeferredStateRootPending::Computed(data) });
+            Some(DeferredStateRootStaged {
+                key,
+                root: DeferredStateRootPending::Computed(data),
+                activation_parent: None,
+            });
         Ok(StateRootJobOutcome::new(parent_root, updates))
     }
 }
@@ -323,6 +340,9 @@ impl<V> DeferredEngineValidator<V> {
     ) -> ProviderResult<LazyTrieData> {
         let manager = self.state.service.manager()?;
         let key = staged.key;
+        if let Some((parent, data)) = staged.activation_parent {
+            manager.publish(parent, PostStateRootSource::Validator, data)?;
+        }
         let operation = match staged.root {
             DeferredStateRootPending::Computed(data) => {
                 manager.wait_builder(key)?;

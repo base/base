@@ -165,11 +165,18 @@ impl InProcessBuilder {
 
         let rollup_args =
             config.root_experiment.as_ref().map_or_else(RollupArgs::default, |experiment| {
+                // Each extra lag block keeps one more selected root in flight.
+                let extra_lag =
+                    usize::try_from(experiment.lag.saturating_sub(1)).unwrap_or(usize::MAX);
                 RollupArgs {
                     deferred_state_root_disposable: true,
                     deferred_state_root_snapshot: experiment.snapshot_manifest.clone(),
                     deferred_state_root_trusted_restore: experiment.snapshot_manifest.is_none(),
                     root_experiment_cohort: Some(experiment.cohort),
+                    root_experiment_lag: experiment.lag,
+                    root_experiment_queue: RollupArgs::default()
+                        .root_experiment_queue
+                        .saturating_add(extra_lag),
                     ..Default::default()
                 }
             });

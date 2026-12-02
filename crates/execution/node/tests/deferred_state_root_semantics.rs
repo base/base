@@ -1130,6 +1130,38 @@ fn c4_activation_parent_post_state() {
     service.manager.get().unwrap().drain().expect("all detached root work drains");
 }
 
+/// A lagged commitment carries R(max(n - lag, F - 1)) through native seal and validation.
+#[test]
+fn c4_activation_lagged_commitment() {
+    const LAG: usize = 3;
+    let service = Arc::new(PostStateRootService {
+        activation: Some(2),
+        lag: LAG as u64,
+        ..Default::default()
+    });
+    let mut f = Fixture::new();
+    let mut roots = vec![f.parent.state_root];
+    for i in 0..=LAG {
+        let commitment = f.native_payload(Arc::clone(&service)).block().state_root;
+        assert_eq!(
+            commitment,
+            roots[(i + 1).saturating_sub(LAG)],
+            "header F+{i} must commit R(max(F+{i}-{LAG}, F-1))"
+        );
+        assert_eq!(
+            f.submit_with_service(commitment, Arc::clone(&service), false).status,
+            alloy_rpc_types_engine::PayloadStatusEnum::Valid,
+            "F+{i} must validate against the lagged commitment"
+        );
+        roots.push(f.root);
+        f.block.set_state_root(commitment);
+        if i < LAG {
+            f = f.next();
+        }
+    }
+    service.manager.get().unwrap().drain().expect("all detached root work drains");
+}
+
 /// The serial cohorts hold commitment/root algorithm fixed and vary only trusted insertion.
 #[test]
 fn serial_controls_preserve_current_root_and_insertion_policy() {

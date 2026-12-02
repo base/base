@@ -234,6 +234,9 @@ pub struct SnapshotBenchmarkArgs {
     /// admission then skips store hashing and admits pruned snapshots.
     #[arg(long, requires = "root_experiment_cohort")]
     pub root_experiment_snapshot_manifest: Option<PathBuf>,
+    /// Deferred commitment lag in blocks: header N carries the state root of block N - lag.
+    #[arg(long, env = "BASE_BENCH_ROOT_EXPERIMENT_LAG", default_value_t = 1)]
+    pub root_experiment_lag: u64,
 }
 
 /// Wei minted to the benchmark's ephemeral funder in the first local descendant (1,000,000 ETH),
@@ -1013,6 +1016,7 @@ impl SnapshotBenchmarkArgs {
         snapshot.root_experiment =
             self.root_experiment_cohort.map(|cohort| SnapshotRootExperiment {
                 cohort,
+                lag: self.root_experiment_lag,
                 snapshot_manifest: self.root_experiment_snapshot_manifest.clone(),
             });
 

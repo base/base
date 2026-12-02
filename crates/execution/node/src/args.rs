@@ -374,6 +374,9 @@ pub struct RollupArgs {
     /// Explicit custom-chain benchmark cohort: ordinary, serial-trusted, serial-reexecution, deferred.
     #[arg(long = "rollup.root-experiment-cohort")]
     pub root_experiment_cohort: Option<base_execution_payload_builder::PostStateRootCohort>,
+    /// Deferred commitment lag in blocks: header N carries the state root of block N - lag.
+    #[arg(long = "rollup.root-experiment-lag", default_value_t = 1)]
+    pub root_experiment_lag: u64,
     /// Maximum serial root queue, including side branches.
     #[arg(long = "rollup.root-experiment-queue", default_value_t = 6, value_parser = clap::value_parser!(usize))]
     pub root_experiment_queue: usize,
@@ -579,6 +582,7 @@ impl Default for RollupArgs {
             deferred_state_root_snapshot: None,
             deferred_state_root_trusted_restore: false,
             root_experiment_cohort: None,
+            root_experiment_lag: 1,
             root_experiment_queue: 6,
             root_experiment_ready: 128,
             root_experiment_timeout_ms: 30_000,

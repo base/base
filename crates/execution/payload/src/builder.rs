@@ -588,7 +588,7 @@ impl<Txs> Builder<'_, Txs> {
         let deferred = serial_control
             .filter(|service| service.active(ctx.attributes().timestamp(), block_num));
         let root_snapshot = root_snapshot.map(|snapshot| Arc::new(Mutex::new(snapshot)));
-        let parent_root = if let Some(service) = deferred {
+        let commitment = if let Some(service) = deferred {
             if root_snapshot.is_none() {
                 return Err(PayloadBuilderError::other(crate::PostStateRootManager::error(
                     "active builder requires an owned parent snapshot",
@@ -601,8 +601,13 @@ impl<Txs> Builder<'_, Txs> {
                 parent_hash: parent.parent_hash(),
                 number: parent.number(),
             };
-            Some(if let Some(data) = manager.wait_validator(key)? {
+            let committed = manager.committed_ancestor(key, service.lag)?;
+            let root = if let Some(data) = manager.wait_validator(committed)? {
                 data.root
+            } else if committed != key {
+                return Err(PayloadBuilderError::other(crate::PostStateRootManager::error(
+                    "committed ancestor root is no longer retained",
+                )));
             } else {
                 let snapshot =
                     root_snapshot.as_ref().expect("active snapshot checked above").clone();
@@ -617,10 +622,12 @@ impl<Txs> Builder<'_, Txs> {
                     }))?
                     .wait()?
                     .root
-            })
+            };
+            Some((root, committed.number))
         } else {
             None
         };
+        let parent_root = commitment.map(|(root, _)| root);
 
         // Finishing drops the executor and its state hook, which closes the update stream so the
         // parallel state-root task can finish before its root is requested.
@@ -717,7 +724,7 @@ impl<Txs> Builder<'_, Txs> {
             crate::metrics::PostStateRootMetrics::payloads_sealed().increment(1);
             crate::metrics::PostStateRootMetrics::finalization_to_seal()
                 .record(finalization_start.elapsed().as_secs_f64());
-            tracing::info!(target: "base_root_experiment", hash = %sealed_block.hash(), number = block_num, commitment_root = %sealed_block.state_root(), gas = info.cumulative_gas_used, "immutable payload sealed; not Engine acceptance");
+            tracing::info!(target: "base_root_experiment", hash = %sealed_block.hash(), number = block_num, commitment_root = %sealed_block.state_root(), commitment_number = ?commitment.map(|(_, number)| number), gas = info.cumulative_gas_used, "immutable payload sealed; not Engine acceptance");
         }
         let candidate = serial_control
             .map(|service| {

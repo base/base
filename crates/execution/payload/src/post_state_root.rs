@@ -51,18 +51,34 @@ impl std::str::FromStr for PostStateRootCohort {
 }
 
 /// Shared lazy root service for a builder/validator pair on one disposable custom chain.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PostStateRootService {
     /// Configuration-only activation timestamp. Unset means Never.
     pub activation: Option<u64>,
     /// Matched insertion/root-algorithm experiment; a scheduled fork selects D.
     pub cohort: PostStateRootCohort,
+    /// D commitment lag in blocks: header N carries root(max(N - lag, F - 1)), where F is the
+    /// first active block. EIP-7862 is 1.
+    pub lag: u64,
     /// Explicit admission, retention and deadline limits.
     pub limits: PostStateRootLimits,
     /// Constructed only when the first active operation is admitted.
     pub manager: OnceLock<Arc<PostStateRootManager>>,
     /// Serializes first initialization so concurrent callers never create extra workers.
     pub initializing: Mutex<()>,
+}
+
+impl Default for PostStateRootService {
+    fn default() -> Self {
+        Self {
+            activation: None,
+            cohort: PostStateRootCohort::default(),
+            lag: 1,
+            limits: PostStateRootLimits::default(),
+            manager: OnceLock::new(),
+            initializing: Mutex::new(()),
+        }
+    }
 }
 
 impl PostStateRootService {
@@ -691,6 +707,42 @@ impl PostStateRootManager {
         }
         Ok(self.builders.lock().map_err(Self::error)?.contains_key(&key)
             || self.get(key, PostStateRootSource::Builder)?.is_some())
+    }
+
+    /// The block whose root a child of `parent` commits to: `lag - 1` certified ancestors above
+    /// `parent`. Pre-fork blocks are never certified, except the activation parent's recovered
+    /// root under a lag above 1, so the walk stops there for headers within `lag` of activation.
+    // ponytail: walks retained entries, so an evicted or restarted ancestor would shorten the
+    // lag. Runner admission keeps `lag` well inside ready retention and rejects reused datadirs;
+    // a durable hash index is the upgrade path if either ever changes.
+    pub fn committed_ancestor(
+        &self,
+        parent: PostStateRootKey,
+        lag: u64,
+    ) -> ProviderResult<PostStateRootKey> {
+        let mut committed = parent;
+        for _ in 1..lag {
+            let Some(ancestor) = self.certified(committed.parent_hash)? else { break };
+            committed = ancestor;
+        }
+        Ok(committed)
+    }
+
+    /// A certified validator identity by sealed hash, whether its root is ready or computing.
+    pub fn certified(&self, hash: B256) -> ProviderResult<Option<PostStateRootKey>> {
+        let validators = self.validators.lock().map_err(Self::error)?;
+        if let Some(key) = validators.keys().find(|key| key.hash == hash) {
+            return Ok(Some(*key));
+        }
+        drop(validators);
+        Ok(self
+            .ready
+            .lock()
+            .map_err(Self::error)?
+            .entries
+            .keys()
+            .find(|(key, source)| key.hash == hash && *source == PostStateRootSource::Validator)
+            .map(|(key, _)| *key))
     }
 
     /// Certifies a validated block without waiting for its root. `operation` queues the
@@ -1491,6 +1543,53 @@ mod tests {
         );
         drop((finished, running));
         manager.check_health().unwrap();
+        manager.drain().unwrap();
+    }
+
+    /// A lagged commitment walks certified ancestry, including roots still computing, and stops
+    /// at the activation parent.
+    #[test]
+    fn committed_ancestor_walks_lag_and_stops_at_activation_parent() {
+        let manager = Arc::new(PostStateRootManager::new(PostStateRootLimits::default()).unwrap());
+        let chain: Vec<_> = (0..4u8)
+            .map(|i| PostStateRootKey {
+                hash: B256::repeat_byte(0x10 + i),
+                parent_hash: B256::repeat_byte(0x0f + i),
+                number: 10 + u64::from(i),
+            })
+            .collect();
+        for key in &chain[..3] {
+            manager.publish(*key, PostStateRootSource::Validator, data(key.hash[0])).unwrap();
+        }
+        let (release, blocked) = mpsc::channel();
+        manager
+            .certify_validator(
+                chain[3],
+                Some(Box::new(move || {
+                    blocked.recv().unwrap();
+                    Ok(data(0x13))
+                })),
+            )
+            .unwrap();
+        let child = PostStateRootKey {
+            hash: B256::repeat_byte(0x20),
+            parent_hash: chain[3].hash,
+            number: 14,
+        };
+        assert_eq!(manager.committed_ancestor(child, 1).unwrap(), child, "lag 1 is the parent");
+        assert_eq!(
+            manager.committed_ancestor(child, 2).unwrap(),
+            chain[3],
+            "an ancestor whose root is still computing is certified"
+        );
+        assert_eq!(manager.committed_ancestor(child, 4).unwrap(), chain[1], "lag 4 is N-4");
+        assert_eq!(
+            manager.committed_ancestor(child, 9).unwrap(),
+            chain[0],
+            "the walk stops at the uncertified-parent boundary"
+        );
+        release.send(()).unwrap();
+        assert_eq!(manager.wait_validator(chain[3]).unwrap().unwrap().root, data(0x13).root);
         manager.drain().unwrap();
     }
 
