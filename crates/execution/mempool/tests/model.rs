@@ -1186,6 +1186,8 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 let (admission, removed) = model.admit(&world, &tx, spec.stale);
                 let (answer, fx) = pool.admit(checked);
                 prop_assert_eq!(answer, admission, "admission of tx {}", tx.id);
+                let added = answer == Admission::Held && !before.contains_key(&tx.hash());
+                prop_assert_eq!(fx.added.is_some(), added, "added tx {}", tx.id);
                 (fx, admission, removed, Vec::new())
             }
             Action::Block(spec) => {

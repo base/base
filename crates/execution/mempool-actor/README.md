@@ -34,8 +34,8 @@ workers.
 - **Build.** `Build::AtParent` holds the Ready transactions at the parent, best first, with
   their standing, and a `WakeIndex` of the Parked transactions the block's own writes can make
   Ready, by the state keys they wait on. `Mempool::report` parks a transaction as unexplained.
-- **Read table.** The node's synchronous reads (by hash, by sender) go to `ReadTable`, which
-  the actor updates before it answers an admission.
+- **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a
+  table only the actor writes, from the pool's effects, before it answers an admission.
 
 A restart starts empty: mempool nodes resend their Ready transactions. A panic in any mempool
 thread stops all of them, and `Threads::join` returns it so the node stops.

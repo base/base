@@ -1,6 +1,7 @@
 //! Admission: every decision is taken before anything is written.
 
 use core::cmp::Reverse;
+use std::sync::Arc;
 
 use alloy_primitives::{
     U256,
@@ -206,6 +207,7 @@ impl<T> Pool<T> {
         for victim in room.victims {
             self.remove(victim, Removal::Evicted, fx);
         }
+        fx.added = Some(Arc::clone(&tx));
         self.link(tx, facts, &reads, newcomer);
         Admission::Held
     }
