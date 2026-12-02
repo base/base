@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use alloy_primitives::{Address, TxHash, map::HashSet};
 
-use crate::Key;
+use crate::{Key, Wakeable};
 
 /// The answer to an admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +157,9 @@ pub struct Effects<T> {
     pub removed: Vec<Removed<T>>,
     /// Alerts, each once, in the order first raised.
     pub alerts: Vec<Alert>,
+    /// Changes to the wake index, in order: `Some` sets a transaction's record, `None` drops it.
+    /// The index is every lane's [`Wakeable`] transaction; this is its only source.
+    pub wake: Vec<(TxHash, Option<Arc<Wakeable<T>>>)>,
     /// The alerts raised so far, so a repeat costs one lookup.
     raised: HashSet<Alert>,
 }
@@ -167,6 +170,7 @@ impl<T> Default for Effects<T> {
             moved: Vec::new(),
             removed: Vec::new(),
             alerts: Vec::new(),
+            wake: Vec::new(),
             raised: HashSet::default(),
         }
     }

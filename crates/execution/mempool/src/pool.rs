@@ -37,6 +37,13 @@ pub struct LiveCond {
     pub holds: bool,
 }
 
+impl LiveCond {
+    /// Whether it is a user condition on a state key, which a block's own writes can meet.
+    pub fn on_state(&self) -> bool {
+        self.kind == CondKind::User && self.pred.key.is_state()
+    }
+}
+
 /// One charge of a pooled transaction, with its cost at current prices.
 #[derive(Debug, Clone, Copy)]
 pub struct LiveCharge {
@@ -111,6 +118,12 @@ impl<T> Entry<T> {
     pub const fn status(&self) -> Status {
         self.place.status
     }
+
+    /// Whether it waits on nothing but user conditions on state keys.
+    pub fn waits_only_on_state(&self) -> bool {
+        self.waits() == Waits::from(Wait::Condition)
+            && self.conds.iter().all(|live| live.holds || live.on_state())
+    }
 }
 
 /// A lane: transactions in nonce order, the first `ready` of them Ready.
@@ -121,6 +134,9 @@ pub struct Lane {
     pub(crate) next: Option<u64>,
     pub(crate) txs: VecDeque<EntryId>,
     pub(crate) ready: u16,
+    /// Its first Parked transaction, if a block's own writes can make it Ready: in order, and
+    /// waiting only on user conditions on state keys.
+    pub(crate) wakeable: Option<TxHash>,
     pub(crate) dirty: bool,
 }
 
@@ -275,14 +291,7 @@ impl<T> Pool<T> {
     pub fn wakeable(&self) -> impl Iterator<Item = Ranked<'_, T>> + '_ {
         self.order.worst(Budget::Validity, Status::Parked).filter_map(|id| {
             let entry = &self.entries[id];
-            let lane = &self.lanes[entry.lane];
-            let first_parked = lane.txs.get(usize::from(lane.ready)) == Some(&id)
-                && lane.in_order(usize::from(lane.ready), entry.nonce);
-            let only_state_conditions = entry.waits() == Waits::from(Wait::Condition)
-                && entry.conds.iter().all(|live| {
-                    live.holds || (live.kind == CondKind::User && live.pred.key.is_state())
-                });
-            (first_parked && only_state_conditions).then(|| {
+            (self.lanes[entry.lane].wakeable == Some(entry.hash)).then(|| {
                 let mut ranked = self.ranked(id);
                 ranked.standing.ready = true;
                 ranked
@@ -378,6 +387,7 @@ impl<T> Pool<T> {
                     next,
                     txs: VecDeque::new(),
                     ready: 0,
+                    wakeable: None,
                     dirty: false,
                 });
                 self.lane_ids.insert(lane_key, lane);
@@ -458,8 +468,8 @@ impl<T> Pool<T> {
     }
 
     /// Takes a transaction out of every index and returns it. The lanes and accounts it leaves
-    /// are settled at the end of the input.
-    pub(crate) fn detach(&mut self, id: EntryId) -> Entry<T> {
+    /// are settled at the end of the input; a lane it empties leaves the wake index here.
+    pub(crate) fn detach(&mut self, id: EntryId, fx: &mut Effects<T>) -> Entry<T> {
         let entry = self.entries.remove(id).expect("detach a live entry");
         self.by_hash.remove(&entry.hash);
         self.unexplained.remove(&id);
@@ -483,6 +493,9 @@ impl<T> Pool<T> {
         let lane = &mut self.lanes[entry.lane];
         lane.txs.retain(|other| *other != id);
         if lane.txs.is_empty() {
+            if let Some(wakeable) = lane.wakeable {
+                fx.wake.push((wakeable, None));
+            }
             self.lane_ids.remove(&lane.key);
             self.lanes.remove(entry.lane);
         } else {
@@ -493,7 +506,7 @@ impl<T> Pool<T> {
 
     /// Removes a transaction for `reason`.
     pub(crate) fn remove(&mut self, id: EntryId, reason: Removal, fx: &mut Effects<T>) {
-        let entry = self.detach(id);
+        let entry = self.detach(id, fx);
         fx.removed.push(Removed { hash: entry.hash, tx: entry.tx, reason });
     }
 }
