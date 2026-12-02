@@ -1770,10 +1770,9 @@ impl ChallengerE2e {
     /// Written via a rename so the sidecar can never source a partial file.
     ///
     /// The challenger claims bonds for its own key only, as production claims
-    /// for its own. The scan interval is short so the bonds phase takes
-    /// seconds. The scan then reads every game created within `bond_lookback`
-    /// on each challenger step, in every scenario, and acts only once a game it
-    /// can claim is over.
+    /// for its own. Bond discovery runs every `BOND_DISCOVERY_INTERVAL` so the
+    /// bonds phase takes seconds, and covers games created within
+    /// `bond_lookback`.
     fn release_challenger(
         path: &Path,
         fork_url: &Url,

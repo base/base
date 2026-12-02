@@ -3336,6 +3336,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_resolves_unowned_root_created_before_lookback_before_its_descendants() {
+        // The unowned root was created just before the lookback cutoff, so discovery does not
+        // cover it; its owned descendants were created inside the window.
+        const NOW: u64 = 2_000_000_000;
+        let cutoff = NOW - LOOKBACK_DURATION.as_secs();
+        let claim_addr = claim_addr();
+        let other = Address::repeat_byte(0xDD);
+        let game = |index: u64| addr(1_000 + index);
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (game(0), child_game(registry_addr(), game_state(other, Address::ZERO, 0, false))),
+            (game(1), child_game(game(0), game_state(other, claim_addr, 0, false))),
+            (game(2), child_game(game(1), game_state(other, claim_addr, 0, false))),
+        ])));
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(3));
+        let factory = Arc::new(MockDisputeGameFactory::new(
+            [cutoff - 1, cutoff, cutoff + 1]
+                .into_iter()
+                .zip(0..)
+                .map(|(timestamp, index)| base_proof_contracts::GameAtIndex {
+                    proxy: game(index),
+                    ..game_created_at(index, timestamp)
+                })
+                .collect(),
+        ));
+        let mut mgr = manager_with_factory(
+            claim_addr,
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(NOW),
+            false,
+            factory,
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        assert_eq!(recorded_targets(&tx_manager), vec![game(0), game(1), game(2)]);
+    }
+
+    #[tokio::test]
     async fn scan_keeps_owned_game_after_many_later_games_are_created() {
         const NOW: u64 = 2_000_000_000;
         let claim_addr = claim_addr();
