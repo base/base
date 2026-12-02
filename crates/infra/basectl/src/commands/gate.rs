@@ -143,7 +143,6 @@ mod tests {
     /// A loopback gateway whose proposal is approved and whose execute
     /// answers `status` with `outcome`.
     async fn gateway(status: u16, outcome: &'static str) -> GateSettings {
-        crate::test_utils::install_crypto_provider();
         let proposal = json!({
             "id": "rev_1", "status": "approved", "author": "alice",
             "action": {"target_id": "seq-1", "from_leader_id": "seq-0"},

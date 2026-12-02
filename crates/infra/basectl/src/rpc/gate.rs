@@ -278,6 +278,7 @@ impl GateSettings {
         // Never follow redirects: requests carry a bearer token, execute is a
         // non-idempotent POST, and only the configured base URL is trusted.
         let http = reqwest::Client::builder()
+            .tls_backend_rustls()
             .timeout(self.timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
@@ -1152,7 +1153,6 @@ mod tests {
         env_token: Option<&str>,
         cache_root: Option<&std::path::Path>,
     ) -> GateSettings {
-        crate::test_utils::install_crypto_provider();
         GateSettings {
             url,
             token_file: None,
@@ -1268,7 +1268,6 @@ mod tests {
     }
 
     async fn client_with_timeout(router: Router, timeout: Duration) -> GateClient {
-        crate::test_utils::install_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -1558,7 +1557,6 @@ mod tests {
 
     #[tokio::test]
     async fn blank_gate_token_env_falls_back_to_the_cache() {
-        crate::test_utils::install_crypto_provider();
         let root = tempfile::tempdir().unwrap();
         let url = Url::parse("https://gate.example/").unwrap();
         TokenCache::for_gate(root.path(), &url).store("cached", None).unwrap();

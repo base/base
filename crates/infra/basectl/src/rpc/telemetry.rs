@@ -128,7 +128,10 @@ impl TelemetryClient {
 
     /// Creates a telemetry client with a timeout longer than the backend probe deadline.
     pub fn new(base_url: Url) -> Result<Self, TelemetryClientError> {
-        let http = reqwest::Client::builder().timeout(TELEMETRY_REQUEST_TIMEOUT).build()?;
+        let http = reqwest::Client::builder()
+            .tls_backend_rustls()
+            .timeout(TELEMETRY_REQUEST_TIMEOUT)
+            .build()?;
         Ok(Self { base_url, http })
     }
 
@@ -224,7 +227,6 @@ mod tests {
     };
 
     async fn start_server(router: Router) -> (Url, JoinHandle<()>) {
-        crate::test_utils::install_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
@@ -393,7 +395,6 @@ mod tests {
 
     #[tokio::test]
     async fn reports_transport_failure_as_unavailable() {
-        crate::test_utils::install_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         drop(listener);

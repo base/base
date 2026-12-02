@@ -18,6 +18,3 @@ clap = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 rustls = { workspace = true, features = ["logging", "ring", "std", "tls12"] }
-
-[dev-dependencies]
-reqwest = { workspace = true }

@@ -1763,7 +1763,6 @@ mod tests {
 
     #[tokio::test]
     async fn block_hash_target_pins_snapshot_and_state_reads() {
-        crate::test_utils::install_crypto_provider();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1979,7 +1978,6 @@ mod tests {
 
     #[tokio::test]
     async fn raw_call_preserves_params_and_non_success_rpc_errors() {
-        crate::test_utils::install_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1998,7 +1996,6 @@ mod tests {
 
     #[tokio::test]
     async fn log_checks_use_a_historical_log_transaction() {
-        crate::test_utils::install_crypto_provider();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -2065,7 +2062,6 @@ mod tests {
             tokio::spawn(async move { axum::serve(http_listener, router).await.unwrap() });
         let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ws_address = ws_listener.local_addr().unwrap();
-        crate::test_utils::install_crypto_provider();
         let ws_server = tokio::spawn(denim_log_ws_fixture(ws_listener));
         let provider = ProviderBuilder::new()
             .disable_recommended_fillers()
@@ -2091,7 +2087,6 @@ mod tests {
 
     #[tokio::test]
     async fn inactive_snapshot_skips_subscriptions() {
-        crate::test_utils::install_crypto_provider();
         let provider = ProviderBuilder::new()
             .disable_recommended_fillers()
             .network::<Base>()
@@ -2160,7 +2155,6 @@ mod tests {
             tokio::spawn(async move { axum::serve(http_listener, router).await.unwrap() });
         let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ws_address = ws_listener.local_addr().unwrap();
-        crate::test_utils::install_crypto_provider();
         let ws_server = tokio::spawn(flooding_ws_fixture(ws_listener));
         let provider = ProviderBuilder::new()
             .disable_recommended_fillers()

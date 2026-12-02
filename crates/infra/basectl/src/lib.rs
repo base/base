@@ -118,11 +118,8 @@ pub use tui::{
     ToastState, restore_terminal, setup_terminal,
 };
 
-/// Test helpers for `basectl-cli`.
 #[cfg(test)]
-pub mod test_utils {
-    /// Installs the `ring` rustls crypto provider for tests that construct a `reqwest::Client`.
-    pub fn install_crypto_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
+#[ctor::ctor]
+fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }

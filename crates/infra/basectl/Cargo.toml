@@ -58,11 +58,12 @@ reqwest = { workspace = true, features = ["rustls-no-provider"] }
 alloy-provider = { workspace = true, features = ["admin-api", "net-api", "pubsub", "txpool-api", "ws-ring"] }
 
 [dev-dependencies]
+ctor = { workspace = true }
 rstest = { workspace = true }
 mockall = { workspace = true }
 tempfile = { workspace = true }
-jsonrpsee = { workspace = true, features = ["server"] }
 rustls = { workspace = true, features = ["ring"] }
+jsonrpsee = { workspace = true, features = ["server"] }
 axum = { workspace = true, features = ["tokio", "http1", "json"] }
 base-proof-submission = { workspace = true, features = ["test-utils"] }
 base-prover-service-protocol = { workspace = true, features = ["rpc-server"] }
