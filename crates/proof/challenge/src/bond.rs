@@ -199,8 +199,14 @@ impl<C: Clock> BondManager<C> {
 
         for action in actions {
             let game_address = action.game_address();
-            if dependencies.get(&game_address).is_some_and(|parent| unresolved.contains(parent)) {
-                debug!("skipping resolve, queued ancestor did not resolve");
+            if let Some(parent) =
+                dependencies.get(&game_address).filter(|parent| unresolved.contains(*parent))
+            {
+                debug!(
+                    game = %game_address,
+                    parent = %parent,
+                    "skipping resolve, queued ancestor did not resolve"
+                );
                 ChallengerMetrics::resolve_tx_outcome_total(ChallengerMetrics::STATUS_DEFERRED)
                     .increment(1);
                 unresolved.insert(game_address);
