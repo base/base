@@ -4,7 +4,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, Once},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -1076,14 +1076,23 @@ impl CaptureEvents {
     /// drops, and returns the events it records.
     ///
     /// Events emitted on other threads are not captured, so async tests must run on
-    /// a current-thread runtime, the `#[tokio::test]` default. Installs the global
-    /// subscriber on first use and panics if another global subscriber is set.
+    /// a current-thread runtime, the `#[tokio::test]` default.
+    ///
+    /// Tries to install the global subscriber on first use. Captures work only when
+    /// that subscriber is the process-wide default, so this panics if another
+    /// global subscriber was set first, rather than returning a capture that would
+    /// stay empty. Processes that set their own global subscriber and never call
+    /// `install` are unaffected.
     pub fn install() -> (Arc<Mutex<Vec<CapturedEvent>>>, CaptureGuard) {
-        static GLOBAL_SUBSCRIBER: Once = Once::new();
-        GLOBAL_SUBSCRIBER.call_once(|| {
-            tracing::subscriber::set_global_default(Registry::default().with(Self))
-                .expect("CaptureEvents requires its own global tracing subscriber");
+        static OWNS_GLOBAL_SUBSCRIBER: OnceLock<bool> = OnceLock::new();
+        let owns_global_subscriber = *OWNS_GLOBAL_SUBSCRIBER.get_or_init(|| {
+            tracing::subscriber::set_global_default(Registry::default().with(Self)).is_ok()
         });
+        assert!(
+            owns_global_subscriber,
+            "CaptureEvents cannot capture events: another global tracing subscriber \
+             was set before its own"
+        );
         // A callsite registered by another thread while the global subscriber was
         // being set may have stored its interest after that rebuild; recompute it.
         tracing::callsite::rebuild_interest_cache();
