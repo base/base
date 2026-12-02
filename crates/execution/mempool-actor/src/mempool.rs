@@ -1,0 +1,267 @@
+//! The mempool as the node uses it: start it on a chain, submit transactions, build, report.
+
+use core::{fmt, num::NonZeroUsize};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread::{self, JoinHandle},
+};
+
+use alloy_primitives::{B256, TxHash};
+use base_mempool::{Config, Env};
+use base_mempool_check::{Check, CheckConfig, Head, Submission};
+use parking_lot::Mutex;
+use tokio::sync::oneshot;
+
+use crate::{
+    Actor, Build, ChainSource, CheckJob, CheckQueue, Later, Mailbox, Origin, ReadTable, Report,
+    Verdict, Worker,
+};
+
+/// Configuration of the mempool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MempoolConfig {
+    /// The pool's limits and parameters.
+    pub pool: Config,
+    /// The check's policy.
+    pub check: CheckConfig,
+    /// Number of check workers.
+    pub workers: NonZeroUsize,
+    /// Most submission jobs, of up to [`Mempool::ADMIT_BATCH`] transactions, waiting for a
+    /// worker; beyond it submissions are answered [`Later::Busy`].
+    pub max_queued_checks: usize,
+    /// Most Ready transactions handed to one build.
+    pub max_build_txs: usize,
+}
+
+impl MempoolConfig {
+    /// The default configuration for chain `chain_id`.
+    pub fn new(chain_id: u64) -> Self {
+        Self {
+            pool: Config::default(),
+            check: CheckConfig::new(chain_id),
+            workers: thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
+            max_queued_checks: 64,
+            max_build_txs: 20_000,
+        }
+    }
+}
+
+/// Why the mempool did not start.
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    /// The node does not hold its canonical head.
+    #[error("the canonical head {0} is not available")]
+    TipUnavailable(B256),
+    /// A thread could not be spawned.
+    #[error("cannot spawn a mempool thread: {0}")]
+    Spawn(#[from] std::io::Error),
+}
+
+/// What the actor, the workers and the handles share.
+pub struct Shared {
+    /// The actor's mailbox.
+    pub mailbox: Mailbox,
+    /// The queue in front of the check workers.
+    pub checks: CheckQueue,
+    /// The pool's head, which checks read at.
+    pub head: Mutex<Head>,
+    /// The read table.
+    pub table: ReadTable,
+    /// The chain.
+    pub chain: Arc<dyn ChainSource>,
+    /// The check.
+    pub check: Check,
+    /// Recheck jobs of the current rebuild still running.
+    rebuild_jobs: AtomicUsize,
+}
+
+impl fmt::Debug for Shared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Shared")
+            .field("head", &self.head.lock().id())
+            .field("table", &self.table.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Shared {
+    /// Starts counting the `jobs` of a rebuild.
+    pub fn start_rebuild(&self, jobs: usize) {
+        self.rebuild_jobs.store(jobs, Ordering::Release);
+    }
+
+    /// Whether checks of the current rebuild are still running.
+    pub fn rebuild_pending(&self) -> bool {
+        self.rebuild_jobs.load(Ordering::Acquire) > 0
+    }
+
+    /// Counts one rebuild job done; the last one wakes the actor to finish the rebuild. A
+    /// worker calls it after the actor answered the job's last admission.
+    pub fn rebuild_job_done(&self) {
+        if self.rebuild_jobs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.mailbox.chain();
+        }
+    }
+
+    /// Stops the actor and the workers.
+    pub fn stop(&self) {
+        self.mailbox.stop();
+        self.checks.stop();
+    }
+}
+
+/// Stops every mempool thread when the thread holding it panics: a panic in the pool stops the
+/// node, which sees it when joining [`Threads`].
+#[derive(Debug)]
+pub struct StopOnPanic(Arc<Shared>);
+
+impl Drop for StopOnPanic {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.stop();
+        }
+    }
+}
+
+/// The mempool's threads: the actor and the check workers.
+#[derive(Debug)]
+pub struct Threads {
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl Threads {
+    /// Waits for every thread to end, after [`Mempool::stop`] or a panic. Returns an error if
+    /// any thread panicked; the node must then stop.
+    pub fn join(self) -> thread::Result<()> {
+        let mut result = Ok(());
+        for handle in self.handles {
+            if let Err(panic) = handle.join() {
+                result = result.and(Err(panic));
+            }
+        }
+        result
+    }
+}
+
+/// A handle on the mempool. Cloning it is cheap; every clone talks to the same pool.
+#[derive(Debug, Clone)]
+pub struct Mempool {
+    shared: Arc<Shared>,
+}
+
+impl Mempool {
+    /// Most transactions the actor admits between two looks at its mailbox: one check job.
+    pub const ADMIT_BATCH: usize = 100;
+
+    /// Starts an empty pool at the node's canonical head, its actor thread and its check
+    /// workers.
+    pub fn start(
+        config: MempoolConfig,
+        chain: Arc<dyn ChainSource>,
+    ) -> Result<(Self, Threads), StartError> {
+        let tip = chain.tip();
+        let head = chain.block(tip).ok_or(StartError::TipUnavailable(tip))?;
+        let shared = Arc::new(Shared {
+            mailbox: Mailbox::default(),
+            checks: CheckQueue::new(config.max_queued_checks),
+            head: Mutex::new(*head.head()),
+            table: ReadTable::default(),
+            chain,
+            check: Check::new(config.check),
+            rebuild_jobs: AtomicUsize::new(0),
+        });
+        let actor = Actor::new(Arc::clone(&shared), config.pool, config.max_build_txs, head);
+        let mut threads = Threads { handles: Vec::with_capacity(config.workers.get() + 1) };
+        let spawned =
+            Self::spawn(&shared, "mempool-actor".into(), move || actor.run()).and_then(|handle| {
+                threads.handles.push(handle);
+                for index in 0..config.workers.get() {
+                    let worker = Worker::new(Arc::clone(&shared));
+                    let name = format!("mempool-check-{index}");
+                    threads.handles.push(Self::spawn(&shared, name, move || worker.run())?);
+                }
+                Ok(())
+            });
+        if let Err(error) = spawned {
+            shared.stop();
+            let _ = threads.join();
+            return Err(error.into());
+        }
+        Ok((Self { shared }, threads))
+    }
+
+    fn spawn(
+        shared: &Arc<Shared>,
+        name: String,
+        run: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<JoinHandle<()>> {
+        let guard = StopOnPanic(Arc::clone(shared));
+        thread::Builder::new().name(name).spawn(move || {
+            let _guard = guard;
+            run();
+        })
+    }
+
+    /// Checks and admits `txs`; one verdict each, in order. Batches beyond
+    /// [`Self::ADMIT_BATCH`] are split, and a batch the check queue has no room for is
+    /// answered [`Later::Busy`].
+    pub async fn submit(&self, txs: Vec<Submission>) -> Vec<Verdict> {
+        let total = txs.len();
+        let mut answers = Vec::new();
+        let mut txs = txs.into_iter().peekable();
+        while txs.peek().is_some() {
+            let chunk: Vec<Submission> = txs.by_ref().take(Self::ADMIT_BATCH).collect();
+            let len = chunk.len();
+            let (reply, answer) = oneshot::channel();
+            let job = CheckJob { txs: chunk, origin: Origin::Submit(reply) };
+            answers.push((len, self.shared.checks.submit(job).ok().map(|()| answer)));
+        }
+        let mut verdicts = Vec::with_capacity(total);
+        for (len, answer) in answers {
+            match answer {
+                Some(answer) => match answer.await {
+                    Ok(chunk) => verdicts.extend(chunk),
+                    Err(_) => verdicts.extend((0..len).map(|_| Verdict::NotNow(Later::Busy))),
+                },
+                None => verdicts.extend((0..len).map(|_| Verdict::NotNow(Later::Busy))),
+            }
+        }
+        verdicts
+    }
+
+    /// The Ready transactions at `parent` for a block with environment `env`. Blocks until the
+    /// actor answers: after at most one batch of admissions and the blocks up to `parent`.
+    pub fn build(&self, parent: B256, env: Env) -> Build {
+        self.shared.mailbox.build(parent, env).unwrap_or(Build::Fallback(Vec::new()))
+    }
+
+    /// Reports a transaction of a build on `parent` that failed for no reason the block
+    /// explains; the pool parks it.
+    pub fn report(&self, parent: B256, tx: TxHash) {
+        self.shared.mailbox.report(Report { parent, tx });
+    }
+
+    /// Tells the pool the node's canonical head may have moved. It carries nothing: the pool
+    /// reads the head and pulls the blocks it misses, so a lost or late call loses nothing.
+    pub fn chain_changed(&self) {
+        self.shared.mailbox.chain();
+    }
+
+    /// The read table.
+    pub fn table(&self) -> &ReadTable {
+        &self.shared.table
+    }
+
+    /// The head checks read at: the pool's head.
+    pub fn head(&self) -> Head {
+        *self.shared.head.lock()
+    }
+
+    /// Stops the actor and the workers; queued requests are answered as if busy.
+    pub fn stop(&self) {
+        self.shared.stop();
+    }
+}

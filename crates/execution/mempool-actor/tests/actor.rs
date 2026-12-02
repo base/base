@@ -1,0 +1,428 @@
+//! The mempool on an in-memory chain: admission, chain following, rebuilds and builds.
+
+use std::{
+    num::NonZeroUsize,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_signer_local::PrivateKeySigner;
+use base_common_genesis::BaseUpgrade;
+use base_mempool::{Key, Op, Status, StorageSlot};
+use base_mempool_actor::{
+    Build, BuildView, ChainBlock, ChainSource, Later, Mempool, MempoolConfig, Refused, Threads,
+    Verdict,
+    test_utils::{
+        CHAIN_ID, GWEI, MemoryChain, hash_of, signer, transfer, transfer_with_gas, with_predicates,
+    },
+};
+use base_mempool_check::{
+    Invalid, Predicate, State, StateError, Submission, Validity, test_utils::MemoryState,
+};
+
+const RICH: u128 = 1_000_000_000_000_000_000_000;
+const CONTRACT: Address = Address::repeat_byte(0xc0);
+
+fn funded(signers: u64) -> MemoryState {
+    let mut state = MemoryState::default();
+    for n in 0..signers {
+        state.fund(signer(n).address(), U256::from(RICH));
+    }
+    state
+}
+
+fn config() -> MempoolConfig {
+    MempoolConfig { workers: NonZeroUsize::new(2).unwrap(), ..MempoolConfig::new(CHAIN_ID) }
+}
+
+fn start(chain: &Arc<MemoryChain>) -> (Mempool, Threads) {
+    start_on(Arc::clone(chain) as Arc<dyn ChainSource>, config())
+}
+
+fn start_on(chain: Arc<dyn ChainSource>, config: MempoolConfig) -> (Mempool, Threads) {
+    Mempool::start(config, chain).expect("the mempool starts")
+}
+
+fn chain(upgrade: BaseUpgrade) -> Arc<MemoryChain> {
+    Arc::new(MemoryChain::new(funded(8), upgrade, &[]))
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Notifies the pool of `hash` as the new tip and waits until it is the pool's head.
+fn advance(mempool: &Mempool, chain: &MemoryChain, hash: B256) {
+    chain.set_tip(hash);
+    mempool.chain_changed();
+    wait_for("the pool to reach the tip", || mempool.head().id().hash == hash);
+}
+
+fn status(mempool: &Mempool, submission: &Submission) -> Option<Status> {
+    mempool.table().get(&hash_of(submission)).map(|record| record.status)
+}
+
+fn view(mempool: &Mempool, chain: &MemoryChain, parent: B256) -> BuildView {
+    match mempool.build(parent, chain.env_after(parent)) {
+        Build::AtParent(view) => *view,
+        Build::Fallback(_) => panic!("fallback build"),
+    }
+}
+
+fn stop(mempool: Mempool, threads: Threads) {
+    mempool.stop();
+    threads.join().expect("no mempool thread panicked");
+}
+
+async fn submit_one(mempool: &Mempool, submission: &Submission) -> Verdict {
+    mempool.submit(vec![submission.clone()]).await.remove(0)
+}
+
+fn spend(signer: &PrivateKeySigner, nonce: u64) -> impl FnOnce(&mut MemoryState) {
+    let address = signer.address();
+    move |state| state.set_nonce(address, nonce)
+}
+
+#[tokio::test]
+async fn admission_answers_each_transaction_and_reads_see_it_at_once() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let alice = signer(0);
+    let first = transfer(&alice, 0, 2 * GWEI, GWEI);
+    let gapped = transfer(&alice, 2, 2 * GWEI, GWEI);
+    let garbage = Submission {
+        raw: Bytes::from_static(&[0x02, 0x01]),
+        sender: None,
+        validity: Validity::default(),
+    };
+
+    let verdicts = mempool.submit(vec![first.clone(), gapped.clone(), garbage]).await;
+    assert_eq!(
+        verdicts,
+        vec![Verdict::Held, Verdict::Held, Verdict::Final(Refused::Invalid(Invalid::Undecodable))]
+    );
+    assert_eq!(status(&mempool, &first), Some(Status::Ready));
+    assert_eq!(status(&mempool, &gapped), Some(Status::Parked));
+    let by_sender: Vec<_> =
+        mempool.table().by_sender(alice.address()).iter().map(|record| record.tx.hash()).collect();
+    assert_eq!(by_sender, vec![hash_of(&first), hash_of(&gapped)]);
+    assert_eq!(submit_one(&mempool, &first).await, Verdict::Held, "a resend is held");
+    stop(mempool, threads);
+}
+
+#[tokio::test]
+async fn batches_beyond_one_admission_are_split_and_answered_in_order() {
+    let chain = Arc::new(MemoryChain::new(funded(250), BaseUpgrade::Jovian, &[]));
+    let (mempool, threads) = start(&chain);
+    let garbage = || Submission {
+        raw: Bytes::from_static(&[0x02, 0x01]),
+        sender: None,
+        validity: Validity::default(),
+    };
+    let txs: Vec<Submission> = (0..250)
+        .map(|n| if n % 7 == 0 { garbage() } else { transfer(&signer(n), 0, 2 * GWEI, GWEI) })
+        .collect();
+    let verdicts = mempool.submit(txs).await;
+    assert_eq!(verdicts.len(), 250);
+    for (n, verdict) in verdicts.iter().enumerate() {
+        let expected = if n % 7 == 0 {
+            Verdict::Final(Refused::Invalid(Invalid::Undecodable))
+        } else {
+            Verdict::Held
+        };
+        assert_eq!(*verdict, expected, "verdict {n}");
+    }
+    assert_eq!(mempool.table().len(), 250 - 36);
+    stop(mempool, threads);
+}
+
+#[tokio::test]
+async fn a_full_check_queue_answers_busy() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let config = MempoolConfig { max_queued_checks: 0, ..config() };
+    let (mempool, threads) = start_on(chain, config);
+    let verdict = submit_one(&mempool, &transfer(&signer(0), 0, 2 * GWEI, GWEI)).await;
+    assert_eq!(verdict, Verdict::NotNow(Later::Busy));
+    stop(mempool, threads);
+}
+
+#[tokio::test]
+async fn a_new_block_removes_what_it_included() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let alice = signer(0);
+    let (first, second) =
+        (transfer(&alice, 0, 2 * GWEI, GWEI), transfer(&alice, 1, 2 * GWEI, GWEI));
+    mempool.submit(vec![first.clone(), second.clone()]).await;
+
+    let block = chain.child(chain.tip_hash(), vec![hash_of(&first)], spend(&alice, 1));
+    advance(&mempool, &chain, block);
+    assert_eq!(status(&mempool, &first), None);
+    assert_eq!(status(&mempool, &second), Some(Status::Ready));
+    stop(mempool, threads);
+}
+
+#[tokio::test]
+async fn missed_notifications_lose_nothing() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let alice = signer(0);
+    let txs: Vec<Submission> =
+        (0..3).map(|nonce| transfer(&alice, nonce, 2 * GWEI, GWEI)).collect();
+    mempool.submit(txs.clone()).await;
+
+    let mut tip = chain.tip_hash();
+    for (nonce, tx) in txs.iter().enumerate().take(2) {
+        tip = chain.child(tip, vec![hash_of(tx)], spend(&alice, nonce as u64 + 1));
+        tip = chain.extend_empty(tip, 3);
+    }
+    // One wake-up for eight blocks.
+    advance(&mempool, &chain, tip);
+    assert_eq!(status(&mempool, &txs[0]), None);
+    assert_eq!(status(&mempool, &txs[1]), None);
+    assert_eq!(status(&mempool, &txs[2]), Some(Status::Ready));
+    stop(mempool, threads);
+}
+
+#[tokio::test]
+async fn a_reorg_rewinds_abandoned_blocks_the_node_dropped_and_readmits_their_txs() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let alice = signer(0);
+    let (first, second) =
+        (transfer(&alice, 0, 2 * GWEI, GWEI), transfer(&alice, 1, 2 * GWEI, GWEI));
+    mempool.submit(vec![first.clone(), second.clone()]).await;
+    let genesis = chain.tip_hash();
+
+    let abandoned = chain.child(genesis, vec![hash_of(&first)], spend(&alice, 1));
+    advance(&mempool, &chain, abandoned);
+    assert_eq!(status(&mempool, &first), None);
+
+    let other = chain.extend_empty(genesis, 2);
+    chain.forget(abandoned);
+    advance(&mempool, &chain, other);
+    wait_for("the abandoned transaction to come back", || {
+        status(&mempool, &first) == Some(Status::Ready)
+    });
+    assert_eq!(status(&mempool, &second), Some(Status::Ready));
+    let view = view(&mempool, &chain, other);
+    let hashes: Vec<_> = view.txs.iter().map(|candidate| candidate.tx.hash()).collect();
+    assert_eq!(hashes, vec![hash_of(&first), hash_of(&second)]);
+    stop(mempool, threads);
+}
+
+#[tokio::test]
+async fn a_gap_beyond_the_reorg_depth_resyncs_from_state() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let (alice, bob) = (signer(0), signer(1));
+    let (paid, unpaid) = (transfer(&alice, 0, 2 * GWEI, GWEI), transfer(&bob, 0, 2 * GWEI, GWEI));
+    mempool.submit(vec![paid.clone(), unpaid.clone()]).await;
+
+    let bob_address = bob.address();
+    let drained = chain.child(chain.tip_hash(), Vec::new(), move |state| {
+        state.fund(bob_address, U256::ZERO);
+    });
+    let tip = chain.extend_empty(drained, 70);
+    advance(&mempool, &chain, tip);
+    wait_for("every transaction to be checked again", || {
+        status(&mempool, &unpaid) == Some(Status::Parked)
+    });
+    assert_eq!(status(&mempool, &paid), Some(Status::Ready));
+
+    // The pool follows the chain again from the new head.
+    let next = chain.child(tip, vec![hash_of(&paid)], spend(&alice, 1));
+    advance(&mempool, &chain, next);
+    assert_eq!(status(&mempool, &paid), None);
+    stop(mempool, threads);
+}
+
+#[tokio::test]
+async fn a_block_the_node_dropped_on_the_way_resyncs() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let alice = signer(0);
+    let (first, second) =
+        (transfer(&alice, 0, 2 * GWEI, GWEI), transfer(&alice, 1, 2 * GWEI, GWEI));
+    mempool.submit(vec![first.clone(), second.clone()]).await;
+
+    let included = chain.child(chain.tip_hash(), vec![hash_of(&first)], spend(&alice, 1));
+    let tip = chain.extend_empty(included, 2);
+    chain.forget(included);
+    advance(&mempool, &chain, tip);
+    wait_for("the consumed transaction to leave", || status(&mempool, &first).is_none());
+    wait_for("the next transaction to be checked again", || {
+        status(&mempool, &second) == Some(Status::Ready)
+    });
+    stop(mempool, threads);
+}
+
+#[tokio::test]
+async fn a_fork_activation_checks_every_transaction_under_the_new_rules() {
+    // Azul caps the gas of one transaction at 2^24.
+    let chain =
+        Arc::new(MemoryChain::new(funded(8), BaseUpgrade::Jovian, &[(3, BaseUpgrade::Azul)]));
+    let (mempool, threads) = start(&chain);
+    let big = transfer_with_gas(&signer(0), 0, 2 * GWEI, GWEI, 20_000_000);
+    let small = transfer(&signer(1), 0, 2 * GWEI, GWEI);
+    assert_eq!(mempool.submit(vec![big.clone(), small.clone()]).await, vec![Verdict::Held; 2]);
+
+    let before = chain.child(chain.tip_hash(), Vec::new(), |_| {});
+    advance(&mempool, &chain, before);
+    assert_eq!(status(&mempool, &big), Some(Status::Ready));
+
+    // The head at block 2 checks for block 3, the first under Azul.
+    let activation = chain.child(before, Vec::new(), |_| {});
+    advance(&mempool, &chain, activation);
+    wait_for("the capped transaction to leave", || status(&mempool, &big).is_none());
+    wait_for("the other transaction to be back", || {
+        status(&mempool, &small) == Some(Status::Ready)
+    });
+    let verdict =
+        submit_one(&mempool, &transfer_with_gas(&signer(2), 0, 2 * GWEI, GWEI, 20_000_000)).await;
+    assert!(matches!(verdict, Verdict::Final(Refused::Invalid(Invalid::GasAboveTxCap { .. }))));
+    stop(mempool, threads);
+}
+
+#[tokio::test]
+async fn a_build_pulls_its_parent_and_lists_ready_txs_best_first() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let txs: Vec<Submission> =
+        (0..4).map(|n| transfer(&signer(n), 0, 10 * GWEI, (n as u128 + 1) * GWEI)).collect();
+    mempool.submit(txs.clone()).await;
+    let included = hash_of(&txs[3]);
+    let parent = chain.child(chain.tip_hash(), vec![included], spend(&signer(3), 1));
+
+    // No notification: the build itself pulls the parent.
+    let view = view(&mempool, &chain, parent);
+    assert_eq!(view.parent, chain.id(parent));
+    let hashes: Vec<_> = view.txs.iter().map(|candidate| candidate.tx.hash()).collect();
+    assert_eq!(hashes, vec![hash_of(&txs[2]), hash_of(&txs[1]), hash_of(&txs[0])]);
+    assert!(view.txs.windows(2).all(|pair| pair[0].standing > pair[1].standing));
+    stop(mempool, threads);
+}
+
+#[tokio::test]
+async fn a_report_parks_the_transaction_until_its_state_changes() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let alice = signer(0);
+    let tx = transfer(&alice, 0, 2 * GWEI, GWEI);
+    mempool.submit(vec![tx.clone()]).await;
+    let parent = chain.tip_hash();
+    assert_eq!(view(&mempool, &chain, parent).txs.len(), 1);
+
+    mempool.report(parent, hash_of(&tx));
+    wait_for("the report to park it", || status(&mempool, &tx) == Some(Status::Parked));
+    assert!(view(&mempool, &chain, parent).txs.is_empty());
+
+    let address = alice.address();
+    let funded = chain.child(parent, Vec::new(), move |state| {
+        state.fund(address, U256::from(RICH * 2));
+    });
+    advance(&mempool, &chain, funded);
+    assert_eq!(status(&mempool, &tx), Some(Status::Ready));
+    stop(mempool, threads);
+}
+
+#[tokio::test]
+async fn the_wake_index_lists_txs_waiting_on_state() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let slot = StorageSlot { address: CONTRACT, slot: U256::from(7) };
+    let backrun = with_predicates(
+        transfer(&signer(0), 0, 2 * GWEI, GWEI),
+        vec![Predicate::Storage {
+            address: CONTRACT,
+            slot: slot.slot,
+            mask: U256::MAX,
+            op: Op::Eq,
+            value: U256::from(1),
+        }],
+    );
+    assert_eq!(submit_one(&mempool, &backrun).await, Verdict::Held);
+    assert_eq!(status(&mempool, &backrun), Some(Status::Parked));
+
+    let view = view(&mempool, &chain, chain.tip_hash());
+    assert!(view.txs.is_empty());
+    let woken: Vec<_> = view.wake.waiting_on(Key::Storage(slot)).collect();
+    assert_eq!(woken.len(), 1);
+    assert_eq!(woken[0].tx.hash(), hash_of(&backrun));
+    assert!(woken[0].standing.ready);
+    assert!(!woken[0].holds(|_| U256::ZERO));
+    assert!(woken[0].holds(|_| U256::from(1)));
+    assert_eq!(view.wake.waiting_on(Key::Balance(CONTRACT)).count(), 0);
+    stop(mempool, threads);
+}
+
+/// A chain that moves to a new block whenever a check reads state, `moves` times.
+#[derive(Debug)]
+struct MovingChain {
+    inner: Arc<MemoryChain>,
+    mempool: OnceLock<Mempool>,
+    moves: AtomicUsize,
+    reads: AtomicUsize,
+}
+
+impl ChainSource for MovingChain {
+    fn tip(&self) -> B256 {
+        self.inner.tip()
+    }
+
+    fn block(&self, hash: B256) -> Option<Arc<ChainBlock>> {
+        self.inner.block(hash)
+    }
+
+    fn state(&self, hash: B256) -> Result<Box<dyn State>, StateError> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        if self
+            .moves
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+            && let Some(mempool) = self.mempool.get()
+        {
+            let next = self.inner.child(self.inner.tip_hash(), Vec::new(), |_| {});
+            advance(mempool, &self.inner, next);
+        }
+        self.inner.state(hash)
+    }
+}
+
+fn moving(moves: usize) -> (Arc<MovingChain>, Mempool, Threads) {
+    let chain = Arc::new(MovingChain {
+        inner: chain(BaseUpgrade::Jovian),
+        mempool: OnceLock::new(),
+        moves: AtomicUsize::new(moves),
+        reads: AtomicUsize::new(0),
+    });
+    let (mempool, threads) = start_on(Arc::clone(&chain) as Arc<dyn ChainSource>, config());
+    chain.mempool.set(mempool.clone()).unwrap();
+    (chain, mempool, threads)
+}
+
+#[tokio::test]
+async fn a_check_at_a_head_that_moved_is_checked_again() {
+    let (chain, mempool, threads) = moving(1);
+    let tx = transfer(&signer(0), 0, 2 * GWEI, GWEI);
+    assert_eq!(submit_one(&mempool, &tx).await, Verdict::Held);
+    assert_eq!(chain.reads.load(Ordering::Relaxed), 2, "checked once more at the new head");
+    stop(mempool, threads);
+}
+
+#[tokio::test]
+async fn a_head_that_keeps_moving_answers_not_now() {
+    let (chain, mempool, threads) = moving(usize::MAX);
+    let tx = transfer(&signer(0), 0, 2 * GWEI, GWEI);
+    assert_eq!(submit_one(&mempool, &tx).await, Verdict::NotNow(Later::HeadMoving));
+    assert_eq!(chain.reads.load(Ordering::Relaxed), 3, "a first check and two more");
+    stop(mempool, threads);
+}

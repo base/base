@@ -4908,6 +4908,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-mempool-actor"
+version = "0.0.0"
+dependencies = [
+ "alloy-consensus 2.5.0",
+ "alloy-eips 2.5.0",
+ "alloy-primitives",
+ "alloy-signer 2.5.0",
+ "alloy-signer-local 2.5.0",
+ "base-common-consensus",
+ "base-common-genesis",
+ "base-common-l1-fees",
+ "base-mempool",
+ "base-mempool-actor",
+ "base-mempool-check",
+ "criterion",
+ "parking_lot",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "base-mempool-check"
 version = "0.0.0"
 dependencies = [
