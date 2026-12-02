@@ -1752,7 +1752,10 @@ mod tests {
         let other = Address::repeat_byte(0xDD);
         let stuck = addr(500);
         let ancestors: Vec<Address> = (0..ready_ancestors).map(|i| addr(1_000 + i)).collect();
-        let mut stuck_state = game_state(other, Address::ZERO, 0, false);
+        // `addr(0)` is the zero address, the root marker, so the stalled game's parent is the
+        // registry: a zero parent would link it back to `addr(0)`.
+        let mut stuck_state =
+            child_game(registry_addr(), game_state(other, Address::ZERO, 0, false));
         stuck_state.game_over = false;
         let mut games = HashMap::from([(stuck, stuck_state)]);
         for index in 0..blocked_count {
@@ -1798,16 +1801,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scan_sends_no_fallback_when_ready_resolves_fill_the_cap() {
-        let cap = AncestorResolver::MAX_RESOLVES_PER_SCAN as u64;
-        let (verifier, mut mgr, ancestors) = ready_and_fallback_resolves(4, cap + 4);
-        let (submitter, tx_manager) =
-            resolving_submitter(&verifier, many_receipts(4 * cap as usize));
+    async fn scan_keeps_one_fallback_slot_when_ready_resolves_fill_the_cap() {
+        let cap = AncestorResolver::MAX_RESOLVES_PER_SCAN;
+        let (verifier, mut mgr, ancestors) = ready_and_fallback_resolves(4, cap as u64 + 4);
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(4 * cap));
 
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
 
-        assert_eq!(recorded_targets(&tx_manager), ancestors[..cap as usize]);
-        assert!(verifier.resolve_simulations.lock().unwrap().is_empty());
+        let mut expected = ancestors[..cap - 1].to_vec();
+        expected.push(addr(0));
+        assert_eq!(recorded_targets(&tx_manager), expected);
+        assert_eq!(*verifier.resolve_simulations.lock().unwrap(), vec![addr(0)]);
+    }
+
+    #[tokio::test]
+    async fn scan_admits_a_fallback_every_scan_while_ready_resolves_saturate_the_cap() {
+        let cap = AncestorResolver::MAX_RESOLVES_PER_SCAN;
+        let scans = 3;
+        let blocked = 4;
+        let (verifier, mut mgr, ancestors) =
+            ready_and_fallback_resolves(blocked, (scans * cap) as u64);
+        let (submitter, tx_manager) =
+            resolving_submitter(&verifier, many_receipts(2 * scans * cap));
+        let blocked_games: HashSet<Address> = (0..blocked).map(addr).collect();
+
+        let mut sent_before = 0;
+        let mut ready_sent = Vec::new();
+        for scan in 0..scans {
+            let simulated_before = verifier.resolve_simulations.lock().unwrap().len();
+            mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+            mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
+
+            let targets = recorded_targets(&tx_manager);
+            let sent = &targets[sent_before..];
+            sent_before = targets.len();
+            let simulated =
+                verifier.resolve_simulations.lock().unwrap()[simulated_before..].to_vec();
+            assert!(sent.len() <= cap, "scan {scan}: {sent:?}");
+            // The ready chain still has more than a cap's worth of games left, so ready
+            // resolves fill every slot but the one kept for the fallback.
+            assert_eq!(simulated.len(), 1, "scan {scan}: {simulated:?}");
+            assert!(blocked_games.contains(&simulated[0]), "scan {scan}: {simulated:?}");
+            assert_eq!(sent.len(), cap, "scan {scan}: {sent:?}");
+            assert_eq!(sent[cap - 1], simulated[0], "scan {scan}: {sent:?}");
+            ready_sent.extend_from_slice(&sent[..cap - 1]);
+        }
+
+        // Ready resolves stay oldest first across scans.
+        assert_eq!(ready_sent, ancestors[..scans * (cap - 1)]);
     }
 
     #[tokio::test]

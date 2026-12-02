@@ -266,8 +266,10 @@ impl AncestorResolver {
     /// Each resolve is sent sequentially and awaits its receipt, so an uncapped backlog of finished
     /// games would hold the driver step for many confirmations. Ancestors are queued first, so the
     /// cap takes the oldest games and later scans pick up the remainder. Fallback resolves below
-    /// stalled ancestors fill only the slots the ready resolves leave, each costing a simulation
-    /// whether or not it is then sent. Unlock and withdraw actions are not counted.
+    /// stalled ancestors fill the slots the ready resolves leave, each costing a simulation
+    /// whether or not it is then sent. When any fallback is pending, ready resolves take at most
+    /// one less than the cap, so at least one fallback is simulated in every scan. Unlock and
+    /// withdraw actions are not counted.
     pub const MAX_RESOLVES_PER_SCAN: usize = 16;
 
     /// Maximum number of RPC reads one discovery scan makes while walking ancestors.
@@ -407,7 +409,9 @@ impl AncestorResolver {
     /// a resolved parent makes the chain ready whatever lies below, and the older ancestors are
     /// then not walked.
     /// Fallbacks are deduplicated and sent after the ready resolves, in the slots of
-    /// [`Self::MAX_RESOLVES_PER_SCAN`] those leave, with the admitted ones rotating across scans. A chain whose state is unknown because no stalled ancestor was confirmed (a read
+    /// [`Self::MAX_RESOLVES_PER_SCAN`] those leave, with the admitted ones rotating across scans.
+    /// When fallbacks are pending and the ready resolves fill the cap, the last ready resolve
+    /// queued is dropped for this scan, so one fallback is always admitted. A chain whose state is unknown because no stalled ancestor was confirmed (a read
     /// failed or the read budget ran out) gets no resolve this scan, not even the owned game's
     /// own, and waits for a later scan. Each failed read is counted in
     /// `bond_evaluation_errors_total{error_type="ancestor_read"}`; running out of budget is not an
@@ -474,6 +478,15 @@ impl AncestorResolver {
             .collect();
 
         let mut ordered = std::mem::take(&mut scan.resolves);
+        // Keep one slot for a fallback, so ready resolves that fill the cap in every scan cannot
+        // keep every fallback out. The last ready resolve queued has no queued descendant, so
+        // dropping it leaves every recorded dependency queued; its chain is read again next scan.
+        if !scan.fallbacks.is_empty()
+            && ordered.len() >= Self::MAX_RESOLVES_PER_SCAN
+            && let Some(dropped) = ordered.pop()
+        {
+            scan.dependencies.remove(&dropped.game_address());
+        }
         let fallback_slots = Self::MAX_RESOLVES_PER_SCAN.saturating_sub(ordered.len());
         ordered.extend(
             self.admit_fallbacks(&scan.fallbacks, fallback_slots)
