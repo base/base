@@ -245,8 +245,11 @@ pub struct AncestorResolver {
     /// as it does for a parent whose link was just read. Both test for an expired entry with
     /// `resolved_games.contains_key` once [`Self::cached_resolved`] has ruled out an unexpired
     /// one. [`Self::forget_resolved_ancestors`] expires entries (sets them to [`Duration::ZERO`])
-    /// rather than removing them for the same reason. An entry is removed only when a read finds
-    /// the game unresolved.
+    /// rather than removing them for the same reason. A single entry is removed only when a read
+    /// finds the game unresolved; reaching [`Self::MAX_CACHED_RESOLVED_GAMES`] clears the whole
+    /// map, expired entries included. A walk then follows cached links past a cleared game
+    /// without stopping there, and reads its resolution again when it advances over it from the
+    /// oldest end.
     resolved_games: HashMap<Address, Duration>,
     /// Position in a scan's fallback candidates where the next scan starts admitting fallbacks.
     fallback_cursor: usize,
