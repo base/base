@@ -155,14 +155,8 @@ where
 
         // Fetch the account from the trie.
         let hashed_address_nibbles = Nibbles::unpack(keccak256(address.as_slice()));
-        let trie_account_rlp = match mode {
-            OpenMode::RetainCommitments => {
-                self.root_node.open(&hashed_address_nibbles, &self.fetcher)?
-            }
-            OpenMode::DropCommitments => {
-                self.root_node.open_unsealed(&hashed_address_nibbles, &self.fetcher)?
-            }
-        };
+        let trie_account_rlp =
+            self.root_node.open_with_mode(&hashed_address_nibbles, &self.fetcher, mode)?;
         let Some(trie_account_rlp) = trie_account_rlp else {
             return Ok(None);
         };

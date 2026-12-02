@@ -263,8 +263,15 @@ impl TrieNode {
     }
 
     /// Walks down the trie to a leaf value with the given key, handling each blinded node on the
-    /// path as `mode` says. Backs [`TrieNode::open`] and [`TrieNode::open_unsealed`].
-    fn open_with_mode<'a, F: TrieProvider>(
+    /// path as `mode` says. [`TrieNode::open`] and [`TrieNode::open_unsealed`] are the shorthands
+    /// for [`OpenMode::RetainCommitments`] and [`OpenMode::DropCommitments`]. Call this when the
+    /// mode is only known at runtime.
+    ///
+    /// ## Returns
+    /// - `Err(_)` - Could not retrieve the node with the given key from the trie.
+    /// - `Ok(None)` - The node with the given key does not exist in the trie.
+    /// - `Ok(Some(_))` - The value of the node
+    pub fn open_with_mode<'a, F: TrieProvider>(
         &'a mut self,
         path: &Nibbles,
         fetcher: &F,
