@@ -17,8 +17,9 @@ use base_proof_primitives::ProofRequest as TeeProofRequest;
 use base_proof_rpc::{L1Provider, L2Provider};
 use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
 use base_prover_service_protocol::{
-    DeleteProofRequest, GetProofRequest, ProofStatus, ProveBlockRangeRequest,
-    ProveBlockRangeResponse, SnarkPlonkProofRequest, ZkBackend, ZkProofRequest, ZkVm,
+    DeleteProofRequest, GetProofRequest, PROOF_REQUEST_CANCELLED_MESSAGE, ProofStatus,
+    ProveBlockRangeRequest, ProveBlockRangeResponse, SnarkPlonkProofRequest, ZkBackend,
+    ZkProofRequest, ZkVm,
 };
 use base_tx_manager::TxManager;
 use tracing::{info, warn};
@@ -284,11 +285,14 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
     /// - A failed session is deleted first. A delete refused because the session is
     ///   no longer terminal means another replica requeued it, so the resubmission
     ///   replays that session.
+    /// - A failed session whose error is the cancellation message was cancelled by
+    ///   a requester. It is neither deleted nor resubmitted, which preserves the
+    ///   cancellation and returns the original refusal.
     /// - A queued, running, or succeeded session was already recovered by another
     ///   replica; the resubmission replays it without deleting it.
     /// - A missing session was already deleted; the resubmission creates it again.
     ///
-    /// An inspection or delete failure returns the original refusal.
+    /// An inspection or delete failure also returns the original refusal.
     ///
     /// The delete has no failed-only precondition on the server, so a narrow race
     /// remains: if another replica deletes, resubmits, and finishes the session
@@ -307,6 +311,13 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
         let session_id = request.proof.session_id.clone();
         match proof_requester.get_proof(GetProofRequest { session_id: session_id.clone() }).await {
             Ok(response) if response.status == ProofStatus::Failed => {
+                if response.error_message.as_deref() == Some(PROOF_REQUEST_CANCELLED_MESSAGE) {
+                    info!(
+                        session_id = %session_id,
+                        "Retry-exhausted proof request was cancelled, not resetting it"
+                    );
+                    return Err(error);
+                }
                 match proof_requester
                     .delete_proof_request(DeleteProofRequest { session_id: session_id.clone() })
                     .await

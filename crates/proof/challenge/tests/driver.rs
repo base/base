@@ -29,8 +29,8 @@ use base_proof_submission::test_utils::SnarkReceiptFixture;
 use base_protocol::OutputRoot;
 use base_prover_service_client::ProverServiceClientError;
 use base_prover_service_protocol::{
-    ProofRequestKind, ProofResult as ApiProofResult, ProofStatus, TeeKind, TeeProofResult,
-    ZkBackend, ZkProofRequest, ZkVm,
+    PROOF_REQUEST_CANCELLED_MESSAGE, ProofRequestKind, ProofResult as ApiProofResult, ProofStatus,
+    TeeKind, TeeProofResult, ZkBackend, ZkProofRequest, ZkVm,
 };
 use base_tx_manager::TxManagerError;
 use rstest::rstest;
@@ -799,6 +799,34 @@ async fn test_step_retry_exhausted_inspection_failure_skips_reset() {
     assert!(zk.state.lock().unwrap().delete_log.is_empty());
     assert_zk_requests(&zk, 1);
     assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+}
+
+#[tokio::test]
+async fn test_step_retry_exhausted_cancelled_session_is_not_reset() {
+    let zk = scripted_zk_prover(&[EXHAUSTED], &[Ok(ProofStatus::Failed)]);
+    zk.state.lock().unwrap().error_message = Some(PROOF_REQUEST_CANCELLED_MESSAGE.into());
+    let factory = single_game_factory();
+    let tx = default_tx_manager();
+    let mut driver = zk_driver(&zk, &factory, &tx);
+    let (events, _subscriber) = CaptureEvents::install();
+
+    driver.step().await.unwrap();
+    assert!(zk.state.lock().unwrap().delete_log.is_empty());
+    assert_zk_requests(&zk, 1);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+    assert!(tx.recorded_calls().is_empty());
+
+    let events = events.lock().unwrap();
+    let skipped: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.fields["message"]
+                == "Retry-exhausted proof request was cancelled, not resetting it"
+        })
+        .collect();
+    assert_eq!(skipped.len(), 1, "expected one cancelled-session log, got {events:?}");
+    assert_eq!(skipped[0].level, Level::INFO);
+    assert_eq!(skipped[0].fields["session_id"], zk_session());
 }
 
 #[tokio::test]
