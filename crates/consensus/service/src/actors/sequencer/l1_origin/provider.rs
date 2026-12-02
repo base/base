@@ -1,6 +1,14 @@
 //! L1 provider interfaces and implementations for origin selection.
 
-use std::{fmt::Debug, sync::Arc, time::Instant};
+use std::{
+    collections::VecDeque,
+    fmt::Debug,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 
 use alloy_consensus::{Header, Receipt};
 use alloy_primitives::B256;
@@ -9,9 +17,19 @@ use alloy_transport::TransportErrorKind;
 use async_trait::async_trait;
 use base_protocol::BlockInfo;
 use tokio::sync::watch;
+use tokio_util::task::AbortOnDropHandle;
 
 use super::{L1OriginSelectorError, PreparedL1Origin};
 use crate::Metrics;
+
+/// Maximum number of immutable hash-keyed receipt sets retained by
+/// [`DelayedL1OriginSelectorProvider`] (current origin plus next successor).
+const RECEIPTS_CACHE_CAPACITY: usize = 2;
+
+type ReceiptsCacheEntry = (B256, Arc<Vec<Receipt>>);
+type ReceiptsFetchResult = Result<Option<Arc<Vec<Receipt>>>, String>;
+type InFlightReceiptsFetch =
+    (u64, B256, watch::Receiver<Option<ReceiptsFetchResult>>, AbortOnDropHandle<()>);
 
 macro_rules! rpc_outcome {
     ($result:expr) => {
@@ -65,22 +83,45 @@ pub trait L1OriginSelectorProvider: Debug + Send + Sync + 'static {
 /// amount of blocks.
 #[derive(Debug)]
 pub struct DelayedL1OriginSelectorProvider {
-    /// The inner [`RootProvider`].
+    /// The inner [`RootProvider`] used for fast header lookups.
     inner: RootProvider,
+    /// L1 [`RootProvider`] with the general (longer) RPC timeout used for `eth_getBlockReceipts`.
+    receipts_provider: RootProvider,
     /// The L1 head watch channel.
     l1_head: watch::Receiver<Option<BlockInfo>>,
     /// The confirmation depth to delay the view of the L1 chain.
     confirmation_depth: u64,
+    /// Bounded cache of recently fetched receipts keyed by immutable block hash.
+    receipts_cache: Arc<Mutex<VecDeque<ReceiptsCacheEntry>>>,
+    /// Single in-flight receipt fetch so L1 head advances (`chain_view` changes) do not abort
+    /// and restart a slow `eth_getBlockReceipts` download for the same block hash.
+    in_flight_receipts: Arc<Mutex<Option<InFlightReceiptsFetch>>>,
+    /// Monotonic generation counter to prevent stale in-flight tasks from clearing newer entries.
+    next_receipts_generation: Arc<AtomicU64>,
 }
 
 impl DelayedL1OriginSelectorProvider {
     /// Creates a new [`DelayedL1OriginSelectorProvider`].
-    pub const fn new(
+    ///
+    /// `inner` is used for fast header lookups on the sequencer hot path, while
+    /// `receipts_provider` is used for `eth_getBlockReceipts` so large log-heavy L1 blocks can
+    /// finish downloading with the general L1 RPC timeout instead of timing out under the short
+    /// sequencer hot-path budget.
+    pub fn new(
         inner: RootProvider,
+        receipts_provider: RootProvider,
         l1_head: watch::Receiver<Option<BlockInfo>>,
         confirmation_depth: u64,
     ) -> Self {
-        Self { inner, l1_head, confirmation_depth }
+        Self {
+            inner,
+            receipts_provider,
+            l1_head,
+            confirmation_depth,
+            receipts_cache: Arc::new(Mutex::new(VecDeque::with_capacity(RECEIPTS_CACHE_CAPACITY))),
+            in_flight_receipts: Arc::new(Mutex::new(None)),
+            next_receipts_generation: Arc::new(AtomicU64::new(1)),
+        }
     }
 
     async fn header_by_hash(&self, hash: B256) -> Result<Option<Header>, L1OriginSelectorError> {
@@ -105,30 +146,90 @@ impl DelayedL1OriginSelectorProvider {
         Ok(result?.map(|block| block.header.into_consensus()))
     }
 
-    async fn receipts_by_hash(
-        &self,
+    async fn fetch_receipts_uncached(
+        provider: &RootProvider,
         hash: B256,
-    ) -> Result<Option<Vec<Receipt>>, L1OriginSelectorError> {
+    ) -> Result<Option<Arc<Vec<Receipt>>>, String> {
         let start = Instant::now();
-        let result = Provider::get_block_receipts(&self.inner, hash.into()).await;
+        let result = Provider::get_block_receipts(provider, hash.into()).await;
         let outcome = rpc_outcome!(&result);
         Metrics::sequencer_l1_origin_rpc_duration_seconds("block_receipts", outcome)
             .record(start.elapsed());
         Metrics::sequencer_l1_origin_rpc_calls_total("block_receipts", outcome).increment(1);
 
-        let Some(receipts) = result? else {
+        let Some(receipts) = result.map_err(|error| error.to_string())? else {
             return Ok(None);
         };
         receipts
             .into_iter()
             .map(|receipt| receipt.inner.into_primitives_receipt().as_receipt().cloned())
             .collect::<Option<Vec<_>>>()
-            .map(Some)
-            .ok_or_else(|| {
+            .map(|receipts| Some(Arc::new(receipts)))
+            .ok_or_else(|| "failed to convert RPC receipts".to_string())
+    }
+
+    async fn receipts_by_hash(
+        &self,
+        hash: B256,
+    ) -> Result<Option<Arc<Vec<Receipt>>>, L1OriginSelectorError> {
+        if let Some(cached) =
+            self.receipts_cache.lock().expect("receipts cache lock poisoned").iter().find_map(
+                |(cached_hash, receipts)| (*cached_hash == hash).then(|| Arc::clone(receipts)),
+            )
+        {
+            return Ok(Some(cached));
+        }
+
+        let mut rx = {
+            let mut in_flight =
+                self.in_flight_receipts.lock().expect("in-flight receipts lock poisoned");
+            if let Some((_, active_hash, rx, _)) = in_flight.as_ref()
+                && *active_hash == hash
+            {
+                rx.clone()
+            } else {
+                let generation = self.next_receipts_generation.fetch_add(1, Ordering::Relaxed);
+                let (tx, rx) = watch::channel(None);
+                let provider = self.receipts_provider.clone();
+                let cache = Arc::clone(&self.receipts_cache);
+                let slot = Arc::clone(&self.in_flight_receipts);
+                let handle = AbortOnDropHandle::new(tokio::spawn(async move {
+                    let result = Self::fetch_receipts_uncached(&provider, hash).await;
+                    if let Ok(Some(receipts)) = &result {
+                        let mut guard = cache.lock().expect("receipts cache lock poisoned");
+                        if !guard.iter().any(|(cached_hash, _)| *cached_hash == hash) {
+                            if guard.len() >= RECEIPTS_CACHE_CAPACITY {
+                                guard.pop_front();
+                            }
+                            guard.push_back((hash, Arc::clone(receipts)));
+                        }
+                    }
+                    let mut guard = slot.lock().expect("in-flight receipts lock poisoned");
+                    if guard.as_ref().is_some_and(|(active_gen, _, _, _)| *active_gen == generation)
+                    {
+                        *guard = None;
+                    }
+                    let _ = tx.send(Some(result));
+                }));
+                *in_flight = Some((generation, hash, rx.clone(), handle));
+                rx
+            }
+        };
+
+        let result = rx
+            .wait_for(|value| value.is_some())
+            .await
+            .map_err(|_| {
                 L1OriginSelectorError::Provider(TransportErrorKind::custom_str(
-                    "failed to convert RPC receipts",
+                    "receipts prefetch task cancelled",
                 ))
-            })
+            })?
+            .clone()
+            .expect("wait_for guarantees Some");
+
+        result.map_err(|error| {
+            L1OriginSelectorError::Provider(TransportErrorKind::custom_str(&error))
+        })
     }
 }
 
@@ -151,7 +252,7 @@ impl L1OriginSelectorProvider for DelayedL1OriginSelectorProvider {
             warn!(target: "l1_origin_selector", requested = %hash, returned = %returned_hash, "L1 RPC returned a mismatched header hash");
             return Ok(None);
         }
-        let receipts = self.receipts_by_hash(hash).await?.map(Arc::new);
+        let receipts = self.receipts_by_hash(hash).await?;
         Ok(Some(PreparedL1Origin { hash, header, receipts }))
     }
 
@@ -185,7 +286,7 @@ impl L1OriginSelectorProvider for DelayedL1OriginSelectorProvider {
             }
             let hash = header.hash_slow();
             let receipts = match self.receipts_by_hash(hash).await {
-                Ok(receipts) => receipts.map(Arc::new),
+                Ok(receipts) => receipts,
                 Err(error) => {
                     warn!(
                         target: "l1_origin_selector",
@@ -235,18 +336,32 @@ mod tests {
     const REQUEST_TIMEOUT: Duration = Duration::from_millis(25);
     const RESPONSE_DELAY: Duration = Duration::from_millis(250);
 
+    fn test_provider_with_timeouts(
+        server: &MockServer,
+        l1_head: Option<BlockInfo>,
+        header_timeout: Duration,
+        receipts_timeout: Duration,
+    ) -> DelayedL1OriginSelectorProvider {
+        let header_client =
+            Client::builder().timeout(header_timeout).build().expect("test HTTP client must build");
+        let receipts_client = Client::builder()
+            .timeout(receipts_timeout)
+            .build()
+            .expect("test HTTP client must build");
+        let rpc_url: url::Url = server.url("/").parse().expect("mock server URL must parse");
+        let header_provider =
+            RootProvider::new(RpcClient::new_http_with_client(header_client, rpc_url.clone()));
+        let receipts_provider =
+            RootProvider::new(RpcClient::new_http_with_client(receipts_client, rpc_url));
+        let (_, l1_head_rx) = watch::channel(l1_head);
+        DelayedL1OriginSelectorProvider::new(header_provider, receipts_provider, l1_head_rx, 0)
+    }
+
     fn test_provider(
         server: &MockServer,
         l1_head: Option<BlockInfo>,
     ) -> DelayedL1OriginSelectorProvider {
-        let client = Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .expect("test HTTP client must build");
-        let rpc_url = server.url("/").parse().expect("mock server URL must parse");
-        let provider = RootProvider::new(RpcClient::new_http_with_client(client, rpc_url));
-        let (_, l1_head_rx) = watch::channel(l1_head);
-        DelayedL1OriginSelectorProvider::new(provider, l1_head_rx, 0)
+        test_provider_with_timeouts(server, l1_head, REQUEST_TIMEOUT, REQUEST_TIMEOUT)
     }
 
     fn metric<'a>(
@@ -652,5 +767,163 @@ mod tests {
             key.key().name() != "base_node.sequencer_l1_origin_rpc_calls_total"
                 && key.key().name() != "base_node.sequencer_l1_origin_rpc_duration_seconds"
         }));
+    }
+
+    #[tokio::test]
+    async fn successor_receipts_use_longer_receipts_provider_timeout() {
+        let server = MockServer::start_async().await;
+        let header = Header { number: 7, ..Default::default() };
+        let hash = header.hash_slow();
+        let block: RpcBlock = RpcBlock::empty(RpcHeader::new(header));
+        let block_mock = server
+            .mock_async(move |when, then| {
+                when.method(POST)
+                    .path("/")
+                    .json_body_includes(r#"{"method":"eth_getBlockByNumber"}"#);
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .json_body_obj(&JsonRpcResponse { jsonrpc: "2.0", id: 0, result: block });
+            })
+            .await;
+        let receipts_mock = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/")
+                    .json_body_includes(r#"{"method":"eth_getBlockReceipts"}"#);
+                then.status(200)
+                    .delay(Duration::from_millis(80))
+                    .header("content-type", "application/json")
+                    .body(r#"{"jsonrpc":"2.0","id":1,"result":[]}"#);
+            })
+            .await;
+        // Header timeout (25ms) is shorter than the 80ms receipt download, while the receipts
+        // provider allows 1s — matching production's 500ms vs 15s split.
+        let provider = test_provider_with_timeouts(
+            &server,
+            Some(BlockInfo { number: 7, ..Default::default() }),
+            REQUEST_TIMEOUT,
+            Duration::from_secs(1),
+        );
+
+        let prepared = provider
+            .prepared_by_number(7)
+            .await
+            .unwrap()
+            .expect("successor should prepare with receipts under the longer receipts timeout");
+
+        assert_eq!(prepared.hash, hash);
+        assert!(prepared.receipts.is_some());
+        block_mock.assert_calls_async(1).await;
+        receipts_mock.assert_calls_async(1).await;
+    }
+
+    #[tokio::test]
+    async fn slow_receipts_coalesce_and_survive_chain_view_advance() {
+        let server = MockServer::start_async().await;
+        let current_header = Header { number: 4, timestamp: 10, ..Default::default() };
+        let current_hash = current_header.hash_slow();
+        let successor_header =
+            Header { parent_hash: current_hash, number: 5, timestamp: 12, ..Default::default() };
+        let successor_hash = successor_header.hash_slow();
+        let current_block: RpcBlock = RpcBlock::empty(RpcHeader::new(current_header));
+        let successor_block: RpcBlock = RpcBlock::empty(RpcHeader::new(successor_header));
+
+        server
+            .mock_async(move |when, then| {
+                when.method(POST)
+                    .path("/")
+                    .json_body_includes(r#"{"method":"eth_getBlockByHash"}"#);
+                then.status(200).header("content-type", "application/json").json_body_obj(
+                    &JsonRpcResponse { jsonrpc: "2.0", id: 0, result: current_block },
+                );
+            })
+            .await;
+        server
+            .mock_async(move |when, then| {
+                when.method(POST)
+                    .path("/")
+                    .json_body_includes(r#"{"method":"eth_getBlockByNumber"}"#);
+                then.status(200).header("content-type", "application/json").json_body_obj(
+                    &JsonRpcResponse { jsonrpc: "2.0", id: 0, result: successor_block },
+                );
+            })
+            .await;
+        server
+            .mock_async(move |when, then| {
+                when.method(POST)
+                    .path("/")
+                    .json_body_includes(r#"{"method":"eth_getBlockReceipts"}"#)
+                    .body_includes(current_hash.to_string());
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(r#"{"jsonrpc":"2.0","id":1,"result":[]}"#);
+            })
+            .await;
+        let successor_receipts_mock = server
+            .mock_async(move |when, then| {
+                when.method(POST)
+                    .path("/")
+                    .json_body_includes(r#"{"method":"eth_getBlockReceipts"}"#)
+                    .body_includes(successor_hash.to_string());
+                then.status(200)
+                    .delay(Duration::from_millis(120))
+                    .header("content-type", "application/json")
+                    .body(r#"{"jsonrpc":"2.0","id":1,"result":[]}"#);
+            })
+            .await;
+
+        let header_client = Client::builder().timeout(REQUEST_TIMEOUT).build().unwrap();
+        let receipts_client = Client::builder().timeout(Duration::from_secs(1)).build().unwrap();
+        let rpc_url: url::Url = server.url("/").parse().unwrap();
+        let (l1_head_tx, l1_head_rx) = watch::channel(Some(BlockInfo {
+            hash: B256::with_last_byte(10),
+            number: 10,
+            ..Default::default()
+        }));
+        let provider = DelayedL1OriginSelectorProvider::new(
+            RootProvider::new(RpcClient::new_http_with_client(header_client, rpc_url.clone())),
+            RootProvider::new(RpcClient::new_http_with_client(receipts_client, rpc_url)),
+            l1_head_rx,
+            0,
+        );
+        let mut cfg =
+            RollupConfig { block_time: 2, max_sequencer_drift: 600, ..Default::default() };
+        cfg.genesis.l2_time = 10;
+        let mut selector = L1OriginSelector::new(Arc::new(cfg), provider);
+        let unsafe_head = L2BlockInfo {
+            block_info: BlockInfo::new(B256::ZERO, 1, B256::ZERO, 12),
+            l1_origin: NumHash::new(4, current_hash),
+            seq_num: 0,
+        };
+
+        // First tick starts the 120ms background receipt fetch under chain_view 10.
+        assert_eq!(selector.next_l1_origin(unsafe_head).await.unwrap().hash, current_hash);
+        // Advance L1 head mid-download: selector aborts its old spawn_next and restarts under
+        // chain_view 11, which must coalesce onto the in-flight receipt download rather than
+        // starting a second eth_getBlockReceipts call.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        l1_head_tx
+            .send(Some(BlockInfo {
+                hash: B256::with_last_byte(11),
+                number: 11,
+                ..Default::default()
+            }))
+            .unwrap();
+        assert_eq!(selector.next_l1_origin(unsafe_head).await.unwrap().hash, current_hash);
+
+        let adopted = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let origin = selector.next_l1_origin(unsafe_head).await.unwrap();
+                if origin.hash == successor_hash {
+                    break origin;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("selector should adopt successor after coalesced receipt download finishes");
+
+        assert_eq!(adopted.number, 5);
+        successor_receipts_mock.assert_calls_async(1).await;
     }
 }
