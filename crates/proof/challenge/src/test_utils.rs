@@ -2,8 +2,9 @@
 //! tests.
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Once},
     time::Duration,
 };
 
@@ -35,7 +36,6 @@ use tracing::{
     Event as TracingEvent, Level,
     field::Field,
     span::{Attributes, Id},
-    subscriber::DefaultGuard,
 };
 use tracing_subscriber::{Layer, Registry, layer::Context, prelude::*};
 
@@ -1052,17 +1052,58 @@ pub struct CapturedEvent {
     pub fields: HashMap<String, String>,
 }
 
-/// Tracing layer that records every event it sees, for log assertions in tests.
+thread_local! {
+    /// Events sink of the capture installed on this thread, if any.
+    static CAPTURE_SINK: RefCell<Option<Arc<Mutex<Vec<CapturedEvent>>>>> =
+        const { RefCell::new(None) };
+}
+
+/// Tracing layer that records events into the capture installed on the emitting
+/// thread, for log assertions in tests.
+///
+/// It runs inside the process-wide default subscriber rather than a thread-local
+/// one. Tracing caches each callsite's interest globally on first use, and while a
+/// single thread-local subscriber is live it computes that interest from the
+/// registering thread's own default. A test thread without a capture could then
+/// hit a callsite first and disable it for every thread, so a concurrently
+/// capturing test would lose its events or span fields. A global subscriber
+/// enables every callsite on every thread.
 #[derive(Debug)]
-pub struct CaptureEvents(pub Arc<Mutex<Vec<CapturedEvent>>>);
+pub struct CaptureEvents;
 
 impl CaptureEvents {
-    /// Installs a capturing subscriber on the current thread until the guard drops,
-    /// and returns the events it records.
-    pub fn install() -> (Arc<Mutex<Vec<CapturedEvent>>>, DefaultGuard) {
+    /// Starts capturing the events emitted on the current thread until the guard
+    /// drops, and returns the events it records.
+    ///
+    /// Events emitted on other threads are not captured, so async tests must run on
+    /// a current-thread runtime, the `#[tokio::test]` default. Installs the global
+    /// subscriber on first use and panics if another global subscriber is set.
+    pub fn install() -> (Arc<Mutex<Vec<CapturedEvent>>>, CaptureGuard) {
+        static GLOBAL_SUBSCRIBER: Once = Once::new();
+        GLOBAL_SUBSCRIBER.call_once(|| {
+            tracing::subscriber::set_global_default(Registry::default().with(Self))
+                .expect("CaptureEvents requires its own global tracing subscriber");
+        });
+        // A callsite registered by another thread while the global subscriber was
+        // being set may have stored its interest after that rebuild; recompute it.
+        tracing::callsite::rebuild_interest_cache();
         let events = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = Registry::default().with(Self(Arc::clone(&events)));
-        (events, tracing::subscriber::set_default(subscriber))
+        let previous = CAPTURE_SINK.with(|sink| sink.replace(Some(Arc::clone(&events))));
+        (events, CaptureGuard { previous })
+    }
+}
+
+/// Stops the capture started by [`CaptureEvents::install`] when dropped, restoring
+/// any capture it replaced on the same thread.
+#[derive(Debug)]
+pub struct CaptureGuard {
+    previous: Option<Arc<Mutex<Vec<CapturedEvent>>>>,
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        CAPTURE_SINK.with(|sink| *sink.borrow_mut() = previous);
     }
 }
 
@@ -1078,6 +1119,9 @@ impl Layer<Registry> for CaptureEvents {
     }
 
     fn on_event(&self, event: &TracingEvent<'_>, context: Context<'_, Registry>) {
+        let Some(events) = CAPTURE_SINK.with(|sink| sink.borrow().clone()) else {
+            return;
+        };
         let mut fields = HashMap::new();
         for span in context.event_scope(event).into_iter().flat_map(|scope| scope.from_root()) {
             if let Some(span_fields) = span.extensions().get::<HashMap<String, String>>() {
@@ -1087,7 +1131,7 @@ impl Layer<Registry> for CaptureEvents {
         event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
             fields.insert(field.name().to_owned(), format!("{value:?}"));
         });
-        self.0.lock().unwrap().push(CapturedEvent { level: *event.metadata().level(), fields });
+        events.lock().unwrap().push(CapturedEvent { level: *event.metadata().level(), fields });
     }
 }
 
