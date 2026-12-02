@@ -53,14 +53,15 @@ alloy-consensus = { workspace = true, features = ["std", "k256"] }
 base-common-genesis = { workspace = true, features = ["serde", "std"] }
 base-proof-submission = { workspace = true, features = ["snark-receipt"] }
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
-alloy-transport-http = { workspace = true, features = ["reqwest", "reqwest-rustls-tls"] }
-alloy-provider = { workspace = true, features = ["admin-api", "net-api", "pubsub", "txpool-api", "ws"] }
+alloy-transport-http = { workspace = true, features = ["reqwest"] }
+alloy-provider = { workspace = true, features = ["admin-api", "net-api", "pubsub", "txpool-api", "ws-ring"] }
 
 [dev-dependencies]
 rstest = { workspace = true }
 mockall = { workspace = true }
 tempfile = { workspace = true }
 jsonrpsee = { workspace = true, features = ["server"] }
+rustls = { workspace = true, features = ["ring"] }
 axum = { workspace = true, features = ["tokio", "http1", "json"] }
 base-proof-submission = { workspace = true, features = ["test-utils"] }
 base-prover-service-protocol = { workspace = true, features = ["rpc-server"] }

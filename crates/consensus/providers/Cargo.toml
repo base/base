@@ -41,12 +41,12 @@ base-common-consensus.workspace = true
 lru.workspace = true
 url.workspace = true
 tower.workspace = true
-reqwest.workspace = true
 async-trait.workspace = true
 http.workspace = true
 serde = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["time"] }
+reqwest = { workspace = true, default-features = true }
 
 c-kzg.workspace = true
 tracing.workspace = true

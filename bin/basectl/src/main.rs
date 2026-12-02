@@ -28,3 +28,12 @@ async fn main() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reqwest_client_builds_with_ring_provider() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        reqwest::Client::builder().build().expect("reqwest client should build with ring TLS");
+    }
+}

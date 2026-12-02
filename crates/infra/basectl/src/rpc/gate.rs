@@ -277,6 +277,8 @@ impl GateSettings {
         };
         // Never follow redirects: requests carry a bearer token, execute is a
         // non-idempotent POST, and only the configured base URL is trusted.
+        #[cfg(test)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .timeout(self.timeout)
             .redirect(reqwest::redirect::Policy::none())
