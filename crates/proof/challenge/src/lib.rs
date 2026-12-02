@@ -55,13 +55,10 @@ pub use validator::{
 };
 
 mod ancestors;
-pub use ancestors::{
-    AncestorResolver, AncestorScan, ChainState, ParentLoss, ParentRead, StallWindow,
-    StallWindowRead,
-};
+pub use ancestors::AncestorResolver;
 
 mod bond;
-pub use bond::{BondAction, BondManager, BondManagerConfig, FallbackSimulation};
+pub use bond::{BondAction, BondManager, BondManagerConfig};
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;

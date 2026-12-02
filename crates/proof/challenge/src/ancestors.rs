@@ -13,7 +13,7 @@ use crate::{BondAction, ChallengerMetrics};
 
 /// What an ancestor walk learned about the chain below a game, as of that game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChainState {
+enum ChainState {
     /// Every ancestor is resolved or queued, so the game can be queued.
     Ready,
     /// The scan's resolve cap was reached; the rest of the chain waits for a later scan.
@@ -32,7 +32,7 @@ pub enum ChainState {
 /// What [`AncestorResolver::queue_chain`] learned about a game's direct parent before walking
 /// older ancestors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ParentRead {
+enum ParentRead {
     /// The walk does not read the parent (see [`AncestorResolver::walk_reads_parent`]).
     Skipped,
     /// The read failed or was refused.
@@ -45,7 +45,7 @@ pub enum ParentRead {
 
 impl ParentRead {
     /// Converts the outcome of a parent read: `None` is a failed or refused read.
-    pub const fn from_read(resolved: Option<bool>) -> Self {
+    const fn from_read(resolved: Option<bool>) -> Self {
         match resolved {
             None => Self::Unavailable,
             Some(true) => Self::Resolved,
@@ -57,7 +57,7 @@ impl ParentRead {
 /// Whether an unresolved ancestor that is not game-over can resolve anyway, because its parent
 /// resolved as `CHALLENGER_WINS` (see [`AncestorResolver::parent_lost`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ParentLoss {
+enum ParentLoss {
     /// The parent resolved as `CHALLENGER_WINS`, so the ancestor resolves without being
     /// game-over.
     Lost,
@@ -70,7 +70,7 @@ pub enum ParentLoss {
 
 /// The outcome of a read a [`StallWindow`] admitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StallWindowRead {
+enum StallWindowRead {
     /// The read returned, so the window moves to the next position.
     Read,
     /// The walk had no reads left of its own while the scan still had some. The window keeps
@@ -83,7 +83,7 @@ pub enum StallWindowRead {
 
 /// Per-scan state shared by every ancestor walk of one discovery scan.
 #[derive(Debug)]
-pub struct AncestorScan {
+struct AncestorScan {
     /// Monotonic time of the scan, used to expire cached resolutions.
     now: Duration,
     /// RPC reads the scan may still make.
@@ -126,7 +126,7 @@ pub struct AncestorScan {
 /// scans every ancestor between the stall and the owned games, and every such direct parent, is
 /// checked. A direct parent the window skips leaves its owned game's chain stalled for the scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StallWindow {
+struct StallWindow {
     /// Position the window starts reading at.
     start: usize,
     /// Positions passed so far in this scan.
@@ -140,12 +140,12 @@ pub struct StallWindow {
 
 impl StallWindow {
     /// Creates a window that starts reading at position `start`.
-    pub const fn new(start: usize) -> Self {
+    const fn new(start: usize) -> Self {
         Self { start, position: 0, next: start, closed: false }
     }
 
     /// Passes the next ancestor past the stall and returns whether its resolution is read.
-    pub const fn admit(&mut self) -> bool {
+    const fn admit(&mut self) -> bool {
         let position = self.position;
         self.position += 1;
         !self.closed
@@ -154,7 +154,7 @@ impl StallWindow {
     }
 
     /// Records the outcome of an admitted read (see [`StallWindowRead`]).
-    pub const fn record(&mut self, read: StallWindowRead) {
+    const fn record(&mut self, read: StallWindowRead) {
         match read {
             StallWindowRead::Read => self.next += 1,
             StallWindowRead::WalkCapped => {}
@@ -163,13 +163,13 @@ impl StallWindow {
     }
 
     /// Returns whether no read has failed or found the scan's budget empty in this scan.
-    pub const fn is_open(&self) -> bool {
+    const fn is_open(&self) -> bool {
         !self.closed
     }
 
     /// Returns the position the next scan starts at: where this one stopped, or the first
     /// position when this scan read up to the last one.
-    pub const fn resume_at(&self) -> usize {
+    const fn resume_at(&self) -> usize {
         if self.next < self.position { self.next } else { 0 }
     }
 }
@@ -177,7 +177,7 @@ impl StallWindow {
 impl AncestorScan {
     /// Spends one read from the scan's and the current walk's budget, or returns `None` when
     /// either has none left.
-    pub fn take_read(&mut self) -> Option<()> {
+    fn take_read(&mut self) -> Option<()> {
         let (reads_left, walk_reads_left) =
             self.reads_left.checked_sub(1).zip(self.walk_reads_left.checked_sub(1))?;
         self.reads_left = reads_left;
@@ -187,14 +187,14 @@ impl AncestorScan {
 
     /// Returns whether the current walk has no reads left of its own while the scan still has
     /// some, so [`Self::take_read`] refuses only because of the walk's cap.
-    pub const fn walk_capped(&self) -> bool {
+    const fn walk_capped(&self) -> bool {
         self.walk_reads_left == 0 && self.reads_left > 0
     }
 
     /// Returns the [`BondAction::Resolve`] for `game`, owned when the scan lists `game` as owned.
     ///
     /// A fallback target is sent as [`Self::fallback_action`] instead.
-    pub fn resolve_action(&self, game: Address) -> BondAction {
+    fn resolve_action(&self, game: Address) -> BondAction {
         BondAction::Resolve {
             game_address: game,
             owned: self.owned.contains(&game),
@@ -204,7 +204,7 @@ impl AncestorScan {
 
     /// Queues the resolve of `game`, whose parent is `parent` when known, and records that it
     /// depends on the parent's resolve when that was queued earlier in this scan.
-    pub fn queue_resolve(&mut self, game: Address, parent: Option<Address>) {
+    fn queue_resolve(&mut self, game: Address, parent: Option<Address>) {
         if let Some(parent) = parent
             && self.resolves.iter().any(|action| action.game_address() == parent)
         {
@@ -215,7 +215,7 @@ impl AncestorScan {
 
     /// Returns the speculative [`BondAction::Resolve`] for `game`, the game directly below a
     /// stalled ancestor.
-    pub fn fallback_action(&self, game: Address) -> BondAction {
+    fn fallback_action(&self, game: Address) -> BondAction {
         BondAction::Resolve {
             game_address: game,
             owned: self.owned.contains(&game),
@@ -283,7 +283,7 @@ impl AncestorResolver {
     /// parent's `resolvedAt` is read before the older ancestors, so they cannot spend its read.
     ///
     /// It also caps the `resolvedAt` reads of the ancestors newer than one stalled ancestor,
-    /// across every walk of a scan that reaches it (see [`StallWindow`]), including the direct
+    /// across every walk of a scan that reaches it (see `StallWindow`), including the direct
     /// parents of owned games whose cached links reach that stall, so owned games on one long
     /// stalled chain do not spend the scan's budget before later chains.
     pub const MAX_READS_PER_WALK: usize = 32;
@@ -321,7 +321,7 @@ impl AncestorResolver {
     ///
     /// A game's parent never changes, so a recorded link is never stale. Respects the
     /// [`Self::MAX_CACHED_PARENT_LINKS`] bound.
-    pub fn record_parent_link(&mut self, game: Address, parent: Address) {
+    pub(crate) fn record_parent_link(&mut self, game: Address, parent: Address) {
         if self.parent_links.len() >= Self::MAX_CACHED_PARENT_LINKS {
             debug!("parent link cache full, clearing it");
             self.parent_links.clear();
@@ -335,7 +335,7 @@ impl AncestorResolver {
     /// Called when a resolve of `game` fails: the failure may mean an L1 reorg undid a cached
     /// ancestor resolution. The entries are expired rather than removed, so the next walk
     /// through these ancestors reads their resolution again (see the `resolved_games` field).
-    pub fn forget_resolved_ancestors(&mut self, game: Address) {
+    pub(crate) fn forget_resolved_ancestors(&mut self, game: Address) {
         let mut current = game;
         while let Some(parent) = self.parent_links.get(&current).copied() {
             match self.resolved_games.get_mut(&parent) {
@@ -347,7 +347,7 @@ impl AncestorResolver {
     }
 
     /// Returns whether `game` is cached as resolved and the entry has not expired at `now`.
-    pub fn cached_resolved(&self, game: Address, now: Duration) -> bool {
+    fn cached_resolved(&self, game: Address, now: Duration) -> bool {
         self.resolved_games.get(&game).is_some_and(|expires_at| now < *expires_at)
     }
 
@@ -415,7 +415,7 @@ impl AncestorResolver {
     /// so it does not depend on the parent-link cache keeping the link. A descendant's
     /// `resolve()` reverts unless that parent resolved, so the caller sends it only after
     /// confirming the parent's resolution.
-    pub async fn with_ancestor_resolves(
+    pub(crate) async fn with_ancestor_resolves(
         &mut self,
         actions: Vec<BondAction>,
         mut owned: HashSet<Address>,
@@ -482,7 +482,7 @@ impl AncestorResolver {
 
     /// Returns up to `slots` of `candidates`, starting at the position where the previous scan
     /// stopped and wrapping around, and moves that position past the admitted candidates.
-    pub fn admit_fallbacks<'a>(
+    fn admit_fallbacks<'a>(
         &mut self,
         candidates: &'a [Address],
         slots: usize,
@@ -513,7 +513,7 @@ impl AncestorResolver {
     /// parent is read from that window too when its cached links reach a stall already confirmed
     /// in this scan (see [`Self::known_stall`]); when the window does not admit it, it is
     /// treated as a refused read.
-    pub async fn queue_chain(
+    async fn queue_chain(
         &mut self,
         game_address: Address,
         scan: &mut AncestorScan,
@@ -592,7 +592,7 @@ impl AncestorResolver {
     /// Returns whether the walk from an owned game reads its direct parent `parent`: the parent
     /// is neither the root nor cached as resolved, and no earlier walk of this scan queued it
     /// or deferred its chain. Those cases end the walk at `parent` without reading it.
-    pub fn walk_reads_parent(&self, parent: Address, scan: &AncestorScan) -> bool {
+    fn walk_reads_parent(&self, parent: Address, scan: &AncestorScan) -> bool {
         !(parent.is_zero()
             || parent == self.anchor_state_registry
             || self.cached_resolved(parent, scan.now)
@@ -612,7 +612,7 @@ impl AncestorResolver {
     /// reading them where it stopped.
     ///
     /// Follows cached links only, so it makes no reads.
-    pub fn known_stall(&self, parent: Address, scan: &AncestorScan) -> Option<Address> {
+    fn known_stall(&self, parent: Address, scan: &AncestorScan) -> Option<Address> {
         let mut game = parent;
         loop {
             if let Some(state) = scan.visited.get(&game) {
@@ -650,7 +650,7 @@ impl AncestorResolver {
     /// ancestor whose cached resolution expired also costs a read of that resolution.
     /// `parent_checked` means the caller already read the resolution of `game_address`'s direct
     /// parent in this scan, so the walk does not read it again.
-    pub async fn walk_links(
+    async fn walk_links(
         &mut self,
         game_address: Address,
         parent_checked: bool,
@@ -720,7 +720,7 @@ impl AncestorResolver {
     /// stalled ancestor only its resolution is read, which costs one read per ancestor, and a
     /// read that fails or exceeds the budget keeps the stall. A stall is confirmed only once the
     /// parent check reads cleanly: when it cannot tell whether the parent lost, the chain waits.
-    pub async fn advance_ancestor(
+    async fn advance_ancestor(
         &mut self,
         ancestor: Address,
         parent: Option<Address>,
@@ -787,7 +787,7 @@ impl AncestorResolver {
     ///
     /// Reads `ancestor`'s resolution only when the stall's [`StallWindow`] admits it. A resolved
     /// ancestor clears the stall; anything else keeps it.
-    pub async fn read_past_stall(
+    async fn read_past_stall(
         &mut self,
         ancestor: Address,
         target: Address,
@@ -808,7 +808,7 @@ impl AncestorResolver {
     /// Returns whether `game` is resolved, reading it as the next position of the
     /// [`StallWindow`] of the stalled ancestor `stalled`. Returns `None` when the window does not
     /// admit it, the read fails, or the read budget ran out.
-    pub async fn read_in_stall_window(
+    async fn read_in_stall_window(
         &mut self,
         game: Address,
         stalled: Address,
@@ -834,7 +834,7 @@ impl AncestorResolver {
 
     /// Records that `target` is the game directly below the stalled ancestor `stalled`, and opens
     /// the stall's [`StallWindow`] where the previous scan left it.
-    pub fn record_stall(&self, scan: &mut AncestorScan, target: Address, stalled: Address) {
+    fn record_stall(&self, scan: &mut AncestorScan, target: Address, stalled: Address) {
         scan.stall_points.insert(target, stalled);
         scan.stall_windows.entry(stalled).or_insert_with(|| {
             StallWindow::new(self.stall_cursors.get(&stalled).copied().unwrap_or(0))
@@ -855,7 +855,7 @@ impl AncestorResolver {
     /// [`ParentLoss::Unknown`] when the read budget ran out or a read fails; a failed read is
     /// counted in `bond_evaluation_errors_total{error_type="ancestor_read"}`. A simulation that
     /// reverts is the expected answer, not a failed read.
-    pub async fn parent_lost(
+    async fn parent_lost(
         &self,
         game_address: Address,
         parent: Option<Address>,
@@ -893,7 +893,7 @@ impl AncestorResolver {
     }
 
     /// Counts a failed ancestor-walk read in `bond_evaluation_errors_total`.
-    pub fn record_ancestor_read_error() {
+    fn record_ancestor_read_error() {
         ChallengerMetrics::bond_evaluation_errors_total(
             ChallengerMetrics::EVAL_ERROR_ANCESTOR_READ,
         )
@@ -902,7 +902,7 @@ impl AncestorResolver {
 
     /// Returns `game_address`'s parent from the cache, or reads and caches it. Returns `None` when
     /// the read fails or the scan's read budget ran out.
-    pub async fn parent_link(
+    async fn parent_link(
         &mut self,
         game_address: Address,
         scan: &mut AncestorScan,
@@ -928,7 +928,7 @@ impl AncestorResolver {
     /// budget ran out. A resolved game stays in the cache until [`Self::RESOLVED_GAME_TTL`] passes
     /// or [`Self::forget_resolved_ancestors`] expires it; an unresolved one is remembered for this
     /// scan only.
-    pub async fn is_resolved(
+    async fn is_resolved(
         &mut self,
         game_address: Address,
         scan: &mut AncestorScan,

@@ -21,7 +21,7 @@ use crate::{
 
 /// Outcome of simulating a speculative fallback resolve before sending it.
 #[derive(Debug)]
-pub enum FallbackSimulation {
+enum FallbackSimulation {
     /// `resolve()` would succeed, so the fallback is sent.
     Accepted,
     /// `resolve()` reverts with `ParentGameNotResolved()`, the expected rejection, or returns
@@ -497,7 +497,7 @@ impl<C: Clock> BondManager<C> {
     /// `ClaimAlreadyResolved()` revert means another actor resolved the game first: it is logged
     /// at debug level and counted as `already_resolved`. Any other simulation failure is counted
     /// as `error`.
-    pub async fn simulate_fallback(
+    async fn simulate_fallback(
         game_address: Address,
         verifier_client: &dyn AggregateVerifierClient,
     ) -> FallbackSimulation {
