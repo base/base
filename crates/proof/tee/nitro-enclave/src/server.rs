@@ -1,5 +1,5 @@
 /// Enclave server — manages keys, attestation, signing, and proof execution.
-use std::{num::NonZeroUsize, sync::LazyLock};
+use std::sync::LazyLock;
 
 use alloy_primitives::{Address, B256, Bytes, keccak256, map::HashMap};
 use alloy_signer_local::PrivateKeySigner;
@@ -22,15 +22,6 @@ const SIGNER_KEY_ENV_VAR: &str = "BASE_ENCLAVE_SIGNER_KEY";
 
 /// PCR0 is a SHA-384 hash (48 bytes) per the AWS Nitro Enclaves specification.
 const PCR0_LENGTH: usize = 48;
-
-/// Number of preimages kept by the proof client's oracle cache in the enclave.
-///
-/// 1,024 entries is enough because a miss stays local. The enclave oracle is an in-memory map
-/// whose preimages are checked once when it is built, so a cache miss costs no channel round trip
-/// and no second verification: it reads the map, copies the preimage and inserts it into the
-/// cache. A larger cache would only duplicate preimages that are already resident in the
-/// enclave's fixed memory allocation.
-const ENCLAVE_ORACLE_CACHE_SIZE: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
 /// Per-chain config hashes derived from [`ChainConfig::all`] at first access.
 ///
@@ -160,8 +151,7 @@ impl Server {
             BootInfo::load(&oracle).await.map_err(|e| NitroError::ProofPipeline(e.to_string()))?;
         let config_hash = config_hash_for_chain(boot_info.chain_id)?;
 
-        let prologue = Prologue::new(oracle.clone(), oracle, BaseEvmFactory::default())
-            .with_oracle_cache_size(ENCLAVE_ORACLE_CACHE_SIZE);
+        let prologue = Prologue::new(oracle.clone(), oracle, BaseEvmFactory::default());
         let driver = prologue.load().await.map_err(|e| NitroError::ProofPipeline(e.to_string()))?;
         let (epilogue, block_results) = driver
             .execute_with_intermediates()

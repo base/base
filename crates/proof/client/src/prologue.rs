@@ -1,5 +1,5 @@
 use alloc::sync::Arc;
-use core::{fmt::Debug, num::NonZeroUsize};
+use core::fmt::Debug;
 
 use alloy_consensus::Sealed;
 use alloy_evm::{EvmFactory, FromRecoveredTx, FromTxWithEncoded};
@@ -21,7 +21,6 @@ pub struct Prologue<P, H> {
     oracle_client: P,
     hint_writer: H,
     evm_factory: BaseEvmFactory,
-    oracle_cache_size: NonZeroUsize,
 }
 
 impl<P, H> Prologue<P, H>
@@ -32,45 +31,9 @@ where
         + FromRecoveredTx<base_common_consensus::BaseTxEnvelope>
         + BaseTxEnv,
 {
-    /// Default number of preimages kept by the oracle cache.
-    ///
-    /// Each block re-opens its state from the parent state root, so the trie nodes, code and
-    /// headers shared by consecutive blocks are fetched again for every block. When a cache miss
-    /// costs a round trip to a preimage server, as in host witness capture, the cache should hold
-    /// the preimages of several blocks.
-    ///
-    /// The cache is bounded by entry count, not bytes. Its index is allocated for all `1 << 16`
-    /// entries when the cache is created, whatever the witness size: about 2.3 MB on a 64-bit
-    /// target (131,072 hash table buckets, each a key pointer and an entry pointer plus one
-    /// control byte), and about half that on a 32-bit target. Each cached entry also holds a
-    /// full copy of its preimage, so payload memory is bounded only by the entry count and the
-    /// sizes of the preimages the proof reads, which depend on the workload. Account and storage
-    /// trie nodes are at most 532 bytes and headers about 600 bytes. Contract code and
-    /// transaction and receipt trie leaves, which hold full encoded transactions and receipts,
-    /// have no such bound and can be much larger. As a workload-dependent estimate, a full cache
-    /// of mostly account and storage trie nodes and headers holds about 45 MB.
-    pub const DEFAULT_ORACLE_CACHE_SIZE: NonZeroUsize = NonZeroUsize::new(1 << 16).unwrap();
-
-    /// Creates a new prologue whose oracle cache holds
-    /// [`DEFAULT_ORACLE_CACHE_SIZE`](Self::DEFAULT_ORACLE_CACHE_SIZE) preimages.
+    /// Creates a new prologue.
     pub const fn new(oracle_client: P, hint_writer: H, evm_factory: BaseEvmFactory) -> Self {
-        Self {
-            oracle_client,
-            hint_writer,
-            evm_factory,
-            oracle_cache_size: Self::DEFAULT_ORACLE_CACHE_SIZE,
-        }
-    }
-
-    /// Sets the number of preimages kept by the oracle cache.
-    ///
-    /// The cap is an entry count, not a byte limit. The cache allocates its index for
-    /// `oracle_cache_size` entries up front, and each entry holds a full copy of its preimage, so
-    /// memory grows with the cap and the sizes of the preimages read. See
-    /// [`DEFAULT_ORACLE_CACHE_SIZE`](Self::DEFAULT_ORACLE_CACHE_SIZE).
-    pub const fn with_oracle_cache_size(mut self, oracle_cache_size: NonZeroUsize) -> Self {
-        self.oracle_cache_size = oracle_cache_size;
-        self
+        Self { oracle_client, hint_writer, evm_factory }
     }
 
     /// Loads boot information and initializes the derivation pipeline.
@@ -81,8 +44,10 @@ where
     pub async fn load(
         self,
     ) -> Result<FaultProofDriver<P, H, BaseEvmFactory>, FaultProofProgramError> {
+        const ORACLE_LRU_SIZE: usize = 1024;
+
         let oracle = Arc::new(CachingOracle::new(
-            self.oracle_cache_size.get(),
+            ORACLE_LRU_SIZE,
             self.oracle_client.clone(),
             self.hint_writer.clone(),
         ));
