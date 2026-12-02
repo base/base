@@ -136,7 +136,7 @@ impl<T> Pool<T> {
                 && self.entries[first].nonce < next
             {
                 let reason = consumed(self, first);
-                self.unlink(first, reason, &mut fx);
+                self.remove(first, reason, &mut fx);
             }
         }
         if direction == Direction::Extend {
@@ -145,7 +145,7 @@ impl<T> Pool<T> {
                     && let Some(&entry) = self.lanes[lane].txs.front()
                 {
                     let reason = consumed(self, entry);
-                    self.unlink(entry, reason, &mut fx);
+                    self.remove(entry, reason, &mut fx);
                 }
             }
         }
@@ -155,7 +155,7 @@ impl<T> Pool<T> {
             let charged: Vec<EntryId> = state.charged.iter().map(|(id, _)| *id).collect();
             for id in charged {
                 if self.entries.get(id).is_some() {
-                    self.unlink(id, Removal::Recheck, &mut fx);
+                    self.remove(id, Removal::Recheck, &mut fx);
                 }
             }
         }
@@ -262,7 +262,7 @@ impl<T> Pool<T> {
         doomed.dedup_by_key(|(id, _)| *id);
         for (id, reason) in doomed {
             if self.entries.get(id).is_some() {
-                self.unlink(id, reason, fx);
+                self.remove(id, reason, fx);
             }
         }
     }

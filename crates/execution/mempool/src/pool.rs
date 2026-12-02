@@ -457,9 +457,10 @@ impl<T> Pool<T> {
         usage.bytes += size as usize;
     }
 
-    /// Removes a transaction for `reason`.
-    pub(crate) fn unlink(&mut self, id: EntryId, reason: Removal, fx: &mut Effects<T>) {
-        let entry = self.entries.remove(id).expect("unlink a live entry");
+    /// Takes a transaction out of every index and returns it. The lanes and accounts it leaves
+    /// are settled at the end of the input.
+    pub(crate) fn detach(&mut self, id: EntryId) -> Entry<T> {
+        let entry = self.entries.remove(id).expect("detach a live entry");
         self.by_hash.remove(&entry.hash);
         self.unexplained.remove(&id);
         let usage = &mut self.usage[entry.budget.index()];
@@ -487,6 +488,12 @@ impl<T> Pool<T> {
         } else {
             self.touch_lane(entry.lane);
         }
+        entry
+    }
+
+    /// Removes a transaction for `reason`.
+    pub(crate) fn remove(&mut self, id: EntryId, reason: Removal, fx: &mut Effects<T>) {
+        let entry = self.detach(id);
         fx.removed.push(Removed { hash: entry.hash, tx: entry.tx, reason });
     }
 }
