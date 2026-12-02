@@ -119,13 +119,17 @@ impl PersistedHead {
     /// `LastFinalizedBlock` row: a seek could return the `LastSafeBlock` row when the
     /// finalized one is missing, so a datadir with only a safe block has no finality.
     pub fn read<P: DBProvider + BlockNumReader>(provider: &P) -> Result<Self, BackfillError> {
-        let finalized = provider
-            .tx_ref()
-            .get::<tables::ChainState>(tables::ChainStateKey::LastFinalizedBlock)
-            .map_err(BackfillError::provider)?
-            .ok_or(BackfillError::NoFinality)?;
+        let finalized = Self::finalized_row(provider)?.ok_or(BackfillError::NoFinality)?;
         let best = provider.best_block_number().map_err(BackfillError::provider)?;
         Ok(Self { finalized, best })
+    }
+
+    /// The exact `ChainState` `LastFinalizedBlock` row, if the datadir has one.
+    pub fn finalized_row<P: DBProvider>(provider: &P) -> Result<Option<u64>, BackfillError> {
+        provider
+            .tx_ref()
+            .get::<tables::ChainState>(tables::ChainStateKey::LastFinalizedBlock)
+            .map_err(BackfillError::provider)
     }
 
     /// The frozen block cap: the lowest of the finalized block, the persisted head and

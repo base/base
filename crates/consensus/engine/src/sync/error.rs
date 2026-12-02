@@ -77,6 +77,30 @@ pub enum SyncStartError {
         /// Block hash recorded in the on-disk checkpoint.
         checkpoint_hash: B256,
     },
+    /// The walk needs an L2 parent that the execution client does not serve: it answered with
+    /// a pruned-history error (EIP-4444 code 4444) or with no block.
+    #[error(
+        "L2 history unavailable: the {phase} walk needs block {expected_number} ({parent_hash}), \
+         which the execution client does not serve (unsafe L1 origin {unsafe_origin}, safe label \
+         present: {safe_label}, finalized label present: {finalized_label}). When the execution \
+         client has no usable safe or finalized label, the consensus client walks back one \
+         sequencing window of L2 history from the unsafe head. Backfill the archive over that \
+         range with `base archive-backfill`, or start from a datadir that holds that history"
+    )]
+    HistoryUnavailable {
+        /// Walk phase: `unsafe` or `safe`.
+        phase: &'static str,
+        /// Hash of the parent the walk needs.
+        parent_hash: B256,
+        /// Number of that parent.
+        expected_number: u64,
+        /// L1 origin number of the unsafe head the walk measures the window from.
+        unsafe_origin: u64,
+        /// Whether the execution client reported a safe block other than the genesis fallback.
+        safe_label: bool,
+        /// Whether the execution client reported a finalized block other than genesis.
+        finalized_label: bool,
+    },
     /// The pruned-tip binary search could not establish an unpruned upper bound.
     #[error(
         "no unpruned L2 block available for recovery: pruned_block_number={pruned_block_number}, latest_block_number={latest_block_number}"

@@ -15,6 +15,9 @@ base_metrics::define_metrics! {
     #[describe("Blocks between the node's finalized block and the highest archived block")]
     #[no_zero]
     lag_blocks: gauge,
+    #[describe("Blocks between the node's head and the archive's head: history the exporter holds from the node's pruner")]
+    #[no_zero]
+    prune_held_blocks: gauge,
     #[describe("Archive answers rejected by verification")]
     #[label(name = "family", default = ["block_hash", "tx_hash", "state_history", "log_address", "log_topic", "header", "body", "receipts", "senders", "account_changes", "storage_changes", "marker", "config"])]
     faults: counter,

@@ -20,12 +20,13 @@ use std::{
 };
 
 use alloy_consensus::Header;
+use alloy_eips::BlockNumHash;
 use alloy_primitives::{B256, hex};
 use bytes::Bytes;
 use exoware_sdk::limits::{MAX_REQUEST_MESSAGE_BYTES, MAX_VALUE_LEN};
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinHandle,
 };
 use tracing::{debug, error, info, warn};
@@ -434,6 +435,10 @@ pub struct SegmentPublisher<S, B: ?Sized> {
     pub config: ArchiveConfig,
     /// Tuning.
     pub options: PublisherOptions,
+    /// Last block and hash of the highest marker this publisher has seen durably stored:
+    /// read as the highest marker, or confirmed by its own commit (lost acknowledgements and an
+    /// equal existing marker included). It only moves up.
+    pub archived: watch::Sender<Option<BlockNumHash>>,
 }
 
 impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
@@ -448,15 +453,29 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
         config.validate()?;
         options.validate()?;
         archive.require_config(&config).await?;
-        Ok(Self { archive, source, verifier, config, options })
+        Ok(Self { archive, source, verifier, config, options, archived: watch::Sender::new(None) })
+    }
+
+    /// Records marker `segment` with `last_hash` as durably stored in [`Self::archived`], if it
+    /// is above the one recorded.
+    pub fn record_archived(&self, segment: u64, last_hash: B256) {
+        let archived = BlockNumHash::new(self.config.last_block(segment), last_hash);
+        self.archived.send_if_modified(|current| {
+            let higher = current.is_none_or(|current| current.number < archived.number);
+            if higher {
+                *current = Some(archived);
+            }
+            higher
+        });
     }
 
     /// Next segment to publish: highest marker + 1, or the start segment.
     pub async fn next_segment(&self) -> Result<u64, ArchiveError> {
         let session = self.archive.store.session();
         let highest = ExowareArchive::<S>::highest_marker(&session).await?;
-        if let Some(highest) = highest {
+        if let Some(highest) = &highest {
             ArchiveMetrics::highest_marker().set(highest.segment as f64);
+            self.record_archived(highest.segment, highest.marker.last_hash);
         }
         Ok(highest.map_or(self.config.start_segment, |h| h.segment.saturating_add(1)))
     }
@@ -744,16 +763,19 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
     ) -> Result<PublishOutcome, ArchiveError> {
         let SegmentWrite { segment, marker, first_parent_hash, puts, state, .. } = written;
         if state == RowsState::AlreadyPublished {
+            self.record_archived(segment, marker.last_hash);
             return Ok(PublishOutcome::AlreadyPublished);
         }
         if self.marker_state(segment, &marker).await? == MarkerState::Equal {
+            self.record_archived(segment, marker.last_hash);
             return Ok(PublishOutcome::AlreadyPublished);
         }
         self.require_predecessor(segment, Some(first_parent_hash)).await?;
         let marker_row = [(ArchiveKey::marker(segment), Bytes::from(marker.encode()))];
-        if self.put_with_recovery(segment, MarkerCheck::Known(&marker), &marker_row).await?.1
-            == MarkerState::Equal
-        {
+        let stored =
+            self.put_with_recovery(segment, MarkerCheck::Known(&marker), &marker_row).await?.1;
+        self.record_archived(segment, marker.last_hash);
+        if stored == MarkerState::Equal {
             return Ok(PublishOutcome::AlreadyPublished);
         }
         ArchiveMetrics::segments_published().increment(1);
@@ -1651,6 +1673,12 @@ mod tests {
                     ),
                     _ => assert_eq!(first, PublishOutcome::AlreadyPublished, "marker lost ack resolves by recheck"),
                 }
+                let built = p.build_segment(0).await.unwrap();
+                assert_eq!(
+                    *p.archived.borrow(),
+                    Some(BlockNumHash::new(config.last_block(0), built.marker.last_hash)),
+                    "{namespace}: marker 0 is recorded as durable right after its commit"
+                );
                 p.publish_segment(1).await.unwrap();
                 assert!(dump(plain.store.as_ref()).await == clean, "{namespace} equals the clean store");
             }
@@ -1925,6 +1953,28 @@ mod tests {
             let (result, ()) = tokio::join!(p.run_until(async { rx.await.unwrap() }), watcher);
             assert_eq!(result, Ok(()), "clean shutdown");
             assert_eq!(p.next_segment().await.unwrap(), 5, "all five finalized segments published");
+            let last = p.build_segment(4).await.unwrap().marker.last_hash;
+            assert_eq!(
+                *p.archived.borrow(),
+                Some(BlockNumHash::new(config.last_block(4), last)),
+                "the highest durable marker is recorded"
+            );
+            // A restarted publisher recovers the value from the stored highest marker.
+            let restarted =
+                publisher(archive.clone(), FixtureNode::new(Arc::clone(&fixture)), config).await;
+            assert_eq!(*restarted.archived.borrow(), None, "nothing is recorded before a read");
+            assert_eq!(restarted.next_segment().await.unwrap(), 5, "the restart reads marker 4");
+            assert_eq!(
+                *restarted.archived.borrow(),
+                Some(BlockNumHash::new(config.last_block(4), last)),
+                "a restart recovers the durable height from the stored markers"
+            );
+            restarted.record_archived(2, B256::ZERO);
+            assert_eq!(
+                restarted.archived.borrow().map(|a| a.number),
+                Some(config.last_block(4)),
+                "the recorded height never moves down"
+            );
         })
         .await;
     }
@@ -2261,6 +2311,7 @@ mod tests {
             verifier: fixture.verifier(),
             config,
             options: fast_options(),
+            archived: watch::Sender::new(None),
         };
         assert_eq!(p.lag_blocks(2, 15), 0, "finalized below the start block 16");
         assert_eq!(p.lag_blocks(2, 16), 1, "start block finalized, nothing published");

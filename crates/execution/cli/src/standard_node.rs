@@ -1321,6 +1321,29 @@ mod tests {
         StandardBaseRethNode::runner(args).expect("the runner builds with the archive flags");
     }
 
+    /// `base-reth-node` refuses an invalid `--archive.exoware.namespace` at parse time with the
+    /// store's rule in the message.
+    #[test]
+    fn test_standard_node_args_refuse_invalid_exoware_namespace() {
+        let err = CommandParser::<StandardNodeArgs>::try_parse_from([
+            "reth",
+            "--archive.exoware.url",
+            "http://127.0.0.1:9000",
+            "--archive.exoware.namespace",
+            "pr6735-run2",
+        ])
+        .expect_err("a namespace without the trailing slash");
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::ValueValidation,
+            "refused as invalid: {err}"
+        );
+        assert!(
+            err.to_string().contains("namespace \"pr6735-run2\" must match ^[a-z0-9-]+/$"),
+            "the error states the rule: {err}"
+        );
+    }
+
     #[test]
     fn test_standard_node_args_parses_shadow_indexer_flags() {
         let args = CommandParser::<StandardNodeArgs>::parse_from([

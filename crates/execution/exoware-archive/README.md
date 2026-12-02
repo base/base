@@ -56,6 +56,12 @@ microseconds each) and compares it with the archived senders, so a full block of
 transactions adds milliseconds of CPU per request. Hash and root checks alone would not catch
 a corrupt sender row.
 
+## Published head
+
+`SegmentPublisher::archived` holds the highest published segment's last block number and
+hash. It is set from the highest marker on open and after every commit, and never moves down.
+The node extension uses it to hold reth's pruner (see `base-exoware-archive-rpc`).
+
 ## Pruning
 
 Grace defaults to 2 segments and must be at least 1. Every request re-reads the marker after

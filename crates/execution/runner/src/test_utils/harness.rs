@@ -218,6 +218,16 @@ impl TestHarness {
     /// final FCU themselves — useful for benchmarks that want to time only the
     /// canonical FCU step.
     pub async fn prepare_unsafe_block(&self, transactions: Vec<Bytes>) -> Result<PreparedBlock> {
+        self.prepare_unsafe_block_with_labels(transactions, None).await
+    }
+
+    /// Like [`Self::prepare_unsafe_block`], with `labels` as the safe and finalized hashes of
+    /// the payload forkchoice update (see [`EngineApi::update_forkchoice_with_labels`]).
+    pub async fn prepare_unsafe_block_with_labels(
+        &self,
+        transactions: Vec<Bytes>,
+        labels: Option<(B256, B256)>,
+    ) -> Result<PreparedBlock> {
         let latest_block = self
             .provider()
             .get_block_by_number(BlockNumberOrTag::Latest)
@@ -261,7 +271,12 @@ impl TestHarness {
 
         let forkchoice_result = self
             .engine
-            .update_forkchoice(parent_hash, parent_hash, Some(payload_attributes))
+            .update_forkchoice_with_labels(
+                parent_hash,
+                parent_hash,
+                labels,
+                Some(payload_attributes),
+            )
             .await?;
 
         let payload_id = forkchoice_result
@@ -310,6 +325,27 @@ impl TestHarness {
             self.prepare_unsafe_block(transactions).await?;
 
         self.engine.update_forkchoice(parent_hash, new_block_hash, None).await?;
+        self.wait_for_header(new_block_hash, new_block_number).await?;
+
+        Ok(())
+    }
+
+    /// Like [`Self::build_block_from_transactions`], with `safe` and `finalized` as the labels of
+    /// both forkchoice updates instead of the parent (`B256::ZERO` leaves a label unset), so a
+    /// test can hold finality while the head advances.
+    pub async fn build_block_with_labels(
+        &self,
+        transactions: Vec<Bytes>,
+        safe: B256,
+        finalized: B256,
+    ) -> Result<()> {
+        let labels = Some((safe, finalized));
+        let PreparedBlock { parent_hash, new_block_hash, new_block_number } =
+            self.prepare_unsafe_block_with_labels(transactions, labels).await?;
+
+        self.engine
+            .update_forkchoice_with_labels(parent_hash, new_block_hash, labels, None)
+            .await?;
         self.wait_for_header(new_block_hash, new_block_number).await?;
 
         Ok(())

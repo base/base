@@ -441,6 +441,29 @@ mod tests {
         );
     }
 
+    /// `base rpc` refuses an invalid `--archive.exoware.namespace` at parse time with the
+    /// store's rule in the message.
+    #[test]
+    fn standard_execution_args_refuse_invalid_exoware_namespace() {
+        let err = CommandParser::<ExecutionNodeArgs>::try_parse_from([
+            "reth",
+            "--archive.exoware.url",
+            "http://127.0.0.1:8080",
+            "--archive.exoware.namespace",
+            "pr6735-run2",
+        ])
+        .expect_err("a namespace without the trailing slash");
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::ValueValidation,
+            "refused as invalid: {err}"
+        );
+        assert!(
+            err.to_string().contains("namespace \"pr6735-run2\" must match ^[a-z0-9-]+/$"),
+            "the error states the rule: {err}"
+        );
+    }
+
     #[test]
     fn runtime_config_can_enable_auth_ipc_without_standard_node_args() {
         let args = CommandParser::<ExecutionNodeConfigArgs>::parse_from([

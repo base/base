@@ -17,7 +17,7 @@ Without `--archive.exoware.url` it is a no-op and the node is unchanged.
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--archive.exoware.url` | unset | Store URL; unset disables the archive |
-| `--archive.exoware.namespace` | `base-archive/` | Key namespace (`[a-z0-9-]+/`) |
+| `--archive.exoware.namespace` | `base-archive/` | Key namespace (`[a-z0-9-]+/`), refused at argument parsing otherwise |
 | `--archive.exoware.export` | off | Run the exporter on this node |
 | `--archive.exoware.provision` | off | Write the config row at exporter start if absent; an existing row must match |
 | `--archive.exoware.segment-blocks` | 8192 | Blocks per segment, 1..=65536 |
@@ -26,15 +26,23 @@ Without `--archive.exoware.url` it is a no-op and the node is unchanged.
 | `--archive.exoware.timeout` | 5s | Store budget per RPC request and per exporter store call |
 | `--archive.exoware.prune-grace-segments` | 2 | Segments kept below the earliest served one before rows are deleted, ≥ 1 |
 | `--archive.exoware.export-batch-blocks` | 256 | Blocks the exporter loads, encodes and writes at a time, 1..=65536; bounds its block memory |
-| `--archive.exoware.min-retention-margin` | 4096 | Blocks of history the node must keep beyond one segment (see below) |
+| `--archive.exoware.min-retention-margin` | 4096 | Blocks of history a reader-only node must keep beyond one segment (see below) |
 
 The node refuses to start when the archive cannot cover its retention. The archive's head `H`
 trails the node's head by the finality lag plus up to one segment, blocks above `H` are not
-archived yet, and keys unchanged since `H` are read from the node's own history at `H`. So each
-of account history, storage history, bodies, receipts and the transaction lookup must be
-unpruned, pruned before a fixed block, or kept for more than `segment-blocks` +
-`min-retention-margin` blocks; `full` pruning is refused. The default margin of 4096 blocks
-covers L1 finality (~13 minutes) at 200 ms blocks; at 2 s blocks about 512 suffices.
+archived yet, and keys unchanged since `H` are read from the node's own history at `H`.
+
+On an exporting node the pruner never passes `H` (see "Prune hold" below), so each of account
+history, storage history, bodies, receipts and the transaction lookup only needs to be
+unpruned, pruned before a fixed block, or kept for at least reth's own minimum distance for
+that segment (`--prune.minimum-distance` when set) and at least one block. `full` pruning and
+a contract-log receipt filter are refused.
+
+A reader-only node has no hold: it relies on an exporter elsewhere keeping the archive close
+to the head. Each segment must be unpruned, pruned before a fixed block, or kept for more than
+`segment-blocks` + `min-retention-margin` blocks; `full` pruning is refused. The default margin
+of 4096 blocks covers L1 finality (~13 minutes) at 200 ms blocks; at 2 s blocks about 512
+suffices. A finality stall longer than the margin can still leave a gap on a reader-only node.
 
 The store API key is read by the Exoware SDK from `EXOWARE_API_KEY` only. There is no flag
 and it is never logged. There is no audit-interval flag; audits are on demand
@@ -54,10 +62,31 @@ exporter holds at most one batch of blocks plus the segment's index rows and pos
 `base-exoware-archive`, "Exporter memory"). The marker digest is computed per family as the
 rows stream ("Marker digest").
 
-The exporter does not gate reth's pruning. If it lags the node's retention it cannot publish
-the pruned blocks: it logs an error, keeps retrying, and `lag_blocks` (finalized block minus
-the last published block) grows. Alert on `lag_blocks`; another node with the blocks must
-publish the gap.
+### Prune hold
+
+An exporting node installs an execution extension, `exoware-archive`, whose finished height
+caps reth's pruner. It reports the last block the exporter has published and checked against
+the node (canonical hash and openable state), so reth never prunes a block before it is in the
+archive. Until something is published it reports genesis, which prunes nothing. During a
+finality stall the head keeps moving and the node keeps every block above `H`, so disk grows
+by the stall's blocks. `prune_held_blocks` is the node's head minus the released block; the
+extension logs one error when it passes `segment-blocks` + `min-retention-margin`. Alert on it
+and on `lag_blocks` (finalized block minus the last published block).
+
+If the exporter stops (config mismatch, quarantine, store down) the hold stays at the last
+published block and pruning stops there until the exporter runs again.
+
+On a pinned reth, a restart after a safe-only forkchoice update loads the safe block as
+finalized. The exporter does not trust that value: it waits for a forkchoice update to set a
+finalized block, or for a database whose `LastFinalizedBlock` row was written exactly.
+
+### Export gap
+
+Before its first round the exporter checks that the node still holds its next block for
+bodies, receipts and account and storage changesets. If one is pruned it stops with an
+`archive gap` error naming the block, the family and the node's earliest block of it. The
+remedy is `base archive-backfill` from a datadir that still holds those blocks, or, for a new
+archive only, `--archive.exoware.start-block` at or above that block.
 
 ## Backfill
 
@@ -242,5 +271,16 @@ cargo test -p base-execution-cli --lib standard_node
   once at three finalized segments and again near the tip with `--concurrency 3
   --verify-existing`; a pruned reader with no exporter that built the same chain answers
   every compared request exactly as the unpruned source.
+- `finality_stall_holds_the_pruner`: finality is held while the head runs past the prune
+  distance plus three segments; no prune checkpoint advances and no marker is published.
+  Once finality resumes the markers are contiguous to the new boundary and the stalled
+  segment, pruned afterwards, is served from the archive exactly as it was served locally.
+- `empty_archive_with_store_down_holds_pruning`: an exporter that cannot reach the store holds
+  pruning entirely.
+- `unset_labels_match_a_node_without_the_archive`: with no safe or finalized block set, reads
+  at `safe` and `finalized` answer as the node without the archive on both endpoints and make
+  zero store requests.
 - Unit tests cover the error boundary, hash fallback, routing per checkpoint, the retention
-  cache, argument parsing, the exact finality read and source eligibility.
+  cache, argument parsing, the exact finality read and source eligibility, the trusted
+  finalized row after a restart, the export gap preflight, and the prune hold draining the
+  extension manager.

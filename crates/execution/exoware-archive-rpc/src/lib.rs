@@ -38,5 +38,8 @@ pub use state::{ArchiveStateProvider, ExecutionFailure};
 mod history;
 pub use history::ExowareHistory;
 
+mod exex;
+pub use exex::ArchiveExEx;
+
 mod extension;
 pub use extension::{ExowareArchiveExtension, RETENTION_TTL};

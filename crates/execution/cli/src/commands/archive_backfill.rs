@@ -143,4 +143,29 @@ mod tests {
             "the error names the url flag: {err}"
         );
     }
+
+    /// `archive-backfill` refuses a namespace the store would refuse at parse time, with the
+    /// store's rule in the message.
+    #[test]
+    fn invalid_namespace_is_refused() {
+        let err = ArchiveBackfillCommand::try_parse_from([
+            "archive-backfill",
+            "--chain",
+            "base",
+            "--archive.exoware.url",
+            "http://store",
+            "--archive.exoware.namespace",
+            "pr6735-run2",
+        ])
+        .expect_err("a namespace without the trailing slash");
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::ValueValidation,
+            "refused as invalid: {err}"
+        );
+        assert!(
+            err.to_string().contains("namespace \"pr6735-run2\" must match ^[a-z0-9-]+/$"),
+            "the error states the rule: {err}"
+        );
+    }
 }

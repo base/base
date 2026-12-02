@@ -37,6 +37,7 @@ reth-trie-common.workspace = true
 reth-db-api.workspace = true
 reth-provider.workspace = true
 reth-tasks.workspace = true
+reth-exex.workspace = true
 
 # ethereum
 revm.workspace = true
@@ -76,6 +77,12 @@ reth-provider = { workspace = true, features = ["test-utils"] }
 reth-db.workspace = true
 reth-db-common.workspace = true
 reth-stages-types.workspace = true
+reth-chain-state.workspace = true
+reth-evm-ethereum.workspace = true
+reth-ethereum-primitives.workspace = true
+reth-execution-types.workspace = true
+reth-node-api.workspace = true
+reth-primitives-traits = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true
 alloy-genesis.workspace = true
 alloy-rpc-client.workspace = true

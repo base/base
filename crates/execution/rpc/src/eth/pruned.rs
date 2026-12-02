@@ -12,7 +12,7 @@
 use std::{fmt, sync::Arc, time::Instant};
 
 use alloy_consensus::BlockHeader;
-use alloy_eips::BlockId;
+use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_primitives::{Address, B256};
 use futures::future::BoxFuture;
 use jsonrpsee_types::ErrorObject;
@@ -200,7 +200,8 @@ where
     }
 
     /// Canonical number and hash of `at` from the node's headers (never pruned); `None` for
-    /// pending, an unknown block or a non-canonical hash.
+    /// pending, an unset safe or finalized tag, an unknown block or a non-canonical hash. An
+    /// unset tag is "no such block", as in reth, so the caller keeps the node's own answer.
     pub fn canonical_block(
         &self,
         at: BlockId,
@@ -208,6 +209,8 @@ where
         let provider = self.provider();
         let number = match at {
             BlockId::Number(tag) if tag.is_pending() => return Ok(None),
+            BlockId::Number(BlockNumberOrTag::Safe) => provider.safe_block_number(),
+            BlockId::Number(BlockNumberOrTag::Finalized) => provider.finalized_block_number(),
             BlockId::Number(tag) => provider.convert_block_number(tag),
             BlockId::Hash(hash) => provider.block_number(hash.block_hash),
         }
@@ -586,6 +589,32 @@ mod tests {
             Err(PrunedHistoryAlreadySet),
             "the hook is set once"
         );
+    }
+
+    /// F3b: an unset safe or finalized tag is no such block, as in reth: no canonical block,
+    /// and a block read keeps the node's `None` without asking the archive. A set number
+    /// still resolves to its canonical block.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unset_labels_keep_the_local_answer() {
+        let hook = Arc::new(FakeHistory::default());
+        let (api, _, block) = api(Some(Arc::clone(&hook)));
+        for tag in [BlockNumberOrTag::Safe, BlockNumberOrTag::Finalized] {
+            assert_eq!(
+                api.canonical_block(BlockId::Number(tag)).expect("no error"),
+                None,
+                "an unset {tag} has no canonical block"
+            );
+            assert!(
+                api.recovered_block(BlockId::Number(tag)).await.expect("local").is_none(),
+                "an unset {tag} reads as the node's None"
+            );
+        }
+        assert_eq!(
+            api.canonical_block(BlockId::number(1)).expect("no error"),
+            Some((1, block.hash())),
+            "a number resolves to its canonical block"
+        );
+        assert_eq!(*hook.calls.lock().expect("calls"), Vec::<String>::new(), "no archive calls");
     }
 
     /// Only typed history refusals hand an execution to the archive.

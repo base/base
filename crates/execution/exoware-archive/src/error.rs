@@ -138,6 +138,20 @@ pub enum ArchiveError {
         /// Earliest locally available block of that table.
         earliest: u64,
     },
+    /// The exporter's next block is in neither the node nor the archive: the node's `family`
+    /// starts at `earliest`, above `block`. Export cannot continue without that history.
+    #[error(
+        "archive gap: the exporter's next block is {block}, but the node's local {family} start at block {earliest}, so blocks {block}..={} are in neither the node nor the archive; backfill them with `base archive-backfill` from a datadir that holds them, or start from a datadir that still has them (for a new archive only, --archive.exoware.start-block may instead be set to at least {earliest}, rounded up to a segment)",
+        earliest.saturating_sub(1)
+    )]
+    ExportGap {
+        /// First block the exporter needs.
+        block: u64,
+        /// Missing local family.
+        family: &'static str,
+        /// Earliest block of that family the node holds.
+        earliest: u64,
+    },
     /// The node failed to read local data.
     #[error("local read failed: {reason}")]
     Local {

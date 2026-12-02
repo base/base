@@ -172,9 +172,10 @@ async fn retention_shorter_than_a_segment_refuses_to_start() {
         .expect_err("the node refuses to start");
     assert_eq!(
         format!("{err:#}"),
-        "invalid archive config: AccountHistory is kept for 4 blocks; the archive needs more \
-         than 40 blocks (--archive.exoware.segment-blocks 8 + \
-         --archive.exoware.min-retention-margin 32)",
+        "invalid archive config: AccountHistory is kept for 4 blocks; a reader-only node needs \
+         more than 40 blocks (--archive.exoware.segment-blocks 8 + \
+         --archive.exoware.min-retention-margin 32), assuming an exporter keeps the archive \
+         within that many blocks of the head",
         "the refusal names the segment and the required retention"
     );
 }
@@ -1129,10 +1130,6 @@ async fn pruned_node_parity(scenario: Scenario) {
     assert_eq!(retained_logs.len(), 1, "{name}: the retained block has one contract log");
 
     // The node no longer has the compared blocks' data for the scenario's segment.
-    let checkpoint = provider
-        .get_prune_checkpoint(scenario.pruned)
-        .expect("checkpoint read")
-        .and_then(|c| c.block_number);
     // Blocks after the active ones hold no transactions, so the lookup checkpoint stops at
     // the last active block.
     let through = if scenario.pruned == PruneSegment::TransactionLookup {
@@ -1140,10 +1137,26 @@ async fn pruned_node_parity(scenario: Scenario) {
     } else {
         ACTIVE_BLOCKS + 2
     };
+    // The exporting node prunes only up to the archive's head minus the distance, and the
+    // archive trails the head by finality and the export round, so build blocks until the
+    // pruner catches up.
+    let mut checkpoint = None;
+    for _ in 0..=(4 * BLOCKS_PER_SEGMENT) {
+        checkpoint = provider
+            .get_prune_checkpoint(scenario.pruned)
+            .expect("checkpoint read")
+            .and_then(|c| c.block_number);
+        if checkpoint.is_some_and(|c| c >= through) {
+            break;
+        }
+        harness.advance_chain(1).await.expect("advance");
+    }
     assert!(
         checkpoint.is_some_and(|c| c >= through),
-        "{name}: {:?} is pruned through every compared block, checkpoint {checkpoint:?}",
-        scenario.pruned
+        "{name}: {:?} is pruned through every compared block within {} blocks, checkpoint \
+         {checkpoint:?}",
+        scenario.pruned,
+        4 * BLOCKS_PER_SEGMENT
     );
     if scenario.full {
         // reth opens pruned state and refuses it on its first read, which is the refusal the
@@ -1479,8 +1492,7 @@ async fn unpruned_node_with_store_down_answers_locally() {
             harness.blockchain_provider(),
             BlockVerifier::new(Arc::clone(&chain_spec)),
             archive_args(&url, true),
-            chain_spec.chain().id(),
-            chain_spec.genesis_hash(),
+            tokio::sync::watch::Sender::new(None),
             std::future::ready(()),
         )
         .await;
@@ -1500,8 +1512,7 @@ async fn unpruned_node_with_store_down_answers_locally() {
             harness.blockchain_provider(),
             BlockVerifier::new(Arc::clone(&chain_spec)),
             waiting,
-            chain_spec.chain().id(),
-            chain_spec.genesis_hash(),
+            tokio::sync::watch::Sender::new(None),
             async move {
                 let _ = stopped.await;
             },
@@ -1890,19 +1901,31 @@ async fn backfill_from_datadir_serves_a_pruned_reader() {
             advance(BLOCKS_PER_SEGMENT).await;
         }
         let reader_provider = reader.blockchain_provider();
+        // The reader's pruner runs as blocks persist, so build blocks until it has caught up.
+        let reader_checkpoint = |segment| {
+            reader_provider
+                .get_prune_checkpoint(segment)
+                .expect("checkpoint read")
+                .and_then(|c| c.block_number)
+        };
         for segment in [
             PruneSegment::Bodies,
             PruneSegment::Receipts,
             PruneSegment::AccountHistory,
             PruneSegment::StorageHistory,
         ] {
-            let checkpoint = reader_provider
-                .get_prune_checkpoint(segment)
-                .expect("checkpoint read")
-                .and_then(|c| c.block_number);
+            let mut extra = 0;
+            while reader_checkpoint(segment).is_none_or(|c| c < RESUMED_BLOCK)
+                && extra < BLOCKS_PER_SEGMENT
+            {
+                advance(1).await;
+                extra += 1;
+            }
+            let checkpoint = reader_checkpoint(segment);
             assert!(
                 checkpoint.is_some_and(|c| c >= RESUMED_BLOCK),
-                "the reader pruned {segment} through every compared block, got {checkpoint:?}"
+                "the reader pruned {segment} through every compared block within \
+                 {BLOCKS_PER_SEGMENT} extra blocks, got {checkpoint:?}"
             );
         }
         let reader_client = reader.rpc_client().expect("reader rpc client");
@@ -1941,4 +1964,308 @@ async fn backfill_from_datadir_serves_a_pruned_reader() {
     })
     .await
     .expect("test timed out");
+}
+
+/// The five prune segments the archive is built from, with the node's checkpoint block of each.
+fn prune_checkpoints(harness: &TestHarness) -> Vec<(PruneSegment, Option<u64>)> {
+    let provider = harness.blockchain_provider();
+    [
+        PruneSegment::AccountHistory,
+        PruneSegment::StorageHistory,
+        PruneSegment::Bodies,
+        PruneSegment::Receipts,
+        PruneSegment::TransactionLookup,
+    ]
+    .into_iter()
+    .map(|segment| {
+        let checkpoint = provider.get_prune_checkpoint(segment).expect("checkpoint read");
+        (segment, checkpoint.and_then(|c| c.block_number))
+    })
+    .collect()
+}
+
+/// No prune segment has advanced.
+fn unpruned() -> Vec<(PruneSegment, Option<u64>)> {
+    [
+        PruneSegment::AccountHistory,
+        PruneSegment::StorageHistory,
+        PruneSegment::Bodies,
+        PruneSegment::Receipts,
+        PruneSegment::TransactionLookup,
+    ]
+    .into_iter()
+    .map(|segment| (segment, None))
+    .collect()
+}
+
+/// [`short_retention`] with the transaction lookup pruned at the same distance too.
+fn short_retention_with_lookup() -> LocalNodeRetention {
+    let mut retention = short_retention();
+    retention.pruning.transaction_lookup_distance = Some(RETENTION);
+    retention
+}
+
+/// Builds `count` blocks from `first` on with a transfer and a contract call each (the first
+/// also deploys the contract), holding the safe and finalized labels at `held`. Returns the
+/// contract.
+async fn build_held_active_blocks(
+    harness: &TestHarness,
+    first: u64,
+    count: u64,
+    held: B256,
+) -> Address {
+    let (deploy, contract, _) =
+        Account::Deployer.create_deployment_tx(init_code(), 0).expect("deployment tx");
+    for (index, number) in (first..first + count).enumerate() {
+        let index = index as u64;
+        let mut txs = vec![l1_info_deposit(number), base_time_deposit(number)];
+        if index == 0 {
+            txs.push(deploy.clone());
+        }
+        let (transfer, _) = Account::Alice
+            .sign_txn_request(
+                BaseTransactionRequest::default()
+                    .to(Account::Bob.address())
+                    .value(U256::from(1_000 * number))
+                    .nonce(index * 2),
+            )
+            .expect("transfer tx");
+        let (set, _) = contract_call(contract, 100 + number, index * 2 + 1);
+        txs.extend([transfer, set]);
+        harness.build_block_with_labels(txs, held, held).await.expect("held active block");
+    }
+    contract
+}
+
+/// F1: a finality stall while the head keeps advancing does not let the node prune what the
+/// archive has not published. Markers 0 and 1 are published, then finality is held at block 16
+/// in both forkchoice updates while blocks 17..=22 (segment 2) carry transfers, contract calls,
+/// receipts and storage changes and the head runs to block 104, past the prune distance plus
+/// three segments (an ungated pruner would prune through block 40). During the stall the
+/// markers are exactly 0 and 1 and no prune segment advances. Once finality resumes, the
+/// exporter publishes segment 2 from local data and every segment after it, contiguously, to
+/// the new finalized boundary; the node then prunes segment 2 and serves it from the archive
+/// exactly as it served it locally during the stall.
+#[tokio::test(flavor = "multi_thread")]
+async fn finality_stall_holds_the_pruner() {
+    tokio::time::timeout(E2E_TIMEOUT, async {
+        let (simulator, url) = exoware_simulator::open_temp().await.expect("simulator starts");
+        let store = ExowareStore::connect(&url, NAMESPACE, Duration::from_secs(5)).expect("store");
+        let chain_spec = Arc::new(BaseChainSpec::from_genesis(build_test_genesis()));
+        let harness =
+            archive_node(chain_spec, short_retention_with_lookup(), archive_args(&url, true), None)
+                .await;
+        let client = harness.rpc_client().expect("rpc client");
+        harness.advance_chain(2 * BLOCKS_PER_SEGMENT).await.expect("advance");
+        wait_for_segment(&store, 1).await;
+        let held = alloy_primitives::Sealable::hash_slow(&harness.latest_block().header().clone());
+        assert_eq!(harness.latest_block().number, 16, "finality is held at block 16");
+
+        let contract = build_held_active_blocks(&harness, 17, 6, held).await;
+        while harness.latest_block().number < 16 + RETENTION + 3 * BLOCKS_PER_SEGMENT {
+            let number = harness.latest_block().number + 1;
+            harness
+                .build_block_with_labels(vec![l1_info_deposit(number)], held, held)
+                .await
+                .expect("held block");
+        }
+        let stalled_head = harness.latest_block().number;
+        assert_eq!(stalled_head, 104, "the head ran past distance plus three segments");
+        let requests = [
+            ("eth_getBlockByNumber", json!(["0x12", true])),
+            ("eth_getBlockReceipts", json!(["0x12"])),
+            ("eth_getBalance", json!([Account::Alice.address(), "0x12"])),
+            ("eth_getStorageAt", json!([contract, "0x0", "0x12"])),
+            ("eth_getLogs", json!([{ "fromBlock": "0x11", "toBlock": "0x16", "address": contract }])),
+        ];
+        let mut expected = Vec::new();
+        for (method, params) in &requests {
+            let value = call(&client, method, params.clone()).await;
+            assert!(
+                value.get("code").is_none() && !value.is_null(),
+                "{method} {params} succeeds locally during the stall, got {value}"
+            );
+            expected.push(value);
+        }
+        // Give the persistence pruner every chance to run at the stalled head.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            prune_checkpoints(&harness),
+            unpruned(),
+            "the archive head is block 15, below the prune distance: nothing is pruned"
+        );
+        assert_eq!(stored_markers(&store).await, vec![0, 1], "no segment is published while finality is held");
+
+        harness.advance_chain(BLOCKS_PER_SEGMENT).await.expect("finality resumes");
+        let finalized = harness.latest_block().number - 1;
+        let boundary = (finalized + 1) / BLOCKS_PER_SEGMENT - 1;
+        assert_eq!(boundary, 13, "finalized block 111 closes segment 13");
+        wait_for_segment(&store, boundary).await;
+        assert_eq!(
+            stored_markers(&store).await,
+            (0..=boundary).collect::<Vec<_>>(),
+            "markers are contiguous to the new finalized boundary: segment 2 was exported from local data"
+        );
+
+        let provider = harness.blockchain_provider();
+        // Blocks carry an L1 info deposit, as on Base: reth prunes bodies only up to the block
+        // of the last transaction the lookup pruned, so empty blocks would stall it at 22.
+        let mut extra = 0;
+        while provider
+            .get_prune_checkpoint(PruneSegment::Bodies)
+            .expect("checkpoint read")
+            .and_then(|c| c.block_number)
+            .is_none_or(|pruned| pruned < 22)
+        {
+            assert!(
+                extra < 4 * BLOCKS_PER_SEGMENT,
+                "the released pruner prunes segment 2, checkpoints {:?}",
+                prune_checkpoints(&harness)
+            );
+            let number = harness.latest_block().number + 1;
+            harness
+                .build_block_from_transactions(vec![l1_info_deposit(number)])
+                .await
+                .expect("advance with a deposit");
+            extra += 1;
+        }
+        assert!(
+            matches!(provider.block_by_number(18), Err(ProviderError::BlockExpired { requested: 18, .. })),
+            "block 18 is pruned locally after recovery"
+        );
+        for ((method, params), value) in requests.iter().zip(&expected) {
+            assert_eq!(
+                &call(&client, method, params.clone()).await,
+                value,
+                "{method} {params} is served from the archive exactly as it was served locally"
+            );
+        }
+        simulator.abort();
+    })
+    .await
+    .expect("e2e run timed out");
+}
+
+/// F1: with an empty archive whose store is unreachable, the exporter cannot publish, so the
+/// node holds pruning entirely while the head keeps advancing.
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_archive_with_store_down_holds_pruning() {
+    tokio::time::timeout(E2E_TIMEOUT, async {
+        let chain_spec = Arc::new(BaseChainSpec::from_genesis(build_test_genesis()));
+        let harness = archive_node(
+            chain_spec,
+            short_retention_with_lookup(),
+            archive_args("http://127.0.0.1:1", true),
+            None,
+        )
+        .await;
+        let tip = RETENTION + 3 * BLOCKS_PER_SEGMENT;
+        harness.advance_chain(tip).await.expect("the head advances with the store down");
+        assert_eq!(harness.latest_block().number, tip, "every block was built");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(prune_checkpoints(&harness), unpruned(), "no prune checkpoint advances");
+    })
+    .await
+    .expect("e2e run timed out");
+}
+
+/// Normalizes one JSON-RPC answer over the authenticated endpoint: the result, or the error's
+/// code, message and data.
+async fn auth_call(harness: &TestHarness, method: &'static str, params: Value) -> Value {
+    let mut array = jsonrpsee::core::params::ArrayParams::new();
+    for param in params.as_array().expect("array params") {
+        array.insert(param).expect("param");
+    }
+    match harness.engine().request::<Value>(method, array).await {
+        Ok(value) => value,
+        Err(jsonrpsee::core::ClientError::Call(err)) => {
+            json!({ "code": err.code(), "message": err.message(), "data": err.data().map(|d| d.get()) })
+        }
+        Err(err) => json!({ "transport": err.to_string(), "method": method }),
+    }
+}
+
+/// F3b: on a node whose execution client never set a safe or finalized block, every read at
+/// `safe` and `finalized` answers exactly as the same Base node without the archive, on the
+/// public and the authenticated endpoint (block reads `null`, state, logs and calls reth's
+/// block-not-found error), and makes zero store requests.
+#[tokio::test(flavor = "multi_thread")]
+async fn unset_labels_match_a_node_without_the_archive() {
+    tokio::time::timeout(E2E_TIMEOUT, async {
+        let chain_spec = Arc::new(BaseChainSpec::from_genesis(build_test_genesis()));
+        let (url, connections) = counting_store().await;
+        let archive = archive_node(
+            Arc::clone(&chain_spec),
+            LocalNodeRetention::default(),
+            archive_args(&url, false),
+            None,
+        )
+        .await;
+        let plain = archive_builder(chain_spec, LocalNodeRetention::default(), None)
+            .with_ext::<TxBaseRpcExtension>(())
+            .build()
+            .await
+            .expect("plain node starts");
+        for harness in [&archive, &plain] {
+            for number in 1..=3 {
+                let (transfer, _) = Account::Alice
+                    .sign_txn_request(
+                        BaseTransactionRequest::default()
+                            .to(Account::Bob.address())
+                            .value(U256::from(number))
+                            .nonce(number - 1),
+                    )
+                    .expect("transfer");
+                let txs = vec![l1_info_deposit(number), base_time_deposit(number), transfer];
+                harness.build_block_with_labels(txs, B256::ZERO, B256::ZERO).await.expect("block");
+            }
+        }
+        assert_eq!(
+            archive.latest_block().hash_slow(),
+            plain.latest_block().hash_slow(),
+            "both nodes built the same chain"
+        );
+        let (archive_client, plain_client) =
+            (archive.rpc_client().expect("client"), plain.rpc_client().expect("client"));
+        for tag in ["safe", "finalized"] {
+            let requests = [
+                ("eth_getBlockByNumber", json!([tag, false])),
+                ("eth_getBlockReceipts", json!([tag])),
+                ("eth_getBlockTransactionCountByNumber", json!([tag])),
+                ("eth_getTransactionByBlockNumberAndIndex", json!([tag, "0x0"])),
+                ("eth_getBalance", json!([Account::Alice.address(), tag])),
+                ("eth_getLogs", json!([{ "fromBlock": tag }])),
+                ("eth_call", json!([{ "to": Account::Bob.address(), "data": "0x" }, tag])),
+            ];
+            for (index, (method, params)) in requests.iter().enumerate() {
+                let local = call(&plain_client, method, params.clone()).await;
+                if index < 4 {
+                    assert_eq!(local, Value::Null, "{method} {tag} is null on reth");
+                } else {
+                    assert_eq!(
+                        local["code"],
+                        json!(-32001),
+                        "{method} {tag} is block-not-found on reth: {local}"
+                    );
+                }
+                assert_eq!(
+                    call(&archive_client, method, params.clone()).await,
+                    local,
+                    "public {method} {tag} matches the node without the archive"
+                );
+                assert_eq!(
+                    auth_call(&archive, method, params.clone()).await,
+                    auth_call(&plain, method, params.clone()).await,
+                    "authenticated {method} {tag} matches the node without the archive"
+                );
+            }
+        }
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "unset labels make zero store requests"
+        );
+    })
+    .await
+    .expect("e2e run timed out");
 }

@@ -5,7 +5,8 @@ use std::time::Duration;
 use alloy_primitives::B256;
 use base_exoware_archive::{
     ArchiveConfig, ArchiveError, DEFAULT_EXPORT_BATCH_BLOCKS, DEFAULT_NAMESPACE,
-    DEFAULT_PRUNE_GRACE_SEGMENTS, DEFAULT_STORE_TIMEOUT, MAX_BLOCKS_PER_SEGMENT, PublisherOptions,
+    DEFAULT_PRUNE_GRACE_SEGMENTS, DEFAULT_STORE_TIMEOUT, ExowareStore, MAX_BLOCKS_PER_SEGMENT,
+    PublisherOptions,
 };
 use reth_prune_types::{PruneMode, PruneModes, PruneSegment};
 
@@ -34,6 +35,7 @@ pub struct ExowareArchiveArgs {
         long = "archive.exoware.namespace",
         id = "archive_exoware_namespace",
         default_value = DEFAULT_NAMESPACE,
+        value_parser = Self::parse_namespace,
         requires = "archive_exoware_url"
     )]
     pub archive_exoware_namespace: String,
@@ -146,6 +148,13 @@ impl Default for ExowareArchiveArgs {
 }
 
 impl ExowareArchiveArgs {
+    /// Parses `--archive.exoware.namespace` with the store's own rule, so an invalid namespace
+    /// is refused at parse time rather than when the node opens the store.
+    pub fn parse_namespace(namespace: &str) -> Result<String, ArchiveError> {
+        ExowareStore::validate_namespace(namespace)?;
+        Ok(namespace.to_string())
+    }
+
     /// Whether the archive is configured.
     pub const fn enabled(&self) -> bool {
         self.archive_exoware_url.is_some()
@@ -177,15 +186,24 @@ impl ExowareArchiveArgs {
     }
 
     /// Refuses a node whose retention the archive cannot cover. The reader serves blocks up to
-    /// the archive's head and reads keys unchanged since then from the node's own history at
-    /// that head, which trails the node's head by the finality lag plus up to one segment. So
-    /// each of account history, storage history, bodies, receipts and the transaction lookup
-    /// must be unpruned, pruned before a fixed block, or kept for more than segment blocks plus
-    /// `--archive.exoware.min-retention-margin` blocks. Full pruning is refused.
-    pub fn validate_retention(&self, modes: &PruneModes) -> Result<(), ArchiveError> {
-        let required = self
-            .archive_exoware_segment_blocks
-            .saturating_add(self.archive_exoware_min_retention_margin);
+    /// the archive's head `H` and reads keys unchanged since then from the node's own history at
+    /// `H`, so the node must keep account history, storage history, bodies, receipts and the
+    /// transaction lookup from `H` on. Full pruning is refused for each of them.
+    ///
+    /// An exporting node holds its pruner at `H` (it reports `H` as its finished `ExEx`
+    /// height), so it only needs a prune distance that keeps `H` itself: above 0 and at least
+    /// reth's effective minimum for the segment, `minimum_distance` (`--prune.minimum-distance`)
+    /// when set, else the segment's built-in minimum. A contract-log receipts filter is refused
+    /// there, since the exporter needs every receipt.
+    ///
+    /// A reader-only node has no such hold: it assumes an exporter keeps `H` within the finality
+    /// lag plus one segment of the head, so each segment must be unpruned, pruned before a fixed
+    /// block, or kept for more than segment blocks plus `--archive.exoware.min-retention-margin`.
+    pub fn validate_retention(
+        &self,
+        modes: &PruneModes,
+        minimum_distance: Option<u64>,
+    ) -> Result<(), ArchiveError> {
         let segments = [
             (PruneSegment::AccountHistory, modes.account_history),
             (PruneSegment::StorageHistory, modes.storage_history),
@@ -193,6 +211,36 @@ impl ExowareArchiveArgs {
             (PruneSegment::Receipts, modes.receipts),
             (PruneSegment::TransactionLookup, modes.transaction_lookup),
         ];
+        if self.archive_exoware_export {
+            if !modes.receipts_log_filter.is_empty() {
+                return Err(ArchiveError::InvalidConfig {
+                    reason: "receipts are pruned by a contract-log filter \
+                             (--prune.receiptslogfilter); an exporting node needs every receipt"
+                        .to_string(),
+                });
+            }
+            for (segment, mode) in segments {
+                let minimum = minimum_distance.unwrap_or_else(|| segment.min_blocks()).max(1);
+                let kept = match mode {
+                    Some(PruneMode::Full) => "fully pruned".to_string(),
+                    Some(PruneMode::Distance(distance)) if distance < minimum => {
+                        format!("kept for {distance} blocks")
+                    }
+                    None | Some(PruneMode::Before(_) | PruneMode::Distance(_)) => continue,
+                };
+                return Err(ArchiveError::InvalidConfig {
+                    reason: format!(
+                        "{segment} is {kept}; an exporting node holds pruning at the highest \
+                         archived block and needs a prune distance of at least {minimum} blocks \
+                         (above 0 and reth's effective minimum for {segment}) to keep that block"
+                    ),
+                });
+            }
+            return Ok(());
+        }
+        let required = self
+            .archive_exoware_segment_blocks
+            .saturating_add(self.archive_exoware_min_retention_margin);
         for (segment, mode) in segments {
             let kept = match mode {
                 Some(PruneMode::Full) => "fully pruned".to_string(),
@@ -203,8 +251,9 @@ impl ExowareArchiveArgs {
             };
             return Err(ArchiveError::InvalidConfig {
                 reason: format!(
-                    "{segment} is {kept}; the archive needs more than {required} blocks \
-                     (--archive.exoware.segment-blocks {} + --archive.exoware.min-retention-margin {})",
+                    "{segment} is {kept}; a reader-only node needs more than {required} blocks \
+                     (--archive.exoware.segment-blocks {} + --archive.exoware.min-retention-margin {}), \
+                     assuming an exporter keeps the archive within that many blocks of the head",
                     self.archive_exoware_segment_blocks, self.archive_exoware_min_retention_margin
                 ),
             });
@@ -312,7 +361,10 @@ mod tests {
             archive_exoware_min_retention_margin: 32,
             ..ExowareArchiveArgs::default()
         };
-        assert!(args.validate_retention(&PruneModes::default()).is_ok(), "unpruned is accepted");
+        assert!(
+            args.validate_retention(&PruneModes::default(), None).is_ok(),
+            "unpruned is accepted"
+        );
         let kept = |mode| PruneModes {
             account_history: Some(mode),
             storage_history: Some(mode),
@@ -321,15 +373,19 @@ mod tests {
             transaction_lookup: Some(mode),
             ..PruneModes::default()
         };
-        assert!(args.validate_retention(&kept(PruneMode::Distance(41))).is_ok(), "41 > 8 + 32");
         assert!(
-            args.validate_retention(&kept(PruneMode::Before(5))).is_ok(),
+            args.validate_retention(&kept(PruneMode::Distance(41)), None).is_ok(),
+            "41 > 8 + 32"
+        );
+        assert!(
+            args.validate_retention(&kept(PruneMode::Before(5)), None).is_ok(),
             "pruning before a fixed block is accepted"
         );
         let reason = |segment: &str, kept: &str| {
             format!(
-                "invalid archive config: {segment} is {kept}; the archive needs more than 40 blocks \
-                 (--archive.exoware.segment-blocks 8 + --archive.exoware.min-retention-margin 32)"
+                "invalid archive config: {segment} is {kept}; a reader-only node needs more than 40 \
+                 blocks (--archive.exoware.segment-blocks 8 + --archive.exoware.min-retention-margin \
+                 32), assuming an exporter keeps the archive within that many blocks of the head"
             )
         };
         /// Sets one prune segment's mode.
@@ -349,10 +405,139 @@ mod tests {
             ] {
                 let mut modes = PruneModes::default();
                 apply(&mut modes, mode);
-                let err = args.validate_retention(&modes).expect_err("short retention");
+                let err = args.validate_retention(&modes, None).expect_err("short retention");
                 assert_eq!(err.to_string(), reason(segment, kept), "{segment} {mode:?} is refused");
             }
         }
+    }
+
+    /// An exporting node holds pruning at the archive's head, so the segment-plus-margin rule
+    /// does not apply: any distance of at least reth's effective minimum (and above 0) is
+    /// accepted. Full pruning of each of the five segments, a distance below that minimum, a
+    /// zero distance under a zero override and a contract-log receipts filter are refused with
+    /// the rule named.
+    #[test]
+    fn exporting_node_needs_only_reth_minimum_distance() {
+        let args = ExowareArchiveArgs {
+            archive_exoware_url: Some("http://x".into()),
+            archive_exoware_export: true,
+            archive_exoware_segment_blocks: 8,
+            archive_exoware_min_retention_margin: 32,
+            ..ExowareArchiveArgs::default()
+        };
+        let kept = |mode| PruneModes {
+            account_history: Some(mode),
+            storage_history: Some(mode),
+            bodies_history: Some(mode),
+            receipts: Some(mode),
+            transaction_lookup: Some(mode),
+            ..PruneModes::default()
+        };
+        assert!(args.validate_retention(&PruneModes::default(), None).is_ok(), "unpruned");
+        assert!(
+            args.validate_retention(&kept(PruneMode::Distance(10)), Some(10)).is_ok(),
+            "10 blocks under a 10-block override is accepted though 10 <= 8 + 32"
+        );
+        assert!(
+            args.validate_retention(&kept(PruneMode::Before(5)), None).is_ok(),
+            "pruning before a fixed block is accepted"
+        );
+        let reason = |segment: &str, kept: &str, minimum: u64| {
+            format!(
+                "invalid archive config: {segment} is {kept}; an exporting node holds pruning at \
+                 the highest archived block and needs a prune distance of at least {minimum} \
+                 blocks (above 0 and reth's effective minimum for {segment}) to keep that block"
+            )
+        };
+        /// Sets one prune segment's mode.
+        type SetMode = fn(&mut PruneModes, PruneMode);
+        let set: [(&str, SetMode, u64); 5] = [
+            ("AccountHistory", |m, v| m.account_history = Some(v), 10_064),
+            ("StorageHistory", |m, v| m.storage_history = Some(v), 10_064),
+            ("Bodies", |m, v| m.bodies_history = Some(v), 64),
+            ("Receipts", |m, v| m.receipts = Some(v), 64),
+            ("TransactionLookup", |m, v| m.transaction_lookup = Some(v), 1),
+        ];
+        for (segment, apply, minimum) in set {
+            let mut modes = PruneModes::default();
+            apply(&mut modes, PruneMode::Full);
+            let err = args.validate_retention(&modes, None).expect_err("full pruning");
+            assert_eq!(
+                err.to_string(),
+                reason(segment, "fully pruned", minimum),
+                "{segment} Full is refused"
+            );
+            let mut modes = PruneModes::default();
+            apply(&mut modes, PruneMode::Distance(minimum - 1));
+            let err = args.validate_retention(&modes, None).expect_err("below the minimum");
+            assert_eq!(
+                err.to_string(),
+                reason(segment, &format!("kept for {} blocks", minimum - 1), minimum),
+                "{segment} below reth's minimum is refused"
+            );
+            let mut modes = PruneModes::default();
+            apply(&mut modes, PruneMode::Distance(minimum));
+            assert!(
+                args.validate_retention(&modes, None).is_ok(),
+                "{segment} at reth's minimum is accepted"
+            );
+            let mut modes = PruneModes::default();
+            apply(&mut modes, PruneMode::Distance(0));
+            let err = args.validate_retention(&modes, Some(0)).expect_err("zero distance");
+            assert_eq!(
+                err.to_string(),
+                reason(segment, "kept for 0 blocks", 1),
+                "{segment} at distance 0 is refused even under a zero override"
+            );
+        }
+        let modes = PruneModes {
+            receipts_log_filter: reth_prune_types::ReceiptsLogPruneConfig(
+                [(alloy_primitives::Address::ZERO, PruneMode::Distance(100_000))].into(),
+            ),
+            ..Default::default()
+        };
+        let err = args.validate_retention(&modes, None).expect_err("log filter");
+        assert_eq!(
+            err.to_string(),
+            "invalid archive config: receipts are pruned by a contract-log filter \
+             (--prune.receiptslogfilter); an exporting node needs every receipt",
+            "a contract-log receipts filter is refused"
+        );
+        let reader = ExowareArchiveArgs { archive_exoware_export: false, ..args };
+        assert!(
+            reader.validate_retention(&modes, None).is_ok(),
+            "a reader-only node keeps accepting a contract-log filter"
+        );
+    }
+
+    /// A namespace the store would refuse is refused at parse time with the store's rule, and a
+    /// valid one parses unchanged.
+    #[test]
+    fn invalid_namespace_is_refused_at_parse_time() {
+        let err = parse(&[
+            "--archive.exoware.url",
+            "http://x",
+            "--archive.exoware.namespace",
+            "pr6735-run2",
+        ])
+        .expect_err("a namespace without the trailing slash");
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::ValueValidation,
+            "refused as invalid: {err}"
+        );
+        assert!(
+            err.to_string().contains("namespace \"pr6735-run2\" must match ^[a-z0-9-]+/$"),
+            "the error states the rule: {err}"
+        );
+        let ok = parse(&[
+            "--archive.exoware.url",
+            "http://x",
+            "--archive.exoware.namespace",
+            "pr6735-run2/",
+        ])
+        .expect("a valid namespace parses");
+        assert_eq!(ok.archive_exoware_namespace, "pr6735-run2/", "the namespace is kept as given");
     }
 
     /// Out-of-range values, options without a url, an unaligned start and the removed audit

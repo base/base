@@ -3,7 +3,10 @@
 use std::time::Instant;
 
 use alloy_eips::BlockNumberOrTag;
+use alloy_primitives::B256;
+use alloy_provider::Network;
 use base_common_genesis::RollupConfig;
+use base_common_network::Base;
 use base_protocol::L2BlockInfo;
 
 mod forkchoice;
@@ -23,6 +26,52 @@ use crate::{EngineClient, Metrics};
 
 /// Maximum supported L1 reorg depth, expressed as sequencing windows to match op-node.
 const MAX_REORG_SEQ_WINDOWS: u64 = 5;
+
+/// EIP-4444 "pruned history" JSON-RPC error code.
+const PRUNED_HISTORY_CODE: i64 = 4444;
+
+/// One phase of the backward walk of [`find_starting_forkchoice`], for diagnosing an L2 parent
+/// the execution client does not serve.
+#[derive(Debug, Clone, Copy)]
+struct HistoryWalk {
+    /// `unsafe` or `safe`.
+    phase: &'static str,
+    /// L1 origin number of the unsafe head the walk measures from.
+    unsafe_origin: u64,
+    /// Whether the EL reported a safe block other than the genesis fallback.
+    safe_label: bool,
+    /// Whether the EL reported a finalized block other than genesis.
+    finalized_label: bool,
+}
+
+impl HistoryWalk {
+    /// Fetches the walk's L2 parent `parent_hash` (block `expected_number`). A pruned-history
+    /// error (code 4444) or no block is [`SyncStartError::HistoryUnavailable`]; other errors
+    /// are returned unchanged.
+    async fn parent<EngineClient_: EngineClient>(
+        &self,
+        engine_client: &EngineClient_,
+        parent_hash: B256,
+        expected_number: u64,
+    ) -> Result<<Base as Network>::BlockResponse, SyncStartError> {
+        let unavailable = || SyncStartError::HistoryUnavailable {
+            phase: self.phase,
+            parent_hash,
+            expected_number,
+            unsafe_origin: self.unsafe_origin,
+            safe_label: self.safe_label,
+            finalized_label: self.finalized_label,
+        };
+        match engine_client.get_l2_block(parent_hash.into()).full().await {
+            Ok(Some(block)) => Ok(block),
+            Ok(None) => Err(unavailable()),
+            Err(err) if err.as_error_resp().is_some_and(|e| e.code == PRUNED_HISTORY_CODE) => {
+                Err(unavailable())
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+}
 
 /// Searches for the latest [`L2ForkchoiceState`] that we can use to start the sync process with.
 ///
@@ -68,6 +117,10 @@ pub async fn find_starting_forkchoice_with_checkpoint_reader<
         finalized = %current_fc.finalized.block_info.number,
         "Loaded current L2 EL forkchoice state"
     );
+
+    let genesis = L2BlockInfo::from_l2_genesis(&cfg.genesis);
+    let finalized_label = current_fc.finalized != genesis;
+    let safe_label = current_fc.safe != genesis;
 
     // Search for the highest `unsafe` block, relative to the initial `unsafe` block's L1 origin.
     // Finalized is the lower correctness boundary. The L1-origin depth guard matches op-node's
@@ -145,12 +198,19 @@ pub async fn find_starting_forkchoice_with_checkpoint_reader<
                 ));
             }
 
-            let l2_parent_hash = current_fc.un_safe.block_info.parent_hash.into();
-            let l2_parent = engine_client
-                .get_l2_block(l2_parent_hash)
-                .full()
-                .await?
-                .ok_or(SyncStartError::BlockNotFound(l2_parent_hash))?;
+            let walk = HistoryWalk {
+                phase: "unsafe",
+                unsafe_origin: previous_unsafe_origin,
+                safe_label,
+                finalized_label,
+            };
+            let l2_parent = walk
+                .parent(
+                    engine_client,
+                    current_fc.un_safe.block_info.parent_hash,
+                    current_fc.un_safe.block_info.number.saturating_sub(1),
+                )
+                .await?;
 
             current_fc.un_safe = L2BlockInfo::from_block_and_genesis(
                 &l2_parent
@@ -211,11 +271,19 @@ pub async fn find_starting_forkchoice_with_checkpoint_reader<
                 safe_walked_blocks = safe_walked_blocks.saturating_add(1);
                 continue;
             }
-            let block = engine_client
-                .get_l2_block(safe_cursor.block_info.parent_hash.into())
-                .full()
-                .await?
-                .ok_or(SyncStartError::BlockNotFound(safe_cursor.block_info.parent_hash.into()))?;
+            let walk = HistoryWalk {
+                phase: "safe",
+                unsafe_origin: current_fc.un_safe.l1_origin.number,
+                safe_label,
+                finalized_label,
+            };
+            let block = walk
+                .parent(
+                    engine_client,
+                    safe_cursor.block_info.parent_hash,
+                    safe_cursor.block_info.number.saturating_sub(1),
+                )
+                .await?;
             safe_cursor = L2BlockInfo::from_block_and_genesis(
                 &block
                     .map_header(|header| header.into_inner())
@@ -660,5 +728,129 @@ mod tests {
         let storage = client.storage();
         let storage = storage.read().await;
         assert_eq!(storage.l1_block_calls_by_id.get("number:latest"), Some(&1));
+    }
+
+    /// A walk parent the execution client answers with a pruned-history error (4444) is
+    /// `HistoryUnavailable` with the walk phase, the parent, the unsafe origin and the label
+    /// availability, in both the unsafe and the safe walk. With the parent served again, the
+    /// same walk returns the original forkchoice.
+    #[tokio::test]
+    async fn pruned_walk_parent_is_history_unavailable() {
+        use alloy_json_rpc::ErrorPayload;
+
+        use crate::test_utils::MockL2BlockError;
+
+        let genesis_hash =
+            b256!("2020202020202020202020202020202020202020202020202020202020202020");
+        let origin = |number: u64| BlockNumHash { number, hash: B256::repeat_byte(number as u8) };
+        let rollup_config = base_common_genesis::RollupConfig {
+            genesis: ChainGenesis {
+                l1: origin(10),
+                l2: BlockNumHash { number: 0, hash: genesis_hash },
+                ..Default::default()
+            },
+            seq_window_size: 2,
+            ..Default::default()
+        };
+        let b1 = l2_block_with_l1_info(1, genesis_hash, origin(10));
+        let b1_hash = b1.clone().into_consensus().hash_slow();
+        let b2 = l2_block_with_l1_info(2, b1_hash, origin(11));
+        let b2_hash = b2.clone().into_consensus().hash_slow();
+        let b3 = l2_block_with_l1_info(3, b2_hash, origin(13));
+        let l1 = |number: u64, hash: B256| {
+            let mut block = RpcBlock::<EthTransaction>::default();
+            block.header.hash = hash;
+            block.header.inner.number = number;
+            block
+        };
+        let pruned = MockL2BlockError::ErrorResp(ErrorPayload {
+            code: 4444,
+            message: "pruned history unavailable: block 2 is not archived".into(),
+            data: None,
+        });
+        let client = |canonical_13: B256, parent_pruned: bool| {
+            let mut builder = test_engine_client_builder()
+                .with_l2_block(BlockNumberOrTag::Latest.into(), b3.clone())
+                .with_l2_block(b1_hash.into(), b1.clone())
+                .with_l1_block(BlockNumberOrTag::Number(13).into(), l1(13, canonical_13));
+            builder = if parent_pruned {
+                builder.with_l2_block_error(b2_hash.into(), pruned.clone())
+            } else {
+                builder.with_l2_block(b2_hash.into(), b2.clone())
+            };
+            builder.build()
+        };
+
+        let err = super::find_starting_forkchoice(&rollup_config, &client(origin(13).hash, true))
+            .await
+            .expect_err("the safe walk needs block 2");
+        assert!(
+            matches!(
+                err,
+                super::SyncStartError::HistoryUnavailable {
+                    phase: "safe",
+                    parent_hash,
+                    expected_number: 2,
+                    unsafe_origin: 13,
+                    safe_label: false,
+                    finalized_label: false,
+                } if parent_hash == b2_hash
+            ),
+            "the safe walk reports the pruned parent, got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "L2 history unavailable: the safe walk needs block 2 ({b2_hash}), which the \
+                 execution client does not serve (unsafe L1 origin 13, safe label present: false, \
+                 finalized label present: false). When the execution client has no usable safe \
+                 or finalized label, the consensus client walks back one sequencing window of L2 \
+                 history from the unsafe head. Backfill the archive over that range with `base \
+                 archive-backfill`, or start from a datadir that holds that history"
+            ),
+            "the error explains the cause and the remedies"
+        );
+
+        let err =
+            super::find_starting_forkchoice(&rollup_config, &client(B256::repeat_byte(0xee), true))
+                .await
+                .expect_err("the unsafe walk needs block 2");
+        assert!(
+            matches!(
+                err,
+                super::SyncStartError::HistoryUnavailable {
+                    phase: "unsafe",
+                    parent_hash,
+                    expected_number: 2,
+                    unsafe_origin: 13,
+                    safe_label: false,
+                    finalized_label: false,
+                } if parent_hash == b2_hash
+            ),
+            "the unsafe walk reports the pruned parent, got {err:?}"
+        );
+
+        let forkchoice =
+            super::find_starting_forkchoice(&rollup_config, &client(origin(13).hash, false))
+                .await
+                .expect("with block 2 served the walk completes");
+        let b3_hash = b3.clone().into_consensus().hash_slow();
+        assert_eq!(
+            (forkchoice.un_safe.block_info.number, forkchoice.un_safe.block_info.hash),
+            (3, b3_hash),
+            "the unsafe head stays block 3"
+        );
+        assert_eq!(forkchoice.un_safe.l1_origin, origin(13), "the unsafe origin is 13");
+        assert_eq!(
+            (forkchoice.safe.block_info.number, forkchoice.safe.block_info.hash),
+            (1, b1_hash),
+            "block 1 is the first behind the sequencing window"
+        );
+        assert_eq!(forkchoice.safe.l1_origin, origin(10), "the safe origin is 10");
+        assert_eq!(
+            forkchoice.finalized,
+            L2BlockInfo::from_l2_genesis(&rollup_config.genesis),
+            "finalized stays genesis"
+        );
     }
 }

@@ -1,22 +1,24 @@
 //! Node extension behind `--archive.exoware.url`: the archive-backed `eth_` reads and, with
 //! `--archive.exoware.export`, the segment exporter.
 
-use std::{sync::Arc, time::Duration};
+use std::{convert::Infallible, sync::Arc, time::Duration};
 
+use alloy_eips::BlockNumHash;
 use base_execution_base_tx_rpc::TxBaseEthApiExt;
 use base_exoware_archive::{
-    ArchiveError, ArchiveMetrics, BlockVerifier, ExowareArchive, ExowareStore, ProvisionOutcome,
-    ReaderLimits, SegmentPublisher,
+    ArchiveError, ArchiveMetrics, ArchiveStore, BlockSource, BlockVerifier, ExowareArchive,
+    ExowareStore, ProvisionOutcome, ReaderLimits, SegmentPublisher,
 };
 use base_node_runner::{BaseNodeExtension, FromExtensionConfig, NodeHooks};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
+use reth_provider::{StaticFileProviderFactory, StaticFileSegment};
 use reth_rpc_eth_api::QueryLimits;
 use reth_storage_api::DatabaseProviderFactory;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, watch};
 use tracing::{error, info, warn};
 
 use crate::{
-    ArchiveConverter, ArchiveEth, ArchiveEthApiServer, ArchiveExecutor, ArchiveHandle,
+    ArchiveConverter, ArchiveEth, ArchiveEthApiServer, ArchiveExEx, ArchiveExecutor, ArchiveHandle,
     ArchiveProvider, ExowareArchiveArgs, ExowareHistory, ProviderSource, RetentionCache,
 };
 
@@ -46,20 +48,29 @@ impl ExowareArchiveExtension {
     }
 
     /// Runs the exporter until `shutdown`: provisions the config row when asked, opens the
-    /// publisher (which requires the row to match) and publishes finalized segments. Shutdown
-    /// is checked before provisioning, raced against every store call while opening, and
-    /// inside every publication round (see `SegmentPublisher::run_until`).
-    pub async fn export<P: ArchiveProvider>(
+    /// publisher (which requires the row to match), checks that the node still holds its next
+    /// block ([`Self::preflight`]) and publishes finalized segments. Shutdown is checked before
+    /// provisioning, raced against every store call while opening, and inside every publication
+    /// round (see `SegmentPublisher::run_until`).
+    ///
+    /// After the preflight, each durable highest marker whose last block the node can anchor
+    /// (see [`ProviderSource::verify_anchor`]) is released on `hold`, which the archive `ExEx`
+    /// reports as its finished height. A store outage or a halted exporter leaves `hold` where
+    /// it is, so pruning waits. The chain identity is the verifier's chain spec.
+    pub async fn export<P>(
         store: Arc<ExowareStore>,
         provider: P,
         verifier: BlockVerifier,
         args: ExowareArchiveArgs,
-        chain_id: u64,
-        genesis_hash: alloy_primitives::B256,
+        hold: watch::Sender<Option<BlockNumHash>>,
         shutdown: impl Future<Output = ()>,
-    ) -> Result<(), ArchiveError> {
-        let config = args.archive_config(chain_id, genesis_hash)?;
-        let source = Arc::new(ProviderSource::new(provider));
+    ) -> Result<(), ArchiveError>
+    where
+        P: ArchiveProvider + DatabaseProviderFactory + StaticFileProviderFactory,
+    {
+        let chain_spec = &verifier.chain_spec;
+        let config = args.archive_config(chain_spec.chain().id(), chain_spec.genesis_hash())?;
+        let source = Arc::new(ProviderSource::for_export(provider)?);
         let options = args.publisher_options();
         tokio::pin!(shutdown);
         let mut failures = 0;
@@ -78,14 +89,17 @@ impl ExowareArchiveExtension {
                         }
                     }
                 }
-                SegmentPublisher::open(
+                let publisher = SegmentPublisher::open(
                     archive,
                     Arc::clone(&source),
                     verifier.clone(),
                     config,
                     options,
                 )
-                .await
+                .await?;
+                let next = config.first_block(publisher.next_segment().await?);
+                Self::preflight(&source, next).await?;
+                Ok(publisher)
             } => opened,
             };
             match opened {
@@ -104,7 +118,73 @@ impl ExowareArchiveExtension {
             }
         };
         info!(config = %publisher.config, "archive exporter started");
-        publisher.run_until(shutdown).await
+        tokio::select! {
+            result = publisher.run_until(shutdown) => result,
+            never = Self::release(&publisher, &source, &hold) => match never {},
+        }
+    }
+
+    /// Fails with [`ArchiveError::ExportGap`] unless the node holds every family the exporter
+    /// reads at its next block `next`: bodies, receipts, account and storage changesets (from
+    /// the prune checkpoints, a changeset checkpoint counting one block past it as possibly
+    /// partial), and the changeset static files. Senders are recovered when missing.
+    pub async fn preflight<P>(source: &ProviderSource<P>, next: u64) -> Result<(), ArchiveError>
+    where
+        P: ArchiveProvider + StaticFileProviderFactory,
+    {
+        let gap = |family, earliest| ArchiveError::ExportGap { block: next, family, earliest };
+        let mut availability = source.availability()?;
+        for changes in [&mut availability.account_changes, &mut availability.storage_changes] {
+            if *changes > 0 {
+                *changes = changes.saturating_add(1);
+            }
+        }
+        if let Some((family, earliest)) = availability.first_missing(next) {
+            return Err(gap(family, earliest));
+        }
+        let files = source.provider.static_file_provider();
+        for (segment, family) in [
+            (StaticFileSegment::AccountChangeSets, "account changesets"),
+            (StaticFileSegment::StorageChangeSets, "storage changesets"),
+        ] {
+            if let Some(lowest) = files.get_lowest_range_start(segment)
+                && lowest > next
+            {
+                return Err(gap(family, lowest));
+            }
+        }
+        Ok(())
+    }
+
+    /// Releases on `hold` every durable highest marker of `publisher` whose last block the node
+    /// can anchor; a marker it cannot anchor is logged and not released. Runs until dropped.
+    pub async fn release<S: ArchiveStore, P: ArchiveProvider>(
+        publisher: &SegmentPublisher<S, ProviderSource<P>>,
+        source: &ProviderSource<P>,
+        hold: &watch::Sender<Option<BlockNumHash>>,
+    ) -> Infallible {
+        let mut archived = publisher.archived.subscribe();
+        loop {
+            let candidate = *archived.borrow_and_update();
+            if let Some(candidate) = candidate
+                && hold.borrow().is_none_or(|held| held.number < candidate.number)
+            {
+                match source.verify_anchor(candidate).await {
+                    Ok(()) => {
+                        info!(block = candidate.number, "archive head released to the pruner");
+                        hold.send_replace(Some(candidate));
+                    }
+                    Err(err) => error!(
+                        block = candidate.number,
+                        error = %err,
+                        "the node cannot anchor the archive head; pruning stays held"
+                    ),
+                }
+            }
+            if archived.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
     }
 }
 
@@ -118,7 +198,10 @@ impl BaseNodeExtension for ExowareArchiveExtension {
             let provider = ctx.provider().clone();
             // Fail fast on retention the archive cannot cover: the provider holds the node's
             // effective prune modes (CLI flags merged with `reth.toml`).
-            args.validate_retention(provider.database_provider_ro()?.prune_modes_ref())?;
+            args.validate_retention(
+                provider.database_provider_ro()?.prune_modes_ref(),
+                ctx.config().pruning.minimum_distance,
+            )?;
             let chain_spec = provider.chain_spec();
             let store = Self::store(&args, &url)?;
             info!(
@@ -177,13 +260,24 @@ impl BaseNodeExtension for ExowareArchiveExtension {
         if !export_args.archive_exoware_export {
             return hooks;
         }
-        hooks.add_node_started_hook(move |node| {
-            let provider = node.provider.clone();
-            let chain_spec = provider.chain_spec();
-            let store = Self::store(&export_args, &export_url)?;
-            let verifier = BlockVerifier::new(Arc::clone(&chain_spec));
-            let (chain_id, genesis_hash) = (chain_spec.chain().id(), chain_spec.genesis_hash());
-            node.task_executor.spawn_with_graceful_shutdown_signal(move |shutdown| async move {
+        // The exporter releases the archive's verified head on `hold`; the `ExEx` reports it to
+        // reth as its finished height, which caps the pruner from node launch on.
+        let (hold, released) = watch::channel(None);
+        let alert_after = export_args
+            .archive_exoware_segment_blocks
+            .saturating_add(export_args.archive_exoware_min_retention_margin);
+        hooks
+            .install_exex("exoware-archive", move |ctx| async move {
+                let genesis = BlockNumHash::new(0, ctx.config.chain.genesis_hash());
+                let exex = ArchiveExEx { released, genesis, alert_after };
+                Ok(exex.run(ctx.notifications, ctx.events))
+            })
+            .add_node_started_hook(move |node| {
+                let provider = node.provider.clone();
+                let chain_spec = provider.chain_spec();
+                let store = Self::store(&export_args, &export_url)?;
+                let verifier = BlockVerifier::new(Arc::clone(&chain_spec));
+                node.task_executor.spawn_with_graceful_shutdown_signal(move |shutdown| async move {
                 // The guard is held until the exporter returns, so node shutdown waits for
                 // the round in flight.
                 let (guard_tx, guard_rx) = tokio::sync::oneshot::channel();
@@ -193,8 +287,7 @@ impl BaseNodeExtension for ExowareArchiveExtension {
                     provider,
                     verifier,
                     export_args,
-                    chain_id,
-                    genesis_hash,
+                    hold,
                     async move {
                         let _ = guard_tx.send(shutdown.await);
                     },
@@ -212,8 +305,8 @@ impl BaseNodeExtension for ExowareArchiveExtension {
                     }
                 }
             });
-            Ok(())
-        })
+                Ok(())
+            })
     }
 }
 
