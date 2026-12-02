@@ -913,6 +913,7 @@ mod tests {
 
     #[tokio::test]
     async fn reachability_reports_network_detection_failure() {
+        crate::test_utils::install_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         drop(listener);
@@ -975,6 +976,7 @@ mod tests {
 
     #[tokio::test]
     async fn reachability_accepts_ip4_multiaddr() {
+        crate::test_utils::install_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         drop(listener);

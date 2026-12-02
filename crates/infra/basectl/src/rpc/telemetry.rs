@@ -2,7 +2,7 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use alloy_transport_http::reqwest::{self, StatusCode};
+use reqwest::{self, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
@@ -128,8 +128,6 @@ impl TelemetryClient {
 
     /// Creates a telemetry client with a timeout longer than the backend probe deadline.
     pub fn new(base_url: Url) -> Result<Self, TelemetryClientError> {
-        #[cfg(test)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder().timeout(TELEMETRY_REQUEST_TIMEOUT).build()?;
         Ok(Self { base_url, http })
     }
@@ -226,6 +224,7 @@ mod tests {
     };
 
     async fn start_server(router: Router) -> (Url, JoinHandle<()>) {
+        crate::test_utils::install_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
@@ -394,6 +393,7 @@ mod tests {
 
     #[tokio::test]
     async fn reports_transport_failure_as_unavailable() {
+        crate::test_utils::install_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         drop(listener);

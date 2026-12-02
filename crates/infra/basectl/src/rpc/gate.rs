@@ -16,8 +16,8 @@ use std::{
     time::Duration,
 };
 
-use alloy_transport_http::reqwest::{self, Method, StatusCode};
 use chrono::{DateTime, Datelike, Utc};
+use reqwest::{self, Method, StatusCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use tokio::{process::Command, sync::oneshot};
@@ -277,8 +277,6 @@ impl GateSettings {
         };
         // Never follow redirects: requests carry a bearer token, execute is a
         // non-idempotent POST, and only the configured base URL is trusted.
-        #[cfg(test)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .timeout(self.timeout)
             .redirect(reqwest::redirect::Policy::none())
@@ -1269,6 +1267,7 @@ mod tests {
     }
 
     async fn client_with_timeout(router: Router, timeout: Duration) -> GateClient {
+        crate::test_utils::install_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });

@@ -54,6 +54,7 @@ base-common-genesis = { workspace = true, features = ["serde", "std"] }
 base-proof-submission = { workspace = true, features = ["snark-receipt"] }
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 alloy-transport-http = { workspace = true, features = ["reqwest"] }
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
 alloy-provider = { workspace = true, features = ["admin-api", "net-api", "pubsub", "txpool-api", "ws-ring"] }
 
 [dev-dependencies]

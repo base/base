@@ -15,7 +15,9 @@ workspace = true
 anyhow = { workspace = true }
 basectl-cli = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
-reqwest = { workspace = true, features = ["rustls-no-provider"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 rustls = { workspace = true, features = ["logging", "ring", "std", "tls12"] }
+
+[dev-dependencies]
+reqwest = { workspace = true }

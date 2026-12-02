@@ -934,6 +934,7 @@ mod tests {
                 std::future::pending::<String>()
             }),
         );
+        crate::test_utils::install_crypto_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -1001,6 +1002,7 @@ mod tests {
                 async move { serde_json::json!({"id": id, "status": "pending"}).to_string() }
             }),
         );
+        crate::test_utils::install_crypto_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -1031,6 +1033,7 @@ mod tests {
 
     /// A gateway whose status replies take `delay`, counting requests.
     async fn delayed_gateway(delay: Duration) -> (Resources, Arc<AtomicUsize>) {
+        crate::test_utils::install_crypto_provider();
         let hits = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&hits);
         let router = axum::Router::new().route(
