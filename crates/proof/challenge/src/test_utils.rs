@@ -112,12 +112,23 @@ pub struct MockDisputeGameFactory {
     pub games: Mutex<Vec<GameAtIndex>>,
     /// Games keyed by `(game_type, root_claim, extra_data)` for UUID lookups.
     pub uuid_games: Mutex<HashMap<(u32, B256, Bytes), Address>>,
+    /// Number of `game_at_index` calls, used by tests that bound factory reads.
+    pub game_at_index_reads: Mutex<usize>,
 }
 
 impl MockDisputeGameFactory {
     /// Creates a new mock from an initial set of games.
     pub fn new(games: Vec<GameAtIndex>) -> Self {
-        Self { games: Mutex::new(games), uuid_games: Mutex::new(HashMap::new()) }
+        Self {
+            games: Mutex::new(games),
+            uuid_games: Mutex::new(HashMap::new()),
+            game_at_index_reads: Mutex::new(0),
+        }
+    }
+
+    /// Returns how many times `game_at_index` was called.
+    pub fn game_at_index_read_count(&self) -> usize {
+        *self.game_at_index_reads.lock().unwrap()
     }
 
     /// Appends a single game to the factory.
@@ -144,6 +155,7 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
     }
 
     async fn game_at_index(&self, index: u64) -> Result<GameAtIndex, ContractError> {
+        *self.game_at_index_reads.lock().unwrap() += 1;
         self.games
             .lock()
             .unwrap()

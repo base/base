@@ -242,7 +242,9 @@ to land as a ZK challenge; after a TEE nullify they are logged as skipped.
 `all` ends with **Bonds**, after the bystander check because it patches a game
 outside the ones under test. The challenger is released with
 `BASE_CHALLENGER_BOND_CLAIM_ADDRESSES` set to its own key, as production claims
-for its own, and a 5s bond scan over the games from the oldest one under test.
+for its own, and a 5s bond scan whose
+`BASE_CHALLENGER_BOND_DISCOVERY_LOOKBACK_DURATION` is the oldest game under
+test's age plus a day, so the scan reaches that game for the whole run.
 Bonds takes the game the challenger won — in progress, challenged, with the
 challenger as ZK prover; B after Path 4's follow-up — and requires the full
 claim:

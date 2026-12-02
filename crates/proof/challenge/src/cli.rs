@@ -114,13 +114,30 @@ pub struct ChallengerArgs {
     #[command(flatten)]
     pub tx_manager: TxManagerCli,
 
-    /// Number of recent factory games scanned by each bond discovery pass.
+    /// Deprecated and ignored; use `--bond-discovery-lookback-duration`.
+    ///
+    /// Still accepted so existing deployments keep starting.
     #[arg(
         long = "bond-discovery-lookback-games",
-        env = cli_env!("BOND_DISCOVERY_LOOKBACK_GAMES"),
-        default_value = "1000"
+        env = cli_env!("BOND_DISCOVERY_LOOKBACK_GAMES")
     )]
-    pub bond_discovery_lookback_games: u64,
+    pub bond_discovery_lookback_games: Option<u64>,
+
+    /// How far back, by game creation time, bond discovery scans the factory
+    /// (e.g., "30days", "720h").
+    ///
+    /// Must exceed the longest time a game can still need a bond action after
+    /// it is created: its resolution delay, including any extensions from
+    /// challenges or nullifications, plus the `DelayedWETH` withdrawal delay.
+    /// Games created earlier are never resolved or claimed. The default leaves
+    /// a wide margin over both delays and over challenger downtime.
+    #[arg(
+        long = "bond-discovery-lookback-duration",
+        env = cli_env!("BOND_DISCOVERY_LOOKBACK_DURATION"),
+        default_value = "30days",
+        value_parser = humantime::parse_duration
+    )]
+    pub bond_discovery_lookback_duration: Duration,
 
     /// How often the bond lookback window is scanned from scratch.
     #[arg(
