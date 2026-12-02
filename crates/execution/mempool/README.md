@@ -10,8 +10,10 @@ block, `set_env` for the next block, and `report` a transaction the builder coul
 Each returns exactly what it produced. None does I/O, reads a clock or takes a lock, so the pool
 is a deterministic function of the inputs it applied. The actor that owns it, the check that
 builds `Checked` transactions, and the reth adapter live elsewhere. A build reads the Ready
-transactions best first with their standing (`Pool::ready`), and the Parked transactions its own
-writes can make Ready (`Pool::wakeable`).
+transactions best first with their standing (`Pool::ready`). Each lane's first Parked
+transaction, when only user conditions on state keys hold it, is `Wakeable`: a block's own writes
+can make it Ready. The pool derives that set when it settles a lane and reports every change to
+it in `Effects::wake`, which is the only source of the wake index the actor keeps.
 
 A transaction reaches the pool reduced to `Facts`: what inclusion consumes (`Slot`), the
 accounts it names and what each pays (`Accounts`), its protocol time window (`Window`), the

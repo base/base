@@ -1,28 +1,33 @@
 //! Admission throughput through the check workers and the actor, and build latency on a full
-//! pool.
+//! pool, with and without a full validity budget of transactions waiting on state.
 
 use std::{hint::black_box, num::NonZeroUsize, sync::Arc, time::Duration};
 
 use alloy_primitives::{Address, U256};
 use base_common_genesis::BaseUpgrade;
-use base_mempool::Op;
+use base_mempool::{Key, Op, StorageSlot};
 use base_mempool_actor::{
     Build, ChainSource, Mempool, MempoolConfig, Threads, Verdict,
     test_utils::{CHAIN_ID, GWEI, MemoryChain, signer, transfer, with_predicates},
 };
 use base_mempool_check::{Predicate, Submission, test_utils::MemoryState};
-use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{
+    BatchSize, BenchmarkGroup, Criterion, Throughput, criterion_group, criterion_main,
+    measurement::WallTime,
+};
 use tokio::runtime::Runtime;
 
 const SENDERS: u64 = 2_000;
 const NONCES: u64 = 4;
-const WAITING: u64 = 2_000;
+/// Validity transactions waiting on state in each build bench; the second fills the default
+/// validity budget.
+const WAITING: [u64; 2] = [0, 40_000];
 const WORKERS: usize = 8;
 const CONTRACT: Address = Address::repeat_byte(0xc0);
 
 fn genesis() -> MemoryState {
     let mut state = MemoryState::default();
-    for n in 0..SENDERS + WAITING {
+    for n in 0..SENDERS + WAITING[1] {
         state.fund(signer(n).address(), U256::from(10u128.pow(24)));
     }
     state
@@ -41,9 +46,9 @@ fn transfers() -> Vec<Submission> {
         .collect()
 }
 
-/// Validity transactions, each waiting on its own storage slot.
-fn waiting() -> Vec<Submission> {
-    (0..WAITING)
+/// `count` validity transactions, each waiting on its own storage slot.
+fn waiting(count: u64) -> Vec<Submission> {
+    (0..count)
         .map(|n| {
             let predicate = Predicate::Storage {
                 address: CONTRACT,
@@ -117,17 +122,37 @@ fn bench_admit(c: &mut Criterion) {
 
 fn bench_build(c: &mut Criterion) {
     let runtime = Runtime::new().unwrap();
-    let chain = Arc::new(MemoryChain::new(genesis(), BaseUpgrade::Jovian, &[]));
-    let (mempool, threads) = start(&chain);
-    let held = runtime.block_on(async {
-        submit_all(&mempool, &transfers()).await + submit_all(&mempool, &waiting()).await
-    });
-    assert_eq!(held, (SENDERS * NONCES + WAITING) as usize);
+    let mut group = c.benchmark_group("build");
+    for waiting_txs in WAITING {
+        let chain = Arc::new(MemoryChain::new(genesis(), BaseUpgrade::Jovian, &[]));
+        let (mempool, threads) = start(&chain);
+        let held = runtime.block_on(async {
+            submit_all(&mempool, &transfers()).await
+                + submit_all(&mempool, &waiting(waiting_txs)).await
+        });
+        assert_eq!(held, (SENDERS * NONCES + waiting_txs) as usize);
+        let head = chain.tip_hash();
+        let env = chain.env_after(head);
+        let Build::AtParent(view) = mempool.build(head, env) else { panic!("fallback") };
+        assert_eq!(view.txs.len(), (SENDERS * NONCES) as usize);
+        let first = Key::Storage(StorageSlot { address: CONTRACT, slot: U256::ZERO });
+        assert_eq!(mempool.waiting_on(first).len(), usize::from(waiting_txs > 0));
+        build_group(&mut group, &mempool, &chain, waiting_txs);
+        mempool.stop();
+        threads.join().unwrap();
+    }
+    group.finish();
+}
+
+/// Builds at the head, and on alternating sibling blocks.
+fn build_group(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    mempool: &Mempool,
+    chain: &MemoryChain,
+    waiting_txs: u64,
+) {
     let head = chain.tip_hash();
     let env = chain.env_after(head);
-    let Build::AtParent(view) = mempool.build(head, env) else { panic!("fallback") };
-    assert_eq!(view.txs.len(), (SENDERS * NONCES) as usize);
-    assert_eq!(view.wake.len(), WAITING as usize);
 
     // Two sibling blocks, each spending one nonce of 100 senders: building on each in turn
     // rewinds one block and applies the other, a reorg on every build.
@@ -141,21 +166,17 @@ fn bench_build(c: &mut Criterion) {
     let siblings =
         [chain.child(head, Vec::new(), spend(1)), chain.child(head, Vec::new(), spend(2))];
 
-    let mut group = c.benchmark_group("build");
-    group.bench_function("at_head", |b| {
+    group.bench_function(format!("at_head/{waiting_txs}_waiting"), |b| {
         b.iter(|| black_box(mempool.build(head, env)));
     });
     let mut turn = 0;
-    group.bench_function("reorg_each_build", |b| {
+    group.bench_function(format!("reorg_each_build/{waiting_txs}_waiting"), |b| {
         b.iter(|| {
             turn ^= 1;
             let parent = siblings[turn];
             black_box(mempool.build(parent, chain.env_after(parent)))
         });
     });
-    group.finish();
-    mempool.stop();
-    threads.join().unwrap();
 }
 
 criterion_group!(benches, bench_admit, bench_build);

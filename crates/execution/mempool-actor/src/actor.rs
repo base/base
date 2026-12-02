@@ -9,7 +9,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     AdmitRequest, Build, BuildRequest, BuildView, Candidate, ChainBlock, CheckJob, Mempool,
-    Message, Report, Shared, WakeIndex,
+    Message, Report, Shared,
 };
 
 /// A block the pool applied, with the pooled transactions it included, which a reorg that
@@ -93,7 +93,7 @@ impl Actor {
     }
 
     /// Answers a build: moves the pool to the parent, sets the block's environment, and hands
-    /// over the Ready transactions and the wake index.
+    /// over the Ready transactions.
     pub fn build(&mut self, request: BuildRequest) {
         let build = self.prepare(request.parent, request.env);
         let _ = request.reply.send(build);
@@ -120,7 +120,6 @@ impl Actor {
                 .take(self.max_build_txs)
                 .map(|ranked| Candidate { tx: Arc::clone(ranked.tx), standing: ranked.standing })
                 .collect(),
-            wake: WakeIndex::new(self.pool.wakeable()),
         }))
     }
 
@@ -238,6 +237,7 @@ impl Actor {
         let head = &self.head_block();
         let (id, env, check_head) = (head.block().id, *head.env(), *head.head());
         self.pool = Pool::new(self.config, id, env);
+        self.shared.table.clear_wake();
         *self.shared.head.lock() = check_head;
         let jobs: Vec<CheckJob> =
             txs.chunks(Mempool::ADMIT_BATCH).map(|txs| CheckJob::recheck(txs, true)).collect();

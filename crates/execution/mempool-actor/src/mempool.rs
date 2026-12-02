@@ -10,8 +10,8 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, TxHash};
-use base_mempool::{Config, Env};
-use base_mempool_check::{Check, CheckConfig, Head, Submission};
+use base_mempool::{Config, Env, Key, Wakeable};
+use base_mempool_check::{Check, CheckConfig, Head, PooledTx, Submission};
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
@@ -258,6 +258,19 @@ impl Mempool {
     /// The pooled transactions sent by `sender`, in admission order.
     pub fn by_sender(&self, sender: Address) -> Vec<TxRecord> {
         self.shared.table.by_sender(sender)
+    }
+
+    /// The Parked transactions a write to `key` may make Ready, for a build executing on the
+    /// pool's head: each is the first Parked transaction of its lane and waits only on user
+    /// conditions on state keys. The next transaction of the same lane cannot join the same
+    /// block, so it is not listed. Each still needs [`Wakeable::holds`] at the block's values,
+    /// and ranks by [`Wakeable::standing`] at the block's base fee.
+    ///
+    /// The index is live: a transaction admitted during the build may be listed, valid at the
+    /// parent, so the builder executes or skips it; and a transaction listed under several keys
+    /// is returned for each, so the builder skips the hashes it already took.
+    pub fn waiting_on(&self, key: Key) -> Vec<Arc<Wakeable<PooledTx>>> {
+        self.shared.table.waiting_on(key)
     }
 
     /// Number of pooled transactions.

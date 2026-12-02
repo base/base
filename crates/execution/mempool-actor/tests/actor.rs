@@ -354,13 +354,21 @@ async fn the_wake_index_lists_txs_waiting_on_state() {
 
     let view = view(&mempool, &chain, chain.tip_hash());
     assert!(view.txs.is_empty());
-    let woken: Vec<_> = view.wake.waiting_on(Key::Storage(slot)).collect();
+    let woken = mempool.waiting_on(Key::Storage(slot));
     assert_eq!(woken.len(), 1);
     assert_eq!(woken[0].tx.hash(), hash_of(&backrun));
-    assert!(woken[0].standing.ready);
+    assert!(woken[0].standing(view.env.base_fee).ready);
     assert!(!woken[0].holds(|_| U256::ZERO));
     assert!(woken[0].holds(|_| U256::from(1)));
-    assert_eq!(view.wake.waiting_on(Key::Balance(CONTRACT)).count(), 0);
+    assert!(mempool.waiting_on(Key::Balance(CONTRACT)).is_empty());
+
+    // A block that writes the slot makes it Ready: it leaves the index.
+    let written = chain.child(chain.tip_hash(), Vec::new(), |state| {
+        state.set_storage(CONTRACT, slot.slot, U256::from(1));
+    });
+    advance(&mempool, &chain, written);
+    assert_eq!(status(&mempool, &backrun), Some(Status::Ready));
+    assert!(mempool.waiting_on(Key::Storage(slot)).is_empty());
     stop(mempool, threads);
 }
 
