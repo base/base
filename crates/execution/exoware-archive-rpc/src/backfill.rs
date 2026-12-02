@@ -445,12 +445,19 @@ impl ArchiveBackfill {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use clap::{CommandFactory, Parser};
+    use reth_db::{ClientVersion, init_db, mdbx::DatabaseArguments};
+    use reth_db_common::init::init_genesis_with_settings;
     use reth_provider::{
-        ChainStateBlockWriter, PruneCheckpointWriter, test_utils::create_test_provider_factory,
+        ChainStateBlockWriter, ProviderFactory, PruneCheckpointWriter,
+        providers::{RocksDBBuilder, StaticFileProvider, StaticFileWriter},
+        test_utils::create_test_provider_factory,
     };
     use reth_prune_types::PruneMode;
-    use reth_storage_api::StorageSettings;
+    use reth_stages_types::{StageCheckpoint, StageId};
+    use reth_storage_api::{StageCheckpointWriter, StorageSettings};
 
     use super::*;
 
@@ -470,8 +477,9 @@ mod tests {
         ArchiveConfig::new(1, B256::repeat_byte(1), 8, 0, None).expect("config")
     }
 
-    /// The url is required, concurrency defaults to 1 and is bounded, and the live exporter's
-    /// flags are hidden from help and refused.
+    /// The url is required, concurrency defaults to 1 and is bounded, every job flag is parsed
+    /// into its field and reaches the request, and the live exporter's flags are hidden from
+    /// help (checked by argument id) and refused.
     #[test]
     fn args_require_url_and_refuse_live_flags() {
         assert_eq!(
@@ -509,6 +517,7 @@ mod tests {
             "--verify-existing",
         ])
         .expect("parses");
+        assert_eq!(args.to_block, Some(100), "--to-block is parsed as the cap");
         assert_eq!(
             args.request(39),
             BackfillRequest {
@@ -517,7 +526,7 @@ mod tests {
                 concurrency: 4,
                 verify_existing: true
             },
-            "every flag reaches the request"
+            "--from-segment, --concurrency and --verify-existing reach the request"
         );
         for bad in ["0", "65"] {
             assert!(
@@ -546,16 +555,25 @@ mod tests {
                 "{flag} refused"
             );
         }
-        let help = CommandParser::command().render_long_help().to_string();
-        for hidden in [
-            "--archive.exoware.export ",
-            "--archive.exoware.prune-grace-segments",
-            "--archive.exoware.min-retention-margin",
+        let command = CommandParser::command();
+        let hidden = |id: &str| {
+            command
+                .get_arguments()
+                .find(|arg| arg.get_id() == id)
+                .unwrap_or_else(|| panic!("argument {id} exists"))
+                .is_hide_set()
+        };
+        for id in [
+            "archive_exoware_export",
+            "archive_exoware_prune_grace_segments",
+            "archive_exoware_min_retention_margin",
         ] {
-            assert!(!help.contains(hidden), "{hidden} is hidden from help");
+            assert!(hidden(id), "{id} is hidden from help");
         }
-        for shown in ["--archive.exoware.url", "--from-segment", "--to-block", "--concurrency"] {
-            assert!(help.contains(shown), "{shown} is in help");
+        for id in
+            ["archive_exoware_url", "from_segment", "to_block", "concurrency", "verify_existing"]
+        {
+            assert!(!hidden(id), "{id} is in help");
         }
     }
 
@@ -579,9 +597,14 @@ mod tests {
         );
         let rw = factory.provider_rw().unwrap();
         rw.save_finalized_block_number(30).unwrap();
+        rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(50)).unwrap();
         rw.commit().unwrap();
         let head = PersistedHead::read(&factory.provider().unwrap()).unwrap();
-        assert_eq!(head, PersistedHead { finalized: 30, best: 0 }, "exact finalized row");
+        assert_eq!(
+            head,
+            PersistedHead { finalized: 30, best: 50 },
+            "exact finalized row and the persisted Finish checkpoint"
+        );
         let head = PersistedHead { finalized: 30, best: 50 };
         assert_eq!(head.target(None), 30, "finality caps");
         assert_eq!(head.target(Some(100)), 30, "--to-block above finality is capped");
@@ -676,6 +699,25 @@ mod tests {
             ),
             "a prune mode that reaches the range at the tip fails"
         );
+        let factory = fresh();
+        let rw = factory.provider_rw().unwrap();
+        rw.save_prune_checkpoint(
+            PruneSegment::Receipts,
+            checkpoint(2, PruneMode::Distance(10_064)),
+        )
+        .unwrap();
+        rw.commit().unwrap();
+        assert_eq!(
+            at_tip.check(&factory.provider().unwrap(), &config),
+            Err(BackfillError::SourceIneligible {
+                segment: 2,
+                family: "receipts",
+                reason: "Receipts prune mode Distance(10064) reaches block 40 at the source tip \
+                         10104"
+                    .to_string(),
+            }),
+            "check refuses a prune mode that reaches the range at the tip"
+        );
 
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
@@ -688,5 +730,218 @@ mod tests {
             }),
             "v2 without changeset static files fails closed"
         );
+        let files = factory.static_file_provider();
+        let mut accounts =
+            files.latest_writer(StaticFileSegment::AccountChangeSets).expect("account writer");
+        for block in 0..=39 {
+            accounts.append_account_changeset(vec![], block).expect("account changeset");
+        }
+        accounts.commit().expect("account changesets commit");
+        drop(accounts);
+        assert_eq!(
+            eligibility.check(&factory.provider().unwrap(), &config),
+            Err(BackfillError::SourceIneligible {
+                segment: 2,
+                family: "storage changesets",
+                reason: "static files cover None..=None, not blocks 16..=39".to_string(),
+            }),
+            "v2 with account but no storage changeset static files fails closed"
+        );
+    }
+
+    /// A datadir of the test chain as `archive-backfill` opens it: genesis initialized with
+    /// storage v1, empty headers through `best`, then `finalized` as the exact `LastFinalizedBlock` row (a safe row only when
+    /// `None`), the `Finish` checkpoint at `best` and, when given, one prune checkpoint.
+    fn datadir(
+        chain_spec: &Arc<BaseChainSpec>,
+        finalized: Option<u64>,
+        best: u64,
+        pruned: Option<(PruneSegment, PruneCheckpoint)>,
+    ) -> (tempfile::TempDir, BaseProviderFactory) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let static_files = dir.path().join("static_files");
+        std::fs::create_dir_all(&static_files).expect("static files dir");
+        let db = init_db(
+            dir.path().join("db"),
+            DatabaseArguments::new(ClientVersion::default())
+                .with_geometry_max_size(Some(64 * 1024 * 1024)),
+        )
+        .expect("db");
+        let factory = ProviderFactory::new(
+            db,
+            Arc::clone(chain_spec),
+            StaticFileProvider::read_write(static_files).expect("static files"),
+            RocksDBBuilder::new(dir.path().join("rocksdb"))
+                .with_default_tables()
+                .build()
+                .expect("rocksdb"),
+            reth_tasks::Runtime::test(),
+        )
+        .expect("factory");
+        init_genesis_with_settings(&factory, StorageSettings::v1()).expect("genesis");
+        // Headers through `best`, so the provider over the datadir opens at its head.
+        let files = factory.static_file_provider();
+        let mut headers = files.latest_writer(StaticFileSegment::Headers).expect("header writer");
+        let mut parent_hash = chain_spec.genesis_hash();
+        for number in 1..=best {
+            let header = alloy_consensus::Header { number, parent_hash, ..Default::default() };
+            parent_hash = header.hash_slow();
+            headers.append_header(&header, &parent_hash).expect("header");
+        }
+        headers.commit().expect("headers commit");
+        drop(headers);
+        let rw = factory.provider_rw().expect("rw");
+        match finalized {
+            Some(block) => rw.save_finalized_block_number(block).expect("finalized"),
+            None => rw.save_safe_block_number(best).expect("safe"),
+        }
+        rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(best)).expect("head");
+        if let Some((segment, checkpoint)) = pruned {
+            rw.save_prune_checkpoint(segment, checkpoint).expect("prune checkpoint");
+        }
+        rw.commit().expect("commit");
+        (dir, factory)
+    }
+
+    /// A1/A2/A5 at the job level: on an empty namespace with provisioning on and valid genesis
+    /// and finality, each disqualifier (a contract-log filter, or bodies, receipts or history
+    /// pruned into segment 0) fails with the exact `SourceIneligible` before any put, the config
+    /// row included; so does a safe-only finality row under a `--to-block` cap. Controls: with
+    /// no disqualifier the job provisions, and a `--to-block` below the first whole segment
+    /// is the frozen target of `NoWork`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn job_checks_the_source_before_any_put() {
+        let (simulator, url) = exoware_simulator::open_temp().await.expect("simulator starts");
+        let chain_spec =
+            Arc::new(BaseChainSpec::from_genesis(base_test_utils::build_test_genesis()));
+        let checkpoint = |block, mode| PruneCheckpoint {
+            block_number: Some(block),
+            tx_number: None,
+            prune_mode: mode,
+        };
+        let ineligible = |family, reason: &str| {
+            Err(BackfillError::SourceIneligible { segment: 0, family, reason: reason.to_string() })
+        };
+        let cases = [
+            (
+                "contract logs",
+                Some(39),
+                Some((PruneSegment::ContractLogs, checkpoint(0, PruneMode::Before(1)))),
+                None,
+                ineligible(
+                    "receipts",
+                    "receipts are pruned by a contract-log filter (Before(1)); every receipt is \
+                     needed",
+                ),
+            ),
+            (
+                "bodies",
+                Some(39),
+                Some((PruneSegment::Bodies, checkpoint(3, PruneMode::Before(4)))),
+                None,
+                ineligible("bodies", "Bodies is pruned through block 3"),
+            ),
+            (
+                "receipts",
+                Some(39),
+                Some((PruneSegment::Receipts, checkpoint(3, PruneMode::Before(4)))),
+                None,
+                ineligible("receipts", "Receipts is pruned through block 3"),
+            ),
+            (
+                "account history",
+                Some(39),
+                Some((PruneSegment::AccountHistory, checkpoint(3, PruneMode::Before(4)))),
+                None,
+                ineligible("account changesets", "AccountHistory is pruned through block 3"),
+            ),
+            (
+                "storage history",
+                Some(39),
+                Some((PruneSegment::StorageHistory, checkpoint(3, PruneMode::Before(4)))),
+                None,
+                ineligible("storage changesets", "StorageHistory is pruned through block 3"),
+            ),
+            ("safe only", None, None, Some("20"), Err(BackfillError::NoFinality)),
+            (
+                "cap below a whole segment",
+                Some(39),
+                None,
+                Some("6"),
+                Ok(BackfillOutcome::NoWork { next: 0, target_block: 6 }),
+            ),
+        ];
+        for (index, (case, finalized, pruned, to_block, expected)) in cases.into_iter().enumerate()
+        {
+            let namespace = format!("bf-job-{index}/");
+            let (_dir, factory) = datadir(&chain_spec, finalized, 39, pruned);
+            let provider = BlockchainProvider::new(factory.clone()).expect("provider");
+            let mut flags = vec![
+                "--archive.exoware.url",
+                &url,
+                "--archive.exoware.namespace",
+                &namespace,
+                "--archive.exoware.segment-blocks",
+                "8",
+                "--archive.exoware.provision",
+            ];
+            if let Some(to_block) = to_block {
+                flags.extend(["--to-block", to_block]);
+            }
+            let job = ArchiveBackfill {
+                args: parse(&flags).expect("flags"),
+                chain_spec: Arc::clone(&chain_spec),
+            };
+            let outcome = job.run(&factory, provider, std::future::pending()).await;
+            assert_eq!(outcome, expected, "{case}: outcome");
+            let store =
+                ExowareStore::connect(&url, &namespace, Duration::from_secs(5)).expect("store");
+            let rows = ExowareArchive::<ExowareStore>::range_all(
+                &store.session(),
+                &Default::default(),
+                &Default::default(),
+                1_000,
+            )
+            .await
+            .expect("namespace scan");
+            let provisioned = expected.is_ok();
+            assert_eq!(
+                rows.len(),
+                usize::from(provisioned),
+                "{case}: {} row in the namespace",
+                if provisioned { "only the config" } else { "no" }
+            );
+        }
+
+        let namespace = "bf-job-control/";
+        let (_dir, factory) = datadir(&chain_spec, Some(39), 39, None);
+        let provider = BlockchainProvider::new(factory.clone()).expect("provider");
+        let args = parse(&[
+            "--archive.exoware.url",
+            &url,
+            "--archive.exoware.namespace",
+            namespace,
+            "--archive.exoware.segment-blocks",
+            "8",
+            "--archive.exoware.provision",
+        ])
+        .expect("flags");
+        let config = args
+            .archive
+            .archive_config(chain_spec.chain().id(), chain_spec.genesis_hash())
+            .expect("config");
+        let job = ArchiveBackfill { args, chain_spec: Arc::clone(&chain_spec) };
+        let outcome = job.run(&factory, provider, std::future::pending()).await;
+        assert!(
+            matches!(outcome, Err(BackfillError::Archive(_))),
+            "control: an eligible source without blocks fails while publishing, got {outcome:?}"
+        );
+        let store = ExowareStore::connect(&url, namespace, Duration::from_secs(5)).expect("store");
+        assert_eq!(
+            ExowareArchive::<ExowareStore>::read_config(&store.session()).await,
+            Ok(Some(config)),
+            "control: an eligible source is provisioned, so the scan sees puts"
+        );
+        simulator.abort();
     }
 }

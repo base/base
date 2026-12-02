@@ -1629,10 +1629,13 @@ const BACKFILL_CHILD_DATADIR: &str = "ARCHIVE_BACKFILL_CHILD_DATADIR";
 const BACKFILL_CHILD_ARGS: &str = "ARCHIVE_BACKFILL_CHILD_ARGS";
 
 /// The `archive-backfill` job as its own OS process, started by
-/// [`backfill_from_datadir_serves_a_pruned_reader`] through this test binary. It parses the
-/// command's flags, opens the datadir read-only next to the running node and runs the job,
-/// printing whether the datadir uses storage v2 and the outcome. Without the environment
-/// variables (a plain `--ignored` run) it does nothing.
+/// [`backfill_from_datadir_serves_a_pruned_reader`] through this test binary: a
+/// library-process harness, not the `base archive-backfill` binary. It parses the job's
+/// [`ArchiveBackfillArgs`] (not `ArchiveBackfillCommand` or the app's dispatch, which the cli
+/// crate's unit tests cover), opens the datadir read-only next to the running node with
+/// [`ArchiveBackfill::open_source`] and runs [`ArchiveBackfill::run`], printing whether the
+/// datadir uses storage v2 and the outcome. Without the environment variables (a plain
+/// `--ignored` run) it does nothing; the parent's assertions then fail.
 #[test]
 #[ignore = "started as a child process by backfill_from_datadir_serves_a_pruned_reader"]
 fn backfill_child_process() {
@@ -1699,28 +1702,82 @@ async fn run_backfill_process(datadir: &std::path::Path, flags: String) -> Strin
     stdout
 }
 
-/// Archive backfill, end to end. An unpruned source node and a pruned reader, both with no
-/// exporter, build the same chain block for block. The `archive-backfill` job runs as a
-/// separate process on the live source datadir (storage v2, with account and storage
-/// changesets): once when persisted finality covers three segments, then again near the tip
-/// with a window of three to resume, verifying the published segments first. The reader then
-/// prunes the compared blocks and serves each request from the backfilled archive exactly as
-/// the unpruned source answers it.
+/// Waits until `harness`'s datadir has persisted an exact finalized block and an execution
+/// head of at least `block` each, advancing the chain one block at a time through `advance`
+/// when it stalls; returns the persisted head.
+async fn wait_for_persisted_finality<F, Fut>(
+    harness: &TestHarness,
+    block: u64,
+    advance: F,
+) -> base_exoware_archive_rpc::PersistedHead
+where
+    F: Fn(u64) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    use base_exoware_archive_rpc::PersistedHead;
+    use reth_storage_api::DatabaseProviderFactory;
+
+    let provider = harness.blockchain_provider();
+    for _ in 0..20 {
+        for _ in 0..50 {
+            let ro = provider.database_provider_ro().expect("read-only provider");
+            if let Ok(head) = PersistedHead::read(&ro)
+                && head.finalized >= block
+                && head.best >= block
+            {
+                return head;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        advance(1).await;
+    }
+    panic!("persisted finality never reached block {block}");
+}
+
+/// Segment numbers of every stored marker, in order.
+async fn stored_markers(store: &ExowareStore) -> Vec<u64> {
+    ExowareArchive::<ExowareStore>::range_all(
+        &store.session(),
+        &ArchiveKey::marker(0),
+        &ArchiveKey::marker(u64::MAX),
+        1_000,
+    )
+    .await
+    .expect("marker scan")
+    .iter()
+    .filter_map(|(key, _)| ArchiveKey::number(key))
+    .collect()
+}
+
+/// Archive backfill, end to end. An unpruned source node with no archive extension (so its
+/// answers are local only) and a pruned reader with no exporter build the same chain block for
+/// block, with a contract call in block [`RESUMED_BLOCK`] of segment 2. The `archive-backfill`
+/// job runs as a separate process on the live source datadir (storage v2, with account and
+/// storage changesets), each time after the datadir's persisted finality passes its
+/// non-boundary `--to-block` cap by more than a segment: first capped at block 22 (markers
+/// exactly 0..=1), then capped at block 77 near the tip, with a window of three, resuming
+/// from the highest marker and verifying the published segments first (markers exactly
+/// 0..=8). Before the resume the reader has pruned block [`RESUMED_BLOCK`] and refuses its
+/// body and its state with 4444, so it can neither serve them locally nor find them in the
+/// archive; after it, the
+/// reader serves that block, its transaction, log and state change, and the early active
+/// blocks from the backfilled archive exactly as the source answers them.
 #[tokio::test(flavor = "multi_thread")]
 async fn backfill_from_datadir_serves_a_pruned_reader() {
     use reth_storage_api::{ChangeSetReader, StorageChangeSetReader};
+
+    /// Block of segment 2 holding a contract call, published only by the resumed run.
+    const RESUMED_BLOCK: u64 = 20;
 
     tokio::time::timeout(E2E_TIMEOUT, async {
         let (simulator, url) = exoware_simulator::open_temp().await.expect("simulator starts");
         let store = ExowareStore::connect(&url, NAMESPACE, Duration::from_secs(5)).expect("store");
         let chain_spec = Arc::new(BaseChainSpec::from_genesis(build_test_genesis()));
-        let source = archive_node(
-            Arc::clone(&chain_spec),
-            LocalNodeRetention::default(),
-            archive_args(&url, false),
-            None,
-        )
-        .await;
+        let source = archive_builder(Arc::clone(&chain_spec), LocalNodeRetention::default(), None)
+            .with_ext::<TxBaseRpcExtension>(())
+            .build()
+            .await
+            .expect("source starts");
         let reader = archive_node(
             Arc::clone(&chain_spec),
             short_retention(),
@@ -1743,13 +1800,22 @@ async fn backfill_from_datadir_serves_a_pruned_reader() {
                 );
             }
         };
-        let (contract, tx_hashes) = build_active_blocks(&source).await;
+        let (contract, mut tx_hashes) = build_active_blocks(&source).await;
         assert_eq!(
             build_active_blocks(&reader).await,
             (contract, tx_hashes.clone()),
             "both nodes get the same active blocks"
         );
-        advance(3 * BLOCKS_PER_SEGMENT + 2 - ACTIVE_BLOCKS).await;
+        advance(RESUMED_BLOCK - 1 - ACTIVE_BLOCKS).await;
+        // Alice's next nonce after the active blocks' two transactions each.
+        let (resumed_call, resumed_hash) = contract_call(contract, 777, 2 * ACTIVE_BLOCKS);
+        let resumed_txs =
+            vec![l1_info_deposit(RESUMED_BLOCK), base_time_deposit(RESUMED_BLOCK), resumed_call];
+        for node in [&source, &reader] {
+            node.build_block_from_transactions(resumed_txs.clone()).await.expect("resumed block");
+        }
+        tx_hashes.push(resumed_hash);
+        advance(3 * BLOCKS_PER_SEGMENT + 2 - RESUMED_BLOCK).await;
         let provider = source.blockchain_provider();
         let changed = |n| {
             (
@@ -1757,11 +1823,13 @@ async fn backfill_from_datadir_serves_a_pruned_reader() {
                 provider.storage_changeset(n).expect("storage changes").len(),
             )
         };
-        let (accounts, slots) = changed(ACTIVE_BLOCKS);
-        assert!(
-            accounts > 0 && slots > 0,
-            "an active block changes accounts and storage, got {accounts} and {slots}"
-        );
+        for block in [ACTIVE_BLOCKS, RESUMED_BLOCK] {
+            let (accounts, slots) = changed(block);
+            assert!(
+                accounts > 0 && slots > 0,
+                "block {block} changes accounts and storage, got {accounts} and {slots}"
+            );
+        }
 
         let flags = |extra: &str| {
             format!(
@@ -1770,33 +1838,35 @@ async fn backfill_from_datadir_serves_a_pruned_reader() {
                  {extra}"
             )
         };
-        // Finality is persisted by the engine after the head; retry until three segments are
-        // published, each run resuming from the highest marker.
-        let mut runs = 0;
-        loop {
-            let stdout = run_backfill_process(source.datadir(), flags("")).await;
-            assert!(stdout.contains("storage_v2=true"), "the source uses storage v2: {stdout}");
-            runs += 1;
-            let highest = ExowareArchive::<ExowareStore>::highest_marker(&store.session())
-                .await
-                .expect("marker read")
-                .map(|h| h.segment);
-            if highest >= Some(2) {
-                break;
-            }
-            assert!(runs < 20, "three segments are backfilled within 20 runs, got {highest:?}");
-            advance(1).await;
-        }
+        // Finality covers three segments, so a run ignoring the cap would publish segment 2.
+        wait_for_persisted_finality(&source, 3 * BLOCKS_PER_SEGMENT, advance).await;
+        let stdout = run_backfill_process(source.datadir(), flags("--to-block 22")).await;
+        assert!(stdout.contains("storage_v2=true"), "the source uses storage v2: {stdout}");
+        assert!(
+            stdout.contains("outcome=Ok(Completed { segments: 2, "),
+            "the first run publishes segments 0 and 1 below the cap: {stdout}"
+        );
+        assert_eq!(stored_markers(&store).await, vec![0, 1], "markers exactly 0..=1");
 
         let blocks: Vec<(u64, B256)> = (1..=ACTIVE_BLOCKS + 2)
+            .chain([RESUMED_BLOCK])
             .map(|n| {
                 let block = provider.block_by_number(n).expect("read").expect("block exists");
                 (n, alloy_primitives::Sealable::hash_slow(&block.header))
             })
             .collect();
+        let resumed_tag = format!("0x{RESUMED_BLOCK:x}");
+        let resumed_block_hash = blocks.last().expect("resumed block").1;
+        let resumed_requests = vec![
+            ("eth_getBlockByNumber", json!([resumed_tag, true])),
+            ("eth_getBlockReceipts", json!([resumed_tag])),
+            ("eth_getLogs", json!([{ "blockHash": resumed_block_hash }])),
+            ("eth_getStorageAt", json!([contract, "0x0", resumed_tag])),
+        ];
         let requests: Vec<_> = number_requests(&blocks, contract, true)
             .into_iter()
             .chain(hash_requests(&blocks, &tx_hashes))
+            .chain(resumed_requests.clone())
             .collect();
         let source_client = source.rpc_client().expect("source rpc client");
         let mut expected = Vec::with_capacity(requests.len());
@@ -1808,27 +1878,17 @@ async fn backfill_from_datadir_serves_a_pruned_reader() {
             );
             expected.push(value);
         }
+        assert_eq!(
+            call(&source_client, "eth_getStorageAt", json!([contract, "0x0", resumed_tag])).await,
+            json!(B256::from(U256::from(777))),
+            "the resumed block stores 777"
+        );
 
         // Grow past the reader's retention, then resume with a window of three, verifying the
         // published segments first.
         while source.latest_block().number < TIP {
             advance(BLOCKS_PER_SEGMENT).await;
         }
-        let stdout = run_backfill_process(
-            source.datadir(),
-            flags("--concurrency 3 --verify-existing --from-segment 0"),
-        )
-        .await;
-        assert!(stdout.contains("outcome=Ok(Completed"), "the resumed run publishes: {stdout}");
-        let highest = ExowareArchive::<ExowareStore>::highest_marker(&store.session())
-            .await
-            .expect("marker read")
-            .map(|h| h.segment);
-        assert!(
-            highest >= Some(TIP / BLOCKS_PER_SEGMENT - 3),
-            "the resumed run reaches the finalized head, got {highest:?}"
-        );
-
         let reader_provider = reader.blockchain_provider();
         for segment in [
             PruneSegment::Bodies,
@@ -1841,11 +1901,35 @@ async fn backfill_from_datadir_serves_a_pruned_reader() {
                 .expect("checkpoint read")
                 .and_then(|c| c.block_number);
             assert!(
-                checkpoint.is_some_and(|c| c >= ACTIVE_BLOCKS + 2),
+                checkpoint.is_some_and(|c| c >= RESUMED_BLOCK),
                 "the reader pruned {segment} through every compared block, got {checkpoint:?}"
             );
         }
         let reader_client = reader.rpc_client().expect("reader rpc client");
+        // Receipts of a partly pruned static file may still be local; the block body and the
+        // state at the block are not.
+        for (method, params) in [&resumed_requests[0], &resumed_requests[3]] {
+            let value = call(&reader_client, method, params.clone()).await;
+            assert_eq!(
+                value["code"],
+                json!(PRUNED_HISTORY),
+                "before the resume the reader can answer {method} {params} neither locally nor \
+                 from the archive, got {value}"
+            );
+        }
+        // Finality passes the cap's segment, so a run ignoring the cap would publish segment 9.
+        wait_for_persisted_finality(&source, 11 * BLOCKS_PER_SEGMENT - 1, advance).await;
+        let stdout = run_backfill_process(
+            source.datadir(),
+            flags("--concurrency 3 --verify-existing --from-segment 0 --to-block 77"),
+        )
+        .await;
+        assert!(
+            stdout.contains("outcome=Ok(Completed { segments: 7, "),
+            "the resumed run publishes segments 2..=8 below the cap: {stdout}"
+        );
+        assert_eq!(stored_markers(&store).await, (0..=8).collect::<Vec<_>>(), "markers 0..=8");
+
         for ((method, params), want) in requests.iter().zip(&expected) {
             assert_eq!(
                 &call(&reader_client, method, params.clone()).await,

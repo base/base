@@ -290,7 +290,7 @@ impl RowBuilder {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use sha2::Digest;
 
     use super::*;
@@ -299,7 +299,7 @@ mod tests {
     /// Pinned digest of segment 1 of the standard fixture (Canyon activates inside it): SHA-256
     /// over the per-family digests in family-byte order. A change here is a format change and
     /// needs a new generation.
-    const GOLDEN_SEGMENT_1_DIGEST: &str =
+    pub(crate) const GOLDEN_SEGMENT_1_DIGEST: &str =
         "0x3f7755aace8eb0de574825c0b04e1cfe575a3b27a145d45c5a99d3962c6a8e79";
 
     /// Building twice, including from an independently built fixture, gives byte-identical

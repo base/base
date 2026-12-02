@@ -312,7 +312,10 @@ impl BackfillPlan {
         } else {
             self.verify.start
         };
-        let last = self.publish.as_ref().map_or(self.verify.end.checked_sub(1)?, |p| *p.end());
+        let last = match &self.publish {
+            Some(publish) => *publish.end(),
+            None => self.verify.end.checked_sub(1)?,
+        };
         Some(first..=last)
     }
 }
@@ -2512,14 +2515,27 @@ mod tests {
     }
 
     /// A10: backfill at N = 1 and N = 4 writes exactly the rows and markers of the sequential
-    /// step loop, and a second run has no work and issues no put.
+    /// step loop, its persisted marker 1 carries the pinned golden digest, and a second run has
+    /// no work and issues no put. Order, speculation, the window and skip reads are left to
+    /// their dedicated tests.
     #[tokio::test(flavor = "multi_thread")]
     async fn backfill_matches_sequential_export() {
         bounded(async {
             let sim = TestSimulator::start().await;
             let fixture = Arc::new(ChainFixture::standard());
             let config = fixture.config(TEST_N, 0, None);
-            let clean = clean_dump(&sim, "bf-parity-clean/", &fixture, 4).await;
+            let stepped = sim.archive("bf-parity-step/", &config).await;
+            let node = FixtureNode {
+                finalized: BACKFILL_TARGET - 1,
+                ..FixtureNode::new(Arc::clone(&fixture))
+            };
+            let stepper = publisher(stepped.clone(), node, config).await;
+            let mut advanced = 0;
+            while let StepOutcome::Advanced { .. } = stepper.step().await.expect("step") {
+                advanced += 1;
+            }
+            assert_eq!(advanced, 5, "the step loop publishes segments 0..=4, then waits");
+            let clean = dump(stepped.store.as_ref()).await;
             for concurrency in [1, 4] {
                 let plain = sim.archive(&format!("bf-parity-{concurrency}/"), &config).await;
                 let faulty = Arc::new(FaultyStore::new(Arc::clone(&plain.store), vec![]));
@@ -2541,6 +2557,14 @@ mod tests {
                 assert!(
                     dump(plain.store.as_ref()).await == clean,
                     "N = {concurrency}: byte-identical to the sequential export"
+                );
+                assert_eq!(
+                    ExowareArchive::<ExowareStore>::marker(&plain.store.session(), 1)
+                        .await
+                        .expect("marker read")
+                        .map(|marker| marker.digest.to_string()),
+                    Some(crate::rows::tests::GOLDEN_SEGMENT_1_DIGEST.to_string()),
+                    "N = {concurrency}: the persisted marker 1 has the golden digest"
                 );
                 let puts = faulty.put_count();
                 assert_eq!(
@@ -2609,6 +2633,11 @@ mod tests {
                 BackfillPlan { verify: 1..3, publish: None }.source_segments(),
                 Some(1..=2),
                 "verification alone reads the verified segments"
+            );
+            assert_eq!(
+                BackfillPlan { verify: 0..0, publish: Some(0..=4) }.source_segments(),
+                Some(0..=4),
+                "a fresh archive reads every published segment"
             );
             assert_eq!(
                 BackfillPlan { verify: 3..3, publish: None }.source_segments(),
@@ -2681,12 +2710,29 @@ mod tests {
             let p = faulty_publisher(&faulty, node, config, fast_options()).await;
             let observe = async {
                 gate.reached(1).await;
-                until(|| (2..=4).all(|segment| any_put(&faulty, PutMatch::IndexRowsOf(segment))))
-                    .await;
-                let stored = dump(plain.store.as_ref()).await;
+                // Index rows of every speculative segment have landed in the real store (not
+                // just been attempted), and so has block 8's audit sentinel row.
+                let stored = loop {
+                    let stored = dump(plain.store.as_ref()).await;
+                    let indexed = |segment| {
+                        stored.iter().any(|(key, _)| {
+                            ArchiveKey::number(key) == Some(segment)
+                                && ArchiveKey::family(key)
+                                    .is_some_and(|family| Family::INDEX.contains(&family))
+                        })
+                    };
+                    if (1..=4).all(indexed) {
+                        break stored;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                };
                 assert!(
                     stored.iter().any(|(key, _)| *key == ArchiveKey::block(Family::Header, 16)),
                     "rows of segment 2 are in the store"
+                );
+                assert!(
+                    stored.iter().any(|(key, _)| *key == ArchiveKey::block(Family::Header, 8)),
+                    "block 8's sentinel row is in the store"
                 );
                 assert_eq!(highest(&plain).await, Some(0), "marker 1 is held");
 
@@ -2719,23 +2765,27 @@ mod tests {
                     addresses: vec![],
                     topics: Default::default(),
                 };
-                assert!(
-                    matches!(
-                        r.logs(&filter).await,
-                        Err(ArchiveError::NotArchived { block: 16, .. })
-                    ),
+                assert_eq!(
+                    r.logs(&filter).await.unwrap_err(),
+                    ArchiveError::NotArchived { block: 16, highest: Some(7) },
                     "log ranges stop at H"
                 );
                 let sparse = fixture.sparse;
                 assert_eq!(
-                    r.account_at(sparse, 7).await.unwrap(),
-                    fixture.states[7].accounts.get(&sparse).copied(),
-                    "the state at H comes from the node"
+                    fixture.states[3].accounts.get(&sparse),
+                    fixture.states[7].accounts.get(&sparse),
+                    "the sparse account does not change in 4..=7"
+                );
+                assert_eq!(
+                    r.account_at(sparse, 3).await.unwrap(),
+                    fixture.states[3].accounts.get(&sparse).copied(),
+                    "the state below H with no archived change after it comes from the node"
                 );
                 assert_eq!(
                     std::mem::take(&mut *state_reads.lock().unwrap()),
                     vec![7],
-                    "state falls back at the old H = 7, ignoring the unmarked change at 8"
+                    "state at block 3 falls back at the old H = 7, not at block 3, ignoring the \
+                     unmarked change at 8"
                 );
                 let auditor = SegmentAuditor::new(plain.clone(), config, fixture.verifier());
                 assert!(
@@ -2757,6 +2807,18 @@ mod tests {
                 matches!(outcome, Ok(BackfillOutcome::Completed { segments: 5, .. })),
                 "completes after the release, got {outcome:?}"
             );
+            let marker_order: Vec<_> = faulty
+                .put_rows()
+                .iter()
+                .filter_map(|rows| {
+                    rows.iter().find_map(|(key, _)| {
+                        (ArchiveKey::family(key) == Some(Family::Marker))
+                            .then(|| ArchiveKey::number(key))
+                            .flatten()
+                    })
+                })
+                .collect();
+            assert_eq!(marker_order, vec![0, 1, 2, 3, 4], "markers are put once each, in order");
             assert!(dump(plain.store.as_ref()).await == clean, "byte-identical after release");
         })
         .await;
@@ -2888,9 +2950,17 @@ mod tests {
             let header_reads = Arc::clone(&node.header_reads);
             let options = PublisherOptions { export_batch_blocks: 1, ..fast_options() };
             let p = faulty_publisher(&faulty, node, config, options).await;
+            // Release marker 0 once segment 3, launched after segment 2, has written its index
+            // rows, or as soon as any row of segment 2 is put; either way without waiting on the
+            // predecessor-header read under test.
             let release = async {
                 gate.reached(1).await;
-                until(|| header_reads.lock().unwrap().contains(&15)).await;
+                until(|| {
+                    any_put(&faulty, PutMatch::IndexRowsOf(3))
+                        || any_put(&faulty, PutMatch::BlockRows { first: 16, last: 23 })
+                })
+                .await;
+                assert!(header_reads.lock().unwrap().contains(&15), "block 15's header was read");
                 gate.release(1);
             };
             let (outcome, ()) =
@@ -2964,8 +3034,9 @@ mod tests {
     }
 
     /// A7: with a slow head-of-line segment, the window counts finished segments waiting for
-    /// their commit, so no segment past the first N is loaded or written until the head
-    /// commits.
+    /// their commit: once segments 1..=3 have written their rows behind the held segment 0, no
+    /// load or write of segment 4 is seen within a 200 ms quiet period. A timing check, not a
+    /// scheduler trace: a launch delayed past the quiet period would go unseen.
     #[tokio::test(flavor = "multi_thread")]
     async fn backfill_window_is_bounded() {
         bounded(async {
@@ -2987,9 +3058,11 @@ mod tests {
                 // freed slot time to launch segment 4.
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 let reads = header_reads.lock().unwrap().clone();
-                assert!(
-                    !reads.iter().any(|block| (32..39).contains(block)),
-                    "segment 4 is not loaded while 4 segments are in the window: {reads:?}"
+                assert_eq!(
+                    reads.iter().filter(|block| (32..=39).contains(*block)).collect::<Vec<_>>(),
+                    vec![&39],
+                    "segment 4 is not loaded while 4 segments are in the window; only the \
+                     preflight reads block 39's header: {reads:?}"
                 );
                 assert!(
                     !any_put(&faulty, PutMatch::BlockRows { first: 32, last: 39 }),
@@ -3008,8 +3081,8 @@ mod tests {
         .await;
     }
 
-    /// A7: at N = 1 the next batch is loaded while the current batch's puts are in flight;
-    /// the live path loads it only after them.
+    /// A7: at N = 1 the next batch's load begins while the current batch's puts are in flight;
+    /// the live path does not begin it within a 200 ms quiet period during them.
     #[tokio::test(flavor = "multi_thread")]
     async fn sequential_backfill_prefetches_next_batch() {
         bounded(async {
@@ -3060,8 +3133,10 @@ mod tests {
         .await;
     }
 
-    /// A10: shutdown while a put's outcome is unknown ends the run without a marker past the
-    /// committed ones, and a rerun completes byte-identically.
+    /// A10: shutdown signaled once segment 2's first put has landed and lost its ack (the
+    /// writer is in its 30 s recheck backoff) and markers 0 and 1 are committed ends the run
+    /// with exactly those two markers and the landed row, and a rerun commits the other three
+    /// byte-identically. Draining blocking work at shutdown is not covered here.
     #[tokio::test(flavor = "multi_thread")]
     async fn backfill_shutdown_during_ambiguous_put() {
         bounded(async {
@@ -3083,9 +3158,17 @@ mod tests {
             };
             let node = FixtureNode::new(Arc::clone(&fixture));
             let p = faulty_publisher(&faulty, node, config, slow).await;
+            let landed = || async {
+                let stored = dump(plain.store.as_ref()).await;
+                stored.iter().any(|(key, _)| *key == ArchiveKey::block(Family::Header, 16))
+            };
             let shutdown = async {
-                until(|| any_put(&faulty, PutMatch::BlockRows { first: 16, last: 23 })).await;
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                loop {
+                    if highest(&plain).await == Some(1) && landed().await {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
             };
             let started = Instant::now();
             let outcome = p.backfill(backfill_request(4), shutdown).await;
@@ -3093,12 +3176,15 @@ mod tests {
             let Ok(BackfillOutcome::Interrupted { committed, .. }) = outcome else {
                 panic!("interrupted, got {outcome:?}");
             };
-            assert!(committed <= 2, "segment 2 cannot commit, committed {committed}");
-            assert_eq!(
-                highest(&plain).await,
-                committed.checked_sub(1),
-                "no marker past the committed segments"
-            );
+            assert_eq!(committed, 2, "markers 0 and 1 are committed, segment 2 is not");
+            let markers: Vec<_> = dump(plain.store.as_ref())
+                .await
+                .iter()
+                .filter(|(key, _)| ArchiveKey::family(key) == Some(Family::Marker))
+                .filter_map(|(key, _)| ArchiveKey::number(key))
+                .collect();
+            assert_eq!(markers, vec![0, 1], "exactly markers 0 and 1 are stored");
+            assert!(landed().await, "segment 2's applied row stays in the store");
             let p = faulty_publisher(
                 &faulty,
                 FixtureNode::new(Arc::clone(&fixture)),
@@ -3108,10 +3194,157 @@ mod tests {
             .await;
             let outcome = p.backfill(backfill_request(4), std::future::pending()).await;
             assert!(
-                matches!(outcome, Ok(BackfillOutcome::Completed { segments, .. }) if segments == 5 - committed),
-                "the rerun completes the rest, got {outcome:?}"
+                matches!(outcome, Ok(BackfillOutcome::Completed { segments: 3, .. })),
+                "the rerun commits segments 2..=4, got {outcome:?}"
             );
             assert!(dump(plain.store.as_ref()).await == clean, "byte-identical");
+        })
+        .await;
+    }
+
+    /// A3 anchors: a highest marker whose last hash is not the next segment's first parent is
+    /// refused before any put of any segment, even at N = 4 with the next segment's header
+    /// read slowed so speculative later segments would get to write first; and marker `k − 1`
+    /// changing after `k`'s rows are written is caught at `k`'s commit, which puts no marker.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn backfill_linkage_anchors() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture.config(TEST_N, 0, None);
+            let seeded = |namespace: &'static str, last_hash| {
+                let (sim, fixture) = (&sim, &fixture);
+                async move {
+                    let plain = sim.archive(namespace, &config).await;
+                    publish_through(&plain, fixture, config, 1).await;
+                    let marker_1 =
+                        ExowareArchive::<ExowareStore>::marker(&plain.store.session(), 1)
+                            .await
+                            .expect("marker read")
+                            .expect("marker 1");
+                    let moved = SegmentMarker { last_hash, ..marker_1 };
+                    (plain, moved)
+                }
+            };
+
+            let (plain, bogus) = seeded("bf-anchor-highest/", B256::repeat_byte(0x99)).await;
+            plain
+                .store
+                .put(&[(ArchiveKey::marker(1), Bytes::from(bogus.encode()))])
+                .await
+                .expect("bogus highest marker");
+            let faulty = Arc::new(FaultyStore::new(Arc::clone(&plain.store), vec![]));
+            let mut node = FixtureNode::new(Arc::clone(&fixture));
+            node.header_delays.insert(16, Duration::from_millis(300));
+            let options = PublisherOptions { export_batch_blocks: 1, ..fast_options() };
+            let p = faulty_publisher(&faulty, node, config, options).await;
+            assert_eq!(
+                p.backfill(backfill_request(4), std::future::pending()).await,
+                Err(ArchiveError::LinkageQuarantined {
+                    segment: 2,
+                    predecessor_hash: bogus.last_hash,
+                    parent_hash: fixture.blocks[15].hash(),
+                }),
+                "a wrong highest marker is refused"
+            );
+            assert_eq!(faulty.put_count(), 0, "no put of any segment");
+
+            let (plain, moved) = seeded("bf-anchor-commit/", B256::repeat_byte(0x98)).await;
+            let faulty = Arc::new(
+                FaultyStore::new(Arc::clone(&plain.store), vec![]).with_injection(Injection {
+                    when: PutMatch::IndexRowsOf(2),
+                    rows: vec![(ArchiveKey::marker(1), Bytes::from(moved.encode()))],
+                    times: 1,
+                }),
+            );
+            let options = PublisherOptions { export_batch_blocks: 2, ..fast_options() };
+            let node = FixtureNode::new(Arc::clone(&fixture));
+            let p = faulty_publisher(&faulty, node, config, options).await;
+            assert_eq!(
+                p.backfill(backfill_request(1), std::future::pending()).await,
+                Err(ArchiveError::LinkageQuarantined {
+                    segment: 2,
+                    predecessor_hash: moved.last_hash,
+                    parent_hash: fixture.blocks[15].hash(),
+                }),
+                "marker 1 changed after segment 2's rows is caught at the commit"
+            );
+            assert_eq!(
+                count_puts(&faulty, PutMatch::IndexRowsOf(2)),
+                1,
+                "segment 2's rows were written in full"
+            );
+            assert_eq!(count_puts(&faulty, PutMatch::Marker), 0, "no marker is put");
+        })
+        .await;
+    }
+
+    /// A8: an older marker with a wrong digest under a valid highest marker is only read when
+    /// verification is asked for. With `verify_existing` the run quarantines on it before any
+    /// put; without, it resumes after the highest marker without reading the source or the
+    /// store for the skipped segments.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn backfill_verifies_only_when_asked() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture.config(TEST_N, 0, None);
+            let plain = sim.archive("bf-verify/", &config).await;
+            publish_through(&plain, &fixture, config, 1).await;
+            let marker_0 = ExowareArchive::<ExowareStore>::marker(&plain.store.session(), 0)
+                .await
+                .expect("marker read")
+                .expect("marker 0");
+            let bad = SegmentMarker { digest: B256::repeat_byte(0xdd), ..marker_0 };
+            plain
+                .store
+                .put(&[(ArchiveKey::marker(0), Bytes::from(bad.encode()))])
+                .await
+                .expect("bad older marker");
+            let from_zero = |verify_existing| BackfillRequest {
+                from_segment: Some(0),
+                verify_existing,
+                ..backfill_request(1)
+            };
+
+            let faulty = Arc::new(FaultyStore::new(Arc::clone(&plain.store), vec![]));
+            let node = FixtureNode::new(Arc::clone(&fixture));
+            let p = faulty_publisher(&faulty, node, config, fast_options()).await;
+            assert_eq!(
+                p.backfill(from_zero(true), std::future::pending()).await,
+                Err(ArchiveError::Quarantined {
+                    segment: 0,
+                    stored: bad.digest,
+                    local: marker_0.digest
+                }),
+                "verification rebuilds segment 0 and quarantines on its marker"
+            );
+            assert_eq!(faulty.put_count(), 0, "verification puts nothing");
+
+            let faulty = Arc::new(FaultyStore::new(Arc::clone(&plain.store), vec![]));
+            let node = FixtureNode::new(Arc::clone(&fixture));
+            let header_reads = Arc::clone(&node.header_reads);
+            let p = faulty_publisher(&faulty, node, config, fast_options()).await;
+            faulty.take_gets();
+            assert!(
+                matches!(
+                    p.backfill(from_zero(false), std::future::pending()).await,
+                    Ok(BackfillOutcome::Completed { segments: 3, .. })
+                ),
+                "without verification the run resumes at segment 2"
+            );
+            let reads = header_reads.lock().unwrap().clone();
+            assert!(
+                reads.iter().all(|block| *block >= 15),
+                "no header of segments 0 and 1 below the anchor is read: {reads:?}"
+            );
+            assert!(!faulty.take_gets().contains(&ArchiveKey::marker(0)), "marker 0 is not read");
+            assert!(
+                !any_put(&faulty, PutMatch::BlockRows { first: 0, last: 15 })
+                    && !any_put(&faulty, PutMatch::IndexRowsOf(0))
+                    && !any_put(&faulty, PutMatch::IndexRowsOf(1)),
+                "nothing of segments 0 and 1 is put"
+            );
         })
         .await;
     }

@@ -416,6 +416,8 @@ pub struct FixtureNode {
     pub header_reads: Arc<std::sync::Mutex<Vec<u64>>>,
     /// Headers served instead of the fixture's, by block number. Only header reads see them.
     pub header_overrides: BTreeMap<u64, Header>,
+    /// How long each header read of a block sleeps before answering, by block number.
+    pub header_delays: BTreeMap<u64, Duration>,
 }
 
 impl FixtureNode {
@@ -432,6 +434,7 @@ impl FixtureNode {
             state_reads: Arc::default(),
             header_reads: Arc::default(),
             header_overrides: BTreeMap::new(),
+            header_delays: BTreeMap::new(),
         }
     }
 
@@ -463,6 +466,9 @@ impl BlockSource for FixtureNode {
 
     fn header(&self, number: u64) -> Result<Option<Header>, ArchiveError> {
         self.header_reads.lock().unwrap_or_else(PoisonError::into_inner).push(number);
+        if let Some(delay) = self.header_delays.get(&number) {
+            std::thread::sleep(*delay);
+        }
         if let Some(header) = self.header_overrides.get(&number) {
             return Ok(Some(header.clone()));
         }

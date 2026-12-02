@@ -84,33 +84,63 @@ mod tests {
     use super::*;
 
     /// The command takes the datadir and chain flags plus the backfill flags, and resolves the
-    /// read-only paths from the datadir, honoring explicit static-file and `RocksDB` paths.
+    /// read-only paths from the datadir: the defaults under it, and explicit static-file and
+    /// `RocksDB` paths when given. A missing store url is refused naming the flag.
     #[test]
     fn parses_and_resolves_datadir() {
-        let cmd = ArchiveBackfillCommand::try_parse_from([
-            "archive-backfill",
-            "--chain",
-            "base",
-            "--datadir",
-            "/data/base",
-            "--datadir.rocksdb",
-            "/fast/rocksdb",
-            "--archive.exoware.url",
-            "http://store",
-            "--concurrency",
-            "2",
-        ])
-        .expect("parses");
+        let parse = |extra: &[&str]| {
+            ArchiveBackfillCommand::try_parse_from(
+                [
+                    "archive-backfill",
+                    "--chain",
+                    "base",
+                    "--datadir",
+                    "/data/base",
+                    "--archive.exoware.url",
+                    "http://store",
+                    "--concurrency",
+                    "2",
+                ]
+                .iter()
+                .chain(extra),
+            )
+            .expect("parses")
+        };
+        let cmd = parse(&[]);
         assert_eq!(cmd.chain.as_ref(), &BaseChainSpec::mainnet(), "chain");
         assert_eq!(cmd.backfill.concurrency, 2, "concurrency");
         let config = cmd.read_only_config();
         assert_eq!(config.db_dir, PathBuf::from("/data/base/db"), "db dir");
-        assert_eq!(config.static_files_dir, PathBuf::from("/data/base/static_files"), "static");
+        assert_eq!(
+            config.static_files_dir,
+            PathBuf::from("/data/base/static_files"),
+            "default static-file dir"
+        );
+        assert_eq!(config.rocksdb_dir, PathBuf::from("/data/base/rocksdb"), "default rocksdb dir");
+        let config = parse(&[
+            "--datadir.static-files",
+            "/fast/static_files",
+            "--datadir.rocksdb",
+            "/fast/rocksdb",
+        ])
+        .read_only_config();
+        assert_eq!(config.db_dir, PathBuf::from("/data/base/db"), "db dir with overrides");
+        assert_eq!(
+            config.static_files_dir,
+            PathBuf::from("/fast/static_files"),
+            "explicit static-file dir"
+        );
         assert_eq!(config.rocksdb_dir, PathBuf::from("/fast/rocksdb"), "explicit rocksdb dir");
+        let err = ArchiveBackfillCommand::try_parse_from(["archive-backfill", "--chain", "base"])
+            .expect_err("the store url is required");
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "a missing url is a missing required argument"
+        );
         assert!(
-            ArchiveBackfillCommand::try_parse_from(["archive-backfill", "--chain", "base"])
-                .is_err(),
-            "the store url is required"
+            err.to_string().contains("--archive.exoware.url <URL>"),
+            "the error names the url flag: {err}"
         );
     }
 }
