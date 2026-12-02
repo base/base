@@ -258,18 +258,19 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
             "proof job initiated"
         );
 
-        self.attempts.insert(
-            game_address,
-            DisputeAttempt::awaiting_zk(
-                prove_response.session_id,
-                DisputeTarget { invalid_index, expected_root },
-                proof_request,
-                intent,
-                self.attempt_limits(),
-                Instant::now(),
-            )
-            .with_zk_session_reset(zk_reset),
+        let now = Instant::now();
+        let mut attempt = DisputeAttempt::awaiting_zk(
+            prove_response.session_id,
+            DisputeTarget { invalid_index, expected_root },
+            proof_request,
+            intent,
+            self.attempt_limits(),
+            now,
         );
+        if zk_reset == SessionReset::Spent {
+            attempt.apply(Event::ZkSessionReset, now);
+        }
+        self.attempts.insert(game_address, attempt);
 
         Ok(())
     }
@@ -483,15 +484,18 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                             reprove.invalid_index,
                             reprove.request,
                         );
+                        let mut reset = reprove.session_reset;
+                        let result = Self::prove_block_range(
+                            self.proof_requester.as_ref(),
+                            request,
+                            &mut reset,
+                        )
+                        .await;
+                        if reset != reprove.session_reset {
+                            attempt.apply(Event::ZkSessionReset, now);
+                        }
                         Event::ReproveStarted(
-                            Self::prove_block_range(
-                                self.proof_requester.as_ref(),
-                                request,
-                                attempt.zk_session_reset_mut(),
-                            )
-                            .await
-                            .map(|response| response.session_id)
-                            .map_err(Into::into),
+                            result.map(|response| response.session_id).map_err(Into::into),
                         )
                     }
                     Action::Drop(_) => {

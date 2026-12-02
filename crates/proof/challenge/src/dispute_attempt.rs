@@ -10,6 +10,8 @@
 //! Events that don't match the current phase are inert.
 //! Pass the response time to `apply` for `ReproveStarted`; it starts the new
 //! session's timeout without changing the tick. Other events ignore `apply`'s clock.
+//! A `Reprove` says whether the ZK session's reset is still available. If
+//! executing it spends the reset, apply `ZkSessionReset` before `ReproveStarted`.
 //!
 //! If a `Submit` or `Reprove` result is never applied, the next tick rechecks
 //! the chain before retrying the action. An unapplied reprove spends no retry
@@ -133,6 +135,10 @@ pub enum Event {
     Submitted(Result<(), ChallengeSubmitError>),
     /// Result of starting the requested reprove.
     ReproveStarted(Result<String, eyre::Report>),
+    /// The ZK session's one reset was used, either while starting the attempt
+    /// or while executing a reprove. Apply it before that reprove's
+    /// `ReproveStarted`. Accepted in every phase; it returns `Wait(Pending)`.
+    ZkSessionReset,
 }
 
 /// Reporting data accompanying a wait; use `need` to determine the next step.
@@ -254,6 +260,8 @@ pub struct AttemptReprove {
     pub fallback: bool,
     /// TEE submission failure, when retry handling began at submission.
     pub submission_failure: Option<TeeSubmissionFailure>,
+    /// Whether the ZK session may still be reset while starting this reprove.
+    pub session_reset: SessionReset,
 }
 
 /// Policy result; the caller performs all effects.
@@ -408,18 +416,6 @@ impl DisputeAttempt {
             phase: AttemptPhase::Awaiting { session_id, started_at: now },
             zk_session_reset: SessionReset::Available,
         }
-    }
-
-    /// Records whether the ZK session's reset was already used before the attempt started.
-    #[must_use]
-    pub const fn with_zk_session_reset(mut self, reset: SessionReset) -> Self {
-        self.zk_session_reset = reset;
-        self
-    }
-
-    /// Returns the ZK session's reset state, which reprove execution consumes.
-    pub const fn zk_session_reset_mut(&mut self) -> &mut SessionReset {
-        &mut self.zk_session_reset
     }
 
     /// Requests the next step, applying timeout at tick start before any prover I/O.
@@ -638,6 +634,10 @@ impl DisputeAttempt {
                     }
                 }
             }
+            Event::ZkSessionReset => {
+                self.zk_session_reset = SessionReset::Spent;
+                Action::Wait(AttemptUpdate::Pending)
+            }
             _ => Action::Wait(AttemptUpdate::Pending),
         }
     }
@@ -690,6 +690,7 @@ impl DisputeAttempt {
             retry_count,
             fallback,
             submission_failure,
+            session_reset: self.zk_session_reset,
         })
     }
 }
@@ -1192,6 +1193,51 @@ mod tests {
                 Action::Drop(DropReason::RetriesExhausted { retry_count: 3, .. })
             ));
         }
+    }
+
+    fn retry_reprove(attempt: &mut DisputeAttempt, now: Instant) -> SessionReset {
+        attempt.apply(response(ProofStatus::Failed), now);
+        let Action::Reprove(reprove) = attempt.apply(chain(), now) else {
+            panic!("expected a reprove");
+        };
+        reprove.session_reset
+    }
+
+    #[test]
+    fn zk_session_reset_is_spent_only_by_its_event() {
+        let now = Instant::now();
+        let mut attempt = zk(now);
+        assert_eq!(retry_reprove(&mut attempt, now), SessionReset::Available);
+        assert!(matches!(
+            attempt.apply(Event::ZkSessionReset, now),
+            Action::Wait(AttemptUpdate::Pending)
+        ));
+        assert!(matches!(
+            attempt.apply(Event::ReproveStarted(Ok("reset".into())), now),
+            Action::Wait(AttemptUpdate::ReproveStarted { .. })
+        ));
+        assert_eq!(retry_reprove(&mut attempt, now), SessionReset::Spent);
+    }
+
+    #[test]
+    fn zk_session_reset_before_the_attempt_starts_stays_spent() {
+        let now = Instant::now();
+        let mut attempt = zk(now);
+        attempt.apply(Event::ZkSessionReset, now);
+        assert!(matches!(attempt.need(now), Need::PollProver(session) if session == "first"));
+        assert_eq!(retry_reprove(&mut attempt, now), SessionReset::Spent);
+        attempt.apply(Event::ReproveStarted(Ok("next".into())), now);
+        assert_eq!(retry_reprove(&mut attempt, now), SessionReset::Spent);
+    }
+
+    #[test]
+    fn tee_fallback_reprove_offers_the_zk_session_reset() {
+        let now = Instant::now();
+        let mut attempt = tee(now, true);
+        assert_eq!(retry_reprove(&mut attempt, now), SessionReset::Available);
+        attempt.apply(Event::ZkSessionReset, now);
+        attempt.apply(Event::ReproveStarted(Ok("zk".into())), now);
+        assert_eq!(retry_reprove(&mut attempt, now), SessionReset::Spent);
     }
 
     fn chain() -> Event {
