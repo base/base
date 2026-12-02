@@ -823,6 +823,7 @@ mod tests {
     }
 
     fn settings(url: Url, token: &str) -> GateSettings {
+        crate::test_utils::install_crypto_provider();
         GateSettings {
             url,
             token_file: None,

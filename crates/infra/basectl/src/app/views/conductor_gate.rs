@@ -1130,6 +1130,7 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_after_execute_supersedes_a_status_request_in_flight() {
+        crate::test_utils::install_crypto_provider();
         // Status: the first request waits for `release` and reports the
         // pre-execute state; later ones report the executed outcome.
         let hits = Arc::new(AtomicUsize::new(0));

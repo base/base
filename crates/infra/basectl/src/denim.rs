@@ -1763,6 +1763,7 @@ mod tests {
 
     #[tokio::test]
     async fn block_hash_target_pins_snapshot_and_state_reads() {
+        crate::test_utils::install_crypto_provider();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

@@ -680,6 +680,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn backlog_reports_unavailable_when_heads_cannot_be_read() {
+        crate::test_utils::install_crypto_provider();
         let (progress_tx, mut progress_rx) = mpsc::channel(10);
 
         // Nothing listens on port 1, so every setup attempt fails.

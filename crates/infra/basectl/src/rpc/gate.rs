@@ -1152,6 +1152,7 @@ mod tests {
         env_token: Option<&str>,
         cache_root: Option<&std::path::Path>,
     ) -> GateSettings {
+        crate::test_utils::install_crypto_provider();
         GateSettings {
             url,
             token_file: None,
@@ -1557,6 +1558,7 @@ mod tests {
 
     #[tokio::test]
     async fn blank_gate_token_env_falls_back_to_the_cache() {
+        crate::test_utils::install_crypto_provider();
         let root = tempfile::tempdir().unwrap();
         let url = Url::parse("https://gate.example/").unwrap();
         TokenCache::for_gate(root.path(), &url).store("cached", None).unwrap();
