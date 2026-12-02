@@ -2092,11 +2092,12 @@ mod tests {
     }
 
     /// Runs one discovery scan under a local recorder and returns the number of resolves sent and
-    /// the `bond_evaluation_errors_total{error_type="ancestor_read"}` count.
+    /// the `bond_evaluation_errors_total{error_type}` count.
     #[cfg(feature = "metrics")]
-    fn scan_counting_ancestor_read_errors(
+    fn scan_counting_ancestor_errors(
         verifier: &MockAggregateVerifier,
         receipts: usize,
+        error_type: &str,
     ) -> (usize, u64) {
         let (submitter, tx_manager) = bond_submitter(many_receipts(receipts));
         let mut mgr = manager(
@@ -2125,9 +2126,10 @@ mod tests {
             .filter(|(key, _, _, _)| {
                 key.kind() == MetricKind::Counter
                     && key.key().name() == "base_challenger.bond_evaluation_errors_total"
-                    && key.key().labels().any(|label| {
-                        label.key() == "error_type" && label.value() == "ancestor_read"
-                    })
+                    && key
+                        .key()
+                        .labels()
+                        .any(|label| label.key() == "error_type" && label.value() == error_type)
             })
             .map(|(_, _, _, value)| match value {
                 DebugValue::Counter(count) => *count,
@@ -2145,7 +2147,7 @@ mod tests {
             child_game(addr(7), game_state(Address::repeat_byte(0xDD), claim_addr(), 0, false));
         let verifier = verifier(state);
 
-        let (sent, errors) = scan_counting_ancestor_read_errors(&verifier, 1);
+        let (sent, errors) = scan_counting_ancestor_errors(&verifier, 1, "ancestor_read");
 
         assert_eq!(sent, 0);
         assert_eq!(errors, 1);
@@ -2157,10 +2159,34 @@ mod tests {
         let depth = AncestorResolver::MAX_ANCESTOR_READS_PER_SCAN / 2 - 2;
         let (verifier, _) = backlog(depth);
 
-        let (sent, errors) = scan_counting_ancestor_read_errors(&verifier, 2 * depth);
+        let (sent, errors) = scan_counting_ancestor_errors(&verifier, 2 * depth, "ancestor_read");
 
         assert!(sent > 0 && sent < depth, "{sent}");
         assert_eq!(errors, 0);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn scan_counts_exhausted_ancestor_read_budget_once() {
+        let depth = AncestorResolver::MAX_ANCESTOR_READS_PER_SCAN / 2 - 2;
+        let (verifier, _) = backlog(depth);
+
+        let (sent, exhausted) =
+            scan_counting_ancestor_errors(&verifier, 2 * depth, "ancestor_budget");
+
+        assert!(sent > 0 && sent < depth, "{sent}");
+        assert_eq!(exhausted, 1);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn scan_does_not_count_ancestor_read_budget_that_lasts() {
+        let (verifier, _) = backlog(2);
+
+        let (sent, exhausted) = scan_counting_ancestor_errors(&verifier, 3, "ancestor_budget");
+
+        assert!(sent > 0, "{sent}");
+        assert_eq!(exhausted, 0);
     }
 
     #[cfg(feature = "metrics")]
@@ -3304,6 +3330,44 @@ mod tests {
         assert_eq!(*verifier.status_reads.lock().unwrap(), vec![parent]);
         assert!(verifier.resolve_simulations.lock().unwrap().is_empty());
         assert!(recorded_targets(&tx_manager).is_empty());
+    }
+
+    #[tokio::test]
+    async fn scan_resumes_past_unreadable_parent_status_once_a_newer_ancestor_resolves() {
+        // `P` (resolved, `status` unreadable) <- `A` (not over) <- `B` <- `C` <- owned.
+        let other = Address::repeat_byte(0xDD);
+        let [parent, stuck, middle, newest, owned] = [addr(8), addr(7), addr(6), addr(5), addr(0)];
+        let mut parent_state =
+            child_game(registry_addr(), game_state(other, Address::ZERO, 1, false));
+        parent_state.status_read_fails = true;
+        let mut stuck_state = child_game(parent, game_state(other, Address::ZERO, 0, false));
+        stuck_state.game_over = false;
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (parent, parent_state),
+            (stuck, stuck_state),
+            (middle, child_game(stuck, game_state(other, Address::ZERO, 0, false))),
+            (newest, child_game(middle, game_state(other, Address::ZERO, 0, false))),
+            (owned, child_game(newest, game_state(other, claim_addr(), 0, false))),
+        ])));
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(4));
+        let mut mgr = manager(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert!(recorded_targets(&tx_manager).is_empty());
+
+        // `B` resolves on its own; the links are cached now and `P`'s status stays unreadable.
+        verifier.games.lock().unwrap().get_mut(&middle).unwrap().resolved_at = 1;
+        mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        // No stall was confirmed, so no fallback is simulated; the chain is ready from `B`.
+        assert_eq!(recorded_targets(&tx_manager), vec![newest, owned]);
+        assert!(verifier.resolve_simulations.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -20,8 +20,11 @@ enum ChainState {
     Deferred,
     /// A read failed or the read budget ran out before any stalled ancestor was confirmed, so
     /// the chain state is unknown for this scan. The owned game gets no resolve, not even its
-    /// own, until a later scan learns the state. Read failures are counted in
-    /// `bond_evaluation_errors_total{error_type="ancestor_read"}`; an exhausted budget is not.
+    /// own, until a later scan learns the state. Newer ancestors on the walked chain still have
+    /// their resolution read, until a read fails or is refused, and a resolved one makes the
+    /// chain ready again. Read failures are counted in
+    /// `bond_evaluation_errors_total{error_type="ancestor_read"}`, and the scan's budget running
+    /// out in `error_type="ancestor_budget"`.
     Waiting,
     /// An unresolved ancestor that is not game-over blocks the chain. Holds the game directly
     /// below it, the only game whose resolve can succeed, when that ancestor is blacklisted or
@@ -90,6 +93,8 @@ struct AncestorScan {
     reads_left: usize,
     /// RPC reads the current walk may still make, within `reads_left`.
     walk_reads_left: usize,
+    /// Whether a read was refused because `reads_left` ran out, which is counted once.
+    budget_exhausted: bool,
     /// Games walked in this scan, mapped to the state of their chain.
     visited: HashMap<Address, ChainState>,
     /// Ancestors read as not game-over in this scan.
@@ -177,7 +182,17 @@ impl StallWindow {
 impl AncestorScan {
     /// Spends one read from the scan's and the current walk's budget, or returns `None` when
     /// either has none left.
+    ///
+    /// The first refusal because the scan's budget is spent is counted in
+    /// `bond_evaluation_errors_total{error_type="ancestor_budget"}`, once per scan.
     fn take_read(&mut self) -> Option<()> {
+        if self.reads_left == 0 && !self.budget_exhausted {
+            self.budget_exhausted = true;
+            ChallengerMetrics::bond_evaluation_errors_total(
+                ChallengerMetrics::EVAL_ERROR_ANCESTOR_BUDGET,
+            )
+            .increment(1);
+        }
         let (reads_left, walk_reads_left) =
             self.reads_left.checked_sub(1).zip(self.walk_reads_left.checked_sub(1))?;
         self.reads_left = reads_left;
@@ -413,9 +428,11 @@ impl AncestorResolver {
     /// When fallbacks are pending and the ready resolves fill the cap, the last ready resolve
     /// queued is dropped for this scan, so one fallback is always admitted. A chain whose state is unknown because no stalled ancestor was confirmed (a read
     /// failed or the read budget ran out) gets no resolve this scan, not even the owned game's
-    /// own, and waits for a later scan. Each failed read is counted in
-    /// `bond_evaluation_errors_total{error_type="ancestor_read"}`; running out of budget is not an
-    /// error.
+    /// own, and waits for a later scan, unless the walk then reads a newer ancestor as resolved:
+    /// the resolution of each newer ancestor is still read, until a read fails or is refused,
+    /// and queuing continues from a resolved one. Each failed read is counted in
+    /// `bond_evaluation_errors_total{error_type="ancestor_read"}`, and the scan's budget running
+    /// out, once per scan, in `error_type="ancestor_budget"`.
     ///
     /// The dependencies map a queued game to its parent, when that parent's resolve is queued
     /// earlier in the same scan. Each is recorded as the game is queued, from the walked chain,
@@ -437,6 +454,7 @@ impl AncestorResolver {
             now,
             reads_left: Self::MAX_ANCESTOR_READS_PER_SCAN,
             walk_reads_left: Self::MAX_ANCESTOR_READS_PER_SCAN,
+            budget_exhausted: false,
             visited: HashMap::new(),
             // Discovery read the owned games as unresolved in this scan.
             unresolved: owned.clone(),
@@ -573,6 +591,9 @@ impl AncestorResolver {
         let (chain, stop, mut state) = self
             .walk_links(game_address, parent_read != ParentRead::Skipped, scan, verifier_client)
             .await;
+        // Whether a waiting chain still reads the resolution of newer ancestors; the first
+        // read that fails or is refused stops it.
+        let mut recheck = true;
         for (index, ancestor) in chain.iter().enumerate() {
             let child = chain.get(index + 1).copied().unwrap_or(game_address);
             let parent = index.checked_sub(1).and_then(|older| chain.get(older).copied()).or(stop);
@@ -580,6 +601,19 @@ impl AncestorResolver {
             state = match state {
                 ChainState::Stalled(target) if !is_parent && *ancestor != target => {
                     self.read_past_stall(*ancestor, target, scan, verifier_client).await
+                }
+                // A newer ancestor that resolved makes the chain ready whatever made the older
+                // part wait, so the wait does not depend on a read the chain no longer needs.
+                // The direct parent was read before the walk.
+                ChainState::Waiting if !is_parent && recheck => {
+                    match self.is_resolved(*ancestor, scan, verifier_client).await {
+                        Some(true) => ChainState::Ready,
+                        Some(false) => ChainState::Waiting,
+                        None => {
+                            recheck = false;
+                            ChainState::Waiting
+                        }
+                    }
                 }
                 // The parent's read failed or was refused: a ready chain waits, and any other
                 // state is kept.
@@ -659,7 +693,8 @@ impl AncestorResolver {
     /// read finds it resolved. A walk that cannot continue because
     /// a read failed or the read budget ran out is waiting: its chain state is unknown, so the
     /// chain gets no resolve this scan. Failed reads are counted in
-    /// `bond_evaluation_errors_total{error_type="ancestor_read"}`; an exhausted budget is not.
+    /// `bond_evaluation_errors_total{error_type="ancestor_read"}`, and an exhausted scan budget
+    /// in `error_type="ancestor_budget"`.
     ///
     /// A cached link costs nothing. An uncached link costs a read, plus a read of the new
     /// ancestor's resolution so the walk ends at the first resolved ancestor. A cached link to an

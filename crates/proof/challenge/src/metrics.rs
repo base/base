@@ -177,8 +177,12 @@ impl ChallengerMetrics {
 
     /// Label value for a `parentAddress`, `resolvedAt` or `gameOver` read that failed while
     /// walking the ancestors of an owned game. The owned game gets no resolve in that scan.
-    /// Running out of the scan's read budget is not counted.
+    /// Running out of the scan's read budget is counted as [`Self::EVAL_ERROR_ANCESTOR_BUDGET`].
     pub const EVAL_ERROR_ANCESTOR_READ: &str = "ancestor_read";
+
+    /// Label value for a discovery scan whose ancestor walks ran out of the scan's read budget,
+    /// counted once per scan. The chains left unread wait for a later scan.
+    pub const EVAL_ERROR_ANCESTOR_BUDGET: &str = "ancestor_budget";
 
     /// Label value for a prover session that exceeded its time budget.
     pub const PROOF_FAILURE_TIMEOUT: &str = "timeout";
