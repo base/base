@@ -6,8 +6,8 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::Address;
 use base_proof_contracts::{
     AggregateVerifierClient, DelayedWETHClient, DelayedWETHContractClient,
-    DisputeGameFactoryClient, GameStatus, encode_claim_credit_calldata, encode_resolve_calldata,
-    parent_game_not_resolved_selector,
+    DisputeGameFactoryClient, GameStatus, claim_already_resolved_selector,
+    encode_claim_credit_calldata, encode_resolve_calldata, parent_game_not_resolved_selector,
 };
 use base_proof_rpc::L2Provider;
 use base_runtime::Clock;
@@ -27,6 +27,9 @@ pub enum FallbackSimulation {
     /// `resolve()` reverts with `ParentGameNotResolved()`, the expected rejection, or returns
     /// `IN_PROGRESS` without resolving the game; nothing is sent.
     Rejected,
+    /// `resolve()` reverts with `ClaimAlreadyResolved()`: another actor resolved the game first,
+    /// so nothing is sent.
+    AlreadyResolved,
     /// The simulation failed for another reason; nothing is sent.
     Failed(eyre::Report),
 }
@@ -41,8 +44,8 @@ pub enum BondAction {
     /// sample. A speculative resolve is sent for the game directly below a stalled ancestor:
     /// `resolve()` is simulated first and the transaction is sent only when the simulation
     /// returns a resolved status, which it does when that ancestor is blacklisted or retired. A
-    /// simulation that reverts with `ParentGameNotResolved()` or returns `IN_PROGRESS` is expected
-    /// and is not an error.
+    /// simulation that reverts with `ParentGameNotResolved()` or `ClaimAlreadyResolved()`, or
+    /// returns `IN_PROGRESS`, is expected and is not an error.
     Resolve {
         /// The game to resolve.
         game_address: Address,
@@ -441,7 +444,9 @@ impl<C: Clock> BondManager<C> {
                     FallbackSimulation::Accepted
                 };
                 match simulation {
-                    FallbackSimulation::Rejected => return (false, None),
+                    FallbackSimulation::Rejected | FallbackSimulation::AlreadyResolved => {
+                        return (false, None);
+                    }
                     FallbackSimulation::Failed(e) => Err(e),
                     FallbackSimulation::Accepted => self
                         .try_resolve(game_address, submitter)
@@ -482,8 +487,10 @@ impl<C: Clock> BondManager<C> {
     /// A `ParentGameNotResolved()` revert is the expected rejection: it is logged at debug level
     /// and counted as `fallback_rejected`. A simulation that succeeds but returns `IN_PROGRESS`
     /// is rejected the same way: `resolve()` would return without resolving the game, as it does
-    /// after clearing a nullified proof, so the transaction would not unblock anything. Any other
-    /// simulation failure is counted as `error`.
+    /// after clearing a nullified proof, so the transaction would not unblock anything. A
+    /// `ClaimAlreadyResolved()` revert means another actor resolved the game first: it is logged
+    /// at debug level and counted as `already_resolved`. Any other simulation failure is counted
+    /// as `error`.
     pub async fn simulate_fallback(
         game_address: Address,
         verifier_client: &dyn AggregateVerifierClient,
@@ -505,6 +512,14 @@ impl<C: Clock> BondManager<C> {
                 )
                 .increment(1);
                 FallbackSimulation::Rejected
+            }
+            Err(e) if e.is_revert_with(claim_already_resolved_selector()) => {
+                debug!(game = %game_address, "fallback resolve target already resolved");
+                ChallengerMetrics::resolve_tx_outcome_total(
+                    ChallengerMetrics::STATUS_ALREADY_RESOLVED,
+                )
+                .increment(1);
+                FallbackSimulation::AlreadyResolved
             }
             Err(e) => {
                 ChallengerMetrics::resolve_tx_outcome_total(ChallengerMetrics::STATUS_ERROR)
@@ -2165,6 +2180,23 @@ mod tests {
 
         assert!(sent.is_empty(), "a fallback whose simulation fails is not sent: {sent:?}");
         assert_eq!(resolve_outcomes(&snapshotter, "error"), 1);
+        assert_eq!(resolve_outcomes(&snapshotter, "fallback_rejected"), 0);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn scan_counts_fallback_whose_target_already_resolved_as_already_resolved() {
+        // Another actor resolved the fallback target first, so `resolve()` reverts with
+        // `ClaimAlreadyResolved()`.
+        let verifier = owned_game_below_stalled_ancestor(Some(
+            base_proof_contracts::claim_already_resolved_selector(),
+        ));
+
+        let (snapshotter, sent) = scan_counting_resolve_outcomes(&verifier);
+
+        assert!(sent.is_empty(), "a fallback whose target already resolved is not sent: {sent:?}");
+        assert_eq!(resolve_outcomes(&snapshotter, "already_resolved"), 1);
+        assert_eq!(resolve_outcomes(&snapshotter, "error"), 0);
         assert_eq!(resolve_outcomes(&snapshotter, "fallback_rejected"), 0);
     }
 

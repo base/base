@@ -375,8 +375,10 @@ impl AncestorResolver {
     /// `resolve()` is simulated before sending; a simulation that reverts with
     /// `ParentGameNotResolved()`, or returns `IN_PROGRESS` without resolving, sends nothing, is
     /// counted in
-    /// `resolve_tx_outcome_total{status="fallback_rejected"}`, and is logged at debug level. Any
-    /// other simulation failure, and any failure to send an accepted fallback, counts as `error`.
+    /// `resolve_tx_outcome_total{status="fallback_rejected"}`, and is logged at debug level. One
+    /// that reverts with `ClaimAlreadyResolved()`, because another actor resolved the game first,
+    /// sends nothing and counts as `already_resolved`. Any other simulation failure, and any
+    /// failure to send an accepted fallback, counts as `error`.
     /// The stall is kept when the read budget runs out or a read fails later in the walk. The
     /// resolution of the owned game's direct parent is read before the older ancestors, because
     /// a resolved parent makes the chain ready whatever lies below, and the older ancestors are
