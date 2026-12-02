@@ -1,13 +1,45 @@
 //! Contains brotli decompression utilities.
 
 use alloc::{vec, vec::Vec};
-use core::ops;
 
-use alloc_no_stdlib::{
-    AllocatedStackMemory, Allocator, SliceWrapper, SliceWrapperMut, StackAllocator, bzero,
-    declare_stack_allocator_struct, define_stack_allocator_traits, static_array,
-};
-use brotli::{BrotliResult, BrotliState, HuffmanCode};
+use brotli::{Allocator, BrotliResult, BrotliState, SliceWrapper, SliceWrapperMut};
+
+/// Heap-backed memory for Brotli's allocator interface.
+#[derive(Debug)]
+pub struct BrotliHeapMemory<T>(Vec<T>);
+
+impl<T> Default for BrotliHeapMemory<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T> SliceWrapper<T> for BrotliHeapMemory<T> {
+    fn slice(&self) -> &[T] {
+        &self.0
+    }
+}
+
+impl<T> SliceWrapperMut<T> for BrotliHeapMemory<T> {
+    fn slice_mut(&mut self) -> &mut [T] {
+        &mut self.0
+    }
+}
+
+/// Allocates Brotli scratch buffers on demand using the global allocator.
+/// Works without `std`, unlike Brotli's `StandardAlloc`.
+#[derive(Debug)]
+pub struct BrotliHeapAllocator;
+
+impl<T: Clone + Default> Allocator<T> for BrotliHeapAllocator {
+    type AllocatedMemory = BrotliHeapMemory<T>;
+
+    fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory {
+        BrotliHeapMemory(vec![T::default(); len])
+    }
+
+    fn free_cell(&mut self, _memory: Self::AllocatedMemory) {}
+}
 
 /// A brotli decompression error.
 #[derive(thiserror::Error, Debug)]
@@ -29,15 +61,8 @@ impl Brotli {
         data: &[u8],
         max_rlp_bytes_per_channel: usize,
     ) -> Result<Vec<u8>, BrotliDecompressionError> {
-        declare_stack_allocator_struct!(MemPool, 4096, stack);
-
-        let mut u8_buffer = vec![0; 32 * 1024 * 1024].into_boxed_slice();
-        let mut u32_buffer = vec![0; 1024 * 1024].into_boxed_slice();
-        let mut hc_buffer = vec![HuffmanCode::default(); 4 * 1024 * 1024].into_boxed_slice();
-        let u8_allocator = MemPool::<u8>::new_allocator(&mut u8_buffer, bzero);
-        let u32_allocator = MemPool::<u32>::new_allocator(&mut u32_buffer, bzero);
-        let hc_allocator = MemPool::<HuffmanCode>::new_allocator(&mut hc_buffer, bzero);
-        let mut brotli_state = BrotliState::new(u8_allocator, u32_allocator, hc_allocator);
+        let mut brotli_state =
+            BrotliState::new(BrotliHeapAllocator, BrotliHeapAllocator, BrotliHeapAllocator);
 
         // Setup the decompressor inputs and outputs.
         // Cap initial buffer at the limit to prevent over-allocation.

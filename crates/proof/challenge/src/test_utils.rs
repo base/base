@@ -121,6 +121,8 @@ pub struct MockDisputeGameFactory {
     /// Number of times `game_at_index` yields to the runtime before answering, per index, so
     /// tests can make concurrent lookups complete out of index order.
     pub index_yields: Mutex<HashMap<u64, usize>>,
+    /// Number of `game_at_index` calls, used by tests that bound factory reads.
+    pub game_at_index_reads: Mutex<usize>,
 }
 
 impl MockDisputeGameFactory {
@@ -130,7 +132,13 @@ impl MockDisputeGameFactory {
             games: Mutex::new(games),
             uuid_games: Mutex::new(HashMap::new()),
             index_yields: Mutex::new(HashMap::new()),
+            game_at_index_reads: Mutex::new(0),
         }
+    }
+
+    /// Returns how many times `game_at_index` was called.
+    pub fn game_at_index_read_count(&self) -> usize {
+        *self.game_at_index_reads.lock().unwrap()
     }
 
     /// Appends a single game to the factory.
@@ -161,6 +169,7 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
         for _ in 0..yields {
             tokio::task::yield_now().await;
         }
+        *self.game_at_index_reads.lock().unwrap() += 1;
         self.games
             .lock()
             .unwrap()

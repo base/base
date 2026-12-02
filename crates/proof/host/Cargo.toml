@@ -64,6 +64,7 @@ revm = { workspace = true, optional = true, features = ["std", "c-kzg", "secp256
 rocksdb = { workspace = true, optional = true, features = ["snappy", "bindgen-runtime"] }
 
 [dev-dependencies]
+httpmock.workspace = true
 proptest.workspace = true
 base-proof-primitives = { workspace = true, features = ["test-utils"] }
 

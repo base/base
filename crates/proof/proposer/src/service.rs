@@ -125,9 +125,7 @@ impl ProposerService {
                 config.game_type
             ));
         }
-        let init_bond = factory_client.init_bonds(config.game_type).await?;
         info!(
-            init_bond = %init_bond,
             impl_address = %impl_address,
             game_type = config.game_type,
             "Read onchain config from AggregateVerifier and DisputeGameFactory"
@@ -206,9 +204,9 @@ impl ProposerService {
 
                 let submitter = ProposalSubmitter::new(
                     tx_manager,
+                    Arc::clone(&factory_client),
                     config.dispute_game_factory_addr,
                     config.game_type,
-                    init_bond,
                 );
                 (Arc::new(submitter), Some(sender_addr))
             };

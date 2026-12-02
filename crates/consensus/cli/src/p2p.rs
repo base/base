@@ -146,8 +146,8 @@ pub struct P2PNetworkArgs {
         env = "BASE_NODE_P2P_GOSSIP_FLOOD_PUBLISH"
     )]
     pub gossip_flood_publish: bool,
-    /// Sets the peer scoring strategy for the P2P stack.
-    /// Can be one of: none or light.
+    /// Sets P2P peer scoring. Use Light (the default) in production. Off is unsupported in
+    /// production and intended only for debugging.
     #[arg(long = "p2p.scoring", default_value = "light", env = "BASE_NODE_P2P_SCORING")]
     pub scoring: PeerScoreLevel,
 
@@ -856,6 +856,16 @@ mod tests {
     fn test_p2p_args() {
         let args = MockCommand::parse_from(["test"]);
         assert_eq!(args.p2p, P2PArgs::default());
+    }
+
+    #[test]
+    fn scoring_help_recommends_light_in_production() {
+        let error = MockCommand::try_parse_from(["test", "--help"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = error.to_string().split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("Use Light (the default) in production"));
+        assert!(help.contains("Off is unsupported in production and intended only for debugging"));
+        assert_eq!(MockCommand::parse_from(["test"]).p2p.scoring, PeerScoreLevel::Light);
     }
 
     #[test]

@@ -186,7 +186,8 @@ impl AnchorStateRegistryClient for MockAnchorStateRegistry {
 /// `Address::ZERO` (no game exists).
 ///
 /// When `games_should_fail` is `true`, all `games()` calls return a
-/// `ContractError::Validation` to simulate RPC failures.
+/// `ContractError::Validation` to simulate RPC failures. `init_bonds_should_fail`
+/// does the same for `init_bonds()`.
 #[derive(Debug, Default)]
 pub struct MockDisputeGameFactory {
     /// The game count returned by `game_count()`.
@@ -197,6 +198,10 @@ pub struct MockDisputeGameFactory {
     pub uuid_game_responses: Mutex<VecDeque<Address>>,
     /// When true, all `games()` calls return an error.
     pub games_should_fail: bool,
+    /// The bond returned by `init_bonds()`.
+    pub init_bond: Mutex<U256>,
+    /// When true, all `init_bonds()` calls return an error.
+    pub init_bonds_should_fail: bool,
 }
 
 impl MockDisputeGameFactory {
@@ -215,7 +220,12 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
         unimplemented!("unused in proposer tests")
     }
     async fn init_bonds(&self, _: u32) -> Result<U256, ContractError> {
-        Ok(U256::ZERO)
+        if self.init_bonds_should_fail {
+            return Err(ContractError::Validation(
+                "mock: simulated initBonds() RPC failure".into(),
+            ));
+        }
+        Ok(*self.init_bond.lock().unwrap())
     }
     async fn game_impls(&self, _: u32) -> Result<Address, ContractError> {
         Ok(TEST_IMPL_ADDRESS)

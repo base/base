@@ -71,8 +71,12 @@ pub struct BondManagerConfig {
     pub claim_addresses: Vec<Address>,
     /// L1 RPC endpoint used to read the delayed WETH contract.
     pub l1_rpc_url: url::Url,
-    /// Number of recent factory games to scan.
-    pub lookback: u64,
+    /// How far back, by factory creation time, discovery looks for games.
+    ///
+    /// Must cover the longest time a game can still need a bond action after
+    /// it is created: its resolution delay, including any extensions from
+    /// challenges or nullifications, plus the `DelayedWETH` withdrawal delay.
+    pub lookback_duration: Duration,
     /// Minimum interval between full discovery scans.
     pub discovery_interval: Duration,
     /// Whether finality metrics are recorded.
@@ -101,7 +105,7 @@ pub struct BondManager<C: Clock> {
     factory_client: Arc<dyn DisputeGameFactoryClient>,
     l2_provider: Arc<dyn L2Provider>,
     last_scan: Option<Duration>,
-    lookback: u64,
+    lookback_duration: Duration,
     discovery_interval: Duration,
     metrics_enabled: bool,
     ancestors: AncestorResolver,
@@ -131,14 +135,19 @@ impl<C: Clock> BondManager<C> {
             factory_client,
             l2_provider,
             last_scan: None,
-            lookback: config.lookback,
+            lookback_duration: config.lookback_duration,
             discovery_interval: config.discovery_interval,
             metrics_enabled: config.metrics_enabled,
             ancestors: AncestorResolver::new(config.anchor_state_registry),
         }
     }
 
-    /// Scans the recent lookback window from scratch and advances ready bond claims.
+    /// Scans every game created within the lookback duration from scratch and
+    /// advances ready bond claims.
+    ///
+    /// The scan floor is set by creation time rather than by a game count, so
+    /// games appended to the shared factory list cannot push a recent game out
+    /// of the scanned range.
     pub async fn discover_claimable_games<T: TxManager>(
         &mut self,
         verifier_client: &dyn AggregateVerifierClient,
@@ -161,11 +170,13 @@ impl<C: Clock> BondManager<C> {
             return Ok(());
         }
 
-        let start_index = game_count.saturating_sub(self.lookback);
+        let cutoff =
+            self.clock.wall_clock_unix_secs().saturating_sub(self.lookback_duration.as_secs());
+        let start_index = self.first_index_created_at_or_after(cutoff, game_count).await?;
         info!(
             start = start_index,
             end = game_count,
-            lookback = self.lookback,
+            cutoff = cutoff,
             "scanning recent games for claimable bonds"
         );
 
@@ -223,6 +234,29 @@ impl<C: Clock> BondManager<C> {
     fn scan_due(&self, now: Duration) -> bool {
         self.last_scan
             .is_none_or(|last_scan| now.saturating_sub(last_scan) >= self.discovery_interval)
+    }
+
+    /// Returns the first factory index whose game was created at or after
+    /// `cutoff`, or `game_count` if every game is older.
+    ///
+    /// The factory appends games with the current block timestamp, so creation
+    /// timestamps never decrease with index and a binary search needs only
+    /// `O(log game_count)` reads.
+    async fn first_index_created_at_or_after(
+        &self,
+        cutoff: u64,
+        game_count: u64,
+    ) -> eyre::Result<u64> {
+        let (mut low, mut high) = (0, game_count);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.factory_client.game_at_index(mid).await?.timestamp < cutoff {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        Ok(low)
     }
 
     /// Returns the bond actions for the games in `range`, in factory index order, and the owned
@@ -651,6 +685,7 @@ mod tests {
     };
 
     use alloy_primitives::B256;
+    use base_proof_contracts::GameAtIndex;
     use futures::stream::BoxStream;
     #[cfg(feature = "metrics")]
     use metrics_util::{
@@ -661,7 +696,7 @@ mod tests {
     use super::*;
     use crate::test_utils::{
         MockAggregateVerifier, MockDisputeGameFactory, MockL2Provider, MockTxManager,
-        TEST_DISCOVERY_INTERVAL, addr, build_test_header_and_account, factory_game, mock_state,
+        TEST_DISCOVERY_INTERVAL, addr, build_test_header_and_account, mock_state,
         receipt_with_status,
     };
 
@@ -686,6 +721,12 @@ mod tests {
         fn wall_clock_unix_secs(&self) -> u64 {
             self.wall_unix
         }
+    }
+
+    const LOOKBACK_DURATION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+    fn game_created_at(index: u64, timestamp: u64) -> GameAtIndex {
+        GameAtIndex { game_type: 0, timestamp, proxy: addr(index) }
     }
 
     fn claim_addr() -> Address {
@@ -725,7 +766,8 @@ mod tests {
         clock: FixedClock,
         metrics_enabled: bool,
     ) -> BondManager<FixedClock> {
-        manager_with_games(claim_addr, rpc_url, clock, metrics_enabled, vec![factory_game(0, 0)])
+        let games = vec![game_created_at(0, clock.wall_unix)];
+        manager_with_games(claim_addr, rpc_url, clock, metrics_enabled, games)
     }
 
     fn manager_with_games(
@@ -753,7 +795,7 @@ mod tests {
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
                 l1_rpc_url: rpc_url,
-                lookback: 1000,
+                lookback_duration: LOOKBACK_DURATION,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
                 metrics_enabled,
                 anchor_state_registry: registry_addr(),
@@ -925,8 +967,10 @@ mod tests {
             (addr(0), state.clone()),
             (addr(1), state),
         ])));
-        let factory =
-            Arc::new(MockDisputeGameFactory::new(vec![factory_game(0, 0), factory_game(1, 0)]));
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![
+            game_created_at(0, 2_000_000_000),
+            game_created_at(1, 2_000_000_000),
+        ]));
         let mut l2_provider = MockL2Provider::default();
         let (header, account) = build_test_header_and_account(100, B256::ZERO);
         l2_provider.insert_block(100, header, account);
@@ -935,7 +979,7 @@ mod tests {
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
                 l1_rpc_url: "http://localhost:8545".parse().unwrap(),
-                lookback: 1000,
+                lookback_duration: LOOKBACK_DURATION,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
                 metrics_enabled: true,
                 anchor_state_registry: registry_addr(),
@@ -1173,7 +1217,7 @@ mod tests {
             "http://localhost:8545".parse().unwrap(),
             fixed_clock(2_000_000_000),
             false,
-            vec![factory_game(0, 0), factory_game(1, 0)],
+            vec![game_created_at(0, 2_000_000_000), game_created_at(1, 2_000_000_000)],
         );
         // The first walk learns two links and fills the cache; the second walk's first link
         // clears it, after `parent` and `child` are queued.
@@ -1285,7 +1329,7 @@ mod tests {
             "http://localhost:8545".parse().unwrap(),
             fixed_clock(2_000_000_000),
             true,
-            vec![factory_game(1, 0), factory_game(2, 0)],
+            vec![game_created_at(1, 2_000_000_000), game_created_at(2, 2_000_000_000)],
         );
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
@@ -1364,7 +1408,7 @@ mod tests {
             &verifier,
             &submitter,
             &tx_manager,
-            vec![factory_game(1, 0), factory_game(2, 0)],
+            vec![game_created_at(1, 2_000_000_000), game_created_at(2, 2_000_000_000)],
         );
 
         assert!(!sent.contains(&owned_ancestor), "{sent:?}");
@@ -1391,7 +1435,7 @@ mod tests {
             &verifier,
             &submitter,
             &tx_manager,
-            vec![factory_game(1, 0), factory_game(2, 0)],
+            vec![game_created_at(1, 2_000_000_000), game_created_at(2, 2_000_000_000)],
         );
 
         assert_eq!(sent, vec![owned_ancestor]);
@@ -1415,7 +1459,7 @@ mod tests {
             &verifier,
             &submitter,
             &tx_manager,
-            vec![factory_game(1, 0)],
+            vec![game_created_at(1, 2_000_000_000)],
         );
 
         assert_eq!(sent, vec![owned_tip]);
@@ -1519,7 +1563,11 @@ mod tests {
             "http://localhost:8545".parse().unwrap(),
             fixed_clock(2_000_000_000),
             false,
-            vec![factory_game(0, 0), factory_game(1, 0), factory_game(2, 0)],
+            vec![
+                game_created_at(0, 2_000_000_000),
+                game_created_at(1, 2_000_000_000),
+                game_created_at(2, 2_000_000_000),
+            ],
         );
 
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
@@ -1593,7 +1641,7 @@ mod tests {
             "http://localhost:8545".parse().unwrap(),
             fixed_clock(2_000_000_000),
             false,
-            vec![factory_game(0, 0), factory_game(1, 0)],
+            vec![game_created_at(0, 2_000_000_000), game_created_at(1, 2_000_000_000)],
         );
 
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
@@ -1633,7 +1681,7 @@ mod tests {
             "http://localhost:8545".parse().unwrap(),
             fixed_clock(2_000_000_000),
             false,
-            (0..=free_index).map(|index| factory_game(index, 0)).collect(),
+            (0..=free_index).map(|index| game_created_at(index, 2_000_000_000)).collect(),
         );
 
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
@@ -1752,7 +1800,7 @@ mod tests {
             "http://localhost:8545".parse().unwrap(),
             fixed_clock(2_000_000_000),
             false,
-            (0..count).map(|index| factory_game(index, 0)).collect(),
+            (0..count).map(|index| game_created_at(index, 2_000_000_000)).collect(),
         );
 
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
@@ -1862,7 +1910,7 @@ mod tests {
             (0..count)
                 .map(|index| base_proof_contracts::GameAtIndex {
                     proxy: owned(index),
-                    ..factory_game(index, 0)
+                    ..game_created_at(index, 2_000_000_000)
                 })
                 .collect(),
         );
@@ -2214,7 +2262,7 @@ mod tests {
             "http://localhost:8545".parse().unwrap(),
             fixed_clock(2_000_000_000),
             false,
-            vec![factory_game(0, 0), factory_game(1, 0)],
+            vec![game_created_at(0, 2_000_000_000), game_created_at(1, 2_000_000_000)],
         );
         mgr.ancestors.record_parent_link(addr(0), ancestors[depth - 1]);
         mgr.ancestors.record_parent_link(ancestors[0], registry_addr());
@@ -2279,7 +2327,7 @@ mod tests {
             "http://localhost:8545".parse().unwrap(),
             fixed_clock(2_000_000_000),
             false,
-            vec![factory_game(0, 0), factory_game(1, 0)],
+            vec![game_created_at(0, 2_000_000_000), game_created_at(1, 2_000_000_000)],
         );
         mgr.ancestors.record_parent_link(addr(0), ancestors[depth - 1]);
         mgr.ancestors.record_parent_link(addr(1), parent);
@@ -2341,7 +2389,7 @@ mod tests {
             "http://localhost:8545".parse().unwrap(),
             fixed_clock(2_000_000_000),
             false,
-            (0..=owned_count).map(|index| factory_game(index, 0)).collect(),
+            (0..=owned_count).map(|index| game_created_at(index, 2_000_000_000)).collect(),
         );
         mgr.ancestors.record_parent_link(addr(0), ancestors[depth - 1]);
         for index in 1..owned_count {
@@ -2415,7 +2463,7 @@ mod tests {
             "http://localhost:8545".parse().unwrap(),
             fixed_clock(2_000_000_000),
             false,
-            (0..=owned_count).map(|index| factory_game(index, 0)).collect(),
+            (0..=owned_count).map(|index| game_created_at(index, 2_000_000_000)).collect(),
         );
 
         let unowned: HashSet<Address> =
@@ -2502,11 +2550,11 @@ mod tests {
             (0..owned_count)
                 .map(|index| base_proof_contracts::GameAtIndex {
                     proxy: owned(index),
-                    ..factory_game(index, 0)
+                    ..game_created_at(index, 2_000_000_000)
                 })
                 .chain(std::iter::once(base_proof_contracts::GameAtIndex {
                     proxy: ready_tip,
-                    ..factory_game(owned_count, 0)
+                    ..game_created_at(owned_count, 2_000_000_000)
                 }))
                 .collect(),
         );
@@ -2585,11 +2633,11 @@ mod tests {
             (0..owned_count)
                 .map(|index| base_proof_contracts::GameAtIndex {
                     proxy: owned(index),
-                    ..factory_game(index, 0)
+                    ..game_created_at(index, 2_000_000_000)
                 })
                 .chain(std::iter::once(base_proof_contracts::GameAtIndex {
                     proxy: ready_tip,
-                    ..factory_game(owned_count, 0)
+                    ..game_created_at(owned_count, 2_000_000_000)
                 }))
                 .collect(),
         );
@@ -2694,11 +2742,11 @@ mod tests {
             (0..owned_count)
                 .map(|index| base_proof_contracts::GameAtIndex {
                     proxy: owned(index),
-                    ..factory_game(index, 0)
+                    ..game_created_at(index, 2_000_000_000)
                 })
                 .chain(std::iter::once(base_proof_contracts::GameAtIndex {
                     proxy: ready_tip,
-                    ..factory_game(owned_count, 0)
+                    ..game_created_at(owned_count, 2_000_000_000)
                 }))
                 .collect(),
         );
@@ -2823,7 +2871,7 @@ mod tests {
             "http://localhost:8545".parse().unwrap(),
             fixed_clock(2_000_000_000),
             false,
-            vec![factory_game(0, 0), factory_game(1, 0)],
+            vec![game_created_at(0, 2_000_000_000), game_created_at(1, 2_000_000_000)],
         );
 
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
@@ -3217,7 +3265,7 @@ mod tests {
             (0..=chain_len)
                 .map(|index| base_proof_contracts::GameAtIndex {
                     proxy: game(index),
-                    ..factory_game(index, 0)
+                    ..game_created_at(index, 2_000_000_000)
                 })
                 .collect(),
         ));
@@ -3285,5 +3333,132 @@ mod tests {
             seen = targets.len();
             mgr.clock.monotonic += TEST_DISCOVERY_INTERVAL;
         }
+    }
+
+    #[tokio::test]
+    async fn scan_keeps_owned_game_after_many_later_games_are_created() {
+        const NOW: u64 = 2_000_000_000;
+        let claim_addr = claim_addr();
+        let game = |index: u64| game_created_at(index, NOW + index);
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![game(0)]));
+        let mut state = game_state(claim_addr, Address::ZERO, 0, false);
+        state.game_over = false;
+        let verifier = verifier(state.clone());
+        let (submitter, tx_manager) = bond_submitter(vec![
+            Ok(receipt_with_status(true, B256::ZERO)),
+            Ok(receipt_with_status(true, B256::ZERO)),
+            Ok(receipt_with_status(true, B256::ZERO)),
+            Ok(receipt_with_status(true, B256::ZERO)),
+        ]);
+        let new_manager = |rpc_url: url::Url| {
+            BondManager::new(
+                BondManagerConfig {
+                    claim_addresses: vec![claim_addr],
+                    l1_rpc_url: rpc_url,
+                    lookback_duration: LOOKBACK_DURATION,
+                    discovery_interval: Duration::ZERO,
+                    metrics_enabled: false,
+                    anchor_state_registry: registry_addr(),
+                },
+                Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
+                Arc::new(MockL2Provider::default()),
+                fixed_clock(NOW + 3_600),
+            )
+        };
+        let local_rpc: url::Url = "http://localhost:8545".parse().unwrap();
+        let mut mgr = new_manager(local_rpc.clone());
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert!(tx_manager.recorded_calls().is_empty());
+
+        for index in 1..=1001 {
+            factory.push(game(index));
+        }
+        state.game_over = true;
+        verifier.update_game(addr(0), state.clone());
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 1, "resolve after later games");
+
+        new_manager(local_rpc).discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 2, "resolve after restart");
+
+        state.resolved_at = NOW;
+        verifier.update_game(addr(0), state.clone());
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 3, "unlock after later games");
+
+        state.bond_unlocked = true;
+        verifier.update_game(addr(0), state);
+        let (rpc_url, handle) =
+            delayed_weth_rpc(vec![u256(60), format!("{}{}", u256(1), u256(NOW))]);
+        new_manager(rpc_url).discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        handle.join().unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 4, "withdraw after restart");
+    }
+
+    #[rstest::rstest]
+    #[case::no_games(0, 0)]
+    #[case::all_older_than_lookback(1024, 0)]
+    #[case::all_within_lookback(8, 8)]
+    #[case::only_newest_within_lookback(1024, 4)]
+    #[tokio::test]
+    async fn scan_covers_only_games_within_lookback_duration(
+        #[case] game_count: u64,
+        #[case] recent_games: u64,
+    ) {
+        const NOW: u64 = 2_000_000_000;
+        let cutoff = NOW - LOOKBACK_DURATION.as_secs();
+        let claim_addr = claim_addr();
+        let old_games = game_count - recent_games;
+        let games: Vec<_> = (0..game_count)
+            .map(|index| {
+                let timestamp = if index < old_games { cutoff - 1 } else { cutoff + index };
+                game_created_at(index, timestamp)
+            })
+            .collect();
+        let verifier = Arc::new(MockAggregateVerifier::new(
+            (0..game_count)
+                .map(|index| {
+                    (
+                        addr(index),
+                        child_game(
+                            registry_addr(),
+                            game_state(claim_addr, Address::ZERO, 0, false),
+                        ),
+                    )
+                })
+                .collect(),
+        ));
+        let factory = Arc::new(MockDisputeGameFactory::new(games));
+        let (submitter, tx_manager) = bond_submitter(
+            (0..recent_games).map(|_| Ok(receipt_with_status(true, B256::ZERO))).collect(),
+        );
+        let mut mgr = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![claim_addr],
+                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
+                lookback_duration: LOOKBACK_DURATION,
+                discovery_interval: TEST_DISCOVERY_INTERVAL,
+                metrics_enabled: false,
+                anchor_state_registry: registry_addr(),
+            },
+            Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
+            Arc::new(MockL2Provider::default()),
+            fixed_clock(NOW),
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        let mut resolved: Vec<_> =
+            tx_manager.recorded_calls().iter().filter_map(|call| call.to).collect();
+        resolved.sort();
+        assert_eq!(resolved, (old_games..game_count).map(addr).collect::<Vec<_>>());
+        let search_reads = (u64::BITS - game_count.leading_zeros()) as usize;
+        assert!(
+            factory.game_at_index_read_count() <= search_reads + recent_games as usize,
+            "read {} factory entries",
+            factory.game_at_index_read_count()
+        );
     }
 }
