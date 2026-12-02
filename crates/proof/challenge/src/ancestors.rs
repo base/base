@@ -54,6 +54,20 @@ impl ParentRead {
     }
 }
 
+/// Whether an unresolved ancestor that is not game-over can resolve anyway, because its parent
+/// resolved as `CHALLENGER_WINS` (see [`AncestorResolver::parent_lost`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentLoss {
+    /// The parent resolved as `CHALLENGER_WINS`, so the ancestor resolves without being
+    /// game-over.
+    Lost,
+    /// The parent is not resolved, or resolved in a way that does not let the ancestor resolve
+    /// early, so the ancestor stalls the chain.
+    NotLost,
+    /// A read failed or the read budget ran out, so the answer is unknown for this scan.
+    Unknown,
+}
+
 /// The outcome of a read a [`StallWindow`] admitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StallWindowRead {
@@ -687,7 +701,8 @@ impl AncestorResolver {
     /// chain is ready, and so is an unresolved one that is not game-over when its parent resolved
     /// as `CHALLENGER_WINS`: `resolve()` then resolves it without a game-over check. Below a
     /// stalled ancestor only its resolution is read, which costs one read per ancestor, and a
-    /// read that fails or exceeds the budget keeps the stall.
+    /// read that fails or exceeds the budget keeps the stall. A stall is confirmed only once the
+    /// parent check reads cleanly: when it cannot tell whether the parent lost, the chain waits.
     pub async fn advance_ancestor(
         &mut self,
         ancestor: Address,
@@ -726,11 +741,16 @@ impl AncestorResolver {
                 state
             }
             Ok(false) => {
-                if state == ChainState::Ready
-                    && self.parent_lost(ancestor, scan, verifier_client).await
-                {
-                    scan.queue_resolve(ancestor, parent);
-                    return state;
+                if state == ChainState::Ready {
+                    match self.parent_lost(ancestor, parent, scan, verifier_client).await {
+                        ParentLoss::Lost => {
+                            scan.queue_resolve(ancestor, parent);
+                            return state;
+                        }
+                        // The stall is not confirmed, so the chain's state is unknown.
+                        ParentLoss::Unknown => return ChainState::Waiting,
+                        ParentLoss::NotLost => {}
+                    }
                 }
                 debug!(game = %ancestor, "ancestor game not over, deferring descendant resolve");
                 scan.stalled.insert(ancestor);
@@ -804,8 +824,8 @@ impl AncestorResolver {
         });
     }
 
-    /// Returns whether `game_address`'s parent is resolved and makes the game resolve as
-    /// `CHALLENGER_WINS` whether or not it is game-over.
+    /// Returns whether `game_address`'s parent, `parent` when known, is resolved and makes the
+    /// game resolve as `CHALLENGER_WINS` whether or not it is game-over.
     ///
     /// The contract treats a blacklisted or retired parent as `CHALLENGER_WINS` whatever status it
     /// stored, so a parent whose stored status is not `CHALLENGER_WINS` is checked by simulating
@@ -814,40 +834,43 @@ impl AncestorResolver {
     /// simulation that returns `IN_PROGRESS` means `resolve()` would clear a nullified proof and
     /// return without resolving the game. Reads the parent's status only when the parent is cached as resolved, so the
     /// walks that do not reach this case make no extra reads. Each read counts against the scan's
-    /// budget. Returns `false` when the parent is not resolved, the read budget ran out, or a read
-    /// fails; a failed read is counted in `bond_evaluation_errors_total{error_type="ancestor_read"}`.
-    /// A simulation that reverts is the expected answer, not a failed read.
+    /// budget. Returns [`ParentLoss::NotLost`] when the parent is unknown or not resolved, and
+    /// [`ParentLoss::Unknown`] when the read budget ran out or a read fails; a failed read is
+    /// counted in `bond_evaluation_errors_total{error_type="ancestor_read"}`. A simulation that
+    /// reverts is the expected answer, not a failed read.
     pub async fn parent_lost(
         &self,
         game_address: Address,
+        parent: Option<Address>,
         scan: &mut AncestorScan,
         verifier_client: &dyn AggregateVerifierClient,
-    ) -> bool {
-        let Some(parent) = self.parent_links.get(&game_address).copied() else {
-            return false;
+    ) -> ParentLoss {
+        let Some(parent) = parent.filter(|parent| self.cached_resolved(*parent, scan.now)) else {
+            return ParentLoss::NotLost;
         };
-        if !self.cached_resolved(parent, scan.now) || scan.take_read().is_none() {
-            return false;
+        if scan.take_read().is_none() {
+            return ParentLoss::Unknown;
         }
         match verifier_client.status(parent).await {
-            Ok(GameStatus::ChallengerWins) => return true,
+            Ok(GameStatus::ChallengerWins) => return ParentLoss::Lost,
             Ok(_) => {}
             Err(e) => {
                 debug!(game = %parent, error = %e, "failed to read ancestor status");
                 Self::record_ancestor_read_error();
-                return false;
+                return ParentLoss::Unknown;
             }
         }
         if scan.take_read().is_none() {
-            return false;
+            return ParentLoss::Unknown;
         }
         match verifier_client.simulate_resolve(game_address).await {
-            Ok(status) => status == GameStatus::ChallengerWins,
-            Err(e) if e.is_execution_revert() => false,
+            Ok(GameStatus::ChallengerWins) => ParentLoss::Lost,
+            Ok(_) => ParentLoss::NotLost,
+            Err(e) if e.is_execution_revert() => ParentLoss::NotLost,
             Err(e) => {
                 debug!(game = %game_address, error = %e, "failed to simulate ancestor resolve");
                 Self::record_ancestor_read_error();
-                false
+                ParentLoss::Unknown
             }
         }
     }

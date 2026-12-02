@@ -3158,6 +3158,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_sends_nothing_when_parent_status_of_unfinished_ancestor_is_unreadable() {
+        let (verifier, [parent, _, _]) =
+            resolved_parent_unfinished_child(base_proof_contracts::GameStatus::ChallengerWins);
+        verifier.games.lock().unwrap().get_mut(&parent).unwrap().status_read_fails = true;
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(3));
+        let mut mgr = manager(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        // Whether the unfinished ancestor can resolve is unknown, so it is not taken as a stall:
+        // no fallback goes to the owned game, and nothing is resolved this scan.
+        assert_eq!(*verifier.status_reads.lock().unwrap(), vec![parent]);
+        assert!(verifier.resolve_simulations.lock().unwrap().is_empty());
+        assert!(recorded_targets(&tx_manager).is_empty());
+    }
+
+    #[tokio::test]
     async fn scan_stalls_unfinished_ancestor_whose_parent_won() {
         let (verifier, [parent, child, owned]) =
             resolved_parent_unfinished_child(base_proof_contracts::GameStatus::DefenderWins);

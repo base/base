@@ -56,7 +56,8 @@ pub use validator::{
 
 mod ancestors;
 pub use ancestors::{
-    AncestorResolver, AncestorScan, ChainState, ParentRead, StallWindow, StallWindowRead,
+    AncestorResolver, AncestorScan, ChainState, ParentLoss, ParentRead, StallWindow,
+    StallWindowRead,
 };
 
 mod bond;

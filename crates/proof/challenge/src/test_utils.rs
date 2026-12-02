@@ -75,6 +75,8 @@ pub struct MockGameState {
     pub resolve_revert: Option<[u8; 4]>,
     /// Status a simulated `resolve()` returns when it does not revert.
     pub resolve_status: GameStatus,
+    /// Whether reading `status` fails with an RPC error.
+    pub status_read_fails: bool,
 }
 
 impl Default for MockGameState {
@@ -103,6 +105,7 @@ impl Default for MockGameState {
             anchor_root: AnchorRoot { root: B256::ZERO, l2_block_number: 0 },
             resolve_revert: None,
             resolve_status: GameStatus::ChallengerWins,
+            status_read_fails: false,
         }
     }
 }
@@ -387,6 +390,11 @@ impl AggregateVerifierClient for MockAggregateVerifier {
 
     async fn status(&self, game_address: Address) -> Result<GameStatus, ContractError> {
         self.status_reads.lock().unwrap().push(game_address);
+        if self.get(game_address, |s| s.status_read_fails)? {
+            return Err(ContractError::Validation(format!(
+                "status read failed for {game_address}"
+            )));
+        }
         self.get(game_address, |s| s.status)
     }
 
