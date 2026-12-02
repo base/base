@@ -34,6 +34,11 @@ pub use config::{
     TRUSTED_PEER_REDIAL_INTERVAL, default_config, default_config_builder,
 };
 
+mod connection_limits;
+pub use connection_limits::{
+    ConnectionLimitExceeded, ConnectionLimitKind, ConnectionLimitsBehaviour,
+};
+
 mod gate;
 pub use gate::ConnectionGate;
 
