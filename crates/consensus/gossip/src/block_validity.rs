@@ -204,6 +204,26 @@ impl BlockHandler {
             return Err(BlockInvalidError::Signer { expected: block_signer, received: msg_signer });
         }
 
+        // CHECK: Short-circuit already-seen blocks and over-limit heights before expensive
+        // payload conversion and header hashing, now that the unsafe block signer is verified.
+        if let Some(seen_hashes_at_height) = self.seen_hashes.get(&envelope.payload.block_number())
+        {
+            // CHECK: If [`Self::MAX_BLOCKS_TO_KEEP`] different blocks have already been received
+            // for the same height, reject the block.
+            if seen_hashes_at_height.len() >= Self::MAX_BLOCKS_TO_KEEP {
+                return Err(BlockInvalidError::TooManyBlocks {
+                    height: envelope.payload.block_number(),
+                });
+            }
+
+            // CHECK: If the block has already been seen, ignore it.
+            if seen_hashes_at_height.contains(&envelope.payload.block_hash()) {
+                return Err(BlockInvalidError::BlockSeen {
+                    block_hash: envelope.payload.block_hash(),
+                });
+            }
+        }
+
         // CHECK: Ensure the block hash is valid.
         let expected = envelope.payload.block_hash();
         let mut block: Block<BaseTxEnvelope> = envelope.payload.clone().try_into_block()?;
@@ -233,25 +253,6 @@ impl BlockHandler {
             block.header.number,
             block.header.timestamp,
         )?;
-
-        if let Some(seen_hashes_at_height) =
-            self.seen_hashes.get_mut(&envelope.payload.block_number())
-        {
-            // CHECK: If [`Self::MAX_BLOCKS_TO_KEEP`] different blocks have already been received
-            // for the same height, reject the block.
-            if seen_hashes_at_height.len() >= Self::MAX_BLOCKS_TO_KEEP {
-                return Err(BlockInvalidError::TooManyBlocks {
-                    height: envelope.payload.block_number(),
-                });
-            }
-
-            // CHECK: If the block has already been seen, ignore it.
-            if seen_hashes_at_height.contains(&envelope.payload.block_hash()) {
-                return Err(BlockInvalidError::BlockSeen {
-                    block_hash: envelope.payload.block_hash(),
-                });
-            }
-        }
 
         self.record_seen(envelope.payload.block_number(), envelope.payload.block_hash());
 
@@ -515,6 +516,10 @@ pub(crate) mod tests {
     }, |result: &Result<(), BlockInvalidError>| matches!(result, Err(BlockInvalidError::BlockHash { .. })))]
     #[case::already_seen(1, |envelope: &mut NetworkPayloadEnvelope, handler: &mut BlockHandler| {
         assert!(handler.block_valid(envelope).is_ok());
+    }, |result: &Result<(), BlockInvalidError>| matches!(result, Err(BlockInvalidError::BlockSeen { .. })))]
+    #[case::already_seen_precedes_payload_validation(1, |envelope: &mut NetworkPayloadEnvelope, handler: &mut BlockHandler| {
+        assert!(handler.block_valid(envelope).is_ok());
+        envelope.payload.as_v1_mut().transactions = vec![Bytes::from_static(&[0xff])];
     }, |result: &Result<(), BlockInvalidError>| matches!(result, Err(BlockInvalidError::BlockSeen { .. })))]
     #[case::invalid_signature(1, |envelope: &mut NetworkPayloadEnvelope, _: &mut BlockHandler| {
         let mut signature_bytes = envelope.signature.as_bytes();
