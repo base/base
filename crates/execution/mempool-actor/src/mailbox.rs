@@ -151,3 +151,44 @@ impl Mailbox {
         self.wake.notify_one();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use base_mempool_check::test_utils::MemoryState;
+
+    use super::*;
+    use crate::test_utils::MemoryChain;
+
+    /// Builds go first, then a single coalesced chain wake-up, reports, and admissions last,
+    /// one batch per message; stopping overrides everything.
+    #[test]
+    fn messages_come_out_by_priority() {
+        let chain =
+            MemoryChain::new(MemoryState::default(), base_common_genesis::BaseUpgrade::Jovian, &[]);
+        let env = chain.env_after(chain.tip_hash());
+        let mut queues = Queues::default();
+        let (admit_reply, _admit) = mpsc::sync_channel(1);
+        let (build_reply, _build) = mpsc::sync_channel(1);
+        queues.admits.push_back(AdmitRequest { txs: Vec::new(), reply: admit_reply.clone() });
+        queues.admits.push_back(AdmitRequest { txs: Vec::new(), reply: admit_reply });
+        queues.reports.push_back(Report { parent: B256::ZERO, tx: TxHash::ZERO });
+        queues.chain = true;
+        queues.chain = true;
+        queues.builds.push_back(BuildRequest { parent: B256::ZERO, env, reply: build_reply });
+
+        let order: Vec<&str> = core::iter::from_fn(|| queues.pop())
+            .map(|message| match message {
+                Message::Build(_) => "build",
+                Message::Chain => "chain",
+                Message::Report(_) => "report",
+                Message::Admit(_) => "admit",
+                Message::Stop => "stop",
+            })
+            .collect();
+        assert_eq!(order, ["build", "chain", "report", "admit", "admit"]);
+
+        queues.chain = true;
+        queues.stopping = true;
+        assert!(matches!(queues.pop(), Some(Message::Stop)));
+    }
+}
