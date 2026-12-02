@@ -173,8 +173,11 @@ where
             }
             return Err(HandlerEncodeError::UnknownTopic(topic_hash).into());
         }
+        let block_number = payload.payload.block_number();
+        let block_hash = payload.payload.block_hash();
         let data = self.handler.encode(topic, payload)?;
         let id = self.swarm.behaviour_mut().gossipsub.publish(topic_hash, data)?;
+        self.handler.record_seen(block_number, block_hash);
         Metrics::unsafe_block_published().increment(1.0);
         Ok(Some(id))
     }
@@ -1344,6 +1347,68 @@ mod tests {
         let candidate = peerstore_eviction_candidate(&peerstore, &connected_peers);
 
         assert_eq!(candidate, Some(disconnected_peer));
+    }
+
+    #[tokio::test]
+    async fn publish_records_block_in_seen_hashes() {
+        let mut publisher = test_driver();
+        let mut receiver = test_driver();
+        let receiver_id = *receiver.local_peer_id();
+        let mut receiver_addr = receiver.start().await.unwrap();
+        receiver_addr.push(libp2p::multiaddr::Protocol::P2p(receiver_id));
+        publisher.start().await.unwrap();
+        publisher.dial_multiaddr(receiver_addr);
+
+        let v2_hash = publisher.handler.blocks_v2_topic.hash();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !publisher
+                .swarm
+                .behaviour()
+                .gossipsub
+                .all_peers()
+                .any(|(id, topics)| *id == receiver_id && topics.contains(&&v2_hash))
+            {
+                tokio::select! {
+                    event = publisher.next() => { publisher.handle_event(event.unwrap()); }
+                    event = receiver.next() => { receiver.handle_event(event.unwrap()); }
+                }
+            }
+        })
+        .await
+        .expect("peers should subscribe to v2 topic");
+
+        let envelope = NetworkPayloadEnvelope {
+            payload: BaseExecutionPayload::V2(ExecutionPayloadV2::from_block_slow(
+                &crate::v2_valid_block(),
+            )),
+            signature: Signature::test_signature(),
+            payload_hash: PayloadHash(B256::ZERO),
+            parent_beacon_block_root: None,
+        };
+        let encoded = envelope.encode_v2().unwrap();
+        let decoded = NetworkPayloadEnvelope::decode_v2(&encoded).unwrap();
+        let signing_hash = decoded
+            .payload_hash
+            .signature_message(publisher.handler.rollup_config.l2_chain_id.id());
+        let signer = decoded.signature.recover_address_from_prehash(&signing_hash).unwrap();
+        let (_, signer_recv) = tokio::sync::watch::channel(signer);
+        publisher.handler.signer_recv = signer_recv;
+
+        let block_number = envelope.payload.block_number();
+        let block_hash = envelope.payload.block_hash();
+        publisher.publish(|handler| handler.blocks_v2_topic.clone(), Some(envelope)).unwrap();
+
+        assert!(
+            publisher
+                .handler
+                .seen_hashes
+                .get(&block_number)
+                .is_some_and(|hashes| hashes.contains(&block_hash)),
+            "published block must be recorded in seen_hashes"
+        );
+
+        let echo = Message { source: None, sequence_number: None, topic: v2_hash, data: encoded };
+        assert!(matches!(publisher.handler.handle(echo), (MessageAcceptance::Ignore, None)));
     }
 
     #[test]

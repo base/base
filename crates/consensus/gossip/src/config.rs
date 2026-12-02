@@ -175,7 +175,7 @@ pub fn default_config_builder() -> ConfigBuilder {
         .max_transmit_size(MAX_GOSSIP_SIZE)
         .duplicate_cache_time(Duration::from_secs(120))
         .connection_handler_queue_len(MAX_OUTBOUND_QUEUE)
-        .validation_mode(libp2p::gossipsub::ValidationMode::None)
+        .validation_mode(libp2p::gossipsub::ValidationMode::Anonymous)
         .validate_messages()
         .message_id_fn(compute_message_id);
 
@@ -349,5 +349,11 @@ mod tests {
         let id = compute_message_id(&msg);
         let expected = message_id_hash(&msg, &DOMAIN_INVALID_SNAPPY, &bomb);
         assert_eq!(id.0, expected, "oversized bomb must hash under the invalid-snappy domain");
+    }
+
+    #[test]
+    fn default_config_uses_anonymous_validation_mode() {
+        let config = default_config();
+        assert!(matches!(config.validation_mode(), libp2p::gossipsub::ValidationMode::Anonymous));
     }
 }

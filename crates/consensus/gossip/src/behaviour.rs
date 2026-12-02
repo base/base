@@ -5,14 +5,57 @@ use std::convert::Infallible;
 use derive_more::Debug;
 use libp2p::{
     gossipsub::{
-        Config, IdentTopic, IdentityTransform, MaxCountSubscriptionFilter, MessageAuthenticity,
-        WhitelistSubscriptionFilter,
+        Config, DataTransform, IdentTopic, MaxCountSubscriptionFilter, Message,
+        MessageAuthenticity, RawMessage, TopicHash, WhitelistSubscriptionFilter,
     },
     swarm::NetworkBehaviour,
 };
 use tracing::info;
 
 use crate::{ConnectionLimitsConfig, Event, Handler};
+
+/// Rejects inbound gossipsub messages carrying unexpected protobuf `key` or identity fields.
+///
+/// `libp2p-gossipsub`'s [`libp2p::gossipsub::ValidationMode::Anonymous`] rejects `signature`,
+/// `seqno`, and `from`, but does not inspect `key`. Validating `RawMessage` in
+/// [`DataTransform::inbound_transform`] drops messages with an attached `key` before message-ID
+/// computation, duplicate-cache insertion, `mcache` storage, or mesh forwarding.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AnonymousDataTransform;
+
+impl DataTransform for AnonymousDataTransform {
+    fn inbound_transform(&self, raw_message: RawMessage) -> Result<Message, std::io::Error> {
+        if raw_message.key.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unexpected key field in anonymous gossipsub message",
+            ));
+        }
+        if raw_message.signature.is_some()
+            || raw_message.source.is_some()
+            || raw_message.sequence_number.is_some()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unexpected identity field in anonymous gossipsub message",
+            ));
+        }
+        Ok(Message {
+            source: None,
+            data: raw_message.data,
+            sequence_number: None,
+            topic: raw_message.topic,
+        })
+    }
+
+    fn outbound_transform(
+        &self,
+        _topic: &TopicHash,
+        data: Vec<u8>,
+    ) -> Result<Vec<u8>, std::io::Error> {
+        Ok(data)
+    }
+}
 
 /// An error that can occur when creating a [`Behaviour`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -42,7 +85,7 @@ pub struct Behaviour {
     pub ping: libp2p::ping::Behaviour,
     /// Enables gossipsub as the routing layer.
     pub gossipsub: libp2p::gossipsub::Behaviour<
-        IdentityTransform,
+        AnonymousDataTransform,
         MaxCountSubscriptionFilter<WhitelistSubscriptionFilter>,
     >,
     /// Enables the identify protocol.
@@ -85,12 +128,14 @@ impl Behaviour {
             ),
             ..Default::default()
         };
-        let mut gossipsub = libp2p::gossipsub::Behaviour::new_with_subscription_filter(
-            MessageAuthenticity::Anonymous,
-            cfg,
-            subscription_filter,
-        )
-        .map_err(|_| BehaviourError::GossipsubCreationFailed)?;
+        let mut gossipsub =
+            libp2p::gossipsub::Behaviour::new_with_subscription_filter_and_transform(
+                MessageAuthenticity::Anonymous,
+                cfg,
+                subscription_filter,
+                AnonymousDataTransform,
+            )
+            .map_err(|_| BehaviourError::GossipsubCreationFailed)?;
 
         let identify = libp2p::identify::Behaviour::new(
             libp2p::identify::Config::new(String::new(), public_key)
@@ -191,5 +236,39 @@ mod tests {
         let mut topics = behaviour.gossipsub.topics().cloned().collect::<Vec<TopicHash>>();
         topics.sort();
         assert_eq!(topics, base_mainnet_topics());
+    }
+
+    #[test]
+    fn anonymous_data_transform_accepts_clean_message_and_rejects_extra_fields() {
+        let transform = AnonymousDataTransform;
+        let base = RawMessage {
+            source: None,
+            data: vec![1, 2, 3],
+            sequence_number: None,
+            topic: TopicHash::from_raw("/optimism/8453/3/blocks"),
+            signature: None,
+            key: None,
+            validated: false,
+        };
+
+        let msg = transform.inbound_transform(base.clone()).expect("clean message must pass");
+        assert_eq!(msg.data, vec![1, 2, 3]);
+        assert!(msg.source.is_none());
+        assert!(msg.sequence_number.is_none());
+
+        let with_key = RawMessage { key: Some(vec![0u8; 1024]), ..base.clone() };
+        assert!(transform.inbound_transform(with_key).is_err());
+
+        let with_empty_key = RawMessage { key: Some(Vec::new()), ..base.clone() };
+        assert!(transform.inbound_transform(with_empty_key).is_err());
+
+        let with_sig = RawMessage { signature: Some(vec![0u8; 64]), ..base.clone() };
+        assert!(transform.inbound_transform(with_sig).is_err());
+
+        let with_source = RawMessage { source: Some(libp2p::PeerId::random()), ..base.clone() };
+        assert!(transform.inbound_transform(with_source).is_err());
+
+        let with_seq = RawMessage { sequence_number: Some(1), ..base };
+        assert!(transform.inbound_transform(with_seq).is_err());
     }
 }
