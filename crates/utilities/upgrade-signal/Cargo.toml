@@ -45,6 +45,7 @@ rstest.workspace = true
 httpmock.workspace = true
 metrics-util = { workspace = true, features = ["debugging"] }
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 
 [features]
 default = []
