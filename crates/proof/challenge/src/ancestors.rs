@@ -537,11 +537,14 @@ impl AncestorResolver {
         }
         if parent_read == ParentRead::Resolved {
             scan.visited.insert(direct_parent, ChainState::Ready);
-            if scan.resolves.len() < Self::MAX_RESOLVES_PER_SCAN {
+            let state = if scan.resolves.len() < Self::MAX_RESOLVES_PER_SCAN {
                 scan.queue_resolve(game_address, Some(direct_parent));
-            }
-            scan.visited.insert(game_address, ChainState::Ready);
-            return ChainState::Ready;
+                ChainState::Ready
+            } else {
+                ChainState::Deferred
+            };
+            scan.visited.insert(game_address, state);
+            return state;
         }
         let (chain, stop, mut state) = self
             .walk_links(game_address, parent_read != ParentRead::Skipped, scan, verifier_client)
@@ -567,8 +570,12 @@ impl AncestorResolver {
             };
             scan.visited.insert(*ancestor, state);
         }
-        if state == ChainState::Ready && scan.resolves.len() < Self::MAX_RESOLVES_PER_SCAN {
-            scan.queue_resolve(game_address, chain.last().copied().or(stop));
+        if state == ChainState::Ready {
+            if scan.resolves.len() < Self::MAX_RESOLVES_PER_SCAN {
+                scan.queue_resolve(game_address, chain.last().copied().or(stop));
+            } else {
+                state = ChainState::Deferred;
+            }
         }
         scan.visited.insert(game_address, state);
         state

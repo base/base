@@ -1157,6 +1157,77 @@ mod tests {
         );
     }
 
+    /// Runs one scan where owned games fill the resolve cap with themselves and one unowned
+    /// game-over ancestor each, a further owned game is ready but left unqueued by the cap, and a
+    /// last owned game's cached links reach that one through two unowned unresolved games. The
+    /// unqueued game's parent is a resolved game when `parent_resolved`, or one of the queued
+    /// ancestors. Returns the verifier, the sent targets, and the older of the two unowned games.
+    async fn scan_past_game_left_unqueued_by_cap(
+        parent_resolved: bool,
+    ) -> (Arc<MockAggregateVerifier>, Vec<Address>, Address) {
+        let other = Address::repeat_byte(0xDD);
+        let fillers = AncestorResolver::MAX_RESOLVES_PER_SCAN as u64 / 2;
+        let [unqueued, last] = [addr(fillers), addr(fillers + 1)];
+        let [resolved_parent, older, newer] = [addr(300), addr(301), addr(302)];
+        let mut games = HashMap::new();
+        for index in 0..fillers {
+            let ancestor = addr(100 + index);
+            games.insert(
+                ancestor,
+                child_game(registry_addr(), game_state(other, Address::ZERO, 0, false)),
+            );
+            games.insert(
+                addr(index),
+                child_game(ancestor, game_state(other, claim_addr(), 0, false)),
+            );
+        }
+        games.insert(
+            resolved_parent,
+            child_game(registry_addr(), game_state(other, Address::ZERO, 1, false)),
+        );
+        let unqueued_parent = if parent_resolved { resolved_parent } else { addr(100) };
+        games.insert(
+            unqueued,
+            child_game(unqueued_parent, game_state(other, claim_addr(), 0, false)),
+        );
+        games.insert(older, child_game(unqueued, game_state(other, Address::ZERO, 0, false)));
+        games.insert(newer, child_game(older, game_state(other, Address::ZERO, 0, false)));
+        games.insert(last, child_game(newer, game_state(other, claim_addr(), 0, false)));
+        let verifier = Arc::new(MockAggregateVerifier::new(games));
+        let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(20));
+        let mut mgr = manager_with_games(
+            claim_addr(),
+            "http://localhost:8545".parse().unwrap(),
+            fixed_clock(2_000_000_000),
+            false,
+            (0..fillers + 2).map(|index| game_created_at(index, 2_000_000_000)).collect(),
+        );
+        mgr.ancestors.record_parent_link(newer, older);
+        mgr.ancestors.record_parent_link(older, unqueued);
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        (verifier, recorded_targets(&tx_manager), older)
+    }
+
+    #[tokio::test]
+    async fn scan_reads_nothing_past_ready_game_left_unqueued_by_cap() {
+        let (verifier, sent, older) = scan_past_game_left_unqueued_by_cap(false).await;
+
+        assert_eq!(sent.len(), AncestorResolver::MAX_RESOLVES_PER_SCAN, "{sent:?}");
+        // The game the cap left unqueued is deferred, so the walk reaching it reads nothing
+        // more past it.
+        assert!(!verifier.resolution_reads.lock().unwrap().contains(&older));
+    }
+
+    #[tokio::test]
+    async fn scan_reads_nothing_past_game_with_resolved_parent_left_unqueued_by_cap() {
+        let (verifier, sent, older) = scan_past_game_left_unqueued_by_cap(true).await;
+
+        assert_eq!(sent.len(), AncestorResolver::MAX_RESOLVES_PER_SCAN, "{sent:?}");
+        assert!(!verifier.resolution_reads.lock().unwrap().contains(&older));
+    }
+
     fn recorded_targets(tx_manager: &MockTxManager) -> Vec<Address> {
         tx_manager.recorded_calls().iter().filter_map(|call| call.to).collect()
     }
