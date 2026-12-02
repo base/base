@@ -93,10 +93,10 @@ where
                 let mut leaf_values = VecDeque::with_capacity(stack.len());
                 for item in stack {
                     match item {
-                        TrieNode::Blinded { commitment } => {
+                        TrieNode::Blinded(blinded) => {
                             // If the string is a hash, we need to grab the preimage for it and
                             // continue recursing.
-                            let trie_node = Self::get_trie_node(commitment.as_ref(), fetcher)?;
+                            let trie_node = Self::get_trie_node(blinded.commitment(), fetcher)?;
                             leaf_values.append(&mut Self::fetch_leaves(&trie_node, fetcher)?);
                         }
                         TrieNode::Empty => { /* Skip over empty nodes, we're looking for values. */
@@ -116,8 +116,8 @@ where
                 // If the node is a hash, we need to grab the preimage for it and continue
                 // recursing. If it is already retrieved, recurse on it.
                 match node.as_ref() {
-                    TrieNode::Blinded { commitment } => {
-                        let trie_node = Self::get_trie_node(commitment.as_ref(), fetcher)?;
+                    TrieNode::Blinded(blinded) => {
+                        let trie_node = Self::get_trie_node(blinded.commitment(), fetcher)?;
                         Ok(Self::fetch_leaves(&trie_node, fetcher)?)
                     }
                     node => Ok(Self::fetch_leaves(node, fetcher)?),
