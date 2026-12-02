@@ -1741,56 +1741,73 @@ mod tests {
         assert_eq!(recorded_targets(&tx_manager), vec![parent, child]);
     }
 
-    #[tokio::test]
-    async fn scan_fallback_resolves_do_not_consume_resolve_cap() {
-        let claim_addr = claim_addr();
+    /// Builds `blocked_count` owned games below one stalled game, so each is a fallback
+    /// candidate, and one owned game below `ready_ancestors` unowned game-over ancestors, so its
+    /// chain queues `ready_ancestors + 1` ready resolves. Returns the verifier, a manager scanning
+    /// those owned games, and the ready chain's ancestors, oldest first.
+    fn ready_and_fallback_resolves(
+        blocked_count: u64,
+        ready_ancestors: u64,
+    ) -> (Arc<MockAggregateVerifier>, BondManager<FixedClock>, Vec<Address>) {
         let other = Address::repeat_byte(0xDD);
         let stuck = addr(500);
-        let blocked_count = AncestorResolver::MAX_RESOLVES_PER_SCAN + 4;
-        let free_index = blocked_count as u64;
-        let ancestors: Vec<Address> = (0..AncestorResolver::MAX_RESOLVES_PER_SCAN + 4)
-            .map(|i| addr(1_000 + i as u64))
-            .collect();
+        let ancestors: Vec<Address> = (0..ready_ancestors).map(|i| addr(1_000 + i)).collect();
         let mut stuck_state = game_state(other, Address::ZERO, 0, false);
         stuck_state.game_over = false;
         let mut games = HashMap::from([(stuck, stuck_state)]);
-        for index in 0..blocked_count as u64 {
-            games.insert(addr(index), child_game(stuck, game_state(other, claim_addr, 0, false)));
+        for index in 0..blocked_count {
+            games.insert(addr(index), child_game(stuck, game_state(other, claim_addr(), 0, false)));
         }
         for (i, ancestor) in ancestors.iter().enumerate() {
             let parent = if i == 0 { registry_addr() } else { ancestors[i - 1] };
             games.insert(*ancestor, child_game(parent, game_state(other, Address::ZERO, 0, false)));
         }
+        let ready_parent = ancestors.last().copied().unwrap_or_else(registry_addr);
         games.insert(
-            addr(free_index),
-            child_game(*ancestors.last().unwrap(), game_state(other, claim_addr, 0, false)),
+            addr(blocked_count),
+            child_game(ready_parent, game_state(other, claim_addr(), 0, false)),
         );
-        let verifier = Arc::new(MockAggregateVerifier::new(games));
-        let (submitter, tx_manager) =
-            resolving_submitter(&verifier, many_receipts(2 * blocked_count + 8));
-        let mut mgr = manager_with_games(
-            claim_addr,
+        let mgr = manager_with_games(
+            claim_addr(),
             "http://localhost:8545".parse().unwrap(),
             fixed_clock(2_000_000_000),
             false,
-            (0..=free_index).map(|index| game_created_at(index, 2_000_000_000)).collect(),
+            (0..=blocked_count).map(|index| game_created_at(index, 2_000_000_000)).collect(),
         );
+        (Arc::new(MockAggregateVerifier::new(games)), mgr, ancestors)
+    }
+
+    #[tokio::test]
+    async fn scan_counts_fallback_resolves_against_the_resolve_cap() {
+        let cap = AncestorResolver::MAX_RESOLVES_PER_SCAN as u64;
+        let ready_ancestors = cap / 2;
+        let (verifier, mut mgr, ancestors) = ready_and_fallback_resolves(cap + 4, ready_ancestors);
+        let (submitter, tx_manager) =
+            resolving_submitter(&verifier, many_receipts(4 * cap as usize));
 
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
 
+        // Ready resolves come first; fallbacks, oldest first, only fill the rest of the cap.
         let targets = recorded_targets(&tx_manager);
-        assert_eq!(
-            targets[..AncestorResolver::MAX_RESOLVES_PER_SCAN],
-            ancestors[..AncestorResolver::MAX_RESOLVES_PER_SCAN]
-        );
-        // One fallback per game directly below the stuck game, capped per scan, oldest first.
-        let fallbacks = targets[AncestorResolver::MAX_RESOLVES_PER_SCAN..].to_vec();
-        assert_eq!(
-            fallbacks,
-            (0..AncestorResolver::MAX_FALLBACK_RESOLVES_PER_SCAN as u64)
-                .map(addr)
-                .collect::<Vec<_>>()
-        );
+        let mut expected = ancestors;
+        expected.push(addr(cap + 4));
+        let fallback_slots = cap - (ready_ancestors + 1);
+        expected.extend((0..fallback_slots).map(addr));
+        assert_eq!(targets, expected);
+        assert_eq!(verifier.resolve_simulations.lock().unwrap().len(), fallback_slots as usize);
+    }
+
+    #[tokio::test]
+    async fn scan_sends_no_fallback_when_ready_resolves_fill_the_cap() {
+        let cap = AncestorResolver::MAX_RESOLVES_PER_SCAN as u64;
+        let (verifier, mut mgr, ancestors) = ready_and_fallback_resolves(4, cap + 4);
+        let (submitter, tx_manager) =
+            resolving_submitter(&verifier, many_receipts(4 * cap as usize));
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        assert_eq!(recorded_targets(&tx_manager), ancestors[..cap as usize]);
+        assert!(verifier.resolve_simulations.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1872,7 +1889,7 @@ mod tests {
     #[tokio::test]
     async fn scan_rotates_fallbacks_when_earlier_targets_keep_failing() {
         let other = Address::repeat_byte(0xDD);
-        let count = AncestorResolver::MAX_FALLBACK_RESOLVES_PER_SCAN as u64 + 4;
+        let count = AncestorResolver::MAX_RESOLVES_PER_SCAN as u64 + 4;
         let mut games = HashMap::new();
         for index in 0..count {
             let stalled = addr(500 + index);
@@ -1902,7 +1919,7 @@ mod tests {
         // Every fallback is rejected by its simulation, so none is sent.
         assert!(recorded_targets(&tx_manager).is_empty());
         let simulations = verifier.resolve_simulations.lock().unwrap();
-        assert_eq!(simulations.len(), 2 * AncestorResolver::MAX_FALLBACK_RESOLVES_PER_SCAN);
+        assert_eq!(simulations.len(), 2 * AncestorResolver::MAX_RESOLVES_PER_SCAN);
         let attempted: HashSet<Address> = simulations.iter().copied().collect();
         assert_eq!(attempted, (0..count).map(addr).collect::<HashSet<_>>());
     }
