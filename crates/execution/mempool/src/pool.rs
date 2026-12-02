@@ -184,10 +184,8 @@ pub struct Ranked<'a, T> {
     pub hash: TxHash,
     /// The transaction.
     pub tx: &'a Arc<T>,
-    /// Where it stands in the order, as a Ready transaction.
+    /// Where it stands in the order.
     pub standing: Standing,
-    /// Its conditions.
-    pub conds: &'a [LiveCond],
 }
 
 /// The pool: every transaction either Ready for the next block or Parked with its reasons.
@@ -284,21 +282,6 @@ impl<T> Pool<T> {
         self.order.best().map(|id| self.ranked(id))
     }
 
-    /// The Parked transactions a block being built on the head can make Ready by writing
-    /// state, in no particular order: each is the first Parked transaction of its lane, and
-    /// waits only on user conditions on state keys. Their standing is the one they take once
-    /// Ready. Walks the Parked validity budget, the only one with user conditions.
-    pub fn wakeable(&self) -> impl Iterator<Item = Ranked<'_, T>> + '_ {
-        self.order.worst(Budget::Validity, Status::Parked).filter_map(|id| {
-            let entry = &self.entries[id];
-            (self.lanes[entry.lane].wakeable == Some(entry.hash)).then(|| {
-                let mut ranked = self.ranked(id);
-                ranked.standing.ready = true;
-                ranked
-            })
-        })
-    }
-
     /// Every pooled transaction, in arrival order, for checking them all again.
     pub fn txs_by_arrival(&self) -> Vec<Arc<T>> {
         let mut txs: Vec<(u64, &Arc<T>)> =
@@ -309,12 +292,7 @@ impl<T> Pool<T> {
 
     fn ranked(&self, id: EntryId) -> Ranked<'_, T> {
         let entry = &self.entries[id];
-        Ranked {
-            hash: entry.hash,
-            tx: &entry.tx,
-            standing: self.order.standing(&entry.place),
-            conds: &entry.conds,
-        }
+        Ranked { hash: entry.hash, tx: &entry.tx, standing: self.order.standing(&entry.place) }
     }
 
     /// Number of Ready transactions. Walks them all.
@@ -520,7 +498,7 @@ mod tests {
     use super::*;
     use crate::{
         Admission, BudgetLimits, CodeHash, Cond, Field, Final, NotNow, Op, Ratio, StorageSlot,
-        Subject, Window,
+        Subject, Wakeable, Window,
         test_utils::{Edits, TestTx, World, tx_hash},
     };
 
@@ -1140,17 +1118,28 @@ mod tests {
         later.conds = vec![Cond { subject: Subject::Number, op: Op::Ge, value: U256::from(1_000) }];
         let mut gapped = TestTx::new(3, CAROL, 1);
         gapped.conds = vec![on_slot];
+        let mut wake: HashMap<TxHash, Arc<Wakeable<()>>> = HashMap::default();
+        let mut fold = |fx: Effects<()>| {
+            for (hash, record) in fx.wake {
+                match record {
+                    Some(record) => wake.insert(hash, record),
+                    None => wake.remove(&hash),
+                };
+            }
+            wake.keys().copied().collect::<Vec<_>>()
+        };
+        let mut listed = Vec::new();
         for tx in [&waiting, &behind, &later, &gapped] {
-            assert_eq!(admit(&world, &mut pool, tx), Admission::Held);
+            let (admission, fx) = admit_fx(&world, &mut pool, tx);
+            assert_eq!(admission, Admission::Held);
+            listed = fold(fx);
         }
-        let wakeable: Vec<_> =
-            pool.wakeable().map(|ranked| (ranked.hash, ranked.standing.ready)).collect();
-        assert_eq!(wakeable, vec![(tx_hash(0), true)]);
+        assert_eq!(listed, vec![tx_hash(0)]);
         assert_eq!(pool.txs_by_arrival().len(), 4, "every pooled transaction, Ready or Parked");
 
         let edits = Edits { storage: vec![(slot, U256::from(1))], ..Default::default() };
-        extend(&mut world, &mut pool, edits);
+        let listed = fold(extend(&mut world, &mut pool, edits));
         assert_eq!(ready(&pool), vec![tx_hash(0), tx_hash(1)]);
-        assert_eq!(pool.wakeable().count(), 0);
+        assert!(listed.is_empty());
     }
 }

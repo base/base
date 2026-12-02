@@ -2,8 +2,11 @@
 
 use std::sync::Arc;
 
-use alloy_primitives::{Address, TxHash, map::HashMap};
-use base_mempool::{Effects, Status};
+use alloy_primitives::{
+    Address, TxHash,
+    map::{HashMap, HashSet},
+};
+use base_mempool::{Effects, Key, Status, Wakeable};
 use base_mempool_check::PooledTx;
 use parking_lot::RwLock;
 
@@ -16,11 +19,14 @@ pub struct TxRecord {
     pub status: Status,
 }
 
-/// The records, by hash and by sender.
+/// The records, by hash and by sender, and the wake index: the Parked transactions a block's
+/// own writes can make Ready, by the state keys they read.
 #[derive(Debug, Default)]
 pub struct Records {
     by_hash: HashMap<TxHash, TxRecord>,
     by_sender: HashMap<Address, Vec<TxHash>>,
+    wake: HashMap<TxHash, Arc<Wakeable<PooledTx>>>,
+    by_key: HashMap<Key, HashSet<TxHash>>,
 }
 
 impl Records {
@@ -31,6 +37,26 @@ impl Records {
         let record = TxRecord { tx: Arc::clone(tx), status: Status::Parked };
         if self.by_hash.insert(hash, record).is_none() {
             self.by_sender.entry(tx.sender()).or_default().push(hash);
+        }
+    }
+
+    /// Sets or drops a transaction's wake record, and its entries under the keys it reads.
+    fn set_wake(&mut self, hash: TxHash, record: Option<&Arc<Wakeable<PooledTx>>>) {
+        if let Some(old) = self.wake.remove(&hash) {
+            for pred in &old.preds {
+                if let Some(hashes) = self.by_key.get_mut(&pred.key) {
+                    hashes.remove(&hash);
+                    if hashes.is_empty() {
+                        self.by_key.remove(&pred.key);
+                    }
+                }
+            }
+        }
+        if let Some(record) = record {
+            for pred in &record.preds {
+                self.by_key.entry(pred.key).or_default().insert(hash);
+            }
+            self.wake.insert(hash, Arc::clone(record));
         }
     }
 
@@ -72,6 +98,19 @@ impl ReadTable {
             .collect()
     }
 
+    /// The Parked transactions a write to `key` may make Ready; each still needs
+    /// [`Wakeable::holds`] at the block's values.
+    pub fn waiting_on(&self, key: Key) -> Vec<Arc<Wakeable<PooledTx>>> {
+        let records = self.records.read();
+        records
+            .by_key
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .map(|hash| Arc::clone(&records.wake[hash]))
+            .collect()
+    }
+
     /// Number of pooled transactions.
     pub fn len(&self) -> usize {
         self.records.read().by_hash.len()
@@ -97,7 +136,17 @@ impl ReadTable {
             for removed in &fx.removed {
                 records.remove(&removed.hash);
             }
+            for (hash, record) in &fx.wake {
+                records.set_wake(*hash, record.as_ref());
+            }
         }
+    }
+
+    /// Drops the wake index, when the actor replaces the pool with an empty one.
+    pub fn clear_wake(&self) {
+        let mut records = self.records.write();
+        records.wake.clear();
+        records.by_key.clear();
     }
 
     /// Keeps only the transactions `pooled` holds, after the pool checked every transaction

@@ -32,8 +32,9 @@ workers.
   at the same head, under the new rules. Until every check is back the pool stays at that head
   and builds get the last Ready list (`Build::Fallback`), whose failures are not reported.
 - **Build.** `Build::AtParent` holds the Ready transactions at the parent, best first, with
-  their standing, and a `WakeIndex` of the Parked transactions the block's own writes can make
-  Ready, by the state keys they wait on. `Mempool::report` parks a transaction as unexplained.
+  their standing. While it executes, the builder asks `Mempool::waiting_on(key)` for the Parked
+  transactions a write to `key` can make Ready; the actor keeps that index in the read table,
+  from the pool's `Effects::wake`. `Mempool::report` parks a transaction as unexplained.
 - **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a
   table only the actor writes, from the pool's effects, before it answers an admission.
 
