@@ -236,6 +236,17 @@ pub struct AncestorResolver {
     parent_links: HashMap<Address, Address>,
     /// Games read as resolved in earlier scans, mapped to the monotonic time their cached
     /// resolution expires. Bounded by [`Self::MAX_CACHED_RESOLVED_GAMES`].
+    ///
+    /// An expired entry is kept, not removed: it marks a game that was resolved and must be read
+    /// again before a walk relies on it. [`Self::walk_links`] follows a cached link without
+    /// reading the ancestor's resolution, so it would walk past such a game; with an expired
+    /// entry it reads the game and stops there when it is still resolved. [`Self::queue_chain`]
+    /// leaves the chain waiting when the read of a direct parent with an expired entry fails,
+    /// as it does for a parent whose link was just read. Both test for an expired entry with
+    /// `resolved_games.contains_key` once [`Self::cached_resolved`] has ruled out an unexpired
+    /// one. [`Self::forget_resolved_ancestors`] expires entries (sets them to [`Duration::ZERO`])
+    /// rather than removing them for the same reason. An entry is removed only when a read finds
+    /// the game unresolved.
     resolved_games: HashMap<Address, Duration>,
     /// Position in a scan's fallback candidates where the next scan starts admitting fallbacks.
     fallback_cursor: usize,
@@ -328,7 +339,8 @@ impl AncestorResolver {
     /// first ancestor that is not cached as resolved.
     ///
     /// Called when a resolve of `game` fails: the failure may mean an L1 reorg undid a cached
-    /// ancestor resolution. The next walk through these ancestors reads their resolution again.
+    /// ancestor resolution. The entries are expired rather than removed, so the next walk
+    /// through these ancestors reads their resolution again (see the `resolved_games` field).
     pub fn forget_resolved_ancestors(&mut self, game: Address) {
         let mut current = game;
         while let Some(parent) = self.parent_links.get(&current).copied() {
@@ -519,7 +531,8 @@ impl AncestorResolver {
             return ChainState::Waiting;
         };
         // A new link, or an expired cached resolution, is a parent whose state the walk would
-        // have had to read before going further.
+        // have had to read before going further. An unexpired entry skips the parent read, so a
+        // present entry here is an expired one (see the `resolved_games` field).
         let unknown_parent = (!link_cached || self.resolved_games.contains_key(&direct_parent))
             && !scan.visited.contains_key(&direct_parent);
         let parent_read = if !self.walk_reads_parent(direct_parent, scan) {
@@ -687,6 +700,8 @@ impl AncestorResolver {
                 };
             }
             // An expired cached resolution may have been undone by an L1 reorg; read it again.
+            // `cached_resolved` above ruled out an unexpired entry, so a present entry is an
+            // expired one (see the `resolved_games` field).
             if unread && (!cached || self.resolved_games.contains_key(&parent)) {
                 match self.is_resolved(parent, scan, verifier_client).await {
                     Some(true) => break ChainState::Ready,
