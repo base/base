@@ -6,14 +6,14 @@
 //! eviction choices by sorting everything, every time. It evaluates conditions from their
 //! operators, not from the pool's normal form.
 
-use std::{cmp::Reverse, collections::BTreeMap};
+use std::{cmp::Reverse, collections::BTreeMap, sync::Arc};
 
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, TxHash, U256};
 use base_mempool::{
     AccountState, Admission, Alert, Block, BudgetLimits, CodeHash, Cond, Config, Effects, Env,
     FactsError, Field, Final, Key, LaneId, NotNow, Op, Pool, Prices, Ratio, Removal, Status,
-    StorageSlot, Subject, Wait, Waits, Window,
+    StorageSlot, Subject, Wait, Waits, Wakeable, Window,
     test_utils::{Edits, TestTx, World},
 };
 use proptest::prelude::*;
@@ -270,6 +270,9 @@ struct Derived {
     status: Vec<Status>,
     waits: Vec<Waits>,
     standing: Vec<(bool, i128, Reverse<u64>, Reverse<u64>)>,
+    /// Whether it is its lane's first Parked transaction, in order, and fails only user checks
+    /// on state keys.
+    wakeable: Vec<bool>,
 }
 
 fn own_terms(tx: &TestTx) -> (u128, u128) {
@@ -341,17 +344,30 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
     }
 
     let mut status = vec![Status::Parked; n];
+    let mut wakeable = vec![false; n];
     for (lane, members) in &lanes {
         let next = match lane.2 {
             Some(_) => None,
             None => Some(world.lane_nonce(LaneId { sender: lane.0, key: lane.1 })),
         };
-        for (position, &i) in members.iter().enumerate() {
-            let in_order = next.is_none_or(|next| txs[i].nonce() == next + position as u64);
-            if !in_order || !waits[i].is_empty() {
-                break;
-            }
+        let in_order = |position: usize, i: usize| {
+            next.is_none_or(|next| txs[i].nonce() == next + position as u64)
+        };
+        let ready = members
+            .iter()
+            .enumerate()
+            .take_while(|(position, i)| in_order(*position, **i) && waits[**i].is_empty())
+            .count();
+        for &i in &members[..ready] {
             status[i] = Status::Ready;
+        }
+        if let Some(&i) = members.get(ready) {
+            wakeable[i] = in_order(ready, i)
+                && waits[i] == Waits::from(Wait::Condition)
+                && txs[i].checks().iter().all(|check| {
+                    check.holds(world)
+                        || matches!(check, Check::User(user) if user.subject().key().is_state())
+                });
         }
     }
 
@@ -362,7 +378,7 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
             (status[i] == Status::Ready, rank, Reverse(terms[i].2), Reverse(txs[i].nonce()))
         })
         .collect();
-    Derived { status, waits, standing }
+    Derived { status, waits, standing, wakeable }
 }
 
 fn truths(tx: &TestTx, world: &World) -> Vec<bool> {
@@ -985,7 +1001,34 @@ fn removed_of(fx: &Effects<()>) -> Removed {
     sorted(fx.removed.iter().map(|removed| (removed.hash, removed.reason)).collect())
 }
 
-fn check(pool: &Pool<()>, model: &Model, world: &World) -> Result<(), TestCaseError> {
+/// The wake index folded from every input's [`Effects::wake`].
+type WakeIndex = BTreeMap<TxHash, Arc<Wakeable<()>>>;
+
+fn fold_wake(index: &mut WakeIndex, fx: &Effects<()>) -> Result<(), TestCaseError> {
+    for (hash, record) in &fx.wake {
+        match record {
+            Some(record) => {
+                index.insert(*hash, Arc::clone(record));
+            }
+            None => prop_assert!(index.remove(hash).is_some(), "dropped an unknown record"),
+        }
+    }
+    Ok(())
+}
+
+fn state_keys(keys: impl Iterator<Item = Key>) -> Vec<Key> {
+    let mut keys: Vec<Key> = keys.filter(|key| key.is_state()).collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn check(
+    pool: &Pool<()>,
+    model: &Model,
+    world: &World,
+    wake: &WakeIndex,
+) -> Result<(), TestCaseError> {
     pool.audit().map_err(|error| TestCaseError::fail(error.to_string()))?;
     prop_assert_eq!(pool.head(), world.head);
     prop_assert_eq!(pool.len(), model.txs.len());
@@ -1010,6 +1053,28 @@ fn check(pool: &Pool<()>, model: &Model, world: &World) -> Result<(), TestCaseEr
         })
         .collect();
     prop_assert_eq!(actual, expected);
+
+    let mut expected: Vec<_> = (0..model.txs.len())
+        .filter(|i| derived.wakeable[*i])
+        .map(|i| {
+            let tx = &model.txs[i].tx;
+            let (_, rank, arrival, nonce) = derived.standing[i];
+            // The pool drops the conditions that always hold.
+            let keys = tx.conds.iter().filter(|cond| !always(cond)).map(|cond| cond.subject.key());
+            let keys = state_keys(keys);
+            (tx.hash(), (true, rank, arrival, nonce), keys)
+        })
+        .collect();
+    expected.sort_by_key(|(hash, ..)| *hash);
+    let actual: Vec<_> = wake
+        .iter()
+        .map(|(hash, record)| {
+            let standing = record.standing(world.env.base_fee);
+            let keys = state_keys(record.preds.iter().map(|pred| pred.key));
+            (*hash, (standing.ready, standing.rank, standing.arrival, standing.nonce), keys)
+        })
+        .collect();
+    prop_assert_eq!(actual, expected, "wake index");
     Ok(())
 }
 
@@ -1100,6 +1165,7 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
     let block = world.extend(funding);
     pool.extend(&block, world.env);
     let mut next_id = 0;
+    let mut wake = WakeIndex::new();
 
     for action in actions {
         let before = statuses(&model, &world);
@@ -1178,7 +1244,8 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
         let mut actual_moved: Vec<(TxHash, Status)> = fx.moved.clone();
         actual_moved.sort_by_key(|(hash, _)| *hash);
         prop_assert_eq!(actual_moved, expected_moved, "moved after {:?}", admission);
-        check(&pool, &model, &world)?;
+        fold_wake(&mut wake, &fx)?;
+        check(&pool, &model, &world, &wake)?;
     }
     Ok(())
 }

@@ -1,9 +1,11 @@
 //! Settling: the one place that derives lane terms, funding, readiness and order positions,
 //! once per touched lane and account at the end of every input.
 
+use std::sync::Arc;
+
 use alloy_primitives::U256;
 
-use crate::{AccountIdx, Effects, EntryId, LaneIdx, Pool, Status, Terms};
+use crate::{AccountIdx, Effects, EntryId, LaneIdx, Pool, Status, Terms, Wakeable};
 
 impl<T> Pool<T> {
     /// Recomputes everything derived for the lanes and accounts the input touched, in
@@ -83,7 +85,9 @@ impl<T> Pool<T> {
         }
     }
 
-    /// The Ready prefix of a lane, and every member's status and place in the order.
+    /// The Ready prefix of a lane, its wakeable transaction, and every member's status and
+    /// place in the order. A wakeable transaction is listed again on every derivation, so its
+    /// record carries the lane's current terms.
     fn derive_readiness(&mut self, lane: LaneIdx, fx: &mut Effects<T>) {
         let Some(state) = self.lanes.get_mut(lane) else { return };
         state.dirty = false;
@@ -97,6 +101,20 @@ impl<T> Pool<T> {
             })
             .count();
         state.ready = ready as u16;
+        let wakeable = state
+            .txs
+            .get(ready)
+            .map(|id| &self.entries[*id])
+            .filter(|entry| state.in_order(ready, entry.nonce) && entry.waits_only_on_state());
+        if let Some(old) = state.wakeable
+            && Some(old) != wakeable.map(|entry| entry.hash)
+        {
+            fx.wake.push((old, None));
+        }
+        state.wakeable = wakeable.map(|entry| entry.hash);
+        if let Some(entry) = wakeable {
+            fx.wake.push((entry.hash, Some(Arc::new(Wakeable::new(entry)))));
+        }
         for (index, id) in state.txs.iter().enumerate() {
             let status = if index < ready { Status::Ready } else { Status::Parked };
             let entry = &mut self.entries[*id];
