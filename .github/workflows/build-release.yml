@@ -52,6 +52,8 @@ jobs:
           - basectl
 
     runs-on: ${{ matrix.target.runner }}
+    env:
+      CARGO_PROFILE: ${{ matrix.binary == 'basectl' && 'release' || 'maxperf' }}
 
     steps:
       - name: Harden the runner (Audit all outbound calls)
@@ -112,16 +114,16 @@ jobs:
           if [ "${{ matrix.target.triple }}" = "aarch64-unknown-linux-gnu" ]; then
             case "${{ matrix.binary }}" in
               base|base-consensus|basectl)
-                cargo rustc --locked --profile maxperf -p "${{ matrix.binary }}" --bin "${{ matrix.binary }}" -- -C link-arg=-lblst
+                cargo rustc --locked --profile "$CARGO_PROFILE" -p "${{ matrix.binary }}" --bin "${{ matrix.binary }}" -- -C link-arg=-lblst
                 exit
             esac
           fi
-          cargo build --locked --profile maxperf --bin "${{ matrix.binary }}"
+          cargo build --locked --profile "$CARGO_PROFILE" --bin "${{ matrix.binary }}"
 
       - name: Check glibc compatibility
         if: matrix.target.os == 'linux'
         env:
-          BIN: target/maxperf/${{ matrix.binary }}
+          BIN: target/${{ env.CARGO_PROFILE }}/${{ matrix.binary }}
           MAX_GLIBC: "2.35"
         run: |
           set -euo pipefail
@@ -149,7 +151,7 @@ jobs:
           TARGET="${{ matrix.target.triple }}"
           BIN="${{ matrix.binary }}"
           ARCHIVE="${BIN}-${TAG}-${TARGET}.tar.gz"
-          tar -czf "$ARCHIVE" -C target/maxperf "$BIN"
+          tar -czf "$ARCHIVE" -C "target/$CARGO_PROFILE" "$BIN"
           if command -v sha256sum &>/dev/null; then
             sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
           else
