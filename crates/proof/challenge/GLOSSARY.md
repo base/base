@@ -9,7 +9,7 @@ One game's effort to get a proof accepted onchain, from the first prover request
 _Avoid_: Proof session, pending proof
 
 **Prover session**:
-One proving job on the prover service, identified by its `session_id`. A dispute attempt starts a new prover session each time it reproves or falls back.
+One proving job on the prover service, identified by its `session_id`. The challenger derives the `session_id` from the game, the disputed checkpoint index, the proof source, and the requester address the request carries (the SNARK `prover_address` or the TEE `proposer`), because the prover service refuses a reused `session_id` whose request names a different requester. A key rotation therefore starts new prover sessions. A dispute attempt starts a new prover session each time it reproves or falls back.
 _Avoid_: Proof session, job
 
 **Session reset**:

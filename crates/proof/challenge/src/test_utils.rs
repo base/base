@@ -26,8 +26,8 @@ use base_proof_rpc::{BaseHeader, L1Provider, L2Provider, RpcError, RpcResult};
 use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
 use base_prover_service_protocol::{
     DeleteProofRequest, GetProofRequest, GetProofResponse, PROOF_REQUEST_NOT_FOUND_MESSAGE,
-    ProofResult as ApiProofResult, ProofStatus, ProveBlockRangeRequest, ProveBlockRangeResponse,
-    SnarkPlonkProofResult, ZkProofResult, ZkVm,
+    ProofRequestIdCollisionMessage, ProofRequestKind, ProofResult as ApiProofResult, ProofStatus,
+    ProveBlockRangeRequest, ProveBlockRangeResponse, SnarkPlonkProofResult, ZkProofResult, ZkVm,
 };
 use base_tx_manager::{SendHandle, SendResponse, TxCandidate, TxManager};
 use jsonrpsee::{core::client::Error as JsonRpcClientError, types::ErrorObjectOwned};
@@ -687,6 +687,13 @@ pub struct MockZkProofState {
     /// [`proof_status`](Self::proof_status) for one call, and `Err` returns that JSON-RPC
     /// error code. Calls fall back to `proof_status` once a session's queue is empty.
     pub get_proof_results: HashMap<String, VecDeque<Result<ProofStatus, i32>>>,
+    /// Requester identity stored with each session id by its first accepted
+    /// `prove_block_range` call: the SNARK `prover_address` or the TEE `proposer`.
+    ///
+    /// Like the prover service, a later request that reuses a session id with a
+    /// different identity is refused with
+    /// [`ProverServiceClientError::ERROR_FAILED_PRECONDITION`].
+    pub session_requesters: HashMap<String, Address>,
 }
 
 impl MockZkProofState {
@@ -701,6 +708,37 @@ impl MockZkProofState {
             "mock prover error"
         };
         JsonRpcClientError::Call(ErrorObjectOwned::owned(code, message, None::<()>)).into()
+    }
+
+    /// Records the requester identity of `request` under its session id, or returns the
+    /// prover service's id-collision error if the session id is stored with another one.
+    ///
+    /// Compressed requests carry no requester identity and are not checked.
+    pub fn check_session_requester(
+        &mut self,
+        request: &ProveBlockRangeRequest,
+    ) -> Result<(), ProverServiceClientError> {
+        let (requester, field) = match &request.proof.request {
+            ProofRequestKind::SnarkPlonk(request) => (request.prover_address, "prover_address"),
+            ProofRequestKind::Tee(request) => (request.proof.proposer, "request_payload"),
+            ProofRequestKind::Compressed(_) => return Ok(()),
+        };
+        let session_id = &request.proof.session_id;
+        match self.session_requesters.get(session_id) {
+            Some(stored) if *stored != requester => {
+                Err(JsonRpcClientError::Call(ErrorObjectOwned::owned(
+                    ProverServiceClientError::ERROR_FAILED_PRECONDITION,
+                    ProofRequestIdCollisionMessage::for_field(session_id, field),
+                    None::<()>,
+                ))
+                .into())
+            }
+            Some(_) => Ok(()),
+            None => {
+                self.session_requesters.insert(session_id.clone(), requester);
+                Ok(())
+            }
+        }
     }
 }
 
@@ -717,6 +755,7 @@ impl Default for MockZkProofState {
             delete_log: Vec::new(),
             delete_error_codes: VecDeque::new(),
             get_proof_results: HashMap::new(),
+            session_requesters: HashMap::new(),
         }
     }
 }
@@ -729,7 +768,9 @@ impl ProofRequesterProvider for MockZkProofProvider {
     ) -> Result<ProveBlockRangeResponse, ProverServiceClientError> {
         let session_id = request.proof.session_id.clone();
         let mut state = self.state.lock().unwrap();
+        let requester_check = state.check_session_requester(&request);
         state.prove_block_range_log.push(request);
+        requester_check?;
         if let Some(code) = state.prove_error_codes.pop_front() {
             return Err(MockZkProofState::rpc_error(code));
         }
@@ -883,6 +924,8 @@ pub struct MockTxManager {
     pub responses: Arc<Mutex<VecDeque<SendResponse>>>,
     /// Transaction candidates submitted through [`send`](TxManager::send).
     pub calls: Arc<Mutex<Vec<TxCandidate>>>,
+    /// Address reported by [`sender_address`](TxManager::sender_address).
+    pub sender_address: Address,
 }
 
 impl MockTxManager {
@@ -896,6 +939,7 @@ impl MockTxManager {
         Self {
             responses: Arc::new(Mutex::new(VecDeque::from(responses))),
             calls: Arc::new(Mutex::new(Vec::new())),
+            sender_address: Address::ZERO,
         }
     }
 
@@ -916,7 +960,7 @@ impl TxManager for MockTxManager {
     }
 
     fn sender_address(&self) -> Address {
-        Address::ZERO
+        self.sender_address
     }
 }
 

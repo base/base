@@ -269,7 +269,7 @@ fn assert_zk_requests(zk: &MockZkProofProvider, count: usize) {
     for request in &state.prove_block_range_log {
         assert_eq!(
             request.proof.session_id,
-            ChallengerProofAdapter::snark_plonk_session_id(addr(0), 1)
+            ChallengerProofAdapter::snark_plonk_session_id(addr(0), 1, Address::ZERO)
         );
         assert!(request.retry_failed);
         let ProofRequestKind::SnarkPlonk(request) = &request.proof.request else {
@@ -586,11 +586,11 @@ async fn test_step_proof_exceeds_max_retries() {
 const EXHAUSTED: i32 = ProverServiceClientError::ERROR_RESOURCE_EXHAUSTED;
 
 fn zk_session() -> String {
-    ChallengerProofAdapter::snark_plonk_session_id(addr(0), 1)
+    ChallengerProofAdapter::snark_plonk_session_id(addr(0), 1, Address::ZERO)
 }
 
 fn tee_session() -> String {
-    ChallengerProofAdapter::tee_session_id(addr(0), 1)
+    ChallengerProofAdapter::tee_session_id(addr(0), 1, Address::ZERO)
 }
 
 /// A ZK prover whose `prove_block_range` calls fail with `prove_error_codes` in order,
@@ -962,6 +962,82 @@ async fn test_step_recreated_attempt_resets_exhausted_session_again() {
     assert_eq!(zk.state.lock().unwrap().delete_log, vec![zk_session(), zk_session()]);
     assert_zk_requests(&zk, 4);
     assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+}
+
+// ── Prover key rotation ───────────────────────────────────────────────────
+
+const PROVER_ADDR_BEFORE_ROTATION: Address = Address::new([0x1A; 20]);
+const PROVER_ADDR_AFTER_ROTATION: Address = Address::new([0x1B; 20]);
+
+/// A transaction manager whose sender, and so the challenger's prover address, is `sender`.
+fn tx_manager_signing_as(sender: Address) -> MockTxManager {
+    MockTxManager { sender_address: sender, ..default_tx_manager() }
+}
+
+#[tokio::test]
+async fn test_step_rotated_prover_address_starts_new_zk_session() {
+    let zk = default_zk_prover();
+    let factory = single_game_factory();
+    let mut driver = zk_driver(&zk, &factory, &tx_manager_signing_as(PROVER_ADDR_BEFORE_ROTATION));
+    driver.step().await.unwrap();
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+
+    // The challenger restarts with a rotated key while the prover service still
+    // stores the session requested under the old key.
+    let tx = tx_manager_signing_as(PROVER_ADDR_AFTER_ROTATION);
+    let mut driver = zk_driver(&zk, &factory, &tx);
+    driver.step().await.unwrap();
+    {
+        let state = zk.state.lock().unwrap();
+        let [before, after] = state.prove_block_range_log.as_slice() else {
+            panic!("expected two prove requests, got {:?}", state.prove_block_range_log);
+        };
+        assert_ne!(after.proof.session_id, before.proof.session_id);
+        let ProofRequestKind::SnarkPlonk(request) = &after.proof.request else {
+            panic!("expected ZK request");
+        };
+        assert_eq!(request.prover_address, PROVER_ADDR_AFTER_ROTATION);
+    }
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+
+    complete_zk_proof(&zk);
+    factory.games.lock().unwrap().clear();
+    driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+}
+
+#[tokio::test]
+async fn test_step_rotated_prover_address_starts_new_tee_session() {
+    let (_l2, _factory, root_15, root_20) = base_game_mocks();
+    let prover = succeeded_tee_prover(tee_proposal(root_20, root_15));
+    let factory = single_game_factory();
+    let mut driver =
+        tee_driver(&prover, &factory, &tx_manager_signing_as(PROVER_ADDR_BEFORE_ROTATION));
+    driver.step().await.unwrap();
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+
+    let tx = tx_manager_signing_as(PROVER_ADDR_AFTER_ROTATION);
+    let mut driver = tee_driver(&prover, &factory, &tx);
+    driver.step().await.unwrap();
+    {
+        let state = prover.state.lock().unwrap();
+        // The TEE request is accepted, so no ZK fallback starts.
+        let [before, after] = state.prove_block_range_log.as_slice() else {
+            panic!("expected two prove requests, got {:?}", state.prove_block_range_log);
+        };
+        assert_ne!(after.proof.session_id, before.proof.session_id);
+        let ProofRequestKind::Tee(request) = &after.proof.request else {
+            panic!("expected TEE request, got {:?}", after.proof.request);
+        };
+        assert_eq!(request.proof.proposer, PROVER_ADDR_AFTER_ROTATION);
+    }
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+
+    factory.games.lock().unwrap().clear();
+    driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Nullify)]);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
 }
 
 // ── TEE-first proof sourcing tests ─────────────────────────────────────────
