@@ -31,6 +31,16 @@ impl SafeHeadListener for DisabledSafeDB {
     async fn safe_head_reset(&self, _reset_safe_head: L2BlockInfo) -> Result<(), SafeDBError> {
         Ok(())
     }
+
+    /// Always returns [`SafeDBError::Disabled`].
+    async fn last_entry(&self) -> Result<SafeHeadResponse, SafeDBError> {
+        Err(SafeDBError::Disabled)
+    }
+
+    /// No-op. Always succeeds without modifying anything.
+    async fn clear(&self) -> Result<(), SafeDBError> {
+        Ok(())
+    }
 }
 
 #[async_trait]

@@ -147,22 +147,25 @@ impl SafeHeadListener for SafeDB {
                 // Monotonicity assumption: L2 block numbers increase monotonically with L1
                 // block numbers in the DB. The scan stops at the first entry that meets the
                 // threshold; everything from that key onward is at-or-above the target.
-                let mut first_key: Option<u64> = None;
+                let mut boundary: Option<(u64, B256)> = None;
                 for entry in table.range(reset_safe_head.l1_origin.number..)? {
                     let entry = entry?;
-                    let (_, _, l2_number) = Self::decode_value(entry.1.value());
+                    let (l1_hash, _, l2_number) = Self::decode_value(entry.1.value());
                     if l2_number >= reset_safe_head.block_info.number {
-                        first_key = Some(entry.0.value());
+                        boundary = Some((entry.0.value(), l1_hash));
                         break;
                     }
                 }
 
-                match first_key {
-                    Some(fk) => {
+                match boundary {
+                    Some((boundary_l1_num, boundary_l1_hash)) => {
+                        let has_prev_entry =
+                            table.range(..boundary_l1_num)?.next_back().transpose()?.is_some();
+
                         // Collect only the u64 keys to delete (8 bytes each, not the full
-                        // 72-byte values) from first_key onward.
+                        // 72-byte values) from boundary_l1_num onward.
                         let keys_to_delete: Vec<u64> = table
-                            .range(fk..)?
+                            .range(boundary_l1_num..)?
                             .map(|e| e.map(|e| e.0.value()))
                             .collect::<Result<_, _>>()?;
                         let deleted = keys_to_delete.len();
@@ -170,14 +173,18 @@ impl SafeHeadListener for SafeDB {
                             table.remove(key)?;
                         }
 
-                        // Re-anchor at the reset's stated L1 origin (not fk, which may be
-                        // a later L1 block when the reset origin falls in a gap between entries).
-                        let value = Self::encode_value(
-                            reset_safe_head.l1_origin.hash,
-                            reset_safe_head.block_info.hash,
-                            reset_safe_head.block_info.number,
-                        );
-                        table.insert(reset_safe_head.l1_origin.number, &value)?;
+                        // Re-anchor at the boundary entry's real L1 inclusion block only when an
+                        // earlier entry exists. If resetting at or before the first recorded entry,
+                        // we cannot know which L1 block made the reset head safe, so leave it
+                        // unrecorded rather than fabricating an entry (matches op-node and kona).
+                        if has_prev_entry {
+                            let value = Self::encode_value(
+                                boundary_l1_hash,
+                                reset_safe_head.block_info.hash,
+                                reset_safe_head.block_info.number,
+                            );
+                            table.insert(boundary_l1_num, &value)?;
+                        }
                         deleted
                     }
                     None => {
@@ -199,6 +206,59 @@ impl SafeHeadListener for SafeDB {
                 "reset safe head",
             );
 
+            Ok(())
+        })
+        .await
+        .map_err(|e| SafeDBError::Database(format!("blocking task panicked: {e}")))?
+        .map_err(|e| SafeDBError::Database(e.to_string()))
+    }
+
+    async fn last_entry(&self) -> Result<SafeHeadResponse, SafeDBError> {
+        let db = Arc::clone(&self.db);
+
+        tokio::task::spawn_blocking(
+            move || -> Result<Option<SafeHeadResponse>, Box<dyn Error + Send + Sync>> {
+                let txn = db.begin_read()?;
+                let table = txn.open_table(SAFE_HEADS)?;
+                let entry = table.range::<u64>(..)?.next_back().transpose()?;
+                match entry {
+                    Some(guard) => {
+                        let l1_number = guard.0.value();
+                        let (l1_hash, l2_hash, l2_number) = Self::decode_value(guard.1.value());
+                        Ok(Some(SafeHeadResponse {
+                            l1_block: BlockNumHash { number: l1_number, hash: l1_hash },
+                            safe_head: BlockNumHash { number: l2_number, hash: l2_hash },
+                        }))
+                    }
+                    None => Ok(None),
+                }
+            },
+        )
+        .await
+        .map_err(|e| SafeDBError::Database(format!("blocking task panicked: {e}")))?
+        .map_err(|e| SafeDBError::Database(e.to_string()))?
+        .ok_or(SafeDBError::NotFound)
+    }
+
+    async fn clear(&self) -> Result<(), SafeDBError> {
+        let db = Arc::clone(&self.db);
+
+        tokio::task::spawn_blocking(move || -> Result<(), Box<dyn Error + Send + Sync>> {
+            let txn = db.begin_write()?;
+            let entries_deleted: usize = {
+                let mut table = txn.open_table(SAFE_HEADS)?;
+                let keys_to_delete: Vec<u64> = table
+                    .range::<u64>(..)?
+                    .map(|e| e.map(|e| e.0.value()))
+                    .collect::<Result<_, _>>()?;
+                let deleted = keys_to_delete.len();
+                for key in keys_to_delete {
+                    table.remove(key)?;
+                }
+                deleted
+            };
+            txn.commit()?;
+            tracing::debug!(entries_deleted, "cleared safe head db");
             Ok(())
         })
         .await
@@ -377,22 +437,14 @@ mod tests {
             .await
             .unwrap();
 
-        // Reset to L2=500 with L1 origin at 50 — before any entry.
-        // The entry at L1=100 has L2=1000 >= 500, so it is deleted.
-        // The reset anchor is written at the reset's l1_origin (50), not at 100.
+        // Reset to L2=500 with L1 origin at 50 — before any recorded entry.
+        // The entry at L1=100 has L2=1000 >= 500 and has no preceding entry, so it is deleted
+        // without fabricating a synthetic anchor (matching op-node and kona).
         let reset = l2_block_info(0xDD, 500, 0x05, 50);
         db.safe_head_reset(reset).await.unwrap();
 
-        // The reset should be anchored at L1=50.
-        let resp = db.safe_head_at_l1(50).await.unwrap();
-        assert_eq!(resp.l1_block.number, 50);
-        assert_eq!(resp.safe_head.number, 500);
-        assert_eq!(resp.safe_head.hash, B256::from([0xDD; 32]));
-
-        // L1=100 was deleted; querying it returns the anchor at L1=50.
-        let resp = db.safe_head_at_l1(100).await.unwrap();
-        assert_eq!(resp.l1_block.number, 50);
-        assert_eq!(resp.safe_head.number, 500);
+        assert!(matches!(db.safe_head_at_l1(50).await, Err(SafeDBError::NotFound)));
+        assert!(matches!(db.safe_head_at_l1(100).await, Err(SafeDBError::NotFound)));
     }
 
     #[tokio::test]
@@ -417,16 +469,16 @@ mod tests {
     }
 
     /// Verify that a reset whose L1 origin falls in a **gap** between two stored
-    /// entries creates a synthetic anchor at the reset origin, not at the first
-    /// matching entry.
+    /// entries re-anchors at the boundary entry's real L1 inclusion block rather than
+    /// inserting a synthetic entry at `l1_origin`.
     ///
     /// Setup: entries at L1=100 (L2=1000) and L1=300 (L2=3000).
     /// Reset:  L1 origin=150, L2 target=1500.
     ///
-    /// Expected: entry at L1=300 (L2=3000 >= 1500) is deleted; a new anchor is
-    /// written at L1=150 (not at L1=300).  Entry at L1=100 is unchanged.
+    /// Expected: entry at L1=100 is unchanged (so queries at 150 and 200 resolve to 100);
+    /// entry at L1=300 is updated in place to L2=1500 while preserving L1=300's hash.
     #[tokio::test]
-    async fn test_reset_creates_synthetic_anchor_in_gap() {
+    async fn test_reset_reanchors_at_boundary_inclusion_block() {
         let dir = tempfile::tempdir().unwrap();
         let db = SafeDB::open(dir.path().join("test.redb")).unwrap();
 
@@ -443,23 +495,107 @@ mod tests {
 
         // Entry at L1=100 is untouched.
         let resp = db.safe_head_at_l1(100).await.unwrap();
+        assert_eq!(resp.l1_block.number, 100);
         assert_eq!(resp.safe_head.number, 1000);
 
-        // Synthetic anchor at L1=150 (the reset's stated origin).
+        // Querying L1=150 or L1=200 still resolves to L1=100 (no synthetic entry at 150).
         let resp = db.safe_head_at_l1(150).await.unwrap();
-        assert_eq!(resp.l1_block.number, 150);
+        assert_eq!(resp.l1_block.number, 100);
+        assert_eq!(resp.safe_head.number, 1000);
+
+        let resp = db.safe_head_at_l1(200).await.unwrap();
+        assert_eq!(resp.l1_block.number, 100);
+        assert_eq!(resp.safe_head.number, 1000);
+
+        // Boundary entry at L1=300 keeps its inclusion block hash and records L2=1500.
+        let resp = db.safe_head_at_l1(300).await.unwrap();
+        assert_eq!(resp.l1_block.number, 300);
+        assert_eq!(resp.l1_block.hash, B256::from([0x03; 32]));
         assert_eq!(resp.safe_head.number, 1500);
         assert_eq!(resp.safe_head.hash, B256::from([0xDD; 32]));
+    }
 
-        // Querying L1=200 (between anchor and deleted entry) resolves to L1=150.
-        let resp = db.safe_head_at_l1(200).await.unwrap();
-        assert_eq!(resp.l1_block.number, 150);
-        assert_eq!(resp.safe_head.number, 1500);
+    /// Regression test for IMMF-1462: under normal batcher lag (`inclusion > l1_origin`),
+    /// resetting to an existing safe head must re-anchor at its inclusion block rather than its
+    /// earlier `l1_origin`, keeping `SAFE_HEADS` monotonic.
+    #[tokio::test]
+    async fn test_reset_preserves_monotonicity_under_batcher_lag() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SafeDB::open(dir.path().join("test.redb")).unwrap();
 
-        // L1=300 was deleted; queries resolve to the L1=150 anchor.
-        let resp = db.safe_head_at_l1(300).await.unwrap();
-        assert_eq!(resp.l1_block.number, 150);
-        assert_eq!(resp.safe_head.number, 1500);
+        // L2 950 (origin 98) included at L1 102
+        // L2 1000 (origin 100) included at L1 105
+        // L2 1010 (origin 101) included at L1 106
+        db.safe_head_updated(l2_block_info(0xAA, 950, 0x98, 98), block_info(0x66, 102))
+            .await
+            .unwrap();
+        db.safe_head_updated(l2_block_info(0xBB, 1000, 0x64, 100), block_info(0x69, 105))
+            .await
+            .unwrap();
+        db.safe_head_updated(l2_block_info(0xCC, 1010, 0x65, 101), block_info(0x6A, 106))
+            .await
+            .unwrap();
+
+        // Reset to L2 1000 whose l1_origin (100) is strictly below surviving entry L1 102.
+        db.safe_head_reset(l2_block_info(0xBB, 1000, 0x64, 100)).await.unwrap();
+
+        // L1 100 must NOT claim L2 1000 (its batch was not included until L1 105).
+        assert!(matches!(db.safe_head_at_l1(100).await, Err(SafeDBError::NotFound)));
+
+        // L1 102..104 remain at L2 950.
+        let at_103 = db.safe_head_at_l1(103).await.unwrap();
+        assert_eq!(at_103.l1_block.number, 102);
+        assert_eq!(at_103.safe_head.number, 950);
+
+        // L1 105 retains its real inclusion-block hash and L2 1000; L1 106 was truncated.
+        let at_105 = db.safe_head_at_l1(105).await.unwrap();
+        assert_eq!(at_105.l1_block.number, 105);
+        assert_eq!(at_105.l1_block.hash, B256::from([0x69; 32]));
+        assert_eq!(at_105.safe_head.number, 1000);
+
+        let at_106 = db.safe_head_at_l1(106).await.unwrap();
+        assert_eq!(at_106.l1_block.number, 105);
+        assert_eq!(at_106.safe_head.number, 1000);
+    }
+
+    #[tokio::test]
+    async fn test_reset_with_zero_default_leaves_db_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SafeDB::open(dir.path().join("test.redb")).unwrap();
+
+        db.safe_head_updated(l2_block_info(0xAA, 100, 0x01, 10), block_info(0x01, 10))
+            .await
+            .unwrap();
+        db.safe_head_reset(L2BlockInfo::default()).await.unwrap();
+
+        assert!(matches!(db.safe_head_at_l1(0).await, Err(SafeDBError::NotFound)));
+        assert!(matches!(db.safe_head_at_l1(10).await, Err(SafeDBError::NotFound)));
+        assert!(matches!(db.last_entry().await, Err(SafeDBError::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn test_last_entry_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SafeDB::open(dir.path().join("test.redb")).unwrap();
+
+        assert!(matches!(db.last_entry().await, Err(SafeDBError::NotFound)));
+
+        db.safe_head_updated(l2_block_info(0xAA, 100, 0x01, 10), block_info(0x01, 10))
+            .await
+            .unwrap();
+        db.safe_head_updated(l2_block_info(0xBB, 200, 0x02, 20), block_info(0x02, 20))
+            .await
+            .unwrap();
+
+        let tip = db.last_entry().await.unwrap();
+        assert_eq!(tip.l1_block.number, 20);
+        assert_eq!(tip.l1_block.hash, B256::from([0x02; 32]));
+        assert_eq!(tip.safe_head.number, 200);
+        assert_eq!(tip.safe_head.hash, B256::from([0xBB; 32]));
+
+        db.clear().await.unwrap();
+        assert!(matches!(db.last_entry().await, Err(SafeDBError::NotFound)));
+        assert!(matches!(db.safe_head_at_l1(20).await, Err(SafeDBError::NotFound)));
     }
 
     /// Verify that data written to a [`SafeDB`] survives closing and reopening
@@ -497,5 +633,7 @@ mod tests {
 
         let err = disabled.safe_head_at_l1(100).await.unwrap_err();
         assert!(matches!(err, SafeDBError::Disabled));
+        assert!(matches!(disabled.last_entry().await, Err(SafeDBError::Disabled)));
+        disabled.clear().await.unwrap();
     }
 }
