@@ -6,7 +6,7 @@ mod succinct;
 pub use succinct::{
     ClusterArtifactStore, ClusterProofConfig, ClusterSessionId, ClusterZkProver,
     ClusterZkProverConfig, DRY_RUN_SNARK_PREFIX, DRY_RUN_STARK_PREFIX, DryRunZkProver,
-    NetworkZkProver, NetworkZkProverConfig, OpSuccinctWitnessProvider,
+    NetworkZkProver, NetworkZkProverConfig, OpSuccinctWitnessProvider, RollupConfigHashError,
     SuccinctClusterBackendConfig, SuccinctNetworkBackendConfig, SuccinctRpcConfig,
     SuccinctZkBackendConfig, SuccinctZkProverBuildError, SuccinctZkProverBuilder,
     SuccinctZkProversConfig, WitnessError, cluster_setup_keys, cluster_setup_range_key,

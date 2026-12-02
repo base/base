@@ -488,6 +488,8 @@ pub struct ProofJob {
     pub job_status: ProofJobStatus,
     /// Number of times the job has been claimed.
     pub attempt: i32,
+    /// Number of times the request has been requeued after failing or getting stuck.
+    pub retry_count: i32,
     /// Worker that currently holds (or last held) the claim.
     pub worker_id: Option<String>,
     /// Active fencing token for the claim.
@@ -1102,6 +1104,7 @@ mod tests {
             tee_kind,
             job_status: ProofJobStatus::Claimed,
             attempt: 1,
+            retry_count: 0,
             worker_id: Some("worker-1".to_owned()),
             lock_id: Some(Uuid::new_v4()),
             lock_expires_at: Some(now),

@@ -333,6 +333,7 @@ mod tests {
             tee_kind: None,
             job_status: ProofJobStatus::Succeeded,
             attempt: 1,
+            retry_count: 0,
             worker_id: Some("worker-1".to_owned()),
             lock_id: Some(Uuid::new_v4()),
             lock_expires_at: None,

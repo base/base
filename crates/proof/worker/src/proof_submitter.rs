@@ -461,6 +461,7 @@ mod tests {
                 }),
             },
             attempt: 1,
+            retry_count: 0,
             lock_id: Some(request.lock_id.clone()),
             worker_id: Some(request.worker_id.clone()),
             lock_expires_at: None,
