@@ -398,9 +398,12 @@ impl TrieNode {
                 stack[extension_nibble] = if new_prefix.is_empty() {
                     // In the case that the extension node no longer has a prefix, insert the node
                     // verbatim into the branch.
-                    node.as_ref().clone()
+                    mem::replace(node.as_mut(), Self::Empty)
                 } else {
-                    Self::Extension { prefix: new_prefix, node: node.clone() }
+                    Self::Extension {
+                        prefix: new_prefix,
+                        node: mem::replace(node, Box::new(Self::Empty)),
+                    }
                 };
 
                 // Insert the new value into the branch stack.
@@ -502,7 +505,10 @@ impl TrieNode {
                     let new_prefix = Nibbles::from_nibbles_unchecked(
                         [prefix.to_vec(), child_prefix.to_vec()].concat(),
                     );
-                    *self = Self::Extension { prefix: new_prefix, node: child_node.clone() };
+                    *self = Self::Extension {
+                        prefix: new_prefix,
+                        node: mem::replace(child_node, Box::new(Self::Empty)),
+                    };
                 }
                 Self::Leaf { prefix: child_prefix, value: child_value } => {
                     // If the child node is a leaf, convert the extension into a leaf with the full
@@ -544,12 +550,15 @@ impl TrieNode {
                             let new_prefix = Nibbles::from_nibbles_unchecked(
                                 [&[*index as u8], prefix.to_vec().as_slice()].concat(),
                             );
-                            *self = Self::Extension { prefix: new_prefix, node: node.clone() };
+                            *self = Self::Extension {
+                                prefix: new_prefix,
+                                node: mem::replace(node, Box::new(Self::Empty)),
+                            };
                         }
                         Self::Branch { .. } => {
                             *self = Self::Extension {
                                 prefix: Nibbles::from_nibbles_unchecked([*index as u8]),
-                                node: Box::new(non_empty_node.clone()),
+                                node: Box::new(mem::replace(non_empty_node, Self::Empty)),
                             };
                         }
                         Self::Blinded(BlindedNode { opened: Some(node), .. })
