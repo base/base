@@ -38,10 +38,8 @@ impl<T> Pool<T> {
     /// Replaces the environment of the next block, for example with a build's real attributes.
     pub fn set_env(&mut self, env: Env) -> Effects<T> {
         let mut fx = Effects::default();
-        if !self.unexplained.is_empty() {
-            let changed = self.env.changed_keys(&env).collect();
-            self.release_unexplained(&changed, &HashSet::default());
-        }
+        let changed = self.env.changed_keys(&env).collect();
+        self.release_unexplained(&changed, &HashSet::default());
         self.apply_env(env, &mut fx);
         self.settle(&mut fx);
         fx
@@ -70,7 +68,6 @@ impl<T> Pool<T> {
     /// Moves across `block` in `direction`, then sets the environment of the next block.
     fn step(&mut self, block: &Block, direction: Direction, env: Env) -> Effects<T> {
         let mut fx = Effects::default();
-        let track_unexplained = !self.unexplained.is_empty();
         // Balance and nonce of every account whose state changed, code included, and every
         // storage slot that changed.
         let mut changed_keys = HashSet::<Key>::default();
@@ -80,7 +77,7 @@ impl<T> Pool<T> {
 
         for (address, change) in &block.changes.accounts {
             let (expected, value) = change.toward(direction);
-            if track_unexplained && expected != value {
+            if expected != value {
                 changed_keys.extend([Key::Balance(*address), Key::Nonce(*address)]);
             }
             if let Some(&id) = self.account_ids.get(address) {
@@ -111,7 +108,7 @@ impl<T> Pool<T> {
         }
         for (slot, change) in &block.changes.storage {
             let (expected, value) = change.toward(direction);
-            if track_unexplained && expected != value {
+            if expected != value {
                 changed_keys.insert(Key::Storage(*slot));
             }
             self.set_value(Key::Storage(*slot), (expected, value), &mut doomed, &mut fx);
@@ -163,10 +160,8 @@ impl<T> Pool<T> {
             }
         }
 
-        if track_unexplained {
-            changed_keys.extend(self.env.changed_keys(&env));
-            self.release_unexplained(&changed_keys, &moved_lanes);
-        }
+        changed_keys.extend(self.env.changed_keys(&env));
+        self.release_unexplained(&changed_keys, &moved_lanes);
         self.bury(doomed, &mut fx);
         self.apply_env(env, &mut fx);
         self.settle(&mut fx);
@@ -179,6 +174,9 @@ impl<T> Pool<T> {
     /// conditions reads changed. The base fee, the gas limit, the window and the prices do not
     /// release them: each has its own wait, so a change of it explains no failure.
     fn release_unexplained(&mut self, changed: &HashSet<Key>, moved_lanes: &HashSet<LaneIdx>) {
+        if self.unexplained.is_empty() {
+            return;
+        }
         let released: Vec<EntryId> =
             self.unexplained
                 .iter()
