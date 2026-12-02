@@ -67,7 +67,7 @@ fn advance(mempool: &Mempool, chain: &MemoryChain, hash: B256) {
 }
 
 fn status(mempool: &Mempool, submission: &Submission) -> Option<Status> {
-    mempool.table().get(&hash_of(submission)).map(|record| record.status)
+    mempool.get(&hash_of(submission)).map(|record| record.status)
 }
 
 fn view(mempool: &Mempool, chain: &MemoryChain, parent: B256) -> BuildView {
@@ -112,7 +112,7 @@ async fn admission_answers_each_transaction_and_reads_see_it_at_once() {
     assert_eq!(status(&mempool, &first), Some(Status::Ready));
     assert_eq!(status(&mempool, &gapped), Some(Status::Parked));
     let by_sender: Vec<_> =
-        mempool.table().by_sender(alice.address()).iter().map(|record| record.tx.hash()).collect();
+        mempool.by_sender(alice.address()).iter().map(|record| record.tx.hash()).collect();
     assert_eq!(by_sender, vec![hash_of(&first), hash_of(&gapped)]);
     assert_eq!(submit_one(&mempool, &first).await, Verdict::Held, "a resend is held");
     stop(mempool, threads);
@@ -140,7 +140,7 @@ async fn batches_beyond_one_admission_are_split_and_answered_in_order() {
         };
         assert_eq!(*verdict, expected, "verdict {n}");
     }
-    assert_eq!(mempool.table().len(), 250 - 36);
+    assert_eq!(mempool.len(), 250 - 36);
     stop(mempool, threads);
 }
 

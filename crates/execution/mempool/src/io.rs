@@ -150,6 +150,8 @@ pub enum Alert {
 /// Everything an input changed, for the read table, listeners, the forwarder and metrics.
 #[derive(Debug)]
 pub struct Effects<T> {
+    /// The transaction the input added, filed Parked until [`Self::moved`] lists it Ready.
+    pub added: Option<Arc<T>>,
     /// Transactions whose status changed. A new transaction is listed only if it is Ready: the
     /// [`Admission::Held`] answer already says it is in the pool, Parked until listed.
     pub moved: Vec<(TxHash, Status)>,
@@ -167,6 +169,7 @@ pub struct Effects<T> {
 impl<T> Default for Effects<T> {
     fn default() -> Self {
         Self {
+            added: None,
             moved: Vec::new(),
             removed: Vec::new(),
             alerts: Vec::new(),

@@ -9,7 +9,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use alloy_primitives::{B256, TxHash};
+use alloy_primitives::{Address, B256, TxHash};
 use base_mempool::{Config, Env};
 use base_mempool_check::{Check, CheckConfig, Head, Submission};
 use parking_lot::Mutex;
@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 
 use crate::{
     Actor, Build, ChainSource, CheckJob, CheckQueue, Later, Mailbox, Origin, ReadTable, Report,
-    Verdict, Worker,
+    TxRecord, Verdict, Worker,
 };
 
 /// Configuration of the mempool.
@@ -250,9 +250,24 @@ impl Mempool {
         self.shared.mailbox.chain();
     }
 
-    /// The read table.
-    pub fn table(&self) -> &ReadTable {
-        &self.shared.table
+    /// The pooled transaction with hash `hash`.
+    pub fn get(&self, hash: &TxHash) -> Option<TxRecord> {
+        self.shared.table.get(hash)
+    }
+
+    /// The pooled transactions sent by `sender`, in admission order.
+    pub fn by_sender(&self, sender: Address) -> Vec<TxRecord> {
+        self.shared.table.by_sender(sender)
+    }
+
+    /// Number of pooled transactions.
+    pub fn len(&self) -> usize {
+        self.shared.table.len()
+    }
+
+    /// Whether the pool holds nothing.
+    pub fn is_empty(&self) -> bool {
+        self.shared.table.is_empty()
     }
 
     /// The head checks read at: the pool's head.

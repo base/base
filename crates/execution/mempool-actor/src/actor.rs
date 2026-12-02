@@ -1,9 +1,9 @@
 //! The pool actor: the only writer of pool state, following the chain by pulling blocks.
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, slice, sync::Arc};
 
 use alloy_primitives::B256;
-use base_mempool::{Admission, Alert, Config, Effects, Env, Pool, Removal};
+use base_mempool::{Alert, Config, Effects, Env, Pool, Removal};
 use base_mempool_check::PooledTx;
 use tracing::{error, info, warn};
 
@@ -110,7 +110,7 @@ impl Actor {
             return Build::Fallback(fallback.clone());
         }
         let fx = self.pool.set_env(env);
-        self.absorb(None, fx, None);
+        self.absorb(fx);
         Build::AtParent(Box::new(BuildView {
             parent: self.pool.head(),
             env: *self.pool.env(),
@@ -137,23 +137,25 @@ impl Actor {
     pub fn report(&mut self, report: Report) {
         if self.rebuilding.is_none() {
             let fx = self.pool.report(report.parent, report.tx);
-            self.absorb(None, fx, None);
+            self.absorb(fx);
         }
     }
 
-    /// Admits a batch of checked transactions, recording each in the read table before
-    /// answering.
+    /// Admits a batch of checked transactions, recording them in the read table, under one
+    /// write lock, before answering.
     pub fn admit(&mut self, request: AdmitRequest) {
         let mut admissions = Vec::with_capacity(request.txs.len());
+        let mut fxs = Vec::with_capacity(request.txs.len());
         for checked in request.txs {
-            let tx = Arc::clone(checked.tx());
-            let known = self.pool.contains(&tx.hash());
             let (admission, fx) = self.pool.admit(checked);
-            let held = (admission == Admission::Held && !known).then_some(&tx);
-            self.absorb(held, fx, None);
             admissions.push(admission);
+            fxs.push(fx);
         }
+        self.shared.table.apply(&fxs);
         let _ = request.reply.send(admissions);
+        for fx in fxs {
+            self.react(fx);
+        }
     }
 
     /// Moves the pool to `target`: walks parent links back to a block it applied, rewinds the
@@ -170,13 +172,12 @@ impl Actor {
                     let abandoned = self.ring.pop_back().expect("the ring holds the fork");
                     let env = *self.head_block().env();
                     let fx = self.pool.rewind(abandoned.block.block(), env);
-                    self.absorb(None, fx, None);
+                    self.absorb(fx);
                     self.rechecks.extend(abandoned.included);
                 }
                 for block in blocks.into_iter().rev() {
                     let fx = self.pool.extend(block.block(), *block.env());
-                    let mut included = Vec::new();
-                    self.absorb(None, fx, Some(&mut included));
+                    let included = self.absorb(fx);
                     self.ring.push_back(Applied { block, included });
                     if self.ring.len() > Self::REORG_DEPTH + 1 {
                         self.ring.pop_front();
@@ -266,15 +267,16 @@ impl Actor {
         true
     }
 
-    /// Records what a pool input did: the read table, alerts, transactions to check again,
-    /// and the pooled transactions a block included.
-    fn absorb(
-        &mut self,
-        held: Option<&Arc<PooledTx>>,
-        fx: Effects<PooledTx>,
-        mut included: Option<&mut Vec<Arc<PooledTx>>>,
-    ) {
-        self.shared.table.apply(held, &fx);
+    /// Records what a pool input did in the read table, then acts on it. Returns the pooled
+    /// transactions it included.
+    fn absorb(&mut self, fx: Effects<PooledTx>) -> Vec<Arc<PooledTx>> {
+        self.shared.table.apply(slice::from_ref(&fx));
+        self.react(fx)
+    }
+
+    /// Acts on what a pool input did, once the read table has it: logs its alerts, queues the
+    /// transactions to check again, and returns the pooled transactions it included.
+    fn react(&mut self, fx: Effects<PooledTx>) -> Vec<Arc<PooledTx>> {
         for alert in &fx.alerts {
             match alert {
                 Alert::Unexplained(tx) => {
@@ -286,13 +288,10 @@ impl Actor {
                 }
             }
         }
+        let mut included = Vec::new();
         for removed in fx.removed {
             match removed.reason {
-                Removal::Included => {
-                    if let Some(included) = included.as_deref_mut() {
-                        included.push(removed.tx);
-                    }
-                }
+                Removal::Included => included.push(removed.tx),
                 Removal::Recheck => self.rechecks.push(removed.tx),
                 Removal::SlotConsumed
                 | Removal::Expired
@@ -301,6 +300,7 @@ impl Actor {
                 | Removal::Flapping => {}
             }
         }
+        included
     }
 
     fn flush_rechecks(&mut self) {

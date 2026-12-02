@@ -24,8 +24,8 @@ pub struct Records {
 }
 
 impl Records {
-    /// Records a transaction the pool just admitted, Parked until an effect says otherwise.
-    /// It may already be recorded when the pool admits it again after checking it again.
+    /// Records a transaction the pool just added, Parked until an effect says otherwise. It
+    /// may already be recorded: the pool adds a transaction again after checking it again.
     fn insert(&mut self, tx: &Arc<PooledTx>) {
         let hash = tx.hash();
         let record = TxRecord { tx: Arc::clone(tx), status: Status::Parked };
@@ -82,22 +82,21 @@ impl ReadTable {
         self.len() == 0
     }
 
-    /// Records what one pool input did: `held` is the transaction it newly admitted, if any.
-    pub fn apply(&self, held: Option<&Arc<PooledTx>>, fx: &Effects<PooledTx>) {
-        if held.is_none() && fx.moved.is_empty() && fx.removed.is_empty() {
-            return;
-        }
+    /// Records what a run of pool inputs did, in order, under one write lock.
+    pub fn apply(&self, fxs: &[Effects<PooledTx>]) {
         let mut records = self.records.write();
-        if let Some(tx) = held {
-            records.insert(tx);
-        }
-        for (hash, status) in &fx.moved {
-            if let Some(record) = records.by_hash.get_mut(hash) {
-                record.status = *status;
+        for fx in fxs {
+            if let Some(tx) = &fx.added {
+                records.insert(tx);
             }
-        }
-        for removed in &fx.removed {
-            records.remove(&removed.hash);
+            for (hash, status) in &fx.moved {
+                if let Some(record) = records.by_hash.get_mut(hash) {
+                    record.status = *status;
+                }
+            }
+            for removed in &fx.removed {
+                records.remove(&removed.hash);
+            }
         }
     }
 
