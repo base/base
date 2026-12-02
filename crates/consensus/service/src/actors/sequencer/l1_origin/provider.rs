@@ -2,20 +2,21 @@
 
 use std::{
     collections::VecDeque,
-    fmt::Debug,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    fmt::{self, Debug},
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
 use alloy_consensus::{Header, Receipt};
 use alloy_primitives::B256;
 use alloy_provider::{Provider, RootProvider};
-use alloy_transport::TransportErrorKind;
+use alloy_transport::{RpcError, TransportErrorKind};
 use async_trait::async_trait;
 use base_protocol::BlockInfo;
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
 use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -27,9 +28,9 @@ use crate::Metrics;
 const RECEIPTS_CACHE_CAPACITY: usize = 2;
 
 type ReceiptsCacheEntry = (B256, Arc<Vec<Receipt>>);
-type ReceiptsFetchResult = Result<Option<Arc<Vec<Receipt>>>, String>;
-type InFlightReceiptsFetch =
-    (u64, B256, watch::Receiver<Option<ReceiptsFetchResult>>, AbortOnDropHandle<()>);
+type ReceiptsFetchResult = Result<Option<Arc<Vec<Receipt>>>, Arc<RpcError<TransportErrorKind>>>;
+type SharedReceiptsFetch = Shared<BoxFuture<'static, ReceiptsFetchResult>>;
+type ReceiptsPrefetchState = (VecDeque<ReceiptsCacheEntry>, Option<(B256, SharedReceiptsFetch)>);
 
 macro_rules! rpc_outcome {
     ($result:expr) => {
@@ -81,7 +82,6 @@ pub trait L1OriginSelectorProvider: Debug + Send + Sync + 'static {
 
 /// A wrapper around the [`RootProvider`] that delays the view of the L1 chain by a configurable
 /// amount of blocks.
-#[derive(Debug)]
 pub struct DelayedL1OriginSelectorProvider {
     /// The inner [`RootProvider`] used for fast header lookups.
     inner: RootProvider,
@@ -91,13 +91,21 @@ pub struct DelayedL1OriginSelectorProvider {
     l1_head: watch::Receiver<Option<BlockInfo>>,
     /// The confirmation depth to delay the view of the L1 chain.
     confirmation_depth: u64,
-    /// Bounded cache of recently fetched receipts keyed by immutable block hash.
-    receipts_cache: Arc<Mutex<VecDeque<ReceiptsCacheEntry>>>,
-    /// Single in-flight receipt fetch so L1 head advances (`chain_view` changes) do not abort
-    /// and restart a slow `eth_getBlockReceipts` download for the same block hash.
-    in_flight_receipts: Arc<Mutex<Option<InFlightReceiptsFetch>>>,
-    /// Monotonic generation counter to prevent stale in-flight tasks from clearing newer entries.
-    next_receipts_generation: Arc<AtomicU64>,
+    /// Bounded immutable hash-keyed receipts cache and at most one in-flight receipt fetch so
+    /// L1 head advances (`chain_view` changes) do not abort and restart a slow
+    /// `eth_getBlockReceipts` download for the same block hash.
+    receipts: Mutex<ReceiptsPrefetchState>,
+}
+
+impl Debug for DelayedL1OriginSelectorProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DelayedL1OriginSelectorProvider")
+            .field("inner", &self.inner)
+            .field("receipts_provider", &self.receipts_provider)
+            .field("l1_head", &self.l1_head)
+            .field("confirmation_depth", &self.confirmation_depth)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DelayedL1OriginSelectorProvider {
@@ -118,9 +126,20 @@ impl DelayedL1OriginSelectorProvider {
             receipts_provider,
             l1_head,
             confirmation_depth,
-            receipts_cache: Arc::new(Mutex::new(VecDeque::with_capacity(RECEIPTS_CACHE_CAPACITY))),
-            in_flight_receipts: Arc::new(Mutex::new(None)),
-            next_receipts_generation: Arc::new(AtomicU64::new(1)),
+            receipts: Mutex::new((VecDeque::with_capacity(RECEIPTS_CACHE_CAPACITY), None)),
+        }
+    }
+
+    fn cache_receipts(
+        cache: &mut VecDeque<ReceiptsCacheEntry>,
+        hash: B256,
+        receipts: Arc<Vec<Receipt>>,
+    ) {
+        if !cache.iter().any(|(cached_hash, _)| *cached_hash == hash) {
+            if cache.len() >= RECEIPTS_CACHE_CAPACITY {
+                cache.pop_front();
+            }
+            cache.push_back((hash, receipts));
         }
     }
 
@@ -146,10 +165,7 @@ impl DelayedL1OriginSelectorProvider {
         Ok(result?.map(|block| block.header.into_consensus()))
     }
 
-    async fn fetch_receipts_uncached(
-        provider: &RootProvider,
-        hash: B256,
-    ) -> Result<Option<Arc<Vec<Receipt>>>, String> {
+    async fn fetch_receipts_uncached(provider: &RootProvider, hash: B256) -> ReceiptsFetchResult {
         let start = Instant::now();
         let result = Provider::get_block_receipts(provider, hash.into()).await;
         let outcome = rpc_outcome!(&result);
@@ -157,7 +173,7 @@ impl DelayedL1OriginSelectorProvider {
             .record(start.elapsed());
         Metrics::sequencer_l1_origin_rpc_calls_total("block_receipts", outcome).increment(1);
 
-        let Some(receipts) = result.map_err(|error| error.to_string())? else {
+        let Some(receipts) = result.map_err(Arc::new)? else {
             return Ok(None);
         };
         receipts
@@ -165,70 +181,77 @@ impl DelayedL1OriginSelectorProvider {
             .map(|receipt| receipt.inner.into_primitives_receipt().as_receipt().cloned())
             .collect::<Option<Vec<_>>>()
             .map(|receipts| Some(Arc::new(receipts)))
-            .ok_or_else(|| "failed to convert RPC receipts".to_string())
+            .ok_or_else(|| {
+                Arc::new(TransportErrorKind::custom_str("failed to convert RPC receipts"))
+            })
     }
 
     async fn receipts_by_hash(
         &self,
         hash: B256,
     ) -> Result<Option<Arc<Vec<Receipt>>>, L1OriginSelectorError> {
-        if let Some(cached) =
-            self.receipts_cache.lock().expect("receipts cache lock poisoned").iter().find_map(
-                |(cached_hash, receipts)| (*cached_hash == hash).then(|| Arc::clone(receipts)),
-            )
-        {
-            return Ok(Some(cached));
-        }
+        let shared = {
+            let mut state = self.receipts.lock().expect("receipts state lock poisoned");
+            let (cache, in_flight) = &mut *state;
+            if let Some(cached) = cache.iter().find_map(|(cached_hash, receipts)| {
+                (*cached_hash == hash).then(|| Arc::clone(receipts))
+            }) {
+                return Ok(Some(cached));
+            }
 
-        let mut rx = {
-            let mut in_flight =
-                self.in_flight_receipts.lock().expect("in-flight receipts lock poisoned");
-            if let Some((_, active_hash, rx, _)) = in_flight.as_ref()
+            let mut existing = None;
+            if let Some((active_hash, active_fut)) = in_flight.as_ref()
                 && *active_hash == hash
             {
-                rx.clone()
-            } else {
-                let generation = self.next_receipts_generation.fetch_add(1, Ordering::Relaxed);
-                let (tx, rx) = watch::channel(None);
-                let provider = self.receipts_provider.clone();
-                let cache = Arc::clone(&self.receipts_cache);
-                let slot = Arc::clone(&self.in_flight_receipts);
-                let handle = AbortOnDropHandle::new(tokio::spawn(async move {
-                    let result = Self::fetch_receipts_uncached(&provider, hash).await;
-                    if let Ok(Some(receipts)) = &result {
-                        let mut guard = cache.lock().expect("receipts cache lock poisoned");
-                        if !guard.iter().any(|(cached_hash, _)| *cached_hash == hash) {
-                            if guard.len() >= RECEIPTS_CACHE_CAPACITY {
-                                guard.pop_front();
-                            }
-                            guard.push_back((hash, Arc::clone(receipts)));
-                        }
+                match active_fut.peek() {
+                    None => existing = Some(active_fut.clone()),
+                    Some(Ok(Some(receipts))) => {
+                        let receipts = Arc::clone(receipts);
+                        Self::cache_receipts(cache, hash, Arc::clone(&receipts));
+                        *in_flight = None;
+                        return Ok(Some(receipts));
                     }
-                    let mut guard = slot.lock().expect("in-flight receipts lock poisoned");
-                    if guard.as_ref().is_some_and(|(active_gen, _, _, _)| *active_gen == generation)
-                    {
-                        *guard = None;
+                    Some(_) => {
+                        *in_flight = None;
                     }
-                    let _ = tx.send(Some(result));
-                }));
-                *in_flight = Some((generation, hash, rx.clone(), handle));
-                rx
+                }
             }
+
+            existing.unwrap_or_else(|| {
+                let provider = self.receipts_provider.clone();
+                let task = AbortOnDropHandle::new(tokio::spawn(async move {
+                    Self::fetch_receipts_uncached(&provider, hash).await
+                }));
+                let fut: SharedReceiptsFetch = async move {
+                    match task.await {
+                        Ok(result) => result,
+                        Err(error) => Err(Arc::new(TransportErrorKind::custom(error))),
+                    }
+                }
+                .boxed()
+                .shared();
+                *in_flight = Some((hash, fut.clone()));
+                fut
+            })
         };
 
-        let result = rx
-            .wait_for(|value| value.is_some())
-            .await
-            .map_err(|_| {
-                L1OriginSelectorError::Provider(TransportErrorKind::custom_str(
-                    "receipts prefetch task cancelled",
-                ))
-            })?
-            .clone()
-            .expect("wait_for guarantees Some");
+        let result = shared.clone().await;
+        {
+            let mut state = self.receipts.lock().expect("receipts state lock poisoned");
+            let (cache, in_flight) = &mut *state;
+            if let Ok(Some(receipts)) = &result {
+                Self::cache_receipts(cache, hash, Arc::clone(receipts));
+            }
+            if in_flight.as_ref().is_some_and(|(_, active_fut)| active_fut.ptr_eq(&shared)) {
+                *in_flight = None;
+            }
+        }
 
-        result.map_err(|error| {
-            L1OriginSelectorError::Provider(TransportErrorKind::custom_str(&error))
+        result.map_err(|error| match Arc::try_unwrap(error) {
+            Ok(rpc_error) => L1OriginSelectorError::Provider(rpc_error),
+            Err(shared_error) => {
+                L1OriginSelectorError::Provider(TransportErrorKind::custom(shared_error))
+            }
         })
     }
 }
