@@ -426,3 +426,132 @@ async fn a_head_that_keeps_moving_answers_not_now() {
     assert_eq!(chain.reads.load(Ordering::Relaxed), 3, "a first check and two more");
     stop(mempool, threads);
 }
+
+#[tokio::test]
+async fn a_code_change_checks_the_transactions_of_the_account_again() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let (alice, bob) = (signer(0), signer(1));
+    let (delegated, deployed) =
+        (transfer(&alice, 0, 2 * GWEI, GWEI), transfer(&bob, 0, 2 * GWEI, GWEI));
+    mempool.submit(vec![delegated.clone(), deployed.clone()]).await;
+
+    let (alice_address, bob_address) = (alice.address(), bob.address());
+    let delegation = [&[0xef, 0x01, 0x00][..], CONTRACT.as_slice()].concat();
+    let block = chain.child(chain.tip_hash(), Vec::new(), move |state| {
+        state.set_code(alice_address, delegation.into());
+        state.set_code(bob_address, Bytes::from_static(&[0x60, 0x00]));
+    });
+    advance(&mempool, &chain, block);
+    wait_for("the contract's transaction to leave", || status(&mempool, &deployed).is_none());
+    wait_for("the delegated account's transaction to be back", || {
+        status(&mempool, &delegated) == Some(Status::Ready)
+    });
+    stop(mempool, threads);
+}
+
+/// A chain whose state reads wait while the gate is closed.
+#[derive(Debug)]
+struct GatedChain {
+    inner: Arc<MemoryChain>,
+    closed: parking_lot::Mutex<bool>,
+    opened: parking_lot::Condvar,
+}
+
+impl GatedChain {
+    fn set_closed(&self, closed: bool) {
+        *self.closed.lock() = closed;
+        self.opened.notify_all();
+    }
+}
+
+impl ChainSource for GatedChain {
+    fn tip(&self) -> B256 {
+        self.inner.tip()
+    }
+
+    fn block(&self, hash: B256) -> Option<Arc<ChainBlock>> {
+        self.inner.block(hash)
+    }
+
+    fn state(&self, hash: B256) -> Result<Box<dyn State>, StateError> {
+        let mut closed = self.closed.lock();
+        while *closed {
+            self.opened.wait(&mut closed);
+        }
+        self.inner.state(hash)
+    }
+}
+
+#[tokio::test]
+async fn builds_use_the_last_ready_list_while_every_transaction_is_checked_again() {
+    let chain = Arc::new(GatedChain {
+        inner: chain(BaseUpgrade::Jovian),
+        closed: parking_lot::Mutex::new(false),
+        opened: parking_lot::Condvar::new(),
+    });
+    let (mempool, threads) = start_on(Arc::clone(&chain) as Arc<dyn ChainSource>, config());
+    let txs: Vec<Submission> =
+        (0..2).map(|n| transfer(&signer(n), 0, 10 * GWEI, (n as u128 + 1) * GWEI)).collect();
+    mempool.submit(txs.clone()).await;
+    let hashes = vec![hash_of(&txs[1]), hash_of(&txs[0])];
+
+    chain.set_closed(true);
+    let tip = chain.inner.extend_empty(chain.inner.tip_hash(), 70);
+    chain.inner.set_tip(tip);
+    mempool.chain_changed();
+    wait_for("the resync to start", || mempool.head().id().hash == tip);
+    let Build::Fallback(fallback) = mempool.build(tip, chain.inner.env_after(tip)) else {
+        panic!("a build during a resync falls back");
+    };
+    assert_eq!(fallback.iter().map(|tx| tx.hash()).collect::<Vec<_>>(), hashes);
+    // A report on a fallback build is not about the pool's head; it is ignored.
+    mempool.report(tip, hashes[0]);
+
+    chain.set_closed(false);
+    wait_for("the resync to end", || {
+        matches!(mempool.build(tip, chain.inner.env_after(tip)), Build::AtParent(_))
+    });
+    let view = view(&mempool, &chain.inner, tip);
+    let built: Vec<_> = view.txs.iter().map(|candidate| candidate.tx.hash()).collect();
+    assert_eq!(built, hashes);
+    stop(mempool, threads);
+}
+
+/// A chain whose blocks panic to read once armed.
+#[derive(Debug)]
+struct PanickyChain {
+    inner: Arc<MemoryChain>,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl ChainSource for PanickyChain {
+    fn tip(&self) -> B256 {
+        self.inner.tip()
+    }
+
+    fn block(&self, hash: B256) -> Option<Arc<ChainBlock>> {
+        assert!(!self.armed.load(Ordering::Relaxed), "the chain source failed");
+        self.inner.block(hash)
+    }
+
+    fn state(&self, hash: B256) -> Result<Box<dyn State>, StateError> {
+        self.inner.state(hash)
+    }
+}
+
+#[tokio::test]
+async fn a_panic_in_the_actor_stops_every_mempool_thread() {
+    let chain = Arc::new(PanickyChain {
+        inner: chain(BaseUpgrade::Jovian),
+        armed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (mempool, threads) = start_on(Arc::clone(&chain) as Arc<dyn ChainSource>, config());
+    chain.armed.store(true, Ordering::Relaxed);
+    let tip = chain.inner.extend_empty(chain.inner.tip_hash(), 1);
+    chain.inner.set_tip(tip);
+    mempool.chain_changed();
+    assert!(threads.join().is_err(), "the panic reaches the node");
+    let verdict = submit_one(&mempool, &transfer(&signer(0), 0, 2 * GWEI, GWEI)).await;
+    assert_eq!(verdict, Verdict::NotNow(Later::Busy));
+}
