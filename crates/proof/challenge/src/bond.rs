@@ -2281,10 +2281,8 @@ mod tests {
     #[test]
     fn scan_counts_fallback_whose_target_already_resolved_as_already_resolved() {
         // Another actor resolved the fallback target first, so `resolve()` reverts with
-        // `ClaimAlreadyResolved()`.
-        let verifier = owned_game_below_stalled_ancestor(Some(
-            base_proof_contracts::claim_already_resolved_selector(),
-        ));
+        // `ClaimAlreadyResolved()`, whose selector is `0xf1a94581`.
+        let verifier = owned_game_below_stalled_ancestor(Some([0xf1, 0xa9, 0x45, 0x81]));
 
         let (snapshotter, sent) = scan_counting_resolve_outcomes(&verifier);
 
