@@ -42,6 +42,10 @@ block executed (`Head::from_l1_info`). It exposes them as the pool's `Prices` an
 transaction's L1 size units, so the pool prices every pooled transaction on the current
 parameters.
 
+A checked transaction is a `PooledTx`: the transaction, its raw bytes and validity data, with
+what the builder needs computed once here: its sender, the account that pays its gas (its
+sponsor, or else its sender), and its estimated compressed size.
+
 Validity predicates (balance, nonce, masked storage, block number) become pool conditions. A
 storage mask must be one run of bits. The sender's EIP-712 signature over the predicates is
 enforced per `SignatureMode`.

@@ -1,27 +1,38 @@
 //! The new mempool on a running node. In shadow mode its head follows the node, each block it
 //! converts agrees with the node's state, the node keeps building once it stopped, and it gets
-//! the builder's inserts next to the node's own pool. Once on, it answers the inserts and the
-//! node's own pool refuses every transaction.
+//! the builder's inserts next to the node's own pool. Once on, it answers the inserts, the
+//! node's own pool refuses every transaction, and the blocks are built from it.
 
 use core::time::Duration;
 use std::sync::{Arc, OnceLock};
 
+use alloy_consensus::transaction::Recovered;
 use alloy_eips::{BlockNumHash, eip2718::Encodable2718};
-use alloy_primitives::{Address, TxHash};
+use alloy_primitives::{Address, B256, Bytes, TxHash, TxKind, U256};
 use alloy_provider::Provider;
+use alloy_rpc_types_eth::Block;
 use alloy_signer_local::PrivateKeySigner;
 use base_builder_core::{
     BuilderApiExtension, BuilderApiExtensionConfig, BuilderConfig, MempoolFlag,
-    test_utils::{ChainDriver, ChainDriverExt, Ipc, LocalInstance, LocalInstanceBuilder, ONE_ETH},
+    test_utils::{
+        ChainDriver, ChainDriverExt, Ipc, LocalInstance, LocalInstanceBuilder, ONE_ETH,
+        sign_base_tx,
+    },
 };
+use base_common_consensus::{BaseTxEnvelope, BaseTypedTransaction, TxDeposit};
+use base_common_rpc_types::Transaction;
 use base_execution_txpool::{
-    MAX_VALIDATED_INSERT_BATCH, TransactionValidity, ValidatedTransaction,
+    MAX_VALIDATED_INSERT_BATCH, TransactionValidity, ValidatedTransaction, ValidityOperator,
+    ValidityPredicate,
 };
+use base_mempool::Status;
 use base_mempool_actor::{ChainSource, Mempool, MempoolMode};
 use base_mempool_check::Head;
 use base_mempool_reth::RethChain;
 use base_node_runner::{BaseNodeExtension, NodeHooks};
 use serde_json::Value;
+
+const GWEI: u128 = 1_000_000_000;
 
 /// Hands the test the node's chain as the mempool reads it, once the node started.
 #[derive(derive_more::Debug, Default, Clone)]
@@ -64,6 +75,20 @@ async fn shadow_instance() -> eyre::Result<(LocalInstance, Mempool, Arc<dyn Chai
     instance(MempoolFlag::Shadow).await
 }
 
+/// `tx` with `validity`, as the forwarding node sends it to builders.
+fn wire(
+    tx: &Recovered<BaseTxEnvelope>,
+    validity: Vec<ValidityPredicate>,
+) -> (TxHash, ValidatedTransaction<TransactionValidity>) {
+    let validated = ValidatedTransaction {
+        sender: tx.signer(),
+        raw: tx.encoded_2718().into(),
+        metering: None,
+        extensions: TransactionValidity { validity, validity_signature: None },
+    };
+    (tx.tx_hash(), validated)
+}
+
 /// A transfer from `signer` on chain `chain_id`, as the forwarding node sends it to builders.
 async fn validated(
     driver: &ChainDriver<Ipc>,
@@ -71,13 +96,37 @@ async fn validated(
     chain_id: u64,
 ) -> (TxHash, ValidatedTransaction<TransactionValidity>) {
     let tx = driver.create_transaction().with_signer(signer).with_chain_id(chain_id).build().await;
-    let validated = ValidatedTransaction {
-        sender: tx.signer(),
-        raw: tx.encoded_2718().into(),
-        metering: None,
-        extensions: TransactionValidity::default(),
-    };
-    (tx.tx_hash(), validated)
+    wire(&tx, Vec::new())
+}
+
+/// A transfer of `value` wei to `to` from `signer`, tipping `tip` gwei per gas.
+async fn transfer(
+    driver: &ChainDriver<Ipc>,
+    signer: &PrivateKeySigner,
+    tip: u128,
+    to: Address,
+    value: u128,
+) -> Recovered<BaseTxEnvelope> {
+    let tx = driver.create_transaction().with_signer(signer).with_to(to).with_value(value);
+    tx.with_max_priority_fee_per_gas(tip * GWEI).build().await
+}
+
+/// Inserts `txs` as one batch, each with its predicates, and returns their hashes once the
+/// mempool holds them all.
+async fn submit(
+    driver: &ChainDriver<Ipc>,
+    txs: Vec<(&Recovered<BaseTxEnvelope>, Vec<ValidityPredicate>)>,
+) -> eyre::Result<Vec<TxHash>> {
+    let (hashes, txs): (Vec<_>, Vec<_>) =
+        txs.into_iter().map(|(tx, validity)| wire(tx, validity)).unzip();
+    let answers = insert(driver, txs).await?;
+    assert!(answers.iter().all(Value::is_null), "the mempool holds each: {answers:?}");
+    Ok(hashes)
+}
+
+/// The transactions of `block` among `hashes`, in block order.
+fn included(block: &Block<Transaction>, hashes: &[TxHash]) -> Vec<TxHash> {
+    block.transactions.hashes().filter(|hash| hashes.contains(hash)).collect()
 }
 
 /// Inserts `txs` as one batch, and returns each answer: `null`, or the error.
@@ -243,5 +292,194 @@ async fn in_shadow_both_pools_get_each_insert() -> eyre::Result<()> {
     }
     assert!(held, "the mempool gets the insert too");
     assert!(mempool.get(&foreign_hash).is_none(), "and refuses what the node's pool refused");
+    Ok(())
+}
+
+#[tokio::test]
+async fn once_on_blocks_take_the_best_tip_first() -> eyre::Result<()> {
+    let (instance, _, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let accounts = driver.fund_accounts(3, ONE_ETH).await?;
+    let mut txs = Vec::new();
+    for (signer, tip) in accounts.iter().zip([1, 3, 2]) {
+        txs.push(transfer(&driver, signer, tip, Address::random(), 1).await);
+    }
+    let hashes = submit(&driver, txs.iter().map(|tx| (tx, Vec::new())).collect()).await?;
+
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), [hashes[1], hashes[2], hashes[0]]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn once_on_a_lane_joins_in_nonce_order_once_its_gap_fills() -> eyre::Result<()> {
+    let (instance, _, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let signer = &driver.fund_accounts(1, ONE_ETH).await?[0];
+    let nonce = driver.provider().get_transaction_count(signer.address()).await?;
+    let next = driver.create_transaction().with_signer(signer).with_nonce(nonce + 1).build().await;
+    let first = driver.create_transaction().with_signer(signer).with_nonce(nonce).build().await;
+
+    let later = submit(&driver, vec![(&next, Vec::new())]).await?;
+    let block = driver.build_new_block().await?;
+    assert!(included(&block, &later).is_empty(), "a transaction after a gap waits");
+
+    let first = submit(&driver, vec![(&first, Vec::new())]).await?;
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &[later[0], first[0]]), [first[0], later[0]]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn once_on_what_a_full_block_leaves_out_joins_the_next() -> eyre::Result<()> {
+    // A transfer uses 21k gas, and the block reserves each transaction's whole limit.
+    const TRANSFER_GAS: u64 = 21_000;
+    const RESERVED: u64 = 150_000;
+    let (instance, _, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let accounts = driver.fund_accounts(3, ONE_ETH).await?;
+    // Room for the L1 info deposit, two transfers and the reserve of a third, not three.
+    let system = driver.build_new_block().await?.header.gas_used;
+    let driver = driver.with_gas_limit(system + TRANSFER_GAS + RESERVED + TRANSFER_GAS / 2);
+    let mut txs = Vec::new();
+    for (signer, tip) in accounts.iter().zip([3, 2, 1]) {
+        let tx = driver.create_transaction().with_signer(signer).with_gas_limit(RESERVED);
+        let tx = tx.with_to(Address::random()).with_max_priority_fee_per_gas(tip * GWEI);
+        txs.push(tx.build().await);
+    }
+    let hashes = submit(&driver, txs.iter().map(|tx| (tx, Vec::new())).collect()).await?;
+
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), [hashes[0], hashes[1]]);
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), [hashes[2]]);
+    Ok(())
+}
+
+/// A transaction waiting on a balance joins the block right after the transfer that meets its
+/// condition, ahead of a better-paying transaction it outbids.
+#[tokio::test]
+async fn once_on_a_backrun_lands_right_after_the_write_it_waits_for() -> eyre::Result<()> {
+    let (instance, mempool, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let accounts = driver.fund_accounts(4, ONE_ETH).await?;
+    let target = Address::random();
+    let waits = ValidityPredicate::Balance {
+        address: target,
+        op: ValidityOperator::GreaterThanOrEqual,
+        value: U256::from(1),
+    };
+    let backrun = transfer(&driver, &accounts[0], 10, Address::random(), 1).await;
+    let before = transfer(&driver, &accounts[1], 5, Address::random(), 1).await;
+    let write = transfer(&driver, &accounts[2], 3, target, 1).await;
+    let after = transfer(&driver, &accounts[3], 1, Address::random(), 1).await;
+    let hashes = submit(
+        &driver,
+        vec![
+            (&backrun, vec![waits]),
+            (&before, Vec::new()),
+            (&write, Vec::new()),
+            (&after, Vec::new()),
+        ],
+    )
+    .await?;
+
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), [hashes[1], hashes[2], hashes[0], hashes[3]]);
+    assert!(mempool.audit().expect("the pool runs").is_ok());
+    Ok(())
+}
+
+/// Two transfers write one balance in one block: each write wakes from the value the one
+/// before it left, so the transaction waiting for both joins after the second.
+#[tokio::test]
+async fn once_on_a_transaction_waiting_on_two_writes_joins_after_the_second() -> eyre::Result<()> {
+    let (instance, _, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let accounts = driver.fund_accounts(4, ONE_ETH).await?;
+    let target = Address::random();
+    let waits = ValidityPredicate::Balance {
+        address: target,
+        op: ValidityOperator::GreaterThanOrEqual,
+        value: U256::from(2),
+    };
+    let backrun = transfer(&driver, &accounts[0], 10, Address::random(), 1).await;
+    let first = transfer(&driver, &accounts[1], 5, target, 1).await;
+    let second = transfer(&driver, &accounts[2], 3, target, 1).await;
+    let after = transfer(&driver, &accounts[3], 1, Address::random(), 1).await;
+    let hashes = submit(
+        &driver,
+        vec![
+            (&backrun, vec![waits]),
+            (&first, Vec::new()),
+            (&second, Vec::new()),
+            (&after, Vec::new()),
+        ],
+    )
+    .await?;
+
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), [hashes[1], hashes[2], hashes[0], hashes[3]]);
+    Ok(())
+}
+
+/// A Ready transaction whose condition a better-paying transaction of the same block falsifies
+/// is left out, unreported: the pool parks it from the next block, as its condition fails there.
+#[tokio::test]
+async fn once_on_a_ready_transaction_an_earlier_write_falsifies_is_left_out() -> eyre::Result<()> {
+    let (instance, mempool, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let accounts = driver.fund_accounts(2, ONE_ETH).await?;
+    let writer = accounts[1].address();
+    let nonce = driver.provider().get_transaction_count(writer).await?;
+    let waits = ValidityPredicate::Nonce {
+        address: writer,
+        op: ValidityOperator::Equal,
+        value: U256::from(nonce),
+    };
+    let falsified = transfer(&driver, &accounts[0], 1, Address::random(), 1).await;
+    let write = transfer(&driver, &accounts[1], 5, Address::random(), 1).await;
+    let hashes = submit(&driver, vec![(&falsified, vec![waits]), (&write, Vec::new())]).await?;
+
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), [hashes[1]]);
+    let id = BlockNumHash::new(block.header.number, block.header.hash);
+    assert!(reaches(&mempool, id).await);
+    let record = mempool.get(&hashes[0]).expect("the pool keeps it");
+    assert_eq!(record.status, Status::Parked, "its condition fails from this block on");
+    Ok(())
+}
+
+/// A transaction whose nonce a deposit of the same block used fails and is reported, with the
+/// rest of its lane left out. The block explains the failure: the pool drops the transaction and
+/// the next one of its lane joins the next block.
+#[tokio::test]
+async fn once_on_a_failure_the_block_explains_releases_its_lane() -> eyre::Result<()> {
+    let (instance, mempool, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let signer = &driver.fund_accounts(1, ONE_ETH).await?[0];
+    let nonce = driver.provider().get_transaction_count(signer.address()).await?;
+    let used = driver.create_transaction().with_signer(signer).with_nonce(nonce).build().await;
+    let next = driver.create_transaction().with_signer(signer).with_nonce(nonce + 1).build().await;
+    let hashes = submit(&driver, vec![(&used, Vec::new()), (&next, Vec::new())]).await?;
+
+    let deposit = TxDeposit {
+        source_hash: B256::random(),
+        from: signer.address(),
+        to: TxKind::Call(Address::random()),
+        mint: 0,
+        value: U256::ZERO,
+        gas_limit: 100_000,
+        is_system_transaction: false,
+        input: Bytes::new(),
+    };
+    let deposit =
+        sign_base_tx(&PrivateKeySigner::random(), BaseTypedTransaction::Deposit(deposit))?;
+    let block = driver.build_new_block_with_txs(vec![deposit.encoded_2718().into()]).await?;
+    assert!(included(&block, &hashes).is_empty(), "the deposit used the nonce");
+
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), [hashes[1]]);
+    assert!(mempool.get(&hashes[0]).is_none(), "the pool dropped the transaction");
     Ok(())
 }

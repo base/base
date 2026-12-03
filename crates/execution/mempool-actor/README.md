@@ -43,8 +43,9 @@ the change that replaced it.
   pool has left is checked again at once, whatever its results: a refusal counts only at the
   pool's head. Builds meanwhile read the pool as it is, at their parent.
 - **Build.** `Mempool::build(parent, attributes)` blocks until the pool is at `parent`, then
-  returns a `BuildView`: the Ready transactions there, best first, with their standing and
-  their conditions on state, which a write earlier in the block can falsify. The block's
+  returns a `BuildView`: the Ready transactions there, best first, with their standing, their
+  lane, and their conditions on state, which a write earlier in the block can falsify. A lane
+  one of whose transactions is left out of a block cannot follow in that block. The block's
   environment is the builder's `BuildAttributes` (timestamp, per-transaction gas limit) over
   the parent's (number, base fee, rollup fee prices, rules). While the block executes, the
   builder asks `Mempool::waiting_on(key, old, new)` for the Parked transactions whose condition

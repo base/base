@@ -114,7 +114,7 @@ impl<T> Pool<T> {
                 fx.wake.push((old, None));
             }
             if let Some(entry) = wakeable {
-                fx.wake.push((entry.hash, Some(Arc::new(Wakeable::new(entry)))));
+                fx.wake.push((entry.hash, Some(Arc::new(Wakeable::new(entry, state.key)))));
             }
             state.wakeable = record;
         }
