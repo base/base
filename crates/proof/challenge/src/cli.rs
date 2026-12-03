@@ -129,8 +129,10 @@ pub struct ChallengerArgs {
     /// Must exceed the longest time a game can still need a bond action after
     /// it is created: its resolution delay, including any extensions from
     /// challenges or nullifications, plus the `DelayedWETH` withdrawal delay.
-    /// Games created earlier are never resolved or claimed. The default leaves
-    /// a wide margin over both delays and over challenger downtime.
+    /// Games created earlier are not discovered, so their bonds are never
+    /// claimed; one is resolved only as the ancestor of a discovered game. The
+    /// default leaves a wide margin over both delays and over challenger
+    /// downtime.
     #[arg(
         long = "bond-discovery-lookback-duration",
         env = cli_env!("BOND_DISCOVERY_LOOKBACK_DURATION"),

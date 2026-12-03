@@ -670,9 +670,9 @@ impl ChallengerE2e {
     /// The deadlines are moved to now instead of waited out (see
     /// [`BondStorage`] for why time is not warped). Every patch is read back
     /// through the contract before the run relies on it. The parent is set
-    /// to `DEFENDER_WINS` because `resolve` requires a resolved parent and
-    /// the challenger, claiming for its own key only, never resolves a game
-    /// whose bond is someone else's.
+    /// to `DEFENDER_WINS` because `resolve` requires a resolved parent: the
+    /// fixture supplies one so the bond scenario doesn't depend on whether
+    /// or when the parent becomes resolvable.
     async fn run_bonds(
         config: &Config,
         fork_url: &Url,
@@ -711,14 +711,18 @@ impl ChallengerE2e {
                 provider,
                 parent,
                 BondStorage::STATUS_SLOT,
-                BondStorage::with_status(word, GameStatus::DefenderWins),
+                BondStorage::with_resolved_at(
+                    BondStorage::with_status(word, GameStatus::DefenderWins),
+                    due,
+                ),
             )
             .await?;
             ensure!(
-                verifier.status(parent).await? == GameStatus::DefenderWins,
-                "patched the status of game {game}'s parent {parent}, but it does not read as \
-                 DEFENDER_WINS; the AggregateVerifier storage layout has drifted from the bonds \
-                 module"
+                verifier.status(parent).await? == GameStatus::DefenderWins
+                    && verifier.resolved_at(parent).await? == due,
+                "patched the status and resolvedAt of game {game}'s parent {parent}, but it does \
+                 not read as DEFENDER_WINS resolved at {due}; the AggregateVerifier storage layout \
+                 has drifted from the bonds module"
             );
         }
         info!(phase = %Phase::Bonds, game = %game, parent = %parent, "the won game is due");
@@ -1766,10 +1770,9 @@ impl ChallengerE2e {
     /// Written via a rename so the sidecar can never source a partial file.
     ///
     /// The challenger claims bonds for its own key only, as production claims
-    /// for its own. The scan interval is short so the bonds phase takes
-    /// seconds. The scan then reads every game created within `bond_lookback`
-    /// on each challenger step, in every scenario, and acts only once a game it
-    /// can claim is over.
+    /// for its own. Bond discovery runs every `BOND_DISCOVERY_INTERVAL` so the
+    /// bonds phase takes seconds, and covers games created within
+    /// `bond_lookback`.
     fn release_challenger(
         path: &Path,
         fork_url: &Url,

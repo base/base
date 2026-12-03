@@ -253,8 +253,12 @@ claim:
    nullified, because `resolve` refutes the proof of a nullified verifier,
    here the challenger's winning challenge. The game's `expectedResolution`
    (5 days after the challenge) is set to now, and its parent, if still in
-   progress, to `DEFENDER_WINS`. `resolve` requires a resolved parent, and the challenger
-   never resolves a game whose bond is someone else's.
+   progress, is made to read as resolved: `status` `DEFENDER_WINS` and a nonzero
+   `resolvedAt`. `resolve` requires a resolved parent. The fixture supplies a
+   resolved parent so the bond scenario doesn't depend on whether or when the
+   parent becomes resolvable; the challenger's own ancestor resolution (an
+   ancestor that is over, or one whose parent counts as `CHALLENGER_WINS`) is
+   covered by its unit tests.
 2. The challenger must `resolve` the game (`CHALLENGER_WINS`, bond recipient =
    the challenger) and send the first `claimCredit`, which unlocks the bond.
 3. The driver moves the `DelayedWETH` withdrawal's start back by the delay
