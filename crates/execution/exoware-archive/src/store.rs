@@ -1,6 +1,13 @@
 //! Store access: a small trait over the Exoware SDK so tests can inject write faults.
 
-use std::{fmt, time::Duration};
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -53,6 +60,9 @@ pub trait StoreSession: Send + Sync {
         limit: usize,
         max_bytes: usize,
     ) -> Result<(Vec<(Bytes, Bytes)>, bool), ArchiveError>;
+
+    /// Store calls this session has made.
+    fn calls(&self) -> u64;
 }
 
 /// The store operations the archive needs. Keys are logical: the implementation applies the
@@ -141,7 +151,11 @@ impl ArchiveStore for ExowareStore {
     type Session = ExowareSession;
 
     fn session(&self) -> Self::Session {
-        ExowareSession { session: self.client.create_session(), timeout: self.timeout }
+        ExowareSession {
+            session: self.client.create_session(),
+            timeout: self.timeout,
+            calls: Arc::default(),
+        }
     }
 
     async fn put(&self, rows: &[(Bytes, Bytes)]) -> Result<u64, ArchiveError> {
@@ -169,11 +183,21 @@ pub struct ExowareSession {
     pub session: ReadSession,
     /// Per-request timeout.
     pub timeout: Duration,
+    /// Store calls made so far.
+    pub calls: Arc<AtomicU64>,
+}
+
+impl ExowareSession {
+    /// Counts one store call.
+    pub fn count(&self) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[async_trait]
 impl StoreSession for ExowareSession {
     async fn get(&self, key: &Bytes) -> Result<Option<Bytes>, ArchiveError> {
+        self.count();
         ExowareStore::bounded(self.timeout, "get", self.session.get(key)).await
     }
 
@@ -181,6 +205,7 @@ impl StoreSession for ExowareSession {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
+        self.count();
         let refs: Vec<&Bytes> = keys.iter().collect();
         let found = ExowareStore::bounded(self.timeout, "get_many", async {
             self.session.get_many(&refs, GET_MANY_BATCH).await?.collect().await
@@ -196,6 +221,7 @@ impl StoreSession for ExowareSession {
         limit: usize,
         mode: RangeMode,
     ) -> Result<Vec<(Bytes, Bytes)>, ArchiveError> {
+        self.count();
         ExowareStore::bounded(self.timeout, "range", async {
             self.session
                 .range_stream_with_mode(start, end, limit, GET_MANY_BATCH as usize, mode)
@@ -214,6 +240,7 @@ impl StoreSession for ExowareSession {
         limit: usize,
         max_bytes: usize,
     ) -> Result<(Vec<(Bytes, Bytes)>, bool), ArchiveError> {
+        self.count();
         ExowareStore::bounded(self.timeout, "range", async {
             let mut stream = self
                 .session
@@ -233,6 +260,10 @@ impl StoreSession for ExowareSession {
             Ok::<_, exoware_sdk::ClientError>((rows, false))
         })
         .await
+    }
+
+    fn calls(&self) -> u64 {
+        self.calls.load(Ordering::Relaxed)
     }
 }
 

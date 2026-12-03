@@ -40,7 +40,7 @@ use revm::{
 };
 use revm_inspectors::transfer::TransferInspector;
 
-use crate::{BaseEthApi, BaseEthApiError, eth::RpcNodeCore};
+use crate::{BaseEthApi, BaseEthApiError, ExecutionKind, eth::RpcNodeCore};
 
 impl<N, Rpc> EthCall for BaseEthApi<N, Rpc>
 where
@@ -82,7 +82,7 @@ where
         let parent = base_block.sealed_header().clone();
         let max_simulate_blocks = self.max_simulate_blocks();
 
-        self.spawn_with_state_at_block(block, move |this, db| {
+        self.execution_task(block, ExecutionKind::Call, move |this, db| {
             let _permit = permit;
             let state_provider = db.database.0.0;
             let mut db = State::builder()
@@ -330,7 +330,7 @@ where
         let cancel = guard.clone();
         let (evm_env, at, forecast) = BasePendingForecast::evm_env_at(self, at).await?;
         let result = self
-            .spawn_with_state_at_block(at, move |this, mut db| {
+            .execution_task(at, ExecutionKind::Call, move |this, mut db| {
                 let _permit = permit;
                 if cancel.is_cancelled() {
                     return Err(EthApiError::InternalEthError.into());
@@ -353,7 +353,9 @@ where
     }
 
     /// reth's default, unless a [`PrunedHistory`](crate::PrunedHistory) hook is installed:
-    /// then see [`BaseEthApi::execution_task`].
+    /// then see [`BaseEthApi::execution_task`]. Every execution through here is an
+    /// [`ExecutionKind::Trace`]; `eth_call` and `eth_simulateV1` call `execution_task` as
+    /// [`ExecutionKind::Call`] directly.
     fn spawn_with_state_at_block<F, R>(
         &self,
         at: impl Into<BlockId>,
@@ -363,7 +365,7 @@ where
         F: FnOnce(Self, StateCacheDb) -> Result<R, Self::Error> + Send + 'static,
         R: Send + 'static,
     {
-        self.execution_task(at.into(), f)
+        self.execution_task(at.into(), ExecutionKind::Trace, f)
     }
 
     #[inline]

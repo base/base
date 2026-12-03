@@ -1,18 +1,25 @@
-//! Store calls and wall time of one large execution over archived state, with the changeset
-//! prefetch off (`prefetch_bytes` 0, the point path) and on (the default budget).
+//! Store calls and wall time of executions over archived state.
 //!
-//! A contract's read call loads 200 slots and 40 accounts at block [`BASE`]. Of those keys, 120
-//! change in the prefetched blocks `BASE + 1..=BASE + 8` (hot), 80 change later in five blocks
-//! (warm: ten changeset rows, shared by several keys each) and 40 never change again (cold: the
-//! node's state at the archive head). The execution is replayed through the archive's state
-//! provider key by key, which is the set of reads the EVM makes (it reads each key once), with
-//! the store behind a transport that counts store calls by kind and can add a fixed round trip
-//! per call. The counts are asserted exactly; wall times are printed, never asserted. The
-//! answers are asserted identical with the prefetch off and on, and equal to the node's own
-//! answers captured before it pruned the block.
+//! Part one replays one large call key by key through the archive's state provider, which is
+//! the set of reads the EVM makes (it reads each key once), with the store behind a transport
+//! that counts store calls by kind and can add a fixed round trip per call. A contract's read
+//! call loads 200 slots and 40 accounts at block [`BASE`]. Of those keys, 120 change in the
+//! prefetched blocks `BASE + 1..=BASE + 8` (hot), 80 change later in five blocks (warm: ten
+//! changeset rows, shared by several keys each) and 40 never change again (cold: the node's
+//! state at the archive head). Each run is the point path (`prefetch_bytes` 0), or the cached
+//! path on a fresh reader (cold) and then again on the same reader (warm), at 0 and 20 ms per
+//! store call. The counts are asserted exactly; wall times are printed, never asserted. The
+//! answers are asserted identical on every path, and equal to the node's own answers captured
+//! before it pruned the block.
 //!
-//! This is its own test binary because node reads are counted with the process-wide
-//! `node_state_reads` and `node_head_checks` counters.
+//! Part two sends real RPC requests to the pruned node: the large `eth_call`, then
+//! `debug_traceBlockByNumber` (`callTracer`) and `trace_block` of a heavy block ([`HEAVY`]),
+//! each cold and then warm. The node's store client goes through a TCP proxy that delays every
+//! request by `BENCH_STORE_RTT_MS` (default 0), and store calls are read from the reader's
+//! per-request histogram. Answers equal the node's own before it pruned.
+//!
+//! This is its own test binary because node reads and store calls are counted with
+//! process-wide metrics.
 
 use std::{
     collections::BTreeMap,
@@ -28,13 +35,13 @@ use base_common_consensus::BaseTxEnvelope;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_execution_base_tx_rpc_node::TxBaseRpcExtension;
 use base_execution_chainspec::BaseChainSpec;
-use base_execution_rpc::{PrunedHistory, PrunedState};
+use base_execution_rpc::{ExecutionKind, PrunedHistory, PrunedState};
 use base_exoware_archive::{
     ArchiveStore, BlockVerifier, DEFAULT_PREFETCH_BYTES, ExowareArchive, ExowareStore, ReaderLimits,
 };
 use base_exoware_archive_rpc::{
     ArchiveConverter, ArchiveExecutor, ArchiveHandle, ExowareArchiveArgs, ExowareArchiveExtension,
-    ExowareHistory, ProviderSource, RETENTION_TTL, RetentionCache,
+    ExowareHistory, ProviderSource, RECENT_BLOCKS, RETENTION_TTL, RetentionCache,
 };
 use base_node_runner::test_utils::{
     L1_BLOCK_INFO_DEPOSIT_TX, LocalNodeRetention, RethRpcModule, RpcModuleSelection, TestHarness,
@@ -49,11 +56,14 @@ use reth_chainspec::EthChainSpec;
 use reth_node_core::args::{PruningArgs, StaticFilesArgs};
 use reth_prune_types::PruneSegment;
 use reth_storage_api::{
-    BlockHashReader, PruneCheckpointReader, StateProvider, StateProviderBox, StateProviderFactory,
-    errors::ProviderError,
+    BlockHashReader, PruneCheckpointReader, StateProvider, StateProviderBox, errors::ProviderError,
 };
 use serde_json::{Value, json};
-use tokio::sync::OnceCell;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::OnceCell,
+};
 
 /// Blocks per archive segment.
 const BLOCKS_PER_SEGMENT: u64 = 8;
@@ -82,12 +92,21 @@ const WARM_SLOTS: u64 = 170;
 const WARM_ACCOUNTS: u64 = 30;
 /// Blocks the warm keys change in.
 const WARM_BLOCKS: std::ops::RangeInclusive<u64> = 11..=15;
+/// The heavy block: reader calls, zero-value calls and transfers (see [`build_chain`]).
+const HEAVY: u64 = 16;
+/// Reader contracts the heavy block calls.
+const READERS: u64 = 4;
+/// Zero-value calls of the heavy block, to never-funded accounts `0x3000 + j`, which they leave
+/// unchanged.
+const HEAVY_CALLS: u64 = 40;
+/// Transfers of the heavy block, to new accounts `0x4000 + j`.
+const HEAVY_TRANSFERS: u64 = 16;
 /// Caller of the read call, never used otherwise (a cold account).
 const CALLER: Address = Address::with_last_byte(0xbe);
 /// Fixed round trip added per store call in the latency runs.
 const RTT: Duration = Duration::from_millis(20);
-/// The node's default execution budget (`--archive.exoware.timeout`).
-const DEFAULT_BUDGET: Duration = Duration::from_secs(5);
+/// The node's default `eth_call` budget (`--archive.exoware.call-budget`).
+const DEFAULT_BUDGET: Duration = base_exoware_archive_rpc::DEFAULT_CALL_BUDGET;
 /// Raised budget of the diagnostic runs, so a slow run finishes and is measured.
 const DIAGNOSTIC_BUDGET: Duration = Duration::from_secs(120);
 
@@ -102,11 +121,21 @@ const TOUCHER: [u8; 86] = [
     0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
 ];
 
-/// Init code returning [`TOUCHER`].
-fn init_code() -> Bytes {
+/// Init code returning `runtime` (86 bytes).
+fn init_code(runtime: [u8; 86]) -> Bytes {
     let mut code = vec![0x60, 0x56, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, 0x56, 0x60, 0x00, 0xf3];
-    code.extend_from_slice(&TOUCHER);
+    code.extend_from_slice(&runtime);
     code.into()
+}
+
+/// Reader contract `k`: [`TOUCHER`] reading its own slots `0..40` and the balances of the ten
+/// never-funded accounts at `0x2000 + 0x100 k`.
+const fn reader_code(k: u64) -> [u8; 86] {
+    let mut code = TOUCHER;
+    code[48] = 40;
+    code[59] = 0x20 + k as u8;
+    code[72] = 10;
+    code
 }
 
 /// Account `j` the call reads.
@@ -217,6 +246,26 @@ impl ChainBuilder<'_> {
             .collect()
     }
 
+    /// Alice's zero-value calls with no data to each of `targets`.
+    fn calls(&mut self, targets: &[Address]) -> Vec<Bytes> {
+        self.payments(targets, 0)
+    }
+
+    /// Alice's payments of `value` wei to each of `targets`.
+    fn payments(&mut self, targets: &[Address], value: u64) -> Vec<Bytes> {
+        targets
+            .iter()
+            .map(|to| {
+                let request = BaseTransactionRequest::default()
+                    .to(*to)
+                    .value(U256::from(value))
+                    .nonce(self.nonce);
+                self.nonce += 1;
+                Account::Alice.sign_txn_request(request).expect("payment tx").0
+            })
+            .collect()
+    }
+
     /// Builds block `number` holding `txs` after its deposits.
     async fn block(&self, number: u64, txs: Vec<Bytes>) {
         let mut all = vec![l1_info_deposit(number), base_time_deposit(number)];
@@ -226,14 +275,27 @@ impl ChainBuilder<'_> {
     }
 }
 
-/// Builds the bench chain: the contract in block 1, every slot and account set in block
-/// [`BASE`], hot keys changed in `BASE + 1..=BASE + 8` (slots `0..10` and every hot account
-/// twice), warm keys in [`WARM_BLOCKS`]. Returns the contract.
+/// Builds the bench chain: the contract and [`READERS`] reader contracts in block 1, every slot
+/// and account set in block [`BASE`], hot keys changed in `BASE + 1..=BASE + 8` (slots `0..10`
+/// and every hot account twice), warm keys in [`WARM_BLOCKS`], then the heavy block [`HEAVY`]:
+/// a call to each reader (40 of its slots and 10 never-funded balances each), zero-value calls
+/// to never-funded accounts (unchanged recipients), transfers to new accounts and a write
+/// of the contract's slots `200..216`, none of which the call at [`BASE`] or at the last warm
+/// block reads. Returns the contract.
 async fn build_chain(harness: &TestHarness) -> Address {
     let (deploy, toucher, _) =
-        Account::Deployer.create_deployment_tx(init_code(), 0).expect("deployment tx");
+        Account::Deployer.create_deployment_tx(init_code(TOUCHER), 0).expect("deployment tx");
+    let mut deploys = vec![deploy];
+    let mut readers = Vec::new();
+    for k in 0..READERS {
+        let (deploy, reader, _) = Account::Deployer
+            .create_deployment_tx(init_code(reader_code(k)), k + 1)
+            .expect("reader deployment tx");
+        deploys.push(deploy);
+        readers.push(reader);
+    }
     let mut chain = ChainBuilder { harness, toucher, nonce: 0 };
-    chain.block(1, vec![deploy]).await;
+    chain.block(1, deploys).await;
     let all: Vec<(u64, u64)> = (0..SLOTS).map(|slot| (slot, 1_000 + slot)).collect();
     let accounts: Vec<u64> = (0..ACCOUNTS).collect();
     let mut txs = chain.writes(&all);
@@ -267,6 +329,16 @@ async fn build_chain(harness: &TestHarness) -> Address {
         txs.extend(chain.transfers(&warm, number));
         chain.block(number, txs).await;
     }
+    let mut txs = chain.calls(&readers);
+    let untouched: Vec<Address> =
+        (0..HEAVY_CALLS).map(|j| Address::from_word(B256::from(U256::from(0x3000 + j)))).collect();
+    txs.extend(chain.calls(&untouched));
+    let fresh: Vec<Address> = (0..HEAVY_TRANSFERS)
+        .map(|j| Address::from_word(B256::from(U256::from(0x4000 + j))))
+        .collect();
+    txs.extend(chain.payments(&fresh, 1));
+    txs.extend(chain.writes(&(SLOTS..SLOTS + 16).map(|slot| (slot, slot)).collect::<Vec<_>>()));
+    chain.block(HEAVY, txs).await;
     toucher
 }
 
@@ -285,6 +357,26 @@ async fn wait_for_segment(store: &ExowareStore, segment: u64) -> u64 {
     })
     .await
     .unwrap_or_else(|_| panic!("exporter did not publish segment {segment} in time"))
+}
+
+/// The highest published segment once it stayed the same for three exporter idle rounds.
+async fn settled_segment(store: &ExowareStore) -> u64 {
+    let read = async || {
+        ExowareArchive::<ExowareStore>::highest_marker(&store.session())
+            .await
+            .expect("marker read")
+            .expect("a published segment")
+            .segment
+    };
+    let mut last = read().await;
+    loop {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let now = read().await;
+        if now == last {
+            return now;
+        }
+        last = now;
+    }
 }
 
 /// A store transport that counts calls by RPC path and waits a fixed round trip before each.
@@ -392,12 +484,23 @@ fn replay(state: &StateProviderBox, keys: &Keys) -> Result<Values, ProviderError
     Ok(Values { accounts, slots })
 }
 
+/// How one replay runs.
+#[derive(Debug, Clone, Copy)]
+struct Setup {
+    /// Changeset prefetch budget; 0 is the point path.
+    prefetch_bytes: usize,
+    /// Round trip added to every store call.
+    rtt: Duration,
+    /// Execution budget.
+    budget: Duration,
+}
+
 /// The archive's history hook over a counted store, as the node's extension builds it.
 struct Bench<P> {
     /// Counted store transport.
     transport: CountingTransport,
-    /// Archive handle shared by every run.
-    archive: Arc<ArchiveHandle<P>>,
+    /// Store over the counted transport.
+    store: Arc<ExowareStore>,
     /// Node provider.
     provider: P,
     /// Chain spec.
@@ -407,44 +510,64 @@ struct Bench<P> {
 }
 
 impl<P: base_exoware_archive_rpc::ArchiveProvider> Bench<P> {
-    /// Replays `keys` over the archived state at `number` (hash `hash`) with `prefetch_bytes`,
-    /// `rtt` per store call and an execution budget of `budget`.
+    /// A new archive handle over the counted store, whose reader cache starts empty.
+    async fn handle(&self) -> Arc<ArchiveHandle<P>> {
+        let handle = Arc::new(ArchiveHandle {
+            store: Arc::clone(&self.store),
+            node: Arc::new(ProviderSource::new(self.provider.clone())),
+            verifier: BlockVerifier::new(Arc::clone(&self.chain_spec)),
+            chain_id: self.chain_spec.chain().id(),
+            genesis_hash: self.chain_spec.genesis_hash(),
+            limits: ReaderLimits::default(),
+            budget: Duration::from_secs(60),
+            retry_after: RETENTION_TTL,
+            reader: OnceCell::new(),
+            open_failed_at: Default::default(),
+        });
+        handle.reader().await.expect("reader opens");
+        handle
+    }
+
+    /// Replays `keys` over the archived state at `number` (hash `hash`) through `archive` with
+    /// `setup`.
     async fn run(
         &self,
+        archive: &Arc<ArchiveHandle<P>>,
         number: u64,
         hash: B256,
         keys: &Keys,
-        prefetch_bytes: usize,
-        rtt: Duration,
-        budget: Duration,
+        setup: Setup,
     ) -> Run {
         let history = ExowareHistory {
-            archive: Arc::clone(&self.archive),
+            archive: Arc::clone(archive),
             provider: self.provider.clone(),
             converter: ArchiveConverter::new(Arc::clone(&self.chain_spec)),
             retention: RetentionCache::new(RETENTION_TTL),
             executor: Arc::clone(&self.executor),
-            execution_budget: budget,
-            prefetch_bytes,
+            call_budget: setup.budget,
+            trace_budget: setup.budget,
+            prefetch_bytes: setup.prefetch_bytes,
+            recipients: Arc::new(std::sync::Mutex::new(lru::LruCache::new(RECENT_BLOCKS))),
         };
         self.transport.calls.lock().expect("calls").clear();
-        *self.transport.rtt.lock().expect("rtt") = rtt;
+        *self.transport.rtt.lock().expect("rtt") = setup.rtt;
         let (state_reads, head_checks) = (
             counter("reth_base_exoware_archive_node_state_reads"),
             counter("reth_base_exoware_archive_node_head_checks"),
         );
         let started = Instant::now();
-        let (values, concluded) = match history.state_at(number, hash, started).await {
-            Ok(PrunedState { state, conclude, .. }) => {
-                let keys = keys.clone();
-                let values = tokio::task::spawn_blocking(move || replay(&state, &keys))
-                    .await
-                    .expect("replay task")
-                    .map_err(|err| err.to_string());
-                (values, conclude.await.map_err(|err| err.to_string()))
-            }
-            Err(err) => (Err(err.to_string()), Err(err.to_string())),
-        };
+        let (values, concluded) =
+            match history.state_at(number, hash, ExecutionKind::Call, started).await {
+                Ok(PrunedState { state, conclude, .. }) => {
+                    let keys = keys.clone();
+                    let values = tokio::task::spawn_blocking(move || replay(&state, &keys))
+                        .await
+                        .expect("replay task")
+                        .map_err(|err| err.to_string());
+                    (values, conclude.await.map_err(|err| err.to_string()))
+                }
+                Err(err) => (Err(err.to_string()), Err(err.to_string())),
+            };
         let wall = started.elapsed();
         *self.transport.rtt.lock().expect("rtt") = Duration::ZERO;
         let calls = self.transport.calls.lock().expect("calls").clone();
@@ -521,18 +644,119 @@ async fn traced_keys(client: &RpcClient, toucher: Address, number: u64) -> Keys 
     keys
 }
 
-/// Builds the bench chain, prunes block [`BASE`] on the node, replays the read call's keys with
-/// the prefetch off and on, and prints the table. Exact store and node calls are asserted for
-/// the large call and for a small call at a block whose prefetched blocks change none of its
-/// keys; values are asserted equal across runs and to the node's own answers before pruning.
+/// The process-wide value of sample `name` (such as a histogram's `_sum`), 0 when absent.
+fn sample(name: &str) -> f64 {
+    let rendered = reth_node_metrics::recorder::install_prometheus_recorder().handle().render();
+    rendered
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+        .map_or(0.0, |value| value.trim().parse().expect("sample value"))
+}
+
+/// Archive requests concluded and their store calls so far, from the reader's histogram.
+fn store_reads() -> (u64, u64) {
+    let name = "reth_base_exoware_archive_request_store_reads";
+    (sample(&format!("{name}_count")) as u64, sample(&format!("{name}_sum")) as u64)
+}
+
+/// A TCP proxy in front of the store that delays every byte sent to it by a settable time,
+/// so each store request waits that long more, while requests in flight stay concurrent.
+#[derive(Debug, Clone)]
+struct DelayProxy {
+    /// Store URL through the proxy.
+    url: String,
+    /// Delay added to each request.
+    delay: Arc<Mutex<Duration>>,
+}
+
+impl DelayProxy {
+    /// Starts a proxy to the store at `upstream` (an `http://host:port` URL).
+    async fn start(upstream: &str) -> Self {
+        let target = upstream.trim_start_matches("http://").trim_end_matches('/').to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("proxy binds");
+        let url = format!("http://{}", listener.local_addr().expect("proxy address"));
+        let delay = Arc::new(Mutex::new(Duration::ZERO));
+        let shared = Arc::clone(&delay);
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let (target, delay) = (target.clone(), Arc::clone(&shared));
+                tokio::spawn(async move {
+                    let Ok(server) = TcpStream::connect(&target).await else { return };
+                    let _ = (client.set_nodelay(true), server.set_nodelay(true));
+                    let (mut client_read, mut client_write) = client.into_split();
+                    let (mut server_read, mut server_write) = server.into_split();
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+                    let upstream = tokio::spawn(async move {
+                        while let Some((due, bytes)) = rx.recv().await {
+                            tokio::time::sleep_until(due.into()).await;
+                            if server_write.write_all(&bytes).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                    let reader = tokio::spawn(async move {
+                        let mut buf = vec![0u8; 64 * 1024];
+                        while let Ok(n) = client_read.read(&mut buf).await {
+                            let due = Instant::now() + *delay.lock().expect("delay");
+                            if n == 0 || tx.send((due, buf[..n].to_vec())).is_err() {
+                                return;
+                            }
+                        }
+                    });
+                    let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+                    reader.abort();
+                    upstream.abort();
+                });
+            }
+        });
+        Self { url, delay }
+    }
+}
+
+/// One RPC request's outcome over the pruned node.
+#[derive(Debug)]
+struct Measured {
+    /// The response.
+    response: Value,
+    /// Archive requests it concluded.
+    requests: u64,
+    /// Store calls of those requests.
+    store_calls: u64,
+    /// Wall time.
+    wall: Duration,
+}
+
+/// Sends `method` with `params` and measures it.
+async fn measure(client: &RpcClient, method: &'static str, params: Value) -> Measured {
+    let (requests, calls) = store_reads();
+    let started = Instant::now();
+    let response = call(client, method, params).await;
+    let wall = started.elapsed();
+    let (requests_after, calls_after) = store_reads();
+    Measured {
+        response,
+        requests: requests_after - requests,
+        store_calls: calls_after - calls,
+        wall,
+    }
+}
+
+/// Builds the bench chain, prunes it on the node, then runs part one (key replay, exact store
+/// calls per path, cold and warm, at 0 and 20 ms) and part two (RPC requests through the
+/// pruned node, cold and warm) and prints both tables. Values are asserted equal across runs
+/// and to the node's own answers before pruning.
 #[tokio::test(flavor = "multi_thread")]
 async fn large_execution_store_calls() {
     tokio::time::timeout(BENCH_TIMEOUT, async {
+        let rpc_rtt = Duration::from_millis(
+            std::env::var("BENCH_STORE_RTT_MS").ok().and_then(|ms| ms.parse().ok()).unwrap_or(0),
+        );
         let (simulator, url) = exoware_simulator::open_temp().await.expect("simulator starts");
+        let proxy = DelayProxy::start(&url).await;
         let direct = ExowareStore::connect(&url, NAMESPACE, Duration::from_secs(5)).expect("store");
         let chain_spec = Arc::new(BaseChainSpec::from_genesis(build_test_genesis()));
         let args = ExowareArchiveArgs {
-            archive_exoware_url: Some(url.clone()),
+            archive_exoware_url: Some(proxy.url.clone()),
             archive_exoware_namespace: NAMESPACE.to_string(),
             archive_exoware_export: true,
             archive_exoware_provision: true,
@@ -544,7 +768,11 @@ async fn large_execution_store_calls() {
         let harness = TestHarness::builder()
             .with_chain_spec(Arc::clone(&chain_spec))
             .with_retention(short_retention())
-            .with_rpc_modules(RpcModuleSelection::from([RethRpcModule::Eth, RethRpcModule::Debug]))
+            .with_rpc_modules(RpcModuleSelection::from([
+                RethRpcModule::Eth,
+                RethRpcModule::Debug,
+                RethRpcModule::Trace,
+            ]))
             .with_ext::<TxBaseRpcExtension>(())
             .with_ext::<ExowareArchiveExtension>(args)
             .build()
@@ -554,6 +782,7 @@ async fn large_execution_store_calls() {
         let toucher = build_chain(&harness).await;
         let read = json!({ "from": CALLER, "to": toucher });
         let base_tag = format!("0x{BASE:x}");
+        let heavy_tag = format!("0x{HEAVY:x}");
         let keys = traced_keys(&client, toucher, BASE).await;
         let expected = reference(&client, &keys, BASE).await;
         let output = call(&client, "eth_call", json!([read, base_tag])).await;
@@ -563,13 +792,23 @@ async fn large_execution_store_calls() {
             json!([read, base_tag, { "tracer": "prestateTracer" }]),
         )
         .await;
+        let call_tracer = json!({ "tracer": "callTracer" });
+        let heavy_trace =
+            call(&client, "debug_traceBlockByNumber", json!([heavy_tag, call_tracer])).await;
+        let heavy_parity = call(&client, "trace_block", json!([heavy_tag])).await;
+        let heavy_txs = heavy_trace.as_array().map_or(0, Vec::len);
+        assert_eq!(
+            heavy_txs as u64,
+            2 + READERS + HEAVY_CALLS + HEAVY_TRANSFERS + 1,
+            "the heavy block traces every transaction: {heavy_trace}"
+        );
         let small = Keys {
             accounts: vec![account(WARM_ACCOUNTS)],
             slots: (WARM_SLOTS..WARM_SLOTS + 3)
                 .map(|slot| (toucher, B256::from(U256::from(slot))))
                 .collect(),
         };
-        // The chain's last built block; its prefetched blocks are empty.
+        // The last warm block; its prefetched block (the heavy block) changes none of its keys.
         let small_block = *WARM_BLOCKS.end();
         let small_expected = reference(&client, &small, small_block).await;
         println!(
@@ -584,18 +823,36 @@ async fn large_execution_store_calls() {
             .get_prune_checkpoint(PruneSegment::StorageHistory)
             .expect("checkpoint read")
             .and_then(|c| c.block_number)
-            .is_none_or(|pruned| pruned < small_block)
+            .is_none_or(|pruned| pruned < HEAVY)
         {
             harness.advance_chain(BLOCKS_PER_SEGMENT).await.expect("advance");
         }
         let head = harness.latest_block().number;
-        let highest = wait_for_segment(&direct, head / BLOCKS_PER_SEGMENT - 2).await;
+        wait_for_segment(&direct, head / BLOCKS_PER_SEGMENT - 2).await;
+        // The exporter may still publish finalized segments; a moving head makes a lookup read
+        // the new segments, which the warm runs must not see.
+        let highest = settled_segment(&direct).await;
         let archive_head = highest * BLOCKS_PER_SEGMENT + BLOCKS_PER_SEGMENT - 1;
-        assert_eq!(
-            call(&client, "eth_call", json!([read, base_tag])).await,
-            output,
-            "the pruned node's eth_call over the archive equals its answer before pruning"
-        );
+
+        // Part two first, so the node's reader cache is cold for the first request.
+        *proxy.delay.lock().expect("delay") = rpc_rtt;
+        let mut rpc = Vec::new();
+        for round in ["cold", "warm"] {
+            let measured = measure(&client, "eth_call", json!([read, base_tag])).await;
+            assert_eq!(measured.response, output, "eth_call {round}: the node's answer");
+            rpc.push(("eth_call (large read)", round, measured));
+            let measured =
+                measure(&client, "debug_traceBlockByNumber", json!([heavy_tag, call_tracer]))
+                    .await;
+            assert_eq!(measured.response, heavy_trace, "callTracer {round}: the node's trace");
+            rpc.push(("debug_traceBlockByNumber callTracer (heavy block)", round, measured));
+        }
+        // The same block again with another tracer: its state reads are all cached.
+        let measured = measure(&client, "trace_block", json!([heavy_tag])).await;
+        assert_eq!(measured.response, heavy_parity, "trace_block: the node's trace");
+        rpc.push(("trace_block (heavy block)", "warm", measured));
+        *proxy.delay.lock().expect("delay") = Duration::ZERO;
+        assert_eq!(settled_segment(&direct).await, highest, "the archive head did not move");
         assert_eq!(
             call(
                 &client,
@@ -617,28 +874,16 @@ async fn large_execution_store_calls() {
             .client_transport(transport.clone())
             .build()
             .expect("store client");
-        let store = Arc::new(
-            ExowareStore::new(client_store, NAMESPACE, Duration::from_secs(60)).expect("store"),
-        );
         let bench = Bench {
             transport,
-            archive: Arc::new(ArchiveHandle {
-                store,
-                node: Arc::new(ProviderSource::new(provider.clone())),
-                verifier: BlockVerifier::new(Arc::clone(&chain_spec)),
-                chain_id: chain_spec.chain().id(),
-                genesis_hash: chain_spec.genesis_hash(),
-                limits: ReaderLimits::default(),
-                budget: Duration::from_secs(60),
-                retry_after: RETENTION_TTL,
-                reader: OnceCell::new(),
-                open_failed_at: Default::default(),
-            }),
+            store: Arc::new(
+                ExowareStore::new(client_store, NAMESPACE, Duration::from_secs(60))
+                    .expect("store"),
+            ),
             provider: provider.clone(),
             chain_spec: Arc::clone(&chain_spec),
             executor: Arc::new(ArchiveExecutor::new().expect("runtime")),
         };
-        bench.archive.reader().await.expect("reader opens");
         let base_hash = provider.block_hash(BASE).expect("read").expect("hash");
         let small_hash = provider.block_hash(small_block).expect("read").expect("hash");
 
@@ -646,17 +891,26 @@ async fn large_execution_store_calls() {
             ("large call (hot, warm, cold)", BASE, base_hash, &keys, &expected),
             ("small call, no hits", small_block, small_hash, &small, &small_expected),
         ];
+        let setup = |prefetch_bytes, rtt, budget| Setup { prefetch_bytes, rtt, budget };
         let mut table = Vec::new();
         for (name, number, hash, keys, expected) in scenarios {
             let mut rows = Vec::new();
-            for (label, bytes) in [("before", 0), ("after", DEFAULT_PREFETCH_BYTES)] {
-                let cold =
-                    bench.run(number, hash, keys, bytes, Duration::ZERO, DIAGNOSTIC_BUDGET).await;
-                let repeat =
-                    bench.run(number, hash, keys, bytes, Duration::ZERO, DIAGNOSTIC_BUDGET).await;
-                let slow = bench.run(number, hash, keys, bytes, RTT, DIAGNOSTIC_BUDGET).await;
-                let default = bench.run(number, hash, keys, bytes, RTT, DEFAULT_BUDGET).await;
-                for run in [&cold, &repeat, &slow] {
+            for (label, bytes) in [("point path", 0), ("cached", DEFAULT_PREFETCH_BYTES)] {
+                let fast = setup(bytes, Duration::ZERO, DIAGNOSTIC_BUDGET);
+                let slow = setup(bytes, RTT, DIAGNOSTIC_BUDGET);
+                let local = bench.handle().await;
+                let cold = bench.run(&local, number, hash, keys, fast).await;
+                let warm = bench.run(&local, number, hash, keys, fast).await;
+                let remote = bench.handle().await;
+                let cold_slow = bench.run(&remote, number, hash, keys, slow).await;
+                let warm_slow = bench.run(&remote, number, hash, keys, slow).await;
+                let default = bench
+                    .run(&bench.handle().await, number, hash, keys, Setup {
+                        budget: DEFAULT_BUDGET,
+                        ..slow
+                    })
+                    .await;
+                for run in [&cold, &warm, &cold_slow, &warm_slow] {
                     assert_eq!(
                         run.values.as_ref(),
                         Ok(expected),
@@ -664,93 +918,56 @@ async fn large_execution_store_calls() {
                     );
                     assert_eq!(run.concluded, Ok(()), "{name} {label}: concluded");
                 }
-                assert_eq!(
-                    repeat.calls, cold.calls,
-                    "{name} {label}: a repeat makes the same calls"
-                );
-                assert_eq!(
-                    slow.calls, cold.calls,
-                    "{name} {label}: the round trip changes no call"
-                );
-                rows.push((label, cold, repeat, slow, default));
+                assert_eq!(cold_slow.calls, cold.calls, "{name} {label}: RTT changes no call");
+                assert_eq!(warm_slow.calls, warm.calls, "{name} {label}: RTT changes no call");
+                rows.push((label, cold, warm, cold_slow, warm_slow, default));
             }
             table.push((name, keys.accounts.len(), keys.slots.len(), rows));
         }
-        let large_before = table[0].3[0].1.calls;
-        let large_after = table[0].3[1].1.calls;
-        let small_before = table[1].3[0].1.calls;
-        let small_after = table[1].3[1].1.calls;
         println!("archive head {archive_head}");
         println!(
-            "| scenario | keys (accounts/slots) | path | get | range | get_many | store calls | \
-             node state reads | node head checks | wall 0 ms (cold) | wall 0 ms (repeat) | \
-             wall 20 ms RTT (120 s budget) | 20 ms RTT at the default 5 s |"
+            "| scenario | keys (accounts/slots) | path | run | get | range | get_many | store calls \
+             | node state reads | node head checks | wall 0 ms | wall 20 ms RTT |"
         );
-        println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+        println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
         for (name, accounts, slots, rows) in &table {
-            for (label, cold, repeat, slow, default) in rows {
-                let c = cold.calls;
+            for (label, cold, warm, cold_slow, warm_slow, _) in rows {
+                for (run, fast, slow) in [("cold", cold, cold_slow), ("warm", warm, warm_slow)] {
+                    let c = fast.calls;
+                    println!(
+                        "| {name} | {accounts}/{slots} | {label} | {run} | {} | {} | {} | {} | {} \
+                         | {} | {:?} | {:?} |",
+                        c.get,
+                        c.range,
+                        c.get_many,
+                        c.store(),
+                        c.node_state,
+                        c.node_head,
+                        fast.wall,
+                        slow.wall
+                    );
+                }
+            }
+        }
+        for (name, _, _, rows) in &table {
+            for (label, .., default) in rows {
                 let outcome = match (&default.values, &default.concluded) {
                     (Ok(_), Ok(())) => format!("completes in {:?}", default.wall),
                     (_, Err(err)) => format!("4444 after {:?}: {err}", default.wall),
                     (Err(err), Ok(())) => format!("error: {err}"),
                 };
-                println!(
-                    "| {name} | {accounts}/{slots} | {label} | {} | {} | {} | {} | {} | {} | \
-                     {:?} | {:?} | {:?} | {outcome} |",
-                    c.get,
-                    c.range,
-                    c.get_many,
-                    c.store(),
-                    c.node_state,
-                    c.node_head,
-                    cold.wall,
-                    repeat.wall,
-                    slow.wall
-                );
+                println!("{name}, {label}, cold at 20 ms RTT and the 5 s call budget: {outcome}");
             }
         }
-
-        // E7: the node's state at the archive head for the cold keys, opened per read as the
-        // reader does, against one provider reused.
-        let cold: Vec<Address> = keys
-            .accounts
-            .iter()
-            .copied()
-            .filter(|a| *a == CALLER || (WARM_ACCOUNTS..ACCOUNTS).any(|j| account(j) == *a))
-            .collect();
-        let cold_slots: Vec<B256> =
-            (WARM_SLOTS..SLOTS).map(|slot| B256::from(U256::from(slot))).collect();
-        let started = Instant::now();
-        for address in &cold {
-            provider
-                .history_by_block_number(archive_head)
-                .expect("state")
-                .basic_account(address)
-                .expect("read");
+        println!("store RTT through the node: {rpc_rtt:?}");
+        println!("| request | run | archive requests | store calls | wall |");
+        println!("| --- | --- | --- | --- | --- |");
+        for (name, round, measured) in &rpc {
+            println!(
+                "| {name} | {round} | {} | {} | {:?} |",
+                measured.requests, measured.store_calls, measured.wall
+            );
         }
-        for slot in &cold_slots {
-            provider
-                .history_by_block_number(archive_head)
-                .expect("state")
-                .storage(toucher, *slot)
-                .expect("read");
-        }
-        let per_read = started.elapsed();
-        let started = Instant::now();
-        let state = provider.history_by_block_number(archive_head).expect("state");
-        for address in &cold {
-            state.basic_account(address).expect("read");
-        }
-        for slot in &cold_slots {
-            state.storage(toucher, *slot).expect("read");
-        }
-        let reused = started.elapsed();
-        println!(
-            "node fallback at H for {} cold keys: {per_read:?} opening a provider per read, \
-             {reused:?} with one provider",
-            cold.len() + cold_slots.len()
-        );
 
         // Keys the call loads beyond the 240 the contract names: the caller and the contract.
         assert_eq!(keys.slots.len(), SLOTS as usize, "the call loads every slot");
@@ -759,41 +976,52 @@ async fn large_execution_store_calls() {
             ACCOUNTS as usize + 2,
             "the 40 accounts, the caller and the contract"
         );
-        // Before: begin is the marker range and the header get; each key is its posting range
-        // (241 with the marker), and a get of its change row when it changed after the base
-        // (120 hot + 80 warm + the contract, changed at its slot writes), one get for the
-        // header; the 40 cold keys plus the caller read the node at the head, each checking
-        // the node's hash there.
+        let calls = |scenario: usize, path: usize| (table[scenario].3[path].1.calls, table[scenario].3[path].2.calls);
+        // Point path: begin is the marker range and the header get; each key is its posting
+        // range (241 with the marker), and a get of its change row when it changed after the
+        // base (120 hot + 80 warm + the contract, changed at its slot writes), one get for the
+        // header; the 40 cold keys plus the caller read the node at the head, each checking the
+        // node's hash there. Only the header hash is cached, so a repeat skips its get.
+        let point = Calls { get: 1 + 201, range: 1 + 242, get_many: 0, node_state: 41, node_head: 41 };
         assert_eq!(
-            large_before,
-            Calls { get: 1 + 201, range: 1 + 242, get_many: 0, node_state: 41, node_head: 41 },
-            "large call, prefetch off: exact calls"
+            calls(0, 0),
+            (point, Calls { get: 201, ..point }),
+            "large call, point path: exact calls; a repeat skips the cached header hash"
         );
-        // After: two prefetch ranges; window hits (120 + the contract) are free; the 80 warm
-        // keys read their posting and share the ten rows of five blocks; the 41 cold keys read
-        // their posting and the node, checking the node's hash once. The first key read changed
-        // in the window and is read by the point path alongside the prefetch: one posting range
-        // and one row get, with no node read.
+        // Cached, cold: two prefetch ranges; window hits (120 + the contract) are free; the 80
+        // warm keys read their posting and share the ten rows of five blocks; the 41 cold keys
+        // read their posting and the node, checking the node's hash once. The first key read
+        // changed in the window and is looked up alongside the prefetch: one posting range and
+        // one row get, with no node read. Warm: only the marker; the header hash, window rows,
+        // postings and change rows are cached, and the node answers the 41 cold keys.
         assert_eq!(
-            large_after,
-            Calls {
-                get: 1 + 10 + 1,
-                range: 1 + 2 + 80 + 41 + 1,
-                get_many: 0,
-                node_state: 41,
-                node_head: 1
-            },
-            "large call, prefetch on: exact calls"
+            calls(0, 1),
+            (
+                Calls {
+                    get: 1 + 10 + 1,
+                    range: 1 + 2 + 80 + 41 + 1,
+                    get_many: 0,
+                    node_state: 41,
+                    node_head: 1
+                },
+                Calls { get: 0, range: 1, get_many: 0, node_state: 41, node_head: 1 }
+            ),
+            "large call, cached: exact calls, cold then warm"
+        );
+        let small_point = Calls { get: 1, range: 1 + 4, get_many: 0, node_state: 4, node_head: 4 };
+        assert_eq!(
+            calls(1, 0),
+            (small_point, Calls { get: 0, ..small_point }),
+            "small call, point path"
         );
         assert_eq!(
-            small_before,
-            Calls { get: 1, range: 1 + 4, get_many: 0, node_state: 4, node_head: 4 },
-            "small call, prefetch off: exact calls"
-        );
-        assert_eq!(
-            small_after,
-            Calls { get: 1, range: 1 + 2 + 4, get_many: 0, node_state: 4, node_head: 2 },
-            "small call, prefetch on: two prefetch ranges, sent with the first read, and no hit"
+            calls(1, 1),
+            (
+                Calls { get: 1, range: 1 + 2 + 4, get_many: 0, node_state: 4, node_head: 2 },
+                Calls { get: 0, range: 1, get_many: 0, node_state: 4, node_head: 2 }
+            ),
+            "small call, cached: two prefetch ranges, sent with the first read, and no hit; \
+             then only the marker"
         );
         simulator.abort();
     })

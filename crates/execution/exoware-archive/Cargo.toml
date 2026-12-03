@@ -29,6 +29,7 @@ alloy-primitives = { workspace = true, features = ["std"] }
 # exoware
 exoware-sdk.workspace = true
 roaring.workspace = true
+lru.workspace = true
 
 # async
 async-trait.workspace = true

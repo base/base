@@ -13,7 +13,10 @@ use std::{
 };
 
 use base_exoware_archive::ArchiveError;
-use tokio::runtime::{Builder, Runtime};
+use tokio::{
+    runtime::{Builder, Runtime},
+    task::AbortHandle,
+};
 
 thread_local! {
     /// Set on every thread of an [`ArchiveExecutor`] runtime.
@@ -40,6 +43,20 @@ impl ArchiveExecutor {
             .on_thread_start(|| ON_ARCHIVE_EXEC.set(true))
             .build()?;
         Ok(Self { runtime: Some(runtime) })
+    }
+
+    /// Spawns `task` on the runtime, aborted at `deadline`; `None` when the runtime is shut
+    /// down or the deadline passed.
+    pub fn spawn_until(
+        &self,
+        task: impl Future<Output = ()> + Send + 'static,
+        deadline: Instant,
+    ) -> Option<AbortHandle> {
+        let runtime = self.runtime.as_ref().filter(|_| Instant::now() < deadline)?;
+        let task = runtime.spawn(async move {
+            let _ = tokio::time::timeout_at(deadline.into(), task).await;
+        });
+        Some(task.abort_handle())
     }
 
     /// Runs `read` on the runtime and waits for it, at most until `deadline`. A read past the

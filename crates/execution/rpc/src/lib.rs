@@ -29,7 +29,7 @@ pub use engine::BaseEngineApiClient;
 pub use engine::{BaseEngineApi, BaseEngineApiServer, ENGINE_CAPABILITIES};
 pub use error::{BaseEthApiError, BaseInvalidTransactionError, SequencerClientError};
 pub use eth::{
-    BaseEthApi, BaseEthApiBuilder, BaseReceiptBuilder, BaseTimeCache, CachedBal,
+    BaseEthApi, BaseEthApiBuilder, BaseReceiptBuilder, BaseTimeCache, CachedBal, ExecutionKind,
     LocatedTransaction, PrunedHistory, PrunedHistoryAlreadySet, PrunedHistoryError,
     PrunedHistoryFor, PrunedState, TransactionLocation,
 };

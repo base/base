@@ -51,6 +51,13 @@ after the prefetched blocks, which skips that check for any posting inside them.
 trusts that the changesets and the postings were built from the same data, as the publisher
 builds them.
 
+The reader's cross-request cache (`ReadCache`, `ReaderLimits::cache_bytes`) holds decoded
+changeset rows, what each state lookup learned about a key's postings over the segments it
+scanned, and verified header hashes. Published segments are immutable, so these never go stale;
+a request whose archive head is below what an entry covers uses it only up to its head. A row
+rewritten in the store after the reader cached it is not seen until the entry is evicted, so
+corruption after the first read is caught by `SegmentAuditor`, not by later reads.
+
 Regolith-window deposit nonces are in the same class. A deposit receipt's nonce is not covered
 by the receipt root, so the reader can only check it for consistency: against the sender's
 before-value nonce in the block's account changes plus the earlier transactions from the same

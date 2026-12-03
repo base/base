@@ -67,9 +67,10 @@ pub struct ArchiveStateProvider<P> {
     pub deadline: Instant,
     /// First failure of the execution.
     pub failure: ExecutionFailure,
-    /// Changeset prefetch and row cache budget; 0 reads every key by the point path.
+    /// Changeset prefetch budget; 0 reads every key by the point path, without the reader
+    /// cache.
     pub prefetch_bytes: usize,
-    /// The execution's prefetched changesets and row cache, built on its first state read.
+    /// The execution's prefetched changesets, built on its first state read.
     pub prefetched: Arc<tokio::sync::OnceCell<ExecutionState>>,
 }
 
@@ -138,13 +139,14 @@ impl<P: ArchiveProvider> AccountReader for ArchiveStateProvider<P> {
             if budget == 0 {
                 return reader.account_at_in(&request, address, number).await;
             }
-            // The first read builds the prefetch while it reads its own key by the point path,
-            // which is exact on its own, so the prefetch adds no round trip.
-            let (_, point) = tokio::join!(
+            // The first read builds the prefetch while it looks its own key up without the
+            // window, which is exact on its own, so the prefetch adds no round trip.
+            let alone = ExecutionState::unprefetched(number);
+            let (_, read) = tokio::join!(
                 prefetched.get_or_init(|| reader.prefetch_in(&request, number, budget)),
-                reader.account_at_in(&request, address, number)
+                reader.account_at_cached(&request, &alone, address)
             );
-            point
+            read
         })
         .map(|info| info.map(Self::account))
     }
@@ -166,13 +168,13 @@ impl<P: ArchiveProvider> StateProvider for ArchiveStateProvider<P> {
             if budget == 0 {
                 return reader.storage_at_in(&request, account, storage_key, number).await;
             }
-            // The first read builds the prefetch while it reads its own key by the point path,
-            // which is exact on its own, so the prefetch adds no round trip.
-            let (_, point) = tokio::join!(
+            // As for accounts: the first read looks its key up without the window.
+            let alone = ExecutionState::unprefetched(number);
+            let (_, read) = tokio::join!(
                 prefetched.get_or_init(|| reader.prefetch_in(&request, number, budget)),
-                reader.storage_at_in(&request, account, storage_key, number)
+                reader.storage_at_cached(&request, &alone, account, storage_key)
             );
-            point
+            read
         })
         .map(Some)
     }

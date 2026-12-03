@@ -4,14 +4,22 @@ use std::time::Duration;
 
 use alloy_primitives::B256;
 use base_exoware_archive::{
-    ArchiveConfig, ArchiveError, DEFAULT_EXPORT_BATCH_BLOCKS, DEFAULT_NAMESPACE,
-    DEFAULT_PREFETCH_BYTES, DEFAULT_PRUNE_GRACE_SEGMENTS, DEFAULT_STORE_TIMEOUT, ExowareStore,
-    MAX_BLOCKS_PER_SEGMENT, PublisherOptions,
+    ArchiveConfig, ArchiveError, DEFAULT_CACHE_BYTES, DEFAULT_EXPORT_BATCH_BLOCKS,
+    DEFAULT_NAMESPACE, DEFAULT_PREFETCH_BYTES, DEFAULT_PRUNE_GRACE_SEGMENTS, DEFAULT_STORE_TIMEOUT,
+    ExowareStore, MAX_BLOCKS_PER_SEGMENT, PublisherOptions,
 };
 use reth_prune_types::{PruneMode, PruneModes, PruneSegment};
 
 /// Default blocks per segment.
 pub const DEFAULT_SEGMENT_BLOCKS: u64 = 8_192;
+
+/// Default `--archive.exoware.call-budget`: the whole budget of one `eth_call` over archived
+/// state.
+pub const DEFAULT_CALL_BUDGET: Duration = Duration::from_secs(5);
+
+/// Default `--archive.exoware.trace-budget`: the whole budget of one trace or block replay over
+/// archived state.
+pub const DEFAULT_TRACE_BUDGET: Duration = Duration::from_secs(10);
 
 /// Default `--archive.exoware.min-retention-margin`, in blocks. The archive's head trails the
 /// node's head by the finality lag plus up to one segment, and the reader falls back to the
@@ -86,7 +94,8 @@ pub struct ExowareArchiveArgs {
     )]
     pub archive_exoware_retain_segments: Option<u64>,
 
-    /// Store budget per RPC request and per store call of the exporter.
+    /// Timeout of one store call, and the store budget of one archive read request that is not
+    /// an execution (blocks, receipts, logs, state reads).
     #[arg(
         long = "archive.exoware.timeout",
         id = "archive_exoware_timeout",
@@ -95,6 +104,28 @@ pub struct ExowareArchiveArgs {
         requires = "archive_exoware_url"
     )]
     pub archive_exoware_timeout: Duration,
+
+    /// Whole budget of one `eth_call` or `eth_simulateV1` over archived state, from the start
+    /// of the request through its conclusion.
+    #[arg(
+        long = "archive.exoware.call-budget",
+        id = "archive_exoware_call_budget",
+        default_value = "5s",
+        value_parser = humantime::parse_duration,
+        requires = "archive_exoware_url"
+    )]
+    pub archive_exoware_call_budget: Duration,
+
+    /// Whole budget of one `trace_*`, `debug_trace*` or `eth_callMany` execution over archived
+    /// state, from the start of the request through its conclusion.
+    #[arg(
+        long = "archive.exoware.trace-budget",
+        id = "archive_exoware_trace_budget",
+        default_value = "10s",
+        value_parser = humantime::parse_duration,
+        requires = "archive_exoware_url"
+    )]
+    pub archive_exoware_trace_budget: Duration,
 
     /// Segments kept below the earliest served segment before rows are physically pruned.
     #[arg(
@@ -129,8 +160,8 @@ pub struct ExowareArchiveArgs {
     pub archive_exoware_min_retention_margin: u64,
 
     /// Bytes of changesets one execution over archived state prefetches for the blocks right
-    /// after its base block, and separately bytes of changeset rows it caches; 0 turns both
-    /// off.
+    /// after its base block; 0 reads every key of an execution by the point path, without the
+    /// reader cache.
     #[arg(
         long = "archive.exoware.prefetch-bytes",
         id = "archive_exoware_prefetch_bytes",
@@ -138,6 +169,17 @@ pub struct ExowareArchiveArgs {
         requires = "archive_exoware_url"
     )]
     pub archive_exoware_prefetch_bytes: usize,
+
+    /// Bytes of the reader's cache shared by every request: decoded changeset rows, state
+    /// postings and verified header hashes, all of immutable published segments; 0 turns it
+    /// off.
+    #[arg(
+        long = "archive.exoware.cache-bytes",
+        id = "archive_exoware_cache_bytes",
+        default_value_t = DEFAULT_CACHE_BYTES,
+        requires = "archive_exoware_url"
+    )]
+    pub archive_exoware_cache_bytes: usize,
 }
 
 impl Default for ExowareArchiveArgs {
@@ -151,10 +193,13 @@ impl Default for ExowareArchiveArgs {
             archive_exoware_start_block: 0,
             archive_exoware_retain_segments: None,
             archive_exoware_timeout: DEFAULT_STORE_TIMEOUT,
+            archive_exoware_call_budget: DEFAULT_CALL_BUDGET,
+            archive_exoware_trace_budget: DEFAULT_TRACE_BUDGET,
             archive_exoware_prune_grace_segments: DEFAULT_PRUNE_GRACE_SEGMENTS,
             archive_exoware_export_batch_blocks: DEFAULT_EXPORT_BATCH_BLOCKS,
             archive_exoware_min_retention_margin: DEFAULT_MIN_RETENTION_MARGIN,
             archive_exoware_prefetch_bytes: DEFAULT_PREFETCH_BYTES,
+            archive_exoware_cache_bytes: DEFAULT_CACHE_BYTES,
         }
     }
 }
@@ -322,6 +367,10 @@ mod tests {
             "10",
             "--archive.exoware.timeout",
             "750ms",
+            "--archive.exoware.call-budget",
+            "3s",
+            "--archive.exoware.trace-budget",
+            "20s",
             "--archive.exoware.prune-grace-segments",
             "3",
             "--archive.exoware.export-batch-blocks",
@@ -330,6 +379,8 @@ mod tests {
             "40",
             "--archive.exoware.prefetch-bytes",
             "1024",
+            "--archive.exoware.cache-bytes",
+            "2048",
         ])
         .expect("all flags parse");
         assert_eq!(
@@ -343,10 +394,13 @@ mod tests {
                 archive_exoware_start_block: 128,
                 archive_exoware_retain_segments: Some(10),
                 archive_exoware_timeout: Duration::from_millis(750),
+                archive_exoware_call_budget: Duration::from_secs(3),
+                archive_exoware_trace_budget: Duration::from_secs(20),
                 archive_exoware_prune_grace_segments: 3,
                 archive_exoware_export_batch_blocks: 32,
                 archive_exoware_min_retention_margin: 40,
                 archive_exoware_prefetch_bytes: 1024,
+                archive_exoware_cache_bytes: 2048,
             },
             "every flag lands in its field"
         );
@@ -367,6 +421,21 @@ mod tests {
             off.archive_exoware_prefetch_bytes,
             4 * 1024 * 1024,
             "the prefetch budget defaults to 4 MiB"
+        );
+        assert_eq!(
+            (
+                off.archive_exoware_timeout,
+                off.archive_exoware_call_budget,
+                off.archive_exoware_trace_budget,
+                off.archive_exoware_cache_bytes
+            ),
+            (
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                64 * 1024 * 1024
+            ),
+            "store calls 5 s, calls 5 s, traces 10 s, a 64 MiB cache"
         );
     }
 

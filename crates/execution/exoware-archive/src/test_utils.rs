@@ -856,6 +856,10 @@ impl<Sess: StoreSession> StoreSession for FaultySession<Sess> {
         self.count_rows(rows.iter().map(|(k, v)| (k, v)));
         Ok((rows, cut))
     }
+
+    fn calls(&self) -> u64 {
+        self.inner.calls()
+    }
 }
 
 #[async_trait]

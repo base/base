@@ -3,8 +3,8 @@
 pub mod proofs;
 mod pruned;
 pub use pruned::{
-    PrunedHistory, PrunedHistoryAlreadySet, PrunedHistoryError, PrunedHistoryFor, PrunedState,
-    TransactionLocation,
+    ExecutionKind, PrunedHistory, PrunedHistoryAlreadySet, PrunedHistoryError, PrunedHistoryFor,
+    PrunedState, TransactionLocation,
 };
 pub mod receipt;
 pub mod transaction;

@@ -17,10 +17,10 @@ use base_common_precompiles::NonceManagerStorage;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_execution_base_tx_rpc_node::TxBaseRpcExtension;
 use base_execution_chainspec::BaseChainSpec;
-use base_execution_rpc::{PrunedHistory, PrunedState};
+use base_execution_rpc::{ExecutionKind, PrunedHistory, PrunedState};
 use base_exoware_archive::{
-    ArchiveKey, ArchiveStore, BlockCodec, BlockVerifier, ExowareArchive, ExowareStore, Family,
-    ReaderLimits, StateKey, StoreSession,
+    ArchiveKey, ArchiveStore, BlockCodec, BlockVerifier, DEFAULT_CACHE_BYTES, ExowareArchive,
+    ExowareStore, Family, ReaderLimits, StateKey, StoreSession,
 };
 use base_exoware_archive_rpc::{
     ArchiveConverter, ArchiveExecutor, ArchiveHandle, ExowareArchiveArgs, ExowareArchiveExtension,
@@ -785,8 +785,12 @@ async fn execution_paused_across_an_archive_prune_is_refused() {
             converter: ArchiveConverter::new(Arc::clone(&chain_spec)),
             retention: RetentionCache::new(RETENTION_TTL),
             executor: Arc::new(ArchiveExecutor::new().expect("runtime")),
-            execution_budget: Duration::from_secs(120),
+            call_budget: Duration::from_secs(120),
+            trace_budget: Duration::from_secs(120),
             prefetch_bytes: base_exoware_archive::DEFAULT_PREFETCH_BYTES,
+            recipients: Arc::new(std::sync::Mutex::new(lru::LruCache::new(
+                base_exoware_archive_rpc::RECENT_BLOCKS,
+            ))),
         };
         let bob_posting = ArchiveKey::state(&StateKey::account(Account::Bob.address()), 0);
         assert!(
@@ -806,7 +810,7 @@ async fn execution_paused_across_an_archive_prune_is_refused() {
         );
         let started = std::time::Instant::now();
         let PrunedState { state, conclude, deadline } =
-            history.state_at(number, hash, started).await.expect("archived state opens");
+            history.state_at(number, hash, ExecutionKind::Call, started).await.expect("archived state opens");
         assert_eq!(
             deadline,
             started + Duration::from_secs(120),
@@ -982,9 +986,14 @@ async fn pruned_node_parity(scenario: Scenario) {
     let (simulator, url) = exoware_simulator::open_temp().await.expect("simulator starts");
     let store = ExowareStore::connect(&url, NAMESPACE, Duration::from_secs(5)).expect("store");
     let chain_spec = Arc::new(BaseChainSpec::from_genesis(build_test_genesis()));
-    let harness =
-        archive_node(chain_spec, scenario.retention, archive_args(&url, true), scenario.max_logs)
-            .await;
+    // The full scenario corrupts archived rows mid-run and expects executions to read them.
+    // The reader cache keeps rows of immutable segments it already read, so that node runs
+    // without it; the other scenarios check parity with the cache on.
+    let args = ExowareArchiveArgs {
+        archive_exoware_cache_bytes: if scenario.full { 0 } else { DEFAULT_CACHE_BYTES },
+        ..archive_args(&url, true)
+    };
+    let harness = archive_node(chain_spec, scenario.retention, args, scenario.max_logs).await;
     let client = harness.rpc_client().expect("rpc client");
     let (contract, tx_hashes) = build_active_blocks(&harness).await;
     harness.advance_chain(BLOCKS_PER_SEGMENT * 2 - ACTIVE_BLOCKS).await.expect("advance");

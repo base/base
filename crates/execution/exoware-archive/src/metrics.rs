@@ -37,6 +37,10 @@ base_metrics::define_metrics! {
     node_state_reads: counter,
     #[describe("Checks of the node's hash at the archive head before a delegated state read")]
     node_head_checks: counter,
+    #[describe("State lookups whose first change after the block was answered by cached postings, with no store call")]
+    posting_cache_hits: counter,
+    #[describe("Store calls of one archive read request, recorded when it concludes")]
+    request_store_reads: histogram,
     #[describe("Segments committed by archive backfill")]
     backfill_segments: counter,
     #[describe("Last segment of the running archive backfill")]

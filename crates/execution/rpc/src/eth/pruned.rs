@@ -75,15 +75,27 @@ impl fmt::Debug for PrunedState {
     }
 }
 
+/// What an execution over pruned state does, which decides its budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExecutionKind {
+    /// One call over a block's end state: `eth_call` and `eth_simulateV1`.
+    Call,
+    /// Everything else: `trace_*`, `debug_trace*` and `eth_callMany`, which replay a block's
+    /// transactions over its parent's state (or, for `trace_call` and `debug_traceCall`, run
+    /// a traced call).
+    Trace,
+}
+
 /// History the node has pruned, served from an external archive.
 pub trait PrunedHistory<B: Block>: Send + Sync + fmt::Debug + 'static {
     /// State at the end of canonical block `number` (hash `hash`), whose local state the node
-    /// refused as pruned, for an execution that started at `started`. The returned deadline
-    /// bounds the execution from `started`.
+    /// refused as pruned, for an execution of `kind` that started at `started`. The returned
+    /// deadline bounds the execution from `started`.
     fn state_at(
         &self,
         number: u64,
         hash: B256,
+        kind: ExecutionKind,
         started: Instant,
     ) -> BoxFuture<'_, Result<PrunedState, PrunedHistoryError>>;
 
@@ -263,7 +275,8 @@ where
         move |this, state| f(this, Self::execution_db(state))
     }
 
-    /// Runs execution `f` over the state at `at`, as `Call::spawn_with_state_at_block`.
+    /// Runs execution `f` of `kind` over the state at `at`, as
+    /// `Call::spawn_with_state_at_block`.
     ///
     /// Unset hook, `pending` and `latest`: reth's default. Otherwise (including `eth_call` at
     /// `latest`, which reth resolves to the block hash before calling this, and every trace)
@@ -275,6 +288,7 @@ where
     pub fn execution_task<F, R>(
         &self,
         at: BlockId,
+        kind: ExecutionKind,
         f: F,
     ) -> impl Future<Output = Result<R, <Self as EthApiTypes>::Error>> + Send
     where
@@ -292,7 +306,8 @@ where
                 LocalAttempt::Ran(result) => return Ok(result),
                 LocalAttempt::Refused { f, number, hash } => (f, number, hash),
             };
-            let state = hook.state_at(number, hash, started).await.map_err(Self::pruned_error)?;
+            let state =
+                hook.state_at(number, hash, kind, started).await.map_err(Self::pruned_error)?;
             this.archived_task(number, state, f).await
         }
     }
@@ -439,6 +454,7 @@ mod tests {
             &self,
             number: u64,
             hash: B256,
+            _kind: ExecutionKind,
             started: Instant,
         ) -> BoxFuture<'_, Result<PrunedState, PrunedHistoryError>> {
             self.saw(format!("state_at {number} {hash}"));
@@ -525,7 +541,7 @@ mod tests {
 
     /// Balance of [`ACCOUNT`] read by an execution `api` runs at `at`.
     async fn balance(api: &TestEthApi, at: BlockId) -> Result<Option<U256>, BaseEthApiError> {
-        api.execution_task(at, |_, mut db| {
+        api.execution_task(at, ExecutionKind::Call, |_, mut db| {
             Ok(revm::Database::basic(&mut db, ACCOUNT)
                 .map_err(BaseEthApiError::from_eth_err)?
                 .map(|account| account.balance))

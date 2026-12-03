@@ -23,11 +23,14 @@ Without `--archive.exoware.url` it is a no-op and the node is unchanged.
 | `--archive.exoware.segment-blocks` | 8192 | Blocks per segment, 1..=65536 |
 | `--archive.exoware.start-block` | 0 | First archived block, segment-aligned |
 | `--archive.exoware.retain-segments` | unset | Keep only the most recent segments |
-| `--archive.exoware.timeout` | 5s | Store budget per RPC request and per exporter store call |
+| `--archive.exoware.timeout` | 5s | Timeout of one store call (reader and exporter), and the store budget of one archive read request that is not an execution (blocks, receipts, logs, `eth_getBalance` and friends) |
+| `--archive.exoware.call-budget` | 5s | Whole budget of one `eth_call` or `eth_simulateV1` over archived state (see "Historical execution") |
+| `--archive.exoware.trace-budget` | 10s | Whole budget of one `trace_*`, `debug_trace*` or `eth_callMany` execution over archived state |
 | `--archive.exoware.prune-grace-segments` | 2 | Segments kept below the earliest served one before rows are deleted, ≥ 1 |
 | `--archive.exoware.export-batch-blocks` | 256 | Blocks the exporter loads, encodes and writes at a time, 1..=65536; bounds its block memory |
 | `--archive.exoware.min-retention-margin` | 4096 | Blocks of history a reader-only node must keep beyond one segment (see below) |
-| `--archive.exoware.prefetch-bytes` | 4194304 | Bytes of changesets one execution over archived state prefetches, and separately bytes of changeset rows it caches; 0 turns both off (see "Execution reads" below) |
+| `--archive.exoware.prefetch-bytes` | 4194304 | Bytes of changesets one execution over archived state prefetches; 0 reads every key of an execution by the point path, without the reader cache (see "Execution reads" below) |
+| `--archive.exoware.cache-bytes` | 67108864 | Bytes of the reader's cache shared by all requests: decoded changeset rows, state postings and verified header hashes; 0 turns it off (see "Execution reads" below) |
 
 The node refuses to start when the archive cannot cover its retention. The archive's head `H`
 trails the node's head by the finality lag plus up to one segment, blocks above `H` are not
@@ -238,9 +241,12 @@ resolver:
   `StateAtBlockPruned` or `InsufficientChangesets`, the execution runs once on
   `ArchiveStateProvider` (account, storage and code at the end of block N, from the archived
   before-values and the node's bytecodes and canonical hashes). Other errors are unchanged.
-- Async store reads run on a dedicated `archive-exec` runtime. One absolute deadline
-  (`--archive.exoware.timeout` from the start of the request) covers the state open, the
-  blocking-task wait, every read and the marker recheck; finishing late is 4444.
+- Async store reads run on a dedicated `archive-exec` runtime. One absolute deadline from the
+  start of the request covers the state open, the blocking-task wait, every read and the
+  marker recheck; finishing late is 4444. It is `--archive.exoware.call-budget` for
+  `eth_call` and `eth_simulateV1`, and `--archive.exoware.trace-budget` for everything else
+  that executes (`trace_*`, `debug_trace*`, `eth_callMany`), which replays block
+  transactions. Each store call inside it is still bounded by `--archive.exoware.timeout`.
 - Any archive failure during execution, including one a tracer swallows (`prestateTracer`
   code reads), and a failed marker recheck return 4444, never a result.
 - Pruned bodies (missing or `BlockExpired`) load as verified archived blocks with no BAL.
@@ -251,23 +257,45 @@ resolver:
 
 On its first account or storage read, an execution over the state at the end of block B reads
 the account and storage changesets of blocks B + 1 to B + 8 (capped at the archive head H), with
-one range read per family sent together and alongside that first read, which takes the normal
-lookup, so the prefetch adds no round trip. A key changed in those blocks takes its value from the
-earliest of them that changes it, with no further store call. Any other key takes the normal
-lookup (its first change after the prefetched blocks, then that block's changeset row), and the
-rows it reads are kept for the rest of the execution, so keys that share a change block cost one
-row read. The node's hash at H is checked once for those reads (and once more if the first
-read needs the node). `--archive.exoware.prefetch-bytes` (4 mebibytes by default) caps the
-prefetched changesets and, separately, the cached rows; a missing, corrupt, oversized or
-over-budget prefetched row only ends the prefetch, and the keys it might hold take the normal
-lookup. With the flag at 0 every read takes the normal lookup with no cache.
+one range read per family sent together and alongside that first read, so the prefetch adds no
+round trip. A key changed in those blocks takes its value from the earliest of them that
+changes it, with no further store call. Any other key takes the lookup: its first change after
+the prefetched blocks from its state postings, then that block's changeset row, or the node's
+state at H when it never changed after them. The node's hash at H is checked once for those
+reads (and once more if the first read needs the node). `--archive.exoware.prefetch-bytes`
+(4 mebibytes by default) caps the prefetched changesets; a missing, corrupt, oversized or
+over-budget prefetched row only ends the prefetch, and the keys it might hold take the lookup.
+With the flag at 0 every read takes the point path with no cache.
+
+The reader keeps a cache shared by every request, `--archive.exoware.cache-bytes` (64 mebibytes
+by default), evicting the least recently used entries past it. Published segments never change,
+so nothing in it goes stale:
+
+- Decoded changeset rows by family and block, from lookups and prefetches. A prefetch whose
+  rows are all cached makes no store call.
+- What each lookup learned about a key's postings: the segments it scanned and the postings it
+  found in them. A later lookup of the key reads only the segments published since, or nothing
+  while the archive head has not moved, so a key that never changes after B (a config slot, a
+  proxy implementation slot, token metadata) costs no store call after its first lookup.
+- Verified header hashes, so a repeated execution at the same block skips the header read.
+
+A repeated execution therefore costs one marker read (plus the marker reread with retention),
+whatever its keys. A trace (`trace_*`, `debug_trace*`, `eth_callMany`) over the state at B
+replays block B + 1: it starts reading the accounts of every sender and recipient of B + 1 at
+once (32 at a time), from the node's body or the archived block it just loaded, instead of one
+at a time as the replay reaches them. Those reads are speculative: a failure is not the
+execution's, and they stop when it concludes.
+
+The `request_store_reads` metric is a histogram of the store calls of each archive request,
+recorded when it concludes; `posting_cache_hits` counts lookups the cached postings answered
+with no store call.
 `eth_estimateGas` is not covered: Base's estimate override opens state directly and does not
 use this hook.
 
 Limits: results are only as trustworthy as the archived state rows (there is no state root to
-check them against). Each uncached slot outside the prefetched blocks is at least 1 sequential
-store round trip (2 when its change row is not cached yet), so large traces are slow on a remote
-store. With the hook installed, every execution except `pending`
+check them against). The first lookup of a key outside the prefetched blocks is at least 1
+sequential store round trip (2 when its change row is not cached yet), so a cold large trace is
+slow on a remote store. With the hook installed, every execution except `pending`
 pays one extra local account read before it starts (the probe that makes reth decide whether
 the state is pruned). reth resolves `latest`, `safe`, `finalized` and `earliest` to a block hash
 before an execution starts, so `eth_call` at `latest` pays it too; only a caller that passes the

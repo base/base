@@ -1,7 +1,11 @@
 //! Node extension behind `--archive.exoware.url`: the archive-backed `eth_` reads and, with
 //! `--archive.exoware.export`, the segment exporter.
 
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use alloy_eips::BlockNumHash;
 use base_execution_base_tx_rpc::TxBaseEthApiExt;
@@ -10,6 +14,7 @@ use base_exoware_archive::{
     ExowareStore, ProvisionOutcome, ReaderLimits, SegmentPublisher,
 };
 use base_node_runner::{BaseNodeExtension, FromExtensionConfig, NodeHooks};
+use lru::LruCache;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_provider::{StaticFileProviderFactory, StaticFileSegment};
 use reth_rpc_eth_api::QueryLimits;
@@ -19,7 +24,8 @@ use tracing::{error, info, warn};
 
 use crate::{
     ArchiveConverter, ArchiveEth, ArchiveEthApiServer, ArchiveExEx, ArchiveExecutor, ArchiveHandle,
-    ArchiveProvider, ExowareArchiveArgs, ExowareHistory, ProviderSource, RetentionCache,
+    ArchiveProvider, ExowareArchiveArgs, ExowareHistory, ProviderSource, RECENT_BLOCKS,
+    RetentionCache,
 };
 
 /// How long a retention read is reused and a failed reader open fails fast.
@@ -215,7 +221,10 @@ impl BaseNodeExtension for ExowareArchiveExtension {
                 verifier: BlockVerifier::new(Arc::clone(&chain_spec)),
                 chain_id: chain_spec.chain().id(),
                 genesis_hash: chain_spec.genesis_hash(),
-                limits: ReaderLimits::default(),
+                limits: ReaderLimits {
+                    cache_bytes: args.archive_exoware_cache_bytes,
+                    ..ReaderLimits::default()
+                },
                 budget: args.archive_exoware_timeout,
                 retry_after: RETENTION_TTL,
                 reader: OnceCell::new(),
@@ -237,8 +246,10 @@ impl BaseNodeExtension for ExowareArchiveExtension {
                 converter: ArchiveConverter::new(Arc::clone(&chain_spec)),
                 retention: RetentionCache::new(RETENTION_TTL),
                 executor: Arc::new(ArchiveExecutor::new()?),
-                execution_budget: args.archive_exoware_timeout,
+                call_budget: args.archive_exoware_call_budget,
+                trace_budget: args.archive_exoware_trace_budget,
                 prefetch_bytes: args.archive_exoware_prefetch_bytes,
+                recipients: Arc::new(Mutex::new(LruCache::new(RECENT_BLOCKS))),
             };
             eth_api.set_pruned_history(Arc::new(history))?;
             // `ArchiveEth` owns routing for the read methods it serves: its local calls use a

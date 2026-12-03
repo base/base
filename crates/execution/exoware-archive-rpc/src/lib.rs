@@ -3,7 +3,10 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
 mod args;
-pub use args::{DEFAULT_MIN_RETENTION_MARGIN, DEFAULT_SEGMENT_BLOCKS, ExowareArchiveArgs};
+pub use args::{
+    DEFAULT_CALL_BUDGET, DEFAULT_MIN_RETENTION_MARGIN, DEFAULT_SEGMENT_BLOCKS,
+    DEFAULT_TRACE_BUDGET, ExowareArchiveArgs,
+};
 
 mod backfill;
 pub use backfill::{
@@ -36,7 +39,7 @@ mod state;
 pub use state::{ArchiveStateProvider, ExecutionFailure};
 
 mod history;
-pub use history::ExowareHistory;
+pub use history::{ExowareHistory, RECENT_BLOCKS, WARM_CONCURRENCY};
 
 mod exex;
 pub use exex::ArchiveExEx;
