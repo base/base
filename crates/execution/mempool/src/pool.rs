@@ -210,6 +210,9 @@ pub struct Pool<T> {
     pub(crate) order: Order,
     pub(crate) usage: [Usage; 2],
     pub(crate) unexplained: HashSet<EntryId>,
+    /// Entries reported since the last block, which alert if the next block leaves them
+    /// unexplained.
+    pub(crate) reported: Vec<EntryId>,
     pub(crate) next_seq: u64,
     pub(crate) dirty_lanes: Vec<LaneIdx>,
     pub(crate) dirty_accounts: Vec<AccountIdx>,
@@ -232,6 +235,7 @@ impl<T> Pool<T> {
             order: Order::new(env.base_fee),
             usage: [Usage::default(); 2],
             unexplained: HashSet::default(),
+            reported: Vec::new(),
             next_seq: 0,
             dirty_lanes: Vec::new(),
             dirty_accounts: Vec::new(),
@@ -849,18 +853,62 @@ mod tests {
         assert_eq!(removed(&fx), vec![(tx_hash(0), Removal::Expired)]);
     }
 
+    /// A report parks the transaction; the next block alerts once, since it explains nothing,
+    /// and a later balance change releases it.
     #[test]
     fn report_parks_until_a_dependency_changes() {
         let (mut world, mut pool) = setup(Config::default(), &[ALICE]);
         admit(&world, &mut pool, &TestTx::new(0, ALICE, 0));
         let fx = pool.report(world.head.hash, tx_hash(0));
+        assert!(fx.alerts.is_empty(), "the next block decides");
+        assert_eq!(pool.ready_len(), 0);
+        let fx = extend(&mut world, &mut pool, Edits::default());
         assert_eq!(fx.alerts, vec![Alert::Unexplained(tx_hash(0))]);
         assert_eq!(pool.ready_len(), 0);
-        extend(&mut world, &mut pool, Edits::default());
-        assert_eq!(pool.ready_len(), 0);
+        let fx = extend(&mut world, &mut pool, Edits::default());
+        assert!(fx.alerts.is_empty(), "alerts once");
         let state = AccountState { balance: RICH - U256::from(1), ..Default::default() };
-        extend(&mut world, &mut pool, accounts(&[(ALICE, state)]));
+        let fx = extend(&mut world, &mut pool, accounts(&[(ALICE, state)]));
+        assert!(fx.alerts.is_empty());
         assert_eq!(pool.ready_len(), 1);
+    }
+
+    /// A failure the next block explains, by the balance of an account the transaction charges
+    /// or by its lane's next nonce, raises no alert, and the transaction is Ready again.
+    #[test]
+    fn report_explained_by_the_next_block_does_not_alert() {
+        let (mut world, mut pool) = setup(Config::default(), &[ALICE]);
+        admit(&world, &mut pool, &TestTx::new(0, ALICE, 0));
+        pool.report(world.head.hash, tx_hash(0));
+        let state = AccountState { balance: RICH - U256::from(1), ..Default::default() };
+        let fx = extend(&mut world, &mut pool, accounts(&[(ALICE, state)]));
+        assert!(fx.alerts.is_empty());
+        assert_eq!(ready(&pool), vec![tx_hash(0)]);
+
+        admit(&world, &mut pool, &TestTx::new(1, ALICE, 1));
+        pool.report(world.head.hash, tx_hash(1));
+        let fx = extend(&mut world, &mut pool, accounts(&[(ALICE, rich(1))]));
+        assert!(fx.alerts.is_empty());
+        assert_eq!(removed(&fx), vec![(tx_hash(0), Removal::SlotConsumed)]);
+        assert_eq!(ready(&pool), vec![tx_hash(1)]);
+    }
+
+    /// A reported transaction that leaves the pool before the next block does not alert, and
+    /// neither does the transaction that takes its id.
+    #[test]
+    fn report_of_a_transaction_gone_before_the_block_does_not_alert() {
+        let (mut world, mut pool) = setup(Config::default(), &[ALICE, BOB]);
+        admit(&world, &mut pool, &TestTx::new(0, ALICE, 0));
+        pool.report(world.head.hash, tx_hash(0));
+        let mut replacement = TestTx::new(1, ALICE, 0);
+        replacement.max_fee = 110;
+        replacement.tip = 11;
+        let (_, fx) = admit_fx(&world, &mut pool, &replacement);
+        assert_eq!(removed(&fx), vec![(tx_hash(0), Removal::Replaced)]);
+        admit(&world, &mut pool, &TestTx::new(2, BOB, 0));
+        let fx = extend(&mut world, &mut pool, Edits::default());
+        assert!(fx.alerts.is_empty());
+        assert_eq!(pool.ready_len(), 2);
     }
 
     /// A code change parks the transactions naming the account until they are checked again;
@@ -1112,7 +1160,8 @@ mod tests {
         admit(&world, &mut pool, &tx);
         pool.report(world.head.hash, tx_hash(0));
         let edits = Edits { storage: vec![(slot, U256::from(1))], ..Default::default() };
-        extend(&mut world, &mut pool, edits);
+        let fx = extend(&mut world, &mut pool, edits);
+        assert!(fx.alerts.is_empty(), "the block explains the failure");
         assert_eq!(ready(&pool), vec![tx_hash(0)]);
     }
 

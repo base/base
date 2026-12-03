@@ -414,6 +414,8 @@ struct Model {
     next_seq: u64,
     /// Transactions marked for a check again, ever.
     marked: usize,
+    /// Transactions reported since the last block, in order.
+    reported: Vec<TxHash>,
 }
 
 type Removed = Vec<(TxHash, Removal)>;
@@ -688,7 +690,15 @@ impl Model {
         }
     }
 
-    fn step(&mut self, world: &World, old: &Env, block: &Block, extend: bool) -> Removed {
+    /// Moves across `block`; returns what it removed, and an alert for each transaction
+    /// reported on its parent that it leaves unexplained.
+    fn step(
+        &mut self,
+        world: &World,
+        old: &Env,
+        block: &Block,
+        extend: bool,
+    ) -> (Removed, Vec<Alert>) {
         let mut removed = Vec::new();
         self.count_flips(world, |key| {
             matches!(key, Key::Balance(_) | Key::Nonce(_) | Key::Storage(_))
@@ -773,20 +783,29 @@ impl Model {
             flapping.contains(&tx.tx.hash()).then_some(Removal::Flapping)
         });
         self.env_stage(world, old, &mut removed);
-        removed
+        let mut alerts = Vec::new();
+        for hash in core::mem::take(&mut self.reported) {
+            let alert = Alert::Unexplained(hash);
+            let unexplained = self.txs.iter().any(|tx| tx.tx.hash() == hash && tx.unexplained);
+            if unexplained && !alerts.contains(&alert) {
+                alerts.push(alert);
+            }
+        }
+        (removed, alerts)
     }
 
-    fn report(&mut self, world: &World, parent: B256, hash: TxHash) -> Vec<Alert> {
+    /// Parks a reported transaction; the next block decides whether it alerts.
+    fn report(&mut self, world: &World, parent: B256, hash: TxHash) {
         if parent != world.head.hash {
-            return Vec::new();
+            return;
         }
         let status = derive(&self.txs, world).status;
         match self.txs.iter().position(|tx| tx.tx.hash() == hash) {
             Some(i) if status[i] == Status::Ready => {
                 self.txs[i].unexplained = true;
-                vec![Alert::Unexplained(hash)]
+                self.reported.push(hash);
             }
-            _ => Vec::new(),
+            _ => {}
         }
     }
 }
@@ -1255,7 +1274,8 @@ fn pick_tx(model: &Model, history: &[TestTx], pick: usize, marked: bool) -> Opti
 fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
     let mut world = World::new();
     let mut pool = Pool::new(config(), world.head, world.env);
-    let mut model = Model { config: config(), txs: Vec::new(), next_seq: 0, marked: 0 };
+    let mut model =
+        Model { config: config(), txs: Vec::new(), next_seq: 0, marked: 0, reported: Vec::new() };
     let funded = AccountState { balance: U256::from(10_000_000u64), ..Default::default() };
     let funding = Edits {
         accounts: ADDRESSES.iter().map(|address| (*address, funded)).collect(),
@@ -1294,14 +1314,14 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 let edits = edits(&spec, &world, &model);
                 let old = world.env;
                 let block = world.extend(edits);
-                let removed = model.step(&world, &old, &block, true);
-                (pool.extend(&block, world.env), Admission::Held, removed, Vec::new())
+                let (removed, alerts) = model.step(&world, &old, &block, true);
+                (pool.extend(&block, world.env), Admission::Held, removed, alerts)
             }
             Action::Rewind => {
                 let old = world.env;
                 let Some(block) = world.rewind() else { continue };
-                let removed = model.step(&world, &old, &block, false);
-                (pool.rewind(&block, world.env), Admission::Held, removed, Vec::new())
+                let (removed, alerts) = model.step(&world, &old, &block, false);
+                (pool.rewind(&block, world.env), Admission::Held, removed, alerts)
             }
             Action::Env(spec) => {
                 let prices = Prices {
@@ -1331,8 +1351,8 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 }
                 let hash = model.txs[pick % model.txs.len()].tx.hash();
                 let parent = if stale { B256::repeat_byte(5) } else { world.head.hash };
-                let alerts = model.report(&world, parent, hash);
-                (pool.report(parent, hash), Admission::Held, Vec::new(), alerts)
+                model.report(&world, parent, hash);
+                (pool.report(parent, hash), Admission::Held, Vec::new(), Vec::new())
             }
             Action::Recheck { pick, marked, stale } => {
                 let Some(tx) = pick_tx(&model, &history, pick, marked) else { continue };
