@@ -78,7 +78,7 @@ pub enum SyncStartError {
         checkpoint_hash: B256,
     },
     /// The walk needs an L2 parent that the execution client does not serve: it answered with
-    /// a pruned-history error (EIP-4444 code 4444) or with no block.
+    /// a pruned-history error (EIP-4444 code 4444).
     #[error(
         "L2 history unavailable: the {phase} walk needs block {expected_number} ({parent_hash}), \
          which the execution client does not serve (unsafe L1 origin {unsafe_origin}, safe label \

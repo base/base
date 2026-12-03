@@ -46,8 +46,9 @@ struct HistoryWalk {
 
 impl HistoryWalk {
     /// Fetches the walk's L2 parent `parent_hash` (block `expected_number`). A pruned-history
-    /// error (code 4444) or no block is [`SyncStartError::HistoryUnavailable`]; other errors
-    /// are returned unchanged.
+    /// error (code 4444) is [`SyncStartError::HistoryUnavailable`]. No block means the execution
+    /// client does not know the parent at all (headers are never pruned), which is
+    /// [`SyncStartError::BlockNotFound`]; other errors are returned unchanged.
     async fn parent<EngineClient_: EngineClient>(
         &self,
         engine_client: &EngineClient_,
@@ -64,7 +65,7 @@ impl HistoryWalk {
         };
         match engine_client.get_l2_block(parent_hash.into()).full().await {
             Ok(Some(block)) => Ok(block),
-            Ok(None) => Err(unavailable()),
+            Ok(None) => Err(SyncStartError::BlockNotFound(parent_hash.into())),
             Err(err) if err.as_error_resp().is_some_and(|e| e.code == PRUNED_HISTORY_CODE) => {
                 Err(unavailable())
             }
@@ -732,8 +733,9 @@ mod tests {
 
     /// A walk parent the execution client answers with a pruned-history error (4444) is
     /// `HistoryUnavailable` with the walk phase, the parent, the unsafe origin and the label
-    /// availability, in both the unsafe and the safe walk. With the parent served again, the
-    /// same walk returns the original forkchoice.
+    /// availability, in both the unsafe and the safe walk. A parent the execution client does
+    /// not know at all stays `BlockNotFound`. With the parent served again, the same walk
+    /// returns the original forkchoice.
     #[tokio::test]
     async fn pruned_walk_parent_is_history_unavailable() {
         use alloy_json_rpc::ErrorPayload;
@@ -768,6 +770,11 @@ mod tests {
             message: "pruned history unavailable: block 2 is not archived".into(),
             data: None,
         });
+        let unknown_client = test_engine_client_builder()
+            .with_l2_block(BlockNumberOrTag::Latest.into(), b3.clone())
+            .with_l2_block(b1_hash.into(), b1.clone())
+            .with_l1_block(BlockNumberOrTag::Number(13).into(), l1(13, origin(13).hash))
+            .build();
         let client = |canonical_13: B256, parent_pruned: bool| {
             let mut builder = test_engine_client_builder()
                 .with_l2_block(BlockNumberOrTag::Latest.into(), b3.clone())
@@ -780,6 +787,15 @@ mod tests {
             };
             builder.build()
         };
+
+        let err = super::find_starting_forkchoice(&rollup_config, &unknown_client)
+            .await
+            .expect_err("the safe walk needs block 2, which the client does not know");
+        assert!(
+            matches!(err, super::SyncStartError::BlockNotFound(id) if id == b2_hash.into()),
+            "a parent the execution client does not know is BlockNotFound, not missing history, \
+             got {err:?}"
+        );
 
         let err = super::find_starting_forkchoice(&rollup_config, &client(origin(13).hash, true))
             .await
