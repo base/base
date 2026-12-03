@@ -9,15 +9,15 @@ use alloy_primitives::{
 };
 
 use crate::{
-    Admission, Budget, Checked, CondKind, Effects, Entry, EntryId, Facts, Field, Final, Key,
-    LaneIdx, LiveCond, NotNow, Pool, Predicate, Reads, Removal, Removed, Standing, Status, Terms,
-    Test, Usage, Wait, Waits,
+    Admission, Budget, Checked, CondKind, Effects, EntryId, Facts, Field, Final, Key, LaneIdx,
+    LiveCond, NotNow, Pool, Predicate, Reads, Removal, Removed, Standing, Status, Terms, Test,
+    Usage, Wait, Waits,
 };
 
 /// What a transaction keeps from its first entry until it leaves the pool: its arrival, its
 /// flips and the end of its lifetime. Checking it again keeps them; so does replacing it, for
 /// the flips and the lifetime.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Identity {
     /// Arrival order.
     pub seq: u64,
@@ -27,19 +27,12 @@ pub struct Identity {
     pub lifetime_ms: Option<u64>,
 }
 
-impl Identity {
-    /// The identity of a pooled transaction.
-    pub const fn of<T>(entry: &Entry<T>) -> Self {
-        Self { seq: entry.seq, flips: entry.flips, lifetime_ms: entry.lifetime_ms }
-    }
-}
-
 /// A newcomer's conditions as admission evaluated them, kept so that inserting it evaluates
 /// nothing again.
 #[derive(Debug, Default)]
 pub struct Newcomer {
-    /// Arrival order.
-    pub seq: u64,
+    /// What it keeps until it leaves.
+    pub identity: Identity,
     /// Built-in conditions, then user conditions, with whether each holds now.
     pub conds: Vec<LiveCond>,
     /// The current value of each condition's key.
@@ -48,10 +41,6 @@ pub struct Newcomer {
     pub below_base_fee: bool,
     /// Number of conditions that do not hold.
     pub unmet: u16,
-    /// Flips counted so far.
-    pub flips: u16,
-    /// End of its lifetime, for a validity transaction.
-    pub lifetime_ms: Option<u64>,
 }
 
 impl Newcomer {
@@ -139,7 +128,7 @@ impl<T> Pool<T> {
         let admission = match self.by_hash.get(&checked.facts().hash()).copied() {
             Some(id) if self.entries[id].recheck => {
                 let old = self.detach(id, &mut fx);
-                let admission = self.insert(checked, Some(Identity::of(&old)), &mut fx);
+                let admission = self.insert(checked, Some(old.identity), &mut fx);
                 if admission != Admission::Held {
                     let reason = Removal::Refused;
                     fx.removed.push(Removed { hash: old.hash, tx: old.tx, reason });
@@ -196,26 +185,18 @@ impl<T> Pool<T> {
 
         // A replacement inherits the flips and the lifetime of the transaction it replaces, so
         // re-bidding resets neither.
-        let identity = identity.unwrap_or_else(|| {
-            let replaced = room.replaced.map(|id| &self.entries[id]);
-            Identity {
-                seq: self.next_seq,
-                flips: replaced.map_or(0, |old| old.flips),
-                lifetime_ms: replaced.and_then(|old| old.lifetime_ms),
-            }
+        let mut identity = identity.unwrap_or_else(|| {
+            let replaced = room.replaced.map(|id| self.entries[id].identity);
+            Identity { seq: self.next_seq, ..replaced.unwrap_or_default() }
         });
-        let mut newcomer = Newcomer {
-            seq: identity.seq,
-            flips: identity.flips,
-            lifetime_ms: (facts.budget() == Budget::Validity).then(|| {
-                identity.lifetime_ms.unwrap_or_else(|| {
-                    self.env.timestamp_ms.saturating_add(self.config.max_validity_lifetime_ms)
-                })
-            }),
-            ..Newcomer::default()
-        };
+        identity.lifetime_ms = (facts.budget() == Budget::Validity).then(|| {
+            identity.lifetime_ms.unwrap_or_else(|| {
+                self.env.timestamp_ms.saturating_add(self.config.max_validity_lifetime_ms)
+            })
+        });
+        let mut newcomer = Newcomer { identity, ..Newcomer::default() };
         let users = facts.preds().iter().map(|pred| (*pred, CondKind::User));
-        for (pred, kind) in Newcomer::builtins(&facts, newcomer.lifetime_ms).chain(users) {
+        for (pred, kind) in Newcomer::builtins(&facts, identity.lifetime_ms).chain(users) {
             let value = self.value(pred.key, &reads, fx);
             if pred.expired(value) {
                 return Admission::Final(Final::Expired);
@@ -333,7 +314,7 @@ impl<T> Pool<T> {
         newcomer: &Newcomer,
     ) -> Standing {
         let nonce = facts.slot().nonce();
-        let seq = newcomer.seq;
+        let seq = newcomer.identity.seq;
         let mut terms = Terms::own(facts.fees(), seq);
         let in_order = lane.map_or_else(
             || reads.lane_nonce.is_none_or(|next| next == nonce),

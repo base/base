@@ -34,7 +34,7 @@ impl<T> Pool<T> {
         let mut moved_accounts = Vec::new();
         for id in &state.txs {
             let entry = &mut self.entries[*id];
-            let own = Terms::own(&entry.fees, entry.seq);
+            let own = Terms::own(&entry.fees, entry.identity.seq);
             let terms = prefix.map_or(own, |prefix| prefix.then(own));
             if entry.terms.arrival != terms.arrival {
                 moved_accounts.extend(entry.charges.iter().map(|live| live.account));
