@@ -121,6 +121,11 @@ impl<T> Entry<T> {
         self.place.status
     }
 
+    /// Its user conditions on state keys, met or not: the ones a block's own writes can change.
+    pub fn state_preds(&self) -> Vec<Predicate> {
+        self.conds.iter().filter(|live| live.on_state()).map(|live| live.pred).collect()
+    }
+
     /// Whether it waits on nothing but user conditions on state keys.
     pub fn waits_only_on_state(&self) -> bool {
         self.waits() == Waits::from(Wait::Condition)
@@ -188,6 +193,9 @@ pub struct Ranked<'a, T> {
     pub tx: &'a Arc<T>,
     /// Where it stands in the order.
     pub standing: Standing,
+    /// Its user conditions on state keys. All hold for a Ready transaction, until a write of
+    /// the block being built changes one.
+    pub preds: Vec<Predicate>,
 }
 
 /// The pool: every transaction either Ready for the next block or Parked with its reasons.
@@ -290,7 +298,12 @@ impl<T> Pool<T> {
 
     fn ranked(&self, id: EntryId) -> Ranked<'_, T> {
         let entry = &self.entries[id];
-        Ranked { hash: entry.hash, tx: &entry.tx, standing: self.order.standing(&entry.place) }
+        Ranked {
+            hash: entry.hash,
+            tx: &entry.tx,
+            standing: self.order.standing(&entry.place),
+            preds: entry.state_preds(),
+        }
     }
 
     /// The wake index, recomputed: one record per lane whose first Parked transaction waits

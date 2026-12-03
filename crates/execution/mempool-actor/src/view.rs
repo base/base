@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use alloy_eips::BlockNumHash;
-use base_mempool::{Env, Standing};
+use base_mempool::{Env, Predicate, Standing};
 use base_mempool_check::PooledTx;
 
 /// What the builder knows of the block it builds better than the parent does. The rest of the
@@ -29,11 +29,15 @@ pub struct BuildView {
     pub txs: Vec<Candidate>,
 }
 
-/// A transaction offered to a build, with its standing in the pool's order.
+/// A transaction offered to a build, with its standing in the pool's order and its conditions
+/// on state.
 #[derive(Debug, Clone)]
 pub struct Candidate {
     /// The transaction.
     pub tx: Arc<PooledTx>,
     /// Its standing: a build that merges woken transactions compares them by it.
     pub standing: Standing,
+    /// Its user conditions on state keys. All hold at the parent; the builder evaluates each
+    /// with [`Predicate::holds`] on the keys its block wrote before the transaction.
+    pub preds: Vec<Predicate>,
 }

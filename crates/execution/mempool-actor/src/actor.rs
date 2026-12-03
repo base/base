@@ -112,7 +112,11 @@ impl Actor {
                 .pool
                 .ready()
                 .take(self.max_build_txs)
-                .map(|ranked| Candidate { tx: Arc::clone(ranked.tx), standing: ranked.standing })
+                .map(|ranked| Candidate {
+                    tx: Arc::clone(ranked.tx),
+                    standing: ranked.standing,
+                    preds: ranked.preds,
+                })
                 .collect(),
         };
         let _ = request.reply.send(view);
