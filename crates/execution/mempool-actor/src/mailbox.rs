@@ -79,8 +79,8 @@ impl Queues {
     /// The highest-priority message: Stop, Build, Chain, Report, Rechecked, Admit, then Audit.
     ///
     /// Results of checks again that wait while a block lands are stale once the actor reads
-    /// them, and it checks them again: one more round, short next to a block, since checking a
-    /// batch is.
+    /// them, and it checks them again. That costs one more round, short next to a block:
+    /// checking a batch takes far less than a block's time.
     fn pop(&mut self) -> Option<Message> {
         if self.stopping {
             return Some(Message::Stop);
@@ -105,8 +105,9 @@ impl Queues {
 }
 
 /// The actor's mailbox. Each kind of message has its own queue and the actor takes one message
-/// at a time, highest priority first, so a build never waits behind more than the one batch of
-/// admissions in progress. Chain wake-ups carry no data and coalesce into one.
+/// at a time, highest priority first, so a build waits behind the message in progress: one
+/// batch of admissions or rechecks, or the blocks to apply. Chain wake-ups carry no data and
+/// coalesce into one.
 ///
 /// Admissions are not bounded here: each check worker has at most one batch in flight and waits
 /// for its answer, so the queue holds at most one batch per worker. The bounded queue is the

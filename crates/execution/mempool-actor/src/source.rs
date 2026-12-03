@@ -16,7 +16,8 @@ pub struct ChainBlock {
 }
 
 impl ChainBlock {
-    /// Bundles a block with its head and the environment of its child.
+    /// Bundles a block with its head and the environment of its child. The node computes both
+    /// when it executes the block, never when the pool asks for it.
     ///
     /// # Panics
     ///
@@ -55,6 +56,11 @@ impl ChainBlock {
 /// The pool actor calls [`Self::tip`] and [`Self::block`] on its own thread, so neither may
 /// wait on I/O: a block the node no longer holds in memory is `None`, and the pool resyncs.
 /// Check workers call [`Self::state`] on their threads.
+///
+/// The pool relies on two promises of the node. It holds its canonical head and the parent of
+/// every build, and the pool stops the node if not. It serves state at every block it holds,
+/// so a failed read is a node fault: the pool logs it and checks the transaction again once
+/// the head moves.
 pub trait ChainSource: Send + Sync + 'static {
     /// The hash of the canonical head.
     fn tip(&self) -> B256;

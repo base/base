@@ -1,5 +1,6 @@
 //! The check queue and the workers that empty it: checks run in parallel, before the actor.
 
+use core::num::NonZeroUsize;
 use std::{collections::VecDeque, sync::Arc};
 
 use base_mempool_check::{CheckError, PooledTx, StateError, Submission};
@@ -38,19 +39,19 @@ pub struct Jobs {
 pub struct CheckQueue {
     jobs: Mutex<Jobs>,
     wake: Condvar,
-    max_submits: usize,
+    max_submits: NonZeroUsize,
 }
 
 impl CheckQueue {
     /// A queue holding at most `max_submits` submission jobs.
-    pub fn new(max_submits: usize) -> Self {
+    pub fn new(max_submits: NonZeroUsize) -> Self {
         Self { jobs: Mutex::default(), wake: Condvar::new(), max_submits }
     }
 
     /// Queues a submission job, or gives it back if the queue is full or stopping.
     pub fn submit(&self, job: CheckJob) -> Result<(), CheckJob> {
         let mut jobs = self.jobs.lock();
-        if jobs.stopping || jobs.submits.len() >= self.max_submits {
+        if jobs.stopping || jobs.submits.len() >= self.max_submits.get() {
             return Err(job);
         }
         jobs.submits.push_back(job);
@@ -211,5 +212,33 @@ impl Worker {
                 Verdict::NotNow(Later::State)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn submit() -> CheckJob {
+        CheckJob::Submit { txs: Vec::new(), reply: oneshot::channel().0 }
+    }
+
+    /// Submissions beyond the bound are given back until a worker takes one; checks again are
+    /// never refused, and go first; stopping refuses everything.
+    #[test]
+    fn the_queue_bounds_submissions_only() {
+        let queue = CheckQueue::new(NonZeroUsize::MIN);
+        assert!(queue.submit(submit()).is_ok());
+        assert!(queue.submit(submit()).is_err(), "full");
+        queue.recheck(Vec::new());
+        queue.recheck(Vec::new());
+        assert!(matches!(queue.next(), Some(CheckJob::Recheck(_))));
+        assert!(matches!(queue.next(), Some(CheckJob::Recheck(_))));
+        assert!(matches!(queue.next(), Some(CheckJob::Submit { .. })));
+        assert!(queue.submit(submit()).is_ok(), "room again");
+
+        queue.stop();
+        assert!(queue.submit(submit()).is_err());
+        assert!(queue.next().is_none());
     }
 }

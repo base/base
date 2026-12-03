@@ -74,7 +74,7 @@ fn waiting(count: u64) -> Vec<Submission> {
 fn start(chain: &Arc<MemoryChain>) -> (Mempool, Threads) {
     let config = MempoolConfig {
         workers: NonZeroUsize::new(WORKERS).unwrap(),
-        max_queued_checks: 1_024,
+        max_queued_checks: NonZeroUsize::new(1_024).unwrap(),
         ..MempoolConfig::new(CHAIN_ID)
     };
     Mempool::start(config, Arc::clone(chain) as Arc<dyn ChainSource>).unwrap()
