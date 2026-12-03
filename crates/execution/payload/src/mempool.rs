@@ -5,6 +5,7 @@ use std::{
     collections::{BinaryHeap, HashSet},
     iter::Peekable,
     sync::Arc,
+    time::Instant,
     vec,
 };
 
@@ -19,7 +20,7 @@ use base_common_consensus::{BasePooledTransaction, CoinbaseTip, DepositReceiptEx
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
 use base_execution_base_tx::IntrinsicGas;
 use base_mempool::{Key, LaneKey, Predicate, Standing, StorageSlot, Wakeable};
-use base_mempool_actor::{BuildAttributes, BuildView, Candidate, Mempool};
+use base_mempool_actor::{BuildAttributes, BuildView, Candidate, Mempool, MempoolMetrics};
 use base_mempool_check::PooledTx;
 use reth_evm::{
     ConfigureEvm, Database,
@@ -190,6 +191,39 @@ where
     ChainSpec: reth_chainspec::EthChainSpec + Upgrades,
     Attrs: Attributes<Transaction = TxTy<Evm::Primitives>>,
 {
+    /// What a mempool build of this block sets once `info` is in it: the block's timestamp in
+    /// milliseconds, and the gas left for pool transactions.
+    pub fn mempool_attributes<Builder>(
+        &self,
+        info: &ExecutionInfo,
+        builder: &mut Builder,
+    ) -> BuildAttributes
+    where
+        Builder: BlockBuilder<Primitives = Evm::Primitives>,
+        <<Builder::Executor as BlockExecutor>::Evm as AlloyEvm>::DB: Database,
+    {
+        let gas_limit = builder.evm_mut().block().gas_limit();
+        let block_gas_limit = self
+            .builder_config
+            .gas_limit_config
+            .gas_limit()
+            .map_or(gas_limit, |cfg| cfg.min(gas_limit));
+        // Only deposits write the `BaseTime` predeploy, so the millisecond part the sequencer
+        // transactions left holds for the whole block.
+        let timestamp_millis_part =
+            BaseTime::fetch_timestamp_millis_part(builder.evm_mut().db_mut()).unwrap_or_else(
+                |error| {
+                    warn!(target: "payload_builder", error = %error, "failed to load BaseTime millisecond part");
+                    0
+                },
+            );
+        BuildAttributes {
+            timestamp_ms: BaseTime { timestamp_millis_part }
+                .timestamp_ms(self.attributes().timestamp()),
+            tx_gas_limit: block_gas_limit.saturating_sub(info.cumulative_gas_used),
+        }
+    }
+
     /// Executes the mempool's transactions on `parent` and updates the execution info. The block
     /// gets no pool transaction if the pool does not hold the parent or has stopped.
     ///
@@ -226,21 +260,11 @@ where
             builder.evm_mut().block().number().try_into().expect("block number must fit in u64");
         let block_timestamp = self.attributes().timestamp();
 
-        // Only deposits write the `BaseTime` predeploy, so the millisecond part the sequencer
-        // transactions left holds for the whole block.
-        let timestamp_millis_part =
-            BaseTime::fetch_timestamp_millis_part(builder.evm_mut().db_mut()).unwrap_or_else(
-                |error| {
-                    warn!(target: "payload_builder", error = %error, "failed to load BaseTime millisecond part");
-                    0
-                },
-            );
-        let attributes = BuildAttributes {
-            timestamp_ms: BaseTime { timestamp_millis_part }.timestamp_ms(block_timestamp),
-            tx_gas_limit: block_gas_limit.saturating_sub(info.cumulative_gas_used),
-        };
         let parent = self.parent().hash();
-        let Some(view) = mempool.build(parent, attributes) else {
+        let start = Instant::now();
+        let view = mempool.build(parent, self.mempool_attributes(info, builder));
+        MempoolMetrics::build_seconds().record(start.elapsed().as_secs_f64());
+        let Some(view) = view else {
             return Ok(None);
         };
         let mut selection = MempoolSelection::new(mempool, view, base_fee);

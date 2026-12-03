@@ -42,7 +42,8 @@ use reth_payload_builder_primitives::PayloadBuilderError;
 use reth_payload_primitives::{BuildNextEnv, BuiltPayloadExecutedBlock};
 use reth_payload_util::{NoopPayloadTransactions, PayloadTransactions};
 use reth_primitives_traits::{
-    HeaderTy, NodePrimitives, SealedHeader, SealedHeaderFor, SignedTransaction, TxTy, WithEncoded,
+    BlockBody, HeaderTy, NodePrimitives, SealedHeader, SealedHeaderFor, SignedTransaction, TxTy,
+    WithEncoded,
 };
 use reth_revm::{database::StateProviderDatabase, db::State, witness::ExecutionWitnessRecord};
 use reth_storage_api::{BlockReader, StateProvider, StateProviderFactory, errors::ProviderError};
@@ -57,16 +58,16 @@ use revm::{
     database::TransitionState,
 };
 use tokio::sync::broadcast;
-use tracing::{debug, debug_span, info, instrument, trace, warn};
+use tracing::{debug, debug_span, error, info, instrument, trace, warn};
 
 use crate::{
     Attributes, BasePayloadBuilderAttributes, BuilderMetrics, CoinbaseTipAffordability,
     HoldInterrupt, InclusionTracker, MeteringProvider, ParkableBestPayloadTransactions,
     ParkablePayloadTransactions, ParkedPredicateIndex, PayloadPrimitives, PredicateLoadTracker,
-    PredicateReadRecorder, RejectionCacheMetrics, RestingPredicateStore, SharedRestingPredicates,
-    StateChangeEffects, ValidityEvaluationCounters, ValidityEvaluationOutcome, ValidityMetrics,
-    ValidityPredicateEvaluation, config::BaseBuilderConfig, error::BasePayloadBuilderError,
-    payload::BaseBuiltPayload,
+    PredicateReadRecorder, RejectionCacheMetrics, RestingPredicateStore, ShadowBuilds,
+    SharedRestingPredicates, StateChangeEffects, ValidityEvaluationCounters,
+    ValidityEvaluationOutcome, ValidityMetrics, ValidityPredicateEvaluation,
+    config::BaseBuilderConfig, error::BasePayloadBuilderError, payload::BaseBuiltPayload,
 };
 
 macro_rules! emit_native_validity_event {
@@ -124,6 +125,8 @@ pub struct BasePayloadBuilder<
     pub payload_ready: Option<broadcast::Sender<PayloadReady>>,
     /// The new mempool; once on, blocks are built from it instead of `pool`.
     pub mempool: MempoolMode,
+    /// In shadow mode, the thread that compares each build with the mempool's.
+    pub shadow: Option<ShadowBuilds>,
     /// Marker for the payload attributes type.
     _pd: PhantomData<Attrs>,
 }
@@ -143,6 +146,7 @@ where
             resting_predicates: self.resting_predicates.clone(),
             payload_ready: self.payload_ready.clone(),
             mempool: self.mempool.clone(),
+            shadow: self.shadow.clone(),
             _pd: PhantomData,
         }
     }
@@ -179,6 +183,7 @@ impl<Pool, Client, Evm, Attrs> BasePayloadBuilder<Pool, Client, Evm, Attrs> {
             resting_predicates: RestingPredicateStore::default(),
             payload_ready: None,
             mempool: MempoolMode::Off,
+            shadow: None,
             _pd: PhantomData,
         }
     }
@@ -189,8 +194,17 @@ impl<Pool, Client, Evm, Attrs> BasePayloadBuilder<Pool, Client, Evm, Attrs> {
         self
     }
 
-    /// Runs the new mempool as `mempool` says: once on, blocks are built from it.
+    /// Runs the new mempool as `mempool` says: once on, blocks are built from it. In shadow
+    /// mode, this starts the thread that compares each build with the mempool's; if it does
+    /// not start, builds are not compared.
     pub fn with_mempool(mut self, mempool: MempoolMode) -> Self {
+        if let MempoolMode::Shadow(pool) = &mempool {
+            self.shadow = ShadowBuilds::spawn(pool.clone())
+                .inspect_err(|error| {
+                    error!(target: "payload_builder", error = %error, "the shadow build thread did not start; builds are not compared");
+                })
+                .ok();
+        }
         self.mempool = mempool;
         self
     }
@@ -283,7 +297,7 @@ where
             })
             .with_resting_predicates(self.resting_predicates.clone())
             .with_dormancy(begin_dormancy)
-            .with_mempool(self.mempool.clone());
+            .with_mempool(self.mempool.clone(), self.shadow.clone());
 
         let state_provider = crate::BuilderStateProvider::new(
             self.client.state_by_block_hash(ctx.parent().hash())?,
@@ -476,6 +490,8 @@ pub struct Builder<'a, Txs> {
     begin_dormancy: Box<BeginDormancyFn<'a>>,
     /// The new mempool; once on, the build takes its transactions instead of `best`.
     mempool: MempoolMode,
+    /// In shadow mode, the thread that compares the build with the mempool's.
+    shadow: Option<ShadowBuilds>,
 }
 
 impl<'a, Txs> Builder<'a, Txs> {
@@ -496,6 +512,7 @@ impl<'a, Txs> Builder<'a, Txs> {
             resting_predicates: None,
             begin_dormancy: Box::new(|_, _, _| None),
             mempool: MempoolMode::Off,
+            shadow: None,
         }
     }
 
@@ -524,9 +541,11 @@ impl<'a, Txs> Builder<'a, Txs> {
         self
     }
 
-    /// Sets the new mempool; once on, the build takes its transactions instead of `best`.
-    pub fn with_mempool(mut self, mempool: MempoolMode) -> Self {
+    /// Sets the new mempool; once on, the build takes its transactions instead of `best`. In
+    /// shadow mode, `shadow` compares the build with the mempool's.
+    pub fn with_mempool(mut self, mempool: MempoolMode, shadow: Option<ShadowBuilds>) -> Self {
         self.mempool = mempool;
+        self.shadow = shadow;
         self
     }
 }
@@ -552,8 +571,14 @@ impl<Txs> Builder<'_, Txs> {
         >,
         Attrs: Attributes<Transaction = N::SignedTx>,
     {
-        let Self { best, evict_permanently_rejected, resting_predicates, begin_dormancy, mempool } =
-            self;
+        let Self {
+            best,
+            evict_permanently_rejected,
+            resting_predicates,
+            begin_dormancy,
+            mempool,
+            shadow,
+        } = self;
         // The pool iterator's hold watches the job's cancellation through a weak reference. A
         // dropped `CancelOnDrop` clone cancels the job, so only this owner, dropped with `ctx` when
         // the build returns, keeps one.
@@ -586,6 +611,7 @@ impl<Txs> Builder<'_, Txs> {
         // 3. if mem pool transactions are requested we execute them
         let mut resting = None;
         let mut dormancy = None;
+        let mut shadow_included = None;
         if !ctx.attributes().no_tx_pool() {
             let cancelled = if let MempoolMode::On(mempool) = &mempool {
                 // The system calls and deposits, a few accounts, may make Parked transactions
@@ -598,6 +624,10 @@ impl<Txs> Builder<'_, Txs> {
                     pre_selection.as_ref(),
                 )?
             } else {
+                // In shadow mode the mempool builds the same block on a thread of its own.
+                shadow_included = shadow.as_ref().and_then(|shadow| {
+                    shadow.start(ctx.parent().hash(), ctx.mempool_attributes(&info, &mut builder))
+                });
                 // Parked transactions stay dormant in the pool across blocks, from Denim on, when
                 // the pool runs dormancy and no other build owns its index. The transitions hold
                 // the system calls and deposits applied on top of the parent state.
@@ -710,6 +740,12 @@ impl<Txs> Builder<'_, Txs> {
             block_access_list,
         } = debug_span!("finish_payload", block_num)
             .in_scope(|| builder.finish(state_provider, state_root))?;
+
+        if let Some(included) = shadow_included {
+            let sequencer_txs = ctx.attributes().sequencer_transactions().len();
+            let pool_txs = block.body().transaction_hashes_iter().skip(sequencer_txs).copied();
+            let _ = included.send(pool_txs.collect());
+        }
 
         let sealed_block = Arc::new(block.sealed_block().clone());
         debug!(target: "payload_builder", id=%ctx.payload_id(), sealed_block_header = ?sealed_block.header(), "sealed built block");
