@@ -54,9 +54,13 @@ builds them.
 The reader's cross-request cache (`ReadCache`, `ReaderLimits::cache_bytes`) holds decoded
 changeset rows, what each state lookup learned about a key's postings over the segments it
 scanned, and verified header hashes. Published segments are immutable, so these never go stale;
-a request whose archive head is below what an entry covers uses it only up to its head. A row
-rewritten in the store after the reader cached it is not seen until the entry is evicted, so
-corruption after the first read is caught by `SegmentAuditor`, not by later reads.
+a request whose archive head is below what an entry covers uses it only up to its head, and every
+cached read still holds its block to the request's range and retention. Entries are only ever
+filled from rows a request read and checked, so the cache answers what the point path would have
+answered from the published rows. It lives in memory in one reader, so a restart or another store
+starts empty. A row rewritten in the store after the reader cached it is not seen until the entry
+is evicted: the answer stays the published value, and the rewrite itself is caught by
+`SegmentAuditor`, not by later reads.
 
 Regolith-window deposit nonces are in the same class. A deposit receipt's nonce is not covered
 by the receipt root, so the reader can only check it for consistency: against the sender's

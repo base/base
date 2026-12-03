@@ -1861,7 +1861,7 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
 mod tests {
     use super::*;
     use crate::{
-        AuditFinding, BlockCodec, BlockData, ExowareStore, SegmentAuditor,
+        AuditFinding, BlockCodec, BlockData, ExowareSession, ExowareStore, SegmentAuditor,
         test_utils::{
             CONTRACT_CODE, ChainFixture, FaultyStore, FixtureNode, SPARSE_BLOCKS, SPARSE_SLOT,
             TEST_N, TEST_TIMEOUT, TestSimulator, dump, publish_through, publisher, reader,
@@ -2829,6 +2829,118 @@ mod tests {
             let (slot, _, calls) = read(33).await;
             assert_eq!(slot, fixture.states[33].storage[&(contract, SPARSE_SLOT)]);
             assert_eq!(calls, (vec![], vec![]), "a later base inside the cached range");
+        })
+        .await;
+    }
+
+    /// The reader cache never answers past what a request may see, and never serves a value
+    /// other than the one first verified:
+    ///
+    /// - A request whose archive head is below what the cache covers (a store replica that lags,
+    ///   or a head that moved backward) answers exactly as the point path at its own head: cached
+    ///   postings past that head are ignored and keys unchanged up to it go to the node there.
+    /// - A changeset row, posting or header rewritten in the store after the cache read it is not
+    ///   re-read, and the answer stays the value published and verified first.
+    /// - A new reader (a restart, or another store) starts with an empty cache.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cached_answers_follow_the_request_head_and_published_rows() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture.config(TEST_N, 0, None);
+            let archive = sim.archive("t-cache-stale/", &config).await;
+            publish_through(&archive, &fixture, config, 4).await;
+            let r = reader(archive.clone(), FixtureNode::new(Arc::clone(&fixture))).await;
+            let (contract, absent) = (fixture.contracts[1], Address::with_last_byte(0x99));
+            let read = async |request: &ArchiveRequest<ExowareSession>, base: u64| {
+                let state = ExecutionState::unprefetched(base);
+                let cached = (
+                    r.storage_at_cached(request, &state, contract, SPARSE_SLOT).await,
+                    r.account_at_cached(request, &state, fixture.sparse).await,
+                    r.account_at_cached(request, &state, absent).await,
+                    r.header_hash_cached(request, base).await,
+                );
+                let point = (
+                    r.storage_at_in(request, contract, SPARSE_SLOT, base).await,
+                    r.account_at_in(request, fixture.sparse, base).await,
+                    r.account_at_in(request, absent, base).await,
+                    r.header_in(request, base).await.map(|(_, hash)| hash),
+                );
+                assert_eq!(cached, point, "base {base}: the point path at the request's head");
+                cached
+            };
+            // Warm the cache at H = 39: the sparse slot and account change at 31 and 32.
+            let request = r.begin().await.unwrap();
+            for base in [13, 31, 33] {
+                let (slot, ..) = read(&request, base).await;
+                slot.expect("warm read");
+            }
+            // The same reads in a request that sees H = 31 only (segment 3).
+            let mut behind = r.begin().await.unwrap();
+            let marker = ExowareArchive::<ExowareStore>::marker(&behind.session, 3)
+                .await
+                .unwrap()
+                .expect("marker 3");
+            behind.snapshot =
+                Some(ArchiveSnapshot { highest_segment: 3, marker, earliest_segment: 0 });
+            let (slot, account, missing, _) = read(&behind, 31).await;
+            assert_eq!(
+                slot.unwrap(),
+                fixture.states[31].storage[&(contract, SPARSE_SLOT)],
+                "the change at 32 is past this head: the node's value at 31"
+            );
+            assert_eq!(account.unwrap(), fixture.states[31].accounts.get(&fixture.sparse).copied());
+            assert_eq!(missing.unwrap(), None);
+            assert_eq!(
+                read(&behind, 33).await.0,
+                Err(ArchiveError::NotArchived { block: 33, highest: Some(31) }),
+                "a base past this head is refused, cached or not"
+            );
+            // Rewrite every row the cached answers came from; the cache keeps the published ones.
+            let sparse = StateKey::storage(contract, SPARSE_SLOT);
+            archive
+                .store
+                .put(&[
+                    (ArchiveKey::block(Family::StorageChanges, 31), Bytes::from_static(b"bad")),
+                    (ArchiveKey::block(Family::AccountChanges, 31), Bytes::from_static(b"bad")),
+                    (ArchiveKey::state(&sparse, 3), Bytes::from_static(b"bad")),
+                    (
+                        ArchiveKey::state(&StateKey::account(absent), 4),
+                        OffsetSet::from_offsets([0]).encode().into(),
+                    ),
+                    (ArchiveKey::block(Family::Header, 13), Bytes::from_static(b"bad")),
+                ])
+                .await
+                .unwrap();
+            let request = r.begin().await.unwrap();
+            let state = ExecutionState::unprefetched(13);
+            assert_eq!(
+                r.storage_at_cached(&request, &state, contract, SPARSE_SLOT).await.unwrap(),
+                fixture.states[13].storage[&(contract, SPARSE_SLOT)],
+                "the cached posting and row give the published value"
+            );
+            assert_eq!(
+                r.account_at_cached(&request, &state, fixture.sparse).await.unwrap(),
+                fixture.states[13].accounts.get(&fixture.sparse).copied()
+            );
+            assert_eq!(r.account_at_cached(&request, &state, absent).await.unwrap(), None);
+            assert_eq!(
+                r.header_hash_cached(&request, 13).await.unwrap(),
+                fixture.blocks[13].header.hash_slow(),
+                "the cached header hash is the verified one"
+            );
+            // A new reader has none of it: it reads the rewritten rows and refuses them.
+            let fresh = reader(archive, FixtureNode::new(Arc::clone(&fixture))).await;
+            let request = fresh.begin().await.unwrap();
+            let state = ExecutionState::unprefetched(13);
+            assert!(
+                matches!(
+                    fresh.storage_at_cached(&request, &state, contract, SPARSE_SLOT).await,
+                    Err(ArchiveError::Unavailable { family: Family::StateHistory, .. })
+                ),
+                "a fresh reader reads the rewritten posting and refuses it"
+            );
+            assert!(fresh.header_hash_cached(&request, 13).await.is_err(), "and the header");
         })
         .await;
     }
