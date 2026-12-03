@@ -144,14 +144,22 @@ impl ChallengerService {
             config.game_type,
         );
 
+        if let Some(lookback_games) = config.bond_discovery_lookback_games {
+            warn!(
+                lookback_games,
+                "bond-discovery-lookback-games is deprecated and ignored; bond discovery uses bond-discovery-lookback-duration"
+            );
+        }
+
         let bond_manager = if !config.bond_claim_addresses.is_empty() {
             Some(BondManager::new(
                 BondManagerConfig {
                     claim_addresses: config.bond_claim_addresses,
                     l1_rpc_url,
-                    lookback: config.bond_discovery_lookback_games,
+                    lookback_duration: config.bond_discovery_lookback_duration,
                     discovery_interval: config.bond_discovery_interval,
                     metrics_enabled: config.metrics.enabled,
+                    anchor_state_registry: config.anchor_state_registry_addr,
                 },
                 Arc::clone(&factory_client),
                 Arc::clone(&l2_client) as Arc<dyn L2Provider>,

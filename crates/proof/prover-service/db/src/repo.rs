@@ -1651,6 +1651,7 @@ fn row_to_proof_job(row: &sqlx::postgres::PgRow) -> Result<ProofJob> {
         tee_kind: base.tee_kind,
         job_status,
         attempt: row.get("attempt"),
+        retry_count: base.retry_count,
         worker_id: row.get("worker_id"),
         lock_id: row.get("lock_id"),
         lock_expires_at: row.get("lock_expires_at"),

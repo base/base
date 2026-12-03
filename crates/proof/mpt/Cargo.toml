@@ -35,6 +35,7 @@ rand.workspace = true
 reqwest.workspace = true
 proptest.workspace = true
 tokio = { workspace = true, features = ["full"] }
+bincode = { workspace = true, features = ["serde"] }
 criterion = { workspace = true, features = ["html_reports"] }
 
 [features]

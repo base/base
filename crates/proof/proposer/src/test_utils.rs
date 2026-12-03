@@ -316,6 +316,9 @@ impl AggregateVerifierClient for MockAggregateVerifier {
     async fn game_info(&self, _: Address) -> Result<GameInfo, ContractError> {
         unimplemented!("unused in proposer tests")
     }
+    async fn parent_address(&self, _: Address) -> Result<Address, ContractError> {
+        unimplemented!("unused in proposer tests")
+    }
     async fn game_type(&self, _: Address) -> Result<u32, ContractError> {
         unimplemented!("unused in proposer tests")
     }
@@ -364,6 +367,9 @@ impl AggregateVerifierClient for MockAggregateVerifier {
         unimplemented!("unused in proposer tests")
     }
     async fn resolved_at(&self, _: Address) -> Result<u64, ContractError> {
+        unimplemented!("unused in proposer tests")
+    }
+    async fn simulate_resolve(&self, _: Address) -> Result<GameStatus, ContractError> {
         unimplemented!("unused in proposer tests")
     }
     async fn bond_recipient(&self, _: Address) -> Result<Address, ContractError> {

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use alloy_primitives::keccak256;
 use async_trait::async_trait;
@@ -15,11 +15,14 @@ use sha2::Digest;
 )]
 pub struct PreimageStore {
     /// Map of preimage keys to their values.
+    ///
+    /// Ordered by key so lookup cost is independent of the key distribution and needs no hasher
+    /// seed, which the zkVM cannot supply unpredictably.
     #[serde(with = "preimage_map_serde")]
-    pub preimage_map: HashMap<PreimageKey, Vec<u8>>,
+    pub preimage_map: BTreeMap<PreimageKey, Vec<u8>>,
 }
 
-/// Serialize/deserialize `HashMap<PreimageKey, Vec<u8>>` as a sequence of `(PreimageKey, Vec<u8>)`
+/// Serialize/deserialize `BTreeMap<PreimageKey, Vec<u8>>` as a sequence of `(PreimageKey, Vec<u8>)`
 /// pairs. This avoids the serde requirement that map keys serialize as strings.
 mod preimage_map_serde {
     use serde::{
@@ -27,10 +30,10 @@ mod preimage_map_serde {
         ser::{SerializeSeq, Serializer},
     };
 
-    use super::{Deserialize, HashMap, PreimageKey};
+    use super::{BTreeMap, Deserialize, PreimageKey};
 
     pub(super) fn serialize<S: Serializer>(
-        map: &HashMap<PreimageKey, Vec<u8>>,
+        map: &BTreeMap<PreimageKey, Vec<u8>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(Some(map.len()))?;
@@ -42,7 +45,7 @@ mod preimage_map_serde {
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<HashMap<PreimageKey, Vec<u8>>, D::Error> {
+    ) -> Result<BTreeMap<PreimageKey, Vec<u8>>, D::Error> {
         let pairs: Vec<(PreimageKey, Vec<u8>)> = Deserialize::deserialize(deserializer)?;
         Ok(pairs.into_iter().collect())
     }
@@ -381,5 +384,48 @@ mod tests {
             block_on(store.get(PreimageKey::new_keccak256([0x22; 32]))),
             Err(PreimageOracleError::InvalidPreimageKey)
         ));
+    }
+
+    /// Lookup cost must not depend on how keys hash: the store keeps keys in key order rather than
+    /// in hash buckets, so every key is found and iteration visits keys in sorted order.
+    #[test]
+    fn preimage_store_orders_keys_independent_of_key_distribution() {
+        let mut store = PreimageStore::default();
+        let keys: Vec<PreimageKey> = (0..=255u8)
+            .rev()
+            .map(|i| {
+                let value = vec![i];
+                let key = PreimageKey::new_keccak256(*keccak256(&value));
+                store.save_preimage(key, value).unwrap();
+                key
+            })
+            .collect();
+
+        for (key, i) in keys.iter().zip((0..=255u8).rev()) {
+            assert_eq!(store.preimage(*key).unwrap(), &[i]);
+        }
+        let stored: Vec<PreimageKey> = store.preimage_map.keys().copied().collect();
+        let mut sorted = keys;
+        sorted.sort();
+        assert_eq!(stored, sorted);
+    }
+
+    #[test]
+    fn preimage_store_round_trips_through_serde_and_rkyv() {
+        let mut store = PreimageStore::default();
+        for i in 0..16u8 {
+            let value = vec![i; usize::from(i) + 1];
+            store.save_preimage(PreimageKey::new_keccak256(*keccak256(&value)), value).unwrap();
+        }
+        store.save_preimage(PreimageKey::new_local(1), vec![0xaa; 8]).unwrap();
+
+        let json: PreimageStore =
+            serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+        assert_eq!(json.preimage_map, store.preimage_map);
+
+        let witness = DefaultWitnessData::from_parts(store.clone(), BlobData::default());
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&witness).unwrap();
+        let decoded = rkyv::from_bytes::<DefaultWitnessData, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(decoded.preimage_store.preimage_map, store.preimage_map);
     }
 }
