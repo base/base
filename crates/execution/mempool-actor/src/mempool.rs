@@ -274,10 +274,10 @@ impl Mempool {
         *self.shared.head.lock()
     }
 
-    /// Audits the pool and compares the read table with it, between two messages of the actor.
-    /// Walks the whole pool: for tests and diagnostics.
-    pub fn audit(&self) -> Result<(), AuditError> {
-        self.shared.mailbox.audit().unwrap_or_else(|| Err(AuditError("mempool stopped".into())))
+    /// Audits the pool and compares the read table with it, between two messages of the actor,
+    /// or `None` once the mempool stopped. Walks the whole pool: for tests and diagnostics.
+    pub fn audit(&self) -> Option<Result<(), AuditError>> {
+        self.shared.mailbox.audit()
     }
 
     /// Stops the actor and the workers; queued requests are answered as if busy.
