@@ -128,7 +128,8 @@ pub struct Mailbox {
 }
 
 impl Mailbox {
-    /// Asks for a build on `parent` and waits for the answer, or `None` if the actor stopped.
+    /// Asks for a build on `parent` and waits for the answer, or `None` if the actor stopped or
+    /// the node no longer holds `parent`.
     pub fn build(&self, parent: B256, attributes: BuildAttributes) -> Option<BuildView> {
         let (reply, answer) = mpsc::sync_channel(1);
         self.post(|queues| queues.builds.push_back(BuildRequest { parent, attributes, reply }));

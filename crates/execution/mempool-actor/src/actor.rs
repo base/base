@@ -87,14 +87,15 @@ impl Actor {
     }
 
     /// Answers a build: moves the pool to the parent, sets the block's environment (the
-    /// builder's attributes over the parent's), and hands over the Ready transactions.
+    /// builder's attributes over the parent's), and hands over the Ready transactions. A parent
+    /// the node no longer holds gets no answer, so the block carries no pool transactions, and
+    /// the pool stays where it is.
     fn build(&mut self, request: BuildRequest) {
         if self.pool.head().hash != request.parent {
-            let parent = self
-                .shared
-                .chain
-                .block(request.parent)
-                .expect("the node holds the parent of every build (ChainSource contract)");
+            let Some(parent) = self.shared.chain.block(request.parent) else {
+                error!(parent = %request.parent, "build on a block the node no longer holds: no pool transactions");
+                return;
+            };
             self.sync(parent);
         }
         let env = Env {
