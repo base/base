@@ -316,9 +316,9 @@ impl<T> Pool<T> {
             .map(|(hash, _)| Wakeable::new(&self.entries[self.by_hash[&hash]]))
     }
 
-    /// Number of Ready transactions. Walks them all.
+    /// Number of Ready transactions.
     pub fn ready_len(&self) -> usize {
-        self.order.best().count()
+        self.order.count(Status::Ready)
     }
 
     /// Marks a lane for recomputation at the end of the input.

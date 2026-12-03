@@ -58,6 +58,15 @@ the change that replaced it.
 A restart starts empty. A panic in any mempool thread stops all of them, and `Threads::join`
 returns it so the node stops.
 
+## Metrics
+
+Under the `mempool` scope, with the `metrics` feature (on by default): `alerts` by kind
+(`unexplained`, `diverged`, `code_diverged`), `resyncs`, `rewinds` (blocks),
+`build_parent_unknown`, `txs` by status (`ready`, `parked`), `busy` (submitted
+transactions answered busy because the check queue was full), and `ready_latency`: the
+seconds from a submission to its admission as Ready, the delay the pool adds before a build
+can take the transaction. Parked admissions are left out: they wait on the chain.
+
 ## API
 
 The node uses `Mempool` (`start`, `submit`, `build`, `report`, `chain_changed`, the reads,

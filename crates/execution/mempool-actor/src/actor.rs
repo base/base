@@ -2,13 +2,13 @@
 
 use std::{collections::VecDeque, slice, sync::Arc};
 
-use base_mempool::{Admission, Alert, AuditError, Config, Effects, Env, Pool, Removal};
+use base_mempool::{Admission, Alert, AuditError, Config, Effects, Env, Pool, Removal, Status};
 use base_mempool_check::{CheckError, PooledTx};
 use tracing::{error, info, warn};
 
 use crate::{
-    AdmitRequest, BuildRequest, BuildView, Candidate, ChainBlock, Mempool, Message, Rechecked,
-    Report, Shared,
+    AdmitRequest, BuildRequest, BuildView, Candidate, ChainBlock, Mempool, MempoolMetrics, Message,
+    Rechecked, Report, Shared,
 };
 
 /// A block the pool applied, with the pooled transactions it removed by consuming their slot,
@@ -83,6 +83,9 @@ impl Actor {
                 Message::Stop => return,
             }
             self.flush_rechecks();
+            let ready = self.pool.ready_len();
+            MempoolMetrics::txs("ready").set(ready as f64);
+            MempoolMetrics::txs("parked").set((self.pool.len() - ready) as f64);
         }
     }
 
@@ -94,6 +97,7 @@ impl Actor {
         if self.pool.head().hash != request.parent {
             let Some(parent) = self.shared.chain.block(request.parent) else {
                 error!(parent = %request.parent, "build on a block the node no longer holds: no pool transactions");
+                MempoolMetrics::build_parent_unknown().increment(1);
                 return;
             };
             self.sync(parent);
@@ -142,12 +146,20 @@ impl Actor {
     fn admit(&mut self, request: AdmitRequest) {
         let mut admissions = Vec::with_capacity(request.txs.len());
         let mut fxs = Vec::with_capacity(request.txs.len());
+        let mut hashes = Vec::with_capacity(request.txs.len());
         for checked in request.txs {
+            hashes.push(checked.tx().hash());
             let (admission, fx) = self.pool.admit(checked);
             admissions.push(admission);
             fxs.push(fx);
         }
         self.shared.table.apply(&fxs);
+        let latency = request.received.elapsed().as_secs_f64();
+        for hash in hashes {
+            if self.pool.get(&hash).is_some_and(|info| info.status == Status::Ready) {
+                MempoolMetrics::ready_latency().record(latency);
+            }
+        }
         let _ = request.reply.send(admissions);
         for fx in fxs {
             self.react(fx);
@@ -232,6 +244,7 @@ impl Actor {
                     let fx = self.pool.rewind(abandoned.block.block(), env);
                     self.absorb(fx);
                     self.rechecks.extend(abandoned.consumed);
+                    MempoolMetrics::rewinds().increment(1);
                 }
                 for block in blocks.into_iter().rev() {
                     let fx = self.pool.extend(block.block(), *block.env());
@@ -248,6 +261,7 @@ impl Actor {
                     to = %target.hash(),
                     "pool resyncs: the new head is beyond its last blocks",
                 );
+                MempoolMetrics::resyncs().increment(1);
                 // The target may abandon any block the pool applied.
                 for applied in self.ring.drain(..) {
                     self.rechecks.extend(applied.consumed);
@@ -293,15 +307,21 @@ impl Actor {
     /// or whose slot another transaction took).
     fn react(&mut self, fx: Effects<PooledTx>) -> Vec<Arc<PooledTx>> {
         for alert in &fx.alerts {
-            match alert {
+            let kind = match alert {
                 Alert::Unexplained(tx) => {
                     error!(tx = %tx, "builder failed a transaction the next block does not explain");
+                    "unexplained"
                 }
-                Alert::Diverged(key) => warn!(key = ?key, "pool value differs from the chain"),
+                Alert::Diverged(key) => {
+                    warn!(key = ?key, "pool value differs from the chain");
+                    "diverged"
+                }
                 Alert::CodeDiverged(address) => {
                     warn!(account = %address, "pool code hash differs from the chain");
+                    "code_diverged"
                 }
-            }
+            };
+            MempoolMetrics::alerts(kind).increment(1);
         }
         self.rechecks.extend(fx.rechecks);
         let mut consumed = Vec::new();

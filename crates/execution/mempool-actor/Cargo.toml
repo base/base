@@ -20,6 +20,7 @@ alloy-consensus = { workspace = true, optional = true }
 alloy-signer-local = { workspace = true, optional = true }
 
 # base
+base-metrics.workspace = true
 base-mempool.workspace = true
 base-mempool-check.workspace = true
 base-common-l1-fees = { workspace = true, optional = true }
@@ -27,6 +28,7 @@ base-common-genesis = { workspace = true, optional = true }
 base-common-consensus = { workspace = true, optional = true }
 
 # misc
+metrics = { workspace = true, optional = true }
 thiserror.workspace = true
 parking_lot.workspace = true
 tokio = { workspace = true, features = ["sync"] }
@@ -34,6 +36,8 @@ tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 criterion.workspace = true
+metrics.workspace = true
+metrics-util = { workspace = true, features = ["debugging"] }
 base-mempool-actor = { path = ".", features = ["test-utils"] }
 base-mempool-check = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
@@ -42,12 +46,18 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 name = "actor"
 required-features = ["test-utils"]
 
+[[test]]
+name = "metrics"
+required-features = ["test-utils", "metrics"]
+
 [[bench]]
 name = "actor"
 harness = false
 required-features = ["test-utils"]
 
 [features]
+default = ["metrics"]
+metrics = ["base-metrics/metrics", "dep:metrics"]
 test-utils = [
   "base-mempool-check/test-utils",
   "dep:alloy-signer",
