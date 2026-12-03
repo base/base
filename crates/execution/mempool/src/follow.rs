@@ -73,9 +73,11 @@ impl<T> Pool<T> {
         fx
     }
 
-    /// Parks a transaction the builder failed to include on `parent` without a reason its own
-    /// block explains. A report about a transaction that is no longer Ready is late: the pool
-    /// already parked it for a reason it knows, so the report is ignored.
+    /// Parks a transaction the builder failed to include on `parent`. The builder reports every
+    /// failure: whether an earlier transaction of its block explains it, the next block says.
+    /// If that block leaves it unexplained, [`Alert::Unexplained`] is raised then. A report
+    /// about a transaction that is no longer Ready is late: the pool already parked it for a
+    /// reason it knows, so the report is ignored.
     pub fn report(&mut self, parent: B256, hash: TxHash) -> Effects<T> {
         let mut fx = Effects::default();
         if parent == self.head.hash
@@ -86,8 +88,8 @@ impl<T> Pool<T> {
             entry.unexplained = true;
             let lane = entry.lane;
             self.unexplained.insert(id);
+            self.reported.push(id);
             self.touch_lane(lane);
-            fx.alert(Alert::Unexplained(hash));
         }
         self.settle(&mut fx);
         fx
@@ -191,6 +193,16 @@ impl<T> Pool<T> {
         self.release_unexplained(&changed_keys, &moved_lanes);
         self.bury(doomed, &mut fx);
         self.apply_env(env, &mut fx);
+        // A failure reported on this block's parent that the block did not explain. Ids are
+        // reused, but only an admission takes a free one, and an entry at a reported id that is
+        // unexplained was reported too.
+        for id in core::mem::take(&mut self.reported) {
+            if let Some(entry) = self.entries.get(id)
+                && entry.unexplained
+            {
+                fx.alert(Alert::Unexplained(entry.hash));
+            }
+        }
         self.settle(&mut fx);
         fx
     }

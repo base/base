@@ -145,7 +145,7 @@ impl core::ops::BitOr<Wait> for Waits {
 /// Something an operator must look at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Alert {
-    /// The builder reported a failure the pool cannot explain.
+    /// The builder reported a failure that the next block did not explain.
     Unexplained(TxHash),
     /// A value the pool tracks differed from what a block or a check said it was.
     Diverged(Key),

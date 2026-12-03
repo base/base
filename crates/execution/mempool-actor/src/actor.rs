@@ -127,7 +127,7 @@ impl Actor {
         }
     }
 
-    /// Parks a transaction the builder could not include.
+    /// Parks a transaction the builder failed to include.
     fn report(&mut self, report: Report) {
         let fx = self.pool.report(report.parent, report.tx);
         self.absorb(fx);
@@ -291,7 +291,7 @@ impl Actor {
         for alert in &fx.alerts {
             match alert {
                 Alert::Unexplained(tx) => {
-                    error!(tx = %tx, "builder failed a transaction the pool cannot explain");
+                    error!(tx = %tx, "builder failed a transaction the next block does not explain");
                 }
                 Alert::Diverged(key) => warn!(key = ?key, "pool value differs from the chain"),
                 Alert::CodeDiverged(address) => {

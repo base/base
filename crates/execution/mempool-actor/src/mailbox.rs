@@ -24,7 +24,7 @@ pub struct BuildRequest {
     pub reply: mpsc::SyncSender<BuildView>,
 }
 
-/// A transaction the builder failed to include on `parent`, for no reason its block explains.
+/// A transaction the builder failed to include on `parent`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Report {
     /// The parent block of the build.
@@ -60,7 +60,7 @@ pub enum Message {
     Build(BuildRequest),
     /// The chain may have moved.
     Chain,
-    /// A failure the builder cannot explain.
+    /// A transaction the builder failed to include.
     Report(Report),
     /// Pooled transactions checked again.
     Rechecked(Rechecked),
@@ -141,7 +141,7 @@ impl Mailbox {
         self.post(|queues| queues.chain = true);
     }
 
-    /// Reports a failure the builder cannot explain.
+    /// Reports a transaction the builder failed to include.
     pub fn report(&self, report: Report) {
         self.post(|queues| queues.reports.push_back(report));
     }

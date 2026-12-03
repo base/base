@@ -49,7 +49,8 @@ the change that replaced it.
   builder asks `Mempool::waiting_on(key, old, new)` for the Parked transactions whose condition
   on `key` the write flips, at a cost that follows how many it returns; the actor keeps that
   index in the read table, by threshold, from the pool's `Effects::wake`.
-  `Mempool::report` parks a transaction as unexplained.
+  `Mempool::report` parks a transaction that failed in a build; the builder reports every
+  failure, and the pool alerts if the next block does not explain it.
 - **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a
   table only the actor writes, from the pool's effects, before it answers an admission.
 

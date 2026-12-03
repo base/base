@@ -217,8 +217,10 @@ impl Mempool {
         self.shared.mailbox.build(parent, attributes)
     }
 
-    /// Reports a transaction of a build on `parent` that failed for no reason the block
-    /// explains; the pool parks it.
+    /// Reports a transaction that failed in a build on `parent`; the pool parks it. The
+    /// builder reports every failure: if the next block does not explain it, by a change to
+    /// the transaction's lane, an account it charges or a key its conditions read, the pool
+    /// raises an alert.
     pub fn report(&self, parent: B256, tx: TxHash) {
         self.shared.mailbox.report(Report { parent, tx });
     }
