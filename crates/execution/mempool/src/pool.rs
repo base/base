@@ -193,8 +193,8 @@ pub struct Ranked<'a, T> {
 /// The pool: every transaction either Ready for the next block or Parked with its reasons.
 ///
 /// Only [`Pool::admit`], [`Pool::rechecked`], [`Pool::refused`], [`Pool::extend`],
-/// [`Pool::rewind`], [`Pool::set_env`], [`Pool::report`] and [`Pool::restart`] change it. They do no I/O, read no clock and take no lock; the pool is a
-/// function of the inputs it applied.
+/// [`Pool::rewind`], [`Pool::set_env`], [`Pool::report`] and [`Pool::restart`] change it. They
+/// do no I/O, read no clock and take no lock; the pool is a function of the inputs it applied.
 #[derive(Debug)]
 pub struct Pool<T> {
     pub(crate) config: Config,

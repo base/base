@@ -142,8 +142,8 @@ impl<T> Pool<T> {
         (admission, fx)
     }
 
-    /// Removes a pooled transaction waiting for a check again that the check refused. Anything
-    /// else is left as it is.
+    /// Removes a pooled transaction waiting for a check again that the check refused, or could
+    /// not finish. Anything else is left as it is.
     pub fn refused(&mut self, hash: TxHash) -> Effects<T> {
         let mut fx = Effects::default();
         if let Some(&id) = self.by_hash.get(&hash)
@@ -364,7 +364,8 @@ impl<T> Pool<T> {
     /// it can also remove Ready transactions and transactions of the other budget, each ranked
     /// below the victim. Every entry looked at, lane suffixes included, counts toward
     /// [`Config::max_eviction_scan`](crate::Config::max_eviction_scan), so a refusal costs at
-    /// most that many steps.
+    /// most that many steps. A transaction being checked again is Parked, so it goes first;
+    /// eviction ends its identity, and it returns from its check as a new arrival.
     fn make_room(
         &self,
         facts: &Facts,
