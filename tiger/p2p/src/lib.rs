@@ -3,8 +3,8 @@
 mod noise;
 pub use noise::{
     ACT_ONE_LEN, ACT_THREE_LEN, ACT_TWO_LEN, AwaitingActThree, CipherState, HANDSHAKE_VERSION,
-    Initiator, LENGTH_HEADER_LEN, MAX_MESSAGE_LEN, NoiseError, PROTOCOL_NAME, Receiver, Responder,
-    Sender, Session, TAG_LEN,
+    Initiator, KEM_CIPHERTEXT_LEN, KEM_KEY_LEN, LENGTH_HEADER_LEN, MAX_MESSAGE_LEN, NoiseError,
+    PROTOCOL_NAME, Receiver, Responder, Sender, Session, TAG_LEN,
 };
 
 mod wire;
@@ -29,6 +29,6 @@ pub use node::{
 mod driver;
 pub use driver::{
     FRAME_TIMEOUT, HANDSHAKE_TIMEOUT, Handle, IDLE_TIMEOUT, MAX_PENDING_HANDSHAKES,
-    MAX_PENDING_HANDSHAKES_PER_IP, MAX_QUEUED_BULK, MESSAGE_TIMEOUT, MAX_QUEUED_PRIORITY, Traffic, random_secret,
-    start,
+    MAX_PENDING_HANDSHAKES_PER_IP, MAX_QUEUED_BULK, MESSAGE_TIMEOUT, MAX_QUEUED_PRIORITY, Traffic,
+    random_bytes, random_secret, start,
 };

@@ -71,6 +71,8 @@ ctr = { version = "0.9.2", default-features = false }
 ring = { version = "0.17.14", default-features = false }
 getrandom = { version = "0.3.4", default-features = false }
 secp256k1 = { version = "0.31.1", default-features = false }
+# ML-KEM (FIPS 203), formally verified: tp2p's handshake and the TLS client's hybrid key exchange
+libcrux-ml-kem = { version = "0.0.12", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 # blob KZG commitments (consensus layer)

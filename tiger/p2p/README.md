@@ -4,14 +4,15 @@ tp2p is an encrypted peer-to-peer network for Base nodes. It can carry the execu
 traffic (tiger's block, header and witness sync, in place of devp2p) and the consensus layer's
 gossip of sequencer-signed unsafe payloads (in place of libp2p gossipsub), each on its own
 network. It is optional and off by default in every binary that links it. It uses std threads
-and no async runtime. Its only dependencies are `ring` and `secp256k1`, both already in tiger's
-and the base workspace's trees, so linking it adds no crate.
+and no async runtime. Its handshake is post-quantum hybrid: session keys come from both
+secp256k1 ECDH and ML-KEM-1024. Its dependencies are `ring` and `secp256k1`, already in tiger's
+and the base workspace's trees, and `libcrux-ml-kem`, the formally verified ML-KEM.
 
 ## Layers
 
 | Module | What it does |
 | --- | --- |
-| `noise` | Handshake and transport encryption: `Noise_XK_secp256k1_ChaChaPoly_SHA256`, exactly as BOLT 8 specifies, with tp2p's prologue. |
+| `noise` | Handshake and transport encryption: BOLT 8's `Noise_XK_secp256k1_ChaChaPoly_SHA256` with an ML-KEM-1024 exchange added, and tp2p's prologue. |
 | `wire` | Messages and their binary encoding; chunking of messages into Noise messages on two streams. |
 | `table` | Signed peer records from peer exchange, and whom to dial. |
 | `node` | The protocol as a sans-IO state machine: Status, ping, peer exchange, requests, gossip, scores and bans. |
@@ -22,31 +23,43 @@ deterministically from a seed.
 
 ## Handshake
 
-The handshake is BOLT 8's `Noise_XK_secp256k1_ChaChaPoly_SHA256`, unchanged except for the
-prologue:
+The handshake is BOLT 8's `Noise_XK_secp256k1_ChaChaPoly_SHA256` with two changes: tp2p's
+prologue, and an ML-KEM-1024 exchange carried in the payloads that BOLT 8 leaves empty. Its
+protocol name is `Noise_XKhfs_secp256k1+MLKEM1024_ChaChaPoly_SHA256`.
 
-- **Acts.** Act One is `-> e, es`, 50 bytes. Act Two is `<- e, ee`, 50 bytes. Act Three is
-  `-> s, se`, 66 bytes. Each starts with version byte 0.
+- **Acts.** Act One is `-> e, es` with the initiator's ephemeral ML-KEM-1024 encapsulation key
+  as its encrypted payload, 1,618 bytes. Act Two is `<- e, ee` with the responder's ML-KEM
+  ciphertext as its encrypted payload, 1,618 bytes. Act Three is `-> s, se`, 66 bytes. Each
+  starts with version byte 1. A BOLT 8 act (version 0) is refused.
 - **Keys.** Static keys are secp256k1. ECDH is SHA-256 of the compressed shared point. HKDF is
   RFC 5869 over SHA-256 with an empty info. The AEAD is ChaCha20-Poly1305 with a nonce of 32 zero
   bits followed by a 64-bit little-endian counter. All of it comes from `ring` and `secp256k1`.
+- **Post-quantum.** After Act Two, both sides mix the ML-KEM shared secret into the chaining key
+  (`ck, temp_k2 = HKDF(ck, ss)`, as Noise's hybrid forward secrecy `ekem1` token does), so Act
+  Three, the initiator's identity and every session key depend on ML-KEM and on the ECDHs. Someone
+  who records traffic now and later breaks secp256k1, for example with a quantum computer, still
+  cannot decrypt it. The responder checks the encapsulation key as FIPS 203 requires. ML-KEM-1024
+  is the CNSA 2.0 parameter set. Identities and peer records stay secp256k1, so a future quantum
+  attacker could impersonate a node in a live handshake, but not read recorded sessions. Blocks
+  carried over tp2p are authenticated by the sequencer's secp256k1 signature, as on libp2p.
 - **Prologue.** Instead of `lightning`, the prologue is 47 bytes:
-  `"tp2p/1" || chain_id (u64, big-endian) || genesis hash (32) || layer (1: execution, 2: consensus)`.
+  `"tp2p/2" || chain_id (u64, big-endian) || genesis hash (32) || layer (1: execution, 2: consensus)`.
   A peer on another chain, genesis or layer fails Act One's tag. The network id is SHA-256 of the
   prologue.
 - **Transport.** Each message is sent as an encrypted 2-byte length (18 bytes with its tag)
   followed by the encrypted message of at most 65,535 bytes. Each direction's key rotates after
   1,000 uses: `ck', k' = HKDF(ck, k)`.
-- **Test vectors.** BOLT 8 Appendix A passes with the `lightning` prologue (`noise.rs` tests): the
-  initiator and responder handshakes, every failure vector, and the 1,002 transport messages
-  across two key rotations.
+- **Test vectors.** With BOLT 8's protocol name, version and empty payloads, the same code passes
+  BOLT 8 Appendix A with the `lightning` prologue (`noise.rs` tests): the initiator and responder
+  handshakes, every failure vector, and the 1,002 transport messages across two key rotations.
 
 XK suits tp2p because a dialer always knows the key of the peer it dials, from a bootnode entry
 or a signed record. The responder's key never crosses the wire, and the initiator's key is sent
 encrypted with forward secrecy.
 
 **Replay.**
-- A replayed Act One costs the responder one ECDH and one 50-byte reply. It can never complete:
+- A replayed Act One costs the responder one ECDH, one ML-KEM encapsulation and one 1,618-byte
+  reply. It can never complete:
   Act Three needs the initiator's static and ephemeral secrets.
 - A replayed or reordered transport message fails its tag, because every message uses the next
   nonce.

@@ -11,8 +11,9 @@ repository.workspace = true
 [lints]
 workspace = true
 
-# Only crates already in both tiger's and the base workspace's lockfiles, so tp2p adds no crate to
-# either (README.md, "Dependencies").
+# `ring` and `secp256k1` are already in both tiger's and the base workspace's lockfiles;
+# `libcrux-ml-kem` is the post-quantum KEM (README.md, "Dependencies").
 [dependencies]
 ring = { workspace = true, features = ["alloc"] }
+libcrux-ml-kem = { workspace = true, features = ["mlkem1024"] }
 secp256k1 = { workspace = true, features = ["std", "global-context"] }

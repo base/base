@@ -37,6 +37,7 @@ serde_json = { workspace = true, features = ["std", "raw_value"] }
 # L1 access and derivation (src/l1, src/derive)
 rustls.workspace = true
 webpki-roots.workspace = true
+libcrux-ml-kem = { workspace = true, features = ["mlkem768"] }
 async-trait.workspace = true
 c-kzg = { workspace = true, features = ["std"] }
 

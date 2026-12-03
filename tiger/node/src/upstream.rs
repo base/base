@@ -134,14 +134,7 @@ impl Upstream {
             return Err(format!("upstream {url}: no host"));
         }
         let tls = tls.then(|| {
-            let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map(|builder| {
-                    Arc::new(builder.with_root_certificates(roots).with_no_client_auth())
-                })
-                .map_err(|error| format!("upstream {url}: tls: {error}"))
+            base_tiger_cl::tls_config().map_err(|error| format!("upstream {url}: tls: {error}"))
         });
         Ok(Self { host: host.to_owned(), port, path: path.to_owned(), tls: tls.transpose()? })
     }

@@ -4,6 +4,7 @@ mod engine;
 pub use engine::{Engine, EngineError};
 
 mod http;
+pub use http::{X25519MlKem768, tls_config};
 
 mod l1;
 pub use l1::{

@@ -1,13 +1,20 @@
 //! A minimal HTTP/1.1 client for the L1 execution and beacon APIs: plain or TLS (rustls with the
-//! `ring` provider and the Mozilla roots), keep-alive connections reused across requests, and a
-//! deadline on every request. Copied from the node package's upstream client and simplified; this
-//! crate must not depend on the node package.
+//! `ring` provider, the Mozilla roots and a post-quantum hybrid key exchange), keep-alive
+//! connections reused across requests, and a deadline on every request. Copied from the node
+//! package's upstream client and simplified; this crate must not depend on the node package.
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpStream, ToSocketAddrs},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
+};
+
+use libcrux_ml_kem::mlkem768::{self, MlKem768Ciphertext, MlKem768PrivateKey};
+use ring::rand::{SecureRandom, SystemRandom};
+use rustls::{
+    NamedGroup,
+    crypto::{ActiveKeyExchange, SharedSecret, SupportedKxGroup},
 };
 
 /// The largest response read (a JSON-RPC batch of L1 blocks with their receipts is tens of MiB).
@@ -220,13 +227,88 @@ impl Http {
     }
 }
 
-/// The TLS client configuration for `https://` endpoints: rustls with the `ring` provider,
-/// verifying against the Mozilla roots.
-pub(crate) fn tls_config() -> Result<Arc<rustls::ClientConfig>, rustls::Error> {
+/// The TLS client configuration for `https://` endpoints (the L1 APIs, an RPC forward target, a
+/// stateless upstream): rustls with the `ring` provider, verifying against the Mozilla roots, and
+/// the post-quantum hybrid [`X25519MlKem768`] as the preferred key exchange.
+pub fn tls_config() -> Result<Arc<rustls::ClientConfig>, rustls::Error> {
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?;
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups.insert(0, &X25519MlKem768);
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()?;
     Ok(Arc::new(builder.with_root_certificates(roots).with_no_client_auth()))
+}
+
+/// TLS 1.3's `X25519MLKEM768` key exchange (RFC 10024): ML-KEM-768 and X25519 together, so a
+/// recorded session stays secret unless both break. It is the hybrid public endpoints serve. The
+/// ClientHello also carries a plain X25519 share, so a server without it costs no extra round trip.
+#[derive(Debug)]
+pub struct X25519MlKem768;
+
+/// An ML-KEM-768 ciphertext, the first part of the server's `X25519MLKEM768` share.
+const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
+
+impl SupportedKxGroup for X25519MlKem768 {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
+        let mut seed = [0u8; 64];
+        SystemRandom::new().fill(&mut seed).map_err(|_| rustls::Error::FailedToGetRandomBytes)?;
+        let (private, public) = mlkem768::generate_key_pair(seed).into_parts();
+        let x25519 = rustls::crypto::ring::kx_group::X25519.start()?;
+        let mut share = public.as_slice().to_vec();
+        share.extend_from_slice(x25519.pub_key());
+        Ok(Box::new(HybridExchange { private, x25519, share }))
+    }
+
+    fn name(&self) -> NamedGroup {
+        NamedGroup::X25519MLKEM768
+    }
+
+    fn usable_for_version(&self, version: rustls::ProtocolVersion) -> bool {
+        version == rustls::ProtocolVersion::TLSv1_3
+    }
+}
+
+/// A started `X25519MLKEM768` exchange: the ML-KEM decapsulation key, the X25519 exchange, and
+/// the client's share (encapsulation key, then X25519 key).
+struct HybridExchange {
+    private: MlKem768PrivateKey,
+    x25519: Box<dyn ActiveKeyExchange>,
+    share: Vec<u8>,
+}
+
+impl ActiveKeyExchange for HybridExchange {
+    /// The server's share is the ML-KEM ciphertext and its X25519 key; the secret is the ML-KEM
+    /// shared secret followed by the X25519 one.
+    fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, rustls::Error> {
+        let invalid = || rustls::Error::PeerMisbehaved(rustls::PeerMisbehaved::InvalidKeyShare);
+        if peer.len() != MLKEM768_CIPHERTEXT_LEN + 32 {
+            return Err(invalid());
+        }
+        let (ciphertext, x25519) = peer.split_at(MLKEM768_CIPHERTEXT_LEN);
+        let ciphertext = MlKem768Ciphertext::try_from(ciphertext).map_err(|_| invalid())?;
+        let mut secret = mlkem768::decapsulate(&self.private, &ciphertext).to_vec();
+        secret.extend_from_slice(self.x25519.complete(x25519)?.secret_bytes());
+        Ok(SharedSecret::from(secret))
+    }
+
+    fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
+        Some((NamedGroup::X25519, self.x25519.pub_key()))
+    }
+
+    fn complete_hybrid_component(
+        self: Box<Self>,
+        peer: &[u8],
+    ) -> Result<SharedSecret, rustls::Error> {
+        self.x25519.complete(peer)
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        &self.share
+    }
+
+    fn group(&self) -> NamedGroup {
+        NamedGroup::X25519MLKEM768
+    }
 }
 
 /// Reads an HTTP/1.1 response: its status code, whether the connection stays open after it, and

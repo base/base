@@ -45,6 +45,10 @@ impl Rng {
         (0..n).map(|_| self.next() as u8).collect()
     }
 
+    fn array<const N: usize>(&mut self) -> [u8; N] {
+        std::array::from_fn(|_| self.next() as u8)
+    }
+
     fn secret(&mut self) -> SecretKey {
         loop {
             let mut bytes = [0u8; 32];
@@ -240,8 +244,8 @@ fn handshake(seed: u64, iters: u64) -> Result<(), String> {
         let (initiator_key, responder_key) = (rng.secret(), rng.secret());
         let responder_pub = PublicKey::from_secret_key(SECP256K1, &responder_key);
         let (initiator, act_one) =
-            Initiator::new(initiator_key, &responder_pub, &prologue, rng.secret());
-        let responder = Responder::new(responder_key, &prologue, rng.secret());
+            Initiator::new(initiator_key, &responder_pub, &prologue, rng.secret(), rng.array());
+        let responder = Responder::new(responder_key, &prologue, rng.secret(), rng.array());
         let step = rng.below(4);
         let mut one = act_one;
         if step == 0 {
@@ -330,7 +334,7 @@ impl Peer {
         let mut stream = bind_connect(target, source)?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         let (initiator, act_one) =
-            Initiator::new(rng.secret(), key, &NETWORK.prologue(), rng.secret());
+            Initiator::new(rng.secret(), key, &NETWORK.prologue(), rng.secret(), rng.array());
         stream.write_all(&act_one)?;
         let mut two = [0u8; ACT_TWO_LEN];
         stream.read_exact(&mut two)?;

@@ -284,14 +284,18 @@ impl Handle {
 
 /// Fresh random secret key from the operating system.
 pub fn random_secret() -> SecretKey {
-    let rng = SystemRandom::new();
     loop {
-        let mut bytes = [0u8; 32];
-        rng.fill(&mut bytes).expect("operating system randomness is available");
-        if let Ok(key) = SecretKey::from_byte_array(bytes) {
+        if let Ok(key) = SecretKey::from_byte_array(random_bytes()) {
             return key;
         }
     }
+}
+
+/// `N` bytes from the operating system's randomness, such as an ML-KEM seed.
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
+    SystemRandom::new().fill(&mut bytes).expect("operating system randomness is available");
+    bytes
 }
 
 fn random_u64() -> u64 {
@@ -663,7 +667,8 @@ fn accept(
     stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let mut act1 = [0u8; ACT_ONE_LEN];
     read_exact_by(&mut stream, &mut act1, deadline, &shared.traffic)?;
-    let responder = Responder::new(shared.secret, &shared.prologue, random_secret());
+    let responder =
+        Responder::new(shared.secret, &shared.prologue, random_secret(), random_bytes());
     let (awaiting, act2) =
         responder.act_one(&act1).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     write_all(&mut stream, &act2, &shared.traffic)?;
@@ -681,7 +686,7 @@ fn dial(shared: &Arc<Shared>, key: PublicKey, addr: SocketAddr) {
         stream.set_nodelay(true)?;
         stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
         let (initiator, act1) =
-            Initiator::new(shared.secret, &key, &shared.prologue, random_secret());
+            Initiator::new(shared.secret, &key, &shared.prologue, random_secret(), random_bytes());
         write_all(&mut stream, &act1, &shared.traffic)?;
         let mut act2 = [0u8; ACT_TWO_LEN];
         read_exact_by(&mut stream, &mut act2, deadline, &shared.traffic)?;

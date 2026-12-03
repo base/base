@@ -65,11 +65,11 @@ impl Network {
     /// The consensus layer network (consensus nodes: unsafe payload gossip).
     pub const CONSENSUS: u8 = 2;
 
-    /// The Noise prologue: `"tp2p/1" || chain_id (u64 big-endian) || genesis (32) || layer (1)`,
+    /// The Noise prologue: `"tp2p/2" || chain_id (u64 big-endian) || genesis (32) || layer (1)`,
     /// 47 bytes.
     pub fn prologue(&self) -> Vec<u8> {
         let mut p = Vec::with_capacity(47);
-        p.extend_from_slice(b"tp2p/1");
+        p.extend_from_slice(b"tp2p/2");
         p.extend_from_slice(&self.chain_id.to_be_bytes());
         p.extend_from_slice(&self.genesis);
         p.push(self.layer);
@@ -1690,7 +1690,7 @@ mod tests {
     fn prologue_layout_is_fixed() {
         let p = NET.prologue();
         assert_eq!(p.len(), 47);
-        assert_eq!(&p[..6], b"tp2p/1");
+        assert_eq!(&p[..6], b"tp2p/2");
         assert_eq!(&p[6..14], &8453u64.to_be_bytes());
         assert_eq!(p[46], Network::CONSENSUS);
     }

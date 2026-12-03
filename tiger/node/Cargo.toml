@@ -57,9 +57,8 @@ alloy-primitives = { workspace = true, features = ["std", "serde"] }
 ring.workspace = true
 secp256k1 = { workspace = true, features = ["std"] }
 
-# TLS for an https:// stateless upstream
+# TLS for an https:// stateless upstream (its configuration is base-tiger-cl's)
 rustls.workspace = true
-webpki-roots.workspace = true
 
 # tp2p, optional (feature `tp2p`)
 base-tiger-p2p = { workspace = true, optional = true }
