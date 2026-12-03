@@ -12,9 +12,10 @@ the state a check reads. reth implements it over its in-memory chain; a node wit
 its own. It starts an empty pool at the canonical head, one actor thread and the check
 workers.
 
-The node holds the parent of every build and serves state at every block it holds; a failed
-read is a node fault, logged once per batch, and the transactions whose check needed it are
-refused. A canonical head a reorg replaced before the pool read it is skipped: the pool follows
+The node serves state at every block it holds; a failed read is a node fault, logged once per
+batch, and the transactions whose check needed it are refused. A build on a parent the node no
+longer holds in memory (reth starts one on any canonical ancestor a forkchoice update names)
+gets no pool transactions, and the pool stays where it is. A canonical head a reorg replaced before the pool read it is skipped: the pool follows
 the change that replaced it.
 
 - **Actor.** The only writer of pool state. Its mailbox has one queue per message and it takes
@@ -67,8 +68,9 @@ its `BuildAttributes`. The other public types are the actor's parts.
 `tests/actor.rs` runs the mempool on `test_utils::MemoryChain` with signed transactions:
 admission and the read table, new blocks, missed notifications, reorgs of every shape with
 re-admission, the walk bound, deep gaps, forgotten blocks, fork activation (also during a
-reorg), blocks during checks, failed state reads, builds, reports and the wake index. A stress
-test races them all and audits the read table against the pool after every chain move.
+reorg), blocks during checks, failed state reads, builds (also on a parent the node dropped),
+reports and the wake index. A stress test races them all and audits the read table against the
+pool after every chain move.
 
 `cargo bench -p base-mempool-actor --features test-utils` measures admission throughput through
 the workers and the actor, the latency of a build on a full pool with and without 40k

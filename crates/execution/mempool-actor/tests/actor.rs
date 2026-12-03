@@ -384,6 +384,25 @@ async fn a_build_pulls_its_parent_and_lists_ready_txs_best_first() {
     stop(mempool, threads);
 }
 
+/// reth can start a build on a canonical ancestor it no longer holds in memory: that build gets
+/// no pool transactions, the pool stays at its head, and the next build there works.
+#[tokio::test]
+async fn a_build_on_a_parent_the_node_dropped_gets_nothing_and_leaves_the_pool() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let tx = transfer(&signer(0), 0, 2 * GWEI, GWEI);
+    mempool.submit(vec![tx.clone()]).await;
+    let ancestor = chain.tip_hash();
+    let head = chain.extend_empty(ancestor, 2);
+    advance(&mempool, &chain, head);
+    chain.forget(ancestor);
+
+    assert!(mempool.build(ancestor, chain.attributes_after(ancestor)).is_none());
+    assert_eq!(mempool.head().id().hash, head);
+    assert_eq!(view(&mempool, &chain, head).txs.len(), 1);
+    stop(mempool, threads);
+}
+
 #[tokio::test]
 async fn a_report_parks_the_transaction_until_its_state_changes() {
     let chain = chain(BaseUpgrade::Jovian);

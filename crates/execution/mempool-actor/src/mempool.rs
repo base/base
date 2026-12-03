@@ -209,10 +209,10 @@ impl Mempool {
         verdicts
     }
 
-    /// The Ready transactions at `parent` for a block with `attributes`, or `None` once the
-    /// mempool stopped. The node holds `parent` (it stores a block before building on it).
-    /// Blocks until the actor answers, so call it from the payload job's blocking thread, never
-    /// from an async task.
+    /// The Ready transactions at `parent` for a block with `attributes`, or `None` when the
+    /// node no longer holds `parent` in memory or the mempool stopped: the block then carries
+    /// no pool transactions. Blocks until the actor answers, so call it from the payload job's
+    /// blocking thread, never from an async task.
     pub fn build(&self, parent: B256, attributes: BuildAttributes) -> Option<BuildView> {
         self.shared.mailbox.build(parent, attributes)
     }

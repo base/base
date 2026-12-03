@@ -57,17 +57,17 @@ impl ChainBlock {
 /// wait on I/O: a block the node no longer holds in memory is `None`, and the pool resyncs.
 /// Check workers call [`Self::state`] on their threads.
 ///
-/// The pool relies on two promises of the node. It holds the parent of every build, and the
-/// pool stops the node if not. It serves state at every block it holds, so a failed read is a
-/// node fault: the pool logs it and refuses the transactions whose check needed it.
+/// The node may ask for a build on a block it no longer holds in memory: reth starts a payload
+/// job on any canonical ancestor a forkchoice update names. That build gets no pool
+/// transactions. The node serves state at every block it holds, so a failed read is a node
+/// fault: the pool logs it and refuses the transactions whose check needed it.
 pub trait ChainSource: Send + Sync + 'static {
     /// The hash of the canonical head.
     fn tip(&self) -> B256;
 
-    /// The block with hash `hash`, if the node holds it in memory. The parent of any block the
-    /// node asks the pool to build on must be available: the node stores a block before it
-    /// builds on it. A head [`Self::tip`] returned may be gone once a reorg replaced it: the
-    /// pool waits for the change that replaced it.
+    /// The block with hash `hash`, if the node holds it in memory. The node stores a block
+    /// before it notifies it or builds on it. A head [`Self::tip`] returned may be gone once a
+    /// reorg replaced it: the pool waits for the change that replaced it.
     fn block(&self, hash: B256) -> Option<Arc<ChainBlock>>;
 
     /// The state at the block with hash `hash`.
