@@ -46,6 +46,20 @@ modules.merge_configured(api.into_rpc())?;
 Extension payloads must serialize as a JSON map (a braced struct, not a unit struct) and must avoid
 `u128`/`i128` fields, which `serde_json` cannot represent through `#[serde(flatten)]`.
 
+### The new mempool on the builder RPC
+
+`BuilderApiImpl::with_mempool` takes the new mempool (`base-mempool-actor`) in its mode. In
+`Shadow` this pool still answers every insert, and a `ShadowBatch` submits the same
+transactions to the mempool on a task of its own, so an insert never waits on it, and counts
+each pair of answers in `mempool_shadow_verdicts`. In `On` the mempool answers instead: `null`
+for a transaction it holds, a duplicate included, otherwise an error with its reason; metering,
+transaction events and metrics stay as they are. `ValidatedTransactionExtensions::mempool_validity`
+gives the mempool the predicates and signature a payload carries.
+
+In `On` this pool is closed: `BaseTransactionValidator::with_closed` refuses every transaction
+with `BaseTxPoolError::Closed`, "this sequencer builds from the new mempool", so a
+transaction sent straight to the node is never left in a pool that does not build.
+
 ### Signed validity predicates
 
 `TransactionValidity` carries off-chain predicates separately from the signed Ethereum

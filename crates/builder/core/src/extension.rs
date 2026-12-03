@@ -1,6 +1,6 @@
 //! Builder API RPC extension for registering the `base_insertValidatedTransaction` endpoint.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::TxHash;
 use base_bundles::MeterBundleResponse;
@@ -8,6 +8,7 @@ use base_execution_txpool::{
     BuilderApiImpl, BuilderApiServer, InsertMetering, TransactionValidity,
 };
 pub use base_execution_txpool::{DEFAULT_MAX_VALIDITY_PREDICATES, ValiditySignatureMode};
+use base_mempool_actor::{MempoolMode, SharedMempool};
 use base_node_runner::{BaseNodeExtension, BaseRpcContext, FromExtensionConfig, NodeHooks};
 
 use crate::{NoopMeteringProvider, SharedMeteringProvider};
@@ -38,7 +39,11 @@ impl BuilderApiExtensionConfig {
         self,
         metering_provider: SharedMeteringProvider,
     ) -> BuilderApiExtensionArgs {
-        BuilderApiExtensionArgs { config: self, metering_provider }
+        BuilderApiExtensionArgs {
+            config: self,
+            metering_provider,
+            mempool: Arc::new(OnceLock::from(MempoolMode::Off)),
+        }
     }
 
     /// Pairs this validity config with a no-op metering cache.
@@ -60,30 +65,50 @@ pub struct BuilderApiExtensionArgs {
     pub config: BuilderApiExtensionConfig,
     /// Shared builder metering cache written on `insertValidatedTransaction`.
     pub metering_provider: SharedMeteringProvider,
+    /// The new mempool, set by the payload service before the RPC modules are built. Off
+    /// unless [`Self::with_mempool`] shares the payload service's slot.
+    pub mempool: SharedMempool,
+}
+
+impl BuilderApiExtensionArgs {
+    /// Takes the new mempool from `mempool`, the payload service's slot.
+    #[must_use]
+    pub fn with_mempool(mut self, mempool: SharedMempool) -> Self {
+        self.mempool = mempool;
+        self
+    }
 }
 
 /// Extension that registers the Builder API RPC module (`base_insertValidatedTransaction`).
 ///
 /// Its configuration controls predicate limits and validity-signature authorization.
-/// Ordinary validated transactions remain available in all modes.
+/// Ordinary validated transactions remain available in all modes. The new mempool, in shadow
+/// mode, gets every insert too; once on, it answers them.
 #[derive(Debug, Clone)]
 pub struct BuilderApiExtension {
     config: BuilderApiExtensionConfig,
     metering_provider: SharedMeteringProvider,
+    mempool: SharedMempool,
 }
 
 impl BaseNodeExtension for BuilderApiExtension {
     fn apply(self: Box<Self>, builder: NodeHooks) -> NodeHooks {
         let config = self.config;
         let metering_provider = self.metering_provider;
+        let mempool = self.mempool;
         builder.add_rpc_module(move |ctx: &mut BaseRpcContext<'_>| {
+            let mempool = mempool
+                .get()
+                .cloned()
+                .expect("the payload service sets the mempool before the RPC modules are built");
             let api = BuilderApiImpl::<_, TransactionValidity>::with_extensions(
                 ctx.pool().clone(),
                 true,
                 config.max_validity_predicates,
             )
             .with_validity_signature_mode(config.validity_signature_mode)
-            .with_metering_cache(Arc::new(InsertMeteringAdapter(Arc::clone(&metering_provider))));
+            .with_metering_cache(Arc::new(InsertMeteringAdapter(Arc::clone(&metering_provider))))
+            .with_mempool(mempool);
             ctx.modules.merge_configured(api.into_rpc())?;
             Ok(())
         })
@@ -94,7 +119,11 @@ impl FromExtensionConfig for BuilderApiExtension {
     type Config = BuilderApiExtensionArgs;
 
     fn from_config(args: Self::Config) -> Self {
-        Self { config: args.config, metering_provider: args.metering_provider }
+        Self {
+            config: args.config,
+            metering_provider: args.metering_provider,
+            mempool: args.mempool,
+        }
     }
 }
 

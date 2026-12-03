@@ -15,26 +15,33 @@ pub enum Verdict {
 }
 
 /// Why a transaction is refused for now.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Later {
     /// The pool refused it for now.
+    #[error(transparent)]
     Pool(NotNow),
     /// The rules of the next block refuse it; a later head may accept it.
+    #[error(transparent)]
     Head(Retryable),
     /// The check queue is full, or the pool is stopping.
+    #[error("the mempool is busy")]
     Busy,
     /// Reading state for the check failed.
+    #[error("reading state failed")]
     State,
     /// The pool's head moved under every check of it.
+    #[error("the chain moved under every check")]
     HeadMoving,
 }
 
 /// Why a transaction is refused for good.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refused {
     /// The pool refused it for good.
+    #[error(transparent)]
     Pool(Final),
     /// The check found it invalid.
+    #[error(transparent)]
     Invalid(Invalid),
 }
 

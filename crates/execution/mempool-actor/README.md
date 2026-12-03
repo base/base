@@ -65,7 +65,10 @@ Under the `mempool` scope, with the `metrics` feature (on by default): `alerts` 
 `build_parent_unknown`, `txs` by status (`ready`, `parked`), `busy` (submitted
 transactions answered busy because the check queue was full), and `ready_latency`: the
 seconds from a submission to its admission as Ready, the delay the pool adds before a build
-can take the transaction. Parked admissions are left out: they wait on the chain.
+can take the transaction. Parked admissions are left out: they wait on the chain. In shadow
+mode the node records `shadow_verdicts`: each builder submission by the answer of its own pool
+(`accepted`, which includes one it already held, or `rejected`) and the mempool's (`held`,
+`not_now`, `final`).
 
 ## API
 
