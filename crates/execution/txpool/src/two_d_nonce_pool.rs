@@ -894,7 +894,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                     extra_exec.pop_first();
                 }
                 if candidate_local == inserted_is_local {
-                    displaced_exec_tip = Some(candidate_tip);
+                    displaced_exec_tip = Some(
+                        displaced_exec_tip.map_or(candidate_tip, |prev| prev.max(candidate_tip)),
+                    );
                 }
                 hash
             };

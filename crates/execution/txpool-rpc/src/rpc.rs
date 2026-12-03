@@ -28,7 +28,7 @@ use reth_rpc_eth_types::EthApiError;
 use reth_storage_api::BlockReaderIdExt;
 use reth_transaction_pool::{
     AddedTransactionOutcome, BlobStore, PoolTransaction, TransactionOrdering, TransactionOrigin,
-    TransactionPool, TransactionValidator, noop::NoopTransactionPool,
+    TransactionPool, TransactionValidator,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
@@ -275,25 +275,9 @@ where
     }
 }
 
-#[async_trait]
-impl ValidityTransactionPool for NoopTransactionPool<BasePooledTransaction> {
-    async fn add_validity_transaction(
-        &self,
-        origin: TransactionOrigin,
-        transaction: BasePooledTransaction,
-    ) -> Result<AddedTransactionOutcome, ValidityAdmissionError> {
-        TransactionPool::add_transaction(self, origin, transaction)
-            .await
-            .map_err(ValidityAdmissionError::Pool)
-    }
-}
-
 /// Local mempool-ingress implementation for validity-bearing transactions.
 #[derive(Debug, Clone)]
-pub struct SendRawTransactionValidityApiImpl<
-    Provider,
-    Pool = NoopTransactionPool<BasePooledTransaction>,
-> {
+pub struct SendRawTransactionValidityApiImpl<Provider, Pool> {
     provider: Provider,
     pool: Pool,
     max_validity_predicates: usize,
@@ -646,7 +630,6 @@ mod tests {
     use reth_provider::test_utils::MockEthProvider;
     use reth_transaction_pool::{
         PoolTransaction, TransactionOrigin,
-        noop::NoopTransactionPool,
         test_utils::{MockTransaction, testing_pool},
     };
     use serde_json::{self, json};
@@ -852,11 +835,20 @@ mod tests {
             .with_genesis_block()
     }
 
-    fn validity_pool() -> NoopTransactionPool<BasePooledTransaction> {
-        NoopTransactionPool::<BasePooledTransaction>::new()
+    fn validity_pool() -> MockValidityTransactionPool {
+        let mut pool = MockValidityTransactionPool::new();
+        pool.expect_add_validity_transaction().returning(|_, tx| {
+            Err(ValidityAdmissionError::Pool(reth_transaction_pool::error::PoolError::other(
+                *tx.hash(),
+                "mock validity pool rejects by default",
+            )))
+        });
+        pool
     }
 
-    fn validity_rpc<Provider>(provider: Provider) -> SendRawTransactionValidityApiImpl<Provider>
+    fn validity_rpc<Provider>(
+        provider: Provider,
+    ) -> SendRawTransactionValidityApiImpl<Provider, MockValidityTransactionPool>
     where
         Provider: BlockReaderIdExt + ChainSpecProvider<ChainSpec: Upgrades> + 'static,
     {

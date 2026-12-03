@@ -109,14 +109,6 @@ pub enum ValidityAdmissionError {
 }
 
 impl ValidityAdmissionError {
-    /// Returns the hash of the rejected transaction.
-    pub const fn hash(&self) -> TxHash {
-        match self {
-            Self::PoolFull { hash, .. } => *hash,
-            Self::Pool(error) => error.hash,
-        }
-    }
-
     /// Collapses the error back into reth's [`PoolError`] representation.
     pub fn into_pool_error(self) -> PoolError {
         match self {
