@@ -3,7 +3,7 @@
 use std::{
     num::NonZeroUsize,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -64,21 +64,6 @@ fn advance(mempool: &Mempool, chain: &MemoryChain, hash: B256) {
     chain.set_tip(hash);
     mempool.chain_changed();
     wait_for("the pool to reach the tip", || mempool.head().id().hash == hash);
-}
-
-/// Adds empty blocks on the tip, one at a time, until `done`. A transaction whose state read
-/// failed is checked again once the head moves, and the failed result may reach the pool after
-/// the next block.
-fn advance_until(
-    mempool: &Mempool,
-    chain: &MemoryChain,
-    what: &str,
-    mut done: impl FnMut() -> bool,
-) {
-    wait_for(what, || {
-        advance(mempool, chain, chain.extend_empty(chain.tip_hash(), 1));
-        done()
-    });
 }
 
 fn status(mempool: &Mempool, submission: &Submission) -> Option<Status> {
@@ -593,23 +578,21 @@ fn failing() -> (Arc<FailingChain>, Mempool, Threads) {
     (chain, mempool, threads)
 }
 
-/// A check again refused by the rules removes the transaction; one whose state read failed
-/// is kept and checked again once the head moves: a pooled transaction stays Parked, and one a
-/// reorg took out waits outside the pool.
+/// A check again refused by the rules removes the transaction, and so does one whose state
+/// read failed at the pool's head: the node serves state at its head, so the failure is a node
+/// fault, not a reason to keep a transaction nobody can check.
 #[tokio::test]
-async fn a_failed_state_read_loses_no_transaction_checked_again() {
+async fn a_failed_state_read_at_the_head_refuses_the_transaction_checked_again() {
     let (chain, mempool, threads) = failing();
-    let (alice, bob, carol) = (signer(0), signer(1), signer(2));
+    let (alice, carol) = (signer(0), signer(2));
     let delegated = transfer(&alice, 0, 2 * GWEI, GWEI);
-    let included = transfer(&bob, 0, 2 * GWEI, GWEI);
     let deployed = transfer(&carol, 0, 2 * GWEI, GWEI);
-    let txs = vec![delegated.clone(), included.clone(), deployed.clone()];
-    assert_eq!(mempool.submit(txs).await, vec![Verdict::Held; 3]);
-    let genesis = chain.inner.tip_hash();
+    let txs = vec![delegated.clone(), deployed.clone()];
+    assert_eq!(mempool.submit(txs).await, vec![Verdict::Held; 2]);
 
     // Code lands on Carol's account: her transaction is refused when checked again.
     let carol_address = carol.address();
-    let deployment = chain.inner.child(genesis, Vec::new(), move |state| {
+    let deployment = chain.inner.child(chain.inner.tip_hash(), Vec::new(), move |state| {
         state.set_code(carol_address, Bytes::from_static(&[0x60, 0x00]));
     });
     advance(&mempool, &chain.inner, deployment);
@@ -619,25 +602,80 @@ async fn a_failed_state_read_loses_no_transaction_checked_again() {
     chain.failing.store(true, Ordering::Relaxed);
     let alice_address = alice.address();
     let delegation = [&[0xef, 0x01, 0x00][..], CONTRACT.as_slice()].concat();
-    let abandoned = chain.inner.child(deployment, vec![hash_of(&included)], move |state| {
+    let block = chain.inner.child(deployment, Vec::new(), move |state| {
         state.set_code(alice_address, delegation.into());
-        state.set_nonce(bob.address(), 1);
     });
-    advance(&mempool, &chain.inner, abandoned);
-    wait_for("the failed read", || chain.failures.load(Ordering::Relaxed) >= 1);
-    assert_eq!(status(&mempool, &delegated), Some(Status::Parked));
-
-    // A reorg takes out Bob's transaction while reads still fail.
-    let other = chain.inner.extend_empty(deployment, 2);
-    advance(&mempool, &chain.inner, other);
-    wait_for("another failed read", || chain.failures.load(Ordering::Relaxed) >= 2);
-    assert_eq!(status(&mempool, &included), None);
-
-    chain.failing.store(false, Ordering::Relaxed);
-    advance_until(&mempool, &chain.inner, "both transactions to be back", || {
-        status(&mempool, &delegated) == Some(Status::Ready)
-            && status(&mempool, &included) == Some(Status::Ready)
+    advance(&mempool, &chain.inner, block);
+    wait_for("the delegated account's transaction to leave", || {
+        status(&mempool, &delegated).is_none()
     });
+    assert_eq!(chain.failures.load(Ordering::Relaxed), 1);
+    stop(mempool, threads);
+}
+
+/// A chain that reorgs to `to` while a check reads state at `at`, then serves the read at `at`.
+/// Hand-rolled: it moves the chain from inside a check in flight, which `automock` expectations
+/// set before the run cannot follow.
+#[derive(Debug)]
+struct ReorgOnRead {
+    inner: Arc<MemoryChain>,
+    mempool: OnceLock<Mempool>,
+    trigger: Mutex<Option<(B256, B256)>>,
+}
+
+impl ChainSource for ReorgOnRead {
+    fn tip(&self) -> B256 {
+        self.inner.tip()
+    }
+
+    fn block(&self, hash: B256) -> Option<Arc<ChainBlock>> {
+        self.inner.block(hash)
+    }
+
+    fn state(&self, hash: B256) -> Result<Box<dyn State>, StateError> {
+        let fire = {
+            let mut trigger = self.trigger.lock().unwrap();
+            if trigger.is_some_and(|(at, _)| at == hash) { trigger.take() } else { None }
+        };
+        if let Some((_, to)) = fire {
+            advance(self.mempool.get().unwrap(), &self.inner, to);
+        }
+        self.inner.state(hash)
+    }
+}
+
+/// A refusal computed at a block a reorg abandoned during the check says nothing of the pool's
+/// head: the transaction is checked again there, and kept.
+#[tokio::test]
+async fn a_refusal_from_a_head_the_pool_left_is_checked_again() {
+    let inner = chain(BaseUpgrade::Jovian);
+    let chain = Arc::new(ReorgOnRead {
+        inner: Arc::clone(&inner),
+        mempool: OnceLock::new(),
+        trigger: Mutex::new(None),
+    });
+    let (mempool, threads) = start_on(Arc::clone(&chain) as Arc<dyn ChainSource>, config());
+    chain.mempool.set(mempool.clone()).unwrap();
+    let carol = signer(2);
+    let tx = transfer(&carol, 0, 2 * GWEI, GWEI);
+    assert_eq!(submit_one(&mempool, &tx).await, Verdict::Held);
+
+    // B1 puts code on Carol's account, its sibling does not. While Carol's transaction is
+    // checked again at B1, the chain reorgs to the sibling.
+    let genesis = inner.tip_hash();
+    let carol_address = carol.address();
+    let with_code = inner.child(genesis, Vec::new(), move |state| {
+        state.set_code(carol_address, Bytes::from_static(&[0x60, 0x00]));
+    });
+    let sibling = inner.child(genesis, Vec::new(), |_| {});
+    *chain.trigger.lock().unwrap() = Some((with_code, sibling));
+    inner.set_tip(with_code);
+    mempool.chain_changed();
+    wait_for("the reorg", || mempool.head().id().hash == sibling);
+    wait_for("the transaction to be Ready at the sibling", || {
+        status(&mempool, &tx) == Some(Status::Ready)
+    });
+    assert!(chain.trigger.lock().unwrap().is_none(), "the check at B1 ran");
     stop(mempool, threads);
 }
 
@@ -681,8 +719,8 @@ async fn a_panic_in_the_actor_stops_every_mempool_thread() {
 }
 
 /// The pool follows a walk of up to [`Actor::REORG_DEPTH`] blocks block by block, checking
-/// nothing again, and resyncs beyond it. State reads fail throughout, so a transaction the pool
-/// dropped stays out until they work again.
+/// nothing again, and resyncs beyond it. State reads fail throughout, so any check again would
+/// show as a failed read.
 #[tokio::test]
 async fn a_walk_of_the_reorg_depth_is_followed_and_one_more_block_resyncs() {
     let (chain, mempool, threads) = failing();
@@ -697,13 +735,8 @@ async fn a_walk_of_the_reorg_depth_is_followed_and_one_more_block_resyncs() {
 
     let resynced = chain.inner.extend_empty(followed, Actor::REORG_DEPTH + 1);
     advance(&mempool, &chain.inner, resynced);
-    wait_for("the failed read", || chain.failures.load(Ordering::Relaxed) >= 1);
     assert_eq!(status(&mempool, &tx), None, "the resync dropped it");
-
-    chain.failing.store(false, Ordering::Relaxed);
-    advance_until(&mempool, &chain.inner, "the transaction to be back", || {
-        status(&mempool, &tx) == Some(Status::Ready)
-    });
+    wait_for("the failed read", || chain.failures.load(Ordering::Relaxed) >= 1);
     stop(mempool, threads);
 }
 
@@ -726,14 +759,10 @@ async fn a_reorg_forking_at_the_oldest_kept_block_rewinds() {
     chain.failing.store(true, Ordering::Relaxed);
     let other = chain.inner.extend_empty(genesis, 1);
     advance(&mempool, &chain.inner, other);
-    wait_for("the failed read", || chain.failures.load(Ordering::Relaxed) >= 1);
-    assert_eq!(status(&mempool, &kept), Some(Status::Ready), "no resync");
-    assert_eq!(status(&mempool, &included), None);
-
-    chain.failing.store(false, Ordering::Relaxed);
-    advance_until(&mempool, &chain.inner, "the included transaction to be back", || {
-        status(&mempool, &included) == Some(Status::Ready)
+    wait_for("the included transaction's failed read", || {
+        chain.failures.load(Ordering::Relaxed) >= 1
     });
+    assert_eq!(status(&mempool, &kept), Some(Status::Ready), "no resync");
     stop(mempool, threads);
 }
 

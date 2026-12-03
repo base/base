@@ -13,8 +13,8 @@ its own. It starts an empty pool at the canonical head, one actor thread and the
 workers.
 
 The node holds its canonical head and the parent of every build, and serves state at every
-block it holds; a failed read is a node fault, logged, and the transaction is checked again
-once the head moves.
+block it holds; a failed read is a node fault, logged once per batch, and the transactions
+whose check needed it are refused.
 
 - **Actor.** The only writer of pool state. Its mailbox has one queue per message and it takes
   one message at a time, by priority: Build, Chain, Report, Rechecked, Admit, Audit. A build
@@ -37,10 +37,9 @@ once the head moves.
   it out of the pool. A pooled one stays pooled and Parked until its result is back, keeping
   its place; a refusal removes it. A walk longer than 64 blocks, or through a block the node no
   longer holds, resyncs: the pool drops everything, restarts at the new head, and checks again
-  every transaction it held or that an applied block consumed. No transaction is lost to a
-  check that could not finish: a result from a head the pool left is checked again at once, and
-  one whose state read failed is checked again once the head moves. Builds meanwhile read the
-  pool as it is, at their parent.
+  every transaction it held or that an applied block consumed. A batch checked at a head the
+  pool has left is checked again at once, whatever its results: a refusal counts only at the
+  pool's head. Builds meanwhile read the pool as it is, at their parent.
 - **Build.** `Mempool::build(parent, attributes)` blocks until the pool is at `parent`, then
   returns a `BuildView`: the Ready transactions there, best first, with their standing. The
   block's environment is the builder's `BuildAttributes` (timestamp, per-transaction gas limit)

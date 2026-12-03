@@ -59,8 +59,8 @@ impl ChainBlock {
 ///
 /// The pool relies on two promises of the node. It holds its canonical head and the parent of
 /// every build, and the pool stops the node if not. It serves state at every block it holds,
-/// so a failed read is a node fault: the pool logs it and checks the transaction again once
-/// the head moves.
+/// so a failed read is a node fault: the pool logs it and refuses the transactions whose
+/// check needed it.
 pub trait ChainSource: Send + Sync + 'static {
     /// The hash of the canonical head.
     fn tip(&self) -> B256;

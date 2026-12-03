@@ -5,9 +5,10 @@ use std::{
     sync::{Arc, mpsc},
 };
 
+use alloy_eips::BlockNumHash;
 use alloy_primitives::{B256, TxHash};
 use base_mempool::{Admission, AuditError, Checked};
-use base_mempool_check::{CheckError, PooledTx};
+use base_mempool_check::{CheckError, PooledTx, StateError};
 use parking_lot::{Condvar, Mutex};
 
 use crate::{BuildAttributes, BuildView};
@@ -41,8 +42,16 @@ pub struct AdmitRequest {
     pub reply: mpsc::SyncSender<Vec<Admission>>,
 }
 
-/// A pooled transaction checked again, with the check's result.
-pub type Rechecked = (Arc<PooledTx>, Result<Checked<PooledTx>, CheckError>);
+/// Pooled transactions checked again at one head, with the checks' results.
+#[derive(Debug)]
+pub struct Rechecked {
+    /// The head the checks read at.
+    pub at: BlockNumHash,
+    /// The transactions, in order.
+    pub txs: Vec<Arc<PooledTx>>,
+    /// One result per transaction, in order, or the error of the state read they all needed.
+    pub results: Result<Vec<Result<Checked<PooledTx>, CheckError>>, StateError>,
+}
 
 /// The next message for the actor.
 #[derive(Debug)]
@@ -54,7 +63,7 @@ pub enum Message {
     /// A failure the builder cannot explain.
     Report(Report),
     /// Pooled transactions checked again.
-    Rechecked(Vec<Rechecked>),
+    Rechecked(Rechecked),
     /// Admit a batch.
     Admit(AdmitRequest),
     /// Compare the read table with the pool, and audit the pool.
@@ -69,7 +78,7 @@ pub struct Queues {
     builds: VecDeque<BuildRequest>,
     chain: bool,
     reports: VecDeque<Report>,
-    rechecked: VecDeque<Vec<Rechecked>>,
+    rechecked: VecDeque<Rechecked>,
     admits: VecDeque<AdmitRequest>,
     audits: VecDeque<mpsc::SyncSender<Result<(), AuditError>>>,
     stopping: bool,
@@ -137,8 +146,8 @@ impl Mailbox {
     }
 
     /// Hands over the results of checks again, without waiting: they are bounded by the pool.
-    pub fn rechecked(&self, results: Vec<Rechecked>) {
-        self.post(|queues| queues.rechecked.push_back(results));
+    pub fn rechecked(&self, batch: Rechecked) {
+        self.post(|queues| queues.rechecked.push_back(batch));
     }
 
     /// Admits a batch and waits for the answers, or `None` if the actor stopped.
@@ -209,7 +218,11 @@ mod tests {
         queues.admits.push_back(AdmitRequest { txs: Vec::new(), reply: admit_reply.clone() });
         queues.admits.push_back(AdmitRequest { txs: Vec::new(), reply: admit_reply });
         queues.reports.push_back(Report { parent: B256::ZERO, tx: TxHash::ZERO });
-        queues.rechecked.push_back(Vec::new());
+        queues.rechecked.push_back(Rechecked {
+            at: chain.id(chain.tip_hash()),
+            txs: Vec::new(),
+            results: Ok(Vec::new()),
+        });
         let (audit_reply, _audit) = mpsc::sync_channel(1);
         queues.audits.push_back(audit_reply);
         queues.chain = true;
