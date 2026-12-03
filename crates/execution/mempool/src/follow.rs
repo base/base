@@ -1,12 +1,14 @@
 //! Following the chain: applying a block's changes in either direction, and the next block's
 //! environment. Both go through one path that sets values and visits the conditions they flip.
 
+use std::sync::Arc;
+
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{B256, TxHash, U256, map::HashSet};
 
 use crate::{
     AccountIdx, Alert, Block, CondKind, CondRef, Direction, Effects, EntryId, Env, Key, LaneId,
-    LaneIdx, LaneKey, Pool, Removal, Status,
+    LaneIdx, LaneKey, Pool, Removal, Removed, Status,
 };
 
 impl<T> Pool<T> {
@@ -52,13 +54,22 @@ impl<T> Pool<T> {
     /// caller checks each dropped transaction again at `head`, and each returns as a new arrival.
     pub fn restart(&mut self, head: BlockNumHash, env: Env) -> Effects<T> {
         let mut fx = Effects::default();
-        let ids: Vec<EntryId> = self.entries.ids().collect();
-        for id in ids {
-            self.remove(id, Removal::Resync, &mut fx);
-        }
-        self.head = head;
-        self.apply_env(env, &mut fx);
-        self.settle(&mut fx);
+        fx.removed = self
+            .entries
+            .iter()
+            .map(|(_, entry)| Removed {
+                hash: entry.hash,
+                tx: Arc::clone(&entry.tx),
+                reason: Removal::Resync,
+            })
+            .collect();
+        fx.wake = self
+            .lanes
+            .iter()
+            .filter_map(|(_, lane)| lane.wakeable)
+            .map(|hash| (hash, None))
+            .collect();
+        *self = Self::new(self.config, head, env);
         fx
     }
 
