@@ -634,7 +634,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "base-common-base-tx"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-primitives",
  "base-common-consensus",
@@ -642,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "base-common-blobs"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "base-common-chains"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-chains",
  "alloy-eips",
@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "base-common-consensus"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -688,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "base-common-evm"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -707,11 +707,11 @@ dependencies = [
 
 [[package]]
 name = "base-common-flz"
-version = "0.0.0"
+version = "1.7.0"
 
 [[package]]
 name = "base-common-genesis"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "base-common-l1-fees"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-primitives",
  "base-common-flz",
@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "base-common-precompiles"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-evm",
  "alloy-primitives",
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "base-common-rpc-types-engine"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "base-consensus-derive"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "base-consensus-upgrades"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -800,11 +800,11 @@ dependencies = [
 
 [[package]]
 name = "base-metrics"
-version = "0.0.0"
+version = "1.7.0"
 
 [[package]]
 name = "base-precompile-abi"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -812,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "base-precompile-macros"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-primitives",
  "proc-macro2",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "base-precompile-storage"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-evm",
  "alloy-primitives",
@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -869,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-driver"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-executor"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-mpt"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-preimage"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-primitives",
  "async-trait",
@@ -932,7 +932,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-primitives"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-chains",
  "alloy-eips",
@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-zk-utils"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "base-protocol"
-version = "0.0.0"
+version = "1.7.0"
 dependencies = [
  "alloc-no-stdlib",
  "alloy-consensus",
