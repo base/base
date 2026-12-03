@@ -57,6 +57,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true
+rstest.workspace = true
 alloy-provider.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 tracing-subscriber = { workspace = true, features = ["json"] }

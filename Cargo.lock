@@ -5592,6 +5592,7 @@ dependencies = [
  "bincode 2.0.1",
  "chrono",
  "rkyv",
+ "rstest",
  "serde",
  "serde_cbor",
  "serde_json",
