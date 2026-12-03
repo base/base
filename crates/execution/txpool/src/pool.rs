@@ -8556,17 +8556,25 @@ mod tests {
     /// A full validity pool and a transaction it rejects, rebuilt from scratch for every
     /// submission so that each probe meets exactly the state the diagnosis described.
     ///
-    /// Every fee is a three-byte quantity, so a probe that changes a fee keeps the
-    /// transaction's encoded size and with it the room the pool must make.
+    /// A transaction's pooled size includes its encoded length. Every fee is a three-byte
+    /// quantity, so a probe that changes a fee keeps that length and with it the room the pool
+    /// must make.
     struct FloorCase {
         base_fee: u64,
         limits: ValidityPoolLimits,
-        senders: Vec<Address>,
+        /// Every sender and its balance.
+        senders: Vec<(Address, U256)>,
         residents: Vec<BasePooledTransaction>,
         challenger: PrivateKeySigner,
         challenger_nonce: u64,
         challenger_kind: FloorTxKind,
         challenger_tip: u128,
+        /// Calldata bytes of the challenger. Residents carry none, so under a byte cap a
+        /// challenger with calldata must displace several of them.
+        challenger_input: usize,
+        /// Whether an EIP-1559 challenger sets its priority fee to its whole fee cap, so that
+        /// above a non-zero base fee the cap, not the priority fee, is what falls short.
+        challenger_tips_whole_cap: bool,
     }
 
     impl FloorCase {
@@ -8576,19 +8584,53 @@ mod tests {
         const AMPLE_TIP: u128 = 1_000_000;
         /// Lowest tip a resident pays.
         const MIN_RESIDENT_TIP: u128 = 100_000;
+        /// Gas limit of every generated transaction: enough for the largest challenger.
+        const GAS_LIMIT: u64 = 50_000;
+        /// Balance that backs every transaction a sender can pool.
+        const AMPLE_BALANCE: u64 = 1_000_000_000_000_000_000;
 
         fn transaction(
             kind: FloorTxKind,
             signer: &PrivateKeySigner,
             nonce: u64,
-            fee_cap: u128,
-            tip: u128,
+            (fee_cap, tip): (u128, u128),
+            input: usize,
         ) -> BasePooledTransaction {
-            match kind {
-                FloorTxKind::Eip1559 => signed_1559_with_fees(signer, nonce, fee_cap, tip),
-                FloorTxKind::Legacy => signed_legacy_with_gas_price(signer, nonce, fee_cap),
-            }
-            .with_validity_predicates(resting_predicates())
+            let to = TxKind::Call(Address::repeat_byte(0xEE));
+            let input = Bytes::from(vec![0; input]);
+            let envelope = match kind {
+                FloorTxKind::Eip1559 => {
+                    let tx = TxEip1559 {
+                        chain_id: test_chain_id(),
+                        nonce,
+                        gas_limit: Self::GAS_LIMIT,
+                        max_fee_per_gas: fee_cap,
+                        max_priority_fee_per_gas: tip,
+                        to,
+                        value: U256::ZERO,
+                        access_list: Default::default(),
+                        input,
+                    };
+                    let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+                    BaseTxEnvelope::Eip1559(tx.into_signed(signature))
+                }
+                FloorTxKind::Legacy => {
+                    let tx = alloy_consensus::TxLegacy {
+                        chain_id: Some(test_chain_id()),
+                        nonce,
+                        gas_price: fee_cap,
+                        gas_limit: Self::GAS_LIMIT,
+                        to,
+                        value: U256::ZERO,
+                        input,
+                    };
+                    let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+                    BaseTxEnvelope::Legacy(tx.into_signed(signature))
+                }
+            };
+            let recovered = envelope.clone().try_into_recovered().unwrap();
+            BasePooledTransaction::new(recovered, envelope.encode_2718_len())
+                .with_validity_predicates(resting_predicates())
         }
 
         /// `in_lane` puts the challenger behind an existing sender's lane instead of on a
@@ -8596,12 +8638,12 @@ mod tests {
         fn generate(seed: u64, in_lane: bool, challenger_kind: FloorTxKind) -> Self {
             let mut rng = CaseRng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
             let base_fee = [0, 70_000, 150_000][rng.below(3) as usize];
-            let mut senders = Vec::new();
             let mut residents = Vec::new();
             let mut lanes = Vec::new();
             for _ in 0..2 + rng.below(4) {
                 let signer = rng.signer();
                 let length = 1 + rng.below(3);
+                let mut dearest_fee_cap = 0;
                 for nonce in 0..length {
                     // Half the residents share a tip, so ties are common.
                     let tip = Self::MIN_RESIDENT_TIP
@@ -8618,16 +8660,16 @@ mod tests {
                     } else {
                         u128::from(base_fee) + tip + u128::from(rng.below(2)) * 50_000
                     };
+                    dearest_fee_cap = dearest_fee_cap.max(fee_cap);
                     residents.push(Self::transaction(
                         kind,
                         &signer,
                         nonce,
-                        fee_cap,
-                        tip.min(fee_cap),
+                        (fee_cap, tip.min(fee_cap)),
+                        0,
                     ));
                 }
-                senders.push(signer.address());
-                lanes.push((signer, length));
+                lanes.push((signer, length, dearest_fee_cap));
             }
             // The pool has room for no more than was offered, so it is full: exactly full half
             // the time, which keeps every lane whole, and overfull otherwise, which evicts down
@@ -8644,12 +8686,23 @@ mod tests {
                     .with_max_size(residents.iter().take(kept).map(InMemorySize::size).sum())
             };
             let (challenger, challenger_nonce) = if in_lane {
-                lanes.swap_remove(rng.below(lanes.len() as u64) as usize)
+                let (challenger, length, _) =
+                    lanes.swap_remove(rng.below(lanes.len() as u64) as usize);
+                (challenger, length)
             } else {
-                let challenger = rng.signer();
-                senders.push(challenger.address());
-                (challenger, 0)
+                (rng.signer(), 0)
             };
+            let mut senders = vec![(challenger.address(), U256::from(Self::AMPLE_BALANCE))];
+            for (signer, length, dearest_fee_cap) in lanes {
+                // Half the other multi-transaction senders can pay for any one of their
+                // transactions but not for all of them, which leaves their lanes unbacked.
+                let balance = if length > 1 && rng.below(2) == 0 {
+                    U256::from(u128::from(Self::GAS_LIMIT) * dearest_fee_cap)
+                } else {
+                    U256::from(Self::AMPLE_BALANCE)
+                };
+                senders.push((signer.address(), balance));
+            }
             Self {
                 base_fee,
                 limits,
@@ -8660,6 +8713,8 @@ mod tests {
                 challenger_kind,
                 // Mostly under the residents, so most cases are rejections.
                 challenger_tip: 70_000 + u128::from(rng.below(90_000)),
+                challenger_input: [0, 0, 1_000, 2_000][rng.below(4) as usize],
+                challenger_tips_whole_cap: rng.below(2) == 0,
             }
         }
 
@@ -8669,8 +8724,8 @@ mod tests {
                 self.challenger_kind,
                 &self.challenger,
                 self.challenger_nonce,
-                fee_cap,
-                tip,
+                (fee_cap, tip),
+                self.challenger_input,
             )
         }
 
@@ -8678,8 +8733,8 @@ mod tests {
         async fn submit(&self, transaction: BasePooledTransaction) -> PoolResult<()> {
             let (pool, client) = build_integration_pool();
             let pool = pool.with_validity_pool_limits(self.limits);
-            for sender in &self.senders {
-                fund(&client, *sender);
+            for (sender, balance) in &self.senders {
+                client.add_account(*sender, ExtendedAccount::new(0, *balance));
             }
             if self.base_fee > 0 {
                 let block = SealedBlock::seal_slow(BaseBlock {
@@ -8710,23 +8765,35 @@ mod tests {
         }
 
         /// Checks the reason the pool reports for this case against what the pool then does,
-        /// returning that reason, or `None` when the challenger was admitted outright.
+        /// returning that reason, or `None` when there was nothing to check: the challenger
+        /// was admitted outright, or a probe came out a different size.
         async fn check(&self) -> Option<ValidityPoolFullReason> {
             let base_fee = u128::from(self.base_fee);
             let fee_cap = base_fee + self.challenger_tip;
-            let error = self.submit(self.challenger(fee_cap, self.challenger_tip)).await.err()?;
+            let tip = if self.challenger_tips_whole_cap { fee_cap } else { self.challenger_tip };
+            let rejected = self.challenger(fee_cap, tip);
+            let size = rejected.size();
+            let error = self.submit(rejected).await.err()?;
             let reason = ValidityPoolFullReason::from_pool_error(&error)?;
+            // A probe is signed anew, and a signature now and then encodes a byte shorter. That
+            // changes the room the pool must make, so such a probe shows nothing either way.
+            let probe = |fee_cap, tip| {
+                Some(self.challenger(fee_cap, tip)).filter(|probe| probe.size() == size)
+            };
             match reason {
                 ValidityPoolFullReason::PriorityFeeTooLow { min_priority_fee_per_gas: floor } => {
-                    let below = self.submit(self.challenger(Self::AMPLE_FEE_CAP, floor - 1)).await;
+                    let (below, at) = (
+                        probe(Self::AMPLE_FEE_CAP, floor - 1)?,
+                        probe(Self::AMPLE_FEE_CAP, floor)?,
+                    );
                     assert_eq!(
-                        ValidityPoolFullReason::from_pool_error(&below.unwrap_err()),
+                        ValidityPoolFullReason::from_pool_error(
+                            &self.submit(below).await.unwrap_err()
+                        ),
                         Some(reason),
                         "one wei under the reported floor must meet the same floor"
                     );
-                    self.submit(self.challenger(Self::AMPLE_FEE_CAP, floor))
-                        .await
-                        .expect("the reported priority fee floor must admit");
+                    self.submit(at).await.expect("the reported priority fee floor must admit");
                 }
                 ValidityPoolFullReason::FeeCapTooLow {
                     min_max_fee_per_gas,
@@ -8735,15 +8802,16 @@ mod tests {
                 } => {
                     assert_eq!(base_fee_per_gas, self.base_fee);
                     assert_eq!(min_max_fee_per_gas, base_fee + tip);
-                    let below = self.submit(self.challenger(min_max_fee_per_gas - 1, tip)).await;
+                    let (below, at) =
+                        (probe(min_max_fee_per_gas - 1, tip)?, probe(min_max_fee_per_gas, tip)?);
                     assert_eq!(
-                        ValidityPoolFullReason::from_pool_error(&below.unwrap_err()),
+                        ValidityPoolFullReason::from_pool_error(
+                            &self.submit(below).await.unwrap_err()
+                        ),
                         Some(reason),
                         "one wei under the reported fee cap must meet the same fee cap"
                     );
-                    self.submit(self.challenger(min_max_fee_per_gas, tip))
-                        .await
-                        .expect("the reported fee cap must admit");
+                    self.submit(at).await.expect("the reported fee cap must admit");
                 }
                 ValidityPoolFullReason::NonceGap { .. }
                 | ValidityPoolFullReason::AncestorUnderpriced { .. }
@@ -8751,7 +8819,7 @@ mod tests {
                 | ValidityPoolFullReason::SenderSlotLimitReached { .. }
                 | ValidityPoolFullReason::InsufficientCapacity => {
                     let outbidding =
-                        self.submit(self.challenger(Self::AMPLE_FEE_CAP, Self::AMPLE_TIP)).await;
+                        self.submit(probe(Self::AMPLE_FEE_CAP, Self::AMPLE_TIP)?).await;
                     assert_eq!(
                         ValidityPoolFullReason::from_pool_error(&outbidding.unwrap_err()),
                         Some(reason),
@@ -8775,12 +8843,21 @@ mod tests {
         #[values(false, true)] in_lane: bool,
         #[values(FloorTxKind::Eip1559, FloorTxKind::Legacy)] challenger_kind: FloorTxKind,
     ) {
-        let mut checked = 0;
+        let (mut floors, mut blockers) = (0, 0);
         for seed in 1..=24 {
-            let reason = FloorCase::generate(seed, in_lane, challenger_kind).check().await;
-            checked += usize::from(reason.is_some());
+            match FloorCase::generate(seed, in_lane, challenger_kind).check().await {
+                Some(
+                    ValidityPoolFullReason::PriorityFeeTooLow { .. }
+                    | ValidityPoolFullReason::FeeCapTooLow { .. },
+                ) => floors += 1,
+                Some(_) => blockers += 1,
+                None => {}
+            }
         }
-        // The generator must keep producing the rejections this test exists to check.
-        assert!(checked >= 8, "only {checked} rejections were checked");
+        // The generator must keep producing the rejections this test exists to check: fee
+        // floors for a fresh sender, and lane blockers behind an existing lane.
+        let (checked, kind) =
+            if in_lane { (blockers, "lane blockers") } else { (floors, "fee floors") };
+        assert!(checked >= 8, "only {checked} {kind} were checked");
     }
 }

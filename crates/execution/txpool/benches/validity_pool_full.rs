@@ -11,7 +11,8 @@
 //! - `count_cap`: the pool is at its transaction-count cap, so one eviction would make room.
 //! - `byte_cap`: the pool is at its byte cap and the submission carries `LARGE_INPUT_BYTES` of
 //!   calldata, close to the pool's 128-kilobyte transaction size limit: the most residents a single
-//!   submission can have to displace, and so the longest eviction walk the diagnosis makes.
+//!   submission can have to displace, and so the most steps the diagnosis walks. Each step is
+//!   the cheapest kind, a single-transaction lane of a funded sender.
 //!
 //! `bare` is the rejection alone, which is what a builder insert pays. `diagnosed` adds the
 //! diagnosis. The difference between the two is its cost.

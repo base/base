@@ -224,6 +224,10 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
     ///
     /// The diagnosis runs under the validity pool's write lock, so only raw validity ingress,
     /// which reports the reason to the submitter, opts in. Builder inserts do not.
+    ///
+    /// The reason arrives as a [`reth_transaction_pool::error::PoolErrorKind::Other`], which
+    /// reth's RPC error conversion reports as an internal error. A caller that opts in must
+    /// recover it with [`crate::ValidityPoolFullReason::from_pool_error`] first.
     #[must_use]
     pub const fn with_pool_full_diagnosis(mut self) -> Self {
         self.pool_full_diagnosis = true;

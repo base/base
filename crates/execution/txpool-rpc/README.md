@@ -63,7 +63,7 @@ quantity. Fees are in wei.
 A fee floor describes the pool at the moment of the rejection. It is not a quote: higher bids can
 arrive before the resubmission does. A forwarding node returns the sequencer's error unchanged,
 including `data`. Builder inserts (`base_insertValidatedTransaction`) do not request the diagnosis
-and keep the bare `txpool is full` rejection.
+and keep their existing rejection.
 
 ## Usage
 
