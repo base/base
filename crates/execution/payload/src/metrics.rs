@@ -160,6 +160,12 @@ base_metrics::define_metrics! {
     validator_ready_outputs: counter,
     #[describe("Builder finalized execution to immutable seal wall seconds, including parent wait but excluding detached current root")]
     finalization_to_seal: histogram,
+    #[describe("Builder wait for the committed ancestor root before assembly wall seconds")]
+    builder_commitment_wait: histogram,
+    #[describe("Builder finish_with_state_root wall seconds: post-state hashing, receipts and block assembly")]
+    builder_finish: histogram,
+    #[describe("Builder candidate registration wall seconds")]
+    builder_candidate: histogram,
 }
 
 impl ValidityMetrics {

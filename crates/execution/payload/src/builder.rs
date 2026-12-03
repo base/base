@@ -628,6 +628,8 @@ impl<Txs> Builder<'_, Txs> {
                 }
                 data.root
             };
+            crate::metrics::PostStateRootMetrics::builder_commitment_wait()
+                .record(finalization_start.elapsed().as_secs_f64());
             Some((root, committed.number))
         } else {
             None
@@ -668,6 +670,7 @@ impl<Txs> Builder<'_, Txs> {
                 }
             }))
         };
+        let finish_start = Instant::now();
         let BlockBuilderOutcome {
             execution_result,
             execution_state,
@@ -677,6 +680,11 @@ impl<Txs> Builder<'_, Txs> {
             block_access_list,
         } = debug_span!("finish_payload", block_num)
             .in_scope(|| builder.finish_with_state_root(state_provider, state_root))?;
+        if serial_control.is_some() {
+            crate::metrics::PostStateRootMetrics::builder_finish()
+                .record(finish_start.elapsed().as_secs_f64());
+        }
+        let hashed_state = Arc::new(hashed_state);
 
         // S/R use the same owned serial provider worker and finalized hash input as D. Their
         // temporary assembly root is never exposed: complete actual data before final sealing.
@@ -689,7 +697,7 @@ impl<Txs> Builder<'_, Txs> {
                     ))
                 })?
                 .clone();
-            let hashed = hashed_state.clone();
+            let hashed = Arc::clone(&hashed_state);
             let data = service
                 .manager()?
                 .enqueue(Box::new(move || {
@@ -697,7 +705,7 @@ impl<Txs> Builder<'_, Txs> {
                         .increment(1);
                     let start = Instant::now();
                     let snapshot = snapshot.lock();
-                    let (root, updates) = snapshot.state_root_with_updates(hashed.clone())?;
+                    let (root, updates) = snapshot.state_root_with_updates((*hashed).clone())?;
                     crate::metrics::PostStateRootMetrics::calculation_duration()
                         .record(start.elapsed().as_secs_f64());
                     Ok(PostStateRootData::new(root, &hashed, updates))
@@ -738,7 +746,11 @@ impl<Txs> Builder<'_, Txs> {
                     parent_hash: sealed_block.parent_hash(),
                     number: block_num,
                 };
-                service.manager()?.candidate(key, &hashed_state)
+                let start = Instant::now();
+                let candidate = service.manager()?.candidate(key, &hashed_state);
+                crate::metrics::PostStateRootMetrics::builder_candidate()
+                    .record(start.elapsed().as_secs_f64());
+                candidate
             })
             .transpose()?;
         if deferred.is_none() {
@@ -757,7 +769,6 @@ impl<Txs> Builder<'_, Txs> {
         }
 
         // create the executed block data
-        let hashed_state = Arc::new(hashed_state);
         if let Some(service) = deferred {
             let snapshot = root_snapshot.ok_or_else(|| {
                 PayloadBuilderError::other(crate::PostStateRootManager::error(

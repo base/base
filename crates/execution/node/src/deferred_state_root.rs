@@ -488,7 +488,12 @@ where
                     ));
                 }
             }
-            let inserted = self.inner.on_inserted_executed_block(block)?;
+            // The stock hook saves the execution cache from the bundle, then sorts the hashed
+            // state into trie data that is replaced below; an empty state keeps that sort free.
+            let inserted = self.inner.on_inserted_executed_block(BuiltPayloadExecutedBlock {
+                hashed_state: Default::default(),
+                ..block
+            })?;
             let trie_data = self.certify(
                 DeferredStateRootStaged {
                     key,

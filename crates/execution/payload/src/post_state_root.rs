@@ -282,7 +282,7 @@ pub struct PostStateRootEntries {
 #[derive(Debug)]
 pub struct PostStateRootCandidate {
     /// Exact authoritative state; duplicate identity may not hide different execution.
-    pub hashed: HashedPostState,
+    pub hashed: Arc<HashedPostState>,
     /// Shared payload ownership, excluding the worker and manager.
     pub lease: std::sync::Weak<PostStateRootCandidateLease>,
     /// Exported payloads remain protected even if a later FCU abandons them.
@@ -558,7 +558,7 @@ impl PostStateRootManager {
     pub fn candidate(
         self: &Arc<Self>,
         key: PostStateRootKey,
-        hashed: &HashedPostState,
+        hashed: &Arc<HashedPostState>,
     ) -> ProviderResult<Arc<PostStateRootCandidateLease>> {
         self.check_health()?;
         if self
@@ -588,7 +588,7 @@ impl PostStateRootManager {
         candidates.insert(
             key,
             PostStateRootCandidate {
-                hashed: hashed.clone(),
+                hashed: Arc::clone(hashed),
                 lease: Arc::downgrade(&lease),
                 selected: false,
             },
@@ -701,7 +701,7 @@ impl PostStateRootManager {
         let candidates = self.candidates.lock().map_err(Self::error)?;
         if !candidates
             .get(&key)
-            .is_some_and(|candidate| candidate.selected && candidate.hashed == *hashed)
+            .is_some_and(|candidate| candidate.selected && *candidate.hashed == *hashed)
         {
             return Ok(false);
         }
@@ -1178,7 +1178,7 @@ mod tests {
             }))
             .unwrap();
         started.recv_timeout(Duration::from_secs(2)).unwrap();
-        let candidate = manager.candidate(key(1), &HashedPostState::default()).unwrap();
+        let candidate = manager.candidate(key(1), &Default::default()).unwrap();
         manager
             .enqueue_builder(
                 key(1),
@@ -1191,7 +1191,7 @@ mod tests {
             0,
             "queued unused generation must release pending identity immediately"
         );
-        let reacquired = manager.candidate(key(1), &HashedPostState::default()).unwrap();
+        let reacquired = manager.candidate(key(1), &Default::default()).unwrap();
         manager.enqueue_builder(key(1), Box::new(|| Ok(data(1)))).unwrap();
         assert_eq!(
             manager.admitted.load(Ordering::Acquire),
@@ -1229,7 +1229,7 @@ mod tests {
     #[test]
     fn running_candidate_reacquisition_is_idempotent() {
         let manager = Arc::new(PostStateRootManager::new(PostStateRootLimits::default()).unwrap());
-        let candidate = manager.candidate(key(1), &HashedPostState::default()).unwrap();
+        let candidate = manager.candidate(key(1), &Default::default()).unwrap();
         let (entered, started) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
         manager
@@ -1249,7 +1249,7 @@ mod tests {
             1,
             "running work must remain owned with its original deadline"
         );
-        let reacquired = manager.candidate(key(1), &HashedPostState::default()).unwrap();
+        let reacquired = manager.candidate(key(1), &Default::default()).unwrap();
         manager
             .enqueue_builder(key(1), Box::new(|| panic!("running identity must not compute twice")))
             .unwrap();
@@ -1291,11 +1291,11 @@ mod tests {
             }))
             .unwrap();
         started.recv_timeout(Duration::from_secs(2)).unwrap();
-        let candidate = manager.candidate(key(1), &HashedPostState::default()).unwrap();
+        let candidate = manager.candidate(key(1), &Default::default()).unwrap();
         manager
             .enqueue_builder(key(1), Box::new(|| panic!("queued orphan must not execute")))
             .unwrap();
-        let next = manager.candidate(key(2), &HashedPostState::default()).unwrap();
+        let next = manager.candidate(key(2), &Default::default()).unwrap();
         let (done, admitted) = mpsc::channel();
         let waiting = manager.clone();
         let admission = thread::spawn(move || {
@@ -1349,11 +1349,11 @@ mod tests {
             })
             .unwrap(),
         );
-        let first = manager.candidate(key(1), &HashedPostState::default()).unwrap();
+        let first = manager.candidate(key(1), &Default::default()).unwrap();
         first.select();
-        let second = manager.candidate(key(2), &HashedPostState::default()).unwrap();
+        let second = manager.candidate(key(2), &Default::default()).unwrap();
         second.select();
-        let third = manager.candidate(key(3), &HashedPostState::default()).unwrap();
+        let third = manager.candidate(key(3), &Default::default()).unwrap();
         third.select();
         let (entered, started) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
@@ -1476,11 +1476,11 @@ mod tests {
     #[test]
     fn duplicate_candidate_rejects_changed_finalized_input() {
         let manager = Arc::new(PostStateRootManager::new(PostStateRootLimits::default()).unwrap());
-        let original = manager.candidate(key(1), &HashedPostState::default()).unwrap();
+        let original = manager.candidate(key(1), &Default::default()).unwrap();
         let mut changed = HashedPostState::default();
         changed.accounts.insert(B256::repeat_byte(1), Some(Default::default()));
         assert_eq!(
-            manager.candidate(key(1), &changed).unwrap_err().to_string(),
+            manager.candidate(key(1), &Arc::new(changed)).unwrap_err().to_string(),
             "duplicate builder identity has different finalized state",
             "same sealed identity must compare finalized input before coalescing any work"
         );
@@ -1497,7 +1497,7 @@ mod tests {
     #[test]
     fn certification_publishes_when_the_root_completes() {
         let manager = Arc::new(PostStateRootManager::new(PostStateRootLimits::default()).unwrap());
-        let finished = manager.candidate(key(1), &HashedPostState::default()).unwrap();
+        let finished = manager.candidate(key(1), &Default::default()).unwrap();
         finished.select();
         manager.enqueue_builder(key(1), Box::new(|| Ok(data(1)))).unwrap();
         manager.wait_builder(key(1)).unwrap();
@@ -1510,7 +1510,7 @@ mod tests {
         );
 
         let (release, blocked) = mpsc::channel();
-        let running = manager.candidate(key(2), &HashedPostState::default()).unwrap();
+        let running = manager.candidate(key(2), &Default::default()).unwrap();
         running.select();
         manager
             .enqueue_builder(
