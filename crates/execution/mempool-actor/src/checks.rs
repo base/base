@@ -1,7 +1,7 @@
 //! The check queue and the workers that empty it: checks run in parallel, before the actor.
 
 use core::num::NonZeroUsize;
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 use base_mempool_check::{CheckError, PooledTx, Submission};
 use parking_lot::{Condvar, Mutex};
@@ -17,6 +17,8 @@ pub enum CheckJob {
     Submit {
         /// The transactions.
         txs: Vec<Submission>,
+        /// When the pool received them.
+        received: Instant,
         /// Where the verdicts go, one per transaction, in order.
         reply: oneshot::Sender<Vec<Verdict>>,
     },
@@ -117,8 +119,8 @@ impl Worker {
     pub fn run(self) {
         while let Some(job) = self.shared.checks.next() {
             match job {
-                CheckJob::Submit { txs, reply } => {
-                    let _ = reply.send(self.check(txs));
+                CheckJob::Submit { txs, received, reply } => {
+                    let _ = reply.send(self.check(txs, received));
                 }
                 CheckJob::Recheck(txs) => self.recheck(txs),
             }
@@ -137,8 +139,8 @@ impl Worker {
         self.shared.mailbox.rechecked(Rechecked { at: head.id(), txs, results });
     }
 
-    /// Checks and admits `txs`, one verdict each, in order.
-    pub fn check(&self, txs: Vec<Submission>) -> Vec<Verdict> {
+    /// Checks and admits `txs`, received at `received`, one verdict each, in order.
+    pub fn check(&self, txs: Vec<Submission>, received: Instant) -> Vec<Verdict> {
         let mut verdicts: Vec<Option<Verdict>> = vec![None; txs.len()];
         let mut pending: Vec<(usize, Submission)> = txs.into_iter().enumerate().collect();
         for _ in 0..=Self::MAX_RECHECKS {
@@ -168,7 +170,7 @@ impl Worker {
             if checked.is_empty() {
                 break;
             }
-            let Some(admissions) = self.shared.mailbox.admit(checked) else {
+            let Some(admissions) = self.shared.mailbox.admit(checked, received) else {
                 for (index, _) in sent {
                     verdicts[index] = Some(Verdict::NotNow(Later::Busy));
                 }
@@ -210,7 +212,7 @@ mod tests {
     use super::*;
 
     fn submit() -> CheckJob {
-        CheckJob::Submit { txs: Vec::new(), reply: oneshot::channel().0 }
+        CheckJob::Submit { txs: Vec::new(), received: Instant::now(), reply: oneshot::channel().0 }
     }
 
     /// Submissions beyond the bound are given back until a worker takes one; checks again are

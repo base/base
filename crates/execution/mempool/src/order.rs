@@ -240,6 +240,15 @@ impl Order {
         self.sets.iter().map(BTreeSet::len).sum()
     }
 
+    /// Number of filed transactions with `status`.
+    pub fn count(&self, status: Status) -> usize {
+        [Budget::Regular, Budget::Validity]
+            .into_iter()
+            .flat_map(|budget| [Band::Flat, Band::Squeezed].map(|band| (budget, band)))
+            .map(|(budget, band)| self.stream(budget, status, band).iter.len())
+            .sum()
+    }
+
     /// Number of entries in the threshold index.
     pub fn thresholds_len(&self) -> usize {
         self.thresholds.len()

@@ -4,6 +4,7 @@ use core::{fmt, num::NonZeroUsize};
 use std::{
     sync::Arc,
     thread::{self, JoinHandle},
+    time::Instant,
 };
 
 use alloy_primitives::{Address, B256, TxHash, U256};
@@ -14,7 +15,7 @@ use tokio::sync::oneshot;
 
 use crate::{
     Actor, BuildAttributes, BuildView, ChainSource, CheckJob, CheckQueue, Later, Mailbox,
-    ReadTable, Report, TxRecord, Verdict, Worker,
+    MempoolMetrics, ReadTable, Report, TxRecord, Verdict, Worker,
 };
 
 /// Configuration of the mempool.
@@ -186,6 +187,7 @@ impl Mempool {
     /// [`Self::ADMIT_BATCH`] are split, and a batch the check queue has no room for is
     /// answered [`Later::Busy`].
     pub async fn submit(&self, txs: Vec<Submission>) -> Vec<Verdict> {
+        let received = Instant::now();
         let total = txs.len();
         let mut answers = Vec::new();
         let mut txs = txs.into_iter().peekable();
@@ -193,7 +195,7 @@ impl Mempool {
             let chunk: Vec<Submission> = txs.by_ref().take(Self::ADMIT_BATCH).collect();
             let len = chunk.len();
             let (reply, answer) = oneshot::channel();
-            let job = CheckJob::Submit { txs: chunk, reply };
+            let job = CheckJob::Submit { txs: chunk, received, reply };
             answers.push((len, self.shared.checks.submit(job).ok().map(|()| answer)));
         }
         let mut verdicts = Vec::with_capacity(total);
@@ -203,7 +205,10 @@ impl Mempool {
                     Ok(chunk) => verdicts.extend(chunk),
                     Err(_) => verdicts.extend((0..len).map(|_| Verdict::NotNow(Later::Busy))),
                 },
-                None => verdicts.extend((0..len).map(|_| Verdict::NotNow(Later::Busy))),
+                None => {
+                    MempoolMetrics::busy().increment(len as u64);
+                    verdicts.extend((0..len).map(|_| Verdict::NotNow(Later::Busy)));
+                }
             }
         }
         verdicts

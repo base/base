@@ -3,6 +3,7 @@
 use std::{
     collections::VecDeque,
     sync::{Arc, mpsc},
+    time::Instant,
 };
 
 use alloy_eips::BlockNumHash;
@@ -38,6 +39,8 @@ pub struct Report {
 pub struct AdmitRequest {
     /// The transactions.
     pub txs: Vec<Checked<PooledTx>>,
+    /// When the pool received them.
+    pub received: Instant,
     /// Where the answers go, one per transaction, in order.
     pub reply: mpsc::SyncSender<Vec<Admission>>,
 }
@@ -151,10 +154,11 @@ impl Mailbox {
         self.post(|queues| queues.rechecked.push_back(batch));
     }
 
-    /// Admits a batch and waits for the answers, or `None` if the actor stopped.
-    pub fn admit(&self, txs: Vec<Checked<PooledTx>>) -> Option<Vec<Admission>> {
+    /// Admits a batch the pool received at `received` and waits for the answers, or `None` if
+    /// the actor stopped.
+    pub fn admit(&self, txs: Vec<Checked<PooledTx>>, received: Instant) -> Option<Vec<Admission>> {
         let (reply, answer) = mpsc::sync_channel(1);
-        self.post(|queues| queues.admits.push_back(AdmitRequest { txs, reply }));
+        self.post(|queues| queues.admits.push_back(AdmitRequest { txs, received, reply }));
         answer.recv().ok()
     }
 
@@ -216,8 +220,16 @@ mod tests {
         let mut queues = Queues::default();
         let (admit_reply, _admit) = mpsc::sync_channel(1);
         let (build_reply, _build) = mpsc::sync_channel(1);
-        queues.admits.push_back(AdmitRequest { txs: Vec::new(), reply: admit_reply.clone() });
-        queues.admits.push_back(AdmitRequest { txs: Vec::new(), reply: admit_reply });
+        queues.admits.push_back(AdmitRequest {
+            txs: Vec::new(),
+            received: Instant::now(),
+            reply: admit_reply.clone(),
+        });
+        queues.admits.push_back(AdmitRequest {
+            txs: Vec::new(),
+            received: Instant::now(),
+            reply: admit_reply,
+        });
         queues.reports.push_back(Report { parent: B256::ZERO, tx: TxHash::ZERO });
         queues.rechecked.push_back(Rechecked {
             at: chain.id(chain.tip_hash()),

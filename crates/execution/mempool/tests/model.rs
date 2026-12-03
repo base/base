@@ -1160,6 +1160,7 @@ fn check(
             (ranked.hash, (standing.ready, standing.rank, standing.arrival, standing.nonce))
         })
         .collect();
+    prop_assert_eq!(pool.ready_len(), expected.len());
     prop_assert_eq!(actual, expected);
 
     let mut expected: Vec<_> = (0..model.txs.len())

@@ -24,5 +24,8 @@ pub use actor::{Actor, Applied, Walk};
 mod mempool;
 pub use mempool::{Mempool, MempoolConfig, Shared, StartError, StopOnPanic, Threads};
 
+mod metrics;
+pub use metrics::MempoolMetrics;
+
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
