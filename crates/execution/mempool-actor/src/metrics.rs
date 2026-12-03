@@ -19,6 +19,13 @@ base_metrics::define_metrics! {
     busy: counter,
     #[describe("Seconds the pool takes to offer a transaction to builds: from its submission to its admission as Ready. Parked transactions are left out: they wait on the chain")]
     ready_latency: histogram,
+    #[describe("Seconds a build waits for the mempool's transactions: the full round trip of a build request")]
+    build_seconds: histogram,
+    #[describe("Pool transactions the live block included in shadow mode, by whether the mempool offered them as Ready")]
+    #[label(name = "ready", default = ["true", "false"])]
+    shadow_included: counter,
+    #[describe("Shadow builds dropped because the shadow thread was busy with an earlier one")]
+    shadow_dropped: counter,
     #[describe("Builder submissions in shadow mode, by the answer of the node's own pool and the mempool's")]
     #[label(name = "old", default = ["accepted", "rejected"])]
     #[label(name = "new", default = ["held", "not_now", "final"])]

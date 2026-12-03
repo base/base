@@ -21,6 +21,13 @@ against the block's state before it executes: one an earlier write falsified is 
 the rest of its lane. A transaction that fails execution is reported to the mempool. The old
 loop builds the block in every other mode.
 
+In shadow mode the old loop builds the block, and `ShadowBuilds` compares it with the
+mempool's, on a thread of its own: it asks the mempool for the same build, times the round
+trip, then counts the block's pool transactions by whether the mempool offered them as Ready,
+and logs one it did not offer at most once a second. The live build hands it the request and,
+once the block is sealed, its pool transactions, and never waits on it: a request that finds
+the thread busy is dropped and counted.
+
 ## Benchmarks
 
 `cargo bench -p base-execution-payload-builder --bench native_build_loop` builds ten blocks of
