@@ -88,7 +88,7 @@ impl<T> Pool<T> {
             entry.unexplained = true;
             let lane = entry.lane;
             self.unexplained.insert(id);
-            self.reported.push(id);
+            self.reported.push(hash);
             self.touch_lane(lane);
         }
         self.settle(&mut fx);
@@ -193,14 +193,10 @@ impl<T> Pool<T> {
         self.release_unexplained(&changed_keys, &moved_lanes);
         self.bury(doomed, &mut fx);
         self.apply_env(env, &mut fx);
-        // A failure reported on this block's parent that the block did not explain. Ids are
-        // reused, but only an admission takes a free one, and an entry at a reported id that is
-        // unexplained was reported too.
-        for id in core::mem::take(&mut self.reported) {
-            if let Some(entry) = self.entries.get(id)
-                && entry.unexplained
-            {
-                fx.alert(Alert::Unexplained(entry.hash));
+        // A failure reported on this block's parent that the block did not explain.
+        for hash in core::mem::take(&mut self.reported) {
+            if self.by_hash.get(&hash).is_some_and(|id| self.entries[*id].unexplained) {
+                fx.alert(Alert::Unexplained(hash));
             }
         }
         self.settle(&mut fx);

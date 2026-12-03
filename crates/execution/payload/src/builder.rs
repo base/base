@@ -22,6 +22,7 @@ use base_execution_txpool::{
     BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PredicateContext,
     UnixMillis, estimated_da_size::DataAvailabilitySized,
 };
+use base_mempool_actor::MempoolMode;
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
 };
@@ -121,6 +122,8 @@ pub struct BasePayloadBuilder<
     pub resting_predicates: RestingPredicateStore,
     /// Optional, non-blocking notifications for frozen sequencer payloads.
     pub payload_ready: Option<broadcast::Sender<PayloadReady>>,
+    /// The new mempool; once on, blocks are built from it instead of `pool`.
+    pub mempool: MempoolMode,
     /// Marker for the payload attributes type.
     _pd: PhantomData<Attrs>,
 }
@@ -139,6 +142,7 @@ where
             config: self.config.clone(),
             resting_predicates: self.resting_predicates.clone(),
             payload_ready: self.payload_ready.clone(),
+            mempool: self.mempool.clone(),
             _pd: PhantomData,
         }
     }
@@ -174,6 +178,7 @@ impl<Pool, Client, Evm, Attrs> BasePayloadBuilder<Pool, Client, Evm, Attrs> {
             config,
             resting_predicates: RestingPredicateStore::default(),
             payload_ready: None,
+            mempool: MempoolMode::Off,
             _pd: PhantomData,
         }
     }
@@ -181,6 +186,12 @@ impl<Pool, Client, Evm, Attrs> BasePayloadBuilder<Pool, Client, Evm, Attrs> {
     /// Publishes a hint after a sequencer build returns a final, frozen payload.
     pub fn with_payload_ready(mut self, sender: Option<broadcast::Sender<PayloadReady>>) -> Self {
         self.payload_ready = sender;
+        self
+    }
+
+    /// Runs the new mempool as `mempool` says: once on, blocks are built from it.
+    pub fn with_mempool(mut self, mempool: MempoolMode) -> Self {
+        self.mempool = mempool;
         self
     }
 
@@ -271,7 +282,8 @@ where
                 let _ = pool.remove_transactions(hashes);
             })
             .with_resting_predicates(self.resting_predicates.clone())
-            .with_dormancy(begin_dormancy);
+            .with_dormancy(begin_dormancy)
+            .with_mempool(self.mempool.clone());
 
         let state_provider = crate::BuilderStateProvider::new(
             self.client.state_by_block_hash(ctx.parent().hash())?,
@@ -462,6 +474,8 @@ pub struct Builder<'a, Txs> {
     /// Starts the build against the validity pool's dormancy index; used from Denim on.
     #[debug(skip)]
     begin_dormancy: Box<BeginDormancyFn<'a>>,
+    /// The new mempool; once on, the build takes its transactions instead of `best`.
+    mempool: MempoolMode,
 }
 
 impl<'a, Txs> Builder<'a, Txs> {
@@ -481,6 +495,7 @@ impl<'a, Txs> Builder<'a, Txs> {
             evict_permanently_rejected: Box::new(|_| {}),
             resting_predicates: None,
             begin_dormancy: Box::new(|_, _, _| None),
+            mempool: MempoolMode::Off,
         }
     }
 
@@ -508,6 +523,12 @@ impl<'a, Txs> Builder<'a, Txs> {
         self.begin_dormancy = Box::new(begin);
         self
     }
+
+    /// Sets the new mempool; once on, the build takes its transactions instead of `best`.
+    pub fn with_mempool(mut self, mempool: MempoolMode) -> Self {
+        self.mempool = mempool;
+        self
+    }
 }
 
 impl<Txs> Builder<'_, Txs> {
@@ -531,7 +552,8 @@ impl<Txs> Builder<'_, Txs> {
         >,
         Attrs: Attributes<Transaction = N::SignedTx>,
     {
-        let Self { best, evict_permanently_rejected, resting_predicates, begin_dormancy } = self;
+        let Self { best, evict_permanently_rejected, resting_predicates, begin_dormancy, mempool } =
+            self;
         // The pool iterator's hold watches the job's cancellation through a weak reference. A
         // dropped `CancelOnDrop` clone cancels the job, so only this owner, dropped with `ctx` when
         // the build returns, keeps one.
@@ -565,49 +587,61 @@ impl<Txs> Builder<'_, Txs> {
         let mut resting = None;
         let mut dormancy = None;
         if !ctx.attributes().no_tx_pool() {
-            // Parked transactions stay dormant in the pool across blocks, from Denim on, when the
-            // pool runs dormancy and no other build owns its index. The transitions hold the
-            // system calls and deposits applied on top of the parent state.
-            if ctx.is_one_shot_building_active() {
-                dormancy = begin_dormancy(
-                    ctx.parent().hash(),
-                    ctx.parent().number().saturating_add(1),
-                    builder.evm_mut().db_mut().transition_state.as_ref(),
-                );
-            }
-            // Otherwise resting transactions carry across blocks, from Denim on.
-            resting = resting_predicates
-                .as_ref()
-                .filter(|_| ctx.is_one_shot_building_active() && dormancy.is_none())
-                .map(|store| {
-                    let start = Instant::now();
-                    let mut resting = store.take(
-                        ctx.builder_config.predicate_bucket_ordered_threshold,
-                        RESTING_SWEEP_WAIT_LIMIT,
-                    );
-                    // The transitions hold the system calls and deposits applied on top of the
-                    // parent state.
-                    let carry_over = resting.begin_block(
+            let cancelled = if let MempoolMode::On(mempool) = &mempool {
+                // The system calls and deposits, a few accounts, may make Parked transactions
+                // Ready.
+                let pre_selection = builder.evm_mut().db_mut().transition_state.clone();
+                ctx.execute_mempool_transactions(
+                    &mut info,
+                    &mut builder,
+                    mempool,
+                    pre_selection.as_ref(),
+                )?
+            } else {
+                // Parked transactions stay dormant in the pool across blocks, from Denim on, when
+                // the pool runs dormancy and no other build owns its index. The transitions hold
+                // the system calls and deposits applied on top of the parent state.
+                if ctx.is_one_shot_building_active() {
+                    dormancy = begin_dormancy(
                         ctx.parent().hash(),
                         ctx.parent().number().saturating_add(1),
                         builder.evm_mut().db_mut().transition_state.as_ref(),
                     );
-                    ValidityMetrics::record_resting_carry_over(&carry_over, start.elapsed());
-                    SharedRestingPredicates::new(resting)
-                        .with_interrupt(job_interrupt(&cancel_watch))
-                });
-            let best_txs = best(
-                ctx.best_transaction_attributes(builder.evm_mut().block()),
-                resting.as_ref(),
-                dormancy.as_ref(),
-            );
-            let cancelled = ctx.execute_best_transactions(
-                &mut info,
-                &mut builder,
-                best_txs,
-                resting.as_ref(),
-                dormancy.as_mut(),
-            )?;
+                }
+                // Otherwise resting transactions carry across blocks, from Denim on.
+                resting = resting_predicates
+                    .as_ref()
+                    .filter(|_| ctx.is_one_shot_building_active() && dormancy.is_none())
+                    .map(|store| {
+                        let start = Instant::now();
+                        let mut resting = store.take(
+                            ctx.builder_config.predicate_bucket_ordered_threshold,
+                            RESTING_SWEEP_WAIT_LIMIT,
+                        );
+                        // The transitions hold the system calls and deposits applied on top of the
+                        // parent state.
+                        let carry_over = resting.begin_block(
+                            ctx.parent().hash(),
+                            ctx.parent().number().saturating_add(1),
+                            builder.evm_mut().db_mut().transition_state.as_ref(),
+                        );
+                        ValidityMetrics::record_resting_carry_over(&carry_over, start.elapsed());
+                        SharedRestingPredicates::new(resting)
+                            .with_interrupt(job_interrupt(&cancel_watch))
+                    });
+                let best_txs = best(
+                    ctx.best_transaction_attributes(builder.evm_mut().block()),
+                    resting.as_ref(),
+                    dormancy.as_ref(),
+                );
+                ctx.execute_best_transactions(
+                    &mut info,
+                    &mut builder,
+                    best_txs,
+                    resting.as_ref(),
+                    dormancy.as_mut(),
+                )?
+            };
             if !info.permanently_rejected_txs.is_empty() {
                 let rejected = std::mem::take(&mut info.permanently_rejected_txs);
                 let count = rejected.len();
@@ -989,7 +1023,7 @@ where
     /// Journals `BUILDER_REJECTED` for a validity-gated candidate that passed its predicates but
     /// was skipped for another reason. With no `BUILDER_CONSIDERED`, this is the only builder
     /// event such a candidate gets.
-    fn emit_validity_rejection(
+    pub fn emit_validity_rejection(
         &self,
         tx_hash: TxHash,
         consideration_index: u64,
@@ -1006,6 +1040,38 @@ where
                 "rejection_reason" => reason,
                 "rejection_detail" => detail,
                 "permanent" => permanent,
+            }
+        );
+    }
+
+    /// Journals `BUILDER_ACCEPTED` for a validity-gated transaction the block includes, with the
+    /// gas it `metered`, read right after it executed.
+    pub fn emit_validity_acceptance(
+        &self,
+        tx_hash: TxHash,
+        consideration_index: u64,
+        tx_gas_limit: u64,
+        gas_used: u64,
+        metered_gas: Option<MeteredGas>,
+    ) {
+        if metered_gas.is_none() {
+            warn!(
+                target: "payload_builder",
+                tx_hash = %tx_hash,
+                "executed transaction published no metered gas"
+            );
+        }
+        emit_native_validity_event!(
+            self,
+            TransactionEventType::BuilderAccepted,
+            tx_hash,
+            consideration_index,
+            {
+                "tx_gas_limit" => tx_gas_limit,
+                "gas_used" => gas_used,
+                "metered_gas_used" => metered_gas.map(|metered| metered.gas_used),
+                "payer_auth_gas_reserved" =>
+                    metered_gas.and_then(|metered| metered.payer_auth_gas_reserved),
             }
         );
     }
@@ -1744,25 +1810,12 @@ where
                 miner_fee as f64,
             );
             if has_validity_predicates {
-                if metered_gas.is_none() {
-                    warn!(
-                        target: "payload_builder",
-                        tx_hash = %tx_hash,
-                        "executed transaction published no metered gas"
-                    );
-                }
-                emit_native_validity_event!(
-                    self,
-                    TransactionEventType::BuilderAccepted,
+                self.emit_validity_acceptance(
                     tx_hash,
                     validity_consideration_index,
-                    {
-                        "tx_gas_limit" => tx.gas_limit(),
-                        "gas_used" => gas_used,
-                        "metered_gas_used" => metered_gas.map(|metered| metered.gas_used),
-                        "payer_auth_gas_reserved" =>
-                            metered_gas.and_then(|metered| metered.payer_auth_gas_reserved),
-                    }
+                    tx.gas_limit(),
+                    gas_used,
+                    metered_gas,
                 );
             }
         }

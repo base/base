@@ -11,6 +11,22 @@ verifies
 built payloads against consensus rules. Also provides data availability configuration via
 `BaseDAConfig` for fee calculation.
 
+When the new mempool (`base-mempool-actor`) is on, `BasePayloadBuilder::with_mempool` makes it
+the source of the block's pool transactions: `BasePayloadBuilderCtx::execute_mempool_transactions`
+asks it for the Ready transactions at the parent and executes them through a
+`MempoolSelection`. Each write a transaction (or a system call or deposit before it) makes wakes
+the Parked transactions waiting on it, which join the selection at their standing, so a backrun
+lands right after the write it waits for. Every candidate's conditions on state are checked
+against the block's state before it executes: one an earlier write falsified is left out, with
+the rest of its lane. A transaction that fails execution is reported to the mempool. The old
+loop builds the block in every other mode.
+
+## Benchmarks
+
+`cargo bench -p base-execution-payload-builder --bench native_build_loop` builds ten blocks of
+120 transfers next to 20k and 40k validity transactions waiting on a balance that never comes,
+through the old loop and from the mempool.
+
 ## Usage
 
 Add the dependency to your `Cargo.toml`:

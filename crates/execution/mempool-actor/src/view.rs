@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use alloy_eips::BlockNumHash;
-use base_mempool::{Env, Predicate, Standing};
+use base_mempool::{Env, LaneKey, Predicate, Standing};
 use base_mempool_check::PooledTx;
 
 /// What the builder knows of the block it builds better than the parent does. The rest of the
@@ -37,6 +37,9 @@ pub struct Candidate {
     pub tx: Arc<PooledTx>,
     /// Its standing: a build that merges woken transactions compares them by it.
     pub standing: Standing,
+    /// Its lane: once one of its transactions is left out of a block, the rest of the lane
+    /// cannot follow in that block.
+    pub lane: LaneKey,
     /// Its user conditions on state keys. All hold at the parent; the builder evaluates each
     /// with [`Predicate::holds`] on the keys its block wrote before the transaction.
     pub preds: Vec<Predicate>,

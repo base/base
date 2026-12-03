@@ -66,7 +66,7 @@ where
         let mempool = builder_config.mempool_flag.start(ctx, builder_config.mempool_workers)?;
         builder_config
             .mempool
-            .set(mempool)
+            .set(mempool.clone())
             .map_err(|_| eyre!("the mempool slot is set once, by the payload service"))?;
 
         let payload_builder =
@@ -77,7 +77,8 @@ where
                 builder_config.payload_builder_config(),
             )
             .with_task_executor(ctx.task_executor().clone())
-            .with_payload_ready(self.payload_ready);
+            .with_payload_ready(self.payload_ready)
+            .with_mempool(mempool);
 
         let payload_config = ctx.config().builder.clone();
         let payload_job_config = BasicPayloadJobGeneratorConfig::default()

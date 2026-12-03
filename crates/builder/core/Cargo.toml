@@ -149,6 +149,7 @@ tikv-jemallocator = { workspace = true, optional = true }
 # workspace
 base-protocol.workspace = true
 base-test-utils.workspace = true
+base-mempool.workspace = true
 base-txpool-rpc.workspace = true
 base-mempool-check.workspace = true
 base-builder-core = { path = ".", features = ["test-utils"] }

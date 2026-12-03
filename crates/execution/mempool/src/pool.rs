@@ -193,6 +193,8 @@ pub struct Ranked<'a, T> {
     pub tx: &'a Arc<T>,
     /// Where it stands in the order.
     pub standing: Standing,
+    /// Its lane.
+    pub lane: LaneKey,
     /// Its user conditions on state keys. All hold for a Ready transaction, until a write of
     /// the block being built changes one.
     pub preds: Vec<Predicate>,
@@ -220,7 +222,7 @@ pub struct Pool<T> {
     pub(crate) unexplained: HashSet<EntryId>,
     /// Entries reported since the last block, which alert if the next block leaves them
     /// unexplained.
-    pub(crate) reported: Vec<EntryId>,
+    pub(crate) reported: Vec<TxHash>,
     pub(crate) next_seq: u64,
     pub(crate) dirty_lanes: Vec<LaneIdx>,
     pub(crate) dirty_accounts: Vec<AccountIdx>,
@@ -302,6 +304,7 @@ impl<T> Pool<T> {
             hash: entry.hash,
             tx: &entry.tx,
             standing: self.order.standing(&entry.place),
+            lane: self.lanes[entry.lane].key,
             preds: entry.state_preds(),
         }
     }
@@ -312,8 +315,8 @@ impl<T> Pool<T> {
     pub fn wakeable(&self) -> impl Iterator<Item = Wakeable<T>> + '_ {
         self.lanes
             .iter()
-            .filter_map(|(_, lane)| lane.wakeable)
-            .map(|(hash, _)| Wakeable::new(&self.entries[self.by_hash[&hash]]))
+            .filter_map(|(_, lane)| lane.wakeable.map(|(hash, _)| (hash, lane.key)))
+            .map(|(hash, lane)| Wakeable::new(&self.entries[self.by_hash[&hash]], lane))
     }
 
     /// Number of Ready transactions.

@@ -3,6 +3,7 @@
 use alloy_eips::eip2718::Typed2718;
 use alloy_primitives::{Address, Bytes, TxHash};
 use base_common_consensus::BasePooledTransaction;
+use base_common_flz::tx_estimated_size_fjord_bytes;
 
 use crate::Validity;
 
@@ -26,20 +27,24 @@ pub struct Submission {
 pub struct PooledTx {
     tx: BasePooledTransaction,
     sender: Address,
+    payer: Address,
     raw: Bytes,
+    da_size: u64,
     validity: Validity,
 }
 
 impl PooledTx {
-    /// Bundles the parts of a checked transaction; `raw` is the encoding of `tx` and `sender`
-    /// its authorized sender.
-    pub const fn new(
+    /// Bundles the parts of a checked transaction; `raw` is the encoding of `tx`, `sender` its
+    /// authorized sender and `payer` the account that pays its fees.
+    pub fn new(
         tx: BasePooledTransaction,
         sender: Address,
+        payer: Address,
         raw: Bytes,
         validity: Validity,
     ) -> Self {
-        Self { tx, sender, raw, validity }
+        let da_size = tx_estimated_size_fjord_bytes(&raw);
+        Self { tx, sender, payer, raw, da_size, validity }
     }
 
     /// The transaction.
@@ -60,6 +65,16 @@ impl PooledTx {
     /// Its sender.
     pub const fn sender(&self) -> Address {
         self.sender
+    }
+
+    /// The account that pays its gas and rollup fees: its sponsor, or else its sender.
+    pub const fn payer(&self) -> Address {
+        self.payer
+    }
+
+    /// Its estimated compressed size, which counts toward a block's data availability limits.
+    pub const fn da_size(&self) -> u64 {
+        self.da_size
     }
 
     /// Its EIP-2718 encoding, as submitted.

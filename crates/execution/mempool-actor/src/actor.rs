@@ -119,6 +119,7 @@ impl Actor {
                 .map(|ranked| Candidate {
                     tx: Arc::clone(ranked.tx),
                     standing: ranked.standing,
+                    lane: ranked.lane,
                     preds: ranked.preds,
                 })
                 .collect(),

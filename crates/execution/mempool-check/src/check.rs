@@ -101,6 +101,7 @@ impl Check {
             }
         };
         let sender = reduced.sender();
+        let payer = reduced.accounts.sponsor.as_ref().map_or(sender, |sponsor| sponsor.account);
         for cond in &conds {
             match cond.subject {
                 Subject::Balance(address) | Subject::Nonce(address) => {
@@ -125,7 +126,7 @@ impl Check {
             &conds,
         )
         .map_err(Invalid::from)?;
-        let pooled = PooledTx::new(tx, sender, submission.raw, submission.validity);
+        let pooled = PooledTx::new(tx, sender, payer, submission.raw, submission.validity);
         let checked = Checked::new(Arc::new(pooled), head.id(), facts, reader.into_reads())
             .expect("the check reads every key its facts name");
         Ok(checked)
