@@ -1,4 +1,5 @@
-//! What a build gets from the pool: the Ready transactions at its parent, best first.
+//! A build request and what it gets from the pool: the Ready transactions at its parent, best
+//! first.
 
 use std::sync::Arc;
 
@@ -6,16 +7,14 @@ use alloy_eips::BlockNumHash;
 use base_mempool::{Env, Standing};
 use base_mempool_check::PooledTx;
 
-/// The pool's answer to a build request.
-#[derive(Debug)]
-pub enum Build {
-    /// The pool is at the requested parent.
-    AtParent(Box<BuildView>),
-    /// The pool cannot be at the requested parent now: it is checking every transaction again
-    /// after a resync or a fork activation, or the node does not hold the parent. These are the
-    /// last Ready transactions it had, best first, at another head. A failure to include one is
-    /// not reported: the pool would not know what it applies to.
-    Fallback(Vec<Arc<PooledTx>>),
+/// What the builder knows of the block it builds better than the parent does. The rest of the
+/// block's environment (number, base fee, rollup fee prices, rules) comes from the parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildAttributes {
+    /// The block's timestamp, in milliseconds.
+    pub timestamp_ms: u64,
+    /// Most gas one transaction can use: the block gas limit less the system transactions.
+    pub tx_gas_limit: u64,
 }
 
 /// The Ready transactions at a parent block. The Parked transactions the block's own writes can

@@ -8,8 +8,8 @@ use base_mempool_check::{CheckError, PooledTx};
 use tracing::{error, info, warn};
 
 use crate::{
-    AdmitRequest, Build, BuildRequest, BuildView, Candidate, ChainBlock, Mempool, Message,
-    Rechecked, Report, Shared,
+    AdmitRequest, BuildRequest, BuildView, Candidate, ChainBlock, Mempool, Message, Rechecked,
+    Report, Shared,
 };
 
 /// A block the pool applied, with the pooled transactions it removed by consuming their slot,
@@ -93,20 +93,18 @@ impl Actor {
         &self.pool
     }
 
-    /// Answers a build: moves the pool to the parent, sets the block's environment, and hands
-    /// over the Ready transactions.
+    /// Answers a build: moves the pool to the parent, sets the block's environment (the
+    /// builder's attributes over the parent's), and hands over the Ready transactions.
     pub fn build(&mut self, request: BuildRequest) {
-        let build = self.prepare(request.parent, request.env);
-        let _ = request.reply.send(build);
-    }
-
-    fn prepare(&mut self, parent: B256, env: Env) -> Build {
-        if !self.sync(parent) {
-            return Build::Fallback(self.ready_txs());
-        }
+        self.sync(request.parent);
+        let env = Env {
+            timestamp_ms: request.attributes.timestamp_ms,
+            tx_gas_limit: request.attributes.tx_gas_limit,
+            ..*self.head_block().env()
+        };
         let fx = self.pool.set_env(env);
         self.absorb(fx);
-        Build::AtParent(Box::new(BuildView {
+        let view = BuildView {
             parent: self.pool.head(),
             env: *self.pool.env(),
             txs: self
@@ -115,7 +113,8 @@ impl Actor {
                 .take(self.max_build_txs)
                 .map(|ranked| Candidate { tx: Arc::clone(ranked.tx), standing: ranked.standing })
                 .collect(),
-        }))
+        };
+        let _ = request.reply.send(view);
     }
 
     /// Moves the pool to the node's canonical head.
@@ -188,11 +187,10 @@ impl Actor {
 
     /// Moves the pool to `target`: walks parent links back to a block it applied, rewinds the
     /// blocks the target abandons, and applies the missing ones. Every pooled transaction an
-    /// abandoned block removed is checked again. Resyncs when the walk is lost. Returns `false`
-    /// when the node does not hold `target`.
-    fn sync(&mut self, target: B256) -> bool {
+    /// abandoned block removed is checked again. Resyncs when the walk is lost.
+    fn sync(&mut self, target: B256) {
         if self.pool.head().hash == target {
-            return true;
+            return;
         }
         match self.walk(target) {
             Walk::Joins { fork, blocks } => {
@@ -213,10 +211,9 @@ impl Actor {
                 }
             }
             Walk::Lost => {
-                let Some(block) = self.shared.chain.block(target) else {
-                    error!(target = %target, "pool cannot reach a block the node does not hold");
-                    return false;
-                };
+                let block = self.shared.chain.block(target).expect(
+                    "the node holds its tip and the parent of a build (ChainSource contract)",
+                );
                 warn!(
                     from = %self.pool.head().hash,
                     to = %target,
@@ -233,7 +230,6 @@ impl Actor {
         }
         *self.shared.head.lock() = *self.head_block().head();
         self.rechecks.append(&mut self.deferred);
-        true
     }
 
     /// Walks parent links from `target` to a block in the ring, at most
@@ -297,10 +293,6 @@ impl Actor {
             self.shared.checks.recheck(txs.to_vec());
         }
         self.rechecks.clear();
-    }
-
-    fn ready_txs(&self) -> Vec<Arc<PooledTx>> {
-        self.pool.ready().take(self.max_build_txs).map(|ranked| Arc::clone(ranked.tx)).collect()
     }
 
     fn head_block(&self) -> &Arc<ChainBlock> {

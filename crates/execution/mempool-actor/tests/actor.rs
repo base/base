@@ -14,8 +14,8 @@ use alloy_signer_local::PrivateKeySigner;
 use base_common_genesis::BaseUpgrade;
 use base_mempool::{Key, Op, Status, StorageSlot};
 use base_mempool_actor::{
-    Actor, Build, BuildView, ChainBlock, ChainSource, Later, Mempool, MempoolConfig, Refused,
-    Threads, Verdict,
+    Actor, BuildView, ChainBlock, ChainSource, Later, Mempool, MempoolConfig, Refused, Threads,
+    Verdict,
     test_utils::{
         CHAIN_ID, GWEI, MemoryChain, hash_of, signer, transfer, transfer_with_gas, with_predicates,
     },
@@ -71,10 +71,7 @@ fn status(mempool: &Mempool, submission: &Submission) -> Option<Status> {
 }
 
 fn view(mempool: &Mempool, chain: &MemoryChain, parent: B256) -> BuildView {
-    match mempool.build(parent, chain.env_after(parent)) {
-        Build::AtParent(view) => *view,
-        Build::Fallback(_) => panic!("fallback build"),
-    }
+    mempool.build(parent, chain.attributes_after(parent)).expect("the mempool runs")
 }
 
 fn stop(mempool: Mempool, threads: Threads) {

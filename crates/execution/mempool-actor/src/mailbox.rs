@@ -6,21 +6,21 @@ use std::{
 };
 
 use alloy_primitives::{B256, TxHash};
-use base_mempool::{Admission, Checked, Env};
+use base_mempool::{Admission, Checked};
 use base_mempool_check::{CheckError, PooledTx};
 use parking_lot::{Condvar, Mutex};
 
-use crate::Build;
+use crate::{BuildAttributes, BuildView};
 
 /// A request to build on `parent`.
 #[derive(Debug)]
 pub struct BuildRequest {
     /// The parent block.
     pub parent: B256,
-    /// The environment of the block being built.
-    pub env: Env,
+    /// What the builder sets in the block being built.
+    pub attributes: BuildAttributes,
     /// Where the answer goes.
-    pub reply: mpsc::SyncSender<Build>,
+    pub reply: mpsc::SyncSender<BuildView>,
 }
 
 /// A transaction the builder failed to include on `parent`, for no reason its block explains.
@@ -113,9 +113,9 @@ pub struct Mailbox {
 
 impl Mailbox {
     /// Asks for a build on `parent` and waits for the answer, or `None` if the actor stopped.
-    pub fn build(&self, parent: B256, env: Env) -> Option<Build> {
+    pub fn build(&self, parent: B256, attributes: BuildAttributes) -> Option<BuildView> {
         let (reply, answer) = mpsc::sync_channel(1);
-        self.post(|queues| queues.builds.push_back(BuildRequest { parent, env, reply }));
+        self.post(|queues| queues.builds.push_back(BuildRequest { parent, attributes, reply }));
         answer.recv().ok()
     }
 
@@ -187,7 +187,7 @@ mod tests {
     fn messages_come_out_by_priority() {
         let chain =
             MemoryChain::new(MemoryState::default(), base_common_genesis::BaseUpgrade::Jovian, &[]);
-        let env = chain.env_after(chain.tip_hash());
+        let attributes = chain.attributes_after(chain.tip_hash());
         let mut queues = Queues::default();
         let (admit_reply, _admit) = mpsc::sync_channel(1);
         let (build_reply, _build) = mpsc::sync_channel(1);
@@ -197,7 +197,11 @@ mod tests {
         queues.rechecked.push_back(Vec::new());
         queues.chain = true;
         queues.chain = true;
-        queues.builds.push_back(BuildRequest { parent: B256::ZERO, env, reply: build_reply });
+        queues.builds.push_back(BuildRequest {
+            parent: B256::ZERO,
+            attributes,
+            reply: build_reply,
+        });
 
         let order: Vec<&str> = core::iter::from_fn(|| queues.pop())
             .map(|message| match message {
