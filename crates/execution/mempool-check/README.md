@@ -36,9 +36,11 @@ still included. An EIP-7702 authority is named only when execution would apply i
 authorization at the head: on its current nonce, over no code but a delegation.
 
 Fees are the gas limit times the fee cap, plus the L1 data fee and the operator fee. `Head`
-reads their parameters from the L1 block predeploy the way execution does, and exposes them as
-the pool's `Prices` and each transaction's L1 size units, so the pool prices every pooled
-transaction on the current parameters.
+reads their parameters from the L1 block predeploy the way execution does (`Head::read`), or
+takes them from the block's L1 info transaction, which is what that predeploy holds once the
+block executed (`Head::from_l1_info`). It exposes them as the pool's `Prices` and each
+transaction's L1 size units, so the pool prices every pooled transaction on the current
+parameters.
 
 Validity predicates (balance, nonce, masked storage, block number) become pool conditions. A
 storage mask must be one run of bits. The sender's EIP-712 signature over the predicates is

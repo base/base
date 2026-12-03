@@ -119,6 +119,19 @@ impl Head {
             U256::from(id.number),
             BaseSpecId::new(upgrade),
         )?;
+        Self::from_l1_info(id, timestamp_ms, gas_limit, upgrade, &info)
+    }
+
+    /// Builds the head from the L1 info its block carries, which is what its state holds once
+    /// the block executed: a node reads it from the block's first transaction without reading
+    /// state. `upgrade` is the next block's.
+    pub fn from_l1_info(
+        id: BlockNumHash,
+        timestamp_ms: u64,
+        gas_limit: u64,
+        upgrade: BaseUpgrade,
+        info: &L1BlockInfo,
+    ) -> Result<Self, HeadError> {
         let fees = L1FeeParams {
             l1_base_fee: info.l1_base_fee,
             l1_fee_overhead: info.l1_fee_overhead,

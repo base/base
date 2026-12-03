@@ -4959,6 +4959,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-mempool-reth"
+version = "0.0.0"
+dependencies = [
+ "alloy-consensus 2.5.0",
+ "alloy-eips 2.5.0",
+ "alloy-primitives",
+ "base-common-base-tx",
+ "base-common-chains",
+ "base-common-consensus",
+ "base-common-evm",
+ "base-common-genesis",
+ "base-common-l1-fees",
+ "base-execution-chainspec",
+ "base-execution-evm",
+ "base-mempool",
+ "base-mempool-actor",
+ "base-mempool-check",
+ "base-mempool-reth",
+ "criterion",
+ "futures",
+ "proptest",
+ "reth-chain-state",
+ "reth-chainspec",
+ "reth-primitives-traits",
+ "reth-provider",
+ "reth-storage-api",
+ "reth-tasks",
+ "revm",
+ "thiserror 2.0.21",
+ "tokio-stream",
+ "tracing",
+]
+
+[[package]]
 name = "base-metering"
 version = "0.0.0"
 dependencies = [
