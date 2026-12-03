@@ -2,43 +2,26 @@
 
 use std::{collections::VecDeque, sync::Arc};
 
-use base_mempool_check::{CheckError, PooledTx, Submission};
+use base_mempool_check::{CheckError, PooledTx, StateError, Submission};
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::oneshot;
 use tracing::debug;
 
 use crate::{Later, Refused, Shared, Verdict};
 
-/// Who waits for the verdicts of a check job.
+/// Transactions to check, at most [`crate::Mempool::ADMIT_BATCH`].
 #[derive(Debug)]
-pub enum Origin {
-    /// A submitter.
-    Submit(oneshot::Sender<Vec<Verdict>>),
-    /// The pool, checking pooled transactions again: after a reorg or a code change, or for a
-    /// resync or a fork activation (`rebuild`), whose end the pool waits for.
-    Recheck {
-        /// Whether the job is part of a rebuild.
-        rebuild: bool,
+pub enum CheckJob {
+    /// Submitted transactions to check and admit; the submitter waits for the verdicts.
+    Submit {
+        /// The transactions.
+        txs: Vec<Submission>,
+        /// Where the verdicts go, one per transaction, in order.
+        reply: oneshot::Sender<Vec<Verdict>>,
     },
-}
-
-/// Transactions to check and admit, at most [`crate::Mempool::ADMIT_BATCH`].
-#[derive(Debug)]
-pub struct CheckJob {
-    /// The transactions.
-    pub txs: Vec<Submission>,
-    /// Who waits for the verdicts.
-    pub origin: Origin,
-}
-
-impl CheckJob {
-    /// A job checking pooled transactions again, as trusted submissions.
-    pub fn recheck(txs: &[Arc<PooledTx>], rebuild: bool) -> Self {
-        Self {
-            txs: txs.iter().map(|tx| tx.resubmission()).collect(),
-            origin: Origin::Recheck { rebuild },
-        }
-    }
+    /// Transactions the pool checks again: those an input changed the check of, those a block
+    /// a reorg abandons had removed, and every transaction after a resync.
+    Recheck(Vec<Arc<PooledTx>>),
 }
 
 /// The jobs waiting for a worker.
@@ -75,11 +58,11 @@ impl CheckQueue {
         Ok(())
     }
 
-    /// Queues a recheck job.
-    pub fn recheck(&self, job: CheckJob) {
+    /// Queues pooled transactions to check again.
+    pub fn recheck(&self, txs: Vec<Arc<PooledTx>>) {
         let mut jobs = self.jobs.lock();
         if !jobs.stopping {
-            jobs.rechecks.push_back(job);
+            jobs.rechecks.push_back(CheckJob::Recheck(txs));
             self.wake.notify_one();
         }
     }
@@ -108,8 +91,13 @@ impl CheckQueue {
     }
 }
 
-/// A check worker: checks a job at the pool's head, admits what passed, and checks again what
-/// the actor answers stale, because its head moved during the check.
+/// A check worker: checks a job at the pool's head and hands the result to the actor.
+///
+/// A submitted transaction the actor answers stale, because its head moved during the check,
+/// is checked again at most [`Self::MAX_RECHECKS`] times, then answered
+/// [`Later::HeadMoving`]: the submitter decides whether to send it again. A transaction the
+/// pool checks again goes back to the actor whatever the result, and the actor checks a stale
+/// one again: nobody else would send it.
 #[derive(Debug)]
 pub struct Worker {
     shared: Arc<Shared>,
@@ -127,15 +115,35 @@ impl Worker {
     /// Runs jobs until the queue stops.
     pub fn run(self) {
         while let Some(job) = self.shared.checks.next() {
-            let verdicts = self.check(job.txs);
-            match job.origin {
-                Origin::Submit(reply) => {
-                    let _ = reply.send(verdicts);
+            match job {
+                CheckJob::Submit { txs, reply } => {
+                    let _ = reply.send(self.check(txs));
                 }
-                Origin::Recheck { rebuild: false } => {}
-                Origin::Recheck { rebuild: true } => self.shared.rebuild_job_done(),
+                CheckJob::Recheck(txs) => self.recheck(txs),
             }
         }
+    }
+
+    /// Checks pooled transactions again at the pool's head and posts the results to the
+    /// actor, without waiting for it.
+    pub fn recheck(&self, txs: Vec<Arc<PooledTx>>) {
+        let head = *self.shared.head.lock();
+        let results = match self.shared.chain.state(head.id().hash) {
+            Ok(state) => txs
+                .into_iter()
+                .map(|tx| {
+                    let result = self.shared.check.check(&head, &*state, tx.resubmission());
+                    (tx, result)
+                })
+                .collect(),
+            Err(error) => {
+                let error = error.to_string();
+                txs.into_iter()
+                    .map(|tx| (tx, Err(CheckError::State(StateError(error.clone().into())))))
+                    .collect()
+            }
+        };
+        self.shared.mailbox.rechecked(results);
     }
 
     /// Checks and admits `txs`, one verdict each, in order.

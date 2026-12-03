@@ -3,23 +3,23 @@
 use std::{collections::VecDeque, slice, sync::Arc};
 
 use alloy_primitives::B256;
-use base_mempool::{Alert, Config, Effects, Env, Pool, Removal};
-use base_mempool_check::PooledTx;
+use base_mempool::{Admission, Alert, Config, Effects, Env, Pool, Removal};
+use base_mempool_check::{CheckError, PooledTx};
 use tracing::{error, info, warn};
 
 use crate::{
-    AdmitRequest, Build, BuildRequest, BuildView, Candidate, ChainBlock, CheckJob, Mempool,
-    Message, Report, Shared,
+    AdmitRequest, Build, BuildRequest, BuildView, Candidate, ChainBlock, Mempool, Message,
+    Rechecked, Report, Shared,
 };
 
-/// A block the pool applied, with the pooled transactions it included, which a reorg that
-/// abandons it checks again.
+/// A block the pool applied, with the pooled transactions it removed by consuming their slot,
+/// which a reorg that abandons it checks again.
 #[derive(Debug)]
 pub struct Applied {
     /// The block.
     pub block: Arc<ChainBlock>,
-    /// The pooled transactions it included.
-    pub included: Vec<Arc<PooledTx>>,
+    /// The pooled transactions it included or whose slot it consumed.
+    pub consumed: Vec<Arc<PooledTx>>,
 }
 
 /// Where a walk from a target block back to the pool's blocks ended.
@@ -44,17 +44,17 @@ pub enum Walk {
 #[derive(Debug)]
 pub struct Actor {
     shared: Arc<Shared>,
-    config: Config,
     max_build_txs: usize,
     pool: Pool<PooledTx>,
     /// The last applied blocks, oldest first, the pool's head last: the node drops abandoned
     /// blocks, so a reorg rewinds from these.
     ring: VecDeque<Applied>,
-    /// While every pooled transaction is checked again, the Ready list from before, which
-    /// builds get meanwhile.
-    rebuilding: Option<Vec<Arc<PooledTx>>>,
-    /// Pooled transactions to check again at the end of the current message.
+    /// Transactions to check again at the end of the current message.
     rechecks: Vec<Arc<PooledTx>>,
+    /// Transactions whose check again could not read state, to check again once the head
+    /// moves. A pooled one stays pooled and Parked meanwhile; one a reorg or a resync took out
+    /// waits here, so no transaction is lost to a failed read.
+    deferred: Vec<Arc<PooledTx>>,
 }
 
 impl Actor {
@@ -69,8 +69,8 @@ impl Actor {
         head: Arc<ChainBlock>,
     ) -> Self {
         let pool = Pool::new(config, head.block().id, *head.env());
-        let ring = VecDeque::from([Applied { block: head, included: Vec::new() }]);
-        Self { shared, config, max_build_txs, pool, ring, rebuilding: None, rechecks: Vec::new() }
+        let ring = VecDeque::from([Applied { block: head, consumed: Vec::new() }]);
+        Self { shared, max_build_txs, pool, ring, rechecks: Vec::new(), deferred: Vec::new() }
     }
 
     /// Handles messages until told to stop.
@@ -80,6 +80,7 @@ impl Actor {
                 Message::Build(request) => self.build(request),
                 Message::Chain => self.follow(),
                 Message::Report(report) => self.report(report),
+                Message::Rechecked(results) => self.rechecked(results),
                 Message::Admit(request) => self.admit(request),
                 Message::Stop => return,
             }
@@ -100,14 +101,8 @@ impl Actor {
     }
 
     fn prepare(&mut self, parent: B256, env: Env) -> Build {
-        if !self.finish_rebuild() {
-            return Build::Fallback(self.rebuilding.clone().unwrap_or_default());
-        }
         if !self.sync(parent) {
             return Build::Fallback(self.ready_txs());
-        }
-        if let Some(fallback) = &self.rebuilding {
-            return Build::Fallback(fallback.clone());
         }
         let fx = self.pool.set_env(env);
         self.absorb(fx);
@@ -125,19 +120,14 @@ impl Actor {
 
     /// Moves the pool to the node's canonical head.
     pub fn follow(&mut self) {
-        if self.finish_rebuild() {
-            let tip = self.shared.chain.tip();
-            self.sync(tip);
-        }
+        let tip = self.shared.chain.tip();
+        self.sync(tip);
     }
 
-    /// Parks a transaction the builder could not include. Ignored while rebuilding: builds
-    /// then use a list from another head.
+    /// Parks a transaction the builder could not include.
     pub fn report(&mut self, report: Report) {
-        if self.rebuilding.is_none() {
-            let fx = self.pool.report(report.parent, report.tx);
-            self.absorb(fx);
-        }
+        let fx = self.pool.report(report.parent, report.tx);
+        self.absorb(fx);
     }
 
     /// Admits a batch of checked transactions, recording them in the read table, under one
@@ -157,14 +147,53 @@ impl Actor {
         }
     }
 
+    /// Files the results of checks again. A result from a head the pool has left is checked
+    /// again. A failed state read is a node fault (the node serves state at every block it
+    /// holds), logged, and the transaction is checked again once the head moves. A refusal
+    /// removes the transaction if the pool still holds it waiting for this check.
+    fn rechecked(&mut self, results: Vec<Rechecked>) {
+        let mut fxs = Vec::with_capacity(results.len());
+        let mut failed_reads = 0;
+        for (tx, result) in results {
+            match result {
+                Ok(checked) => {
+                    let (admission, fx) = self.pool.rechecked(checked);
+                    match admission {
+                        Admission::Held => {}
+                        Admission::Stale => self.rechecks.push(tx),
+                        Admission::NotNow(_) | Admission::Final(_) => {
+                            info!(tx = %tx.hash(), admission = ?admission, "pool refused a transaction checked again");
+                        }
+                    }
+                    fxs.push(fx);
+                }
+                Err(CheckError::State(error)) => {
+                    if failed_reads == 0 {
+                        warn!(error = %error, "state read failed checking transactions again");
+                    }
+                    failed_reads += 1;
+                    self.deferred.push(tx);
+                }
+                Err(error) => {
+                    info!(tx = %tx.hash(), error = %error, "transaction refused when checked again");
+                    fxs.push(self.pool.refused(tx.hash()));
+                }
+            }
+        }
+        self.shared.table.apply(&fxs);
+        for fx in fxs {
+            self.react(fx);
+        }
+    }
+
     /// Moves the pool to `target`: walks parent links back to a block it applied, rewinds the
-    /// blocks the target abandons, and applies the missing ones. Resyncs when the walk is lost.
-    /// Returns `false` when the node does not hold `target`.
+    /// blocks the target abandons, and applies the missing ones. Every pooled transaction an
+    /// abandoned block removed is checked again. Resyncs when the walk is lost. Returns `false`
+    /// when the node does not hold `target`.
     fn sync(&mut self, target: B256) -> bool {
         if self.pool.head().hash == target {
             return true;
         }
-        let upgrade = self.head_block().head().upgrade();
         match self.walk(target) {
             Walk::Joins { fork, blocks } => {
                 while self.ring.len() > fork + 1 {
@@ -172,12 +201,12 @@ impl Actor {
                     let env = *self.head_block().env();
                     let fx = self.pool.rewind(abandoned.block.block(), env);
                     self.absorb(fx);
-                    self.rechecks.extend(abandoned.included);
+                    self.rechecks.extend(abandoned.consumed);
                 }
                 for block in blocks.into_iter().rev() {
                     let fx = self.pool.extend(block.block(), *block.env());
-                    let included = self.absorb(fx);
-                    self.ring.push_back(Applied { block, included });
+                    let consumed = self.absorb(fx);
+                    self.ring.push_back(Applied { block, consumed });
                     if self.ring.len() > Self::REORG_DEPTH + 1 {
                         self.ring.pop_front();
                     }
@@ -193,18 +222,17 @@ impl Actor {
                     to = %target,
                     "pool resyncs: the new head is beyond its last blocks",
                 );
-                self.ring.clear();
-                self.ring.push_back(Applied { block, included: Vec::new() });
-                self.rebuild();
-                return true;
+                // The target may abandon any block the pool applied.
+                for applied in self.ring.drain(..) {
+                    self.rechecks.extend(applied.consumed);
+                }
+                let fx = self.pool.restart(block.block().id, *block.env());
+                self.absorb(fx);
+                self.ring.push_back(Applied { block, consumed: Vec::new() });
             }
         }
-        let head = *self.head_block().head();
-        *self.shared.head.lock() = head;
-        if head.upgrade() != upgrade {
-            info!(upgrade = ?head.upgrade(), "pool checks every transaction under new rules");
-            self.rebuild();
-        }
+        *self.shared.head.lock() = *self.head_block().head();
+        self.rechecks.append(&mut self.deferred);
         true
     }
 
@@ -226,56 +254,16 @@ impl Actor {
         }
     }
 
-    /// Replaces the pool with an empty one at the ring's head and checks every transaction
-    /// again there, on the workers: every value the pool tracks is read again at the new head
-    /// and under its rules. The pool stays at that head until every check is back, and builds
-    /// get the last Ready list meanwhile.
-    fn rebuild(&mut self) {
-        let fallback = self.ready_txs();
-        let mut txs = self.pool.txs_by_arrival();
-        txs.append(&mut self.rechecks);
-        let head = &self.head_block();
-        let (id, env, check_head) = (head.block().id, *head.env(), *head.head());
-        self.pool = Pool::new(self.config, id, env);
-        self.shared.table.clear_wake();
-        *self.shared.head.lock() = check_head;
-        let jobs: Vec<CheckJob> =
-            txs.chunks(Mempool::ADMIT_BATCH).map(|txs| CheckJob::recheck(txs, true)).collect();
-        if jobs.is_empty() {
-            self.shared.table.retain(|_| false);
-            return;
-        }
-        self.rebuilding = Some(fallback);
-        self.shared.start_rebuild(jobs.len());
-        for job in jobs {
-            self.shared.checks.recheck(job);
-        }
-    }
-
-    /// Ends a rebuild whose checks are all back. Returns whether the pool is free to move.
-    fn finish_rebuild(&mut self) -> bool {
-        if self.rebuilding.is_none() {
-            return true;
-        }
-        if self.shared.rebuild_pending() {
-            return false;
-        }
-        self.rebuilding = None;
-        let pool = &self.pool;
-        self.shared.table.retain(|hash| pool.contains(hash));
-        info!(txs = self.pool.len(), "pool checked every transaction again");
-        true
-    }
-
     /// Records what a pool input did in the read table, then acts on it. Returns the pooled
-    /// transactions it included.
+    /// transactions it consumed.
     fn absorb(&mut self, fx: Effects<PooledTx>) -> Vec<Arc<PooledTx>> {
         self.shared.table.apply(slice::from_ref(&fx));
         self.react(fx)
     }
 
     /// Acts on what a pool input did, once the read table has it: logs its alerts, queues the
-    /// transactions to check again, and returns the pooled transactions it included.
+    /// transactions to check again, and returns the pooled transactions it consumed (included,
+    /// or whose slot another transaction took).
     fn react(&mut self, fx: Effects<PooledTx>) -> Vec<Arc<PooledTx>> {
         for alert in &fx.alerts {
             match alert {
@@ -288,24 +276,25 @@ impl Actor {
                 }
             }
         }
-        let mut included = Vec::new();
+        self.rechecks.extend(fx.rechecks);
+        let mut consumed = Vec::new();
         for removed in fx.removed {
             match removed.reason {
-                Removal::Included => included.push(removed.tx),
-                Removal::Recheck => self.rechecks.push(removed.tx),
-                Removal::SlotConsumed
-                | Removal::Expired
+                Removal::Included | Removal::SlotConsumed => consumed.push(removed.tx),
+                Removal::Resync => self.rechecks.push(removed.tx),
+                Removal::Expired
                 | Removal::Replaced
                 | Removal::Evicted
-                | Removal::Flapping => {}
+                | Removal::Flapping
+                | Removal::Refused => {}
             }
         }
-        included
+        consumed
     }
 
     fn flush_rechecks(&mut self) {
         for txs in self.rechecks.chunks(Mempool::ADMIT_BATCH) {
-            self.shared.checks.recheck(CheckJob::recheck(txs, false));
+            self.shared.checks.recheck(txs.to_vec());
         }
         self.rechecks.clear();
     }

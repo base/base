@@ -87,6 +87,8 @@ pub struct Entry<T> {
     /// Mirrors membership in [`Pool::unexplained`], which exists to visit the few such entries
     /// without a scan; this copy keeps [`Self::waits`] a field read.
     pub(crate) unexplained: bool,
+    /// Whether it waits for a check again ([`Wait::Recheck`]).
+    pub(crate) recheck: bool,
     pub(crate) flips: u16,
     /// End of its lifetime, for a validity transaction; a replacement inherits it.
     pub(crate) lifetime_ms: Option<u64>,
@@ -110,6 +112,9 @@ impl<T> Entry<T> {
         }
         if self.unexplained {
             waits.insert(Wait::Unexplained);
+        }
+        if self.recheck {
+            waits.insert(Wait::Recheck);
         }
         waits
     }
@@ -190,8 +195,8 @@ pub struct Ranked<'a, T> {
 
 /// The pool: every transaction either Ready for the next block or Parked with its reasons.
 ///
-/// Only [`Pool::admit`], [`Pool::extend`], [`Pool::rewind`], [`Pool::set_env`] and
-/// [`Pool::report`] change it. They do no I/O, read no clock and take no lock; the pool is a
+/// Only [`Pool::admit`], [`Pool::rechecked`], [`Pool::refused`], [`Pool::extend`],
+/// [`Pool::rewind`], [`Pool::set_env`], [`Pool::report`] and [`Pool::restart`] change it. They do no I/O, read no clock and take no lock; the pool is a
 /// function of the inputs it applied.
 #[derive(Debug)]
 pub struct Pool<T> {
@@ -282,14 +287,6 @@ impl<T> Pool<T> {
         self.order.best().map(|id| self.ranked(id))
     }
 
-    /// Every pooled transaction, in arrival order, for checking them all again.
-    pub fn txs_by_arrival(&self) -> Vec<Arc<T>> {
-        let mut txs: Vec<(u64, &Arc<T>)> =
-            self.entries.iter().map(|(_, entry)| (entry.seq, &entry.tx)).collect();
-        txs.sort_unstable_by_key(|(seq, _)| *seq);
-        txs.into_iter().map(|(_, tx)| Arc::clone(tx)).collect()
-    }
-
     fn ranked(&self, id: EntryId) -> Ranked<'_, T> {
         let entry = &self.entries[id];
         Ranked { hash: entry.hash, tx: &entry.tx, standing: self.order.standing(&entry.place) }
@@ -348,8 +345,9 @@ impl<T> Pool<T> {
     /// Adds a transaction the admission accepted, filed Parked. Statuses are derived by
     /// [`Self::settle`].
     pub(crate) fn link(&mut self, tx: Arc<T>, facts: Facts, reads: &Reads, newcomer: Newcomer) {
-        let seq = self.next_seq;
-        self.next_seq += 1;
+        let seq = newcomer.seq;
+        // The next arrival comes after every pooled one, including one checked again.
+        self.next_seq = self.next_seq.max(seq + 1);
         let lane_key = facts.lane_key();
         let lane = match self.lane_ids.get(&lane_key) {
             Some(lane) => *lane,
@@ -420,6 +418,7 @@ impl<T> Pool<T> {
             unmet: newcomer.unmet,
             short: 0,
             unexplained: false,
+            recheck: false,
             flips: newcomer.flips,
             lifetime_ms: newcomer.lifetime_ms,
             terms,
@@ -486,6 +485,19 @@ impl<T> Pool<T> {
     pub(crate) fn remove(&mut self, id: EntryId, reason: Removal, fx: &mut Effects<T>) {
         let entry = self.detach(id, fx);
         fx.removed.push(Removed { hash: entry.hash, tx: entry.tx, reason });
+    }
+
+    /// Parks a transaction until it is checked again, once however many inputs of its check
+    /// changed.
+    pub(crate) fn mark_recheck(&mut self, id: EntryId, fx: &mut Effects<T>) {
+        let entry = &mut self.entries[id];
+        if entry.recheck {
+            return;
+        }
+        entry.recheck = true;
+        fx.rechecks.push(Arc::clone(&entry.tx));
+        let lane = entry.lane;
+        self.touch_lane(lane);
     }
 }
 
@@ -846,13 +858,87 @@ mod tests {
         assert_eq!(pool.ready_len(), 1);
     }
 
+    /// A code change parks the transactions naming the account until they are checked again;
+    /// none leaves, and a check again keeps each one's arrival.
     #[test]
-    fn code_change_removes_for_recheck() {
+    fn code_change_parks_for_a_check_again() {
+        let (mut world, mut pool) = setup(Config::default(), &[ALICE, BOB]);
+        for tx in [TestTx::new(0, BOB, 0), TestTx::new(1, ALICE, 0), TestTx::new(2, ALICE, 1)] {
+            admit(&world, &mut pool, &tx);
+        }
+        let arrival = |pool: &Pool<()>| {
+            pool.ready().find(|ranked| ranked.hash == tx_hash(1)).map(|r| r.standing.arrival)
+        };
+        let before = arrival(&pool);
+        let code = CodeHash::new(B256::repeat_byte(7));
+        let fx = extend(
+            &mut world,
+            &mut pool,
+            accounts(&[(ALICE, AccountState { code_hash: code, ..rich(0) })]),
+        );
+        assert!(fx.removed.is_empty());
+        assert_eq!(fx.rechecks.len(), 2);
+        assert_eq!(status(&pool, 1), Some((Status::Parked, Waits::from(Wait::Recheck))));
+        assert_eq!(status(&pool, 2), Some((Status::Parked, Waits::from(Wait::Recheck))));
+        assert_eq!(ready(&pool), vec![tx_hash(0)]);
+
+        let (admission, fx) = admit_fx(&world, &mut pool, &TestTx::new(1, ALICE, 0));
+        assert_eq!(admission, Admission::Held);
+        assert!(fx.added.is_none() && fx.moved.is_empty());
+        assert_eq!(status(&pool, 1), Some((Status::Parked, Waits::from(Wait::Recheck))));
+
+        let (admission, fx) = pool.rechecked(world.check(&TestTx::new(1, ALICE, 0)));
+        pool.audit().unwrap();
+        assert_eq!(admission, Admission::Held);
+        assert!(fx.removed.is_empty());
+        assert_eq!(ready(&pool), vec![tx_hash(0), tx_hash(1)]);
+        assert_eq!(arrival(&pool), before);
+
+        let fx = pool.refused(tx_hash(2));
+        pool.audit().unwrap();
+        assert_eq!(removed(&fx), vec![(tx_hash(2), Removal::Refused)]);
+        let fx = pool.refused(tx_hash(1));
+        assert!(fx.removed.is_empty(), "only a transaction waiting for a check is refused");
+    }
+
+    /// A check again made at another head changes nothing.
+    #[test]
+    fn a_stale_check_again_changes_nothing() {
         let (mut world, mut pool) = setup(Config::default(), &[ALICE]);
-        admit(&world, &mut pool, &TestTx::new(0, ALICE, 0));
-        let state = AccountState { code_hash: CodeHash::new(B256::repeat_byte(7)), ..rich(0) };
-        let fx = extend(&mut world, &mut pool, accounts(&[(ALICE, state)]));
-        assert_eq!(removed(&fx), vec![(tx_hash(0), Removal::Recheck)]);
+        let tx = TestTx::new(0, ALICE, 0);
+        admit(&world, &mut pool, &tx);
+        let code = CodeHash::new(B256::repeat_byte(7));
+        extend(
+            &mut world,
+            &mut pool,
+            accounts(&[(ALICE, AccountState { code_hash: code, ..rich(0) })]),
+        );
+        let at = BlockNumHash { number: world.head.number, hash: B256::repeat_byte(5) };
+        let (admission, fx) = pool.rechecked(world.check_at(&tx, at));
+        assert_eq!(admission, Admission::Stale);
+        assert!(fx.removed.is_empty() && fx.added.is_none());
+        assert_eq!(status(&pool, 0), Some((Status::Parked, Waits::from(Wait::Recheck))));
+    }
+
+    /// A restart drops every transaction for a resync and leaves an empty pool at the new head.
+    #[test]
+    fn restart_drops_everything_at_the_new_head() {
+        let (world, mut pool) = setup(Config::default(), &[ALICE, BOB]);
+        for tx in [TestTx::new(0, ALICE, 0), TestTx::new(1, ALICE, 1), TestTx::new(2, BOB, 3)] {
+            admit(&world, &mut pool, &tx);
+        }
+        let head = BlockNumHash { number: 90, hash: B256::repeat_byte(9) };
+        let env = Env { number: 91, base_fee: 20, ..world.env };
+        let fx = pool.restart(head, env);
+        pool.audit().unwrap();
+        let mut removed = removed(&fx);
+        removed.sort();
+        let mut expected: Vec<_> = (0..3).map(|id| (tx_hash(id), Removal::Resync)).collect();
+        expected.sort();
+        assert_eq!(removed, expected);
+        assert!(pool.is_empty());
+        assert_eq!(pool.head(), head);
+        assert_eq!(*pool.env(), env);
     }
 
     fn sorted_removed(fx: &Effects<()>) -> Vec<(TxHash, Removal)> {
@@ -1135,7 +1221,6 @@ mod tests {
             listed = fold(fx);
         }
         assert_eq!(listed, vec![tx_hash(0)]);
-        assert_eq!(pool.txs_by_arrival().len(), 4, "every pooled transaction, Ready or Parked");
 
         let edits = Edits { storage: vec![(slot, U256::from(1))], ..Default::default() };
         let listed = fold(extend(&mut world, &mut pool, edits));

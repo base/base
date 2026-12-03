@@ -222,6 +222,7 @@ impl MemoryChain {
             base_fee: BASE_FEE,
             tx_gas_limit: GAS_LIMIT,
             prices: head.prices(),
+            rules: upgrade as u64,
         };
         let block = Block { id, parent, changes, txs, onces: Vec::new() };
         blocks.blocks.insert(hash, Arc::new(ChainBlock::new(block, head, env)));

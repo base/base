@@ -60,8 +60,11 @@ pub enum Removal {
     Evicted,
     /// Its conditions flipped too many times without inclusion.
     Flapping,
-    /// The code of an account it names changed; it must be checked again.
-    Recheck,
+    /// Checked again, after the code of an account it names or the rules changed, and refused.
+    Refused,
+    /// The pool lost track of the chain and dropped every transaction; each is checked again
+    /// at the new head and returns as a new arrival.
+    Resync,
 }
 
 /// A transaction that left the pool.
@@ -96,6 +99,8 @@ pub enum Wait {
     Condition = 4,
     /// The builder failed to include it without a reason its block explains.
     Unexplained = 8,
+    /// It is being checked again: the code of an account it names, or the rules, changed.
+    Recheck = 16,
 }
 
 /// A set of [`Wait`] reasons.
@@ -159,6 +164,10 @@ pub struct Effects<T> {
     pub removed: Vec<Removed<T>>,
     /// Alerts, each once, in the order first raised.
     pub alerts: Vec<Alert>,
+    /// Transactions to check again at the head: the input changed what their check read. Each
+    /// stays pooled and Parked until [`Pool::rechecked`](crate::Pool::rechecked) or
+    /// [`Pool::refused`](crate::Pool::refused) answers for it.
+    pub rechecks: Vec<Arc<T>>,
     /// Changes to the wake index, in order: `Some` sets a transaction's record, `None` drops it.
     /// The index is every lane's [`Wakeable`] transaction; this is its only source.
     pub wake: Vec<(TxHash, Option<Arc<Wakeable<T>>>)>,
@@ -173,6 +182,7 @@ impl<T> Default for Effects<T> {
             moved: Vec::new(),
             removed: Vec::new(),
             alerts: Vec::new(),
+            rechecks: Vec::new(),
             wake: Vec::new(),
             raised: HashSet::default(),
         }

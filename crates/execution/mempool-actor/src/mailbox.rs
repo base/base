@@ -1,10 +1,13 @@
 //! The pool actor's mailbox: one queue per kind of message, read by priority.
 
-use std::{collections::VecDeque, sync::mpsc};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, mpsc},
+};
 
 use alloy_primitives::{B256, TxHash};
 use base_mempool::{Admission, Checked, Env};
-use base_mempool_check::PooledTx;
+use base_mempool_check::{CheckError, PooledTx};
 use parking_lot::{Condvar, Mutex};
 
 use crate::Build;
@@ -38,6 +41,9 @@ pub struct AdmitRequest {
     pub reply: mpsc::SyncSender<Vec<Admission>>,
 }
 
+/// A pooled transaction checked again, with the check's result.
+pub type Rechecked = (Arc<PooledTx>, Result<Checked<PooledTx>, CheckError>);
+
 /// The next message for the actor.
 #[derive(Debug)]
 pub enum Message {
@@ -47,6 +53,8 @@ pub enum Message {
     Chain,
     /// A failure the builder cannot explain.
     Report(Report),
+    /// Pooled transactions checked again.
+    Rechecked(Vec<Rechecked>),
     /// Admit a batch.
     Admit(AdmitRequest),
     /// Stop.
@@ -59,12 +67,17 @@ pub struct Queues {
     builds: VecDeque<BuildRequest>,
     chain: bool,
     reports: VecDeque<Report>,
+    rechecked: VecDeque<Vec<Rechecked>>,
     admits: VecDeque<AdmitRequest>,
     stopping: bool,
 }
 
 impl Queues {
-    /// The highest-priority message: Stop, Build, Chain, Report, then Admit.
+    /// The highest-priority message: Stop, Build, Chain, Report, Rechecked, then Admit.
+    ///
+    /// Results of checks again that wait while a block lands are stale once the actor reads
+    /// them, and it checks them again: one more round, short next to a block, since checking a
+    /// batch is.
     fn pop(&mut self) -> Option<Message> {
         if self.stopping {
             return Some(Message::Stop);
@@ -77,6 +90,9 @@ impl Queues {
         }
         if let Some(report) = self.reports.pop_front() {
             return Some(Message::Report(report));
+        }
+        if let Some(rechecked) = self.rechecked.pop_front() {
+            return Some(Message::Rechecked(rechecked));
         }
         self.admits.pop_front().map(Message::Admit)
     }
@@ -113,6 +129,11 @@ impl Mailbox {
         self.post(|queues| queues.reports.push_back(report));
     }
 
+    /// Hands over the results of checks again, without waiting: they are bounded by the pool.
+    pub fn rechecked(&self, results: Vec<Rechecked>) {
+        self.post(|queues| queues.rechecked.push_back(results));
+    }
+
     /// Admits a batch and waits for the answers, or `None` if the actor stopped.
     pub fn admit(&self, txs: Vec<Checked<PooledTx>>) -> Option<Vec<Admission>> {
         let (reply, answer) = mpsc::sync_channel(1);
@@ -127,6 +148,7 @@ impl Mailbox {
         queues.stopping = true;
         queues.builds.clear();
         queues.reports.clear();
+        queues.rechecked.clear();
         queues.admits.clear();
         self.wake.notify_all();
     }
@@ -159,8 +181,8 @@ mod tests {
     use super::*;
     use crate::test_utils::MemoryChain;
 
-    /// Builds go first, then a single coalesced chain wake-up, reports, and admissions last,
-    /// one batch per message; stopping overrides everything.
+    /// Builds go first, then a single coalesced chain wake-up, reports, results of checks
+    /// again, and admissions last, one batch per message; stopping overrides everything.
     #[test]
     fn messages_come_out_by_priority() {
         let chain =
@@ -172,6 +194,7 @@ mod tests {
         queues.admits.push_back(AdmitRequest { txs: Vec::new(), reply: admit_reply.clone() });
         queues.admits.push_back(AdmitRequest { txs: Vec::new(), reply: admit_reply });
         queues.reports.push_back(Report { parent: B256::ZERO, tx: TxHash::ZERO });
+        queues.rechecked.push_back(Vec::new());
         queues.chain = true;
         queues.chain = true;
         queues.builds.push_back(BuildRequest { parent: B256::ZERO, env, reply: build_reply });
@@ -181,11 +204,12 @@ mod tests {
                 Message::Build(_) => "build",
                 Message::Chain => "chain",
                 Message::Report(_) => "report",
+                Message::Rechecked(_) => "rechecked",
                 Message::Admit(_) => "admit",
                 Message::Stop => "stop",
             })
             .collect();
-        assert_eq!(order, ["build", "chain", "report", "admit", "admit"]);
+        assert_eq!(order, ["build", "chain", "report", "rechecked", "admit", "admit"]);
 
         queues.chain = true;
         queues.stopping = true;
