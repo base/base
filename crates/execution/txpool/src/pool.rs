@@ -2950,14 +2950,16 @@ mod tests {
     use base_test_utils::build_test_genesis_everest;
     use futures::{FutureExt, StreamExt, future::join_all};
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
-    use reth_primitives_traits::{InMemorySize, SealedBlock};
+    use reth_primitives_traits::{
+        InMemorySize, SealedBlock, transaction::error::InvalidTransactionError,
+    };
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
         BatchTxProcessor, BatchTxRequest, CanonicalStateUpdate, PoolConfig, PoolUpdateKind,
         PriceBumpConfig, SubPoolLimit, TransactionOrigin,
         blobstore::InMemoryBlobStore,
-        error::{Eip7702PoolTransactionError, PoolErrorKind},
+        error::{Eip7702PoolTransactionError, InvalidPoolTransactionError, PoolErrorKind},
         identifier::TransactionId,
         validate::EthTransactionValidatorBuilder,
     };
@@ -3407,6 +3409,54 @@ mod tests {
         max_fee_per_gas: u128,
     ) -> BasePooledTransaction {
         signed_base_tx(signer, nonce_key, nonce_sequence, expiry, max_fee_per_gas, 1_000_000)
+    }
+
+    /// Returns the cost Base admission requires for `transaction`, including L1 data and operator
+    /// fees, from the `InsufficientFunds` error reported when the sender holds only the L2 cost.
+    async fn full_admission_cost(
+        pool: &IntegrationPool,
+        client: &MockEthProvider<BasePrimitives, Arc<BaseChainSpec>>,
+        transaction: BasePooledTransaction,
+    ) -> U256 {
+        client.add_account(transaction.sender(), ExtendedAccount::new(0, *transaction.cost()));
+        match pool.validator().validate_transaction(TransactionOrigin::External, transaction).await
+        {
+            TransactionValidationOutcome::Invalid(
+                _,
+                InvalidPoolTransactionError::Consensus(InvalidTransactionError::InsufficientFunds(
+                    got_expected,
+                )),
+            ) => got_expected.expected,
+            other => panic!("expected InsufficientFunds, got {other:?}"),
+        }
+    }
+
+    /// Each nonce is affordable alone, but the sender cannot pay both nonces' L1 data and operator
+    /// fees. The pool must queue nonce 1 instead of marking it pending.
+    #[tokio::test]
+    async fn queues_descendant_that_cannot_cover_l1_and_operator_fees() {
+        let (pool, client) = build_integration_pool_with_l1_fees();
+
+        let signer = signer();
+        let tx0 = signed_1559(&signer, 0);
+        let tx1 = signed_1559(&signer, 1);
+        let (hash0, hash1) = (*tx0.hash(), *tx1.hash());
+        let l2_cost = *tx0.cost();
+        let full0 = full_admission_cost(&pool, &client, tx0.clone()).await;
+        let full1 = full_admission_cost(&pool, &client, tx1.clone()).await;
+        assert!(full0 > l2_cost, "fixture must charge L1 data and operator fees");
+
+        let balance = full0 + l2_cost + (full1 - l2_cost) / U256::from(2);
+        assert!(balance >= full1 && l2_cost + l2_cost <= balance && full0 + full1 > balance);
+        client.add_account(signer.address(), ExtendedAccount::new(0, balance));
+
+        pool.add_transaction(TransactionOrigin::External, tx0).await.unwrap();
+        pool.add_transaction(TransactionOrigin::External, tx1).await.unwrap();
+
+        let pending: Vec<_> = pool.pending_transactions().iter().map(|tx| *tx.hash()).collect();
+        let queued: Vec<_> = pool.queued_transactions().iter().map(|tx| *tx.hash()).collect();
+        assert_eq!(pending, vec![hash0]);
+        assert_eq!(queued, vec![hash1]);
     }
 
     #[tokio::test]
