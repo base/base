@@ -1,0 +1,64 @@
+[package]
+name = "base-mempool-reth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Runs the Base mempool on a reth node: its chain, its state, and the pool's threads"
+
+[lints]
+workspace = true
+
+[dependencies]
+# ethereum
+alloy-eips.workspace = true
+alloy-consensus.workspace = true
+alloy-primitives.workspace = true
+
+# reth
+reth-tasks.workspace = true
+reth-provider.workspace = true
+reth-chainspec.workspace = true
+reth-chain-state.workspace = true
+reth-storage-api.workspace = true
+reth-primitives-traits.workspace = true
+
+# base
+base-mempool.workspace = true
+base-mempool-check.workspace = true
+base-mempool-actor.workspace = true
+base-common-chains.workspace = true
+base-common-base-tx.workspace = true
+base-execution-evm.workspace = true
+base-execution-chainspec.workspace = true
+base-common-genesis = { workspace = true, features = ["std"] }
+base-common-evm = { workspace = true, features = ["std"] }
+base-common-consensus = { workspace = true, features = ["k256", "reth"] }
+
+# misc
+revm.workspace = true
+futures.workspace = true
+thiserror.workspace = true
+tokio-stream = { workspace = true, features = ["sync"] }
+tracing = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+base-common-l1-fees.workspace = true
+base-mempool-reth = { path = ".", features = ["test-utils"] }
+base-mempool-check = { workspace = true, features = ["test-utils"] }
+
+[[test]]
+name = "block"
+required-features = ["test-utils"]
+
+[[bench]]
+name = "block"
+harness = false
+required-features = ["test-utils"]
+
+[features]
+test-utils = []
