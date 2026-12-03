@@ -2,6 +2,7 @@
 
 use base_common_rpc_types_engine::PayloadReady;
 use base_execution_evm::BaseEvmConfig;
+use base_mempool_reth::RethProvider;
 use base_node_core::{
     BaseConsensusBuilder, BaseEngineTypes, BaseExecutorBuilder, BaseNetworkBuilder,
     node::BasePoolBuilder,
@@ -9,6 +10,7 @@ use base_node_core::{
 use base_node_runner::{
     BaseNode, BaseNodeTypes, PayloadServiceBuilder as BasePayloadServiceBuilder,
 };
+use eyre::eyre;
 use reth_basic_payload_builder::{BasicPayloadJobGenerator, BasicPayloadJobGeneratorConfig};
 use reth_node_api::NodeTypes;
 use reth_node_builder::{
@@ -26,7 +28,8 @@ use crate::{BuilderConfig, NodeBounds, PoolBounds};
 ///
 /// Each payload job builds one full block from the transaction pool and resolves it on
 /// `getPayload`, using reth's `--builder.interval` and `--builder.deadline` settings for job
-/// pacing.
+/// pacing. It also starts the new mempool as `--mempool.mode` asks, and sets the shared slot
+/// the builder RPC reads it from.
 #[derive(Debug, Clone)]
 pub struct NativePayloadServiceBuilder {
     /// Builder configuration shared with the RPC extensions.
@@ -44,7 +47,7 @@ impl NativePayloadServiceBuilder {
 
 impl<Node, Pool> PayloadServiceBuilder<Node, Pool, BaseEvmConfig> for NativePayloadServiceBuilder
 where
-    Node: NodeBounds,
+    Node: NodeBounds<Provider: RethProvider>,
     Pool: PoolBounds + Clone,
 {
     async fn spawn_payload_builder_service(
@@ -59,6 +62,12 @@ where
         // validation path are instrumented by the same switch.
         let mut builder_config = self.builder_config;
         builder_config.state_provider_metrics = ctx.config().engine.state_provider_metrics;
+
+        let mempool = builder_config.mempool_flag.start(ctx, builder_config.mempool_workers)?;
+        builder_config
+            .mempool
+            .set(mempool)
+            .map_err(|_| eyre!("the mempool slot is set once, by the payload service"))?;
 
         let payload_builder =
             base_execution_payload_builder::BasePayloadBuilder::with_builder_config(
