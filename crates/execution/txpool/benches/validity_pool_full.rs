@@ -5,14 +5,19 @@
 //! Raw validity ingress (`base_sendRawTransactionValidity`) opts every submission into the
 //! diagnosis. A pool pinned at its cap rejects most of them, so the diagnosis then runs at the
 //! ingress rate, under the validity pool's write lock. Builder inserts never opt in. Each arm
-//! submits one transaction that a pool of `RESIDENTS` single-transaction lanes rejects and
-//! leaves unchanged:
+//! submits one transaction that a pool of `RESIDENTS` validity transactions rejects and leaves
+//! unchanged:
 //!
 //! - `count_cap`: the pool is at its transaction-count cap, so one eviction would make room.
 //! - `byte_cap`: the pool is at its byte cap and the submission carries `LARGE_INPUT_BYTES` of
 //!   calldata, close to the pool's 128-kilobyte transaction size limit: the most residents a single
 //!   submission can have to displace, and so the most steps the diagnosis walks. Each step is
 //!   the cheapest kind, a single-transaction lane of a funded sender.
+//! - `byte_cap_unbacked_lanes`: the same submission against two-transaction lanes whose senders
+//!   can pay for one of their transactions but not both. Every step of the walk displaces a
+//!   lane's cheap tail, which restores the sender's backing and exposes a dear head that stays
+//!   in the walk's working set: the costliest step the diagnosis takes for a standard
+//!   transaction.
 //!
 //! `bare` is the rejection alone, which is what a builder insert pays. `diagnosed` adds the
 //! diagnosis. The difference between the two is its cost.
@@ -36,28 +41,33 @@ use base_execution_txpool::{
 };
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use reth_primitives_traits::InMemorySize;
-use reth_transaction_pool::{TransactionOrigin, TransactionPool, error::PoolErrorKind};
-use support::{BenchPool, build_pool, funded_signer, validity};
+use reth_provider::test_utils::ExtendedAccount;
+use reth_transaction_pool::{
+    PoolTransaction, TransactionOrigin, TransactionPool, error::PoolErrorKind,
+};
+use support::{BenchPool, Client, build_pool, funded_signer, validity};
 
-/// Validity transactions resting in the pool: reth's default pending-subpool count, which the
-/// validity pool inherits.
-const RESIDENTS: usize = 10_000;
+/// Validity transactions resting in the pool: a full production validity pool.
+const RESIDENTS: usize = 40_000;
 /// Queued subpool limit of the bench pool; nothing is queued here.
 const QUEUED_LIMIT: usize = 1_000;
 /// Lowest resident tip; residents spread over `RESIDENT_TIP_SPREAD` above it.
 const RESIDENT_TIP: u128 = 100;
 /// Number of distinct resident tips.
 const RESIDENT_TIP_SPREAD: usize = 500;
+/// Tip of the head of an unbacked lane, above every lane's tail.
+const LANE_HEAD_TIP: u128 = 900;
 /// Tip of the rejected submission, under every resident's.
 const CHALLENGER_TIP: u128 = 2;
 /// Calldata of the `byte_cap` submission.
 const LARGE_INPUT_BYTES: usize = 120 * 1024;
 
-/// Which cap the full pool is held at.
+/// Which cap the full pool is held at, and what rests in it.
 #[derive(Clone, Copy, Debug)]
 enum Cap {
     Count,
     Bytes,
+    BytesUnbackedLanes,
 }
 
 impl Cap {
@@ -65,6 +75,32 @@ impl Cap {
         match self {
             Self::Count => "count_cap",
             Self::Bytes => "byte_cap",
+            Self::BytesUnbackedLanes => "byte_cap_unbacked_lanes",
+        }
+    }
+
+    /// `RESIDENTS` validity transactions: one per funded sender, or for
+    /// [`Self::BytesUnbackedLanes`] a dear head and a cheap tail per sender, whose balance covers
+    /// either but not both.
+    fn residents(self, client: &Client) -> Vec<BasePooledTransaction> {
+        let tip = |index: usize| RESIDENT_TIP + (index % RESIDENT_TIP_SPREAD) as u128;
+        match self {
+            Self::Count | Self::Bytes => (0..RESIDENTS)
+                .map(|index| validity(&funded_signer(client), 0, tip(index)))
+                .collect(),
+            Self::BytesUnbackedLanes => (0..RESIDENTS / 2)
+                .flat_map(|index| {
+                    let signer = PrivateKeySigner::random();
+                    let lane =
+                        [validity(&signer, 0, LANE_HEAD_TIP), validity(&signer, 1, tip(index))];
+                    let cost = *lane[0].cost();
+                    client.add_account(
+                        signer.address(),
+                        ExtendedAccount::new(0, cost + cost / U256::from(2)),
+                    );
+                    lane
+                })
+                .collect(),
         }
     }
 
@@ -72,19 +108,14 @@ impl Cap {
     fn full_pool(self, runtime: &tokio::runtime::Runtime) -> (BenchPool, BasePooledTransaction) {
         let _guard = runtime.enter();
         let (pool, client) = build_pool(QUEUED_LIMIT);
-        let residents: Vec<_> = (0..RESIDENTS)
-            .map(|index| {
-                let tip = RESIDENT_TIP + (index % RESIDENT_TIP_SPREAD) as u128;
-                validity(&funded_signer(&client), 0, tip)
-            })
-            .collect();
+        let residents = self.residents(&client);
         let challenger = funded_signer(&client);
         let (limits, challenger) = match self {
             Self::Count => (
                 ValidityPoolLimits::inherit().with_max_txs(RESIDENTS),
                 validity(&challenger, 0, CHALLENGER_TIP),
             ),
-            Self::Bytes => (
+            Self::Bytes | Self::BytesUnbackedLanes => (
                 ValidityPoolLimits::inherit()
                     .with_max_size(residents.iter().map(InMemorySize::size).sum()),
                 Self::large_validity(&challenger),
@@ -125,7 +156,7 @@ impl Cap {
 fn validity_pool_full_benches(c: &mut Criterion) {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let mut group = c.benchmark_group("txpool/validity_pool_full/reject");
-    for cap in [Cap::Count, Cap::Bytes] {
+    for cap in [Cap::Count, Cap::Bytes, Cap::BytesUnbackedLanes] {
         let (pool, challenger) = cap.full_pool(&runtime);
         for (arm, challenger) in
             [("bare", challenger.clone()), ("diagnosed", challenger.with_pool_full_diagnosis())]

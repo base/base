@@ -31,15 +31,18 @@ pub enum ValidityPoolFullReason {
     },
     /// The transaction carries a backed coinbase payment whose per-gas value falls below the
     /// pool's admission floor (`maxPriorityFeePerGas` is ignored while a backed coinbase tip is
-    /// present).
+    /// present). A sufficient coinbase payment admits only with a `maxFeePerGas` of at least
+    /// `min_max_fee_per_gas`.
     #[error(
-        "txpool is full: coinbase tip must be at least {min_coinbase_tip} wei for gas limit {gas_limit} (or remove coinbase tip and set priority fee per gas to at least {required_priority_fee_per_gas} wei)"
+        "txpool is full: coinbase tip must be at least {min_coinbase_tip} wei for gas limit {gas_limit}, with max fee per gas of at least {min_max_fee_per_gas} wei (or remove coinbase tip and set priority fee per gas to at least {required_priority_fee_per_gas} wei)"
     )]
     CoinbaseTipTooLow {
         /// Minimum coinbase payment, in wei, required at `gas_limit`.
         min_coinbase_tip: U256,
         /// Transaction gas limit over which `min_coinbase_tip` is amortized.
         gas_limit: u64,
+        /// Minimum `maxFeePerGas`, in wei, alongside that coinbase payment: the pending base fee.
+        min_max_fee_per_gas: u128,
         /// Equivalent priority fee per gas, in wei, if submitted without a coinbase payment.
         required_priority_fee_per_gas: u128,
     },

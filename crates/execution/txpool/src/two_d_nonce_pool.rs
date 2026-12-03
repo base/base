@@ -562,6 +562,68 @@ enum EvictionGroup {
     FeeCap,
 }
 
+/// A candidate [`SimulatedCandidates`] holds, as the set of its [`EvictionGroup`]
+/// orders it.
+#[derive(Debug, Clone, Copy)]
+enum SimulatedCandidate {
+    /// Ranked by fee cap, as [`EvictionOrder`] ranks its unexecutable set.
+    Unexecutable((bool, u128, Reverse<Instant>, TxHash)),
+    /// Ranked by the tip the candidate bids at the pending base fee.
+    Executable((bool, UnifiedTipPriority, Reverse<Instant>, TxHash)),
+}
+
+/// The candidates a simulated eviction walk exposes or re-ranks, which rank
+/// alongside the pool's own [`EvictionOrder`] without changing it.
+#[derive(Debug, Default)]
+struct SimulatedCandidates {
+    unexecutable: BTreeSet<(bool, u128, Reverse<Instant>, TxHash)>,
+    executable: BTreeSet<(bool, UnifiedTipPriority, Reverse<Instant>, TxHash)>,
+    /// Where each pushed transaction ranks, so re-ranking one replaces its
+    /// entry without scanning the sets.
+    ranked: HashMap<TxHash, SimulatedCandidate>,
+}
+
+impl SimulatedCandidates {
+    /// Ranks `key` at `base_fee`, replacing any earlier ranking of the same
+    /// transaction.
+    fn push(&mut self, key: &EvictionKey, base_fee: u64) {
+        let candidate = match key.group(base_fee) {
+            EvictionGroup::Unexecutable => SimulatedCandidate::Unexecutable((
+                key.local,
+                key.bid.fee_cap,
+                key.received,
+                key.hash,
+            )),
+            EvictionGroup::Tip => {
+                SimulatedCandidate::Executable((key.local, key.bid.tip, key.received, key.hash))
+            }
+            EvictionGroup::FeeCap => SimulatedCandidate::Executable((
+                key.local,
+                Bid::tip_left(key.bid.tip_fee_cap, base_fee),
+                key.received,
+                key.hash,
+            )),
+        };
+        match self.ranked.insert(key.hash, candidate) {
+            Some(SimulatedCandidate::Unexecutable(previous)) => {
+                self.unexecutable.remove(&previous);
+            }
+            Some(SimulatedCandidate::Executable(previous)) => {
+                self.executable.remove(&previous);
+            }
+            None => {}
+        }
+        match candidate {
+            SimulatedCandidate::Unexecutable(candidate) => {
+                self.unexecutable.insert(candidate);
+            }
+            SimulatedCandidate::Executable(candidate) => {
+                self.executable.insert(candidate);
+            }
+        }
+    }
+}
+
 /// Every eviction candidate, in the set of its [`EvictionGroup`] at the pending
 /// base fee, each set ordered as [`EvictionKey`] ranks it.
 ///
@@ -830,9 +892,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         let mut unexec_iter = self.eviction_order.unexecutable.iter().peekable();
         let mut tip_iter = self.eviction_order.by_tip.iter().peekable();
         let mut feecap_iter = self.eviction_order.by_fee_cap.iter().peekable();
-        let mut extra_unexec: BTreeSet<(bool, u128, Reverse<Instant>, TxHash)> = BTreeSet::new();
-        let mut extra_exec: BTreeSet<(bool, UnifiedTipPriority, Reverse<Instant>, TxHash)> =
-            BTreeSet::new();
+        let mut extra = SimulatedCandidates::default();
         let mut lane_remaining: HashMap<LaneId, usize> = HashMap::default();
         let mut evicted_hashes: HashSet<TxHash> = HashSet::default();
         let mut sim_sender_costs: HashMap<Address, U512> = HashMap::default();
@@ -862,13 +922,13 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 .copied()
                 .copied()
                 .into_iter()
-                .chain(extra_unexec.first().copied())
+                .chain(extra.unexecutable.first().copied())
                 .min()
             {
                 if unexec_iter.peek().is_some_and(|&&key| key == unexec_key) {
                     unexec_iter.next();
                 } else {
-                    extra_unexec.pop_first();
+                    extra.unexecutable.pop_first();
                 }
                 unexec_key.3
             } else {
@@ -876,7 +936,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 let from_feecap = feecap_iter.peek().map(|&&(local, fee_cap, received, hash)| {
                     (local, Bid::tip_left(fee_cap, self.base_fee), received, hash)
                 });
-                let from_extra = extra_exec.first().copied();
+                let from_extra = extra.executable.first().copied();
                 let Some(exec_key) =
                     from_tip.into_iter().chain(from_feecap).chain(from_extra).min()
                 else {
@@ -891,7 +951,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 } else if feecap_iter.peek().is_some_and(|&&(.., h)| h == hash) {
                     feecap_iter.next();
                 } else {
-                    extra_exec.pop_first();
+                    extra.executable.pop_first();
                 }
                 if candidate_local == inserted_is_local {
                     displaced_exec_tip = Some(
@@ -947,14 +1007,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                         let Some(tx) = self.hashes.get(&hash) else { continue };
                         if tx.transaction.base_tx_replay_id().is_some() {
                             superseded_hashes.insert(hash);
-                            extra_unexec.retain(|&(.., h)| h != hash);
-                            extra_exec.retain(|&(.., h)| h != hash);
                             let key = self.eviction_key(
                                 tx,
                                 Bid::with_tip_backing(&tx.transaction, true),
                                 true,
                             );
-                            self.push_sim_candidate(&key, &mut extra_unexec, &mut extra_exec);
+                            extra.push(&key, self.base_fee);
                         } else if let Some(nonce_key) = self.lane_key(&tx.transaction) {
                             let id = (evicted_sender, nonce_key);
                             if Some(id) != lane_id {
@@ -976,15 +1034,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                                 .chain(lane.run_bid)
                                 .reduce(Bid::min)
                         {
-                            let tail_hash = *tail.hash();
                             if let Some(orig) = self.lane_candidates.get(&id) {
                                 superseded_hashes.insert(orig.hash);
                             }
-                            extra_unexec.retain(|&(.., h)| h != tail_hash);
-                            extra_exec.retain(|&(.., h)| h != tail_hash);
                             let gapless = remaining <= lane.consecutive_pending_len();
                             let key = self.eviction_key(tail, prefix_bid, gapless);
-                            self.push_sim_candidate(&key, &mut extra_unexec, &mut extra_exec);
+                            extra.push(&key, self.base_fee);
                         }
                     }
                 }
@@ -1015,7 +1070,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 {
                     let prefix_gapless = remaining <= lane.consecutive_pending_len();
                     let prev_key = self.eviction_key(prev_tx, prefix_bid, prefix_gapless);
-                    self.push_sim_candidate(&prev_key, &mut extra_unexec, &mut extra_exec);
+                    extra.push(&prev_key, self.base_fee);
                 }
             }
         }
@@ -1117,6 +1172,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             return ValidityPoolFullReason::CoinbaseTipTooLow {
                 min_coinbase_tip,
                 gas_limit,
+                min_max_fee_per_gas: base_fee_u128,
                 required_priority_fee_per_gas: required_priority_fee,
             };
         }
@@ -1135,30 +1191,6 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
 
         ValidityPoolFullReason::PriorityFeeTooLow {
             min_priority_fee_per_gas: required_priority_fee,
-        }
-    }
-
-    fn push_sim_candidate(
-        &self,
-        key: &EvictionKey,
-        extra_unexec: &mut BTreeSet<(bool, u128, Reverse<Instant>, TxHash)>,
-        extra_exec: &mut BTreeSet<(bool, UnifiedTipPriority, Reverse<Instant>, TxHash)>,
-    ) {
-        match key.group(self.base_fee) {
-            EvictionGroup::Unexecutable => {
-                extra_unexec.insert((key.local, key.bid.fee_cap, key.received, key.hash));
-            }
-            EvictionGroup::Tip => {
-                extra_exec.insert((key.local, key.bid.tip, key.received, key.hash));
-            }
-            EvictionGroup::FeeCap => {
-                extra_exec.insert((
-                    key.local,
-                    Bid::tip_left(key.bid.tip_fee_cap, self.base_fee),
-                    key.received,
-                    key.hash,
-                ));
-            }
         }
     }
 

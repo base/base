@@ -8118,6 +8118,7 @@ mod tests {
             ValidityPoolFullReason::CoinbaseTipTooLow {
                 min_coinbase_tip: expected_min_tip,
                 gas_limit: TIPPING_GAS_LIMIT,
+                min_max_fee_per_gas: 0,
                 required_priority_fee_per_gas: 101,
             }
         );
@@ -8198,6 +8199,88 @@ mod tests {
                 required_priority_fee_per_gas: 0,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn validity_admission_low_coinbase_tip_below_base_fee_reports_the_fee_cap_it_also_needs()
+    {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1));
+        let block = SealedBlock::seal_slow(BaseBlock {
+            header: alloy_consensus::Header {
+                number: 1,
+                gas_limit: pool.block_info().block_gas_limit,
+                timestamp: INTEGRATION_POOL_NOW_SECS + 2,
+                ..Default::default()
+            },
+            body: Default::default(),
+        });
+        pool.on_canonical_state_change(CanonicalStateUpdate {
+            new_tip: &block,
+            pending_block_base_fee: 1_500,
+            pending_block_blob_fee: None,
+            changed_accounts: Vec::new(),
+            mined_transactions: Vec::new(),
+            update_kind: PoolUpdateKind::Commit,
+        });
+        let incumbent = add(
+            &pool,
+            signed_1559_with_fees(&funded_signer(&client), 0, 5_000, 100)
+                .with_validity_predicates(resting_predicates()),
+        )
+        .await;
+
+        // A 50 wei/gas coinbase tip loses to the 100 wei/gas resident, and
+        // `TIPPING_MAX_FEE_PER_GAS` (1_000) is under the 1_500 base fee as well.
+        let challenger = funded_signer(&client);
+        let coinbase_tip = |per_gas: u64, max_fee_per_gas: u128| {
+            tipping_base_tx_with_fees(
+                &challenger,
+                None,
+                U256::ZERO,
+                0,
+                0,
+                U256::from(per_gas) * U256::from(TIPPING_GAS_LIMIT),
+                (0, max_fee_per_gas),
+            )
+            .with_validity_predicates(resting_predicates())
+            .with_pool_full_diagnosis()
+        };
+        let err = pool
+            .add_transaction(TransactionOrigin::Private, coinbase_tip(50, TIPPING_MAX_FEE_PER_GAS))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            pool_full_reason(&err),
+            ValidityPoolFullReason::CoinbaseTipTooLow {
+                min_coinbase_tip: U256::from(100) * U256::from(TIPPING_GAS_LIMIT) + U256::from(1),
+                gas_limit: TIPPING_GAS_LIMIT,
+                min_max_fee_per_gas: 1_500,
+                required_priority_fee_per_gas: 101,
+            }
+        );
+
+        // The coinbase tip alone is not enough: the fee cap still cannot pay the base fee.
+        let err = pool
+            .add_transaction(TransactionOrigin::Private, coinbase_tip(101, TIPPING_MAX_FEE_PER_GAS))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            pool_full_reason(&err),
+            ValidityPoolFullReason::FeeCapTooLow {
+                min_max_fee_per_gas: 1_500,
+                base_fee_per_gas: 1_500,
+                required_priority_fee_per_gas: 0,
+            }
+        );
+        assert_store(&pool, incumbent, PoolStore::Validity);
+
+        // Both reported minimums together admit.
+        let admitted = coinbase_tip(101, 1_500);
+        let admitted_hash = *admitted.hash();
+        pool.add_transaction(TransactionOrigin::Private, admitted).await.unwrap();
+        assert_gone(&pool, incumbent);
+        assert_store(&pool, admitted_hash, PoolStore::Validity);
     }
 
     #[tokio::test]

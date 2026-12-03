@@ -155,6 +155,8 @@ pub enum ValidityPoolFullData {
         min_coinbase_tip: U256,
         /// Transaction gas limit over which `min_coinbase_tip` is amortized.
         gas_limit: U64,
+        /// Minimum `maxFeePerGas`, in wei, alongside that coinbase payment: the pending base fee.
+        min_max_fee_per_gas: U128,
         /// Equivalent priority fee per gas, in wei, if submitted without a coinbase payment.
         required_priority_fee_per_gas: U128,
     },
@@ -212,10 +214,12 @@ impl From<ValidityPoolFullReason> for ValidityPoolFullData {
             ValidityPoolFullReason::CoinbaseTipTooLow {
                 min_coinbase_tip,
                 gas_limit,
+                min_max_fee_per_gas,
                 required_priority_fee_per_gas,
             } => Self::CoinbaseTipTooLow {
                 min_coinbase_tip,
                 gas_limit: U64::from(gas_limit),
+                min_max_fee_per_gas: U128::from(min_max_fee_per_gas),
                 required_priority_fee_per_gas: U128::from(required_priority_fee_per_gas),
             },
             ValidityPoolFullReason::SenderSlotLimitReached { max_account_slots, .. } => {
@@ -1812,12 +1816,14 @@ mod tests {
         ValidityPoolFullReason::CoinbaseTipTooLow {
             min_coinbase_tip: U256::from(5_000_001u64),
             gas_limit: 50_000,
+            min_max_fee_per_gas: 1_500,
             required_priority_fee_per_gas: 101,
         },
-        "txpool is full: coinbase tip must be at least 5000001 wei for gas limit 50000 (or remove coinbase tip and set priority fee per gas to at least 101 wei)",
+        "txpool is full: coinbase tip must be at least 5000001 wei for gas limit 50000, with max fee per gas of at least 1500 wei (or remove coinbase tip and set priority fee per gas to at least 101 wei)",
         json!({
             "reason": "coinbaseTipTooLow",
             "minCoinbaseTip": "0x4c4b41",
+            "minMaxFeePerGas": "0x5dc",
             "gasLimit": "0xc350",
             "requiredPriorityFeePerGas": "0x65",
         }),
