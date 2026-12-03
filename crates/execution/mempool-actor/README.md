@@ -12,11 +12,15 @@ the state a check reads. reth implements it over its in-memory chain; a node wit
 its own. It starts an empty pool at the canonical head, one actor thread and the check
 workers.
 
+The node holds its canonical head and the parent of every build, and serves state at every
+block it holds; a failed read is a node fault, logged, and the transaction is checked again
+once the head moves.
+
 - **Actor.** The only writer of pool state. Its mailbox has one queue per message and it takes
-  one message at a time, by priority: Build, Chain, Report, Rechecked, Admit. An admission or
-  recheck message is one batch of at most 100 transactions, so a build waits behind at most one
-  batch. It never waits on I/O: blocks come from the node's memory, state is read by the
-  workers.
+  one message at a time, by priority: Build, Chain, Report, Rechecked, Admit, Audit. A build
+  waits behind the message in progress: one batch of admissions or rechecks (at most 100
+  transactions), or the blocks to apply. It never waits on I/O: blocks come from the node's
+  memory, state is read by the workers.
 - **Check workers.** `Mempool::submit` queues batches for the workers (a full queue answers
   `NotNow(Busy)`). A worker checks a batch at the pool's head, sends the checked transactions to
   the actor, and checks again (at most twice) those the actor answers `Stale` because its head
@@ -50,12 +54,22 @@ workers.
 A restart starts empty. A panic in any mempool thread stops all of them, and `Threads::join`
 returns it so the node stops.
 
+## API
+
+The node uses `Mempool` (`start`, `submit`, `build`, `report`, `chain_changed`, the reads,
+`stop`) with `MempoolConfig`, `Threads` and `StartError`; it implements `ChainSource` and
+builds `ChainBlock`s; it gets `Verdict`s, `TxRecord`s, and `BuildView`s of `Candidate`s for
+its `BuildAttributes`. The other public types are the actor's parts.
+
 ## Testing
 
 `tests/actor.rs` runs the mempool on `test_utils::MemoryChain` with signed transactions:
-admission and the read table, new blocks, missed notifications, reorgs with re-admission,
-deep gaps, forgotten blocks, fork activation (also during a reorg), blocks during checks,
-failed state reads, builds, reports and the wake index.
+admission and the read table, new blocks, missed notifications, reorgs of every shape with
+re-admission, the walk bound, deep gaps, forgotten blocks, fork activation (also during a
+reorg), blocks during checks, failed state reads, builds, reports and the wake index. A stress
+test races them all and audits the read table against the pool after every chain move.
 
 `cargo bench -p base-mempool-actor --features test-utils` measures admission throughput through
-the workers and the actor, and the latency of a build on a full pool.
+the workers and the actor, the latency of a build on a full pool with and without 40k
+transactions waiting on state, and a round of checks again on 100k transactions after a rules
+change or a resync.

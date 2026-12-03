@@ -24,11 +24,12 @@ pub struct MempoolConfig {
     pub pool: Config,
     /// The check's policy.
     pub check: CheckConfig,
-    /// Number of check workers.
+    /// Number of check workers. The default takes every core; on a sequencer the node sets it
+    /// to leave cores to block execution.
     pub workers: NonZeroUsize,
     /// Most submission jobs, of up to [`Mempool::ADMIT_BATCH`] transactions, waiting for a
     /// worker; beyond it submissions are answered [`Later::Busy`].
-    pub max_queued_checks: usize,
+    pub max_queued_checks: NonZeroUsize,
     /// Most Ready transactions handed to one build.
     pub max_build_txs: usize,
 }
@@ -40,7 +41,7 @@ impl MempoolConfig {
             pool: Config::default(),
             check: CheckConfig::new(chain_id),
             workers: thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
-            max_queued_checks: 64,
+            max_queued_checks: NonZeroUsize::new(64).expect("nonzero"),
             max_build_txs: 20_000,
         }
     }
@@ -224,6 +225,10 @@ impl Mempool {
 
     /// Tells the pool the node's canonical head may have moved. It carries nothing: the pool
     /// reads the head and pulls the blocks it misses, so a lost or late call loses nothing.
+    ///
+    /// The node calls it on every change of its canonical head. A build on a parent behind the
+    /// head leaves the pool at that parent until the next message, and the call for the head
+    /// is already queued.
     pub fn chain_changed(&self) {
         self.shared.mailbox.chain();
     }

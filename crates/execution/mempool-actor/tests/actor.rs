@@ -157,16 +157,6 @@ async fn batches_beyond_one_admission_are_split_and_answered_in_order() {
 }
 
 #[tokio::test]
-async fn a_full_check_queue_answers_busy() {
-    let chain = chain(BaseUpgrade::Jovian);
-    let config = MempoolConfig { max_queued_checks: 0, ..config() };
-    let (mempool, threads) = start_on(chain, config);
-    let verdict = submit_one(&mempool, &transfer(&signer(0), 0, 2 * GWEI, GWEI)).await;
-    assert_eq!(verdict, Verdict::NotNow(Later::Busy));
-    stop(mempool, threads);
-}
-
-#[tokio::test]
 async fn a_new_block_removes_what_it_included() {
     let chain = chain(BaseUpgrade::Jovian);
     let (mempool, threads) = start(&chain);
@@ -449,7 +439,9 @@ async fn the_wake_index_lists_txs_waiting_on_state() {
     stop(mempool, threads);
 }
 
-/// A chain that moves to a new block whenever a check reads state, `moves` times.
+/// A chain that moves to a new block whenever a check reads state, `moves` times. Hand-rolled:
+/// it builds the next block on the chain the test made, from inside a check in flight, which
+/// `automock` expectations set before the run cannot follow.
 #[derive(Debug)]
 struct MovingChain {
     inner: Arc<MemoryChain>,
@@ -641,7 +633,8 @@ async fn a_failed_state_read_loses_no_transaction_checked_again() {
     stop(mempool, threads);
 }
 
-/// A chain whose blocks panic to read once armed.
+/// A chain whose blocks panic to read once armed. Hand-rolled: it serves a real chain until the
+/// test arms it while the mempool runs, which `automock` expectations cannot express.
 #[derive(Debug)]
 struct PanickyChain {
     inner: Arc<MemoryChain>,

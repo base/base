@@ -16,8 +16,8 @@ workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
 alloy-signer = { workspace = true, optional = true }
-alloy-signer-local = { workspace = true, optional = true }
 alloy-consensus = { workspace = true, optional = true }
+alloy-signer-local = { workspace = true, optional = true }
 
 # base
 base-mempool.workspace = true
@@ -27,16 +27,16 @@ base-common-genesis = { workspace = true, optional = true }
 base-common-consensus = { workspace = true, optional = true }
 
 # misc
-tracing = { workspace = true, features = ["std"] }
 thiserror.workspace = true
 parking_lot.workspace = true
 tokio = { workspace = true, features = ["sync"] }
+tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
+criterion.workspace = true
 base-mempool-actor = { path = ".", features = ["test-utils"] }
 base-mempool-check = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
-criterion.workspace = true
 
 [[test]]
 name = "actor"

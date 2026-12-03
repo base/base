@@ -91,14 +91,9 @@ impl Actor {
         }
     }
 
-    /// The pool.
-    pub const fn pool(&self) -> &Pool<PooledTx> {
-        &self.pool
-    }
-
     /// Answers a build: moves the pool to the parent, sets the block's environment (the
     /// builder's attributes over the parent's), and hands over the Ready transactions.
-    pub fn build(&mut self, request: BuildRequest) {
+    fn build(&mut self, request: BuildRequest) {
         self.sync(request.parent);
         let env = Env {
             timestamp_ms: request.attributes.timestamp_ms,
@@ -121,20 +116,20 @@ impl Actor {
     }
 
     /// Moves the pool to the node's canonical head.
-    pub fn follow(&mut self) {
+    fn follow(&mut self) {
         let tip = self.shared.chain.tip();
         self.sync(tip);
     }
 
     /// Parks a transaction the builder could not include.
-    pub fn report(&mut self, report: Report) {
+    fn report(&mut self, report: Report) {
         let fx = self.pool.report(report.parent, report.tx);
         self.absorb(fx);
     }
 
     /// Admits a batch of checked transactions, recording them in the read table, under one
     /// write lock, before answering.
-    pub fn admit(&mut self, request: AdmitRequest) {
+    fn admit(&mut self, request: AdmitRequest) {
         let mut admissions = Vec::with_capacity(request.txs.len());
         let mut fxs = Vec::with_capacity(request.txs.len());
         for checked in request.txs {
@@ -243,7 +238,7 @@ impl Actor {
 
     /// Walks parent links from `target` to a block in the ring, at most
     /// [`Self::REORG_DEPTH`] blocks.
-    pub fn walk(&self, target: B256) -> Walk {
+    fn walk(&self, target: B256) -> Walk {
         let mut blocks = Vec::new();
         let mut hash = target;
         loop {
