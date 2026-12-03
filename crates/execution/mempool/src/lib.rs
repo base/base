@@ -31,7 +31,7 @@ mod order;
 pub use order::{Band, Order, OrderKey, Place, Standing, Stream, Terms, Walk, WalkDirection};
 
 mod watch;
-pub use watch::{CondRef, Group, Watch, Watches};
+pub use watch::{CondRef, Group, IndexRef, Thresholds, Watch, Watches};
 
 mod pool;
 pub use pool::{Account, CondKind, Entry, Lane, LiveCharge, LiveCond, Pool, Ranked, TxInfo, Usage};

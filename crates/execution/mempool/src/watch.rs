@@ -9,9 +9,17 @@
 use core::ops::Bound;
 use std::collections::BTreeSet;
 
-use alloy_primitives::{U256, map::HashMap};
+use alloy_primitives::{TxHash, U256, map::HashMap};
 
 use crate::{EntryId, Field, Key, Predicate, Test};
+
+/// What a condition index files a condition under: ordered, with bounds for range scans.
+pub trait IndexRef: Copy + Ord {
+    /// Below every reference.
+    const MIN: Self;
+    /// Above every reference.
+    const MAX: Self;
+}
 
 /// One condition of one transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -22,25 +30,31 @@ pub struct CondRef {
     pub index: u8,
 }
 
-impl CondRef {
+impl IndexRef for CondRef {
     const MIN: Self = Self { entry: EntryId::MIN, index: 0 };
     const MAX: Self = Self { entry: EntryId::MAX, index: u8::MAX };
 }
 
-/// Conditions on one field of one value.
-#[derive(Debug)]
-pub struct Group {
-    field: Field,
-    ordered: BTreeSet<(U256, CondRef)>,
-    equal: BTreeSet<(U256, CondRef)>,
+/// A transaction filed by hash, for an index of its conditions kept outside the pool.
+impl IndexRef for TxHash {
+    const MIN: Self = Self::ZERO;
+    const MAX: Self = Self::repeat_byte(u8::MAX);
 }
 
-impl Group {
+/// Conditions on one field of one value.
+#[derive(Debug)]
+pub struct Group<C> {
+    field: Field,
+    ordered: BTreeSet<(U256, C)>,
+    equal: BTreeSet<(U256, C)>,
+}
+
+impl<C: IndexRef> Group<C> {
     const fn new(field: Field) -> Self {
         Self { field, ordered: BTreeSet::new(), equal: BTreeSet::new() }
     }
 
-    const fn bucket(&mut self, test: Test) -> (&mut BTreeSet<(U256, CondRef)>, U256) {
+    const fn bucket(&mut self, test: Test) -> (&mut BTreeSet<(U256, C)>, U256) {
         match test {
             Test::Below(threshold) | Test::NotBelow(threshold) => (&mut self.ordered, threshold),
             Test::Equal(value) | Test::NotEqual(value) => (&mut self.equal, value),
@@ -56,20 +70,92 @@ impl Group {
     }
 
     /// Pushes the conditions whose truth differs between field values `a` and `b`.
-    fn flips(&self, a: U256, b: U256, out: &mut Vec<CondRef>) {
+    fn flips(&self, a: U256, b: U256, out: &mut Vec<C>) {
         if a == b {
             return;
         }
         let (low, high) = if a < b { (a, b) } else { (b, a) };
-        let range = (Bound::Excluded((low, CondRef::MAX)), Bound::Included((high, CondRef::MAX)));
+        let range = (Bound::Excluded((low, C::MAX)), Bound::Included((high, C::MAX)));
         out.extend(self.ordered.range(range).map(|(_, cond)| *cond));
         for value in [a, b] {
-            out.extend(
-                self.equal
-                    .range((value, CondRef::MIN)..=(value, CondRef::MAX))
-                    .map(|(_, cond)| *cond),
-            );
+            out.extend(self.equal.range((value, C::MIN)..=(value, C::MAX)).map(|(_, cond)| *cond));
         }
+    }
+}
+
+/// The conditions on one value, by field and by the threshold where their truth changes, so
+/// that a change of the value visits only the conditions it flips.
+#[derive(Debug)]
+pub struct Thresholds<C> {
+    groups: Vec<Group<C>>,
+}
+
+impl<C> Default for Thresholds<C> {
+    fn default() -> Self {
+        Self { groups: Vec::new() }
+    }
+}
+
+impl<C: IndexRef> Thresholds<C> {
+    /// Files `cond` under its predicate, whose key is the value's.
+    pub fn insert(&mut self, pred: Predicate, cond: C) {
+        let position = match self.groups.iter().position(|group| group.field == pred.field) {
+            Some(position) => position,
+            None => {
+                self.groups.push(Group::new(pred.field));
+                self.groups.len() - 1
+            }
+        };
+        let (bucket, threshold) = self.groups[position].bucket(pred.test);
+        bucket.insert((threshold, cond));
+    }
+
+    /// Removes `cond`, filed under `pred`.
+    pub fn remove(&mut self, pred: Predicate, cond: C) {
+        let Some(position) = self.groups.iter().position(|group| group.field == pred.field) else {
+            return;
+        };
+        let group = &mut self.groups[position];
+        let (bucket, threshold) = group.bucket(pred.test);
+        bucket.remove(&(threshold, cond));
+        if group.is_empty() {
+            self.groups.swap_remove(position);
+        }
+    }
+
+    /// Pushes the conditions whose truth differs between values `a` and `b`.
+    pub fn flips(&self, a: U256, b: U256, out: &mut Vec<C>) {
+        for group in &self.groups {
+            group.flips(group.field.read(a), group.field.read(b), out);
+        }
+    }
+
+    /// Whether `cond` is filed under `pred`.
+    pub fn contains(&self, pred: Predicate, cond: C) -> bool {
+        let Some(group) = self.groups.iter().find(|group| group.field == pred.field) else {
+            return false;
+        };
+        match pred.test {
+            Test::Below(threshold) | Test::NotBelow(threshold) => {
+                group.ordered.contains(&(threshold, cond))
+            }
+            Test::Equal(value) | Test::NotEqual(value) => group.equal.contains(&(value, cond)),
+        }
+    }
+
+    /// The fields the conditions read, each with its number of conditions.
+    pub fn fields(&self) -> impl Iterator<Item = (Field, usize)> + '_ {
+        self.groups.iter().map(|group| (group.field, group.len()))
+    }
+
+    /// Number of filed conditions.
+    pub fn len(&self) -> usize {
+        self.groups.iter().map(Group::len).sum()
+    }
+
+    /// Whether no condition is filed.
+    pub const fn is_empty(&self) -> bool {
+        self.groups.is_empty()
     }
 }
 
@@ -77,7 +163,7 @@ impl Group {
 #[derive(Debug)]
 pub struct Watch {
     value: U256,
-    groups: Vec<Group>,
+    conds: Thresholds<CondRef>,
 }
 
 /// Every watched value.
@@ -94,42 +180,25 @@ impl Watches {
 
     /// The fields conditions read in `key`, each with its number of conditions.
     pub fn fields(&self, key: Key) -> impl Iterator<Item = (Field, usize)> + '_ {
-        self.map
-            .get(&key)
-            .into_iter()
-            .flat_map(|watch| watch.groups.iter().map(|group| (group.field, group.len())))
+        self.map.get(&key).into_iter().flat_map(|watch| watch.conds.fields())
     }
 
     /// Indexes a condition. `value` is the key's current value, used if the key is not watched
     /// yet.
     pub fn insert(&mut self, pred: Predicate, value: U256, cond: CondRef) {
-        let Predicate { key, field, test } = pred;
-        let watch = self.map.entry(key).or_insert_with(|| Watch { value, groups: Vec::new() });
-        let position = match watch.groups.iter().position(|group| group.field == field) {
-            Some(position) => position,
-            None => {
-                watch.groups.push(Group::new(field));
-                watch.groups.len() - 1
-            }
-        };
-        let (bucket, threshold) = watch.groups[position].bucket(test);
-        bucket.insert((threshold, cond));
+        let watch = self
+            .map
+            .entry(pred.key)
+            .or_insert_with(|| Watch { value, conds: Thresholds::default() });
+        watch.conds.insert(pred, cond);
     }
 
     /// Removes a condition from the index.
     pub fn remove(&mut self, pred: Predicate, cond: CondRef) {
         let Some(watch) = self.map.get_mut(&pred.key) else { return };
-        let Some(position) = watch.groups.iter().position(|group| group.field == pred.field) else {
-            return;
-        };
-        let group = &mut watch.groups[position];
-        let (bucket, threshold) = group.bucket(pred.test);
-        bucket.remove(&(threshold, cond));
-        if group.is_empty() {
-            watch.groups.swap_remove(position);
-            if watch.groups.is_empty() {
-                self.map.remove(&pred.key);
-            }
+        watch.conds.remove(pred, cond);
+        if watch.conds.is_empty() {
+            self.map.remove(&pred.key);
         }
     }
 
@@ -139,9 +208,7 @@ impl Watches {
         let watch = self.map.get_mut(&key)?;
         let old = watch.value;
         if old != value {
-            for group in &watch.groups {
-                group.flips(group.field.read(old), group.field.read(value), flipped);
-            }
+            watch.conds.flips(old, value, flipped);
             watch.value = value;
         }
         Some(old)
@@ -149,7 +216,7 @@ impl Watches {
 
     /// Number of indexed conditions.
     pub fn len(&self) -> usize {
-        self.map.values().flat_map(|watch| &watch.groups).map(Group::len).sum()
+        self.map.values().map(|watch| watch.conds.len()).sum()
     }
 
     /// Whether no condition is indexed.
@@ -159,19 +226,7 @@ impl Watches {
 
     /// Whether `cond` is indexed under `pred`.
     pub fn contains(&self, pred: Predicate, cond: CondRef) -> bool {
-        let Some(group) = self
-            .map
-            .get(&pred.key)
-            .and_then(|watch| watch.groups.iter().find(|group| group.field == pred.field))
-        else {
-            return false;
-        };
-        match pred.test {
-            Test::Below(threshold) | Test::NotBelow(threshold) => {
-                group.ordered.contains(&(threshold, cond))
-            }
-            Test::Equal(value) | Test::NotEqual(value) => group.equal.contains(&(value, cond)),
-        }
+        self.map.get(&pred.key).is_some_and(|watch| watch.conds.contains(pred, cond))
     }
 }
 

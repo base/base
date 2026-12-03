@@ -2,11 +2,8 @@
 
 use std::sync::Arc;
 
-use alloy_primitives::{
-    Address, TxHash,
-    map::{HashMap, HashSet},
-};
-use base_mempool::{AuditError, Effects, Key, Pool, Status, Wakeable};
+use alloy_primitives::{Address, TxHash, U256, map::HashMap};
+use base_mempool::{AuditError, Effects, Key, Pool, Status, Thresholds, Wakeable};
 use base_mempool_check::PooledTx;
 use parking_lot::RwLock;
 
@@ -20,13 +17,14 @@ pub struct TxRecord {
 }
 
 /// The records, by hash and by sender, and the wake index: the Parked transactions a block's
-/// own writes can make Ready, by the state keys they read.
+/// own writes can make Ready, by the state keys they read and the thresholds where their
+/// conditions change.
 #[derive(Debug, Default)]
 pub struct Records {
     by_hash: HashMap<TxHash, TxRecord>,
     by_sender: HashMap<Address, Vec<TxHash>>,
     wake: HashMap<TxHash, Arc<Wakeable<PooledTx>>>,
-    by_key: HashMap<Key, HashSet<TxHash>>,
+    by_key: HashMap<Key, Thresholds<TxHash>>,
 }
 
 impl Records {
@@ -44,9 +42,9 @@ impl Records {
     fn set_wake(&mut self, hash: TxHash, record: Option<&Arc<Wakeable<PooledTx>>>) {
         if let Some(old) = self.wake.remove(&hash) {
             for pred in &old.preds {
-                if let Some(hashes) = self.by_key.get_mut(&pred.key) {
-                    hashes.remove(&hash);
-                    if hashes.is_empty() {
+                if let Some(conds) = self.by_key.get_mut(&pred.key) {
+                    conds.remove(*pred, hash);
+                    if conds.is_empty() {
                         self.by_key.remove(&pred.key);
                     }
                 }
@@ -54,7 +52,7 @@ impl Records {
         }
         if let Some(record) = record {
             for pred in &record.preds {
-                self.by_key.entry(pred.key).or_default().insert(hash);
+                self.by_key.entry(pred.key).or_default().insert(*pred, hash);
             }
             self.wake.insert(hash, Arc::clone(record));
         }
@@ -98,17 +96,17 @@ impl ReadTable {
             .collect()
     }
 
-    /// The Parked transactions a write to `key` may make Ready; each still needs
-    /// [`Wakeable::holds`] at the block's values.
-    pub fn waiting_on(&self, key: Key) -> Vec<Arc<Wakeable<PooledTx>>> {
+    /// The Parked transactions with a condition on `key` whose truth changes when a write
+    /// moves it from `old` to `new`, each once; each still needs [`Wakeable::holds`] at the
+    /// block's values.
+    pub fn waiting_on(&self, key: Key, old: U256, new: U256) -> Vec<Arc<Wakeable<PooledTx>>> {
         let records = self.records.read();
-        records
-            .by_key
-            .get(&key)
-            .into_iter()
-            .flatten()
-            .map(|hash| Arc::clone(&records.wake[hash]))
-            .collect()
+        let Some(conds) = records.by_key.get(&key) else { return Vec::new() };
+        let mut hashes = Vec::new();
+        conds.flips(old, new, &mut hashes);
+        hashes.sort_unstable();
+        hashes.dedup();
+        hashes.iter().map(|hash| Arc::clone(&records.wake[hash])).collect()
     }
 
     /// Number of pooled transactions.
@@ -143,7 +141,8 @@ impl ReadTable {
     }
 
     /// Compares the table with the pool it records: the same transactions with the same
-    /// statuses, and the same wake index, each record listed under every key it reads.
+    /// statuses, and the same wake index, each record filed under every condition it has and
+    /// nothing else.
     pub fn audit(&self, pool: &Pool<PooledTx>) -> Result<(), AuditError> {
         let records = self.records.read();
         let fail = |what: String| Err(AuditError(what));
@@ -171,17 +170,21 @@ impl ReadTable {
         if records.wake.len() != wakeable {
             return fail(format!("{} wake records, pool {wakeable}", records.wake.len()));
         }
-        let mut listed = 0;
+        let mut expected = HashMap::<Key, Thresholds<TxHash>>::default();
         for (hash, record) in &records.wake {
-            let keys: HashSet<Key> = record.preds.iter().map(|pred| pred.key).collect();
-            if !keys.iter().all(|key| records.by_key.get(key).is_some_and(|set| set.contains(hash)))
-            {
-                return fail(format!("{hash}: missing from the keys it reads"));
+            for pred in &record.preds {
+                if !records.by_key.get(&pred.key).is_some_and(|conds| conds.contains(*pred, *hash))
+                {
+                    return fail(format!("{hash}: a condition is not filed"));
+                }
+                expected.entry(pred.key).or_default().insert(*pred, *hash);
             }
-            listed += keys.len();
         }
-        if records.by_key.values().map(HashSet::len).sum::<usize>() != listed {
-            return fail("a key lists a transaction that does not read it".into());
+        let filed = |index: &HashMap<Key, Thresholds<TxHash>>| {
+            index.values().map(Thresholds::len).sum::<usize>()
+        };
+        if records.by_key.len() != expected.len() || filed(&records.by_key) != filed(&expected) {
+            return fail("the wake index files a condition no record has".into());
         }
         Ok(())
     }
