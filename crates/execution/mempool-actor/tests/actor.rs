@@ -317,6 +317,26 @@ async fn a_block_the_node_dropped_on_the_way_resyncs() {
     stop(mempool, threads);
 }
 
+/// A canonical head the node dropped before the pool read it, as a reorg does, is skipped: the
+/// pool follows the head that replaced it on the next change.
+#[tokio::test]
+async fn a_head_the_node_dropped_before_the_pool_read_it_is_skipped() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let genesis = chain.tip_hash();
+    let replaced = chain.extend_empty(genesis, 1);
+    chain.forget(replaced);
+    chain.set_tip(replaced);
+    mempool.chain_changed();
+    // The audit comes out of the mailbox after the change, so the pool has read the head.
+    mempool.audit().expect("the pool skipped the head it could not read");
+    assert_eq!(mempool.head().id().hash, genesis);
+
+    let replacing = chain.child(genesis, Vec::new(), |_| {});
+    advance(&mempool, &chain, replacing);
+    stop(mempool, threads);
+}
+
 #[tokio::test]
 async fn a_fork_activation_checks_every_transaction_under_the_new_rules() {
     // Azul caps the gas of one transaction at 2^24.

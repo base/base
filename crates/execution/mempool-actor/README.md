@@ -12,9 +12,10 @@ the state a check reads. reth implements it over its in-memory chain; a node wit
 its own. It starts an empty pool at the canonical head, one actor thread and the check
 workers.
 
-The node holds its canonical head and the parent of every build, and serves state at every
-block it holds; a failed read is a node fault, logged once per batch, and the transactions
-whose check needed it are refused.
+The node holds the parent of every build and serves state at every block it holds; a failed
+read is a node fault, logged once per batch, and the transactions whose check needed it are
+refused. A canonical head a reorg replaced before the pool read it is skipped: the pool follows
+the change that replaced it.
 
 - **Actor.** The only writer of pool state. Its mailbox has one queue per message and it takes
   one message at a time, by priority: Build, Chain, Report, Rechecked, Admit, Audit. A build
