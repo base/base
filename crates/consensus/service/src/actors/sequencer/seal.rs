@@ -1,9 +1,9 @@
 //! Payload sealer state machine.
 //!
 //! Tracks a sealed payload through the commit → gossip → insert pipeline,
-//! retrying the current step on failure without rebuilding the payload.
+//! retrying the current step with bounded backoff on failure without rebuilding the payload.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base_common_rpc_types_engine::BaseExecutionPayloadEnvelope;
 use base_protocol::L2BlockInfo;
@@ -70,7 +70,9 @@ impl SealTrigger {
 ///
 /// Each call to [`PayloadSealer::step`] performs exactly one async operation
 /// based on the current [`SealState`]. On success the state advances; on
-/// failure the state is unchanged so the same step is retried on the next call.
+/// failure the state is unchanged and the next call waits out an exponential
+/// backoff, from [`Self::MIN_RETRY_DELAY`] up to [`Self::MAX_RETRY_DELAY`],
+/// before retrying the same step.
 ///
 /// Once insertion succeeds, `step` returns [`SealStepOutcome::Inserted`] and the caller should
 /// remove the sealer (the pipeline is complete).
@@ -86,9 +88,19 @@ pub struct PayloadSealer {
     /// Read by the actor on `Ok(true)` to record
     /// [`crate::Metrics::sequencer_seal_pipeline_duration`].
     pub started_at: Instant,
+    /// Delay applied after the most recent consecutive failure; zero after a success.
+    pub retry_delay: Duration,
+    /// Earliest instant the next step may run after a failure.
+    pub retry_at: Option<tokio::time::Instant>,
 }
 
 impl PayloadSealer {
+    /// Delay before the first retry of a failed step.
+    pub const MIN_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+    /// Upper bound on the delay between retries of a failed step.
+    pub const MAX_RETRY_DELAY: Duration = Duration::from_millis(50);
+
     /// Creates a new sealer starting at the [`SealState::Sealed`] stage.
     pub fn new(envelope: BaseExecutionPayloadEnvelope) -> Self {
         let block_hash = envelope.execution_payload.block_hash();
@@ -99,7 +111,14 @@ impl PayloadSealer {
             block_number = block_num,
         );
 
-        Self { envelope, state: SealState::Sealed, seal_span, started_at: Instant::now() }
+        Self {
+            envelope,
+            state: SealState::Sealed,
+            seal_span,
+            started_at: Instant::now(),
+            retry_delay: Duration::ZERO,
+            retry_at: None,
+        }
     }
 
     /// Creates a private sealer that skips conductor commit and gossip.
@@ -117,7 +136,14 @@ impl PayloadSealer {
             mode = mode,
         );
 
-        Self { envelope, state: SealState::Private, seal_span, started_at: Instant::now() }
+        Self {
+            envelope,
+            state: SealState::Private,
+            seal_span,
+            started_at: Instant::now(),
+            retry_delay: Duration::ZERO,
+            retry_at: None,
+        }
     }
 
     /// Returns whether the engine acknowledged insertion of this sealer's exact payload.
@@ -130,7 +156,9 @@ impl PayloadSealer {
     ///
     /// Returns [`SealStepOutcome::Inserted`] when the pipeline is complete.
     /// Returns [`SealStepOutcome::Pending`] when the step succeeded but more steps remain.
-    /// Returns `Err` when the step failed — state is unchanged for retry.
+    /// Returns `Err` when the step failed — state is unchanged for retry after backoff.
+    ///
+    /// Cancel-safe: dropping the future while it waits out the backoff keeps the retry deadline.
     pub async fn step<C, G, E>(
         &mut self,
         conductor: &Option<C>,
@@ -142,6 +170,9 @@ impl PayloadSealer {
         G: UnsafePayloadGossipClient,
         E: SequencerEngineClient,
     {
+        if let Some(retry_at) = self.retry_at {
+            tokio::time::sleep_until(retry_at).await;
+        }
         let step_label = self.state.label();
         let step_start = Instant::now();
 
@@ -150,15 +181,18 @@ impl PayloadSealer {
                 self.seal_span.in_scope(
                     || debug!(target: "sequencer", step = "commit", "seal pipeline step"),
                 );
-                if let Some(conductor) = conductor {
-                    conductor
+                let committed = match conductor {
+                    Some(conductor) => conductor
                         .commit_unsafe_payload(&self.envelope)
                         .instrument(self.seal_span.clone())
                         .await
-                        .map_err(SealStepError::Conductor)?;
-                }
-                self.state = SealState::Committed;
-                Ok(SealStepOutcome::Pending)
+                        .map_err(SealStepError::Conductor),
+                    None => Ok(()),
+                };
+                committed.map(|()| {
+                    self.state = SealState::Committed;
+                    SealStepOutcome::Pending
+                })
             }
             SealState::Committed => {
                 self.seal_span.in_scope(
@@ -168,9 +202,11 @@ impl PayloadSealer {
                     .schedule_execution_payload_gossip(self.envelope.clone())
                     .instrument(self.seal_span.clone())
                     .await
-                    .map_err(SealStepError::Gossip)?;
-                self.state = SealState::Gossiped;
-                Ok(SealStepOutcome::Pending)
+                    .map_err(SealStepError::Gossip)
+                    .map(|()| {
+                        self.state = SealState::Gossiped;
+                        SealStepOutcome::Pending
+                    })
             }
             SealState::Gossiped | SealState::Private => {
                 self.seal_span.in_scope(|| {
@@ -181,18 +217,26 @@ impl PayloadSealer {
                         "seal pipeline step"
                     );
                 });
-                let inserted_head = engine_client
+                engine_client
                     .insert_unsafe_payload(self.envelope.clone())
                     .instrument(self.seal_span.clone())
                     .await
-                    .map_err(SealStepError::Insert)?;
-                Ok(SealStepOutcome::Inserted(inserted_head))
+                    .map(SealStepOutcome::Inserted)
+                    .map_err(SealStepError::Insert)
             }
         };
 
         match &result {
-            Ok(_) => Metrics::sequencer_seal_step_duration(step_label).record(step_start.elapsed()),
-            Err(_) => Metrics::sequencer_seal_step_retries_total(step_label).increment(1),
+            Ok(_) => {
+                Metrics::sequencer_seal_step_duration(step_label).record(step_start.elapsed());
+                self.retry_delay = Duration::ZERO;
+                self.retry_at = None;
+            }
+            Err(_) => {
+                self.retry_delay =
+                    (self.retry_delay * 2).clamp(Self::MIN_RETRY_DELAY, Self::MAX_RETRY_DELAY);
+                self.retry_at = Some(tokio::time::Instant::now() + self.retry_delay);
+            }
         }
 
         result

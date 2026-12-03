@@ -18,7 +18,7 @@ use base_common_rpc_types_engine::{
 use base_consensus_derive::{BuilderError, PipelineErrorKind, test_utils::TestAttributesBuilder};
 use base_consensus_engine::SealTaskError;
 use base_protocol::{AttributesWithParent, BlockInfo, L2BlockInfo};
-use jsonrpsee::core::ClientError;
+use jsonrpsee::{core::ClientError, types::ErrorObject};
 use rstest::rstest;
 use tokio::sync::{mpsc, oneshot};
 
@@ -1192,6 +1192,197 @@ async fn test_sealer_insert_failure_stays_gossiped() {
     assert!(result.is_err());
     assert!(matches!(result.unwrap_err(), SealStepError::Insert(_)));
     assert_eq!(sealer.state, SealState::Gossiped);
+}
+
+const SEAL_RETRY_WINDOW: Duration = Duration::from_secs(1);
+const MAX_SEAL_ATTEMPTS_PER_WINDOW: usize = 25;
+const SPINNING_SEAL_ATTEMPTS: usize = 1_000;
+
+#[derive(Debug, Clone, Copy)]
+enum FailingSealStep {
+    Commit(fn() -> ConductorError),
+    Gossip,
+    Insert,
+}
+
+fn failing_seal_actor(step: FailingSealStep, attempts: Arc<AtomicUsize>) -> TestSequencerActor {
+    let mut actor = test_actor();
+    let cancellation_token = actor.cancellation_token.clone();
+    let record_attempt = move || {
+        if attempts.fetch_add(1, Ordering::Relaxed) >= SPINNING_SEAL_ATTEMPTS {
+            cancellation_token.cancel();
+        }
+    };
+
+    let mut engine = MockSequencerEngineClient::new();
+    engine.expect_reset_engine_forkchoice().times(1).return_once(|_| Ok(()));
+    engine.expect_get_unsafe_head().returning(|| Ok(head_at_with_hash(1, B256::with_last_byte(1))));
+    let mut gossip = MockUnsafePayloadGossipClient::new();
+    match step {
+        FailingSealStep::Commit(error) => {
+            let mut conductor = MockConductor::new();
+            conductor.expect_commit_unsafe_payload().returning(move |_| {
+                record_attempt();
+                Err(error())
+            });
+            actor.conductor = Some(conductor);
+        }
+        FailingSealStep::Gossip => {
+            gossip.expect_schedule_execution_payload_gossip().returning(move |_| {
+                record_attempt();
+                Err(UnsafePayloadGossipClientError::RequestError("channel closed".to_string()))
+            });
+        }
+        FailingSealStep::Insert => {
+            gossip.expect_schedule_execution_payload_gossip().times(1).return_once(|_| Ok(()));
+            engine.expect_insert_unsafe_payload().returning(move |_| {
+                record_attempt();
+                Err(EngineClientError::RequestError("channel closed".to_string()))
+            });
+        }
+    }
+
+    let engine = Arc::new(engine);
+    let rollup_config = Arc::new(RollupConfig { block_time: 2, ..Default::default() });
+    actor.builder.engine_client = Arc::clone(&engine);
+    actor.builder.rollup_config = Arc::clone(&rollup_config);
+    actor.engine_client = engine;
+    actor.rollup_config = rollup_config;
+    actor.unsafe_payload_gossip_client = gossip;
+    actor.sealer = Some(PayloadSealer::new(dummy_envelope()));
+    actor
+}
+
+#[rstest]
+#[case::commit(FailingSealStep::Commit(conductor_rpc_error))]
+#[case::gossip(FailingSealStep::Gossip)]
+#[case::insert(FailingSealStep::Insert)]
+#[tokio::test(start_paused = true)]
+async fn test_failed_seal_step_retries_are_paced(#[case] step: FailingSealStep) {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let actor = failing_seal_actor(step, Arc::clone(&attempts));
+    let cancellation_token = actor.cancellation_token.clone();
+    let actor_task = tokio::spawn(actor.start(()));
+
+    tokio::time::sleep(SEAL_RETRY_WINDOW).await;
+
+    let attempts = attempts.load(Ordering::Relaxed);
+    assert!(attempts > 1, "failed seal step was not retried");
+    assert!(attempts <= MAX_SEAL_ATTEMPTS_PER_WINDOW, "{attempts} seal attempts in the window");
+    cancellation_token.cancel();
+    actor_task.await.unwrap().unwrap();
+}
+
+#[rstest]
+#[case::not_leader(FailingSealStep::Commit(|| ConductorError::NotLeader), true)]
+#[case::rpc_rejected(
+    FailingSealStep::Commit(|| ConductorError::Rpc(ClientError::Call(ErrorObject::owned(
+        -32000,
+        "node is not the leader",
+        None::<()>,
+    )))),
+    true
+)]
+#[case::binary_rejected(
+    FailingSealStep::Commit(|| ConductorError::BinaryRejected {
+        status: reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+        body: String::new(),
+    }),
+    true
+)]
+#[case::rpc_leadership_lost(
+    FailingSealStep::Commit(|| ConductorError::Rpc(ClientError::Call(ErrorObject::owned(
+        -32000,
+        "leadership lost while committing log",
+        None::<()>,
+    )))),
+    false
+)]
+#[case::binary_not_leader(
+    FailingSealStep::Commit(|| ConductorError::BinaryRejected {
+        status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        body: "node is not the leader".to_string(),
+    }),
+    true
+)]
+#[case::binary_unavailable(
+    FailingSealStep::Commit(|| ConductorError::BinaryRejected {
+        status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        body: String::new(),
+    }),
+    false
+)]
+#[case::binary_rate_limited(
+    FailingSealStep::Commit(|| ConductorError::BinaryRejected {
+        status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+        body: String::new(),
+    }),
+    false
+)]
+#[case::commit_timed_out(FailingSealStep::Commit(|| ConductorError::Rpc(ClientError::RequestTimeout)), false)]
+#[case::committed_not_gossiped(FailingSealStep::Gossip, false)]
+#[case::committed_not_inserted(FailingSealStep::Insert, false)]
+#[tokio::test(start_paused = true)]
+async fn test_stop_drops_only_uncommitted_failing_seal(
+    #[case] step: FailingSealStep,
+    #[case] dropped: bool,
+) {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (admin_api_tx, admin_api_rx) = mpsc::channel(4);
+    let mut actor = failing_seal_actor(step, Arc::clone(&attempts));
+    actor.admin_api_rx = admin_api_rx;
+    let cancellation_token = actor.cancellation_token.clone();
+    let actor_task = tokio::spawn(actor.start(()));
+
+    let (stop_tx, mut stop_rx) = oneshot::channel();
+    admin_api_tx.send(SequencerAdminQuery::StopSequencer(stop_tx)).await.unwrap();
+    tokio::time::sleep(SEAL_RETRY_WINDOW).await;
+    let attempts_after_stop = attempts.load(Ordering::Relaxed);
+    tokio::time::sleep(SEAL_RETRY_WINDOW).await;
+    let later_attempts = attempts.load(Ordering::Relaxed);
+
+    if dropped {
+        assert_eq!(stop_rx.try_recv().unwrap().unwrap(), B256::with_last_byte(1));
+        assert_eq!(later_attempts, attempts_after_stop, "dropped seal was retried");
+    } else {
+        assert!(matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        assert!(later_attempts > attempts_after_stop, "committed seal was not retried");
+    }
+    cancellation_token.cancel();
+    actor_task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_stop_during_commit_backoff_waits_for_fresh_refusal() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let mut actor = failing_seal_actor(
+        FailingSealStep::Commit(|| ConductorError::NotLeader),
+        Arc::clone(&attempts),
+    );
+    let (admin_tx, admin_rx) = mpsc::channel(2);
+    actor.admin_api_rx = admin_rx;
+    let cancellation = actor.cancellation_token.clone();
+    let task = tokio::spawn(actor.start(()));
+
+    // The first refusal has happened while active, but its retry deadline has not elapsed.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    let (stop_tx, mut stop_rx) = oneshot::channel();
+    admin_tx.send(SequencerAdminQuery::StopSequencer(stop_tx)).await.unwrap();
+    let (active_tx, active_rx) = oneshot::channel();
+    admin_tx.send(SequencerAdminQuery::SequencerActive(active_tx)).await.unwrap();
+    assert!(!active_rx.await.unwrap().unwrap());
+    assert!(matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+
+    assert_eq!(
+        tokio::time::timeout(SEAL_RETRY_WINDOW, stop_rx).await.unwrap().unwrap().unwrap(),
+        B256::with_last_byte(1)
+    );
+    tokio::time::sleep(SEAL_RETRY_WINDOW).await;
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    cancellation.cancel();
+    task.await.unwrap().unwrap();
 }
 
 /// A [`SequencerActor`] instantiated over the test mocks.

@@ -172,7 +172,8 @@ where
     }
 
     /// Stops the sequencer. If a seal pipeline is in-flight, the response is deferred
-    /// until the pipeline completes so the returned hash reflects the fully inserted head.
+    /// until the pipeline completes so the returned hash reflects the fully inserted head,
+    /// or until a failed conductor commit drops the uncommitted payload.
     ///
     /// Any pre-built payload is discarded so that a subsequent restart always builds on a fresh,
     /// accurate head.

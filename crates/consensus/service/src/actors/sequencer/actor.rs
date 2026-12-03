@@ -309,12 +309,7 @@ where
     ) -> Result<(), SequencerActorError> {
         // A reset discards the in-flight seal outright, so resolve any pending stop response
         // now rather than leaving it stranded until actor teardown.
-        if let Some(tx) = self.pending_stop.take() {
-            let result = self.resolve_stop_head().await;
-            if tx.send(result).is_err() {
-                warn!(target: "sequencer", "Failed to send deferred stop_sequencer response");
-            }
-        }
+        self.respond_pending_stop().await;
         if let Some(shadow_state) = shadow.as_mut() {
             shadow_state.abort_reconciliation();
         }
@@ -491,6 +486,26 @@ where
         build_ticker: &mut ScheduledTicker,
         result: Result<SealStepOutcome, SealStepError>,
     ) -> Result<(), SequencerActorError> {
+        // A definitive refusal lets a stopped sequencer discard this seal instead of retrying.
+        if !self.is_active
+            && let Err(SealStepError::Conductor(err)) = &result
+            && let Some(reason) = err.rejection_reason()
+        {
+            if let Some(sealer) = self.sealer.take() {
+                let payload = &sealer.envelope.execution_payload;
+                warn!(
+                    target: "sequencer",
+                    reason,
+                    block_number = payload.block_number(),
+                    block_hash = %payload.block_hash(),
+                    "Dropping uncommitted sealed payload after sequencer stop"
+                );
+            }
+            Metrics::sequencer_stop_dropped_seals_total().increment(1);
+            self.respond_pending_stop().await;
+            return Ok(());
+        }
+
         match result {
             Ok(SealStepOutcome::Inserted(inserted_head)) => {
                 let reconcile = match shadow.as_mut() {
@@ -539,12 +554,7 @@ where
 
                 // Respond to a pending stop_sequencer request now that the in-flight seal is
                 // complete.
-                if let Some(tx) = self.pending_stop.take() {
-                    let result = self.resolve_stop_head().await;
-                    if tx.send(result).is_err() {
-                        warn!(target: "sequencer", "Failed to send deferred stop_sequencer response");
-                    }
-                }
+                self.respond_pending_stop().await;
 
                 let awaiting_reconciliation =
                     shadow.as_ref().is_some_and(ShadowSequencingState::is_awaiting_reconciliation);
@@ -559,10 +569,21 @@ where
             Ok(SealStepOutcome::Pending) => {}
             Err(err) => {
                 let step = self.sealer.as_ref().map(|s| s.state.label()).unwrap_or("unknown");
+                Metrics::sequencer_seal_step_retries_total(step).increment(1);
                 warn!(target: "sequencer", error = ?err, step, "Seal step failed, will retry");
             }
         }
         Ok(())
+    }
+
+    /// Answers a deferred `stop_sequencer` call, if any, with the current unsafe head.
+    async fn respond_pending_stop(&mut self) {
+        if let Some(tx) = self.pending_stop.take() {
+            let result = self.resolve_stop_head().await;
+            if tx.send(result).is_err() {
+                warn!(target: "sequencer", "Failed to send deferred stop_sequencer response");
+            }
+        }
     }
 
     /// Stores a build started outside the normal ticker path, scheduling only outcomes that need
@@ -835,6 +856,7 @@ where
                     ).await?;
                 }
                 // Drive the seal pipeline (commit → gossip → insert) one step per iteration.
+                // A failed step waits out its backoff inside `step`, so retries never spin.
                 // The ticker arm is gated on `sealer.is_none()` so the two are mutually
                 // exclusive — when a seal is in-flight the ticker cannot fire and interrupt it.
                 Some(result) = async {
