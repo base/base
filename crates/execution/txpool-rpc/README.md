@@ -26,8 +26,10 @@ and each builder's raw ingress to run `required`, builders to require signatures
 insert, and the insert endpoint to be restricted to trusted forwarders. A `required`
 builder receiving from an `off` forwarder still accepts invalid supplied signatures.
 Predicates are enforced during block construction; an unsatisfied transaction is deferred
-and an expired one is evicted. Regular RPC nodes with a configured sequencer URL proxy
-the complete sidecar and upstream error response instead of admitting it locally.
+and an expired one is evicted. Capacity rejections (`-32003`) report the minimum priority fee per
+gas that would have admitted the submission or the lane/slot blocker in both the message and
+structured `error.data` (`ValidityPoolFullData`). Regular RPC nodes with a configured sequencer URL
+proxy the complete sidecar and upstream error response instead of admitting it locally.
 See the [wallet signing contract](../txpool/README.md#signed-validity-predicates) for
 EIP-712 types, signature encoding, rollout requirements, and security limitations.
 

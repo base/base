@@ -43,8 +43,8 @@ use crate::{
     Admission, BasePooledTx, BaseTransactionValidator, BestTransactionsHold, DormancyBuild,
     DormancyWake, GuardLimits, GuardMetrics, InvalidationCause, InvalidationKey, LimitRejection,
     MempoolGuard, ParkableBestTransactions, ParkableTransactionPool, ParkedBestTransactions,
-    PoolStore, StateDiffInvalidation, UnixMillis, ValidityDormancyMode, ValidityPoolLimits,
-    ValidityPoolMetrics, WokenLane,
+    PoolStore, StateDiffInvalidation, UnixMillis, ValidityAdmissionError, ValidityDormancyMode,
+    ValidityPoolFullReason, ValidityPoolLimits, ValidityPoolMetrics, WokenLane,
     best::{BridgedDescendants, MergeBestTransactions},
     two_d_nonce_pool::{
         Bid, InsertOutcome, LaneCursor, LaneId, LaneUpdate, SidecarLimits, TwoDNoncePool,
@@ -1255,6 +1255,31 @@ where
         self.add_validated_lane_transaction(store, validated, origin, balance_epoch)
     }
 
+    /// Validates and admits `transaction` into the validity pool, diagnosing capacity or per-sender
+    /// slot rejections (`-32003`) atomically while holding the validity pool lock.
+    pub async fn add_validity_transaction(
+        &self,
+        origin: TransactionOrigin,
+        transaction: T,
+    ) -> Result<AddedTransactionOutcome, ValidityAdmissionError> {
+        let store = PoolStore::of(&transaction);
+        let Some(lane_store) = self.lane_store(store) else {
+            return self
+                .add_transaction(origin, transaction)
+                .await
+                .map_err(ValidityAdmissionError::Pool);
+        };
+        let balance_epoch = lane_store.pool.read().balance_epoch();
+        let validated = self.validator().validate_transaction(origin, transaction).await;
+        self.add_validated_lane_transaction_inner(
+            store,
+            validated,
+            origin,
+            balance_epoch,
+            store == PoolStore::Validity,
+        )
+    }
+
     /// Where a lane transaction entering `store` anchors its lane. Sidecar
     /// lanes sit at the validated channel nonce. Validity lanes additionally
     /// place their executable cursor behind the standard store's pending run,
@@ -1323,6 +1348,18 @@ where
         origin: TransactionOrigin,
         balance_epoch: u64,
     ) -> PoolResult<AddedTransactionOutcome> {
+        self.add_validated_lane_transaction_inner(store, validated, origin, balance_epoch, false)
+            .map_err(ValidityAdmissionError::into_pool_error)
+    }
+
+    fn add_validated_lane_transaction_inner(
+        &self,
+        store: PoolStore,
+        validated: TransactionValidationOutcome<T>,
+        origin: TransactionOrigin,
+        balance_epoch: u64,
+        diagnose_overflow: bool,
+    ) -> Result<AddedTransactionOutcome, ValidityAdmissionError> {
         // Capture the block-expiry bound before `validated` is consumed by the
         // match below, mirroring the protocol admission path. A transaction
         // carrying block-number validity predicates must be recorded in the
@@ -1346,10 +1383,10 @@ where
                 let validated = Self::validated_pool_transaction(transaction, origin, propagate);
                 let hash = *validated.hash();
                 let Some(lane_store) = self.lane_store(store) else {
-                    return Err(PoolError::other(
+                    return Err(ValidityAdmissionError::Pool(PoolError::other(
                         hash,
                         "protocol-nonce transaction routed to a lane store",
-                    ));
+                    )));
                 };
                 // Look across stores before taking this store's lock: the
                 // sidecar is locked ahead of the validity pool everywhere.
@@ -1367,7 +1404,22 @@ where
                 // Keep the lock order consistent everywhere: pool before listeners.
                 let mut pool = lane_store.pool.write();
                 let mut listeners = lane_store.listeners.write();
-                let mut outcome = pool.insert_validated_at(validated, cursor)?;
+                let mut outcome = match pool.insert_validated_at(validated, cursor) {
+                    Ok(outcome) => outcome,
+                    Err(PoolError {
+                        hash,
+                        kind: PoolErrorKind::SpammerExceededCapacity(sender),
+                    }) if diagnose_overflow => {
+                        return Err(ValidityAdmissionError::PoolFull {
+                            hash,
+                            reason: ValidityPoolFullReason::SenderSlotLimitReached {
+                                sender,
+                                max_account_slots: pool.max_account_slots(),
+                            },
+                        });
+                    }
+                    Err(error) => return Err(ValidityAdmissionError::Pool(error)),
+                };
                 pool.record_validated_balance(sender, balance, balance_epoch);
                 // The pool serializes lane replacement. Never acquire it while holding guard.
                 let mut guard = self.guard.write();
@@ -1401,7 +1453,7 @@ where
                 };
                 if let Some(error) = rejection {
                     Self::roll_back_lane_insert(&mut pool, &mut listeners, &outcome, cursor);
-                    return Err(error);
+                    return Err(ValidityAdmissionError::Pool(error));
                 }
                 // An incumbent from another store stays pooled there until the
                 // newcomer survives eviction below, so its reservation is only
@@ -1428,7 +1480,9 @@ where
                                 &outcome,
                                 cursor,
                             );
-                            return Err(Self::limit_rejection_error(hash, rejection));
+                            return Err(ValidityAdmissionError::Pool(Self::limit_rejection_error(
+                                hash, rejection,
+                            )));
                         }
                     }
                     (None, None) => {}
@@ -1438,8 +1492,11 @@ where
                     guard.release(transaction.hash());
                 }
                 let inserted_hash = outcome.outcome.hash;
-                let discarded_on_insert =
-                    evicted.iter().any(|transaction| *transaction.hash() == inserted_hash);
+                let discarded_tx = evicted
+                    .iter()
+                    .find(|transaction| *transaction.hash() == inserted_hash)
+                    .cloned();
+                let discarded_on_insert = discarded_tx.is_some();
                 if !discarded_on_insert && let Some(incumbent) = cross_store_incumbent {
                     guard.release(&incumbent);
                 }
@@ -1453,7 +1510,9 @@ where
                 if store == PoolStore::Validity {
                     ValidityPoolMetrics::record_evictions(evicted.len());
                 }
-                if discarded_on_insert {
+                if let Some(discarded) = discarded_tx {
+                    let overflow_reason =
+                        diagnose_overflow.then(|| pool.diagnose_discard(&discarded, cursor));
                     evicted.retain(|transaction| *transaction.hash() != inserted_hash);
                     evicted.extend(outcome.replaced);
                     listeners.on_discarded(&evicted);
@@ -1461,7 +1520,15 @@ where
                     drop(listeners);
                     drop(pool);
                     self.remove_block_expiry(&evicted);
-                    return Err(PoolError::new(inserted_hash, PoolErrorKind::DiscardedOnInsert));
+                    return Err(overflow_reason.map_or_else(
+                        || {
+                            ValidityAdmissionError::Pool(PoolError::new(
+                                inserted_hash,
+                                PoolErrorKind::DiscardedOnInsert,
+                            ))
+                        },
+                        |reason| ValidityAdmissionError::PoolFull { hash: inserted_hash, reason },
+                    ));
                 }
                 listeners.on_discarded(&evicted);
                 listeners.on_inserted(&pool, &outcome);
@@ -1513,10 +1580,13 @@ where
                 Ok(outcome.outcome)
             }
             TransactionValidationOutcome::Invalid(transaction, error) => {
-                Err(PoolError::new(*transaction.hash(), PoolErrorKind::InvalidTransaction(error)))
+                Err(ValidityAdmissionError::Pool(PoolError::new(
+                    *transaction.hash(),
+                    PoolErrorKind::InvalidTransaction(error),
+                )))
             }
             TransactionValidationOutcome::Error(hash, error) => {
-                Err(PoolError::other(hash, error.to_string()))
+                Err(ValidityAdmissionError::Pool(PoolError::other(hash, error.to_string())))
             }
         }
     }
@@ -7613,5 +7683,389 @@ mod tests {
             let build = begin(&pool, 2);
             assert!(offered(&pool, &build).contains(&parked));
         }
+    }
+
+    #[tokio::test]
+    async fn validity_admission_priority_fee_floor_on_count_cap_admits_at_reported_wei() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(2));
+        let low_incumbent_signer = funded_signer(&client);
+        let high_incumbent_signer = funded_signer(&client);
+        let low_incumbent = add(
+            &pool,
+            signed_1559_with_fees(&low_incumbent_signer, 0, 10_000_000_000, 1_000_000_000)
+                .with_validity_predicates(resting_predicates()),
+        )
+        .await;
+        let high_incumbent = add(
+            &pool,
+            signed_1559_with_fees(&high_incumbent_signer, 0, 10_000_000_000, 2_000_000_000)
+                .with_validity_predicates(resting_predicates()),
+        )
+        .await;
+
+        let challenger = funded_signer(&client);
+        let under_floor = pool
+            .add_validity_transaction(
+                TransactionOrigin::Private,
+                signed_1559_with_fees(&challenger, 0, 10_000_000_000, 500_000_000)
+                    .with_validity_predicates(resting_predicates()),
+            )
+            .await
+            .unwrap_err();
+        let ValidityAdmissionError::PoolFull { reason, .. } = under_floor else {
+            panic!("expected PoolFull diagnosis, got {under_floor:?}");
+        };
+        assert_eq!(
+            reason,
+            ValidityPoolFullReason::PriorityFeeTooLow { min_priority_fee_per_gas: 1_000_000_001 }
+        );
+
+        // Tying the incumbent still loses because newer arrivals evict before older residents.
+        let tied = pool
+            .add_validity_transaction(
+                TransactionOrigin::Private,
+                signed_1559_with_fees(&challenger, 0, 10_000_000_000, 1_000_000_000)
+                    .with_validity_predicates(resting_predicates()),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            tied,
+            ValidityAdmissionError::PoolFull {
+                reason: ValidityPoolFullReason::PriorityFeeTooLow {
+                    min_priority_fee_per_gas: 1_000_000_001,
+                },
+                ..
+            }
+        ));
+        assert_store(&pool, low_incumbent, PoolStore::Validity);
+
+        // Submitting at the exact reported priority fee evicts the lowest incumbent and enters.
+        let admitted_tx = signed_1559_with_fees(&challenger, 0, 10_000_000_000, 1_000_000_001)
+            .with_validity_predicates(resting_predicates());
+        let admitted_hash = *admitted_tx.hash();
+        pool.add_validity_transaction(TransactionOrigin::Private, admitted_tx).await.unwrap();
+        assert_gone(&pool, low_incumbent);
+        assert_store(&pool, high_incumbent, PoolStore::Validity);
+        assert_store(&pool, admitted_hash, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn validity_admission_byte_cap_accounts_for_multi_entry_and_multi_tx_lane_eviction() {
+        let (pool, client) = build_integration_pool();
+        let signer_b = funded_signer(&client);
+        let signer_c = funded_signer(&client);
+        let signer_d = funded_signer(&client);
+        let b0 = signed_1559_with_fees(&signer_b, 0, 50_000, 10_000)
+            .with_validity_predicates(resting_predicates());
+        let b1 = signed_1559_with_fees(&signer_b, 1, 50_000, 4_000)
+            .with_validity_predicates(resting_predicates());
+        let c0 = signed_1559_with_fees(&signer_c, 0, 50_000, 5_000)
+            .with_validity_predicates(resting_predicates());
+        let d0 = signed_1559_with_fees(&signer_d, 0, 50_000, 8_000)
+            .with_validity_predicates(resting_predicates());
+        let small_total = b0.size() + b1.size() + c0.size() + d0.size();
+        let pool = pool
+            .with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_size(small_total));
+        let b0_hash = add(&pool, b0).await;
+        let b1_hash = add(&pool, b1).await;
+        let c0_hash = add(&pool, c0).await;
+        let d0_hash = add(&pool, d0).await;
+
+        let mut large_predicates = resting_predicates();
+        for slot in 0..8u64 {
+            large_predicates.push(ValidityPredicate::Storage {
+                address: Address::repeat_byte(0xab),
+                slot: U256::from(slot),
+                mask: U256::MAX,
+                op: ValidityOperator::Equal,
+                value: U256::ZERO,
+            });
+        }
+        let challenger = funded_signer(&client);
+        let low_large = signed_1559_with_fees(&challenger, 0, 50_000, 2_000)
+            .with_validity_predicates(large_predicates.clone());
+        assert!(low_large.size() > pool.get(&b1_hash).unwrap().transaction.size());
+        assert!(
+            low_large.size()
+                <= pool.get(&b1_hash).unwrap().transaction.size()
+                    + pool.get(&c0_hash).unwrap().transaction.size()
+        );
+
+        // Evicting `b1` (4_000) exposes `b0` (10_000), so the second victim needed for bytes is `c0` (5_000).
+        let err =
+            pool.add_validity_transaction(TransactionOrigin::Private, low_large).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ValidityAdmissionError::PoolFull {
+                reason: ValidityPoolFullReason::PriorityFeeTooLow {
+                    min_priority_fee_per_gas: 5_001
+                },
+                ..
+            }
+        ));
+
+        // Below 5_001 (`4_500` beats `b1` alone, not `c0`) still fails to fit.
+        let below_second = signed_1559_with_fees(&challenger, 0, 50_000, 4_500)
+            .with_validity_predicates(large_predicates.clone());
+        let err = pool
+            .add_validity_transaction(TransactionOrigin::Private, below_second)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ValidityAdmissionError::PoolFull {
+                reason: ValidityPoolFullReason::PriorityFeeTooLow {
+                    min_priority_fee_per_gas: 5_001
+                },
+                ..
+            }
+        ));
+        assert_gone(&pool, b1_hash);
+        assert_store(&pool, c0_hash, PoolStore::Validity);
+
+        // At 5_001 wei, `c0` is displaced and the large transaction fits alongside `b0` and `d0`.
+        let at_reported = signed_1559_with_fees(&challenger, 0, 50_000, 5_001)
+            .with_validity_predicates(large_predicates);
+        let admitted_hash = *at_reported.hash();
+        pool.add_validity_transaction(TransactionOrigin::Private, at_reported).await.unwrap();
+        assert_gone(&pool, c0_hash);
+        assert_store(&pool, b0_hash, PoolStore::Validity);
+        assert_store(&pool, d0_hash, PoolStore::Validity);
+        assert_store(&pool, admitted_hash, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn validity_admission_reports_fee_cap_too_low_when_priority_fee_already_meets_floor() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1));
+        let block = SealedBlock::seal_slow(BaseBlock {
+            header: alloy_consensus::Header {
+                number: 1,
+                gas_limit: pool.block_info().block_gas_limit,
+                timestamp: INTEGRATION_POOL_NOW_SECS + 2,
+                ..Default::default()
+            },
+            body: Default::default(),
+        });
+        pool.on_canonical_state_change(CanonicalStateUpdate {
+            new_tip: &block,
+            pending_block_base_fee: 1_500,
+            pending_block_blob_fee: None,
+            changed_accounts: Vec::new(),
+            mined_transactions: Vec::new(),
+            update_kind: PoolUpdateKind::Commit,
+        });
+        let incumbent_signer = funded_signer(&client);
+        let incumbent = add(
+            &pool,
+            signed_1559_with_fees(&incumbent_signer, 0, 5_000, 1_000)
+                .with_validity_predicates(resting_predicates()),
+        )
+        .await;
+
+        let challenger = funded_signer(&client);
+        let capped = signed_1559_with_fees(&challenger, 0, 2_200, 2_000)
+            .with_validity_predicates(resting_predicates());
+        let err =
+            pool.add_validity_transaction(TransactionOrigin::Private, capped).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ValidityAdmissionError::PoolFull {
+                reason: ValidityPoolFullReason::FeeCapTooLow {
+                    min_max_fee_per_gas: 2_501,
+                    base_fee_per_gas: 1_500,
+                    required_priority_fee_per_gas: 1_001,
+                },
+                ..
+            }
+        ));
+        assert_store(&pool, incumbent, PoolStore::Validity);
+
+        let below_min_cap = signed_1559_with_fees(&challenger, 0, 2_500, 2_000)
+            .with_validity_predicates(resting_predicates());
+        assert!(
+            pool.add_validity_transaction(TransactionOrigin::Private, below_min_cap).await.is_err()
+        );
+
+        let sufficient_cap = signed_1559_with_fees(&challenger, 0, 2_501, 2_000)
+            .with_validity_predicates(resting_predicates());
+        let admitted_hash = *sufficient_cap.hash();
+        pool.add_validity_transaction(TransactionOrigin::Private, sufficient_cap).await.unwrap();
+        assert_gone(&pool, incumbent);
+        assert_store(&pool, admitted_hash, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn validity_admission_diagnoses_non_fee_blockers() {
+        // 1. Per-sender slot limit reached.
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(
+            ValidityPoolLimits::inherit().with_max_txs(10).with_max_account_slots(1),
+        );
+        let slot_limited = funded_signer(&client);
+        add(&pool, validity_1559(&slot_limited, 0, 10_000)).await;
+        let err = pool
+            .add_validity_transaction(
+                TransactionOrigin::Private,
+                validity_1559(&slot_limited, 1, 50_000),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ValidityAdmissionError::PoolFull {
+                reason: ValidityPoolFullReason::SenderSlotLimitReached { sender, max_account_slots: 1 },
+                ..
+            } if sender == slot_limited.address()
+        ));
+
+        // 2. Nonce gap behind missing nonce.
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1));
+        let incumbent = funded_signer(&client);
+        add(&pool, validity_1559(&incumbent, 0, 5_000)).await;
+        let gapped = funded_signer(&client);
+        let err = pool
+            .add_validity_transaction(
+                TransactionOrigin::Private,
+                validity_1559(&gapped, 2, 100_000),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ValidityAdmissionError::PoolFull {
+                reason: ValidityPoolFullReason::NonceGap { expected_nonce: 0, tx_nonce: 2 },
+                ..
+            }
+        ));
+
+        // 3. Earlier transaction in same sender lane caps the lane's effective priority fee.
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(2));
+        let chained = funded_signer(&client);
+        let rival = funded_signer(&client);
+        add(&pool, validity_1559(&chained, 0, 3_000)).await;
+        add(&pool, validity_1559(&rival, 0, 5_000)).await;
+        let err = pool
+            .add_validity_transaction(
+                TransactionOrigin::Private,
+                validity_1559(&chained, 1, 100_000),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ValidityAdmissionError::PoolFull {
+                reason: ValidityPoolFullReason::AncestorUnderpriced {
+                    ancestor_priority_fee_per_gas: 3_000,
+                    required_priority_fee_per_gas: 5_001,
+                },
+                ..
+            }
+        ));
+
+        // 4. Earlier transaction in same sender lane sits below pending base fee.
+        let block = SealedBlock::seal_slow(BaseBlock {
+            header: alloy_consensus::Header {
+                number: 1,
+                gas_limit: pool.block_info().block_gas_limit,
+                timestamp: INTEGRATION_POOL_NOW_SECS + 2,
+                ..Default::default()
+            },
+            body: Default::default(),
+        });
+        pool.on_canonical_state_change(CanonicalStateUpdate {
+            new_tip: &block,
+            pending_block_base_fee: 4_000,
+            pending_block_blob_fee: None,
+            changed_accounts: Vec::new(),
+            mined_transactions: Vec::new(),
+            update_kind: PoolUpdateKind::Commit,
+        });
+        let err = pool
+            .add_validity_transaction(
+                TransactionOrigin::Private,
+                validity_1559(&chained, 1, 100_000),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ValidityAdmissionError::PoolFull {
+                reason: ValidityPoolFullReason::AncestorFeeCapBelowBaseFee {
+                    ancestor_max_fee_per_gas: 3_000,
+                    base_fee_per_gas: 4_000,
+                },
+                ..
+            }
+        ));
+
+        // 5. Transaction size exceeds total pool capacity.
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_size(64));
+        let oversized_signer = funded_signer(&client);
+        let err = pool
+            .add_validity_transaction(
+                TransactionOrigin::Private,
+                validity_1559(&oversized_signer, 0, 50_000),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ValidityAdmissionError::PoolFull {
+                reason: ValidityPoolFullReason::InsufficientCapacity,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn validity_admission_fractional_coinbase_tip_resident_rounds_to_exact_wei() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1));
+        let incumbent_signer = funded_signer(&client);
+        let probe = tipping_eoa_base_tx(&incumbent_signer, None, 0, U256::from(1));
+        let gas_limit = probe.gas_limit();
+        // 7 wei/gas plus 5 wei remainder: 7 wei/gas loses, 8 wei/gas strictly beats it.
+        let fractional_tip = U256::from(gas_limit) * U256::from(7) + U256::from(5);
+        let incumbent = add(
+            &pool,
+            tipping_eoa_base_tx(&incumbent_signer, None, 0, fractional_tip)
+                .with_validity_predicates(resting_predicates()),
+        )
+        .await;
+
+        let challenger = funded_signer(&client);
+        let err = pool
+            .add_validity_transaction(
+                TransactionOrigin::Private,
+                signed_1559_with_fees(&challenger, 0, 1_000, 5)
+                    .with_validity_predicates(resting_predicates()),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ValidityAdmissionError::PoolFull {
+                reason: ValidityPoolFullReason::PriorityFeeTooLow { min_priority_fee_per_gas: 8 },
+                ..
+            }
+        ));
+
+        let below = signed_1559_with_fees(&challenger, 0, 1_000, 7)
+            .with_validity_predicates(resting_predicates());
+        assert!(pool.add_validity_transaction(TransactionOrigin::Private, below).await.is_err());
+        assert_store(&pool, incumbent, PoolStore::Validity);
+
+        let exact = signed_1559_with_fees(&challenger, 0, 1_000, 8)
+            .with_validity_predicates(resting_predicates());
+        let exact_hash = *exact.hash();
+        pool.add_validity_transaction(TransactionOrigin::Private, exact).await.unwrap();
+        assert_gone(&pool, incumbent);
+        assert_store(&pool, exact_hash, PoolStore::Validity);
     }
 }

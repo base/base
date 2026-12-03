@@ -1,15 +1,17 @@
 //! RPC implementation for transaction submission, status queries, and pool management.
 
 use alloy_consensus::{BlockHeader, Typed2718};
-use alloy_primitives::{Address, Bytes, Signature, TxHash};
+use alloy_primitives::{Address, Bytes, Signature, TxHash, U64, U128};
+use alloy_rpc_types_eth::error::EthRpcErrorCode;
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::BASE_TX_TYPE_ID;
 use base_common_genesis::RollupConfig;
 use base_execution_rpc::SequencerClient;
 use base_execution_txpool::{
-    BasePooledTransaction, DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES,
-    TransactionValidity, ValidityAuthorization, ValidityPredicate, ValiditySignatureMetrics,
-    ValiditySignatureMode, deserialize_bounded_predicates,
+    BasePooledTransaction, BaseTransactionPool, BaseTransactionValidator,
+    DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES, TransactionValidity,
+    ValidityAdmissionError, ValidityAuthorization, ValidityPoolFullReason, ValidityPredicate,
+    ValiditySignatureMetrics, ValiditySignatureMode, deserialize_bounded_predicates,
 };
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -24,7 +26,10 @@ use jsonrpsee::{
 use reth_chainspec::ChainSpecProvider;
 use reth_rpc_eth_types::EthApiError;
 use reth_storage_api::BlockReaderIdExt;
-use reth_transaction_pool::{BatchTxRequest, PoolTransaction, TransactionOrigin, TransactionPool};
+use reth_transaction_pool::{
+    AddedTransactionOutcome, BlobStore, PoolTransaction, TransactionOrdering, TransactionOrigin,
+    TransactionPool, TransactionValidator, noop::NoopTransactionPool,
+};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
@@ -119,65 +124,203 @@ pub struct TransactionStatusApiImpl<Pool: TransactionPool> {
     pool: Pool,
 }
 
+/// Structured JSON-RPC `error.data` payload returned with `-32003` when
+/// `base_sendRawTransactionValidity` rejects a submission because the validity pool is full.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum ValidityPoolFullData {
+    /// Raising `maxPriorityFeePerGas` to at least `min_priority_fee_per_gas` (with a covering
+    /// `maxFeePerGas`) would have admitted the transaction.
+    PriorityFeeTooLow {
+        /// Minimum effective priority fee per gas, in wei, required to outrank the displaced pool
+        /// entry (`0x`-prefixed hex quantity).
+        min_priority_fee_per_gas: U128,
+    },
+    /// The transaction's priority fee already met the admission floor, or no priority fee was
+    /// needed, but `maxFeePerGas` was too low to pay it above `base_fee_per_gas`.
+    FeeCapTooLow {
+        /// Minimum `maxFeePerGas`, in wei, required at the current pending base fee.
+        min_max_fee_per_gas: U128,
+        /// Pending block base fee per gas, in wei.
+        base_fee_per_gas: U64,
+        /// Effective priority fee per gas, in wei, needed above `base_fee_per_gas`.
+        required_priority_fee_per_gas: U128,
+    },
+    /// The sender already occupies `max_account_slots` slots in the validity pool.
+    SenderSlotLimitReached {
+        /// Configured per-sender transaction slot cap.
+        max_account_slots: usize,
+    },
+    /// The transaction sits behind a missing nonce in its lane and unexecutable transactions are
+    /// evicted first.
+    NonceGap {
+        /// Next missing nonce expected by the sender's lane.
+        expected_nonce: U64,
+        /// Nonce carried by the rejected transaction.
+        tx_nonce: U64,
+    },
+    /// An earlier transaction in the sender's lane has `maxFeePerGas` below the pending base fee,
+    /// keeping the lane unexecutable.
+    AncestorFeeCapBelowBaseFee {
+        /// Lowest `maxFeePerGas`, in wei, among earlier transactions in the lane.
+        ancestor_max_fee_per_gas: U128,
+        /// Pending block base fee per gas, in wei.
+        base_fee_per_gas: U64,
+    },
+    /// An earlier transaction in the sender's lane caps the lane's effective priority fee below
+    /// the pool's admission floor.
+    AncestorUnderpriced {
+        /// Effective priority fee per gas, in wei, of the bottleneck ancestor run.
+        ancestor_priority_fee_per_gas: U128,
+        /// Minimum effective priority fee per gas, in wei, required by the pool.
+        required_priority_fee_per_gas: U128,
+    },
+    /// Evicting every lower-ranked candidate in the pool still would not free enough capacity for
+    /// this transaction.
+    InsufficientCapacity,
+}
+
+impl From<ValidityPoolFullReason> for ValidityPoolFullData {
+    fn from(reason: ValidityPoolFullReason) -> Self {
+        match reason {
+            ValidityPoolFullReason::PriorityFeeTooLow { min_priority_fee_per_gas } => {
+                Self::PriorityFeeTooLow {
+                    min_priority_fee_per_gas: U128::from(min_priority_fee_per_gas),
+                }
+            }
+            ValidityPoolFullReason::FeeCapTooLow {
+                min_max_fee_per_gas,
+                base_fee_per_gas,
+                required_priority_fee_per_gas,
+            } => Self::FeeCapTooLow {
+                min_max_fee_per_gas: U128::from(min_max_fee_per_gas),
+                base_fee_per_gas: U64::from(base_fee_per_gas),
+                required_priority_fee_per_gas: U128::from(required_priority_fee_per_gas),
+            },
+            ValidityPoolFullReason::SenderSlotLimitReached { max_account_slots, .. } => {
+                Self::SenderSlotLimitReached { max_account_slots }
+            }
+            ValidityPoolFullReason::NonceGap { expected_nonce, tx_nonce } => Self::NonceGap {
+                expected_nonce: U64::from(expected_nonce),
+                tx_nonce: U64::from(tx_nonce),
+            },
+            ValidityPoolFullReason::AncestorFeeCapBelowBaseFee {
+                ancestor_max_fee_per_gas,
+                base_fee_per_gas,
+            } => Self::AncestorFeeCapBelowBaseFee {
+                ancestor_max_fee_per_gas: U128::from(ancestor_max_fee_per_gas),
+                base_fee_per_gas: U64::from(base_fee_per_gas),
+            },
+            ValidityPoolFullReason::AncestorUnderpriced {
+                ancestor_priority_fee_per_gas,
+                required_priority_fee_per_gas,
+            } => Self::AncestorUnderpriced {
+                ancestor_priority_fee_per_gas: U128::from(ancestor_priority_fee_per_gas),
+                required_priority_fee_per_gas: U128::from(required_priority_fee_per_gas),
+            },
+            ValidityPoolFullReason::InsufficientCapacity => Self::InsufficientCapacity,
+        }
+    }
+}
+
+/// Transaction pool ingress for validity-bearing transactions.
+#[cfg_attr(test, mockall::automock)]
+#[async_trait]
+pub trait ValidityTransactionPool: std::fmt::Debug + Send + Sync + 'static {
+    /// Validates and admits `transaction` into the validity pool.
+    async fn add_validity_transaction(
+        &self,
+        origin: TransactionOrigin,
+        transaction: BasePooledTransaction,
+    ) -> Result<AddedTransactionOutcome, ValidityAdmissionError>;
+}
+
+#[async_trait]
+impl<Client, S, Evm, O> ValidityTransactionPool
+    for BaseTransactionPool<Client, S, Evm, BasePooledTransaction, O>
+where
+    Client: Send + Sync + 'static,
+    Evm: Send + Sync + 'static,
+    BaseTransactionValidator<Client, BasePooledTransaction, Evm>:
+        TransactionValidator<Transaction = BasePooledTransaction>,
+    O: TransactionOrdering<Transaction = BasePooledTransaction> + Clone,
+    S: BlobStore + Clone,
+{
+    async fn add_validity_transaction(
+        &self,
+        origin: TransactionOrigin,
+        transaction: BasePooledTransaction,
+    ) -> Result<AddedTransactionOutcome, ValidityAdmissionError> {
+        Self::add_validity_transaction(self, origin, transaction).await
+    }
+}
+
+#[async_trait]
+impl ValidityTransactionPool for NoopTransactionPool<BasePooledTransaction> {
+    async fn add_validity_transaction(
+        &self,
+        origin: TransactionOrigin,
+        transaction: BasePooledTransaction,
+    ) -> Result<AddedTransactionOutcome, ValidityAdmissionError> {
+        TransactionPool::add_transaction(self, origin, transaction)
+            .await
+            .map_err(ValidityAdmissionError::Pool)
+    }
+}
+
 /// Local mempool-ingress implementation for validity-bearing transactions.
 #[derive(Debug, Clone)]
-pub struct SendRawTransactionValidityApiImpl<Provider> {
+pub struct SendRawTransactionValidityApiImpl<
+    Provider,
+    Pool = NoopTransactionPool<BasePooledTransaction>,
+> {
     provider: Provider,
+    pool: Pool,
     max_validity_predicates: usize,
     max_validity_expiry_secs: u64,
     validity_signature_mode: ValiditySignatureMode,
     sequencer_client: Option<SequencerClient>,
-    transaction_sender: tokio::sync::mpsc::UnboundedSender<BatchTxRequest<BasePooledTransaction>>,
 }
 
-impl<Provider> SendRawTransactionValidityApiImpl<Provider> {
-    /// Creates a validity transaction ingress backed by the shared pool sender and default limits.
-    pub const fn new(
-        provider: Provider,
-        transaction_sender: tokio::sync::mpsc::UnboundedSender<
-            BatchTxRequest<BasePooledTransaction>,
-        >,
-    ) -> Self {
+impl<Provider, Pool> SendRawTransactionValidityApiImpl<Provider, Pool> {
+    /// Creates a validity transaction ingress backed by `pool` and default limits.
+    pub const fn new(provider: Provider, pool: Pool) -> Self {
         Self::with_validity_limits(
             provider,
+            pool,
             DEFAULT_MAX_VALIDITY_PREDICATES,
             DEFAULT_MAX_VALIDITY_EXPIRY_SECS,
-            transaction_sender,
         )
     }
 
     /// Creates a validity transaction ingress with a predicate limit and default expiry window.
     pub const fn with_max_validity_predicates(
         provider: Provider,
+        pool: Pool,
         max_validity_predicates: usize,
-        transaction_sender: tokio::sync::mpsc::UnboundedSender<
-            BatchTxRequest<BasePooledTransaction>,
-        >,
     ) -> Self {
         Self::with_validity_limits(
             provider,
+            pool,
             max_validity_predicates,
             DEFAULT_MAX_VALIDITY_EXPIRY_SECS,
-            transaction_sender,
         )
     }
 
     /// Creates a validity transaction ingress with explicit predicate and expiry limits.
     pub const fn with_validity_limits(
         provider: Provider,
+        pool: Pool,
         max_validity_predicates: usize,
         max_validity_expiry_secs: u64,
-        transaction_sender: tokio::sync::mpsc::UnboundedSender<
-            BatchTxRequest<BasePooledTransaction>,
-        >,
     ) -> Self {
         Self {
             provider,
+            pool,
             max_validity_predicates,
             max_validity_expiry_secs,
             validity_signature_mode: ValiditySignatureMode::Off,
             sequencer_client: None,
-            transaction_sender,
         }
     }
 
@@ -193,9 +336,21 @@ impl<Provider> SendRawTransactionValidityApiImpl<Provider> {
         self.sequencer_client = Some(client);
         self
     }
+
+    /// Maps a validity-pool admission failure to its JSON-RPC error response.
+    pub fn map_admission_error(error: ValidityAdmissionError) -> ErrorObjectOwned {
+        match error {
+            ValidityAdmissionError::PoolFull { reason, .. } => ErrorObjectOwned::owned(
+                EthRpcErrorCode::TransactionRejected.code(),
+                reason.to_string(),
+                Some(ValidityPoolFullData::from(reason)),
+            ),
+            ValidityAdmissionError::Pool(error) => ErrorObjectOwned::from(EthApiError::from(error)),
+        }
+    }
 }
 
-impl<Provider> SendRawTransactionValidityApiImpl<Provider>
+impl<Provider, Pool> SendRawTransactionValidityApiImpl<Provider, Pool>
 where
     Provider: BlockReaderIdExt + ChainSpecProvider<ChainSpec: Upgrades>,
 {
@@ -281,9 +436,11 @@ impl<Pool: TransactionPool + 'static> TransactionStatusApiServer
 }
 
 #[async_trait]
-impl<Provider> SendRawTransactionValidityApiServer for SendRawTransactionValidityApiImpl<Provider>
+impl<Provider, Pool> SendRawTransactionValidityApiServer
+    for SendRawTransactionValidityApiImpl<Provider, Pool>
 where
     Provider: BlockReaderIdExt + ChainSpecProvider<ChainSpec: Upgrades> + 'static,
+    Pool: ValidityTransactionPool,
 {
     async fn send_raw_transaction_validity(
         &self,
@@ -404,15 +561,10 @@ where
 
         // Retain predicates and their authorization for canonical forwarding to builders.
         let transaction = transaction.with_validity(validity);
-        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-        self.transaction_sender
-            .send(BatchTxRequest::new(TransactionOrigin::Private, transaction, response_tx))
-            .map_err(|_| ErrorObjectOwned::from(EthApiError::BatchTxSendError))?;
-        response_rx
+        self.pool
+            .add_validity_transaction(TransactionOrigin::Private, transaction)
             .await
-            .map_err(EthApiError::from)
-            .and_then(|result| result.map_err(EthApiError::from))
-            .map_err(ErrorObjectOwned::from)?;
+            .map_err(Self::map_admission_error)?;
 
         Ok(tx_hash)
     }
@@ -561,28 +713,29 @@ mod tests {
                 value: U256::ZERO,
             });
         }
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let rpc = SendRawTransactionValidityApiImpl::new(everest_provider(), sender)
+        let mut pool = MockValidityTransactionPool::new();
+        if reason.is_some() {
+            pool.expect_add_validity_transaction().never();
+        } else {
+            pool.expect_add_validity_transaction().once().returning(|_, tx| {
+                Ok(AddedTransactionOutcome {
+                    hash: *tx.hash(),
+                    state: reth_transaction_pool::pool::AddedTransactionState::Pending,
+                })
+            });
+        }
+        let rpc = SendRawTransactionValidityApiImpl::new(everest_provider(), pool)
             .with_validity_signature_mode(mode);
-        let response = rpc.send_raw_transaction_validity(raw, options);
-        tokio::pin!(response);
+        let response = rpc.send_raw_transaction_validity(raw, options).await;
         if let Some(reason) = reason {
-            let error = response.await.unwrap_err();
+            let error = response.unwrap_err();
             assert_eq!(error.code(), ErrorCode::InvalidParams.code());
             assert_eq!(
                 serde_json::from_str::<String>(error.data().unwrap().get()).unwrap(),
                 reason
             );
-            assert!(matches!(
-                receiver.try_recv(),
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-            ));
         } else {
-            let queued = tokio::select! {
-                result = &mut response => panic!("valid sidecar failed before pool submission: {result:?}"),
-                request = receiver.recv() => request.expect("valid sidecar should be submitted to the pool"),
-            };
-            drop(queued);
+            response.expect("valid sidecar should be submitted to the pool");
         }
         let snapshot = snapshotter.snapshot().into_vec();
         let expected_name = if reason.is_some() {
@@ -655,11 +808,8 @@ mod tests {
                 .json_body(json!({"jsonrpc": "2.0", "id": 0, "result": expected_hash}));
         });
         let client = SequencerClient::new_http_with_headers(sequencer.base_url(), vec![]).unwrap();
-        let rpc = SendRawTransactionValidityApiImpl::new(
-            pre_everest_provider(),
-            test_transaction_sender(),
-        )
-        .with_sequencer_client(client);
+        let rpc = SendRawTransactionValidityApiImpl::new(pre_everest_provider(), validity_pool())
+            .with_sequencer_client(client);
         assert_eq!(rpc.send_raw_transaction_validity(raw, options).await.unwrap(), expected_hash);
         mock.assert();
     }
@@ -686,19 +836,11 @@ mod tests {
         NoopTransactionPool::<BasePooledTransaction>::new()
     }
 
-    fn test_transaction_sender()
-    -> tokio::sync::mpsc::UnboundedSender<BatchTxRequest<BasePooledTransaction>> {
-        tokio::sync::mpsc::unbounded_channel().0
-    }
-
     fn validity_rpc<Provider>(provider: Provider) -> SendRawTransactionValidityApiImpl<Provider>
     where
         Provider: BlockReaderIdExt + ChainSpecProvider<ChainSpec: Upgrades> + 'static,
     {
-        let (processor, transaction_sender) =
-            reth_transaction_pool::BatchTxProcessor::new(validity_pool(), 1);
-        tokio::spawn(processor);
-        SendRawTransactionValidityApiImpl::new(provider, transaction_sender)
+        SendRawTransactionValidityApiImpl::new(provider, validity_pool())
     }
 
     fn validity_request(tx: Bytes) -> (Bytes, SendRawTransactionValidityOptions) {
@@ -752,10 +894,8 @@ mod tests {
 
     #[test]
     fn block_interval_millis_uses_the_active_full_block_cadence() {
-        let legacy = SendRawTransactionValidityApiImpl::new(
-            pre_everest_provider(),
-            test_transaction_sender(),
-        );
+        let legacy =
+            SendRawTransactionValidityApiImpl::new(pre_everest_provider(), validity_pool());
         assert_eq!(legacy.block_interval_millis(0), LEGACY_BLOCK_INTERVAL_MILLIS);
 
         let denim_provider = MockEthProvider::<BasePrimitives>::new()
@@ -765,8 +905,7 @@ mod tests {
                     .build(),
             ))
             .with_genesis_block();
-        let denim =
-            SendRawTransactionValidityApiImpl::new(denim_provider, test_transaction_sender());
+        let denim = SendRawTransactionValidityApiImpl::new(denim_provider, validity_pool());
         assert_eq!(
             denim.block_interval_millis(0),
             RollupConfig::NATIVE_SUBSECOND_BLOCK_INTERVAL_MILLIS
@@ -780,7 +919,7 @@ mod tests {
             ))
             .with_genesis_block();
         let transition =
-            SendRawTransactionValidityApiImpl::new(transition_provider, test_transaction_sender());
+            SendRawTransactionValidityApiImpl::new(transition_provider, validity_pool());
         assert_eq!(
             transition.block_interval_millis(0),
             RollupConfig::NATIVE_SUBSECOND_BLOCK_INTERVAL_MILLIS
@@ -822,11 +961,8 @@ mod tests {
                 .json_body(json!({"jsonrpc": "2.0", "id": 0, "result": TxHash::ZERO}));
         });
         let client = SequencerClient::new_http_with_headers(sequencer.base_url(), vec![]).unwrap();
-        let rpc = SendRawTransactionValidityApiImpl::new(
-            pre_everest_provider(),
-            test_transaction_sender(),
-        )
-        .with_sequencer_client(client);
+        let rpc = SendRawTransactionValidityApiImpl::new(pre_everest_provider(), validity_pool())
+            .with_sequencer_client(client);
         let (raw, options) = flashblock_index_request();
 
         let error = rpc
@@ -1045,11 +1181,8 @@ mod tests {
             vec!["X-Demo=forwarded".to_string()],
         )
         .unwrap();
-        let rpc = SendRawTransactionValidityApiImpl::new(
-            pre_everest_provider(),
-            test_transaction_sender(),
-        )
-        .with_sequencer_client(client);
+        let rpc = SendRawTransactionValidityApiImpl::new(pre_everest_provider(), validity_pool())
+            .with_sequencer_client(client);
         let hash = rpc.send_raw_transaction_validity(raw, options).await.unwrap();
         assert_eq!(hash, expected_hash);
         mock.assert();
@@ -1073,11 +1206,8 @@ mod tests {
             );
         });
         let client = SequencerClient::new_http_with_headers(sequencer.base_url(), vec![]).unwrap();
-        let rpc = SendRawTransactionValidityApiImpl::new(
-            pre_everest_provider(),
-            test_transaction_sender(),
-        )
-        .with_sequencer_client(client);
+        let rpc = SendRawTransactionValidityApiImpl::new(pre_everest_provider(), validity_pool())
+            .with_sequencer_client(client);
         let error = rpc.send_raw_transaction_validity(raw, options).await.unwrap_err();
         assert_eq!(error.code(), -32602);
         assert_eq!(error.message(), "upstream validity rejection");
@@ -1086,8 +1216,7 @@ mod tests {
 
     #[test]
     fn send_raw_transaction_validity_method_is_registered() {
-        let rpc =
-            SendRawTransactionValidityApiImpl::new(everest_provider(), test_transaction_sender());
+        let rpc = SendRawTransactionValidityApiImpl::new(everest_provider(), validity_pool());
         let module = SendRawTransactionValidityApiServer::into_rpc(rpc);
 
         assert!(module.method_names().any(|name| name == "base_sendRawTransactionValidity"));
@@ -1097,10 +1226,7 @@ mod tests {
     async fn send_raw_transaction_validity_rejects_base_tx_before_everest() {
         let signer = PrivateKeySigner::random();
         let raw = signed_base_tx(&signer);
-        let rpc = SendRawTransactionValidityApiImpl::new(
-            pre_everest_provider(),
-            test_transaction_sender(),
-        );
+        let rpc = SendRawTransactionValidityApiImpl::new(pre_everest_provider(), validity_pool());
         let options = SendRawTransactionValidityOptions {
             validity: all_predicate_variants(),
             validity_signature: None,
@@ -1147,8 +1273,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_raw_transaction_validity_rejects_malformed_transaction() {
-        let rpc =
-            SendRawTransactionValidityApiImpl::new(everest_provider(), test_transaction_sender());
+        let rpc = SendRawTransactionValidityApiImpl::new(everest_provider(), validity_pool());
 
         let (raw, options) = validity_request(Bytes::from_static(&[0xff]));
         let error = rpc
@@ -1164,8 +1289,8 @@ mod tests {
     async fn send_raw_transaction_validity_enforces_configured_predicate_limit() {
         let rpc = SendRawTransactionValidityApiImpl::with_max_validity_predicates(
             everest_provider(),
+            validity_pool(),
             2,
-            test_transaction_sender(),
         );
         let (raw, mut options) = validity_request(Bytes::from_static(&[0x02]));
         options.validity = vec![options.validity[0].clone(); 3];
@@ -1182,8 +1307,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_raw_transaction_validity_rejects_empty_predicates() {
-        let rpc =
-            SendRawTransactionValidityApiImpl::new(everest_provider(), test_transaction_sender());
+        let rpc = SendRawTransactionValidityApiImpl::new(everest_provider(), validity_pool());
         let (raw, mut options) = validity_request(Bytes::from_static(&[0x02]));
         options.validity.clear();
 
@@ -1198,8 +1322,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_raw_transaction_validity_requires_block_number_expiry() {
-        let rpc =
-            SendRawTransactionValidityApiImpl::new(everest_provider(), test_transaction_sender());
+        let rpc = SendRawTransactionValidityApiImpl::new(everest_provider(), validity_pool());
         let (raw, mut options) = validity_request(Bytes::from_static(&[0x02]));
         options.validity = vec![ValidityPredicate::BlockNumber {
             op: base_execution_txpool::ValidityOperator::GreaterThanOrEqual,
@@ -1227,7 +1350,7 @@ mod tests {
                 body: BlockBody::default(),
             },
         );
-        let rpc = SendRawTransactionValidityApiImpl::new(provider, test_transaction_sender());
+        let rpc = SendRawTransactionValidityApiImpl::new(provider, validity_pool());
         let (raw, mut options) = validity_request(Bytes::from_static(&[0x02]));
         options.validity = vec![ValidityPredicate::BlockNumber {
             op: base_execution_txpool::ValidityOperator::LessThanOrEqual,
@@ -1253,8 +1376,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_raw_transaction_validity_rejects_storage_value_outside_mask() {
-        let rpc =
-            SendRawTransactionValidityApiImpl::new(everest_provider(), test_transaction_sender());
+        let rpc = SendRawTransactionValidityApiImpl::new(everest_provider(), validity_pool());
         let (raw, mut options) = validity_request(Bytes::from_static(&[0x02]));
         options.validity = vec![ValidityPredicate::Storage {
             address: Address::repeat_byte(0xab),
@@ -1336,8 +1458,7 @@ mod tests {
     async fn send_raw_transaction_validity_rejects_expired_block_number_bound() {
         // The genesis block is the latest committed block, so the block being built is 1.
         // A predicate capping inclusion at block 0 can never be satisfied.
-        let rpc =
-            SendRawTransactionValidityApiImpl::new(everest_provider(), test_transaction_sender());
+        let rpc = SendRawTransactionValidityApiImpl::new(everest_provider(), validity_pool());
         let (raw, mut options) = validity_request(Bytes::from_static(&[0x02]));
         options.validity = vec![ValidityPredicate::BlockNumber {
             op: base_execution_txpool::ValidityOperator::LessThanOrEqual,
@@ -1365,7 +1486,7 @@ mod tests {
                 body: BlockBody::default(),
             },
         );
-        let rpc = SendRawTransactionValidityApiImpl::new(provider, test_transaction_sender());
+        let rpc = SendRawTransactionValidityApiImpl::new(provider, validity_pool());
         let (raw, mut options) = validity_request(Bytes::from_static(&[0x02]));
         options.validity = vec![ValidityPredicate::BlockNumber {
             op: base_execution_txpool::ValidityOperator::LessThan,
@@ -1629,5 +1750,179 @@ mod tests {
         // Second removal should return false
         let second = rpc.drop_transaction(hash).await.expect("should succeed");
         assert!(!second);
+    }
+
+    #[rstest::rstest]
+    #[case::priority_fee_too_low(
+        ValidityPoolFullReason::PriorityFeeTooLow { min_priority_fee_per_gas: 1_000_000_001 },
+        "txpool is full: minimum priority fee per gas to admit is 1000000001 wei",
+        json!({
+            "reason": "priority_fee_too_low",
+            "min_priority_fee_per_gas": "0x3b9aca01",
+        }),
+    )]
+    #[case::fee_cap_too_low(
+        ValidityPoolFullReason::FeeCapTooLow {
+            min_max_fee_per_gas: 2_501,
+            base_fee_per_gas: 1_500,
+            required_priority_fee_per_gas: 1_001,
+        },
+        "txpool is full: max fee per gas must be at least 2501 wei to pay 1001 wei priority fee at base fee 1500 wei",
+        json!({
+            "reason": "fee_cap_too_low",
+            "min_max_fee_per_gas": "0x9c5",
+            "base_fee_per_gas": "0x5dc",
+            "required_priority_fee_per_gas": "0x3e9",
+        }),
+    )]
+    #[case::sender_slot_limit_reached(
+        ValidityPoolFullReason::SenderSlotLimitReached {
+            sender: Address::repeat_byte(0x22),
+            max_account_slots: 16,
+        },
+        "txpool is full: sender 0x2222222222222222222222222222222222222222 reached the per-account slot limit of 16",
+        json!({
+            "reason": "sender_slot_limit_reached",
+            "max_account_slots": 16,
+        }),
+    )]
+    #[case::nonce_gap(
+        ValidityPoolFullReason::NonceGap { expected_nonce: 3, tx_nonce: 5 },
+        "txpool is full: transaction has a nonce gap (expected nonce 3, got 5)",
+        json!({
+            "reason": "nonce_gap",
+            "expected_nonce": "0x3",
+            "tx_nonce": "0x5",
+        }),
+    )]
+    #[case::ancestor_below_base_fee(
+        ValidityPoolFullReason::AncestorFeeCapBelowBaseFee {
+            ancestor_max_fee_per_gas: 900,
+            base_fee_per_gas: 1_000,
+        },
+        "txpool is full: earlier transaction in sender lane has max fee per gas (900 wei) below pending base fee (1000 wei)",
+        json!({
+            "reason": "ancestor_fee_cap_below_base_fee",
+            "ancestor_max_fee_per_gas": "0x384",
+            "base_fee_per_gas": "0x3e8",
+        }),
+    )]
+    #[case::ancestor_underpriced(
+        ValidityPoolFullReason::AncestorUnderpriced {
+            ancestor_priority_fee_per_gas: 500_000_000,
+            required_priority_fee_per_gas: 1_000_000_001,
+        },
+        "txpool is full: earlier transaction in sender lane caps effective priority fee at 500000000 wei (minimum to admit is 1000000001 wei)",
+        json!({
+            "reason": "ancestor_underpriced",
+            "ancestor_priority_fee_per_gas": "0x1dcd6500",
+            "required_priority_fee_per_gas": "0x3b9aca01",
+        }),
+    )]
+    #[case::insufficient_capacity(
+        ValidityPoolFullReason::InsufficientCapacity,
+        "txpool is full: transaction exceeds available evictable pool capacity",
+        json!({
+            "reason": "insufficient_capacity",
+        }),
+    )]
+    #[tokio::test]
+    async fn pool_full_rejection_formats_message_and_structured_data(
+        #[case] reason: ValidityPoolFullReason,
+        #[case] expected_message: &str,
+        #[case] expected_data: serde_json::Value,
+    ) {
+        let signer = PrivateKeySigner::random();
+        let (raw, options) = validity_request(signed_eip1559(&signer, 0, 1));
+        let mut pool = MockValidityTransactionPool::new();
+        pool.expect_add_validity_transaction().once().returning(move |_, tx| {
+            Err(ValidityAdmissionError::PoolFull { hash: *tx.hash(), reason })
+        });
+        let rpc = SendRawTransactionValidityApiImpl::new(everest_provider(), pool);
+
+        let error = rpc.send_raw_transaction_validity(raw, options).await.unwrap_err();
+        assert_eq!(error.code(), EthRpcErrorCode::TransactionRejected.code());
+        assert_eq!(error.code(), -32003);
+        assert!(error.message().starts_with("txpool is full"));
+        assert_eq!(error.message(), expected_message);
+        let raw_data = error.data().expect("structured -32003 data should be attached").get();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(raw_data).unwrap(), expected_data);
+        assert_eq!(
+            serde_json::from_str::<ValidityPoolFullData>(raw_data).unwrap(),
+            ValidityPoolFullData::from(reason)
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_preserves_sequencer_pool_full_error_and_data() {
+        let sequencer = MockServer::start();
+        let signer = PrivateKeySigner::random();
+        let (raw, options) = validity_request(signed_eip1559(&signer, 0, 1));
+        let expected_data = json!({
+            "reason": "priority_fee_too_low",
+            "min_priority_fee_per_gas": "0x3b9aca01",
+        });
+        let mock = sequencer.mock(|when, then| {
+            when.method(POST).path("/");
+            then.status(200).header("content-type", "application/json").json_body(json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "error": {
+                    "code": -32003,
+                    "message": "txpool is full: minimum priority fee per gas to admit is 1000000001 wei",
+                    "data": expected_data,
+                }
+            }));
+        });
+        let client = SequencerClient::new_http_with_headers(sequencer.base_url(), vec![]).unwrap();
+        let rpc = SendRawTransactionValidityApiImpl::new(pre_everest_provider(), validity_pool())
+            .with_sequencer_client(client);
+
+        let error = rpc.send_raw_transaction_validity(raw, options).await.unwrap_err();
+        assert_eq!(error.code(), -32003);
+        assert_eq!(
+            error.message(),
+            "txpool is full: minimum priority fee per gas to admit is 1000000001 wei"
+        );
+        let data: serde_json::Value =
+            serde_json::from_str(error.data().expect("proxied data").get()).unwrap();
+        assert_eq!(data, expected_data);
+        mock.assert();
+    }
+
+    #[tokio::test]
+    async fn rpc_module_wire_response_carries_structured_pool_full_error() {
+        let signer = PrivateKeySigner::random();
+        let (raw, options) = validity_request(signed_eip1559(&signer, 0, 1));
+        let mut pool = MockValidityTransactionPool::new();
+        pool.expect_add_validity_transaction().once().returning(|_, tx| {
+            Err(ValidityAdmissionError::PoolFull {
+                hash: *tx.hash(),
+                reason: ValidityPoolFullReason::PriorityFeeTooLow {
+                    min_priority_fee_per_gas: 1_000_000_001,
+                },
+            })
+        });
+        let module = SendRawTransactionValidityApiServer::into_rpc(
+            SendRawTransactionValidityApiImpl::new(everest_provider(), pool),
+        );
+        let request = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "base_sendRawTransactionValidity",
+            "params": [raw, options],
+        }))
+        .unwrap();
+        let (response, _) = module.raw_json_request(&request, 1).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_str(response.get()).unwrap();
+        assert_eq!(payload["jsonrpc"], "2.0");
+        assert_eq!(payload["id"], 1);
+        assert_eq!(payload["error"]["code"], -32003);
+        assert_eq!(
+            payload["error"]["message"],
+            "txpool is full: minimum priority fee per gas to admit is 1000000001 wei"
+        );
+        assert_eq!(payload["error"]["data"]["reason"], "priority_fee_too_low");
+        assert_eq!(payload["error"]["data"]["min_priority_fee_per_gas"], "0x3b9aca01");
     }
 }
