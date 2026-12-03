@@ -7,7 +7,7 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, TxHash};
-use base_mempool::{Config, Key, Wakeable};
+use base_mempool::{AuditError, Config, Key, Wakeable};
 use base_mempool_check::{Check, CheckConfig, Head, PooledTx, Submission};
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
@@ -264,6 +264,12 @@ impl Mempool {
     /// The head checks read at: the pool's head.
     pub fn head(&self) -> Head {
         *self.shared.head.lock()
+    }
+
+    /// Audits the pool and compares the read table with it, between two messages of the actor.
+    /// Walks the whole pool: for tests and diagnostics.
+    pub fn audit(&self) -> Result<(), AuditError> {
+        self.shared.mailbox.audit().unwrap_or_else(|| Err(AuditError("mempool stopped".into())))
     }
 
     /// Stops the actor and the workers; queued requests are answered as if busy.

@@ -11,7 +11,7 @@ use alloy_primitives::{
 use crate::{
     AccountIdx, AccountState, Alert, Arena, Budget, CondRef, Config, Effects, EntryId, Env, Facts,
     Fees, Key, LaneIdx, LaneKey, Newcomer, Order, Place, Predicate, Prices, Reads, Removal,
-    Removed, Slot, Standing, Status, Terms, Wait, Waits, Watches,
+    Removed, Slot, Standing, Status, Terms, Wait, Waits, Wakeable, Watches,
 };
 
 /// How a condition affects its transaction.
@@ -290,6 +290,16 @@ impl<T> Pool<T> {
     fn ranked(&self, id: EntryId) -> Ranked<'_, T> {
         let entry = &self.entries[id];
         Ranked { hash: entry.hash, tx: &entry.tx, standing: self.order.standing(&entry.place) }
+    }
+
+    /// The wake index, recomputed: one record per lane whose first Parked transaction waits
+    /// only on state. [`Effects::wake`] reports each change of it; this read audits a copy kept
+    /// from them.
+    pub fn wakeable(&self) -> impl Iterator<Item = Wakeable<T>> + '_ {
+        self.lanes
+            .iter()
+            .filter_map(|(_, lane)| lane.wakeable)
+            .map(|hash| Wakeable::new(&self.entries[self.by_hash[&hash]]))
     }
 
     /// Number of Ready transactions. Walks them all.
