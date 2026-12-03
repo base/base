@@ -45,8 +45,9 @@ once the head moves.
   returns a `BuildView`: the Ready transactions there, best first, with their standing. The
   block's environment is the builder's `BuildAttributes` (timestamp, per-transaction gas limit)
   over the parent's (number, base fee, rollup fee prices, rules). While the block executes, the
-  builder asks `Mempool::waiting_on(key)` for the Parked transactions a write to `key` can make
-  Ready; the actor keeps that index in the read table, from the pool's `Effects::wake`.
+  builder asks `Mempool::waiting_on(key, old, new)` for the Parked transactions whose condition
+  on `key` the write flips, at a cost that follows how many it returns; the actor keeps that
+  index in the read table, by threshold, from the pool's `Effects::wake`.
   `Mempool::report` parks a transaction as unexplained.
 - **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a
   table only the actor writes, from the pool's effects, before it answers an admission.

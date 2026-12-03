@@ -401,33 +401,41 @@ async fn a_report_parks_the_transaction_until_its_state_changes() {
     stop(mempool, threads);
 }
 
+/// A write to a key returns only the waiting transactions whose condition on it flips.
 #[tokio::test]
 async fn the_wake_index_lists_txs_waiting_on_state() {
     let chain = chain(BaseUpgrade::Jovian);
     let (mempool, threads) = start(&chain);
     let slot = StorageSlot { address: CONTRACT, slot: U256::from(7) };
-    let backrun = with_predicates(
-        transfer(&signer(0), 0, 2 * GWEI, GWEI),
-        vec![Predicate::Storage {
-            address: CONTRACT,
-            slot: slot.slot,
-            mask: U256::MAX,
-            op: Op::Eq,
-            value: U256::from(1),
-        }],
-    );
-    assert_eq!(submit_one(&mempool, &backrun).await, Verdict::Held);
+    let waits_for = |n: u64, value: u64| {
+        with_predicates(
+            transfer(&signer(n), 0, 2 * GWEI, GWEI),
+            vec![Predicate::Storage {
+                address: CONTRACT,
+                slot: slot.slot,
+                mask: U256::MAX,
+                op: Op::Eq,
+                value: U256::from(value),
+            }],
+        )
+    };
+    let (backrun, other) = (waits_for(0, 1), waits_for(1, 2));
+    assert_eq!(mempool.submit(vec![backrun.clone(), other.clone()]).await, vec![Verdict::Held; 2]);
     assert_eq!(status(&mempool, &backrun), Some(Status::Parked));
 
     let view = view(&mempool, &chain, chain.tip_hash());
     assert!(view.txs.is_empty());
-    let woken = mempool.waiting_on(Key::Storage(slot));
+    let key = Key::Storage(slot);
+    let woken = mempool.waiting_on(key, U256::ZERO, U256::from(1));
     assert_eq!(woken.len(), 1);
     assert_eq!(woken[0].tx.hash(), hash_of(&backrun));
     assert!(woken[0].standing(view.env.base_fee).ready);
     assert!(!woken[0].holds(|_| U256::ZERO));
     assert!(woken[0].holds(|_| U256::from(1)));
-    assert!(mempool.waiting_on(Key::Balance(CONTRACT)).is_empty());
+    let woken = mempool.waiting_on(key, U256::from(1), U256::from(2));
+    assert_eq!(woken.len(), 2, "one stops holding, the other starts");
+    assert!(mempool.waiting_on(key, U256::ZERO, U256::from(5)).is_empty());
+    assert!(mempool.waiting_on(Key::Balance(CONTRACT), U256::ZERO, U256::from(1)).is_empty());
 
     // A block that writes the slot makes it Ready: it leaves the index.
     let written = chain.child(chain.tip_hash(), Vec::new(), |state| {
@@ -435,7 +443,7 @@ async fn the_wake_index_lists_txs_waiting_on_state() {
     });
     advance(&mempool, &chain, written);
     assert_eq!(status(&mempool, &backrun), Some(Status::Ready));
-    assert!(mempool.waiting_on(Key::Storage(slot)).is_empty());
+    assert!(mempool.waiting_on(key, U256::from(1), U256::ZERO).is_empty());
     stop(mempool, threads);
 }
 
