@@ -6,7 +6,7 @@ use std::{
 };
 
 use alloy_primitives::{B256, TxHash};
-use base_mempool::{Admission, Checked};
+use base_mempool::{Admission, AuditError, Checked};
 use base_mempool_check::{CheckError, PooledTx};
 use parking_lot::{Condvar, Mutex};
 
@@ -57,6 +57,8 @@ pub enum Message {
     Rechecked(Vec<Rechecked>),
     /// Admit a batch.
     Admit(AdmitRequest),
+    /// Compare the read table with the pool, and audit the pool.
+    Audit(mpsc::SyncSender<Result<(), AuditError>>),
     /// Stop.
     Stop,
 }
@@ -69,11 +71,12 @@ pub struct Queues {
     reports: VecDeque<Report>,
     rechecked: VecDeque<Vec<Rechecked>>,
     admits: VecDeque<AdmitRequest>,
+    audits: VecDeque<mpsc::SyncSender<Result<(), AuditError>>>,
     stopping: bool,
 }
 
 impl Queues {
-    /// The highest-priority message: Stop, Build, Chain, Report, Rechecked, then Admit.
+    /// The highest-priority message: Stop, Build, Chain, Report, Rechecked, Admit, then Audit.
     ///
     /// Results of checks again that wait while a block lands are stale once the actor reads
     /// them, and it checks them again: one more round, short next to a block, since checking a
@@ -94,7 +97,10 @@ impl Queues {
         if let Some(rechecked) = self.rechecked.pop_front() {
             return Some(Message::Rechecked(rechecked));
         }
-        self.admits.pop_front().map(Message::Admit)
+        if let Some(admit) = self.admits.pop_front() {
+            return Some(Message::Admit(admit));
+        }
+        self.audits.pop_front().map(Message::Audit)
     }
 }
 
@@ -141,6 +147,13 @@ impl Mailbox {
         answer.recv().ok()
     }
 
+    /// Asks for an audit and waits for its result, or `None` if the actor stopped.
+    pub fn audit(&self) -> Option<Result<(), AuditError>> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        self.post(|queues| queues.audits.push_back(reply));
+        answer.recv().ok()
+    }
+
     /// Stops the actor. Requests already queued and later ones are dropped, which their
     /// senders see as a stopped actor.
     pub fn stop(&self) {
@@ -150,6 +163,7 @@ impl Mailbox {
         queues.reports.clear();
         queues.rechecked.clear();
         queues.admits.clear();
+        queues.audits.clear();
         self.wake.notify_all();
     }
 
@@ -182,7 +196,7 @@ mod tests {
     use crate::test_utils::MemoryChain;
 
     /// Builds go first, then a single coalesced chain wake-up, reports, results of checks
-    /// again, and admissions last, one batch per message; stopping overrides everything.
+    /// again, admissions one batch per message, and audits last; stopping overrides everything.
     #[test]
     fn messages_come_out_by_priority() {
         let chain =
@@ -195,6 +209,8 @@ mod tests {
         queues.admits.push_back(AdmitRequest { txs: Vec::new(), reply: admit_reply });
         queues.reports.push_back(Report { parent: B256::ZERO, tx: TxHash::ZERO });
         queues.rechecked.push_back(Vec::new());
+        let (audit_reply, _audit) = mpsc::sync_channel(1);
+        queues.audits.push_back(audit_reply);
         queues.chain = true;
         queues.chain = true;
         queues.builds.push_back(BuildRequest {
@@ -210,10 +226,11 @@ mod tests {
                 Message::Report(_) => "report",
                 Message::Rechecked(_) => "rechecked",
                 Message::Admit(_) => "admit",
+                Message::Audit(_) => "audit",
                 Message::Stop => "stop",
             })
             .collect();
-        assert_eq!(order, ["build", "chain", "report", "rechecked", "admit", "admit"]);
+        assert_eq!(order, ["build", "chain", "report", "rechecked", "admit", "admit", "audit"]);
 
         queues.chain = true;
         queues.stopping = true;

@@ -4,7 +4,7 @@ use std::{
     num::NonZeroUsize,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -64,6 +64,21 @@ fn advance(mempool: &Mempool, chain: &MemoryChain, hash: B256) {
     chain.set_tip(hash);
     mempool.chain_changed();
     wait_for("the pool to reach the tip", || mempool.head().id().hash == hash);
+}
+
+/// Adds empty blocks on the tip, one at a time, until `done`. A transaction whose state read
+/// failed is checked again once the head moves, and the failed result may reach the pool after
+/// the next block.
+fn advance_until(
+    mempool: &Mempool,
+    chain: &MemoryChain,
+    what: &str,
+    mut done: impl FnMut() -> bool,
+) {
+    wait_for(what, || {
+        advance(mempool, chain, chain.extend_empty(chain.tip_hash(), 1));
+        done()
+    });
 }
 
 fn status(mempool: &Mempool, submission: &Submission) -> Option<Status> {
@@ -546,7 +561,7 @@ async fn a_code_change_checks_the_transactions_of_the_account_again() {
 #[derive(Debug)]
 struct FailingChain {
     inner: Arc<MemoryChain>,
-    failing: std::sync::atomic::AtomicBool,
+    failing: AtomicBool,
     failures: AtomicUsize,
 }
 
@@ -568,17 +583,22 @@ impl ChainSource for FailingChain {
     }
 }
 
+fn failing() -> (Arc<FailingChain>, Mempool, Threads) {
+    let chain = Arc::new(FailingChain {
+        inner: chain(BaseUpgrade::Jovian),
+        failing: AtomicBool::new(false),
+        failures: AtomicUsize::new(0),
+    });
+    let (mempool, threads) = start_on(Arc::clone(&chain) as Arc<dyn ChainSource>, config());
+    (chain, mempool, threads)
+}
+
 /// A check again refused by the rules removes the transaction; one whose state read failed
 /// is kept and checked again once the head moves: a pooled transaction stays Parked, and one a
 /// reorg took out waits outside the pool.
 #[tokio::test]
 async fn a_failed_state_read_loses_no_transaction_checked_again() {
-    let chain = Arc::new(FailingChain {
-        inner: chain(BaseUpgrade::Jovian),
-        failing: std::sync::atomic::AtomicBool::new(false),
-        failures: AtomicUsize::new(0),
-    });
-    let (mempool, threads) = start_on(Arc::clone(&chain) as Arc<dyn ChainSource>, config());
+    let (chain, mempool, threads) = failing();
     let (alice, bob, carol) = (signer(0), signer(1), signer(2));
     let delegated = transfer(&alice, 0, 2 * GWEI, GWEI);
     let included = transfer(&bob, 0, 2 * GWEI, GWEI);
@@ -614,9 +634,7 @@ async fn a_failed_state_read_loses_no_transaction_checked_again() {
     assert_eq!(status(&mempool, &included), None);
 
     chain.failing.store(false, Ordering::Relaxed);
-    let next = chain.inner.extend_empty(other, 1);
-    advance(&mempool, &chain.inner, next);
-    wait_for("both transactions to be back", || {
+    advance_until(&mempool, &chain.inner, "both transactions to be back", || {
         status(&mempool, &delegated) == Some(Status::Ready)
             && status(&mempool, &included) == Some(Status::Ready)
     });
@@ -659,4 +677,170 @@ async fn a_panic_in_the_actor_stops_every_mempool_thread() {
     assert!(threads.join().is_err(), "the panic reaches the node");
     let verdict = submit_one(&mempool, &transfer(&signer(0), 0, 2 * GWEI, GWEI)).await;
     assert_eq!(verdict, Verdict::NotNow(Later::Busy));
+}
+
+/// The pool follows a walk of up to [`Actor::REORG_DEPTH`] blocks block by block, checking
+/// nothing again, and resyncs beyond it. State reads fail throughout, so a transaction the pool
+/// dropped stays out until they work again.
+#[tokio::test]
+async fn a_walk_of_the_reorg_depth_is_followed_and_one_more_block_resyncs() {
+    let (chain, mempool, threads) = failing();
+    let tx = transfer(&signer(0), 0, 2 * GWEI, GWEI);
+    mempool.submit(vec![tx.clone()]).await;
+    chain.failing.store(true, Ordering::Relaxed);
+
+    let followed = chain.inner.extend_empty(chain.inner.tip_hash(), Actor::REORG_DEPTH);
+    advance(&mempool, &chain.inner, followed);
+    assert_eq!(status(&mempool, &tx), Some(Status::Ready));
+    assert_eq!(chain.failures.load(Ordering::Relaxed), 0, "nothing was checked again");
+
+    let resynced = chain.inner.extend_empty(followed, Actor::REORG_DEPTH + 1);
+    advance(&mempool, &chain.inner, resynced);
+    wait_for("the failed read", || chain.failures.load(Ordering::Relaxed) >= 1);
+    assert_eq!(status(&mempool, &tx), None, "the resync dropped it");
+
+    chain.failing.store(false, Ordering::Relaxed);
+    advance_until(&mempool, &chain.inner, "the transaction to be back", || {
+        status(&mempool, &tx) == Some(Status::Ready)
+    });
+    stop(mempool, threads);
+}
+
+/// A reorg forking at the oldest block the pool keeps rewinds every later block instead of
+/// resyncing: an untouched transaction never leaves, though state reads fail.
+#[tokio::test]
+async fn a_reorg_forking_at_the_oldest_kept_block_rewinds() {
+    let (chain, mempool, threads) = failing();
+    let (alice, bob) = (signer(0), signer(1));
+    let kept = transfer(&alice, 0, 2 * GWEI, GWEI);
+    let included = transfer(&bob, 0, 2 * GWEI, GWEI);
+    mempool.submit(vec![kept.clone(), included.clone()]).await;
+    let genesis = chain.inner.tip_hash();
+
+    let first = chain.inner.child(genesis, vec![hash_of(&included)], spend(&bob, 1));
+    let newest = chain.inner.extend_empty(first, Actor::REORG_DEPTH - 1);
+    advance(&mempool, &chain.inner, newest);
+    assert_eq!(status(&mempool, &included), None);
+
+    chain.failing.store(true, Ordering::Relaxed);
+    let other = chain.inner.extend_empty(genesis, 1);
+    advance(&mempool, &chain.inner, other);
+    wait_for("the failed read", || chain.failures.load(Ordering::Relaxed) >= 1);
+    assert_eq!(status(&mempool, &kept), Some(Status::Ready), "no resync");
+    assert_eq!(status(&mempool, &included), None);
+
+    chain.failing.store(false, Ordering::Relaxed);
+    advance_until(&mempool, &chain.inner, "the included transaction to be back", || {
+        status(&mempool, &included) == Some(Status::Ready)
+    });
+    stop(mempool, threads);
+}
+
+/// Reorgs of every shape bring back what the abandoned blocks included: to a sibling at the
+/// same height, back and forth between two branches, and back to a block the pool applied.
+#[tokio::test]
+async fn reorgs_of_every_shape_bring_back_what_abandoned_blocks_included() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let alice = signer(0);
+    let tx = transfer(&alice, 0, 2 * GWEI, GWEI);
+    mempool.submit(vec![tx.clone()]).await;
+    let genesis = chain.tip_hash();
+    let including = chain.child(genesis, vec![hash_of(&tx)], spend(&alice, 1));
+    let sibling = chain.child(genesis, Vec::new(), |_| {});
+    let back = || {
+        wait_for("the transaction to come back", || status(&mempool, &tx) == Some(Status::Ready));
+    };
+
+    for _ in 0..2 {
+        advance(&mempool, &chain, including);
+        assert_eq!(status(&mempool, &tx), None);
+        advance(&mempool, &chain, sibling);
+        back();
+    }
+
+    let newer = chain.child(sibling, vec![hash_of(&tx)], spend(&alice, 1));
+    advance(&mempool, &chain, newer);
+    assert_eq!(status(&mempool, &tx), None);
+    advance(&mempool, &chain, sibling);
+    back();
+    stop(mempool, threads);
+}
+
+/// Submissions race new blocks, reorgs, resyncs and builds; the read table matches the pool,
+/// and the pool passes its audit, after every chain move. The chain keeps moving for `MOVES`
+/// blocks once every submission is answered. Half the senders open their lane with a
+/// transaction waiting on a storage slot that blocks write, so the wake index changes all
+/// along.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_read_table_matches_the_pool_under_racing_inputs() {
+    const SENDERS: u64 = 64;
+    const NONCES: u64 = 4;
+    const MOVES: u64 = 30;
+    let chain = Arc::new(MemoryChain::new(funded(SENDERS), BaseUpgrade::Jovian, &[]));
+    let (mempool, threads) = start(&chain);
+    let submitters: Vec<_> = (0..NONCES)
+        .map(|nonce| {
+            let mempool = mempool.clone();
+            tokio::spawn(async move {
+                for part in 0..SENDERS / 16 {
+                    let txs = (part * 16..(part + 1) * 16)
+                        .map(|n| {
+                            let tx = transfer(&signer(n), nonce, 2 * GWEI, GWEI);
+                            if nonce > 0 || n < SENDERS / 2 {
+                                return tx;
+                            }
+                            let waits = Predicate::Storage {
+                                address: CONTRACT,
+                                slot: U256::from(n % 8),
+                                mask: U256::MAX,
+                                op: Op::Eq,
+                                value: U256::from(1),
+                            };
+                            with_predicates(tx, vec![waits])
+                        })
+                        .collect();
+                    mempool.submit(txs).await;
+                }
+            })
+        })
+        .collect();
+    let submitted = Arc::new(AtomicBool::new(false));
+    let mover = {
+        let (chain, mempool, submitted) =
+            (Arc::clone(&chain), mempool.clone(), Arc::clone(&submitted));
+        std::thread::spawn(move || {
+            let (mut step, mut left) = (0, MOVES);
+            while left > 0 {
+                let tip = chain.tip_hash();
+                let spender = signer(step % SENDERS).address();
+                let edit = move |state: &mut MemoryState| {
+                    state.set_nonce(spender, 1);
+                    state.set_storage(CONTRACT, U256::from(step % 8), U256::from(step % 3));
+                };
+                let next = match step % 10 {
+                    9 => chain.extend_empty(tip, Actor::REORG_DEPTH + 1),
+                    3 | 6 => {
+                        let parent = chain.block(tip).expect("the tip is held").block().parent;
+                        chain.child(parent, Vec::new(), edit)
+                    }
+                    _ => chain.child(tip, Vec::new(), edit),
+                };
+                advance(&mempool, &chain, next);
+                mempool.audit().expect("the table matches the pool");
+                mempool.build(next, chain.attributes_after(next)).expect("the mempool runs");
+                step += 1;
+                if submitted.load(Ordering::Relaxed) {
+                    left -= 1;
+                }
+            }
+        })
+    };
+    for submitter in submitters {
+        submitter.await.expect("the submitter finishes");
+    }
+    submitted.store(true, Ordering::Relaxed);
+    mover.join().expect("the mover finishes");
+    wait_for("the checks of the last resync", || !mempool.is_empty());
+    stop(mempool, threads);
 }

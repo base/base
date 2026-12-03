@@ -1,14 +1,21 @@
-//! Admission throughput through the check workers and the actor, and build latency on a full
-//! pool, with and without a full validity budget of transactions waiting on state.
+//! Admission throughput through the check workers and the actor, build latency on a full pool,
+//! with and without a full validity budget of transactions waiting on state, and the time a
+//! round of checks again takes on a large pool.
 
-use std::{hint::black_box, num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    hint::black_box,
+    num::NonZeroUsize,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, TxHash, U256};
 use base_common_genesis::BaseUpgrade;
-use base_mempool::{Key, Op, StorageSlot};
+use base_mempool::{Key, Op, Status, StorageSlot};
 use base_mempool_actor::{
     ChainSource, Mempool, MempoolConfig, Threads, Verdict,
-    test_utils::{CHAIN_ID, GWEI, MemoryChain, signer, transfer, with_predicates},
+    test_utils::{CHAIN_ID, GWEI, MemoryChain, hash_of, signer, transfer, with_predicates},
 };
 use base_mempool_check::{Predicate, Submission, test_utils::MemoryState};
 use criterion::{
@@ -23,6 +30,8 @@ const NONCES: u64 = 4;
 /// validity budget.
 const WAITING: [u64; 2] = [0, 40_000];
 const WORKERS: usize = 8;
+/// Senders in the recheck bench: `NONCES` transactions each, 100k in all.
+const RECHECKED_SENDERS: u64 = 25_000;
 const CONTRACT: Address = Address::repeat_byte(0xc0);
 
 fn genesis() -> MemoryState {
@@ -33,9 +42,9 @@ fn genesis() -> MemoryState {
     state
 }
 
-/// Ready transfers: `NONCES` per sender, fees varying by sender.
-fn transfers() -> Vec<Submission> {
-    (0..SENDERS)
+/// Ready transfers from `senders` senders: `NONCES` each, fees varying by sender.
+fn transfers(senders: u64) -> Vec<Submission> {
+    (0..senders)
         .flat_map(|n| {
             let signer = signer(n);
             let tip = GWEI + u128::from(n % 97) * GWEI / 100;
@@ -90,7 +99,7 @@ async fn submit_all(mempool: &Mempool, txs: &[Submission]) -> usize {
 fn bench_admit(c: &mut Criterion) {
     let runtime = Runtime::new().unwrap();
     let chain = Arc::new(MemoryChain::new(genesis(), BaseUpgrade::Jovian, &[]));
-    let recovered = transfers();
+    let recovered = transfers(SENDERS);
     let forwarded: Vec<Submission> = recovered
         .iter()
         .enumerate()
@@ -127,7 +136,7 @@ fn bench_build(c: &mut Criterion) {
         let chain = Arc::new(MemoryChain::new(genesis(), BaseUpgrade::Jovian, &[]));
         let (mempool, threads) = start(&chain);
         let held = runtime.block_on(async {
-            submit_all(&mempool, &transfers()).await
+            submit_all(&mempool, &transfers(SENDERS)).await
                 + submit_all(&mempool, &waiting(waiting_txs)).await
         });
         assert_eq!(held, (SENDERS * NONCES + waiting_txs) as usize);
@@ -178,5 +187,64 @@ fn build_group(
     });
 }
 
-criterion_group!(benches, bench_admit, bench_build);
+/// A round of checks again on a pool of 100k Ready transactions: from the block that starts it
+/// until every transaction is Ready again. A rules change keeps each one pooled and Parked
+/// meanwhile; a resync drops them all and each comes back as a new arrival.
+fn bench_recheck(c: &mut Criterion) {
+    let runtime = Runtime::new().unwrap();
+    // Every block switches the rules, so each new head checks every transaction again.
+    let forks: Vec<(u64, BaseUpgrade)> = (2..10_000)
+        .map(|number| {
+            (number, if number % 2 == 0 { BaseUpgrade::Azul } else { BaseUpgrade::Jovian })
+        })
+        .collect();
+    let chain = Arc::new(MemoryChain::new(genesis(), BaseUpgrade::Jovian, &forks));
+    let (mempool, threads) = start(&chain);
+    let txs = transfers(RECHECKED_SENDERS);
+    assert_eq!(runtime.block_on(submit_all(&mempool, &txs)), txs.len());
+    let hashes: Vec<TxHash> = txs.iter().map(hash_of).collect();
+
+    let mut group = c.benchmark_group("recheck");
+    group.sample_size(10);
+    group.bench_function(format!("rules_change/{}", txs.len()), |b| {
+        b.iter_custom(|iters| {
+            (0..iters)
+                .map(|_| round(&mempool, &chain, &hashes, chain.extend_empty(chain.tip_hash(), 1)))
+                .sum()
+        });
+    });
+    group.bench_function(format!("resync/{}", txs.len()), |b| {
+        b.iter_custom(|iters| {
+            (0..iters)
+                .map(|_| {
+                    // The node dropped the block in between: the walk is lost.
+                    let gap = chain.extend_empty(chain.tip_hash(), 1);
+                    chain.forget(gap);
+                    round(&mempool, &chain, &hashes, chain.extend_empty(gap, 1))
+                })
+                .sum()
+        });
+    });
+    group.finish();
+    mempool.stop();
+    threads.join().unwrap();
+}
+
+/// Makes `next` the tip and times until the pool is there and every one of `hashes` is Ready.
+fn round(mempool: &Mempool, chain: &MemoryChain, hashes: &[TxHash], next: B256) -> Duration {
+    let start = Instant::now();
+    chain.set_tip(next);
+    mempool.chain_changed();
+    while mempool.head().id().hash != next {
+        thread::sleep(Duration::from_micros(50));
+    }
+    for hash in hashes {
+        while mempool.get(hash).map(|record| record.status) != Some(Status::Ready) {
+            thread::sleep(Duration::from_micros(50));
+        }
+    }
+    start.elapsed()
+}
+
+criterion_group!(benches, bench_admit, bench_build, bench_recheck);
 criterion_main!(benches);

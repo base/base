@@ -3,7 +3,7 @@
 use std::{collections::VecDeque, slice, sync::Arc};
 
 use alloy_primitives::B256;
-use base_mempool::{Admission, Alert, Config, Effects, Env, Pool, Removal};
+use base_mempool::{Admission, Alert, AuditError, Config, Effects, Env, Pool, Removal};
 use base_mempool_check::{CheckError, PooledTx};
 use tracing::{error, info, warn};
 
@@ -82,6 +82,9 @@ impl Actor {
                 Message::Report(report) => self.report(report),
                 Message::Rechecked(results) => self.rechecked(results),
                 Message::Admit(request) => self.admit(request),
+                Message::Audit(reply) => {
+                    let _ = reply.send(self.audit());
+                }
                 Message::Stop => return,
             }
             self.flush_rechecks();
@@ -183,6 +186,12 @@ impl Actor {
         for fx in fxs {
             self.react(fx);
         }
+    }
+
+    /// Audits the pool, then compares the read table with it. Both hold after every message.
+    fn audit(&self) -> Result<(), AuditError> {
+        self.pool.audit()?;
+        self.shared.table.audit(&self.pool)
     }
 
     /// Moves the pool to `target`: walks parent links back to a block it applied, rewinds the

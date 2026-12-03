@@ -6,7 +6,7 @@ use alloy_primitives::{
     Address, TxHash,
     map::{HashMap, HashSet},
 };
-use base_mempool::{Effects, Key, Status, Wakeable};
+use base_mempool::{AuditError, Effects, Key, Pool, Status, Wakeable};
 use base_mempool_check::PooledTx;
 use parking_lot::RwLock;
 
@@ -140,5 +140,49 @@ impl ReadTable {
                 records.set_wake(*hash, record.as_ref());
             }
         }
+    }
+
+    /// Compares the table with the pool it records: the same transactions with the same
+    /// statuses, and the same wake index, each record listed under every key it reads.
+    pub fn audit(&self, pool: &Pool<PooledTx>) -> Result<(), AuditError> {
+        let records = self.records.read();
+        let fail = |what: String| Err(AuditError(what));
+        if records.by_hash.len() != pool.len() {
+            return fail(format!("table holds {}, pool {}", records.by_hash.len(), pool.len()));
+        }
+        for (hash, record) in &records.by_hash {
+            let status = pool.get(hash).map(|info| info.status);
+            if status != Some(record.status) {
+                return fail(format!("{hash}: table {:?}, pool {status:?}", record.status));
+            }
+        }
+        let mut wakeable = 0;
+        for expected in pool.wakeable() {
+            wakeable += 1;
+            let Some(record) = records.wake.get(&expected.hash) else {
+                return fail(format!("{}: no wake record", expected.hash));
+            };
+            if (record.terms, record.nonce, &record.preds)
+                != (expected.terms, expected.nonce, &expected.preds)
+            {
+                return fail(format!("{}: stale wake record", expected.hash));
+            }
+        }
+        if records.wake.len() != wakeable {
+            return fail(format!("{} wake records, pool {wakeable}", records.wake.len()));
+        }
+        let mut listed = 0;
+        for (hash, record) in &records.wake {
+            let keys: HashSet<Key> = record.preds.iter().map(|pred| pred.key).collect();
+            if !keys.iter().all(|key| records.by_key.get(key).is_some_and(|set| set.contains(hash)))
+            {
+                return fail(format!("{hash}: missing from the keys it reads"));
+            }
+            listed += keys.len();
+        }
+        if records.by_key.values().map(HashSet::len).sum::<usize>() != listed {
+            return fail("a key lists a transaction that does not read it".into());
+        }
+        Ok(())
     }
 }
