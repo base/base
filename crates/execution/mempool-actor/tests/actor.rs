@@ -384,6 +384,38 @@ async fn a_build_pulls_its_parent_and_lists_ready_txs_best_first() {
     stop(mempool, threads);
 }
 
+/// A Ready validity transaction carries its conditions on state to the build, which checks them
+/// against the block's own writes; a plain transfer carries none.
+#[tokio::test]
+async fn a_candidate_carries_its_conditions_on_state() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let slot = StorageSlot { address: CONTRACT, slot: U256::from(3) };
+    let guarded = with_predicates(
+        transfer(&signer(0), 0, 2 * GWEI, 2 * GWEI),
+        vec![Predicate::Storage {
+            address: CONTRACT,
+            slot: slot.slot,
+            mask: U256::MAX,
+            op: Op::Eq,
+            value: U256::ZERO,
+        }],
+    );
+    let plain = transfer(&signer(1), 0, 2 * GWEI, GWEI);
+    assert_eq!(mempool.submit(vec![guarded.clone(), plain]).await, vec![Verdict::Held; 2]);
+
+    let view = view(&mempool, &chain, chain.tip_hash());
+    assert_eq!(view.txs.len(), 2);
+    let preds = &view.txs[0].preds;
+    assert_eq!(view.txs[0].tx.hash(), hash_of(&guarded));
+    assert_eq!(preds.len(), 1);
+    assert_eq!(preds[0].key, Key::Storage(slot));
+    assert!(preds[0].holds(U256::ZERO));
+    assert!(!preds[0].holds(U256::from(1)));
+    assert!(view.txs[1].preds.is_empty());
+    stop(mempool, threads);
+}
+
 /// reth can start a build on a canonical ancestor it no longer holds in memory: that build gets
 /// no pool transactions, the pool stays at its head, and the next build there works.
 #[tokio::test]

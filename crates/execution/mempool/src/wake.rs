@@ -32,12 +32,7 @@ impl<T> Wakeable<T> {
             tx: Arc::clone(&entry.tx),
             terms: entry.terms,
             nonce: entry.nonce,
-            preds: entry
-                .conds
-                .iter()
-                .filter(|live| live.on_state())
-                .map(|live| live.pred)
-                .collect(),
+            preds: entry.state_preds(),
         }
     }
 

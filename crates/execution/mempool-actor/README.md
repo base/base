@@ -43,9 +43,10 @@ the change that replaced it.
   pool has left is checked again at once, whatever its results: a refusal counts only at the
   pool's head. Builds meanwhile read the pool as it is, at their parent.
 - **Build.** `Mempool::build(parent, attributes)` blocks until the pool is at `parent`, then
-  returns a `BuildView`: the Ready transactions there, best first, with their standing. The
-  block's environment is the builder's `BuildAttributes` (timestamp, per-transaction gas limit)
-  over the parent's (number, base fee, rollup fee prices, rules). While the block executes, the
+  returns a `BuildView`: the Ready transactions there, best first, with their standing and
+  their conditions on state, which a write earlier in the block can falsify. The block's
+  environment is the builder's `BuildAttributes` (timestamp, per-transaction gas limit) over
+  the parent's (number, base fee, rollup fee prices, rules). While the block executes, the
   builder asks `Mempool::waiting_on(key, old, new)` for the Parked transactions whose condition
   on `key` the write flips, at a cost that follows how many it returns; the actor keeps that
   index in the read table, by threshold, from the pool's `Effects::wake`.
@@ -75,5 +76,6 @@ pool after every chain move.
 
 `cargo bench -p base-mempool-actor --features test-utils` measures admission throughput through
 the workers and the actor, the latency of a build on a full pool with and without 40k
-transactions waiting on state, and a round of checks again on 100k transactions after a rules
-change or a resync.
+transactions waiting on state, the latency of a build that first applies a full block (the
+sequencer's usual case, since a build outranks the chain notification), and a round of checks
+again on 100k transactions after a rules change or a resync.

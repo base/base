@@ -1,7 +1,7 @@
 //! Admission throughput through the check workers and the actor, build latency and wake lookups
 //! on a full pool, with and without a full validity budget of transactions waiting on state
-//! (each on its own storage slot, or all on one), and the time a round of checks again takes on
-//! a large pool.
+//! (each on its own storage slot, or all on one), the latency of a build that first applies a
+//! full block, and the time a round of checks again takes on a large pool.
 
 use std::{
     hint::black_box,
@@ -31,6 +31,9 @@ const NONCES: u64 = 4;
 /// storage slot; 40k fills the default validity budget.
 const WAITING: [(u64, bool); 3] = [(0, false), (40_000, false), (40_000, true)];
 const WORKERS: usize = 8;
+/// Accounts and storage slots a full block changes in the apply bench: about what 1,000
+/// transactions write.
+const BLOCK_CHANGES: u64 = 1_000;
 /// Senders in the recheck bench: `NONCES` transactions each, 100k in all.
 const RECHECKED_SENDERS: u64 = 25_000;
 const CONTRACT: Address = Address::repeat_byte(0xc0);
@@ -195,6 +198,57 @@ fn build_group(
     });
 }
 
+/// The latency of a build as the sequencer sees it: the parent is a new full block the pool has
+/// not applied yet, since a build outranks the chain notification. The build applies it inline,
+/// sets the block's environment, and lists the 8k Ready transactions. The block changes the
+/// balance of `BLOCK_CHANGES` pool senders, so their funding is walked again, and as many storage
+/// slots; it consumes no nonce, so the pool keeps its size.
+fn bench_apply_and_build(c: &mut Criterion) {
+    let runtime = Runtime::new().unwrap();
+    let mut state = MemoryState::default();
+    for n in 0..SENDERS {
+        state.fund(signer(n).address(), U256::from(10u128.pow(24)));
+    }
+    // Every block keeps a copy of the state, so this chain funds the pool's senders only.
+    let chain = Arc::new(MemoryChain::new(state, BaseUpgrade::Jovian, &[]));
+    let (mempool, threads) = start(&chain);
+    let held = runtime.block_on(submit_all(&mempool, &transfers(SENDERS)));
+    assert_eq!(held, (SENDERS * NONCES) as usize);
+    let changed: Vec<Address> = (0..BLOCK_CHANGES).map(|n| signer(n).address()).collect();
+    let mut round = 0u64;
+    let mut next_block = || {
+        round += 1;
+        chain.child(chain.tip_hash(), Vec::new(), |state| {
+            for (n, address) in changed.iter().enumerate() {
+                state.accounts.get_mut(address).unwrap().balance -= U256::from(1);
+                state.set_storage(CONTRACT, U256::from(n), U256::from(round));
+            }
+        })
+    };
+
+    let mut group = c.benchmark_group("build");
+    group.sample_size(10).warm_up_time(Duration::from_millis(500));
+    group.measurement_time(Duration::from_secs(2));
+    group.bench_function(format!("apply_block/{BLOCK_CHANGES}_accounts"), |b| {
+        b.iter_custom(|iters| {
+            let mut total = Duration::ZERO;
+            for _ in 0..iters {
+                let parent = next_block();
+                let attributes = chain.attributes_after(parent);
+                let start = Instant::now();
+                let view = mempool.build(parent, attributes).expect("the mempool runs");
+                total += start.elapsed();
+                assert_eq!(view.txs.len(), (SENDERS * NONCES) as usize);
+                chain.set_tip(parent);
+            }
+            total
+        });
+    });
+    group.finish();
+    mempool.stop();
+    threads.join().unwrap();
+}
+
 /// A round of checks again on a pool of 100k Ready transactions: from the block that starts it
 /// until every transaction is Ready again. A rules change keeps each one pooled and Parked
 /// meanwhile; a resync drops them all and each comes back as a new arrival.
@@ -254,5 +308,5 @@ fn round(mempool: &Mempool, chain: &MemoryChain, hashes: &[TxHash], next: B256) 
     start.elapsed()
 }
 
-criterion_group!(benches, bench_admit, bench_build, bench_recheck);
+criterion_group!(benches, bench_admit, bench_build, bench_apply_and_build, bench_recheck);
 criterion_main!(benches);
