@@ -123,7 +123,7 @@ impl<T> Pool<T> {
                 if position > 0 {
                     ensure!(self.entries[lane.txs[position - 1]].nonce < entry.nonce, "lane order");
                 }
-                let own = Terms::own(&entry.fees, entry.seq);
+                let own = Terms::own(&entry.fees, entry.identity.seq);
                 let terms = prefix.map_or(own, |prefix| prefix.then(own));
                 ensure!(entry.terms == terms, "terms of {id:?}");
                 prefix = Some(terms);

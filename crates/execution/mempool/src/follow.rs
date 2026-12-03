@@ -257,13 +257,13 @@ impl<T> Pool<T> {
             }
             // One flip per key change, however many of its conditions on the key flipped.
             if run.iter().any(|cond| entry.conds[cond.index as usize].kind == CondKind::User) {
-                entry.flips = entry.flips.saturating_add(1);
+                entry.identity.flips = entry.identity.flips.saturating_add(1);
             }
             let expired =
                 entry.conds.iter().any(|live| live.pred.key == key && live.pred.expired(value));
             if expired {
                 doomed.push((id, Removal::Expired));
-            } else if entry.flips >= max_flips {
+            } else if entry.identity.flips >= max_flips {
                 doomed.push((id, Removal::Flapping));
             }
             let lane = entry.lane;

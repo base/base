@@ -10,8 +10,8 @@ use alloy_primitives::{
 
 use crate::{
     AccountIdx, AccountState, Alert, Arena, Budget, CondRef, Config, Effects, EntryId, Env, Facts,
-    Fees, Key, LaneIdx, LaneKey, Newcomer, Order, Place, Predicate, Prices, Reads, Removal,
-    Removed, Slot, Standing, Status, Terms, Wait, Waits, Wakeable, Watches,
+    Fees, Identity, Key, LaneIdx, LaneKey, Newcomer, Order, Place, Predicate, Prices, Reads,
+    Removal, Removed, Slot, Standing, Status, Terms, Wait, Waits, Wakeable, Watches,
 };
 
 /// How a condition affects its transaction.
@@ -78,7 +78,7 @@ pub struct Entry<T> {
     pub(crate) fees: Fees,
     pub(crate) lane: LaneIdx,
     pub(crate) nonce: u64,
-    pub(crate) seq: u64,
+    pub(crate) identity: Identity,
     pub(crate) charges: Vec<LiveCharge>,
     pub(crate) conds: Vec<LiveCond>,
     pub(crate) below_base_fee: bool,
@@ -89,9 +89,6 @@ pub struct Entry<T> {
     pub(crate) unexplained: bool,
     /// Whether it waits for a check again ([`Wait::Recheck`]).
     pub(crate) recheck: bool,
-    pub(crate) flips: u16,
-    /// End of its lifetime, for a validity transaction; a replacement inherits it.
-    pub(crate) lifetime_ms: Option<u64>,
     pub(crate) terms: Terms,
     /// Where it is filed, which holds its status. A new entry is filed Parked until settled.
     pub(crate) place: Place,
@@ -355,7 +352,7 @@ impl<T> Pool<T> {
     /// Adds a transaction the admission accepted, filed Parked. Statuses are derived by
     /// [`Self::settle`].
     pub(crate) fn link(&mut self, tx: Arc<T>, facts: Facts, reads: &Reads, newcomer: Newcomer) {
-        let seq = newcomer.seq;
+        let seq = newcomer.identity.seq;
         // The next arrival comes after every pooled one, including one checked again.
         self.next_seq = self.next_seq.max(seq + 1);
         let lane_key = facts.lane_key();
@@ -421,7 +418,7 @@ impl<T> Pool<T> {
             fees,
             lane,
             nonce,
-            seq,
+            identity: newcomer.identity,
             charges,
             conds: newcomer.conds,
             below_base_fee: newcomer.below_base_fee,
@@ -429,8 +426,6 @@ impl<T> Pool<T> {
             short: 0,
             unexplained: false,
             recheck: false,
-            flips: newcomer.flips,
-            lifetime_ms: newcomer.lifetime_ms,
             terms,
             place: order.place(budget, Status::Parked, terms, nonce, id),
         });
