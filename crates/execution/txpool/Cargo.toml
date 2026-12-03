@@ -41,6 +41,11 @@ base-common-precompiles.workspace = true
 base-execution-base-tx.workspace = true
 base-common-consensus = { workspace = true, features = ["reth"] }
 
+# mempool
+base-mempool.workspace = true
+base-mempool-check.workspace = true
+base-mempool-actor.workspace = true
+
 # metrics
 base-metrics.workspace = true
 metrics = { workspace = true, optional = true }

@@ -1,11 +1,13 @@
+use core::{fmt::Display, slice};
 use std::{
     marker::PhantomData,
     sync::{Arc, LazyLock},
     time::Instant,
 };
 
-use alloy_primitives::TxHash;
+use alloy_primitives::{Signature, TxHash, keccak256};
 use base_bundles::MeterBundleResponse;
+use base_mempool_actor::{Mempool, MempoolMode, Verdict};
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
 };
@@ -23,7 +25,7 @@ use tracing::debug;
 
 use super::metrics::Metrics as BuilderApiMetrics;
 use crate::{
-    BasePooledTransaction, NoExtensions, PoolRejectionLabel, ValidatedTransaction,
+    BasePooledTransaction, NoExtensions, PoolRejectionLabel, ShadowBatch, ValidatedTransaction,
     ValidatedTransactionExtensions, ValiditySignatureMetrics, ValiditySignatureMode,
 };
 
@@ -81,6 +83,10 @@ pub trait BuilderApi<E> {
 /// This handler decodes incoming pre-validated transactions and inserts them
 /// directly into the pool without re-validating signatures, since the sender
 /// addresses are trusted from the forwarding mempool node.
+///
+/// With the new mempool in [`MempoolMode::Shadow`], the pool still answers and the mempool gets
+/// every transaction too, on a task of its own, to compare the answers. In [`MempoolMode::On`]
+/// the mempool answers instead of the pool.
 #[derive(Debug)]
 pub struct BuilderApiImpl<P, E = NoExtensions> {
     pool: P,
@@ -88,6 +94,7 @@ pub struct BuilderApiImpl<P, E = NoExtensions> {
     max_extension_items: usize,
     validity_signature_mode: ValiditySignatureMode,
     metering_cache: Option<Arc<dyn InsertMetering>>,
+    mempool: MempoolMode,
     _extensions: PhantomData<E>,
 }
 
@@ -106,6 +113,7 @@ impl<P> BuilderApiImpl<P, NoExtensions> {
             max_extension_items: 0,
             validity_signature_mode: ValiditySignatureMode::Off,
             metering_cache: None,
+            mempool: MempoolMode::Off,
             _extensions: PhantomData,
         }
     }
@@ -128,6 +136,7 @@ impl<P, E> BuilderApiImpl<P, E> {
             max_extension_items,
             validity_signature_mode: ValiditySignatureMode::Off,
             metering_cache: None,
+            mempool: MempoolMode::Off,
             _extensions: PhantomData,
         }
     }
@@ -145,6 +154,13 @@ impl<P, E> BuilderApiImpl<P, E> {
         self.metering_cache = Some(cache);
         self
     }
+
+    /// Sets how the new mempool takes part in inserts (default: off).
+    #[must_use]
+    pub fn with_mempool(mut self, mempool: MempoolMode) -> Self {
+        self.mempool = mempool;
+        self
+    }
 }
 
 #[async_trait::async_trait]
@@ -155,6 +171,46 @@ where
 {
     async fn insert_validated_transaction(&self, tx: ValidatedTransaction<E>) -> RpcResult<()> {
         debug!(sender = %tx.sender, "rpc::insert_validated_transaction");
+        let shadow = match &self.mempool {
+            MempoolMode::Off => None,
+            MempoolMode::Shadow(mempool) => Some(ShadowBatch::new(mempool, slice::from_ref(&tx))),
+            MempoolMode::On(mempool) => {
+                return self.submit(mempool, vec![tx]).await.pop().flatten().map_or(Ok(()), Err);
+            }
+        };
+        let result = self.insert_one(tx).await;
+        if let Some(shadow) = shadow {
+            shadow.compare(vec![result.clone().err()]);
+        }
+        result
+    }
+
+    async fn insert_validated_transactions(
+        &self,
+        txs: Vec<ValidatedTransaction<E>>,
+    ) -> RpcResult<Vec<Option<ErrorObjectOwned>>> {
+        debug!(txs = txs.len(), "rpc::insert_validated_transactions");
+        Self::check_batch_size(txs.len())?;
+        let shadow = match &self.mempool {
+            MempoolMode::Off => None,
+            MempoolMode::Shadow(mempool) => Some(ShadowBatch::new(mempool, &txs)),
+            MempoolMode::On(mempool) => return Ok(self.submit(mempool, txs).await),
+        };
+        let results = self.insert_many(txs).await;
+        if let Some(shadow) = shadow {
+            shadow.compare(results.clone());
+        }
+        Ok(results)
+    }
+}
+
+impl<P, E> BuilderApiImpl<P, E>
+where
+    P: TransactionPool<Transaction = BasePooledTransaction> + Send + Sync + 'static,
+    E: ValidatedTransactionExtensions<BasePooledTransaction>,
+{
+    /// Inserts one transaction into the pool.
+    async fn insert_one(&self, tx: ValidatedTransaction<E>) -> RpcResult<()> {
         let (origin, pool_tx, metering) = self.prepare_insert(tx)?;
         let (tx_hash, encoded_len) = (*pool_tx.hash(), pool_tx.encoded_length());
         if let Some(result) = self.already_pooled(tx_hash) {
@@ -166,12 +222,11 @@ where
         self.finish_insert(tx_hash, encoded_len, metering, result)
     }
 
-    async fn insert_validated_transactions(
+    /// Inserts `txs` into the pool as one batch.
+    async fn insert_many(
         &self,
         txs: Vec<ValidatedTransaction<E>>,
-    ) -> RpcResult<Vec<Option<ErrorObjectOwned>>> {
-        debug!(txs = txs.len(), "rpc::insert_validated_transactions");
-        Self::check_batch_size(txs.len())?;
+    ) -> Vec<Option<ErrorObjectOwned>> {
         let mut results = vec![None; txs.len()];
         let mut admitted = Vec::with_capacity(txs.len());
         let mut batch = Vec::with_capacity(txs.len());
@@ -199,7 +254,53 @@ where
             BuilderApiMetrics::insert_duration().record(elapsed);
             results[index] = self.finish_insert(tx_hash, encoded_len, metering, result).err();
         }
-        Ok(results)
+        results
+    }
+
+    /// Answers `txs` from the mempool, in order: `None` for a transaction it holds, a new one
+    /// or one it already held, otherwise the error that gives its reason.
+    async fn submit(
+        &self,
+        mempool: &Mempool,
+        txs: Vec<ValidatedTransaction<E>>,
+    ) -> Vec<Option<ErrorObjectOwned>> {
+        let mut results = vec![None; txs.len()];
+        let mut admitted = Vec::with_capacity(txs.len());
+        let mut submissions = Vec::with_capacity(txs.len());
+        for (index, tx) in txs.into_iter().enumerate() {
+            let submission = tx.submission();
+            let validity = &submission.validity;
+            let checked = self.check_extensions(&tx.extensions).and_then(|()| {
+                self.check_signature(!validity.predicates.is_empty(), validity.signature.as_ref())
+            });
+            match checked {
+                Ok(()) => {
+                    admitted.push((index, keccak256(&tx.raw), tx.raw.len(), tx.metering));
+                    submissions.push(submission);
+                }
+                Err(error) => results[index] = Some(error),
+            }
+        }
+        let start = Instant::now();
+        let verdicts = mempool.submit(submissions).await;
+        let elapsed = start.elapsed().as_secs_f64();
+        for ((index, tx_hash, encoded_len, metering), verdict) in admitted.into_iter().zip(verdicts)
+        {
+            BuilderApiMetrics::insert_duration().record(elapsed);
+            results[index] = match verdict {
+                Verdict::Held => {
+                    self.accepted(tx_hash, encoded_len, metering);
+                    None
+                }
+                Verdict::NotNow(why) => {
+                    Some(self.rejected(tx_hash, encoded_len, "mempool_not_now", &why, true))
+                }
+                Verdict::Final(why) => {
+                    Some(self.rejected(tx_hash, encoded_len, "mempool_final", &why, true))
+                }
+            };
+        }
+        results
     }
 }
 
@@ -240,6 +341,45 @@ where
         Ok(())
     }
 
+    /// Refuses extension data this builder does not take: any while extensions are disabled, or
+    /// more items than allowed.
+    fn check_extensions(&self, extensions: &E) -> RpcResult<()> {
+        if !extensions.is_empty() && !self.accept_extensions {
+            BuilderApiMetrics::extension_errors().increment(1);
+            return Err(ErrorObjectOwned::owned(
+                ErrorCode::InvalidParams.code(),
+                "transaction extensions are disabled",
+                None::<()>,
+            ));
+        }
+        extensions.validate(self.max_extension_items).map_err(|e| {
+            BuilderApiMetrics::extension_errors().increment(1);
+            ErrorObjectOwned::owned(ErrorCode::InvalidParams.code(), e.to_string(), None::<()>)
+        })
+    }
+
+    /// Holds validity predicates and their signature to this builder's signature rollout
+    /// policy, and counts the predicates it accepts.
+    fn check_signature(
+        &self,
+        has_predicates: bool,
+        signature: Option<&Signature>,
+    ) -> RpcResult<()> {
+        self.validity_signature_mode.check(has_predicates, signature).map_err(|error| {
+            ValiditySignatureMetrics::rejected("builder", error.as_label()).increment(1);
+            ErrorObjectOwned::owned(
+                ErrorCode::InvalidParams.code(),
+                error.to_string(),
+                Some(error.as_label()),
+            )
+        })?;
+        if has_predicates {
+            let signed = if signature.is_some() { "signed" } else { "unsigned" };
+            ValiditySignatureMetrics::accepted("builder", signed).increment(1);
+        }
+        Ok(())
+    }
+
     /// Checks and decodes one wire transaction into the pool transaction and origin it is
     /// inserted with, plus its metering for [`Self::finish_insert`].
     fn prepare_insert(
@@ -248,20 +388,7 @@ where
     ) -> RpcResult<(TransactionOrigin, BasePooledTransaction, Option<MeterBundleResponse>)> {
         let sender = tx.sender;
         let has_extensions = !tx.extensions.is_empty();
-
-        if has_extensions && !self.accept_extensions {
-            BuilderApiMetrics::extension_errors().increment(1);
-            return Err(ErrorObjectOwned::owned(
-                ErrorCode::InvalidParams.code(),
-                "transaction extensions are disabled",
-                None::<()>,
-            ));
-        }
-
-        tx.extensions.validate(self.max_extension_items).map_err(|e| {
-            BuilderApiMetrics::extension_errors().increment(1);
-            ErrorObjectOwned::owned(ErrorCode::InvalidParams.code(), e.to_string(), None::<()>)
-        })?;
+        self.check_extensions(&tx.extensions)?;
 
         // Decode the EIP-2718 bytes, keeping them as the pool transaction's cached encoding so
         // validation and block building do not re-encode the transaction.
@@ -286,24 +413,10 @@ where
             ErrorObjectOwned::owned(ErrorCode::InvalidParams.code(), error.to_string(), None::<()>)
         })?;
         // Every extension implementation must obey this builder's local rollout policy.
-        let has_validity_predicates = !pool_tx.validity_conditions().is_empty();
-        self.validity_signature_mode
-            .check(has_validity_predicates, pool_tx.validity_signature().as_ref())
-            .map_err(|error| {
-                ValiditySignatureMetrics::rejected("builder", error.as_label()).increment(1);
-                ErrorObjectOwned::owned(
-                    ErrorCode::InvalidParams.code(),
-                    error.to_string(),
-                    Some(error.as_label()),
-                )
-            })?;
-        if has_validity_predicates {
-            ValiditySignatureMetrics::accepted(
-                "builder",
-                if pool_tx.validity_signature().is_some() { "signed" } else { "unsigned" },
-            )
-            .increment(1);
-        }
+        self.check_signature(
+            !pool_tx.validity_conditions().is_empty(),
+            pool_tx.validity_signature().as_ref(),
+        )?;
 
         // Extension-bearing transactions remain private so normal P2P gossip
         // cannot propagate the raw transaction without its extension metadata.
@@ -326,43 +439,63 @@ where
     ) -> RpcResult<()> {
         match result {
             Ok(_) => {
-                if let Some(metering) = metering
-                    && let Some(cache) = &self.metering_cache
-                {
-                    cache.insert_metering(tx_hash, metering);
-                }
-                self.emit_validated_insert_event(
-                    TransactionEventType::TxpoolValidatedInsertAccepted,
-                    tx_hash,
-                    || Map::from_iter([("encoded_len".to_string(), json!(encoded_len))]),
-                );
-                debug!(tx_hash = %tx_hash, "inserted validated transaction");
-                BuilderApiMetrics::txs_inserted().increment(1);
+                self.accepted(tx_hash, encoded_len, metering);
                 Ok(())
             }
             Err(e) => {
-                if !matches!(e.kind, PoolErrorKind::DiscardedOnInsert) {
-                    self.emit_validated_insert_event(
-                        TransactionEventType::TxpoolValidatedInsertRejected,
-                        tx_hash,
-                        || {
-                            Map::from_iter([
-                                ("rejection_stage".to_string(), json!("pool_insert")),
-                                ("encoded_len".to_string(), json!(encoded_len)),
-                                ("error".to_string(), json!(e.to_string())),
-                            ])
-                        },
-                    );
-                }
-                debug!(tx_hash = %tx_hash, error = %e, "pool rejected transaction");
-                BuilderApiMetrics::txs_rejected(PoolRejectionLabel::from_error(&e)).increment(1);
-                Err(ErrorObjectOwned::owned(
-                    ErrorCode::InternalError.code(),
-                    format!("pool rejected transaction: {e}"),
-                    None::<()>,
-                ))
+                let journal = !matches!(e.kind, PoolErrorKind::DiscardedOnInsert);
+                let label = PoolRejectionLabel::from_error(&e);
+                Err(self.rejected(tx_hash, encoded_len, label, &e, journal))
             }
         }
+    }
+
+    /// Records an accepted transaction: its metering, its event and its count.
+    fn accepted(&self, tx_hash: TxHash, encoded_len: usize, metering: Option<MeterBundleResponse>) {
+        if let Some(metering) = metering
+            && let Some(cache) = &self.metering_cache
+        {
+            cache.insert_metering(tx_hash, metering);
+        }
+        self.emit_validated_insert_event(
+            TransactionEventType::TxpoolValidatedInsertAccepted,
+            tx_hash,
+            || Map::from_iter([("encoded_len".to_string(), json!(encoded_len))]),
+        );
+        debug!(tx_hash = %tx_hash, "inserted validated transaction");
+        BuilderApiMetrics::txs_inserted().increment(1);
+    }
+
+    /// Records a rejected transaction, its count under `label` and, when `journal`, its event,
+    /// and returns the error that answers it.
+    fn rejected(
+        &self,
+        tx_hash: TxHash,
+        encoded_len: usize,
+        label: &'static str,
+        error: &dyn Display,
+        journal: bool,
+    ) -> ErrorObjectOwned {
+        if journal {
+            self.emit_validated_insert_event(
+                TransactionEventType::TxpoolValidatedInsertRejected,
+                tx_hash,
+                || {
+                    Map::from_iter([
+                        ("rejection_stage".to_string(), json!("pool_insert")),
+                        ("encoded_len".to_string(), json!(encoded_len)),
+                        ("error".to_string(), json!(error.to_string())),
+                    ])
+                },
+            );
+        }
+        debug!(tx_hash = %tx_hash, error = %error, "pool rejected transaction");
+        BuilderApiMetrics::txs_rejected(label).increment(1);
+        ErrorObjectOwned::owned(
+            ErrorCode::InternalError.code(),
+            format!("pool rejected transaction: {error}"),
+            None::<()>,
+        )
     }
 }
 

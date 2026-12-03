@@ -74,6 +74,9 @@ pub enum BaseTxPoolError {
     /// transaction or comes from an EIP-7702 delegated sender.
     #[error("validity predicates are not allowed on EIP-7702 transactions or delegated senders")]
     DelegatedValidityTransaction,
+    /// The pool is closed: this node builds its blocks from the new mempool.
+    #[error("this sequencer builds from the new mempool")]
+    Closed,
 }
 
 /// Resolved Base transaction sender, payer and state data required to build the pool outcome.
@@ -298,7 +301,7 @@ impl PrecompileStorageProvider for StateProviderPrecompileStorage<'_> {
 
 impl PoolTransactionError for BaseTxPoolError {
     fn is_bad_transaction(&self) -> bool {
-        true
+        !matches!(self, Self::Closed)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -342,6 +345,8 @@ pub struct BaseTransactionValidator<Client, Tx, Evm> {
     /// validator holds the same value but does not expose it, and Base transaction
     /// admission does not run the inner validator.
     max_tx_gas_limit: Option<u64>,
+    /// Whether every transaction is refused, because the node builds from the new mempool.
+    closed: bool,
     /// Allowlisted payers validated since their last balance change. Bounded by
     /// the operator allowlist, so it needs no eviction.
     allowlisted_validations: Arc<RwLock<AddressSet>>,
@@ -403,6 +408,15 @@ impl<Client, Tx, Evm> BaseTransactionValidator<Client, Tx, Evm> {
     #[must_use]
     pub const fn with_max_tx_gas_limit(mut self, max_tx_gas_limit: Option<u64>) -> Self {
         self.max_tx_gas_limit = max_tx_gas_limit;
+        self
+    }
+
+    /// Refuses every transaction when `closed`, with [`BaseTxPoolError::Closed`]: the node
+    /// builds its blocks from the new mempool, and a transaction must not wait in a pool that
+    /// does not build.
+    #[must_use]
+    pub const fn with_closed(mut self, closed: bool) -> Self {
+        self.closed = closed;
         self
     }
 
@@ -485,6 +499,7 @@ where
             require_l1_data_gas_fee: true,
             allowlisted_payers: Arc::default(),
             max_tx_gas_limit: None,
+            closed: false,
             allowlisted_validations: Arc::default(),
             limit_class_generation: Arc::default(),
         }
@@ -568,6 +583,12 @@ where
         transaction: Tx,
         state: &mut Option<Box<dyn AccountInfoReader + Send>>,
     ) -> TransactionValidationOutcome<Tx> {
+        if self.closed {
+            return TransactionValidationOutcome::Invalid(
+                transaction,
+                InvalidPoolTransactionError::other(BaseTxPoolError::Closed),
+            );
+        }
         if transaction.is_eip4844() {
             return TransactionValidationOutcome::Invalid(
                 transaction,

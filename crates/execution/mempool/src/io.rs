@@ -20,24 +20,30 @@ pub enum Admission {
 }
 
 /// Why a transaction is refused for now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum NotNow {
     /// An account it names holds the most transactions allowed, and it would not be Ready.
+    #[error("an account it names holds the most transactions allowed")]
     AccountFull,
     /// Its budget is full of transactions that rank at or above it.
+    #[error("the pool is full of transactions that rank at or above it")]
     PoolFull,
     /// It takes a slot held by a transaction it does not outbid.
+    #[error("it does not outbid the transaction holding its nonce or one-time id")]
     Underpriced,
     /// A storage slot it reads already has the most distinct fields allowed.
+    #[error("a storage slot it reads has the most distinct fields allowed")]
     SlotFieldsFull,
 }
 
 /// Why a transaction is refused for good.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Final {
     /// Its slot is already consumed.
+    #[error("its nonce or one-time id is already used")]
     SlotConsumed,
     /// A condition on time or block number can no longer hold.
+    #[error("a condition on time or block number can no longer hold")]
     Expired,
 }
 

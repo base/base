@@ -22,7 +22,7 @@ use reth_provider::CanonStateSubscriptions;
 use tokio::sync::broadcast;
 use tracing::info;
 
-use crate::{BuilderConfig, NodeBounds, PoolBounds};
+use crate::{BuilderConfig, MempoolFlag, NodeBounds, PoolBounds};
 
 /// Spawns the native Base payload builder behind reth's basic payload job generator.
 ///
@@ -115,8 +115,13 @@ impl BasePayloadServiceBuilder for NativePayloadServiceBuilder {
         BaseConsensusBuilder,
     >;
 
+    /// Closes the node's own pool when the new mempool builds the blocks.
     fn build_components(mut self, base_node: &BaseNode) -> Self::ComponentsBuilder {
         self.payload_ready = base_node.payload_ready.clone();
-        base_node.components::<BaseNodeTypes>().payload(self)
+        let closed = self.builder_config.mempool_flag == MempoolFlag::On;
+        base_node
+            .components::<BaseNodeTypes>()
+            .map_pool(|pool| pool.with_closed(closed))
+            .payload(self)
     }
 }

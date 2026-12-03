@@ -2,8 +2,11 @@ use core::fmt::Debug;
 
 use alloy_primitives::{Address, Bytes};
 use base_bundles::MeterBundleResponse;
+use base_mempool_check::{Submission, Validity};
 use reth_transaction_pool::{PoolTransaction, ValidPoolTransaction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::BasePooledTransaction;
 
 /// Default extension payload for [`ValidatedTransaction`], contributing no
 /// additional wire fields.
@@ -45,6 +48,11 @@ pub trait ValidatedTransactionExtensions<T: PoolTransaction>:
     /// type defines what constitutes one item.
     fn validate(&self, _max_items: usize) -> Result<(), ExtensionError> {
         Ok(())
+    }
+
+    /// The validity predicates, and their signature, the mempool checks with the transaction.
+    fn mempool_validity(&self) -> Validity {
+        Validity::default()
     }
 
     /// Extracts extension data from an outbound pooled transaction.
@@ -106,6 +114,17 @@ pub struct ValidatedTransaction<E = NoExtensions> {
     /// an absent payload, since `E` is deserialized from whatever keys remain.
     #[serde(flatten)]
     pub extensions: E,
+}
+
+impl<E: ValidatedTransactionExtensions<BasePooledTransaction>> ValidatedTransaction<E> {
+    /// The transaction as the mempool checks it, with the sender the forwarding node recovered.
+    pub fn submission(&self) -> Submission {
+        Submission {
+            raw: self.raw.clone(),
+            sender: Some(self.sender),
+            validity: self.extensions.mempool_validity(),
+        }
+    }
 }
 
 #[cfg(test)]

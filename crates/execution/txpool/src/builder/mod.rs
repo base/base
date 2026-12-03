@@ -6,5 +6,8 @@ pub use rpc::{
     is_already_imported_rejection,
 };
 
+mod shadow;
+pub use shadow::ShadowBatch;
+
 mod metrics;
 pub use metrics::Metrics as BuilderApiMetrics;

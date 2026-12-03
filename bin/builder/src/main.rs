@@ -64,6 +64,7 @@ fn main() {
         let da_config = builder_config.da_config.clone();
         let gas_limit_config = builder_config.gas_limit_config.clone();
         let manifest_precheck_enabled = builder_config.manifest_precheck_enabled;
+        let mempool = Arc::clone(&builder_config.mempool);
 
         let mut runner = BaseNodeRunner::new(rollup_args.clone())
             .with_da_config(da_config)
@@ -73,7 +74,7 @@ fn main() {
         runner.install_ext::<MeteringStoreExtension>(Arc::clone(&metering_provider));
         runner.install_ext::<TxPoolRpcExtension>(TxPoolRpcConfig::default());
         runner.install_ext::<BuilderApiExtension>(
-            builder_api_config.with_metering_provider(metering_provider),
+            builder_api_config.with_metering_provider(metering_provider).with_mempool(mempool),
         );
         runner.install_ext::<SendRawTransactionValidityExtension>(
             SendRawTransactionValidityConfig {

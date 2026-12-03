@@ -111,6 +111,7 @@ impl SequencerCommand {
         let da_config = builder_config.da_config.clone();
         let gas_limit_config = builder_config.gas_limit_config.clone();
         let manifest_precheck_enabled = builder_config.manifest_precheck_enabled;
+        let mempool = Arc::clone(&builder_config.mempool);
 
         CliRunner::try_default_runtime()?.run_command_until_exit(|ctx| async move {
             // Lives until the node stops; dropping it stops the leadership polling.
@@ -143,7 +144,7 @@ impl SequencerCommand {
             runner.install_ext::<MeteringStoreExtension>(Arc::clone(&metering_provider));
             runner.install_ext::<TxPoolRpcExtension>(TxPoolRpcConfig { sequencer_rpc });
             runner.install_ext::<BuilderApiExtension>(
-                builder_api_config.with_metering_provider(metering_provider),
+                builder_api_config.with_metering_provider(metering_provider).with_mempool(mempool),
             );
             runner.install_ext::<SendRawTransactionValidityExtension>(
                 SendRawTransactionValidityConfig {
