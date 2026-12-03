@@ -1,6 +1,6 @@
 //! Diagnostics for validity-pool capacity and slot rejections (`-32003`).
 
-use alloy_primitives::{Address, TxHash};
+use alloy_primitives::{Address, TxHash, U256};
 use reth_transaction_pool::error::{PoolError, PoolErrorKind};
 
 /// Cause of a `-32003` (`txpool is full`) rejection when admitting a validity transaction.
@@ -27,6 +27,20 @@ pub enum ValidityPoolFullReason {
         /// Pending block base fee per gas, in wei.
         base_fee_per_gas: u64,
         /// Effective priority fee per gas, in wei, needed above `base_fee_per_gas`.
+        required_priority_fee_per_gas: u128,
+    },
+    /// The transaction carries a backed coinbase payment whose per-gas value falls below the
+    /// pool's admission floor (`maxPriorityFeePerGas` is ignored while a backed coinbase tip is
+    /// present).
+    #[error(
+        "txpool is full: coinbase tip must be at least {min_coinbase_tip} wei for gas limit {gas_limit} (or remove coinbase tip and set priority fee per gas to at least {required_priority_fee_per_gas} wei)"
+    )]
+    CoinbaseTipTooLow {
+        /// Minimum coinbase payment, in wei, required at `gas_limit`.
+        min_coinbase_tip: U256,
+        /// Transaction gas limit over which `min_coinbase_tip` is amortized.
+        gas_limit: u64,
+        /// Equivalent priority fee per gas, in wei, if submitted without a coinbase payment.
         required_priority_fee_per_gas: u128,
     },
     /// The sender already occupies `max_account_slots` slots in the validity pool.

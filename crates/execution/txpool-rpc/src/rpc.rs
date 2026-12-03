@@ -1,7 +1,7 @@
 //! RPC implementation for transaction submission, status queries, and pool management.
 
 use alloy_consensus::{BlockHeader, Typed2718};
-use alloy_primitives::{Address, Bytes, Signature, TxHash, U64, U128};
+use alloy_primitives::{Address, Bytes, Signature, TxHash, U64, U128, U256};
 use alloy_rpc_types_eth::error::EthRpcErrorCode;
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::BASE_TX_TYPE_ID;
@@ -146,6 +146,17 @@ pub enum ValidityPoolFullData {
         /// Effective priority fee per gas, in wei, needed above `base_fee_per_gas`.
         required_priority_fee_per_gas: U128,
     },
+    /// The transaction carries a backed coinbase payment whose per-gas value falls below the
+    /// pool's admission floor (`maxPriorityFeePerGas` is ignored while a backed coinbase tip is
+    /// present).
+    CoinbaseTipTooLow {
+        /// Minimum coinbase payment, in wei, required at `gas_limit`.
+        min_coinbase_tip: U256,
+        /// Transaction gas limit over which `min_coinbase_tip` is amortized.
+        gas_limit: U64,
+        /// Equivalent priority fee per gas, in wei, if submitted without a coinbase payment.
+        required_priority_fee_per_gas: U128,
+    },
     /// The sender already occupies `max_account_slots` slots in the validity pool.
     SenderSlotLimitReached {
         /// Configured per-sender transaction slot cap.
@@ -195,6 +206,15 @@ impl From<ValidityPoolFullReason> for ValidityPoolFullData {
             } => Self::FeeCapTooLow {
                 min_max_fee_per_gas: U128::from(min_max_fee_per_gas),
                 base_fee_per_gas: U64::from(base_fee_per_gas),
+                required_priority_fee_per_gas: U128::from(required_priority_fee_per_gas),
+            },
+            ValidityPoolFullReason::CoinbaseTipTooLow {
+                min_coinbase_tip,
+                gas_limit,
+                required_priority_fee_per_gas,
+            } => Self::CoinbaseTipTooLow {
+                min_coinbase_tip,
+                gas_limit: U64::from(gas_limit),
                 required_priority_fee_per_gas: U128::from(required_priority_fee_per_gas),
             },
             ValidityPoolFullReason::SenderSlotLimitReached { max_account_slots, .. } => {
@@ -1773,6 +1793,20 @@ mod tests {
             "min_max_fee_per_gas": "0x9c5",
             "base_fee_per_gas": "0x5dc",
             "required_priority_fee_per_gas": "0x3e9",
+        }),
+    )]
+    #[case::coinbase_tip_too_low(
+        ValidityPoolFullReason::CoinbaseTipTooLow {
+            min_coinbase_tip: U256::from(5_000_001u64),
+            gas_limit: 50_000,
+            required_priority_fee_per_gas: 101,
+        },
+        "txpool is full: coinbase tip must be at least 5000001 wei for gas limit 50000 (or remove coinbase tip and set priority fee per gas to at least 101 wei)",
+        json!({
+            "reason": "coinbase_tip_too_low",
+            "min_coinbase_tip": "0x4c4b41",
+            "gas_limit": "0xc350",
+            "required_priority_fee_per_gas": "0x65",
         }),
     )]
     #[case::sender_slot_limit_reached(

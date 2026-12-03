@@ -8068,4 +8068,194 @@ mod tests {
         assert_gone(&pool, incumbent);
         assert_store(&pool, exact_hash, PoolStore::Validity);
     }
+
+    #[tokio::test]
+    async fn validity_admission_coinbase_tip_below_floor_reports_coinbase_tip_remedy() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1));
+        let incumbent_signer = funded_signer(&client);
+        let incumbent = add(
+            &pool,
+            signed_1559_with_fees(&incumbent_signer, 0, 1_000, 100)
+                .with_validity_predicates(resting_predicates()),
+        )
+        .await;
+
+        let challenger = funded_signer(&client);
+        let low_coinbase = tipping_eoa_base_tx(
+            &challenger,
+            None,
+            0,
+            U256::from(50) * U256::from(TIPPING_GAS_LIMIT),
+        )
+        .with_validity_predicates(resting_predicates());
+        let err = pool
+            .add_validity_transaction(TransactionOrigin::Private, low_coinbase)
+            .await
+            .unwrap_err();
+        let expected_min_tip = U256::from(100) * U256::from(TIPPING_GAS_LIMIT) + U256::from(1);
+        assert_eq!(
+            match err {
+                ValidityAdmissionError::PoolFull { reason, .. } => reason,
+                other => panic!("expected PoolFull, got {other:?}"),
+            },
+            ValidityPoolFullReason::CoinbaseTipTooLow {
+                min_coinbase_tip: expected_min_tip,
+                gas_limit: TIPPING_GAS_LIMIT,
+                required_priority_fee_per_gas: 101,
+            }
+        );
+
+        let tied_coinbase =
+            tipping_eoa_base_tx(&challenger, None, 0, expected_min_tip - U256::from(1))
+                .with_validity_predicates(resting_predicates());
+        assert!(
+            pool.add_validity_transaction(TransactionOrigin::Private, tied_coinbase).await.is_err()
+        );
+        assert_store(&pool, incumbent, PoolStore::Validity);
+
+        let winning_coinbase = tipping_eoa_base_tx(&challenger, None, 0, expected_min_tip)
+            .with_validity_predicates(resting_predicates());
+        let winning_hash = *winning_coinbase.hash();
+        pool.add_validity_transaction(TransactionOrigin::Private, winning_coinbase).await.unwrap();
+        assert_gone(&pool, incumbent);
+        assert_store(&pool, winning_hash, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn validity_admission_backed_coinbase_tip_below_base_fee_reports_zero_priority_fee() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1));
+        let block = SealedBlock::seal_slow(BaseBlock {
+            header: alloy_consensus::Header {
+                number: 1,
+                gas_limit: pool.block_info().block_gas_limit,
+                timestamp: INTEGRATION_POOL_NOW_SECS + 2,
+                ..Default::default()
+            },
+            body: Default::default(),
+        });
+        pool.on_canonical_state_change(CanonicalStateUpdate {
+            new_tip: &block,
+            pending_block_base_fee: 1_500,
+            pending_block_blob_fee: None,
+            changed_accounts: Vec::new(),
+            mined_transactions: Vec::new(),
+            update_kind: PoolUpdateKind::Commit,
+        });
+        let incumbent_signer = funded_signer(&client);
+        add(
+            &pool,
+            signed_1559_with_fees(&incumbent_signer, 0, 5_000, 100)
+                .with_validity_predicates(resting_predicates()),
+        )
+        .await;
+
+        // `TIPPING_MAX_FEE_PER_GAS` is 1_000 (< base_fee 1_500), while 500 wei/gas coinbase tip beats 100.
+        let challenger = funded_signer(&client);
+        let below_base = tipping_eoa_base_tx(
+            &challenger,
+            None,
+            0,
+            U256::from(500) * U256::from(TIPPING_GAS_LIMIT),
+        )
+        .with_validity_predicates(resting_predicates());
+        let err = pool
+            .add_validity_transaction(TransactionOrigin::Private, below_base)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            match err {
+                ValidityAdmissionError::PoolFull { reason, .. } => reason,
+                other => panic!("expected PoolFull, got {other:?}"),
+            },
+            ValidityPoolFullReason::FeeCapTooLow {
+                min_max_fee_per_gas: 1_500,
+                base_fee_per_gas: 1_500,
+                required_priority_fee_per_gas: 0,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn validity_admission_byte_cap_reranks_coinbase_tip_restored_by_first_eviction() {
+        let (pool, client) = build_integration_pool();
+        let overcommitted = signer();
+        let tip_amount = U256::from(600) * U256::from(TIPPING_GAS_LIMIT);
+        // Covers `2 * tipping_fees()` for guard admission and `1 * (tipping_fees() + tip_amount)` once one leaves,
+        // but not `2 * (tipping_fees() + tip_amount)` while both are resident.
+        let balance = U256::from(2) * tipping_fees() + tip_amount / U256::from(2);
+        client.add_account(overcommitted.address(), ExtendedAccount::new(0, balance));
+
+        let first = tipping_base_tx(&overcommitted, None, U256::from(1), 0, 0, tip_amount)
+            .with_validity_predicates(resting_predicates());
+        let second = tipping_base_tx(&overcommitted, None, U256::from(2), 0, 0, tip_amount)
+            .with_validity_predicates(resting_predicates());
+        let validated_first_size = pool
+            .validator()
+            .validate_transaction(TransactionOrigin::External, first.clone())
+            .await
+            .as_valid_transaction()
+            .unwrap()
+            .transaction()
+            .size();
+        let validated_second_size = pool
+            .validator()
+            .validate_transaction(TransactionOrigin::External, second.clone())
+            .await
+            .as_valid_transaction()
+            .unwrap()
+            .transaction()
+            .size();
+        let pool = pool.with_validity_pool_limits(
+            ValidityPoolLimits::inherit()
+                .with_max_size(validated_first_size + validated_second_size),
+        );
+        let first_hash = add(&pool, first).await;
+        let second_hash = add(&pool, second).await;
+
+        let mut large_predicates = resting_predicates();
+        for slot in 0..20u64 {
+            large_predicates.push(ValidityPredicate::Storage {
+                address: Address::repeat_byte(0xab),
+                slot: U256::from(slot),
+                mask: U256::MAX,
+                op: ValidityOperator::Equal,
+                value: U256::ZERO,
+            });
+        }
+        let challenger = funded_signer(&client);
+        let zero_large = signed_1559_with_fees(&challenger, 0, 50_000, 0)
+            .with_validity_predicates(large_predicates.clone());
+        assert!(zero_large.size() > pool.get(&first_hash).unwrap().transaction.size());
+        assert!(zero_large.size() <= pool.validity_pool_occupancy().1);
+
+        // At 0 wei/gas, `zero_large` evicts first so both unbacked txs stay pooled; simulation must see
+        // that evicting the first restores the second's 600 wei/gas coinbase tip, requiring 601 wei/gas.
+        let err = pool
+            .add_validity_transaction(TransactionOrigin::Private, zero_large)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            match err {
+                ValidityAdmissionError::PoolFull { reason, .. } => reason,
+                other => panic!("expected PoolFull, got {other:?}"),
+            },
+            ValidityPoolFullReason::PriorityFeeTooLow { min_priority_fee_per_gas: 601 }
+        );
+        assert_store(&pool, first_hash, PoolStore::Validity);
+        assert_store(&pool, second_hash, PoolStore::Validity);
+
+        // 600 wei/gas evicts one of the pair, restoring 600 wei/gas on the survivor, and loses the tie.
+        let at_600 = signed_1559_with_fees(&challenger, 0, 50_000, 600)
+            .with_validity_predicates(large_predicates.clone());
+        assert!(pool.add_validity_transaction(TransactionOrigin::Private, at_600).await.is_err());
+
+        // 601 wei/gas outranks the restored 600 wei/gas survivor and enters the pool.
+        let at_601 = signed_1559_with_fees(&challenger, 0, 50_000, 601)
+            .with_validity_predicates(large_predicates);
+        let admitted_hash = *at_601.hash();
+        pool.add_validity_transaction(TransactionOrigin::Private, at_601).await.unwrap();
+        assert_store(&pool, admitted_hash, PoolStore::Validity);
+    }
 }
