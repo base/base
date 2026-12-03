@@ -1121,8 +1121,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             };
         }
 
-        if let Some(priority_fee) = tx.max_priority_fee_per_gas()
-            && priority_fee >= required_priority_fee
+        if tx
+            .max_priority_fee_per_gas()
+            .is_none_or(|priority_fee| priority_fee >= required_priority_fee)
             && fee_cap < min_max_fee_per_gas
         {
             return ValidityPoolFullReason::FeeCapTooLow {

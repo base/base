@@ -3420,6 +3420,26 @@ mod tests {
         BasePooledTransaction::new(recovered, envelope.encode_2718_len())
     }
 
+    fn signed_legacy_with_gas_price(
+        signer: &PrivateKeySigner,
+        nonce: u64,
+        gas_price: u128,
+    ) -> BasePooledTransaction {
+        let tx = alloy_consensus::TxLegacy {
+            chain_id: Some(test_chain_id()),
+            nonce,
+            gas_price,
+            gas_limit: 50_000,
+            to: TxKind::Call(Address::repeat_byte(0xEE)),
+            value: U256::ZERO,
+            input: Bytes::new(),
+        };
+        let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+        let envelope = BaseTxEnvelope::Legacy(tx.into_signed(signature));
+        let recovered = envelope.clone().try_into_recovered().unwrap();
+        BasePooledTransaction::new(recovered, envelope.encode_2718_len())
+    }
+
     fn self_paid_eoa_base_tx(
         signer: &PrivateKeySigner,
         nonce_key: U256,
@@ -8350,6 +8370,69 @@ mod tests {
             .with_validity_predicates(large_predicates);
         let admitted_hash = *at_101.hash();
         pool.add_validity_transaction(TransactionOrigin::Private, at_101).await.unwrap();
+        assert_store(&pool, admitted_hash, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn validity_admission_legacy_tx_reports_fee_cap_too_low_at_nonzero_base_fee() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1));
+        let block = SealedBlock::seal_slow(BaseBlock {
+            header: alloy_consensus::Header {
+                number: 1,
+                gas_limit: pool.block_info().block_gas_limit,
+                timestamp: INTEGRATION_POOL_NOW_SECS + 2,
+                ..Default::default()
+            },
+            body: Default::default(),
+        });
+        pool.on_canonical_state_change(CanonicalStateUpdate {
+            new_tip: &block,
+            pending_block_base_fee: 1_500,
+            pending_block_blob_fee: None,
+            changed_accounts: Vec::new(),
+            mined_transactions: Vec::new(),
+            update_kind: PoolUpdateKind::Commit,
+        });
+        let incumbent_signer = funded_signer(&client);
+        let incumbent = add(
+            &pool,
+            signed_1559_with_fees(&incumbent_signer, 0, 5_000, 1_000)
+                .with_validity_predicates(resting_predicates()),
+        )
+        .await;
+
+        let challenger = funded_signer(&client);
+        let legacy_low = signed_legacy_with_gas_price(&challenger, 0, 2_000)
+            .with_validity_predicates(resting_predicates());
+        let err = pool
+            .add_validity_transaction(TransactionOrigin::Private, legacy_low)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            match err {
+                ValidityAdmissionError::PoolFull { reason, .. } => reason,
+                other => panic!("expected PoolFull, got {other:?}"),
+            },
+            ValidityPoolFullReason::FeeCapTooLow {
+                min_max_fee_per_gas: 2_501,
+                base_fee_per_gas: 1_500,
+                required_priority_fee_per_gas: 1_001,
+            }
+        );
+
+        let below_min = signed_legacy_with_gas_price(&challenger, 0, 2_500)
+            .with_validity_predicates(resting_predicates());
+        assert!(
+            pool.add_validity_transaction(TransactionOrigin::Private, below_min).await.is_err()
+        );
+        assert_store(&pool, incumbent, PoolStore::Validity);
+
+        let at_min = signed_legacy_with_gas_price(&challenger, 0, 2_501)
+            .with_validity_predicates(resting_predicates());
+        let admitted_hash = *at_min.hash();
+        pool.add_validity_transaction(TransactionOrigin::Private, at_min).await.unwrap();
+        assert_gone(&pool, incumbent);
         assert_store(&pool, admitted_hash, PoolStore::Validity);
     }
 }
