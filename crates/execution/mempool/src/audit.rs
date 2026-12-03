@@ -138,7 +138,8 @@ impl<T> Pool<T> {
                 lane.txs.get(ready).map(|id| &self.entries[*id]).filter(|entry| {
                     lane.in_order(ready, entry.nonce) && entry.waits_only_on_state()
                 });
-            ensure!(lane.wakeable == wakeable.map(|entry| entry.hash), "wakeable of lane");
+            let record = wakeable.map(|entry| (entry.hash, entry.terms));
+            ensure!(lane.wakeable == record, "wakeable of lane");
         }
         ensure!(self.lane_ids.len() == self.lanes.len(), "lane index size");
         ensure!(self.order.len() == self.entries.len(), "order size");

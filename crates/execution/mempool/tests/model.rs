@@ -1085,14 +1085,19 @@ fn removed_of(fx: &Effects<()>) -> Removed {
     sorted(fx.removed.iter().map(|removed| (removed.hash, removed.reason)).collect())
 }
 
-/// The wake index folded from every input's [`Effects::wake`].
+/// The wake index folded from every input's [`Effects::wake`], which emits a record only when
+/// it changes.
 type WakeIndex = BTreeMap<TxHash, Arc<Wakeable<()>>>;
 
 fn fold_wake(index: &mut WakeIndex, fx: &Effects<()>) -> Result<(), TestCaseError> {
     for (hash, record) in &fx.wake {
         match record {
             Some(record) => {
-                index.insert(*hash, Arc::clone(record));
+                let old = index.insert(*hash, Arc::clone(record));
+                prop_assert!(
+                    old.is_none_or(|old| old.terms != record.terms),
+                    "re-emitted an unchanged record"
+                );
             }
             None => prop_assert!(index.remove(hash).is_some(), "dropped an unknown record"),
         }

@@ -136,9 +136,9 @@ pub struct Lane {
     pub(crate) next: Option<u64>,
     pub(crate) txs: VecDeque<EntryId>,
     pub(crate) ready: u16,
-    /// Its first Parked transaction, if a block's own writes can make it Ready: in order, and
-    /// waiting only on user conditions on state keys.
-    pub(crate) wakeable: Option<TxHash>,
+    /// Its first Parked transaction, if a block's own writes can make it Ready (in order, and
+    /// waiting only on user conditions on state keys), with the terms its wake record carries.
+    pub(crate) wakeable: Option<(TxHash, Terms)>,
     pub(crate) dirty: bool,
 }
 
@@ -296,7 +296,7 @@ impl<T> Pool<T> {
         self.lanes
             .iter()
             .filter_map(|(_, lane)| lane.wakeable)
-            .map(|hash| Wakeable::new(&self.entries[self.by_hash[&hash]]))
+            .map(|(hash, _)| Wakeable::new(&self.entries[self.by_hash[&hash]]))
     }
 
     /// Number of Ready transactions. Walks them all.
@@ -475,8 +475,8 @@ impl<T> Pool<T> {
         let lane = &mut self.lanes[entry.lane];
         lane.txs.retain(|other| *other != id);
         if lane.txs.is_empty() {
-            if let Some(wakeable) = lane.wakeable {
-                fx.wake.push((wakeable, None));
+            if let Some((hash, _)) = lane.wakeable {
+                fx.wake.push((hash, None));
             }
             self.lane_ids.remove(&lane.key);
             self.lanes.remove(entry.lane);
