@@ -141,22 +141,4 @@ impl ReadTable {
             }
         }
     }
-
-    /// Drops the wake index, when the actor replaces the pool with an empty one.
-    pub fn clear_wake(&self) {
-        let mut records = self.records.write();
-        records.wake.clear();
-        records.by_key.clear();
-    }
-
-    /// Keeps only the transactions `pooled` holds, after the pool checked every transaction
-    /// again.
-    pub fn retain(&self, pooled: impl Fn(&TxHash) -> bool) {
-        let mut records = self.records.write();
-        let gone: Vec<TxHash> =
-            records.by_hash.keys().filter(|hash| !pooled(hash)).copied().collect();
-        for hash in gone {
-            records.remove(&hash);
-        }
-    }
 }

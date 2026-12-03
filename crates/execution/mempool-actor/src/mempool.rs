@@ -2,10 +2,7 @@
 
 use core::{fmt, num::NonZeroUsize};
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
     thread::{self, JoinHandle},
 };
 
@@ -16,8 +13,8 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 use crate::{
-    Actor, Build, ChainSource, CheckJob, CheckQueue, Later, Mailbox, Origin, ReadTable, Report,
-    TxRecord, Verdict, Worker,
+    Actor, Build, ChainSource, CheckJob, CheckQueue, Later, Mailbox, ReadTable, Report, TxRecord,
+    Verdict, Worker,
 };
 
 /// Configuration of the mempool.
@@ -74,8 +71,6 @@ pub struct Shared {
     pub(crate) chain: Arc<dyn ChainSource>,
     /// The check.
     pub(crate) check: Check,
-    /// Recheck jobs of the current rebuild still running.
-    rebuild_jobs: AtomicUsize,
 }
 
 impl fmt::Debug for Shared {
@@ -88,24 +83,6 @@ impl fmt::Debug for Shared {
 }
 
 impl Shared {
-    /// Starts counting the `jobs` of a rebuild.
-    pub(crate) fn start_rebuild(&self, jobs: usize) {
-        self.rebuild_jobs.store(jobs, Ordering::Release);
-    }
-
-    /// Whether checks of the current rebuild are still running.
-    pub(crate) fn rebuild_pending(&self) -> bool {
-        self.rebuild_jobs.load(Ordering::Acquire) > 0
-    }
-
-    /// Counts one rebuild job done; the last one wakes the actor to finish the rebuild. A
-    /// worker calls it after the actor answered the job's last admission.
-    pub(crate) fn rebuild_job_done(&self) {
-        if self.rebuild_jobs.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.mailbox.chain();
-        }
-    }
-
     /// Stops the actor and the workers.
     pub(crate) fn stop(&self) {
         self.mailbox.stop();
@@ -171,7 +148,6 @@ impl Mempool {
             table: ReadTable::default(),
             chain,
             check: Check::new(config.check),
-            rebuild_jobs: AtomicUsize::new(0),
         });
         let actor = Actor::new(Arc::clone(&shared), config.pool, config.max_build_txs, head);
         let mut threads = Threads { handles: Vec::with_capacity(config.workers.get() + 1) };
@@ -216,7 +192,7 @@ impl Mempool {
             let chunk: Vec<Submission> = txs.by_ref().take(Self::ADMIT_BATCH).collect();
             let len = chunk.len();
             let (reply, answer) = oneshot::channel();
-            let job = CheckJob { txs: chunk, origin: Origin::Submit(reply) };
+            let job = CheckJob::Submit { txs: chunk, reply };
             answers.push((len, self.shared.checks.submit(job).ok().map(|()| answer)));
         }
         let mut verdicts = Vec::with_capacity(total);

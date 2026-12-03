@@ -4,20 +4,42 @@ use core::cmp::Reverse;
 use std::sync::Arc;
 
 use alloy_primitives::{
-    U256,
+    TxHash, U256,
     map::{HashMap, HashSet},
 };
 
 use crate::{
-    Admission, Budget, Checked, CondKind, Effects, EntryId, Facts, Field, Final, Key, LaneIdx,
-    LiveCond, NotNow, Pool, Predicate, Reads, Removal, Standing, Status, Terms, Test, Usage, Wait,
-    Waits,
+    Admission, Budget, Checked, CondKind, Effects, Entry, EntryId, Facts, Field, Final, Key,
+    LaneIdx, LiveCond, NotNow, Pool, Predicate, Reads, Removal, Removed, Standing, Status, Terms,
+    Test, Usage, Wait, Waits,
 };
+
+/// What a transaction keeps from its first entry until it leaves the pool: its arrival, its
+/// flips and the end of its lifetime. Checking it again keeps them; so does replacing it, for
+/// the flips and the lifetime.
+#[derive(Debug, Clone, Copy)]
+pub struct Identity {
+    /// Arrival order.
+    pub seq: u64,
+    /// Flips counted so far.
+    pub flips: u16,
+    /// End of its lifetime, for a validity transaction.
+    pub lifetime_ms: Option<u64>,
+}
+
+impl Identity {
+    /// The identity of a pooled transaction.
+    pub const fn of<T>(entry: &Entry<T>) -> Self {
+        Self { seq: entry.seq, flips: entry.flips, lifetime_ms: entry.lifetime_ms }
+    }
+}
 
 /// A newcomer's conditions as admission evaluated them, kept so that inserting it evaluates
 /// nothing again.
 #[derive(Debug, Default)]
 pub struct Newcomer {
+    /// Arrival order.
+    pub seq: u64,
     /// Built-in conditions, then user conditions, with whether each holds now.
     pub conds: Vec<LiveCond>,
     /// The current value of each condition's key.
@@ -98,12 +120,60 @@ impl<T> Pool<T> {
     /// field limit, account limit, budget.
     pub fn admit(&mut self, checked: Checked<T>) -> (Admission, Effects<T>) {
         let mut fx = Effects::default();
-        let admission = self.insert(checked, &mut fx);
+        let admission = self.insert(checked, None, &mut fx);
         self.settle(&mut fx);
         (admission, fx)
     }
 
-    fn insert(&mut self, checked: Checked<T>, fx: &mut Effects<T>) -> Admission {
+    /// Answers a check again of a transaction, made at the head. A pooled transaction waiting
+    /// for it is filed again as it now checks, keeping its [`Identity`]; refused, it leaves
+    /// with [`Removal::Refused`]. A pooled transaction not waiting for it is already settled,
+    /// and one the pool does not hold comes in as a new arrival. An unexplained failure is not
+    /// carried over: the check is a fresh look at the head, which is what releasing it waits
+    /// for.
+    pub fn rechecked(&mut self, checked: Checked<T>) -> (Admission, Effects<T>) {
+        let mut fx = Effects::default();
+        if checked.at() != self.head {
+            return (Admission::Stale, fx);
+        }
+        let admission = match self.by_hash.get(&checked.facts().hash()).copied() {
+            Some(id) if self.entries[id].recheck => {
+                let old = self.detach(id, &mut fx);
+                let admission = self.insert(checked, Some(Identity::of(&old)), &mut fx);
+                if admission != Admission::Held {
+                    let reason = Removal::Refused;
+                    fx.removed.push(Removed { hash: old.hash, tx: old.tx, reason });
+                }
+                admission
+            }
+            Some(_) => Admission::Held,
+            None => self.insert(checked, None, &mut fx),
+        };
+        self.settle(&mut fx);
+        (admission, fx)
+    }
+
+    /// Removes a pooled transaction waiting for a check again that the check refused. Anything
+    /// else is left as it is.
+    pub fn refused(&mut self, hash: TxHash) -> Effects<T> {
+        let mut fx = Effects::default();
+        if let Some(&id) = self.by_hash.get(&hash)
+            && self.entries[id].recheck
+        {
+            self.remove(id, Removal::Refused, &mut fx);
+        }
+        self.settle(&mut fx);
+        fx
+    }
+
+    /// Admission proper. `identity` is the one a transaction checked again keeps; without it,
+    /// the transaction arrives now.
+    fn insert(
+        &mut self,
+        checked: Checked<T>,
+        identity: Option<Identity>,
+        fx: &mut Effects<T>,
+    ) -> Admission {
         if self.by_hash.contains_key(&checked.facts().hash()) {
             return Admission::Held;
         }
@@ -126,11 +196,19 @@ impl<T> Pool<T> {
 
         // A replacement inherits the flips and the lifetime of the transaction it replaces, so
         // re-bidding resets neither.
-        let replaced = room.replaced.map(|id| &self.entries[id]);
+        let identity = identity.unwrap_or_else(|| {
+            let replaced = room.replaced.map(|id| &self.entries[id]);
+            Identity {
+                seq: self.next_seq,
+                flips: replaced.map_or(0, |old| old.flips),
+                lifetime_ms: replaced.and_then(|old| old.lifetime_ms),
+            }
+        });
         let mut newcomer = Newcomer {
-            flips: replaced.map_or(0, |old| old.flips),
+            seq: identity.seq,
+            flips: identity.flips,
             lifetime_ms: (facts.budget() == Budget::Validity).then(|| {
-                replaced.and_then(|old| old.lifetime_ms).unwrap_or_else(|| {
+                identity.lifetime_ms.unwrap_or_else(|| {
                     self.env.timestamp_ms.saturating_add(self.config.max_validity_lifetime_ms)
                 })
             }),
@@ -163,7 +241,7 @@ impl<T> Pool<T> {
             return Admission::NotNow(NotNow::SlotFieldsFull);
         }
 
-        let standing = self.newcomer_standing(&facts, &reads, lane, &room, newcomer.waits());
+        let standing = self.newcomer_standing(&facts, &reads, lane, &room, &newcomer);
 
         // At the account cap, a Ready newcomer evicts the lowest Parked transaction naming the
         // account, with its whole lane suffix in any budget. A victim outside the newcomer's
@@ -252,10 +330,10 @@ impl<T> Pool<T> {
         reads: &Reads,
         lane: Option<LaneIdx>,
         room: &Room,
-        waits: Waits,
+        newcomer: &Newcomer,
     ) -> Standing {
         let nonce = facts.slot().nonce();
-        let seq = self.next_seq;
+        let seq = newcomer.seq;
         let mut terms = Terms::own(facts.fees(), seq);
         let in_order = lane.map_or_else(
             || reads.lane_nonce.is_none_or(|next| next == nonce),
@@ -292,7 +370,7 @@ impl<T> Pool<T> {
         });
 
         Standing {
-            ready: in_order && funded && waits.is_empty(),
+            ready: in_order && funded && newcomer.waits().is_empty(),
             rank: terms.rank(self.env.base_fee),
             arrival: Reverse(seq),
             nonce: Reverse(nonce),

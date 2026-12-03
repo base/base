@@ -40,7 +40,7 @@ mod wake;
 pub use wake::Wakeable;
 
 mod admit;
-pub use admit::{Newcomer, Room};
+pub use admit::{Identity, Newcomer, Room};
 
 mod follow;
 

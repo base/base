@@ -1,6 +1,7 @@
 //! Following the chain: applying a block's changes in either direction, and the next block's
 //! environment. Both go through one path that sets values and visits the conditions they flip.
 
+use alloy_eips::BlockNumHash;
 use alloy_primitives::{B256, TxHash, U256, map::HashSet};
 
 use crate::{
@@ -45,6 +46,22 @@ impl<T> Pool<T> {
         fx
     }
 
+    /// Drops every transaction, with [`Removal::Resync`], and starts again at `head`, a block
+    /// that does not follow the pool's blocks, for a next block with environment `env`. For when
+    /// the pool lost track of the chain: the values it tracks may be from another chain. The
+    /// caller checks each dropped transaction again at `head`, and each returns as a new arrival.
+    pub fn restart(&mut self, head: BlockNumHash, env: Env) -> Effects<T> {
+        let mut fx = Effects::default();
+        let ids: Vec<EntryId> = self.entries.ids().collect();
+        for id in ids {
+            self.remove(id, Removal::Resync, &mut fx);
+        }
+        self.head = head;
+        self.apply_env(env, &mut fx);
+        self.settle(&mut fx);
+        fx
+    }
+
     /// Parks a transaction the builder failed to include on `parent` without a reason its own
     /// block explains. A report about a transaction that is no longer Ready is late: the pool
     /// already parked it for a reason it knows, so the report is ignored.
@@ -73,7 +90,7 @@ impl<T> Pool<T> {
         let mut changed_keys = HashSet::<Key>::default();
         let mut moved_lanes = HashSet::<LaneIdx>::default();
         let mut doomed = Vec::new();
-        let mut recheck = Vec::new();
+        let mut code_changed = Vec::new();
 
         for (address, change) in &block.changes.accounts {
             let (expected, value) = change.toward(direction);
@@ -93,7 +110,7 @@ impl<T> Pool<T> {
                 }
                 let balance_changed = account.state.balance != value.balance;
                 if account.state.code_hash != value.code_hash {
-                    recheck.push(id);
+                    code_changed.push(id);
                 }
                 account.state = value;
                 if balance_changed {
@@ -150,13 +167,12 @@ impl<T> Pool<T> {
             }
         }
 
-        for account in recheck {
+        // A check reads the code of every account a transaction names.
+        for account in code_changed {
             let Some(state) = self.accounts.get(account) else { continue };
             let charged: Vec<EntryId> = state.charged.iter().map(|(id, _)| *id).collect();
             for id in charged {
-                if self.entries.get(id).is_some() {
-                    self.remove(id, Removal::Recheck, &mut fx);
-                }
+                self.mark_recheck(id, &mut fx);
             }
         }
 
@@ -267,7 +283,7 @@ impl<T> Pool<T> {
         }
     }
 
-    /// Sets the environment of the next block.
+    /// Sets the environment of the next block. New rules check every transaction again.
     fn apply_env(&mut self, env: Env, fx: &mut Effects<T>) {
         let old = self.env;
         self.env = env;
@@ -305,5 +321,11 @@ impl<T> Pool<T> {
             }
         }
         self.bury(doomed, fx);
+        if old.rules != env.rules {
+            let ids: Vec<EntryId> = self.entries.ids().collect();
+            for id in ids {
+                self.mark_recheck(id, fx);
+            }
+        }
     }
 }

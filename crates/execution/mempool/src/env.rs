@@ -59,6 +59,9 @@ pub struct Env {
     pub tx_gas_limit: u64,
     /// Rollup fee prices.
     pub prices: Prices,
+    /// Which rules the block runs under, as an opaque id (its network upgrade). A check reads
+    /// them, so a change checks every pooled transaction again.
+    pub rules: u64,
 }
 
 impl Env {

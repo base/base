@@ -180,6 +180,7 @@ impl World {
             base_fee: 10,
             tx_gas_limit: 30_000_000,
             prices: Prices::ZERO,
+            rules: 0,
         };
         Self {
             head: BlockNumHash { number: 0, hash: B256::ZERO },
