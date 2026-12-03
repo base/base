@@ -329,7 +329,8 @@ async fn a_head_the_node_dropped_before_the_pool_read_it_is_skipped() {
     chain.set_tip(replaced);
     mempool.chain_changed();
     // The audit comes out of the mailbox after the change, so the pool has read the head.
-    mempool.audit().expect("the pool skipped the head it could not read");
+    let audit = mempool.audit().expect("the pool skipped the head it could not read");
+    audit.expect("the table matches the pool");
     assert_eq!(mempool.head().id().hash, genesis);
 
     let replacing = chain.child(genesis, Vec::new(), |_| {});
@@ -877,7 +878,7 @@ async fn the_read_table_matches_the_pool_under_racing_inputs() {
                     _ => chain.child(tip, Vec::new(), edit),
                 };
                 advance(&mempool, &chain, next);
-                mempool.audit().expect("the table matches the pool");
+                mempool.audit().expect("the mempool runs").expect("the table matches the pool");
                 mempool.build(next, chain.attributes_after(next)).expect("the mempool runs");
                 step += 1;
                 if submitted.load(Ordering::Relaxed) {
