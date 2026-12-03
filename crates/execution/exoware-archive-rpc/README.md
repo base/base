@@ -76,6 +76,22 @@ and on `lag_blocks` (finalized block minus the last published block).
 If the exporter stops (config mismatch, quarantine, store down) the hold stays at the last
 published block and pruning stops there until the exporter runs again.
 
+The same finished height also holds reth's ExEx write-ahead log (`<datadir>/exex/wal`). reth
+finalizes the WAL at the lowest finished height of all extensions or the finalized block,
+whichever is lower, so the WAL keeps the full notification (blocks plus execution outcome:
+bundle state and receipts) of every block above `H`:
+
+- In steady state that is about one segment plus the finality lag of blocks.
+- While the hold is frozen (store down, exporter stopped or quarantined, export gap) the WAL
+  grows with every block, alongside the unpruned history.
+- reth warns `WAL contains too many blocks and is not getting cleared` on each finalized block
+  once the WAL holds more than 128 blocks. On an exporting node this warning is expected.
+
+Watch reth's `exex_wal_size_bytes` and `exex_wal_committed_blocks_count` with
+`prune_held_blocks`, and size the disk for both. A smaller `--archive.exoware.segment-blocks`
+shrinks the steady-state WAL. Holding the pruner without pinning the WAL needs a reth change
+(a prune cap separate from the ExEx finished height).
+
 On a pinned reth, a restart after a safe-only forkchoice update loads the safe block as
 finalized. The exporter does not trust that value: it waits for a forkchoice update to set a
 finalized block, or for a database whose `LastFinalizedBlock` row was written exactly.
