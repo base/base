@@ -12,7 +12,7 @@ pub use rpc::{
     AdminTxPoolApiImpl, AdminTxPoolApiServer, SendRawTransactionValidityApiImpl,
     SendRawTransactionValidityApiServer, SendRawTransactionValidityOptions, Status,
     TransactionStatusApiImpl, TransactionStatusApiServer, TransactionStatusResponse,
-    VALIDITY_TX_PRE_EVEREST_RPC_ERROR, ValidityPoolFullData, ValidityTransactionPool,
+    VALIDITY_TX_PRE_EVEREST_RPC_ERROR, ValidityPoolFullData,
 };
 
 mod extension;

@@ -83,11 +83,12 @@ impl BaseNodeExtension for SendRawTransactionValidityExtension {
     fn apply(self: Box<Self>, builder: NodeHooks) -> NodeHooks {
         let config = self.config;
         builder.add_rpc_module(move |ctx: &mut BaseRpcContext<'_>| {
+            let transaction_sender = ctx.registry.eth_api().eth_api().tx_batch_sender().clone();
             let mut api = SendRawTransactionValidityApiImpl::with_validity_limits(
                 ctx.provider().clone(),
-                ctx.pool().clone(),
                 config.max_validity_predicates,
                 config.max_validity_expiry_secs,
+                transaction_sender,
             )
             .with_validity_signature_mode(config.validity_signature_mode);
             if let Some(url) = &config.sequencer_url {

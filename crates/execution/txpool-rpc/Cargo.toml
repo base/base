@@ -38,6 +38,7 @@ jsonrpsee.workspace = true
 
 # misc
 serde.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
@@ -45,18 +46,18 @@ tracing.workspace = true
 base-observability-events = { workspace = true, features = ["test-utils"] }
 base-common-consensus = { workspace = true, features = ["reth"] }
 base-execution-chainspec.workspace = true
+base-execution-evm.workspace = true
 base-test-utils.workspace = true
 
 eyre.workspace = true
 rstest.workspace = true
 metrics.workspace = true
-mockall.workspace = true
 httpmock.workspace = true
 alloy-eips.workspace = true
 serde_json.workspace = true
+reth-tasks.workspace = true
 alloy-signer.workspace = true
 alloy-signer-local.workspace = true
 metrics-util = { workspace = true, features = ["debugging"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 reth-transaction-pool = { workspace = true, features = ["test-utils"] }

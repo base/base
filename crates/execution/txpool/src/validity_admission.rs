@@ -1,4 +1,4 @@
-//! Diagnostics for validity-pool capacity and slot rejections (`-32003`).
+//! Diagnosed causes of validity-pool capacity and slot rejections (`-32003`, `txpool is full`).
 
 use alloy_primitives::{Address, TxHash, U256};
 use reth_transaction_pool::error::{PoolError, PoolErrorKind};
@@ -92,32 +92,21 @@ pub enum ValidityPoolFullReason {
     InsufficientCapacity,
 }
 
-/// Error returned when admitting a transaction into the validity pool.
-#[derive(Debug, thiserror::Error)]
-pub enum ValidityAdmissionError {
-    /// The validity pool rejected the transaction due to capacity or per-sender slot limits.
-    #[error("{reason}")]
-    PoolFull {
-        /// Hash of the rejected transaction.
-        hash: TxHash,
-        /// Diagnosed capacity or lane blocker.
-        reason: ValidityPoolFullReason,
-    },
-    /// Any other transaction pool rejection.
-    #[error(transparent)]
-    Pool(#[from] PoolError),
-}
+impl ValidityPoolFullReason {
+    /// Wraps the reason in the [`PoolError`] the pool returns for `hash`.
+    ///
+    /// The reason travels as [`PoolErrorKind::Other`] so it survives reth's shared insertion
+    /// sender, whose result type is a plain [`PoolError`]. Recover it with
+    /// [`Self::from_pool_error`].
+    pub fn into_pool_error(self, hash: TxHash) -> PoolError {
+        PoolError::other(hash, self)
+    }
 
-impl ValidityAdmissionError {
-    /// Collapses the error back into reth's [`PoolError`] representation.
-    pub fn into_pool_error(self) -> PoolError {
-        match self {
-            Self::Pool(error) => error,
-            Self::PoolFull {
-                hash,
-                reason: ValidityPoolFullReason::SenderSlotLimitReached { sender, .. },
-            } => PoolError::new(hash, PoolErrorKind::SpammerExceededCapacity(sender)),
-            Self::PoolFull { hash, .. } => PoolError::new(hash, PoolErrorKind::DiscardedOnInsert),
+    /// Returns the diagnosed reason carried by `error`, if the pool attached one.
+    pub fn from_pool_error(error: &PoolError) -> Option<Self> {
+        match &error.kind {
+            PoolErrorKind::Other(source) => source.downcast_ref::<Self>().copied(),
+            _ => None,
         }
     }
 }
