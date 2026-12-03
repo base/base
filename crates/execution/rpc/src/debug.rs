@@ -51,6 +51,9 @@ pub struct ProofsSyncStatus {
     earliest: Option<u64>,
     /// The latest block number for which proofs are available.
     latest: Option<u64>,
+    /// The stored hash at `latest`, read together with its height.
+    #[serde(rename = "latestHash", default)]
+    latest_hash: Option<B256>,
 }
 
 #[cfg_attr(not(test), rpc(server, namespace = "debug"))]
@@ -327,6 +330,7 @@ where
         Ok(ProofsSyncStatus {
             earliest: earliest.map(|(block_number, _)| block_number),
             latest: latest.map(|(block_number, _)| block_number),
+            latest_hash: latest.map(|(_, hash)| hash),
         })
     }
 }
