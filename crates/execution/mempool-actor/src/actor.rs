@@ -51,10 +51,6 @@ pub struct Actor {
     ring: VecDeque<Applied>,
     /// Transactions to check again at the end of the current message.
     rechecks: Vec<Arc<PooledTx>>,
-    /// Transactions whose check again could not read state, to check again once the head
-    /// moves. A pooled one stays pooled and Parked meanwhile; one a reorg or a resync took out
-    /// waits here, so no transaction is lost to a failed read.
-    deferred: Vec<Arc<PooledTx>>,
 }
 
 impl Actor {
@@ -70,7 +66,7 @@ impl Actor {
     ) -> Self {
         let pool = Pool::new(config, head.block().id, *head.env());
         let ring = VecDeque::from([Applied { block: head, consumed: Vec::new() }]);
-        Self { shared, max_build_txs, pool, ring, rechecks: Vec::new(), deferred: Vec::new() }
+        Self { shared, max_build_txs, pool, ring, rechecks: Vec::new() }
     }
 
     /// Handles messages until told to stop.
@@ -80,7 +76,7 @@ impl Actor {
                 Message::Build(request) => self.build(request),
                 Message::Chain => self.follow(),
                 Message::Report(report) => self.report(report),
-                Message::Rechecked(results) => self.rechecked(results),
+                Message::Rechecked(batch) => self.rechecked(batch),
                 Message::Admit(request) => self.admit(request),
                 Message::Audit(reply) => {
                     let _ = reply.send(self.audit());
@@ -144,38 +140,53 @@ impl Actor {
         }
     }
 
-    /// Files the results of checks again. A result from a head the pool has left is checked
-    /// again. A failed state read is a node fault (the node serves state at every block it
-    /// holds), logged, and the transaction is checked again once the head moves. A refusal
-    /// removes the transaction if the pool still holds it waiting for this check.
-    fn rechecked(&mut self, results: Vec<Rechecked>) {
-        let mut fxs = Vec::with_capacity(results.len());
-        let mut failed_reads = 0;
-        for (tx, result) in results {
-            match result {
-                Ok(checked) => {
-                    let (admission, fx) = self.pool.rechecked(checked);
-                    match admission {
-                        Admission::Held => {}
-                        Admission::Stale => self.rechecks.push(tx),
-                        Admission::NotNow(_) | Admission::Final(_) => {
-                            info!(tx = %tx.hash(), admission = ?admission, "pool refused a transaction checked again");
+    /// Files the results of checks again. A batch checked at a head the pool has left is
+    /// checked again whatever its results, since they say nothing of the pool's head. At the
+    /// pool's head, a refusal removes the transaction if the pool still holds it waiting for
+    /// this check, and so does a failed state read: the node serves state at its head, so the
+    /// failure is a node fault. Each batch logs its refusals and failed reads in one line each.
+    fn rechecked(&mut self, batch: Rechecked) {
+        if batch.at != self.pool.head() {
+            self.rechecks.extend(batch.txs);
+            return;
+        }
+        let mut fxs = Vec::with_capacity(batch.txs.len());
+        let (mut refused, mut failed_reads, mut read_error) = (0, 0, None);
+        match batch.results {
+            Ok(results) => {
+                for (tx, result) in batch.txs.iter().zip(results) {
+                    match result {
+                        Ok(checked) => {
+                            let (admission, fx) = self.pool.rechecked(checked);
+                            // `Stale` cannot happen: the batch was checked at the pool's head.
+                            if !matches!(admission, Admission::Held | Admission::Stale) {
+                                refused += 1;
+                            }
+                            fxs.push(fx);
+                        }
+                        Err(error) => {
+                            if let CheckError::State(error) = error {
+                                failed_reads += 1;
+                                read_error.get_or_insert(error);
+                            } else {
+                                refused += 1;
+                            }
+                            fxs.push(self.pool.refused(tx.hash()));
                         }
                     }
-                    fxs.push(fx);
-                }
-                Err(CheckError::State(error)) => {
-                    if failed_reads == 0 {
-                        warn!(error = %error, "state read failed checking transactions again");
-                    }
-                    failed_reads += 1;
-                    self.deferred.push(tx);
-                }
-                Err(error) => {
-                    info!(tx = %tx.hash(), error = %error, "transaction refused when checked again");
-                    fxs.push(self.pool.refused(tx.hash()));
                 }
             }
+            Err(error) => {
+                failed_reads = batch.txs.len();
+                read_error = Some(error);
+                fxs.extend(batch.txs.iter().map(|tx| self.pool.refused(tx.hash())));
+            }
+        }
+        if let Some(error) = read_error {
+            warn!(error = %error, txs = failed_reads, "state read failed at the pool's head: transactions checked again are refused");
+        }
+        if refused > 0 {
+            info!(txs = refused, "transactions refused when checked again");
         }
         self.shared.table.apply(&fxs);
         for fx in fxs {
@@ -233,7 +244,6 @@ impl Actor {
             }
         }
         *self.shared.head.lock() = *self.head_block().head();
-        self.rechecks.append(&mut self.deferred);
     }
 
     /// Walks parent links from `target` to a block in the ring, at most

@@ -3,12 +3,12 @@
 use core::num::NonZeroUsize;
 use std::{collections::VecDeque, sync::Arc};
 
-use base_mempool_check::{CheckError, PooledTx, StateError, Submission};
+use base_mempool_check::{CheckError, PooledTx, Submission};
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::oneshot;
 use tracing::debug;
 
-use crate::{Later, Refused, Shared, Verdict};
+use crate::{Later, Rechecked, Refused, Shared, Verdict};
 
 /// Transactions to check, at most [`crate::Mempool::ADMIT_BATCH`].
 #[derive(Debug)]
@@ -129,22 +129,12 @@ impl Worker {
     /// actor, without waiting for it.
     pub fn recheck(&self, txs: Vec<Arc<PooledTx>>) {
         let head = *self.shared.head.lock();
-        let results = match self.shared.chain.state(head.id().hash) {
-            Ok(state) => txs
-                .into_iter()
-                .map(|tx| {
-                    let result = self.shared.check.check(&head, &*state, tx.resubmission());
-                    (tx, result)
-                })
-                .collect(),
-            Err(error) => {
-                let error = error.to_string();
-                txs.into_iter()
-                    .map(|tx| (tx, Err(CheckError::State(StateError(error.clone().into())))))
-                    .collect()
-            }
-        };
-        self.shared.mailbox.rechecked(results);
+        let results = self.shared.chain.state(head.id().hash).map(|state| {
+            txs.iter()
+                .map(|tx| self.shared.check.check(&head, &*state, tx.resubmission()))
+                .collect()
+        });
+        self.shared.mailbox.rechecked(Rechecked { at: head.id(), txs, results });
     }
 
     /// Checks and admits `txs`, one verdict each, in order.
