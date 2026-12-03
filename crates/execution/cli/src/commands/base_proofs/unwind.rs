@@ -4,9 +4,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use base_common_consensus::BasePrimitives;
 use base_execution_chainspec::BaseChainSpec;
-use base_execution_trie::{
-    BaseProofsStorage, BaseProofsStore, MdbxProofsStorage, RocksdbProofsStorage,
-};
+use base_execution_trie::{BaseProofsStore, MdbxProofsStorage, RocksdbProofsStorage};
 use base_node_core::args::{ProofsHistoryDbBackend, ProofsHistoryRocksdbArgs};
 use clap::Parser;
 use reth_cli::chainspec::ChainSpecParser;
@@ -69,27 +67,28 @@ impl<C: ChainSpecParser<ChainSpec = BaseChainSpec>> UnwindCommand<C> {
         );
         proofs_history_db.ensure_storage_path_matches(&storage_path)?;
 
-        // Initialize the environment with read-only access
-        let Environment { provider_factory, .. } = env.init::<N>(AccessRights::RO, runtime)?;
+        // Read-only mode can only warn about static-file inconsistencies, so skip the slow scan.
+        let Environment { provider_factory, .. } =
+            env.init::<N>(AccessRights::RoInconsistent, runtime)?;
 
+        // The store is not wrapped in the metrics layer: it records one histogram entry per
+        // unwound item, which a deep unwind cannot afford.
         match proofs_history_db {
             ProofsHistoryDbBackend::Rocksdb => {
-                let storage: BaseProofsStorage<Arc<RocksdbProofsStorage>> = Arc::new(
+                let storage = Arc::new(
                     RocksdbProofsStorage::new_with_options(
                         &storage_path,
                         proofs_history_rocksdb.storage_options()?,
                     )
                     .map_err(|e| eyre::eyre!("Failed to create RocksdbProofsStorage: {e}"))?,
-                )
-                .into();
+                );
                 Self::unwind_storage(target, &provider_factory, storage)?;
             }
             ProofsHistoryDbBackend::Mdbx => {
-                let storage: BaseProofsStorage<Arc<MdbxProofsStorage>> = Arc::new(
+                let storage = Arc::new(
                     MdbxProofsStorage::new(&storage_path)
                         .map_err(|e| eyre::eyre!("Failed to create MdbxProofsStorage: {e}"))?,
-                )
-                .into();
+                );
                 Self::unwind_storage(target, &provider_factory, storage)?;
             }
         }
@@ -97,11 +96,7 @@ impl<C: ChainSpecParser<ChainSpec = BaseChainSpec>> UnwindCommand<C> {
         Ok(())
     }
 
-    fn unwind_storage<S, P>(
-        target: u64,
-        provider_factory: &P,
-        storage: BaseProofsStorage<Arc<S>>,
-    ) -> eyre::Result<()>
+    fn unwind_storage<S, P>(target: u64, provider_factory: &P, storage: Arc<S>) -> eyre::Result<()>
     where
         S: BaseProofsStore + 'static,
         P: BlockReader,
@@ -129,7 +124,7 @@ impl<C: ChainSpecParser<ChainSpec = BaseChainSpec>> UnwindCommand<C> {
     /// Validates that the target block number is within a valid range for unwinding.
     fn validate_unwind_range<Store: BaseProofsStore>(
         target: u64,
-        storage: &BaseProofsStorage<Store>,
+        storage: &Store,
     ) -> eyre::Result<bool> {
         let (Some((earliest, _)), Some((latest, _))) =
             (storage.get_earliest_block_number()?, storage.get_latest_block_number()?)

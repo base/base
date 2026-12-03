@@ -8,7 +8,7 @@ use tokio::{
 };
 use tracing::{info, warn};
 
-use crate::{BaseProofsStorage, BaseProofsStore, prune::BaseProofStoragePruner};
+use crate::{BaseProofsStore, prune::BaseProofStoragePruner};
 
 /// Maximum number of blocks pruned per storage commit.
 ///
@@ -32,7 +32,7 @@ where
 {
     /// Initialize a new [`BaseProofStoragePrunerTask`]
     pub const fn new(
-        provider: BaseProofsStorage<P>,
+        provider: P,
         hash_reader: H,
         retention_blocks: u64,
         task_run_interval: Duration,
