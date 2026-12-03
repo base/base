@@ -5,16 +5,16 @@ transaction is either Ready for the next block or Parked with its reasons.
 
 ## Overview
 
-Eight methods change the pool: `admit` a checked transaction; `rechecked` and `refused` to
-answer a check again; `extend` or `rewind` across a block; `set_env` for the next block;
-`report` a transaction the builder could not include; and `restart` at a block that does not
-follow the pool's blocks. Each returns exactly what it produced. None does I/O, reads a clock or takes a lock, so the pool
-is a deterministic function of the inputs it applied. The actor that owns it, the check that
+Eight methods change the pool: `admit` a checked transaction; `rechecked` and `refused` to answer a
+check again; `extend` or `rewind` across a block; `set_env` for the next block; `report` a
+transaction the builder could not include; and `restart` at a block that does not follow the pool's
+blocks. Each returns exactly what it produced. None does I/O, reads a clock or takes a lock, so the
+pool is a deterministic function of the inputs it applied. The actor that owns it, the check that
 builds `Checked` transactions, and the reth adapter live elsewhere. A build reads the Ready
-transactions best first with their standing (`Pool::ready`). Each lane's first Parked
-transaction, when only user conditions on state keys hold it, is `Wakeable`: a block's own writes
-can make it Ready. The pool derives that set when it settles a lane and reports every change to
-it in `Effects::wake`, which is the only source of the wake index the actor keeps.
+transactions best first with their standing (`Pool::ready`). Each lane's first Parked transaction,
+when only user conditions on state keys hold it, is `Wakeable`: a block's own writes can make it
+Ready. The pool derives that set when it settles a lane and reports every change to it in
+`Effects::wake`, which is the only source of the wake index the actor keeps.
 
 A transaction reaches the pool reduced to `Facts`: what inclusion consumes (`Slot`), the
 accounts it names and what each pays (`Accounts`), its protocol time window (`Window`), the
@@ -57,8 +57,8 @@ rules read nothing else.
 `Pool::audit` recomputes every derived value (lane prefixes, terms, funding sums, waits, order
 positions, condition truths, budget usage) from the stored transactions and reports the first
 mismatch. `tests/model.rs` drives the pool and a naive model through random admissions, blocks,
-rewinds, environment changes, reports and checks again, and compares every answer and the full state after
-each step. Raise the number of cases with `PROPTEST_CASES`.
+rewinds, environment changes, reports and checks again, and compares every answer and the full state
+after each step. Raise the number of cases with `PROPTEST_CASES`.
 
 `cargo bench -p base-mempool --features test-utils` measures admission, block application and
 reading the Ready list on a pool of 11,000 transactions.

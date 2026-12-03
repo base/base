@@ -89,12 +89,14 @@ impl Actor {
     /// Answers a build: moves the pool to the parent, sets the block's environment (the
     /// builder's attributes over the parent's), and hands over the Ready transactions.
     fn build(&mut self, request: BuildRequest) {
-        let parent = self
-            .shared
-            .chain
-            .block(request.parent)
-            .expect("the node holds the parent of every build (ChainSource contract)");
-        self.sync(parent);
+        if self.pool.head().hash != request.parent {
+            let parent = self
+                .shared
+                .chain
+                .block(request.parent)
+                .expect("the node holds the parent of every build (ChainSource contract)");
+            self.sync(parent);
+        }
         let env = Env {
             timestamp_ms: request.attributes.timestamp_ms,
             tx_gas_limit: request.attributes.tx_gas_limit,
@@ -165,9 +167,12 @@ impl Actor {
                     match result {
                         Ok(checked) => {
                             let (admission, fx) = self.pool.rechecked(checked);
-                            // `Stale` cannot happen: the batch was checked at the pool's head.
-                            if !matches!(admission, Admission::Held | Admission::Stale) {
-                                refused += 1;
+                            match admission {
+                                Admission::Held => {}
+                                Admission::Stale => {
+                                    unreachable!("the batch was checked at the pool's head")
+                                }
+                                Admission::NotNow(_) | Admission::Final(_) => refused += 1,
                             }
                             fxs.push(fx);
                         }
