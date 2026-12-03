@@ -83,7 +83,7 @@ jobs:
         if: matrix.target.os == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libclang-dev pkg-config ${{ steps.sp1.outputs.needed == 'true' && 'protobuf-compiler' || '' }}
+          sudo apt-get install -y libclang-dev pkg-config ${{ steps.sp1.outputs.needed == 'true' && 'protobuf-compiler libprotobuf-dev' || '' }}
 
       - name: Install system dependencies (macOS)
         if: matrix.target.os == 'macos' && matrix.binary == 'basectl' && steps.sp1.outputs.needed == 'true'
