@@ -72,7 +72,9 @@ can take the transaction. Parked admissions are left out: they wait on the chain
 The node uses `Mempool` (`start`, `submit`, `build`, `report`, `chain_changed`, the reads,
 `stop`) with `MempoolConfig`, `Threads` and `StartError`; it implements `ChainSource` and
 builds `ChainBlock`s; it gets `Verdict`s, `TxRecord`s, and `BuildView`s of `Candidate`s for
-its `BuildAttributes`. The other public types are the actor's parts.
+its `BuildAttributes`. The node keeps the pool in a `MempoolMode` (`Off`, `Shadow` next to
+its own pool, or `On`, building the blocks), set once in a `SharedMempool` after the pool
+started. The other public types are the actor's parts.
 
 ## Testing
 

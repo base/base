@@ -8,7 +8,8 @@ Block builder library for Base. Wires the native Base payload builder from `base
 ## Overview
 
 - **`NativePayloadServiceBuilder`**: Spawns the native payload builder behind reth's basic payload job generator, building one full block per payload job.
-- **`BuilderConfig`**: Builder settings shared between the payload service and the RPC extensions, including DA and gas limits, validity-predicate tuning, resource metering, and the rejection cache.
+- **`BuilderConfig`**: Builder settings shared between the payload service and the RPC extensions, including DA and gas limits, validity-predicate tuning, resource metering, the rejection cache, and the new mempool's slot.
+- **`MempoolFlag`**: How the node runs the new mempool (`base-mempool-actor`), set by `--mempool.mode`. `off` runs without it. `shadow` runs it next to the node's own pool, which builds the blocks; it never touches a block, and if it fails to start or panics the node runs without it. `on` builds the blocks from it, and a panic in it stops the node. The payload service starts it on the node's chain with `--mempool.workers` check workers (4 by default) and sets the shared slot once, before the RPC modules are built.
 - **`BuilderApiExtension`**: Registers the `base_insertValidatedTransaction` RPC endpoint.
 - **`SequencerLeadershipProbe`**: Polls the consensus node's `admin_sequencerActive` and opens the transaction event gate only while this sequencer is the active leader, so inactive builders do not journal the transactions every builder receives.
 - **`test_utils`**: Local node instances, chain drivers, transaction builders, and pool observers for integration tests (behind the `test-utils` feature).
