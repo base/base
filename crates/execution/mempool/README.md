@@ -5,9 +5,10 @@ transaction is either Ready for the next block or Parked with its reasons.
 
 ## Overview
 
-Five methods change the pool: `admit` a checked transaction, `extend` or `rewind` across a
-block, `set_env` for the next block, and `report` a transaction the builder could not include.
-Each returns exactly what it produced. None does I/O, reads a clock or takes a lock, so the pool
+Eight methods change the pool: `admit` a checked transaction; `rechecked` and `refused` to
+answer a check again; `extend` or `rewind` across a block; `set_env` for the next block;
+`report` a transaction the builder could not include; and `restart` at a block that does not
+follow the pool's blocks. Each returns exactly what it produced. None does I/O, reads a clock or takes a lock, so the pool
 is a deterministic function of the inputs it applied. The actor that owns it, the check that
 builds `Checked` transactions, and the reth adapter live elsewhere. A build reads the Ready
 transactions best first with their standing (`Pool::ready`). Each lane's first Parked
@@ -29,7 +30,8 @@ rules read nothing else.
   at the account cap too, so eviction never opens a nonce gap; every entry an eviction looks
   at, lane suffixes included, counts toward its scan limit. At the account cap, the victim is
   taken outside the newcomer's lane when possible. A base-fee move re-files only the
-  transactions whose rank formula changes.
+  transactions whose rank formula changes. A transaction being checked again is Parked, so a
+  full pool evicts it among the first; eviction is a removal, so it ends its identity.
 - **Conditions.** Every condition is indexed by the value it reads and the threshold where its
   truth flips, so a block visits only the conditions its changes flip. The ordered conditions
   a transaction puts on one field merge into one interval (the highest lower bound, the lowest
@@ -38,15 +40,24 @@ rules read nothing else.
   flip cap. A transaction the builder reported Unexplained waits until its lane's next nonce,
   the state of an account it charges, or a key one of its conditions reads changes; the base
   fee, the gas limit, its window and the prices have their own waits and do not release it.
+- **Checks again.** When a block changes the code of an account a transaction names, or the
+  rules (`Env::rules`) change, the transaction's check may answer differently. The pool marks
+  it (`Wait::Recheck`: Parked, in its place) and lists it in `Effects::rechecks`; the caller
+  checks it again at the head. `rechecked` files it again as it now checks and `refused`
+  removes it with `Removal::Refused`. A transaction's identity (arrival order, flip count,
+  lifetime) is fixed at its first entry and ends only at a removal: a check again keeps it.
 - **Chain.** A block is a list of values with their value before and after; extending applies
-  `after`, rewinding restores `before`.
+  `after`, rewinding restores `before`. `restart` drops every transaction with
+  `Removal::Resync` and starts empty at a block the pool cannot reach by extending or
+  rewinding; the caller checks each dropped transaction again, and each returns as a new
+  arrival.
 
 ## Testing
 
 `Pool::audit` recomputes every derived value (lane prefixes, terms, funding sums, waits, order
 positions, condition truths, budget usage) from the stored transactions and reports the first
 mismatch. `tests/model.rs` drives the pool and a naive model through random admissions, blocks,
-rewinds, environment changes and reports, and compares every answer and the full state after
+rewinds, environment changes, reports and checks again, and compares every answer and the full state after
 each step. Raise the number of cases with `PROPTEST_CASES`.
 
 `cargo bench -p base-mempool --features test-utils` measures admission, block application and

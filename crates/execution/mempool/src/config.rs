@@ -25,7 +25,8 @@ pub struct Config {
     /// A transaction is removed once its conditions flipped this many times.
     pub max_flips: NonZeroU16,
     /// Percentage by which a replacement must raise both the fee cap and the tip cap, except
-    /// when a validity transaction replaces a validity transaction (see [`Self::allows_replacement`]).
+    /// when a validity transaction replaces a validity transaction (see
+    /// [`Self::allows_replacement`]).
     pub replacement_bump_percent: u32,
     /// Most distinct fields conditions may read in one storage slot, across the pool.
     pub max_fields_per_slot: usize,

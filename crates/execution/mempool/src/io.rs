@@ -60,7 +60,8 @@ pub enum Removal {
     Evicted,
     /// Its conditions flipped too many times without inclusion.
     Flapping,
-    /// Checked again, after the code of an account it names or the rules changed, and refused.
+    /// Checked again, after the code of an account it names or the rules changed, and refused,
+    /// or the check could not finish.
     Refused,
     /// The pool lost track of the chain and dropped every transaction; each is checked again
     /// at the new head and returns as a new arrival.
@@ -155,7 +156,9 @@ pub enum Alert {
 /// Everything an input changed, for the read table, listeners, the forwarder and metrics.
 #[derive(Debug)]
 pub struct Effects<T> {
-    /// The transaction the input added, filed Parked until [`Self::moved`] lists it Ready.
+    /// The transaction the input added, filed Parked until [`Self::moved`] lists it Ready. A
+    /// transaction checked again is listed too: [`Pool::rechecked`](crate::Pool::rechecked)
+    /// files it again, under the same hash and identity, as it now checks.
     pub added: Option<Arc<T>>,
     /// Transactions whose status changed. A new transaction is listed only if it is Ready: the
     /// [`Admission::Held`] answer already says it is in the pool, Parked until listed.
