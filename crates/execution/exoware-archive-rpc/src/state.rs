@@ -8,7 +8,9 @@ use std::{
 
 use alloy_consensus::constants::KECCAK_EMPTY;
 use alloy_primitives::{Address, B256, BlockNumber, Bytes, StorageKey, StorageValue};
-use base_exoware_archive::{AccountInfo, ArchiveError, ArchiveRequest, ExowareSession};
+use base_exoware_archive::{
+    AccountInfo, ArchiveError, ArchiveRequest, ExecutionState, ExowareSession,
+};
 use reth_primitives_traits::{Account, Bytecode};
 use reth_storage_api::{
     AccountReader, BlockHashReader, BytecodeReader, HashedPostStateProvider, StateProofProvider,
@@ -65,6 +67,10 @@ pub struct ArchiveStateProvider<P> {
     pub deadline: Instant,
     /// First failure of the execution.
     pub failure: ExecutionFailure,
+    /// Changeset prefetch and row cache budget; 0 reads every key by the point path.
+    pub prefetch_bytes: usize,
+    /// The execution's prefetched changesets and row cache, built on its first state read.
+    pub prefetched: Arc<tokio::sync::OnceCell<ExecutionState>>,
 }
 
 impl<P> fmt::Debug for ArchiveStateProvider<P> {
@@ -123,8 +129,22 @@ impl<P: ArchiveProvider> ArchiveStateProvider<P> {
 impl<P: ArchiveProvider> AccountReader for ArchiveStateProvider<P> {
     fn basic_account(&self, address: &Address) -> ProviderResult<Option<Account>> {
         let (address, number) = (*address, self.number);
+        let (budget, prefetched) = (self.prefetch_bytes, Arc::clone(&self.prefetched));
         self.read(move |archive, request| async move {
-            archive.reader().await?.account_at_in(&request, address, number).await
+            let reader = archive.reader().await?;
+            if let Some(state) = prefetched.get() {
+                return reader.account_at_cached(&request, state, address).await;
+            }
+            if budget == 0 {
+                return reader.account_at_in(&request, address, number).await;
+            }
+            // The first read builds the prefetch while it reads its own key by the point path,
+            // which is exact on its own, so the prefetch adds no round trip.
+            let (_, point) = tokio::join!(
+                prefetched.get_or_init(|| reader.prefetch_in(&request, number, budget)),
+                reader.account_at_in(&request, address, number)
+            );
+            point
         })
         .map(|info| info.map(Self::account))
     }
@@ -137,8 +157,22 @@ impl<P: ArchiveProvider> StateProvider for ArchiveStateProvider<P> {
         storage_key: StorageKey,
     ) -> ProviderResult<Option<StorageValue>> {
         let number = self.number;
+        let (budget, prefetched) = (self.prefetch_bytes, Arc::clone(&self.prefetched));
         self.read(move |archive, request| async move {
-            archive.reader().await?.storage_at_in(&request, account, storage_key, number).await
+            let reader = archive.reader().await?;
+            if let Some(state) = prefetched.get() {
+                return reader.storage_at_cached(&request, state, account, storage_key).await;
+            }
+            if budget == 0 {
+                return reader.storage_at_in(&request, account, storage_key, number).await;
+            }
+            // The first read builds the prefetch while it reads its own key by the point path,
+            // which is exact on its own, so the prefetch adds no round trip.
+            let (_, point) = tokio::join!(
+                prefetched.get_or_init(|| reader.prefetch_in(&request, number, budget)),
+                reader.storage_at_in(&request, account, storage_key, number)
+            );
+            point
         })
         .map(Some)
     }

@@ -786,6 +786,7 @@ async fn execution_paused_across_an_archive_prune_is_refused() {
             retention: RetentionCache::new(RETENTION_TTL),
             executor: Arc::new(ArchiveExecutor::new().expect("runtime")),
             execution_budget: Duration::from_secs(120),
+            prefetch_bytes: base_exoware_archive::DEFAULT_PREFETCH_BYTES,
         };
         let bob_posting = ArchiveKey::state(&StateKey::account(Account::Bob.address()), 0);
         assert!(
@@ -1383,6 +1384,21 @@ async fn check_failure_mid_execution(
         .put(&[(ArchiveKey::state(&StateKey::storage(contract, B256::ZERO), 0), vec![0xff].into())])
         .await
         .expect("corrupt the posting");
+    // Executions prefetch the changesets after their base block and answer a key changed there
+    // without its posting. A bad prefetched row ends the window, so corrupting segment 0's
+    // storage changesets sends the slot read to its posting, as an execution with no window.
+    let mut changesets = Vec::new();
+    for number in 1..=BLOCKS_PER_SEGMENT {
+        let key = ArchiveKey::block(Family::StorageChanges, number);
+        let row = store.session().get(&key).await.expect("changeset read");
+        changesets.push((
+            key,
+            row.unwrap_or_else(|| panic!("block {number} has a storage changeset row")),
+        ));
+    }
+    let corrupt: Vec<_> =
+        changesets.iter().map(|(key, _)| (key.clone(), vec![0xff].into())).collect();
+    store.put(&corrupt).await.expect("corrupt the storage changesets");
     for (method, params) in requests {
         let value = call(client, method, params.clone()).await;
         assert_eq!(
@@ -1391,6 +1407,7 @@ async fn check_failure_mid_execution(
             "{method} {params} over a corrupt posting is 4444 naming the posting"
         );
     }
+    store.put(&changesets).await.expect("restore the storage changesets");
 }
 
 /// A read failure only trace output reaches: block 3's archived changeset gives a fee

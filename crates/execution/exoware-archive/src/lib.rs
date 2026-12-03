@@ -70,8 +70,9 @@ pub use publisher::{
 mod reader;
 pub use reader::{
     ArchiveReader, ArchiveRequest, ArchiveSnapshot, ArchivedBlock, ArchivedLog,
-    ArchivedTransaction, DEFAULT_MAX_LOG_ALTERNATIVES, DEFAULT_MAX_LOG_CANDIDATES, HEADER_PAGE,
-    LOG_BLOCKS_PER_READ, LogFilter, ReaderLimits,
+    ArchivedTransaction, ChangesetWindow, DEFAULT_MAX_LOG_ALTERNATIVES, DEFAULT_MAX_LOG_CANDIDATES,
+    DEFAULT_PREFETCH_BYTES, ExecutionState, HEADER_PAGE, LOG_BLOCKS_PER_READ, LogFilter,
+    PREFETCH_BLOCKS, ReaderLimits, RowCache,
 };
 
 mod audit;

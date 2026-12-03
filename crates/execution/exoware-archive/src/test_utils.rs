@@ -660,6 +660,12 @@ pub struct FaultyStore<S> {
     pub get_many_keys: Arc<Mutex<Vec<usize>>>,
     /// Keys of every `get` (through any session), in call order.
     pub get_keys: Arc<Mutex<Vec<Bytes>>>,
+    /// Start keys of every `range` and `range_within` (through any session), in call order.
+    pub range_starts: Arc<Mutex<Vec<Bytes>>>,
+    /// Key and value bytes returned by every read (through any session).
+    pub bytes_read: Arc<AtomicUsize>,
+    /// Fixed delay before every read (through any session), standing in for a round trip.
+    pub read_delay: Arc<Mutex<Duration>>,
     /// Barrier the first put waits on.
     pub first_put_barrier: Option<Arc<tokio::sync::Barrier>>,
     /// Whether the first put has passed the barrier.
@@ -681,6 +687,9 @@ impl<S> FaultyStore<S> {
             failing_reads: Arc::new(AtomicUsize::new(0)),
             get_many_keys: Arc::new(Mutex::new(Vec::new())),
             get_keys: Arc::new(Mutex::new(Vec::new())),
+            range_starts: Arc::new(Mutex::new(Vec::new())),
+            bytes_read: Arc::new(AtomicUsize::new(0)),
+            read_delay: Arc::new(Mutex::new(Duration::ZERO)),
             first_put_barrier: None,
             barrier_passed: AtomicBool::new(false),
             injections: Mutex::new(Vec::new()),
@@ -726,6 +735,21 @@ impl<S> FaultyStore<S> {
         std::mem::take(&mut *self.get_keys.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
+    /// Takes the start keys of the `range` and `range_within` calls seen since the last take.
+    pub fn take_ranges(&self) -> Vec<Bytes> {
+        std::mem::take(&mut *self.range_starts.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Takes the bytes read since the last take.
+    pub fn take_bytes_read(&self) -> usize {
+        self.bytes_read.swap(0, Ordering::SeqCst)
+    }
+
+    /// Delays every later read by `delay`.
+    pub fn set_read_delay(&self, delay: Duration) {
+        *self.read_delay.lock().unwrap_or_else(PoisonError::into_inner) = delay;
+    }
+
     /// Rows of every put attempt so far, including faulted ones.
     pub fn put_rows(&self) -> Vec<Vec<(Bytes, Bytes)>> {
         self.put_log.lock().unwrap_or_else(PoisonError::into_inner).clone()
@@ -748,6 +772,12 @@ pub struct FaultySession<Sess> {
     pub get_many_keys: Arc<Mutex<Vec<usize>>>,
     /// Shared `get` key log.
     pub get_keys: Arc<Mutex<Vec<Bytes>>>,
+    /// Shared range start-key log.
+    pub range_starts: Arc<Mutex<Vec<Bytes>>>,
+    /// Shared read byte count.
+    pub bytes_read: Arc<AtomicUsize>,
+    /// Shared read delay.
+    pub read_delay: Arc<Mutex<Duration>>,
 }
 
 impl<Sess> FaultySession<Sess> {
@@ -759,6 +789,20 @@ impl<Sess> FaultySession<Sess> {
             .is_ok();
         if failed { Err(ArchiveError::store(op, "injected read failure")) } else { Ok(()) }
     }
+
+    /// Waits out the configured read delay.
+    pub async fn delay(&self) {
+        let delay = *self.read_delay.lock().unwrap_or_else(PoisonError::into_inner);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    /// Adds the bytes of `rows` to the read byte count.
+    pub fn count_rows<'a>(&self, rows: impl IntoIterator<Item = (&'a Bytes, &'a Bytes)>) {
+        let bytes: usize = rows.into_iter().map(|(k, v)| k.len() + v.len()).sum();
+        self.bytes_read.fetch_add(bytes, Ordering::SeqCst);
+    }
 }
 
 #[async_trait]
@@ -766,13 +810,21 @@ impl<Sess: StoreSession> StoreSession for FaultySession<Sess> {
     async fn get(&self, key: &Bytes) -> Result<Option<Bytes>, ArchiveError> {
         self.get_keys.lock().unwrap_or_else(PoisonError::into_inner).push(key.clone());
         self.fail("get")?;
-        self.inner.get(key).await
+        self.delay().await;
+        let value = self.inner.get(key).await?;
+        if let Some(value) = &value {
+            self.count_rows([(key, value)]);
+        }
+        Ok(value)
     }
 
     async fn get_many(&self, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>, ArchiveError> {
         self.get_many_keys.lock().unwrap_or_else(PoisonError::into_inner).push(keys.len());
         self.fail("get_many")?;
-        self.inner.get_many(keys).await
+        self.delay().await;
+        let values = self.inner.get_many(keys).await?;
+        self.count_rows(keys.iter().zip(&values).filter_map(|(k, v)| Some((k, v.as_ref()?))));
+        Ok(values)
     }
 
     async fn range(
@@ -782,8 +834,27 @@ impl<Sess: StoreSession> StoreSession for FaultySession<Sess> {
         limit: usize,
         mode: RangeMode,
     ) -> Result<Vec<(Bytes, Bytes)>, ArchiveError> {
+        self.range_starts.lock().unwrap_or_else(PoisonError::into_inner).push(start.clone());
         self.fail("range")?;
-        self.inner.range(start, end, limit, mode).await
+        self.delay().await;
+        let rows = self.inner.range(start, end, limit, mode).await?;
+        self.count_rows(rows.iter().map(|(k, v)| (k, v)));
+        Ok(rows)
+    }
+
+    async fn range_within(
+        &self,
+        start: &Bytes,
+        end: &Bytes,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<(Vec<(Bytes, Bytes)>, bool), ArchiveError> {
+        self.range_starts.lock().unwrap_or_else(PoisonError::into_inner).push(start.clone());
+        self.fail("range")?;
+        self.delay().await;
+        let (rows, cut) = self.inner.range_within(start, end, limit, max_bytes).await?;
+        self.count_rows(rows.iter().map(|(k, v)| (k, v)));
+        Ok((rows, cut))
     }
 }
 
@@ -797,6 +868,9 @@ impl<S: ArchiveStore> ArchiveStore for FaultyStore<S> {
             failing_reads: Arc::clone(&self.failing_reads),
             get_many_keys: Arc::clone(&self.get_many_keys),
             get_keys: Arc::clone(&self.get_keys),
+            range_starts: Arc::clone(&self.range_starts),
+            bytes_read: Arc::clone(&self.bytes_read),
+            read_delay: Arc::clone(&self.read_delay),
         }
     }
 

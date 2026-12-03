@@ -24,12 +24,12 @@ use base_common_consensus::{BaseReceipt, BaseTimeUpdateTx, BaseTxEnvelope};
 use bytes::Bytes;
 use exoware_sdk::RangeMode;
 use roaring::RoaringBitmap;
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 use crate::{
-    AccountInfo, ArchiveConfig, ArchiveError, ArchiveKey, ArchiveMetrics, ArchiveStore, BlockBody,
-    BlockCodec, BlockVerifier, ExowareArchive, Family, NodeState, OffsetSet, PartAssembly,
-    SegmentMarker, StateKey, StoreSession, ValueParts,
+    AccountChange, AccountInfo, ArchiveConfig, ArchiveError, ArchiveKey, ArchiveMetrics,
+    ArchiveStore, BlockBody, BlockCodec, BlockVerifier, ExowareArchive, Family, NodeState,
+    OffsetSet, PartAssembly, SegmentMarker, StateKey, StorageChange, StoreSession, ValueParts,
 };
 
 /// Default maximum address plus topic alternatives in one log query.
@@ -40,6 +40,14 @@ pub const DEFAULT_MAX_LOG_CANDIDATES: usize = 10_000;
 
 /// Headers read per range page of a wildcard log scan.
 pub const HEADER_PAGE: u64 = 1_024;
+
+/// Blocks after the base block whose changesets one execution prefetches (see
+/// [`ExecutionState`]).
+pub const PREFETCH_BLOCKS: u64 = 8;
+
+/// Default byte budget of one execution's prefetched changesets, and separately of its
+/// changeset row cache (see [`ExecutionState`]).
+pub const DEFAULT_PREFETCH_BYTES: usize = 4 * 1024 * 1024;
 
 /// Candidate blocks whose header, body and receipts a log query reads per `get_many`. Each
 /// chunk is decoded, verified and filtered, then dropped, so a query holds at most this many
@@ -94,6 +102,141 @@ impl<Sess> ArchiveRequest<Sess> {
     /// Records that the request read block `number`.
     pub fn touch(&self, number: u64) {
         self.lowest_block.fetch_min(number, Ordering::Relaxed);
+    }
+}
+
+/// One family's changesets of blocks `base + 1..=frontier`, prefetched for an execution over
+/// the state at the end of `base`: each key they change, with its before-value in the
+/// earliest of those blocks that changes it. That block is the key's first change after
+/// `base`, so its before-value is the key's value at the end of `base`. A key absent from the
+/// map did not change in `base + 1..=frontier`, so its first change after `base` is its first
+/// change after `frontier`.
+#[derive(Debug, Clone)]
+pub struct ChangesetWindow<K, V> {
+    /// Last block of the contiguous, fully decoded prefix; `base` when none was admitted.
+    pub frontier: u64,
+    /// Before-value of each changed key in its earliest block of the window.
+    pub values: HashMap<K, V>,
+}
+
+impl<K: std::hash::Hash + Eq, V> ChangesetWindow<K, V> {
+    /// A window that proves nothing past `base`.
+    pub fn empty(base: u64) -> Self {
+        Self { frontier: base, values: HashMap::new() }
+    }
+
+    /// Builds the window from the decoded rows of blocks `base + 1..=frontier`, in block order:
+    /// the earliest row holding a key gives its value; later rows never overwrite it.
+    pub fn from_rows(base: u64, rows: Vec<Vec<(K, V)>>) -> Self {
+        let entries = rows.iter().map(Vec::len).sum();
+        let mut values = HashMap::with_capacity(entries);
+        let frontier = base + rows.len() as u64;
+        for row in rows {
+            for (key, value) in row {
+                values.entry(key).or_insert(value);
+            }
+        }
+        Self { frontier, values }
+    }
+
+    /// Estimated resident bytes of a map of `entries` entries of this window, including the
+    /// table's spare capacity and its control bytes.
+    pub const fn map_bytes(entries: usize) -> usize {
+        let buckets = if entries == 0 {
+            0
+        } else if entries < 4 {
+            4
+        } else if entries < 8 {
+            8
+        } else {
+            (entries.saturating_mul(8) / 7).next_power_of_two()
+        };
+        buckets.saturating_mul(size_of::<(K, V)>() + 1)
+    }
+}
+
+/// Decoded changeset rows an execution read, by family and block, within a byte budget.
+/// Only fully assembled rows below [`crate::VALUE_PART_LEN`] are admitted.
+#[derive(Debug, Default)]
+pub struct RowCache {
+    /// Account changeset rows by block.
+    pub accounts: HashMap<u64, Arc<Vec<AccountChange>>>,
+    /// Storage changeset rows by block.
+    pub storage: HashMap<u64, Arc<Vec<StorageChange>>>,
+    /// Estimated resident bytes of the admitted rows.
+    pub bytes: usize,
+}
+
+impl RowCache {
+    /// Estimated resident bytes of a decoded row of `capacity` entries of `T`, plus its map
+    /// entry.
+    pub const fn row_bytes<T>(capacity: usize) -> usize {
+        capacity
+            .saturating_mul(size_of::<T>())
+            .saturating_add(size_of::<Vec<T>>() + size_of::<(u64, Arc<Vec<T>>)>() * 2)
+    }
+
+    /// Admits `row` of block `block` into `rows` when it fits in `budget`; returns whether it
+    /// was admitted.
+    pub fn admit<T>(
+        rows: &mut HashMap<u64, Arc<Vec<T>>>,
+        bytes: &mut usize,
+        budget: usize,
+        block: u64,
+        row: &Arc<Vec<T>>,
+    ) -> bool {
+        let cost = Self::row_bytes::<T>(row.capacity());
+        if bytes.saturating_add(cost) > budget {
+            return false;
+        }
+        *bytes += cost;
+        rows.insert(block, Arc::clone(row));
+        true
+    }
+}
+
+/// Request-local state of one execution over the state at the end of `base`: the
+/// changesets of the blocks right after `base`, prefetched once, the changeset rows its
+/// later reads decode, and the node's verified archive head. Built by
+/// [`ArchiveReader::prefetch_in`]; read through [`ArchiveReader::account_at_cached`] and
+/// [`ArchiveReader::storage_at_cached`], which answer exactly what
+/// [`ArchiveReader::account_at_in`] and [`ArchiveReader::storage_at_in`] answer.
+#[derive(Debug)]
+pub struct ExecutionState {
+    /// Block whose post-state the execution reads.
+    pub base: u64,
+    /// Byte budget of the prefetched windows, and separately of the row cache.
+    pub budget: usize,
+    /// Prefetched account changes.
+    pub accounts: ChangesetWindow<Address, Option<AccountInfo>>,
+    /// Prefetched storage changes.
+    pub storage: ChangesetWindow<(Address, B256), U256>,
+    /// Changeset rows read past the windows.
+    pub rows: Mutex<RowCache>,
+    /// The archive head once the node's hash at it matched the marker.
+    pub node_head: std::sync::OnceLock<u64>,
+}
+
+impl ExecutionState {
+    /// State with no prefetched window: every read takes the point path.
+    pub fn unprefetched(base: u64, budget: usize) -> Self {
+        Self {
+            base,
+            budget,
+            accounts: ChangesetWindow::empty(base),
+            storage: ChangesetWindow::empty(base),
+            rows: Mutex::default(),
+            node_head: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Estimated resident bytes of both windows.
+    pub fn window_bytes(&self) -> usize {
+        let accounts = self.accounts.values.capacity();
+        let storage = self.storage.values.capacity();
+        let account_entry = size_of::<(Address, Option<AccountInfo>)>() + 1;
+        let storage_entry = size_of::<((Address, B256), U256)>() + 1;
+        accounts.saturating_mul(account_entry).saturating_add(storage.saturating_mul(storage_entry))
     }
 }
 
@@ -253,8 +396,9 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         })
     }
 
-    /// Ends a request: rereads the highest marker in the request's session and fails with
-    /// [`ArchiveError::Pruned`] if the retention window moved past a block the request read.
+    /// Ends a request: with retention configured, rereads the highest marker in the request's
+    /// session and fails with [`ArchiveError::Pruned`] if the retention window moved past a
+    /// block the request read.
     /// Records verification faults.
     pub async fn conclude<T>(
         &self,
@@ -262,7 +406,9 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         result: Result<T, ArchiveError>,
     ) -> Result<T, ArchiveError> {
         let lowest = request.lowest_block.load(Ordering::Relaxed);
-        if lowest != u64::MAX {
+        // Without retention the earliest block never moves, and `check_range` already held
+        // every touched block to it: the reread could not refuse anything.
+        if lowest != u64::MAX && self.config.retain_segments.is_some() {
             let highest = ExowareArchive::<S>::highest_marker(&request.session).await?;
             let earliest =
                 self.config.first_block(self.config.earliest_segment(highest.map(|h| h.segment)));
@@ -794,6 +940,7 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         let snapshot =
             request.snapshot.ok_or(ArchiveError::NotArchived { block: 0, highest: None })?;
         let highest = self.config.last_block(snapshot.highest_segment);
+        ArchiveMetrics::node_head_checks().increment(1);
         let node_hash = self.node.canonical_hash(highest).await?;
         if node_hash != Some(snapshot.marker.last_hash) {
             return Err(ArchiveError::unavailable(
@@ -818,6 +965,7 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
             self.first_change_in(request, &StateKey::account(address), block).await?
         else {
             let highest = self.require_node_at_highest(request).await?;
+            ArchiveMetrics::node_state_reads().increment(1);
             return self.node.account_at(highest, address).await;
         };
         let raw = request.session.get(&ArchiveKey::block(Family::AccountChanges, change)).await?;
@@ -847,6 +995,7 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         let key = StateKey::storage(address, slot);
         let Some(change) = self.first_change_in(request, &key, block).await? else {
             let highest = self.require_node_at_highest(request).await?;
+            ArchiveMetrics::node_state_reads().increment(1);
             return self.node.storage_at(highest, address, slot).await;
         };
         let raw = request.session.get(&ArchiveKey::block(Family::StorageChanges, change)).await?;
@@ -861,6 +1010,234 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
             )
         })?;
         Ok(changes[index].before)
+    }
+
+    /// Prefetches, for an execution over the state at the end of `base`, the account and
+    /// storage changesets of blocks `base + 1..=min(base + PREFETCH_BLOCKS, H)`: one bounded
+    /// range read per family, issued together. Each family's window is the contiguous prefix
+    /// of rows that are present, complete in their base row, decodable and within `budget`
+    /// (decoded rows plus the window's map, both families together); the first row that is
+    /// not ends it. A failed read, a missing, continued, corrupt or over-budget row never fails
+    /// the execution: it only ends the window, and later reads of the keys it might hold take
+    /// the point path. `budget` 0 prefetches nothing.
+    pub async fn prefetch_in(
+        &self,
+        request: &ArchiveRequest<S::Session>,
+        base: u64,
+        budget: usize,
+    ) -> ExecutionState {
+        let mut state = ExecutionState::unprefetched(base, budget);
+        let Some(highest) = self.highest_block(request) else { return state };
+        let last = base.saturating_add(PREFETCH_BLOCKS).min(highest);
+        if budget == 0 || last <= base || self.check_range(request, base).is_err() {
+            return state;
+        }
+        let (accounts, storage) = tokio::join!(
+            self.speculative_rows(request, Family::AccountChanges, base, last, budget),
+            self.speculative_rows(request, Family::StorageChanges, base, last, budget),
+        );
+        let mut used = 0usize;
+        let accounts =
+            Self::admit_rows(Family::AccountChanges, base, accounts, &mut used, budget, |raw| {
+                BlockCodec::decode_account_changes(raw)
+                    .map(|row| row.into_iter().map(|c| (c.address, c.before)).collect::<Vec<_>>())
+            });
+        let storage =
+            Self::admit_rows(Family::StorageChanges, base, storage, &mut used, budget, |raw| {
+                BlockCodec::decode_storage_changes(raw).map(|row| {
+                    row.into_iter().map(|c| ((c.address, c.slot), c.before)).collect::<Vec<_>>()
+                })
+            });
+        state.accounts = ChangesetWindow::from_rows(base, accounts);
+        state.storage = ChangesetWindow::from_rows(base, storage);
+        state
+    }
+
+    /// The base rows of `family` for blocks `base + 1..=last` from one range read that stops
+    /// once its values pass `budget` bytes, in key order; empty when the read fails. Callers
+    /// check contiguity and completeness.
+    pub async fn speculative_rows(
+        &self,
+        request: &ArchiveRequest<S::Session>,
+        family: Family,
+        base: u64,
+        last: u64,
+        budget: usize,
+    ) -> Vec<(Bytes, Bytes)> {
+        let start = ArchiveKey::block(family, base + 1);
+        let end = ArchiveKey::block(family, last);
+        let limit = (last - base) as usize;
+        match request.session.range_within(&start, &end, limit, budget).await {
+            Ok((rows, _)) => rows,
+            Err(err) => {
+                debug!(family = family.name(), error = %err, "changeset prefetch failed");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Admits the longest prefix of `rows` that holds the `family` base rows of blocks
+    /// `base + 1, base + 2, …` in turn, each complete in its base row, decoding with `decode`,
+    /// and keeping `used` (the decoded entries plus the map they need) within `budget`.
+    pub fn admit_rows<K: std::hash::Hash + Eq, V>(
+        family: Family,
+        base: u64,
+        rows: Vec<(Bytes, Bytes)>,
+        used: &mut usize,
+        budget: usize,
+        decode: impl Fn(&[u8]) -> Result<Vec<(K, V)>, ArchiveError>,
+    ) -> Vec<Vec<(K, V)>> {
+        let mut out = Vec::new();
+        let mut entries = 0usize;
+        for (expected, (key, value)) in (base + 1..).zip(rows) {
+            if ArchiveKey::family(&key) != Some(family)
+                || ArchiveKey::part(&key).is_some()
+                || ArchiveKey::number(&key) != Some(expected)
+                || value.len() >= crate::VALUE_PART_LEN
+            {
+                break;
+            }
+            let Ok(row) = decode(&value) else { break };
+            let row_bytes = row.capacity().saturating_mul(size_of::<(K, V)>());
+            let map = ChangesetWindow::<K, V>::map_bytes(entries + row.len())
+                .saturating_sub(ChangesetWindow::<K, V>::map_bytes(entries));
+            let cost = row_bytes.saturating_add(map);
+            if used.saturating_add(cost) > budget {
+                break;
+            }
+            *used += cost;
+            entries += row.len();
+            out.push(row);
+        }
+        out
+    }
+
+    /// [`Self::account_at_in`] for an execution with prefetched `state` at `state.base`: a
+    /// key in the account window is answered from it; any other takes the two-step lookup from
+    /// the window's frontier, reading changeset rows through the execution's row cache.
+    pub async fn account_at_cached(
+        &self,
+        request: &ArchiveRequest<S::Session>,
+        state: &ExecutionState,
+        address: Address,
+    ) -> Result<Option<AccountInfo>, ArchiveError> {
+        self.check_range(request, state.base)?;
+        if let Some(before) = state.accounts.values.get(&address) {
+            return Ok(*before);
+        }
+        let key = StateKey::account(address);
+        let Some(change) = self.first_change_in(request, &key, state.accounts.frontier).await?
+        else {
+            let highest = self.node_head(request, state).await?;
+            ArchiveMetrics::node_state_reads().increment(1);
+            return self.node.account_at(highest, address).await;
+        };
+        let changes = self.account_changes_cached(request, state, change).await?;
+        let index = changes.binary_search_by_key(&address, |c| c.address).map_err(|_| {
+            ArchiveError::unavailable(
+                Family::AccountChanges,
+                format!(
+                    "block {change} is indexed as changing {address} but its changeset lacks it"
+                ),
+            )
+        })?;
+        Ok(changes[index].before)
+    }
+
+    /// [`Self::storage_at_in`] for an execution with prefetched `state`, as
+    /// [`Self::account_at_cached`].
+    pub async fn storage_at_cached(
+        &self,
+        request: &ArchiveRequest<S::Session>,
+        state: &ExecutionState,
+        address: Address,
+        slot: B256,
+    ) -> Result<U256, ArchiveError> {
+        self.check_range(request, state.base)?;
+        if let Some(before) = state.storage.values.get(&(address, slot)) {
+            return Ok(*before);
+        }
+        let key = StateKey::storage(address, slot);
+        let Some(change) = self.first_change_in(request, &key, state.storage.frontier).await?
+        else {
+            let highest = self.node_head(request, state).await?;
+            ArchiveMetrics::node_state_reads().increment(1);
+            return self.node.storage_at(highest, address, slot).await;
+        };
+        let changes = self.storage_changes_cached(request, state, change).await?;
+        let index = changes
+            .binary_search_by_key(&(address, slot), |c| (c.address, c.slot))
+            .map_err(|_| {
+                ArchiveError::unavailable(
+                    Family::StorageChanges,
+                    format!(
+                        "block {change} is indexed as changing {address} {slot} but its \
+                         changeset lacks it"
+                    ),
+                )
+            })?;
+        Ok(changes[index].before)
+    }
+
+    /// The archive head, checked against the node's hash once per execution.
+    pub async fn node_head(
+        &self,
+        request: &ArchiveRequest<S::Session>,
+        state: &ExecutionState,
+    ) -> Result<u64, ArchiveError> {
+        if let Some(highest) = state.node_head.get() {
+            return Ok(*highest);
+        }
+        let highest = self.require_node_at_highest(request).await?;
+        Ok(*state.node_head.get_or_init(|| highest))
+    }
+
+    /// Block `block`'s account changes, from the execution's row cache or read and admitted.
+    pub async fn account_changes_cached(
+        &self,
+        request: &ArchiveRequest<S::Session>,
+        state: &ExecutionState,
+        block: u64,
+    ) -> Result<Arc<Vec<AccountChange>>, ArchiveError> {
+        let cached =
+            state.rows.lock().unwrap_or_else(PoisonError::into_inner).accounts.get(&block).cloned();
+        if let Some(row) = cached {
+            return Ok(row);
+        }
+        let family = Family::AccountChanges;
+        let raw = request.session.get(&ArchiveKey::block(family, block)).await?;
+        let raw = Self::require_block_row(&request.session, raw, family, block).await?;
+        let row = Arc::new(BlockCodec::decode_account_changes(&raw).map_err(Self::integrity)?);
+        if raw.len() < crate::VALUE_PART_LEN {
+            let mut rows = state.rows.lock().unwrap_or_else(PoisonError::into_inner);
+            let RowCache { accounts, bytes, .. } = &mut *rows;
+            RowCache::admit(accounts, bytes, state.budget, block, &row);
+        }
+        Ok(row)
+    }
+
+    /// Block `block`'s storage changes, as [`Self::account_changes_cached`].
+    pub async fn storage_changes_cached(
+        &self,
+        request: &ArchiveRequest<S::Session>,
+        state: &ExecutionState,
+        block: u64,
+    ) -> Result<Arc<Vec<StorageChange>>, ArchiveError> {
+        let cached =
+            state.rows.lock().unwrap_or_else(PoisonError::into_inner).storage.get(&block).cloned();
+        if let Some(row) = cached {
+            return Ok(row);
+        }
+        let family = Family::StorageChanges;
+        let raw = request.session.get(&ArchiveKey::block(family, block)).await?;
+        let raw = Self::require_block_row(&request.session, raw, family, block).await?;
+        let row = Arc::new(BlockCodec::decode_storage_changes(&raw).map_err(Self::integrity)?);
+        if raw.len() < crate::VALUE_PART_LEN {
+            let mut rows = state.rows.lock().unwrap_or_else(PoisonError::into_inner);
+            let RowCache { storage, bytes, .. } = &mut *rows;
+            RowCache::admit(storage, bytes, state.budget, block, &row);
+        }
+        Ok(row)
     }
 
     /// Code of `address` at the end of block `block`. A missing non-empty bytecode is an
@@ -1913,6 +2290,372 @@ mod tests {
                     Err(ArchiveError::Unavailable { family: Family::Receipts, .. })
                 ),
                 "nonce-only corruption rejected"
+            );
+        })
+        .await;
+    }
+
+    /// Every account and slot the fixture ever holds, plus one absent account.
+    fn every_key(fixture: &ChainFixture) -> (Vec<Address>, Vec<(Address, B256)>) {
+        let mut accounts = std::collections::BTreeSet::new();
+        let mut slots = std::collections::BTreeSet::new();
+        for state in &fixture.states {
+            accounts.extend(state.accounts.keys().copied());
+            slots.extend(state.storage.keys().copied());
+        }
+        accounts.insert(Address::with_last_byte(0x99));
+        (accounts.into_iter().collect(), slots.into_iter().collect())
+    }
+
+    /// E1: at every base block of a published archive (H = 31), every account and slot the
+    /// fixture holds reads the same through the prefetched window as through the point path,
+    /// and both equal the fixture's state. This covers keys changed twice in the window (the
+    /// earliest change wins), accounts created in the window (a `None` before-value is a
+    /// hit), zero slots, keys first changed right after the window (block 31 for base 22,
+    /// whose window ends at 30), and keys unchanged up to H (the node at H).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prefetched_reads_match_the_point_path() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let (fixture, archive) = published(&sim, "t-prefetch/").await;
+            let r = reader(archive.clone(), FixtureNode::new(Arc::clone(&fixture))).await;
+            let (accounts, slots) = every_key(&fixture);
+            for base in 0..=31u64 {
+                let request = r.begin().await.unwrap();
+                let state = r.prefetch_in(&request, base, DEFAULT_PREFETCH_BYTES).await;
+                let frontier = (base + PREFETCH_BLOCKS).min(31);
+                assert_eq!(state.accounts.frontier, frontier, "base {base}: account frontier");
+                assert_eq!(state.storage.frontier, frontier, "base {base}: storage frontier");
+                let expected = &fixture.states[base as usize];
+                for address in &accounts {
+                    let cached = r.account_at_cached(&request, &state, *address).await.unwrap();
+                    let point = r.account_at_in(&request, *address, base).await.unwrap();
+                    assert_eq!(
+                        cached, point,
+                        "base {base}: account {address} matches the point path"
+                    );
+                    assert_eq!(
+                        cached,
+                        expected.accounts.get(address).copied(),
+                        "base {base}: account {address}"
+                    );
+                }
+                for (address, slot) in &slots {
+                    let cached =
+                        r.storage_at_cached(&request, &state, *address, *slot).await.unwrap();
+                    let point = r.storage_at_in(&request, *address, *slot, base).await.unwrap();
+                    assert_eq!(
+                        cached, point,
+                        "base {base}: slot {address} {slot} matches the point path"
+                    );
+                    assert_eq!(
+                        cached,
+                        expected.storage.get(&(*address, *slot)).copied().unwrap_or_default(),
+                        "base {base}: slot {address} {slot}"
+                    );
+                }
+                r.conclude(&request, Ok(())).await.unwrap();
+            }
+            let request = r.begin().await.unwrap();
+            let state = r.prefetch_in(&request, 22, DEFAULT_PREFETCH_BYTES).await;
+            assert!(
+                !state.accounts.values.contains_key(&fixture.sparse),
+                "the sparse account first changes after base 22 at 31, past the window 23..=30"
+            );
+            let state = r.prefetch_in(&request, 7, DEFAULT_PREFETCH_BYTES).await;
+            assert_eq!(
+                state.accounts.values.get(&fixture.sparse),
+                Some(&None),
+                "the sparse account is created at 8: a present entry with no before-value"
+            );
+            assert_eq!(
+                state.accounts.values.get(&fixture.recipient),
+                Some(&fixture.states[7].accounts.get(&fixture.recipient).copied()),
+                "the recipient changes in every block: the earliest row of the window wins"
+            );
+        })
+        .await;
+    }
+
+    /// E1: a cached read holds its base block to the archived range exactly as the point path
+    /// does: past the archive head both refuse with the same error, even for a key the
+    /// window would answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cached_reads_check_the_base_block() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let (fixture, archive) = published(&sim, "t-prefetch-range/").await;
+            let r = reader(archive, FixtureNode::new(Arc::clone(&fixture))).await;
+            let request = r.begin().await.unwrap();
+            let mut state = ExecutionState::unprefetched(32, DEFAULT_PREFETCH_BYTES);
+            state.accounts.values.insert(fixture.recipient, None);
+            state.storage.values.insert((fixture.contracts[0], SPARSE_SLOT), U256::ZERO);
+            let expected = Err(ArchiveError::NotArchived { block: 32, highest: Some(31) });
+            assert_eq!(
+                r.account_at_in(&request, fixture.recipient, 32).await,
+                expected,
+                "the point path refuses a base past H"
+            );
+            assert_eq!(
+                r.account_at_cached(&request, &state, fixture.recipient).await,
+                expected,
+                "the cached account read refuses it too, before the window"
+            );
+            assert_eq!(
+                r.storage_at_cached(&request, &state, fixture.contracts[0], SPARSE_SLOT).await,
+                expected.map(|_: Option<AccountInfo>| U256::ZERO),
+                "the cached storage read refuses it too, before the window"
+            );
+        })
+        .await;
+    }
+
+    /// E6: exact store calls of one execution. Prefetching is two bounded ranges; a window
+    /// hit is free; a miss is the posting range plus one row read, and a second key of the
+    /// same row reuses it; a key unchanged up to H is one posting range and the node, whose
+    /// hash at H is checked once. The point path pays a posting range and a row read per
+    /// changed key, and a hash check per node read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prefetched_reads_make_exact_store_calls() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let (fixture, archive) = published(&sim, "t-prefetch-calls/").await;
+            let faulty = Arc::new(FaultyStore::new(Arc::clone(&archive.store), vec![]));
+            let r = reader(
+                ExowareArchive::new(Arc::clone(&faulty)),
+                FixtureNode::new(Arc::clone(&fixture)),
+            )
+            .await;
+            let take = |faulty: &FaultyStore<ExowareStore>| {
+                (faulty.take_gets().len(), faulty.take_ranges().len(), faulty.take_get_many().len())
+            };
+            take(&faulty);
+            let base = 2;
+            let request = r.begin().await.unwrap();
+            assert_eq!(take(&faulty), (0, 1, 0), "begin reads the highest marker");
+            let state = r.prefetch_in(&request, base, DEFAULT_PREFETCH_BYTES).await;
+            assert_eq!(take(&faulty), (0, 2, 0), "one bounded range per family");
+            // Changes in 3..=10: hits.
+            let hit = r.account_at_cached(&request, &state, fixture.recipient).await.unwrap();
+            assert_eq!(hit, fixture.states[2].accounts.get(&fixture.recipient).copied(), "hit");
+            assert_eq!(take(&faulty), (0, 0, 0), "a window hit makes no store call");
+            // The sparse slot first changes at 8, inside the window 3..=10: a hit too.
+            let slot = r
+                .storage_at_cached(&request, &state, fixture.contracts[1], SPARSE_SLOT)
+                .await
+                .unwrap();
+            assert_eq!(slot, U256::ZERO, "sparse slot before its first write");
+            assert_eq!(take(&faulty), (0, 0, 0), "a storage window hit makes no store call");
+            let state = ExecutionState::unprefetched(11, DEFAULT_PREFETCH_BYTES);
+            let a = r
+                .storage_at_cached(&request, &state, fixture.contracts[1], SPARSE_SLOT)
+                .await
+                .unwrap();
+            assert_eq!(a, U256::from(8), "point path through the cache");
+            assert_eq!(take(&faulty), (1, 1, 0), "a miss is a posting range and one row read");
+            let b = r.account_at_cached(&request, &state, fixture.sparse).await.unwrap();
+            assert_eq!(
+                b,
+                fixture.states[11].accounts.get(&fixture.sparse).copied(),
+                "account miss"
+            );
+            assert_eq!(take(&faulty), (1, 1, 0), "the account row is another family's row");
+            let again = r.account_at_cached(&request, &state, fixture.depositor).await.unwrap();
+            assert_eq!(
+                again,
+                fixture.states[11].accounts.get(&fixture.depositor).copied(),
+                "same row"
+            );
+            assert_eq!(
+                take(&faulty),
+                (0, 1, 0),
+                "the depositor's first change (12) reuses the cached row"
+            );
+            let absent = Address::with_last_byte(0x99);
+            for _ in 0..2 {
+                assert_eq!(
+                    r.account_at_cached(&request, &state, absent).await.unwrap(),
+                    None,
+                    "absent"
+                );
+            }
+            assert_eq!(take(&faulty), (0, 2, 0), "a key unchanged up to H is one posting range");
+            for _ in 0..2 {
+                assert_eq!(r.account_at_in(&request, absent, 11).await.unwrap(), None, "absent");
+            }
+            assert_eq!(take(&faulty), (0, 2, 0), "the point path reads one posting range too");
+            let point = r.account_at_in(&request, fixture.depositor, 11).await.unwrap();
+            assert_eq!(point, again, "point path");
+            assert_eq!(take(&faulty), (1, 1, 0), "the point path reads the row again");
+            r.conclude(&request, Ok(())).await.unwrap();
+            assert_eq!(take(&faulty), (0, 0, 0), "without retention, conclude rereads nothing");
+        })
+        .await;
+    }
+
+    /// E1 / E4: a corrupt, missing or over-budget row ends the window without failing the
+    /// execution. Keys it might hold take the point path and see exactly the point path's
+    /// answer or error; unrelated keys are still answered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bad_speculative_rows_end_the_window() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let (fixture, archive) = published(&sim, "t-prefetch-bad/").await;
+            // Copy every row but block 5's account changes into a second namespace, and corrupt
+            // block 4's storage changes there.
+            let missing = sim.store("t-prefetch-missing/");
+            let rows: Vec<(Bytes, Bytes)> = dump(archive.store.as_ref())
+                .await
+                .into_iter()
+                .filter(|(key, _)| *key != ArchiveKey::block(Family::AccountChanges, 5))
+                .map(|(key, value)| {
+                    if key == ArchiveKey::block(Family::StorageChanges, 4) {
+                        (key, Bytes::from_static(b"corrupt"))
+                    } else {
+                        (key, value)
+                    }
+                })
+                .collect();
+            for chunk in rows.chunks(64) {
+                missing.put(chunk).await.unwrap();
+            }
+            let r =
+                reader(ExowareArchive::new(missing), FixtureNode::new(Arc::clone(&fixture))).await;
+            let request = r.begin().await.unwrap();
+            let state = r.prefetch_in(&request, 2, DEFAULT_PREFETCH_BYTES).await;
+            assert_eq!(
+                state.accounts.frontier, 4,
+                "the missing row of block 5 ends the account window"
+            );
+            assert_eq!(
+                state.storage.frontier, 3,
+                "the corrupt row of block 4 ends the storage window"
+            );
+            // The recipient changes at 3, inside the window; the depositor too.
+            assert_eq!(
+                r.account_at_cached(&request, &state, fixture.recipient).await.unwrap(),
+                fixture.states[2].accounts.get(&fixture.recipient).copied(),
+                "a key in the admitted prefix is answered"
+            );
+            // Base 4: the depositor's first change is block 5, whose row is missing.
+            let state = r.prefetch_in(&request, 4, DEFAULT_PREFETCH_BYTES).await;
+            assert_eq!(state.accounts.frontier, 4, "nothing past the missing row is admitted");
+            let cached = r.account_at_cached(&request, &state, fixture.depositor).await;
+            let point = r.account_at_in(&request, fixture.depositor, 4).await;
+            assert_eq!(
+                cached,
+                Err(ArchiveError::unavailable(
+                    Family::AccountChanges,
+                    "row for block 5 is missing"
+                )),
+                "a key whose change row is missing fails as on the point path"
+            );
+            assert_eq!(cached, point, "identical to the point path");
+            let slot = (fixture.contracts[0], B256::from(U256::from(4u64 % 3)));
+            let state = r.prefetch_in(&request, 3, DEFAULT_PREFETCH_BYTES).await;
+            assert_eq!(
+                state.storage.frontier, 3,
+                "the corrupt row ends the storage window at once"
+            );
+            let cached = r.storage_at_cached(&request, &state, slot.0, slot.1).await;
+            assert!(
+                matches!(
+                    &cached,
+                    Err(ArchiveError::Unavailable { family: Family::StorageChanges, .. })
+                ),
+                "a key whose change row is corrupt fails, got {cached:?}"
+            );
+            assert_eq!(
+                cached,
+                r.storage_at_in(&request, slot.0, slot.1, 3).await,
+                "identical to the point path"
+            );
+
+            let (fixture, archive) = published(&sim, "t-prefetch-budget/").await;
+            let r = reader(archive, FixtureNode::new(Arc::clone(&fixture))).await;
+            let request = r.begin().await.unwrap();
+            let none = r.prefetch_in(&request, 2, 0).await;
+            assert_eq!(
+                (none.accounts.frontier, none.storage.frontier),
+                (2, 2),
+                "budget 0 prefetches nothing"
+            );
+            let full = r.prefetch_in(&request, 2, DEFAULT_PREFETCH_BYTES).await;
+            let budget = full.window_bytes() / 2;
+            let small = r.prefetch_in(&request, 2, budget).await;
+            assert!(
+                small.accounts.frontier + small.storage.frontier < 2 * 10,
+                "half the bytes of the full window admit fewer blocks"
+            );
+            assert!(
+                small.window_bytes() <= budget,
+                "the window stays within its budget ({} > {budget})",
+                small.window_bytes()
+            );
+            let (accounts, slots) = every_key(&fixture);
+            for address in &accounts {
+                assert_eq!(
+                    r.account_at_cached(&request, &small, *address).await.unwrap(),
+                    fixture.states[2].accounts.get(address).copied(),
+                    "small window: account {address}"
+                );
+            }
+            for (address, slot) in &slots {
+                assert_eq!(
+                    r.storage_at_cached(&request, &small, *address, *slot).await.unwrap(),
+                    fixture.states[2].storage.get(&(*address, *slot)).copied().unwrap_or_default(),
+                    "small window: slot {address} {slot}"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// E5: with retention, a row the execution cached is still refused once the window moved
+    /// past it, while the row still exists physically: the read is served from the cache, and
+    /// `conclude` rereads the marker and fails with `Pruned`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cached_rows_are_refused_once_logically_pruned() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture.config(TEST_N, 0, Some(2));
+            let archive = sim.archive("t-prefetch-pruned/", &config).await;
+            let p =
+                publisher(archive.clone(), FixtureNode::new(Arc::clone(&fixture)), config).await;
+            for segment in 0..2 {
+                p.publish_segment(segment).await.unwrap();
+            }
+            let faulty = Arc::new(FaultyStore::new(Arc::clone(&archive.store), vec![]));
+            let r = reader(
+                ExowareArchive::new(Arc::clone(&faulty)),
+                FixtureNode::new(Arc::clone(&fixture)),
+            )
+            .await;
+            let request = r.begin().await.unwrap();
+            let state = ExecutionState::unprefetched(9, DEFAULT_PREFETCH_BYTES);
+            let first = r.account_at_cached(&request, &state, fixture.depositor).await.unwrap();
+            assert_eq!(
+                first,
+                fixture.states[9].accounts.get(&fixture.depositor).copied(),
+                "read before the move"
+            );
+            for segment in 2..4 {
+                p.publish_segment(segment).await.unwrap();
+            }
+            let row = ArchiveKey::block(Family::AccountChanges, 10);
+            assert!(
+                archive.store.session().get(&row).await.unwrap().is_some(),
+                "the row still exists physically"
+            );
+            faulty.take_gets();
+            let again = r.account_at_cached(&request, &state, fixture.depositor).await.unwrap();
+            assert_eq!(again, first, "the cached row still answers");
+            assert_eq!(faulty.take_gets(), Vec::<Bytes>::new(), "served from the row cache");
+            assert_eq!(
+                r.conclude(&request, Ok(again)).await,
+                Err(ArchiveError::Pruned { block: 9, earliest: 16 }),
+                "the logically pruned answer is refused at conclude"
             );
         })
         .await;

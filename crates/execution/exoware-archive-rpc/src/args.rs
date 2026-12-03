@@ -5,8 +5,8 @@ use std::time::Duration;
 use alloy_primitives::B256;
 use base_exoware_archive::{
     ArchiveConfig, ArchiveError, DEFAULT_EXPORT_BATCH_BLOCKS, DEFAULT_NAMESPACE,
-    DEFAULT_PRUNE_GRACE_SEGMENTS, DEFAULT_STORE_TIMEOUT, ExowareStore, MAX_BLOCKS_PER_SEGMENT,
-    PublisherOptions,
+    DEFAULT_PREFETCH_BYTES, DEFAULT_PRUNE_GRACE_SEGMENTS, DEFAULT_STORE_TIMEOUT, ExowareStore,
+    MAX_BLOCKS_PER_SEGMENT, PublisherOptions,
 };
 use reth_prune_types::{PruneMode, PruneModes, PruneSegment};
 
@@ -127,6 +127,17 @@ pub struct ExowareArchiveArgs {
         requires = "archive_exoware_url"
     )]
     pub archive_exoware_min_retention_margin: u64,
+
+    /// Bytes of changesets one execution over archived state prefetches for the blocks right
+    /// after its base block, and separately bytes of changeset rows it caches; 0 turns both
+    /// off.
+    #[arg(
+        long = "archive.exoware.prefetch-bytes",
+        id = "archive_exoware_prefetch_bytes",
+        default_value_t = DEFAULT_PREFETCH_BYTES,
+        requires = "archive_exoware_url"
+    )]
+    pub archive_exoware_prefetch_bytes: usize,
 }
 
 impl Default for ExowareArchiveArgs {
@@ -143,6 +154,7 @@ impl Default for ExowareArchiveArgs {
             archive_exoware_prune_grace_segments: DEFAULT_PRUNE_GRACE_SEGMENTS,
             archive_exoware_export_batch_blocks: DEFAULT_EXPORT_BATCH_BLOCKS,
             archive_exoware_min_retention_margin: DEFAULT_MIN_RETENTION_MARGIN,
+            archive_exoware_prefetch_bytes: DEFAULT_PREFETCH_BYTES,
         }
     }
 }
@@ -316,6 +328,8 @@ mod tests {
             "32",
             "--archive.exoware.min-retention-margin",
             "40",
+            "--archive.exoware.prefetch-bytes",
+            "1024",
         ])
         .expect("all flags parse");
         assert_eq!(
@@ -332,6 +346,7 @@ mod tests {
                 archive_exoware_prune_grace_segments: 3,
                 archive_exoware_export_batch_blocks: 32,
                 archive_exoware_min_retention_margin: 40,
+                archive_exoware_prefetch_bytes: 1024,
             },
             "every flag lands in its field"
         );
@@ -347,6 +362,11 @@ mod tests {
         assert_eq!(
             off.archive_exoware_min_retention_margin, 4_096,
             "the retention margin defaults to 4096 blocks"
+        );
+        assert_eq!(
+            off.archive_exoware_prefetch_bytes,
+            4 * 1024 * 1024,
+            "the prefetch budget defaults to 4 MiB"
         );
     }
 

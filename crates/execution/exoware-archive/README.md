@@ -43,6 +43,14 @@ answers detect false positives only. Their completeness relies on a store that i
 and not corrupt, plus on-demand `SegmentAuditor::audit_segment`, which recomputes the digest
 over every row of a segment.
 
+Execution reads (`ArchiveReader::prefetch_in`) are in the same class too. A key found in the
+prefetched changesets of the blocks after the base block is answered from them without reading
+its posting, so the check that a posting and its block's changeset agree ("indexed as changing
+K but its changeset lacks it") is skipped for it. A key outside them starts its posting lookup
+after the prefetched blocks, which skips that check for any posting inside them. The prefetch
+trusts that the changesets and the postings were built from the same data, as the publisher
+builds them.
+
 Regolith-window deposit nonces are in the same class. A deposit receipt's nonce is not covered
 by the receipt root, so the reader can only check it for consistency: against the sender's
 before-value nonce in the block's account changes plus the earlier transactions from the same
@@ -64,9 +72,11 @@ The node extension uses it to hold reth's pruner (see `base-exoware-archive-rpc`
 
 ## Pruning
 
-Grace defaults to 2 segments and must be at least 1. Every request re-reads the marker after
-its last read, in the same session, and fails with `Pruned` if anything it touched fell
-below the new earliest block, so it never returns a partial answer. `run_until` repeats the
+Grace defaults to 2 segments and must be at least 1. With retention configured, every request
+re-reads the marker after its last read, in the same session, and fails with `Pruned` if
+anything it touched fell below the new earliest block, so it never returns a partial answer.
+This holds for rows an execution cached too: a cached row is still refused once the window moved
+past it. Without retention the earliest block never moves, so the re-read is skipped. `run_until` repeats the
 prune periodically, because a stalled exporter can reinsert old rows. Key GC does not reclaim
 the Exoware sequence log; `SetRetention` keep-latest is an operator setting.
 

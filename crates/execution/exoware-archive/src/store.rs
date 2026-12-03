@@ -41,6 +41,18 @@ pub trait StoreSession: Send + Sync {
         limit: usize,
         mode: RangeMode,
     ) -> Result<Vec<(Bytes, Bytes)>, ArchiveError>;
+
+    /// Reads the inclusive range `[start, end]` forward, like [`Self::range`], but stops once
+    /// the keys and values read pass `max_bytes`: the row that passes it is dropped and the
+    /// rest of the range is not read. Returns the rows kept and whether the read stopped
+    /// early. At most `max_bytes` plus one row is held.
+    async fn range_within(
+        &self,
+        start: &Bytes,
+        end: &Bytes,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<(Vec<(Bytes, Bytes)>, bool), ArchiveError>;
 }
 
 /// The store operations the archive needs. Keys are logical: the implementation applies the
@@ -190,6 +202,35 @@ impl StoreSession for ExowareSession {
                 .await?
                 .collect()
                 .await
+        })
+        .await
+    }
+
+    /// Streams one row per frame and stops consuming the stream at the byte budget.
+    async fn range_within(
+        &self,
+        start: &Bytes,
+        end: &Bytes,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<(Vec<(Bytes, Bytes)>, bool), ArchiveError> {
+        ExowareStore::bounded(self.timeout, "range", async {
+            let mut stream = self
+                .session
+                .range_stream_with_mode(start, end, limit, 1, RangeMode::Forward)
+                .await?;
+            let mut rows = Vec::new();
+            let mut bytes = 0usize;
+            while let Some(chunk) = stream.next_chunk().await? {
+                for (key, value) in chunk.rows {
+                    bytes = bytes.saturating_add(key.len() + value.len());
+                    if bytes > max_bytes {
+                        return Ok((rows, true));
+                    }
+                    rows.push((key, value));
+                }
+            }
+            Ok::<_, exoware_sdk::ClientError>((rows, false))
         })
         .await
     }

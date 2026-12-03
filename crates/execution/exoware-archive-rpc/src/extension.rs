@@ -238,6 +238,7 @@ impl BaseNodeExtension for ExowareArchiveExtension {
                 retention: RetentionCache::new(RETENTION_TTL),
                 executor: Arc::new(ArchiveExecutor::new()?),
                 execution_budget: args.archive_exoware_timeout,
+                prefetch_bytes: args.archive_exoware_prefetch_bytes,
             };
             eth_api.set_pruned_history(Arc::new(history))?;
             // `ArchiveEth` owns routing for the read methods it serves: its local calls use a

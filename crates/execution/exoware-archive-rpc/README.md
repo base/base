@@ -27,6 +27,7 @@ Without `--archive.exoware.url` it is a no-op and the node is unchanged.
 | `--archive.exoware.prune-grace-segments` | 2 | Segments kept below the earliest served one before rows are deleted, ≥ 1 |
 | `--archive.exoware.export-batch-blocks` | 256 | Blocks the exporter loads, encodes and writes at a time, 1..=65536; bounds its block memory |
 | `--archive.exoware.min-retention-margin` | 4096 | Blocks of history a reader-only node must keep beyond one segment (see below) |
+| `--archive.exoware.prefetch-bytes` | 4194304 | Bytes of changesets one execution over archived state prefetches, and separately bytes of changeset rows it caches; 0 turns both off (see "Execution reads" below) |
 
 The node refuses to start when the archive cannot cover its retention. The archive's head `H`
 trails the node's head by the finality lag plus up to one segment, blocks above `H` are not
@@ -76,7 +77,7 @@ and on `lag_blocks` (finalized block minus the last published block).
 If the exporter stops (config mismatch, quarantine, store down) the hold stays at the last
 published block and pruning stops there until the exporter runs again.
 
-The same finished height also holds reth's ExEx write-ahead log (`<datadir>/exex/wal`). reth
+The same finished height also holds reth's `ExEx` write-ahead log (`<datadir>/exex/wal`). reth
 finalizes the WAL at the lowest finished height of all extensions or the finalized block,
 whichever is lower, so the WAL keeps the full notification (blocks plus execution outcome:
 bundle state and receipts) of every block above `H`:
@@ -90,7 +91,7 @@ bundle state and receipts) of every block above `H`:
 Watch reth's `exex_wal_size_bytes` and `exex_wal_committed_blocks_count` with
 `prune_held_blocks`, and size the disk for both. A smaller `--archive.exoware.segment-blocks`
 shrinks the steady-state WAL. Holding the pruner without pinning the WAL needs a reth change
-(a prune cap separate from the ExEx finished height).
+(a prune cap separate from the `ExEx` finished height).
 
 On a pinned reth, a restart after a safe-only forkchoice update loads the safe block as
 finalized. The exporter does not trust that value: it waits for a forkchoice update to set a
@@ -246,9 +247,27 @@ resolver:
   Transactions keep the node's location when it has one; the archive locator is used only
   when the node cannot place the hash.
 
+### Execution reads
+
+On its first account or storage read, an execution over the state at the end of block B reads
+the account and storage changesets of blocks B + 1 to B + 8 (capped at the archive head H), with
+one range read per family sent together and alongside that first read, which takes the normal
+lookup, so the prefetch adds no round trip. A key changed in those blocks takes its value from the
+earliest of them that changes it, with no further store call. Any other key takes the normal
+lookup (its first change after the prefetched blocks, then that block's changeset row), and the
+rows it reads are kept for the rest of the execution, so keys that share a change block cost one
+row read. The node's hash at H is checked once for those reads (and once more if the first
+read needs the node). `--archive.exoware.prefetch-bytes` (4 mebibytes by default) caps the
+prefetched changesets and, separately, the cached rows; a missing, corrupt, oversized or
+over-budget prefetched row only ends the prefetch, and the keys it might hold take the normal
+lookup. With the flag at 0 every read takes the normal lookup with no cache.
+`eth_estimateGas` is not covered: Base's estimate override opens state directly and does not
+use this hook.
+
 Limits: results are only as trustworthy as the archived state rows (there is no state root to
-check them against). Each uncached slot is at least 2 sequential store round trips, so large
-traces are slow on a remote store. With the hook installed, every execution except `pending`
+check them against). Each uncached slot outside the prefetched blocks is at least 1 sequential
+store round trip (2 when its change row is not cached yet), so large traces are slow on a remote
+store. With the hook installed, every execution except `pending`
 pays one extra local account read before it starts (the probe that makes reth decide whether
 the state is pruned). reth resolves `latest`, `safe`, `finalized` and `earliest` to a block hash
 before an execution starts, so `eth_call` at `latest` pays it too; only a caller that passes the

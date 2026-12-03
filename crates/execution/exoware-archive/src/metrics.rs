@@ -33,6 +33,10 @@ base_metrics::define_metrics! {
     prune_runs: counter,
     #[describe("Archive read requests begun (one per RPC read or execution that reached the archive)")]
     requests: counter,
+    #[describe("Account and storage reads the reader delegated to the node's state at the archive head")]
+    node_state_reads: counter,
+    #[describe("Checks of the node's hash at the archive head before a delegated state read")]
+    node_head_checks: counter,
     #[describe("Segments committed by archive backfill")]
     backfill_segments: counter,
     #[describe("Last segment of the running archive backfill")]

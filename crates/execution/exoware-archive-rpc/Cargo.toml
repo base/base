@@ -71,6 +71,7 @@ base-common-precompiles.workspace = true
 base-execution-base-tx-rpc-node.workspace = true
 base-node-runner = { workspace = true, features = ["test-utils"] }
 exoware-simulator.workspace = true
+exoware-sdk.workspace = true
 reth-node-core.workspace = true
 reth-rpc.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
@@ -86,6 +87,7 @@ reth-primitives-traits = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true
 alloy-genesis.workspace = true
 alloy-rpc-client.workspace = true
+serde.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
 

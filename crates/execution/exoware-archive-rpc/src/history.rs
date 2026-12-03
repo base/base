@@ -33,6 +33,9 @@ pub struct ExowareHistory<P> {
     pub executor: Arc<ArchiveExecutor>,
     /// Store budget of one whole execution.
     pub execution_budget: Duration,
+    /// Changeset prefetch and row cache budget of one execution; 0 reads every key by the
+    /// point path.
+    pub prefetch_bytes: usize,
 }
 
 impl<P> std::fmt::Debug for ExowareHistory<P> {
@@ -156,6 +159,8 @@ impl<P: ArchiveProvider> PrunedHistory<BaseBlock> for ExowareHistory<P> {
                 executor: Arc::clone(&self.executor),
                 deadline,
                 failure: failure.clone(),
+                prefetch_bytes: self.prefetch_bytes,
+                prefetched: Arc::default(),
             };
             let archive = Arc::clone(&self.archive);
             let budget = self.execution_budget;
