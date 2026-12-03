@@ -7,7 +7,7 @@ use alloy_primitives::{Address, U256};
 use base_common_genesis::BaseUpgrade;
 use base_mempool::{Key, Op, StorageSlot};
 use base_mempool_actor::{
-    Build, ChainSource, Mempool, MempoolConfig, Threads, Verdict,
+    ChainSource, Mempool, MempoolConfig, Threads, Verdict,
     test_utils::{CHAIN_ID, GWEI, MemoryChain, signer, transfer, with_predicates},
 };
 use base_mempool_check::{Predicate, Submission, test_utils::MemoryState};
@@ -132,8 +132,7 @@ fn bench_build(c: &mut Criterion) {
         });
         assert_eq!(held, (SENDERS * NONCES + waiting_txs) as usize);
         let head = chain.tip_hash();
-        let env = chain.env_after(head);
-        let Build::AtParent(view) = mempool.build(head, env) else { panic!("fallback") };
+        let view = mempool.build(head, chain.attributes_after(head)).expect("the mempool runs");
         assert_eq!(view.txs.len(), (SENDERS * NONCES) as usize);
         let first = Key::Storage(StorageSlot { address: CONTRACT, slot: U256::ZERO });
         assert_eq!(mempool.waiting_on(first).len(), usize::from(waiting_txs > 0));
@@ -152,7 +151,7 @@ fn build_group(
     waiting_txs: u64,
 ) {
     let head = chain.tip_hash();
-    let env = chain.env_after(head);
+    let attributes = chain.attributes_after(head);
 
     // Two sibling blocks, each spending one nonce of 100 senders: building on each in turn
     // rewinds one block and applies the other, a reorg on every build.
@@ -167,14 +166,14 @@ fn build_group(
         [chain.child(head, Vec::new(), spend(1)), chain.child(head, Vec::new(), spend(2))];
 
     group.bench_function(format!("at_head/{waiting_txs}_waiting"), |b| {
-        b.iter(|| black_box(mempool.build(head, env)));
+        b.iter(|| black_box(mempool.build(head, attributes)));
     });
     let mut turn = 0;
     group.bench_function(format!("reorg_each_build/{waiting_txs}_waiting"), |b| {
         b.iter(|| {
             turn ^= 1;
             let parent = siblings[turn];
-            black_box(mempool.build(parent, chain.env_after(parent)))
+            black_box(mempool.build(parent, chain.attributes_after(parent)))
         });
     });
 }

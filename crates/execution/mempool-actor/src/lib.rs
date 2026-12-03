@@ -7,7 +7,7 @@ mod verdict;
 pub use verdict::{Later, Refused, Verdict};
 
 mod view;
-pub use view::{Build, BuildView, Candidate};
+pub use view::{BuildAttributes, BuildView, Candidate};
 
 mod table;
 pub use table::{ReadTable, Records, TxRecord};

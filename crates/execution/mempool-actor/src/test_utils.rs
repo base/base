@@ -19,7 +19,7 @@ use base_mempool_check::{
 };
 use parking_lot::Mutex;
 
-use crate::{ChainBlock, ChainSource};
+use crate::{BuildAttributes, ChainBlock, ChainSource};
 
 /// Chain id of the test chain.
 pub const CHAIN_ID: u64 = 8453;
@@ -190,9 +190,10 @@ impl MemoryChain {
         self.blocks.lock().blocks[&hash].block().id
     }
 
-    /// The environment of the child of `hash`.
-    pub fn env_after(&self, hash: B256) -> Env {
-        *self.blocks.lock().blocks[&hash].env()
+    /// What a builder sets in the child of `hash`.
+    pub fn attributes_after(&self, hash: B256) -> BuildAttributes {
+        let env = *self.blocks.lock().blocks[&hash].env();
+        BuildAttributes { timestamp_ms: env.timestamp_ms, tx_gas_limit: env.tx_gas_limit }
     }
 
     fn insert(

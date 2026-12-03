@@ -35,13 +35,15 @@ workers.
   longer holds, resyncs: the pool drops everything, restarts at the new head, and checks again
   every transaction it held or that an applied block consumed. No transaction is lost to a
   check that could not finish: a result from a head the pool left is checked again at once, and
-  one whose state read failed is checked again once the head moves. A build at a parent the
-  node does not hold gets the last Ready list (`Build::Fallback`), whose failures are not
-  reported.
-- **Build.** `Build::AtParent` holds the Ready transactions at the parent, best first, with
-  their standing. While it executes, the builder asks `Mempool::waiting_on(key)` for the Parked
-  transactions a write to `key` can make Ready; the actor keeps that index in the read table,
-  from the pool's `Effects::wake`. `Mempool::report` parks a transaction as unexplained.
+  one whose state read failed is checked again once the head moves. Builds meanwhile read the
+  pool as it is, at their parent.
+- **Build.** `Mempool::build(parent, attributes)` blocks until the pool is at `parent`, then
+  returns a `BuildView`: the Ready transactions there, best first, with their standing. The
+  block's environment is the builder's `BuildAttributes` (timestamp, per-transaction gas limit)
+  over the parent's (number, base fee, rollup fee prices, rules). While the block executes, the
+  builder asks `Mempool::waiting_on(key)` for the Parked transactions a write to `key` can make
+  Ready; the actor keeps that index in the read table, from the pool's `Effects::wake`.
+  `Mempool::report` parks a transaction as unexplained.
 - **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a
   table only the actor writes, from the pool's effects, before it answers an admission.
 

@@ -7,14 +7,14 @@ use std::{
 };
 
 use alloy_primitives::{Address, B256, TxHash};
-use base_mempool::{Config, Env, Key, Wakeable};
+use base_mempool::{Config, Key, Wakeable};
 use base_mempool_check::{Check, CheckConfig, Head, PooledTx, Submission};
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 use crate::{
-    Actor, Build, ChainSource, CheckJob, CheckQueue, Later, Mailbox, ReadTable, Report, TxRecord,
-    Verdict, Worker,
+    Actor, BuildAttributes, BuildView, ChainSource, CheckJob, CheckQueue, Later, Mailbox,
+    ReadTable, Report, TxRecord, Verdict, Worker,
 };
 
 /// Configuration of the mempool.
@@ -208,10 +208,12 @@ impl Mempool {
         verdicts
     }
 
-    /// The Ready transactions at `parent` for a block with environment `env`. Blocks until the
-    /// actor answers: after at most one batch of admissions and the blocks up to `parent`.
-    pub fn build(&self, parent: B256, env: Env) -> Build {
-        self.shared.mailbox.build(parent, env).unwrap_or(Build::Fallback(Vec::new()))
+    /// The Ready transactions at `parent` for a block with `attributes`, or `None` once the
+    /// mempool stopped. The node holds `parent` (it stores a block before building on it).
+    /// Blocks until the actor answers, so call it from the payload job's blocking thread, never
+    /// from an async task.
+    pub fn build(&self, parent: B256, attributes: BuildAttributes) -> Option<BuildView> {
+        self.shared.mailbox.build(parent, attributes)
     }
 
     /// Reports a transaction of a build on `parent` that failed for no reason the block
