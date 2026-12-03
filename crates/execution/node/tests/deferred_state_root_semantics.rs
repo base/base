@@ -642,15 +642,16 @@ fn native_finalized_root_preserves_commit_yes_no_and_forced_deposit() {
         vec![deposit, accepted],
         "final native body must include forced deposit and committed transfer only"
     );
-    assert!(
-        payload.executed_block().is_none(),
-        "deferred pool result must never expose a trusted insertion bypass"
-    );
     let checked = Fixture::execute(
         fixture.factory.clone(),
         fixture.chain.clone(),
         fixture.parent.clone(),
         payload.block().clone().into_block().try_into_recovered().unwrap(),
+    );
+    assert_eq!(
+        *payload.executed_block().expect("D exposes its executed block").hashed_state,
+        checked.hashed,
+        "trusted executed state must exactly match independent execution of the same block"
     );
     let key = base_execution_payload_builder::PostStateRootKey {
         hash: payload.block().hash(),
@@ -997,54 +998,123 @@ fn c3_wrong_deferred_root_resealed() {
     );
 }
 
-/// Local trusted insertion must not bypass independent validator execution in R or D.
-#[test]
-fn deferred_and_reexecution_refuse_trusted_insertion() {
-    for cohort in [PostStateRootCohort::SerialReexecution, PostStateRootCohort::Deferred] {
-        let fixture = Fixture::new();
-        let runtime = Runtime::test();
-        let provider = BlockchainProvider::new(fixture.factory.clone()).unwrap();
-        let overlay = OverlayManager::new(runtime.state_trie_overlay_worker_pool());
-        let service = Arc::new(PostStateRootService {
-            cohort,
-            activation: (cohort == PostStateRootCohort::Deferred).then_some(2),
-            ..Default::default()
-        });
-        let inner = BasicEngineValidator::new(
-            provider,
-            Arc::new(BaseBeaconConsensus::new(fixture.chain.clone())),
-            BaseEvmConfig::new(fixture.chain.clone()),
-            BaseEngineValidator::<BaseTxEnvelope, _>::new::<KeccakKeyHasher>(fixture.chain.clone()),
-            TreeConfig::default(),
-            Box::new(NoopInvalidBlockHook::default()),
-            overlay,
-            runtime.clone(),
-        );
-        let validator = DeferredEngineValidator {
-            inner,
-            state: Arc::new(DeferredStateRootState {
-                service: service.clone(),
-                ..Default::default()
-            }),
-        };
-        let block = BuiltPayloadExecutedBlock {
-            recovered_block: Arc::new(fixture.block),
-            execution_output: Arc::new(fixture.output),
-            hashed_state: Arc::new(fixture.hashed),
-            trie_updates: Arc::new(fixture.updates),
-        };
-        let result = <DeferredEngineValidator<_> as EngineValidator<BasePayloadTypes>>::on_inserted_executed_block(&validator, block);
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "trusted insertion is unsupported for deferred state roots",
-            "{cohort:?} must refuse trusted bypass before stock insertion"
-        );
-        assert!(
-            service.manager.get().is_none(),
-            "rejected trusted bypass must allocate exactly zero provider workers"
-        );
-        runtime.shutdown_timeout(Duration::from_secs(2));
+/// Builds the wrapped validator used for trusted insertion over the fixture's real storage.
+fn trusted_validator(
+    fixture: &Fixture,
+    runtime: &Runtime,
+    service: Arc<PostStateRootService>,
+) -> DeferredEngineValidator<impl EngineValidator<BasePayloadTypes>> {
+    let provider = BlockchainProvider::new(fixture.factory.clone()).unwrap();
+    let inner = BasicEngineValidator::new(
+        provider,
+        Arc::new(BaseBeaconConsensus::new(Arc::clone(&fixture.chain))),
+        BaseEvmConfig::new(Arc::clone(&fixture.chain)),
+        BaseEngineValidator::<BaseTxEnvelope, _>::new::<KeccakKeyHasher>(Arc::clone(
+            &fixture.chain,
+        )),
+        TreeConfig::default(),
+        Box::new(NoopInvalidBlockHook::default()),
+        OverlayManager::new(runtime.state_trie_overlay_worker_pool()),
+        runtime.clone(),
+    );
+    DeferredEngineValidator {
+        inner,
+        state: Arc::new(DeferredStateRootState { service, ..Default::default() }),
     }
+}
+
+/// Local trusted insertion must not bypass independent validator execution in R.
+#[test]
+fn reexecution_refuses_trusted_insertion() {
+    let fixture = Fixture::new();
+    let runtime = Runtime::test();
+    let service = Arc::new(PostStateRootService {
+        cohort: PostStateRootCohort::SerialReexecution,
+        ..Default::default()
+    });
+    let validator = trusted_validator(&fixture, &runtime, Arc::clone(&service));
+    let block = BuiltPayloadExecutedBlock {
+        recovered_block: Arc::new(fixture.block),
+        execution_output: Arc::new(fixture.output),
+        hashed_state: Arc::new(fixture.hashed),
+        trie_updates: Arc::new(fixture.updates),
+    };
+    let result = <DeferredEngineValidator<_> as EngineValidator<BasePayloadTypes>>::on_inserted_executed_block(&validator, block);
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "trusted insertion is unsupported for serial re-execution",
+        "R must refuse trusted bypass before stock insertion"
+    );
+    assert!(
+        service.manager.get().is_none(),
+        "rejected trusted bypass must allocate exactly zero provider workers"
+    );
+    runtime.shutdown_timeout(Duration::from_secs(2));
+}
+
+/// D inserts the builder's executed block without re-execution: a wrong lagged commitment is
+/// refused, and the inserted trie data resolves to the actual current root and nodes.
+#[test]
+fn deferred_trusted_insertion_adopts_builder_root() {
+    let fixture = Fixture::new();
+    let runtime = Runtime::test();
+    let service =
+        Arc::new(PostStateRootService { activation: Some(2), lag: 2, ..Default::default() });
+    let payload = fixture.native_payload(Arc::clone(&service));
+    assert_eq!(
+        payload.block().state_root,
+        fixture.parent.state_root,
+        "first active header commits R(F-1)"
+    );
+    let validator = trusted_validator(&fixture, &runtime, Arc::clone(&service));
+    let insert = |block| {
+        <DeferredEngineValidator<_> as EngineValidator<BasePayloadTypes>>::on_inserted_executed_block(
+            &validator, block,
+        )
+    };
+    let mut wrong = fixture.block.clone();
+    wrong.set_state_root(fixture.root);
+    let error = insert(BuiltPayloadExecutedBlock {
+        recovered_block: Arc::new(wrong),
+        execution_output: Arc::new(fixture.output.clone()),
+        hashed_state: Arc::new(fixture.hashed.clone()),
+        trie_updates: Arc::new(fixture.updates.clone()),
+    })
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "trusted block commitment differs from its lagged ancestor root",
+        "a same-block root is the wrong lagged commitment"
+    );
+    let executed = payload.executed_block().expect("D exposes its executed block for insertion");
+    assert_eq!(
+        *executed.hashed_state, fixture.hashed,
+        "builder state matches independent execution"
+    );
+    let inserted = insert(executed).unwrap();
+    assert_eq!(
+        *inserted.trie_updates(),
+        fixture.updates.clone_into_sorted(),
+        "inserted trie data must be the actual current nodes, not the assembly placeholder"
+    );
+    let manager = service.manager.get().unwrap();
+    let key = base_execution_payload_builder::PostStateRootKey {
+        hash: payload.block().hash(),
+        parent_hash: payload.block().parent_hash,
+        number: payload.block().number,
+    };
+    assert_eq!(
+        manager.wait_validator(key).unwrap().unwrap().root,
+        fixture.root,
+        "trusted insertion certifies the actual current root"
+    );
+    assert_eq!(
+        manager.admitted.load(std::sync::atomic::Ordering::Acquire),
+        2,
+        "activation-parent recovery plus one adopted builder root; no second current-root job"
+    );
+    manager.drain().unwrap();
+    runtime.shutdown_timeout(Duration::from_secs(2));
 }
 
 /// Deferred commitment equality must not waive ordinary gas or receipt consensus checks.
@@ -1097,8 +1167,8 @@ fn c4_activation_parent_post_state() {
     let first_header_root = first_payload.block().state_root;
     if activation.is_some() {
         assert!(
-            first_payload.executed_block().is_none(),
-            "active native builds expose zero trusted executed objects"
+            first_payload.executed_block().is_some(),
+            "active native builds expose their executed block for trusted insertion"
         );
     }
     if activation.is_some() {

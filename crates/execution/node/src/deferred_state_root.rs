@@ -458,24 +458,53 @@ where
         &self,
         block: BuiltPayloadExecutedBlock<BasePrimitives>,
     ) -> ProviderResult<ExecutedBlock<BasePrimitives>> {
-        if self
-            .state
-            .service
-            .reexecution(block.recovered_block.timestamp, block.recovered_block.number)
-        {
+        let service = &self.state.service;
+        let (timestamp, number) = (block.recovered_block.timestamp, block.recovered_block.number);
+        let deferred = service.active(timestamp, number);
+        if !deferred && service.reexecution(timestamp, number) {
             return Err(PostStateRootManager::error(
-                "trusted insertion is unsupported for deferred state roots",
+                "trusted insertion is unsupported for serial re-execution",
             ));
         }
-        let controlled = self
-            .state
-            .service
-            .controlled(block.recovered_block.timestamp, block.recovered_block.number);
+        let controlled = service.controlled(timestamp, number);
         let key = PostStateRootKey {
             hash: block.recovered_block.hash(),
             parent_hash: block.recovered_block.parent_hash,
-            number: block.recovered_block.number,
+            number,
         };
+        if deferred {
+            // The sequencer trusts its own builder's execution, as ordinary insertion does;
+            // other nodes re-execute and check the commitment. A known ancestor root still
+            // guards against a header built under a different lag.
+            let manager = service.manager()?;
+            if let Some(parent) = manager.certified(key.parent_hash)? {
+                let committed = manager.committed_ancestor(parent, service.lag)?;
+                if manager
+                    .wait_validator(committed)?
+                    .is_some_and(|data| data.root != block.recovered_block.state_root)
+                {
+                    return Err(PostStateRootManager::error(
+                        "trusted block commitment differs from its lagged ancestor root",
+                    ));
+                }
+            }
+            let inserted = self.inner.on_inserted_executed_block(block)?;
+            let trie_data = self.certify(
+                DeferredStateRootStaged {
+                    key,
+                    root: DeferredStateRootPending::Builder,
+                    activation_parent: None,
+                },
+                inserted.recovered_block(),
+            )?;
+            base_execution_payload_builder::PostStateRootMetrics::trusted_insertions().increment(1);
+            return Ok(ExecutedBlock::with_deferred_trie_data(
+                inserted.recovered_block,
+                inserted.execution_output,
+                trie_data,
+            )
+            .with_bal(inserted.bal));
+        }
         let inserted = self.inner.on_inserted_executed_block(block)?;
         if controlled {
             let manager = self.state.service.manager()?;

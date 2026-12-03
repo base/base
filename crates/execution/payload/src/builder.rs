@@ -611,7 +611,7 @@ impl<Txs> Builder<'_, Txs> {
             } else {
                 let snapshot =
                     root_snapshot.as_ref().expect("active snapshot checked above").clone();
-                manager
+                let data = manager
                     .enqueue(Box::new(move || {
                         let root = snapshot.lock().state_root(HashedPostState::default())?;
                         Ok(PostStateRootData::new(
@@ -620,8 +620,13 @@ impl<Txs> Builder<'_, Txs> {
                             Default::default(),
                         ))
                     }))?
-                    .wait()?
-                    .root
+                    .wait()?;
+                // Trusted insertion never re-executes the first active block, so the builder
+                // keeps the activation parent's root for later headers that commit to it.
+                if service.lag > 1 {
+                    manager.publish(key, PostStateRootSource::Validator, data.clone())?;
+                }
+                data.root
             };
             Some((root, committed.number))
         } else {
@@ -752,7 +757,8 @@ impl<Txs> Builder<'_, Txs> {
         }
 
         // create the executed block data
-        let executed: Option<BuiltPayloadExecutedBlock<N>> = if let Some(service) = deferred {
+        let hashed_state = Arc::new(hashed_state);
+        if let Some(service) = deferred {
             let snapshot = root_snapshot.ok_or_else(|| {
                 PayloadBuilderError::other(crate::PostStateRootManager::error(
                     "missing owned deferred root snapshot",
@@ -763,29 +769,27 @@ impl<Txs> Builder<'_, Txs> {
                 parent_hash: sealed_block.parent_hash(),
                 number: block_num,
             };
+            // Finalized output is authoritative for committed transactions and all system
+            // transitions. Borrowed speculative commit-condition views never enter this job.
+            let hashed = Arc::clone(&hashed_state);
             service.manager()?.enqueue_builder(key, Box::new(move || {
                 crate::metrics::PostStateRootMetrics::current_roots_started("builder").increment(1);
-                // Finalized output is authoritative for committed transactions and all system
-                // transitions. Borrowed speculative commit-condition views never enter this job.
-                let _finalized_output = execution_outcome;
                 let start = Instant::now();
                 let snapshot = snapshot.lock();
-                let (root, updates) = snapshot.state_root_with_updates(hashed_state.clone())?;
+                let (root, updates) = snapshot.state_root_with_updates((*hashed).clone())?;
                 crate::metrics::PostStateRootMetrics::calculation_duration().record(start.elapsed().as_secs_f64());
                 tracing::info!(target: "base_root_experiment", hash = %key.hash, number = key.number, actual_current_root = %root, "builder actual post-state root completed");
-                Ok(PostStateRootData::new(root, &hashed_state, updates))
+                Ok(PostStateRootData::new(root, &hashed, updates))
             }))?;
-            None
-        } else if reexecution {
-            None
-        } else {
-            Some(BuiltPayloadExecutedBlock {
-                recovered_block: Arc::new(block),
-                execution_output: Arc::new(execution_outcome),
-                hashed_state: Arc::new(hashed_state),
-                trie_updates: Arc::new(trie_updates),
-            })
-        };
+        }
+        // R re-executes. D inserts trusted: the engine wrapper replaces the placeholder trie
+        // updates with the builder root above before the tree or persistence can read them.
+        let executed = (deferred.is_some() || !reexecution).then(|| BuiltPayloadExecutedBlock {
+            recovered_block: Arc::new(block),
+            execution_output: Arc::new(execution_outcome),
+            hashed_state,
+            trie_updates: Arc::new(trie_updates),
+        });
 
         let no_tx_pool = ctx.attributes().no_tx_pool();
 

@@ -99,8 +99,9 @@ the metrics and artifacts before it.
 ## Deferred State Root Experiments
 
 `--root-experiment-cohort` runs the builder under one cohort of the deferred state root (EIP-7862)
-experiment: `serial-reexecution` (R) or `deferred` (D). Compare D against R; both use the same
-serial root algorithm and independent re-execution. These runs are builder-only, so omit
+experiment: `serial-reexecution` (R) or `deferred` (D). D inserts the builder's executed block
+directly, as the ordinary path does, so its engine does not re-execute; R re-executes every block.
+Compare D against the ordinary path. These runs are builder-only, so omit
 `--client-datadir`. The continuation switches to chain ID 900, because experiment admission refuses
 production chain IDs. D activates the fork at the first local descendant.
 
