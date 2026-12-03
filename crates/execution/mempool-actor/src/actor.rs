@@ -2,7 +2,6 @@
 
 use std::{collections::VecDeque, slice, sync::Arc};
 
-use alloy_primitives::B256;
 use base_mempool::{Admission, Alert, AuditError, Config, Effects, Env, Pool, Removal};
 use base_mempool_check::{CheckError, PooledTx};
 use tracing::{error, info, warn};
@@ -90,7 +89,12 @@ impl Actor {
     /// Answers a build: moves the pool to the parent, sets the block's environment (the
     /// builder's attributes over the parent's), and hands over the Ready transactions.
     fn build(&mut self, request: BuildRequest) {
-        self.sync(request.parent);
+        let parent = self
+            .shared
+            .chain
+            .block(request.parent)
+            .expect("the node holds the parent of every build (ChainSource contract)");
+        self.sync(parent);
         let env = Env {
             timestamp_ms: request.attributes.timestamp_ms,
             tx_gas_limit: request.attributes.tx_gas_limit,
@@ -111,10 +115,13 @@ impl Actor {
         let _ = request.reply.send(view);
     }
 
-    /// Moves the pool to the node's canonical head.
+    /// Moves the pool to the node's canonical head. A head the node no longer holds was
+    /// replaced since, and the change that replaced it is the next message.
     fn follow(&mut self) {
         let tip = self.shared.chain.tip();
-        self.sync(tip);
+        if let Some(block) = self.shared.chain.block(tip) {
+            self.sync(block);
+        }
     }
 
     /// Parks a transaction the builder could not include.
@@ -203,11 +210,11 @@ impl Actor {
     /// Moves the pool to `target`: walks parent links back to a block it applied, rewinds the
     /// blocks the target abandons, and applies the missing ones. Every pooled transaction an
     /// abandoned block removed is checked again. Resyncs when the walk is lost.
-    fn sync(&mut self, target: B256) {
-        if self.pool.head().hash == target {
+    fn sync(&mut self, target: Arc<ChainBlock>) {
+        if self.pool.head().hash == target.hash() {
             return;
         }
-        match self.walk(target) {
+        match self.walk(Arc::clone(&target)) {
             Walk::Joins { fork, blocks } => {
                 while self.ring.len() > fork + 1 {
                     let abandoned = self.ring.pop_back().expect("the ring holds the fork");
@@ -226,21 +233,18 @@ impl Actor {
                 }
             }
             Walk::Lost => {
-                let block = self.shared.chain.block(target).expect(
-                    "the node holds its tip and the parent of a build (ChainSource contract)",
-                );
                 warn!(
                     from = %self.pool.head().hash,
-                    to = %target,
+                    to = %target.hash(),
                     "pool resyncs: the new head is beyond its last blocks",
                 );
                 // The target may abandon any block the pool applied.
                 for applied in self.ring.drain(..) {
                     self.rechecks.extend(applied.consumed);
                 }
-                let fx = self.pool.restart(block.block().id, *block.env());
+                let fx = self.pool.restart(target.block().id, *target.env());
                 self.absorb(fx);
-                self.ring.push_back(Applied { block, consumed: Vec::new() });
+                self.ring.push_back(Applied { block: target, consumed: Vec::new() });
             }
         }
         *self.shared.head.lock() = *self.head_block().head();
@@ -248,9 +252,10 @@ impl Actor {
 
     /// Walks parent links from `target` to a block in the ring, at most
     /// [`Self::REORG_DEPTH`] blocks.
-    fn walk(&self, target: B256) -> Walk {
+    fn walk(&self, target: Arc<ChainBlock>) -> Walk {
         let mut blocks = Vec::new();
-        let mut hash = target;
+        let mut hash = target.hash();
+        let mut target = Some(target);
         loop {
             if let Some(fork) = self.ring.iter().rposition(|applied| applied.block.hash() == hash) {
                 return Walk::Joins { fork, blocks };
@@ -258,7 +263,9 @@ impl Actor {
             if blocks.len() == Self::REORG_DEPTH {
                 return Walk::Lost;
             }
-            let Some(block) = self.shared.chain.block(hash) else { return Walk::Lost };
+            let Some(block) = target.take().or_else(|| self.shared.chain.block(hash)) else {
+                return Walk::Lost;
+            };
             hash = block.block().parent;
             blocks.push(block);
         }
