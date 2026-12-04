@@ -29,9 +29,8 @@ alone, and reads nothing else:
 
 - Changes are the accounts and slots whose value moved: a bundle also lists what the block
   loaded without changing.
-- The next nonce of each lane with a nonzero key a Base transaction used is read from its
-  nonce manager slot, and each nonce-free Base transaction gives the one-time id it consumed.
-  Both come from the transactions, since a slot is a hash the lane cannot be read back from.
+- Each nonce-free Base transaction gives the one-time id it consumed. The ids come from the
+  transactions, since the nonce manager records a hash of each id, which cannot be read back.
 - The head's rollup fees come from the block's L1 info transaction (`Head::from_l1_info`),
   which is what the block's state holds once it executed. Genesis has none and prices them
   at zero. With subsecond blocks the head's millisecond timestamp comes from the block's

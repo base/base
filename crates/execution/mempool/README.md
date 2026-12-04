@@ -24,7 +24,8 @@ accounts it names and what each pays (`Accounts`), its protocol time window (`Wi
 conditions that must hold at inclusion (`Cond`), its fees, and the budget it uses. The pool
 rules read nothing else.
 
-- **Lanes.** Transactions sharing a nonce sequence form a lane; Ready is a prefix of it.
+- **Lanes.** The transactions of an account's nonce sequence form a lane, whose next nonce is
+  the account's; a one-time id is a lane of its own. Ready is a prefix of a lane.
 - **Funding.** For each account, the charges of every pooled transaction (Ready or Parked, in
   any role) are summed in arrival order, nonce order within a lane; those the balance does not
   cover wait.
@@ -41,8 +42,8 @@ rules read nothing else.
   upper bound), and an empty interval is refused, so a value change visits at most two ordered
   conditions per field. Each key change that flips a user condition counts once toward the
   flip cap. A transaction the builder reported, Ready or woken by the block's writes, waits,
-  Unexplained, until its lane's next nonce, the state of an account it charges, or a key one
-  of its conditions reads changes; the base fee, the gas limit, its window and the prices have
+  Unexplained, until the state of an account it charges, its sender's nonce included, or a key
+  one of its conditions reads changes; the base fee, the gas limit, its window and the prices have
   their own waits and do not release it. The builder reports every failure, and the next block
   decides: if it leaves the transaction Unexplained, the pool raises `Alert::Unexplained`. A
   rewind of the block the failure was reported on raises nothing.

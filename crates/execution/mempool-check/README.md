@@ -24,7 +24,7 @@ Each transaction type reduces to the pool's five properties:
 
 | | Legacy, EIP-2930, EIP-1559, EIP-7702 | Base transaction (`0x79`) |
 | --- | --- | --- |
-| Slot | account nonce | 2D nonce `(key, sequence)`, or the one-time id of a nonce-free transaction |
+| Slot | account nonce | account nonce (key zero), or the one-time id of a nonce-free transaction (maximum key); any other key is refused |
 | Charges | sender: fees and value; EIP-7702 authorities named | payer: fees on gas plus payer authentication; sender: coinbase tip |
 | Window | none | `valid_after` to `valid_before`, inclusive, exclusive when nonce-free |
 | Conditions | validity predicates | validity predicates |
