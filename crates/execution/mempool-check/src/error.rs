@@ -25,6 +25,10 @@ pub enum Invalid {
     /// The transaction is for another chain.
     #[error("chain id mismatch")]
     ChainId,
+    /// A Base transaction whose nonce key is neither the account nonce (zero) nor nonce-free
+    /// (the maximum). The pool does not take nonce channels.
+    #[error("nonce key is neither zero nor nonce-free")]
+    NonceKey,
     /// The nonce is `u64::MAX`, which can never be consumed (EIP-2681).
     #[error("nonce cannot be consumed")]
     NonceSaturated,

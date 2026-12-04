@@ -262,8 +262,9 @@ impl Check {
     /// The payer, when it is not the sender, pays gas, L1 and operator fees on the gas limit
     /// plus the payer authentication; the sender pays the coinbase tip. That is what execution
     /// prepays: the value of the other calls is not, since a call the sender cannot fund
-    /// reverts and the transaction is still included. The slot is a position in a 2D nonce lane, or the one-time id of a
-    /// nonce-free transaction, and the window is the transaction's own.
+    /// reverts and the transaction is still included. The slot is a position in the sender's
+    /// account nonce sequence, or the one-time id of a nonce-free transaction, and the window is
+    /// the transaction's own.
     fn reduce_base<S: State + ?Sized>(
         &self,
         head: &Head,
@@ -277,7 +278,11 @@ impl Check {
         }
         TxBaseStructure::validate(signed).map_err(Invalid::from)?;
         signed.validate_admission_static(self.config.chain_id).map_err(Invalid::from)?;
-        let nonce_free = tx.nonce_key == TxBaseConstants::NONCE_KEY_MAX;
+        let nonce_free = match tx.nonce_key {
+            TxBaseConstants::NONCE_KEY_MAX => true,
+            U256::ZERO => false,
+            _ => return Err(Invalid::NonceKey.into()),
+        };
         if nonce_free {
             signed.validate_nonce_free_shape().map_err(Invalid::from)?;
             // The including block is never earlier than the head.
@@ -326,12 +331,9 @@ impl Check {
                 return Err(Invalid::Replayed.into());
             }
             Slot::Once { id }
-        } else if tx.nonce_key.is_zero() {
+        } else {
             reader.set_lane_nonce(account.nonce);
             Slot::Nonce { key: U256::ZERO, nonce: tx.nonce_sequence }
-        } else {
-            reader.read_channel_nonce(sender, tx.nonce_key)?;
-            Slot::Nonce { key: tx.nonce_key, nonce: tx.nonce_sequence }
         };
 
         let coinbase_tip = CoinbaseTip::decode(tx).unwrap_or_default();
