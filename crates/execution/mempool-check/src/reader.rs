@@ -52,19 +52,6 @@ impl<'a, S: State + ?Sized> Reader<'a, S> {
         self.reads.lane_nonce = Some(nonce);
     }
 
-    /// Reads and records the next nonce of `sender`'s 2D nonce channel `key`, which is not
-    /// zero, as the transaction's lane nonce.
-    pub fn read_channel_nonce(&mut self, sender: Address, key: U256) -> Result<u64, StateError> {
-        let slot = NonceManagerSlots::nonce_slot(sender, key)
-            .expect("a nonzero nonce key has a nonce manager slot");
-        let nonce = self
-            .state
-            .storage(StorageSlot { address: NonceManagerSlots::ADDRESS, slot })?
-            .as_limbs()[0];
-        self.reads.lane_nonce = Some(nonce);
-        Ok(nonce)
-    }
-
     /// Until when, in milliseconds, the nonce manager holds the one-time id `id` as used; zero
     /// if it does not. It is not recorded: the pool learns used ids from the blocks it follows.
     pub fn once_expiry_ms(&mut self, id: B256) -> Result<u64, StateError> {

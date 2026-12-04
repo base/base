@@ -624,17 +624,16 @@ fn named_senders_sign_with_their_own_key() {
     );
 }
 
+/// A nonce key other than the account nonce and nonce-free is a nonce channel, which the pool
+/// refuses for good.
 #[test]
-fn two_dimensional_nonces_read_their_channel() {
-    let key = U256::from(5);
-    let mut state = MemoryState::default();
-    state.set_nonce(alice().address(), 9);
-    let slot = NonceManagerSlots::nonce_slot(alice().address(), key).unwrap();
-    state.set_storage(NonceManagerSlots::ADDRESS, slot, U256::from(2));
-    let tx = TxBase { nonce_key: key, nonce_sequence: 3, ..base_tx() };
-    let checked = run(&head(), &state, submit(encode(eoa(tx)))).unwrap();
-    assert_eq!(checked.facts().slot(), Slot::Nonce { key, nonce: 3 });
-    assert_eq!(checked.reads().lane_nonce, Some(2));
+fn nonce_channels_are_refused() {
+    for nonce_key in [U256::from(1), TxBaseConstants::NONCE_KEY_MAX - U256::from(1)] {
+        assert_eq!(
+            refuse(submit(encode(eoa(TxBase { nonce_key, ..base_tx() })))),
+            Invalid::NonceKey
+        );
+    }
 }
 
 /// A nonce-free transaction is consumed by its one-time id, until the last millisecond
@@ -698,9 +697,10 @@ fn delegations() {
     );
     state.set_code(alice().address(), Bytes::from_static(&[0x60, 0x00]));
     assert_eq!(refuse_with(&check(), &head(), &state, submit(raw)), Invalid::DelegationOverCode);
-    let keyed = TxBase { nonce_key: U256::from(1), ..tx };
+    let nonce_free =
+        TxBase { nonce_key: TxBaseConstants::NONCE_KEY_MAX, valid_before: NOW_MS + 1_000, ..tx };
     assert_eq!(
-        refuse(submit(encode(eoa(keyed)))),
+        refuse(submit(encode(eoa(nonce_free)))),
         Invalid::Nonce(NonceError::DelegationRequiresProtocolNonce)
     );
 }
