@@ -17,15 +17,15 @@ Security and soundness invariants for the Base proofs stack, covering TEE and ZK
 
 9. **Enclave key confinement.** In enclave mode, the signing key is created inside the enclave, cannot be imported or exported, and signs only journals from its own validated execution carrying its own PCR0 hash.
 10. **Verified, bound, fresh signer registration.** A TEE signer may be registered only from a fresh, non-debug, strictly parsed attestation bound to that registry and signer, chaining to the pinned AWS Nitro root and passing revocation checks.
-11. **Fail-closed, authenticated revocation.** Any on-chain revocation, failed revocation check, or failed enabled CRL check must block registration. Revoking a certificate or deregistering a signer for revocation requires a verified attestation and authenticated revocation evidence (on-chain state or a CA-signed CRL).
+11. **Fail-closed revocation.** Any on-chain revocation, failed revocation check, or failed enabled CRL check must block signer registration. Revoking a certificate or deregistering a signer for revocation must run only after authenticating the attestation.
 12. **Protect live TEE signers.** Orphan cleanup must never remove an active, pending, or grace-period signer, and must not run when discovery, key, or attestation fetching fails.
 
 ## Post bad roots, misdirect disputes, or corrupt finality
 
-13. **Proposer verifies every prover output.** The proposer may target only finalized L2 blocks with the finalized L1 head, must re-check the target block, final root, and every intermediate root uncached against its own node before submitting, and must never attach a proof to a game with a different L1 head.
+13. **Proposer verifies every prover output.** The proposer may target only finalized L2 blocks with the finalized L1 head, must re-check the final root and every intermediate root uncached against its own node before submitting, and must never attach a proof to a game with a different L1 head.
 14. **Challenger acts only on verified evidence.** The challenger must recompute each expected root from a hash-verified L2 header and a state-proven message-passer storage root. On missing or unreadable L2 data it must defer rather than dispute or mark the game valid, cache valid verdicts only when the end block was finalized before checking, and never let that cache skip a fraudulent ZK challenge.
 15. **Strictly advancing finalized anchor.** The challenger may advance the anchor only to a canonical, defender-won, anchor-finalized, eligible game strictly higher than the current anchor.
 
 ## Serve orphaned state from proof history
 
-16. **Canonical proof history.** Persistent proof history may append only onto the stored tip by parent hash and must refuse to serve proofs when the stored tip or requested hash is non-canonical. A failed reorg unwind must never be marked complete while orphaned history remains.
+16. **Canonical proof history.** Persistent proof history may append only onto the stored tip by parent hash, must refuse startup on a non-canonical tip it cannot unwind, and must refuse to serve proofs when the stored tip or requested hash is non-canonical.
