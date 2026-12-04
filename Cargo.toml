@@ -394,7 +394,6 @@ reth-tracing-otlp = { git = "https://github.com/base/reth", rev = "2b20e42de9c42
 reth-testing-utils = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
 reth-rpc-eth-types = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
 reth-network-peers = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-node-ethereum = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
 reth-trie-parallel = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
 reth-rpc-engine-api = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
 reth-e2e-test-utils = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
@@ -482,7 +481,6 @@ sp1-cluster-artifact = { git = "https://github.com/succinctlabs/sp1-cluster", ta
 # crypto
 sha3 = "0.10"
 k256 = "0.13"
-p256 = "0.13"
 p384 = "0.13"
 blake3 = "1.8"
 getrandom = "0.4"
