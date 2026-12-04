@@ -11,6 +11,8 @@ use base_consensus_gossip::{
 };
 use base_consensus_sources::BlockSignerHandler;
 use discv5::Enr;
+use futures::future::OptionFuture;
+use libp2p::Multiaddr;
 use tokio::{
     select,
     sync::{mpsc, watch},
@@ -23,10 +25,15 @@ use crate::actors::network::{NetworkActorError, transport::GossipTransport};
 pub struct NetworkHandler {
     /// The gossip driver.
     pub gossip: GossipDriver<ConnectionGater>,
-    /// The discovery handler.
-    pub discovery: Discv5Handler,
-    /// The receiver for the ENRs.
-    pub enr_receiver: mpsc::Receiver<Enr>,
+    /// The discovery handler, or `None` if discovery is disabled.
+    pub discovery: Option<Discv5Handler>,
+    /// The receiver for discovered ENRs. Set exactly when [`Self::discovery`] is set.
+    pub enr_receiver: Option<mpsc::Receiver<Enr>>,
+    /// Peers redialed on every [`Self::static_peer_dialer`] tick. Only set when discovery is
+    /// disabled.
+    pub static_peers: Vec<Multiaddr>,
+    /// The interval at which [`Self::static_peers`] are redialed.
+    pub static_peer_dialer: tokio::time::Interval,
     /// The sender for the unsafe block signer.
     pub unsafe_block_signer_sender: watch::Sender<Address>,
     /// The peer score inspector. Is used to ban peers that are below a given threshold.
@@ -97,9 +104,12 @@ impl NetworkHandler {
             .flatten()
             .collect::<HashSet<_>>();
 
+        let Some(discovery) = &self.discovery else {
+            return;
+        };
+
         // We send a request to the discovery handler to ban the set of addresses.
-        if let Err(send_err) = self
-            .discovery
+        if let Err(send_err) = discovery
             .sender
             .send(HandlerRequest::BanAddrs {
                 addrs_to_ban: addrs_to_ban.into(),
@@ -125,7 +135,7 @@ impl GossipTransport for NetworkHandler {
             return Ok(());
         };
 
-        let chain_id = self.discovery.chain_id;
+        let chain_id = self.gossip.handler.rollup_config.l2_chain_id.id();
         let sender_address = *self.unsafe_block_signer_sender.borrow();
         let payload_hash: PayloadHash = block.payload_hash();
         let signature = signer.sign_block(payload_hash, chain_id, sender_address).await?;
@@ -155,9 +165,20 @@ impl GossipTransport for NetworkHandler {
                         return Some(payload);
                     }
                 }
-                enr = self.enr_receiver.recv() => {
-                    let enr = enr?;
-                    self.gossip.dial(enr);
+                enr = OptionFuture::from(self.enr_receiver.as_mut().map(|rx| rx.recv())),
+                    if self.enr_receiver.is_some() =>
+                {
+                    // A closed ENR channel means discovery stopped, which is fatal.
+                    self.gossip.dial(enr.flatten()?);
+                }
+                _ = self.static_peer_dialer.tick(), if !self.static_peers.is_empty() => {
+                    for addr in &self.static_peers {
+                        let connected = ConnectionGater::peer_id_from_addr(addr)
+                            .is_some_and(|peer_id| self.gossip.swarm.is_connected(&peer_id));
+                        if !connected {
+                            self.gossip.dial_multiaddr(addr.clone());
+                        }
+                    }
                 }
                 _ = self.peer_score_inspector.tick(), if has_peer_monitoring => {
                     self.handle_peer_monitoring().await;
@@ -183,6 +204,6 @@ impl GossipTransport for NetworkHandler {
     }
 
     fn handle_p2p_rpc(&mut self, request: P2pRpcRequest) {
-        request.handle(&mut self.gossip, &self.discovery);
+        request.handle(&mut self.gossip, self.discovery.as_ref());
     }
 }

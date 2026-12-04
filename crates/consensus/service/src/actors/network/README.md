@@ -1,7 +1,9 @@
 # Network actor
 
 The network actor owns the consensus node's P2P boundary: libp2p gossipsub
-for unsafe-block propagation and discv5 for peer discovery. Production code
+for unsafe-block propagation and discv5 for peer discovery. With
+`--p2p.no-discovery`, discv5 does not run and the node dials only its configured
+bootnodes over TCP. Production code
 constructs it from a `NetworkBuilder`; tests can bypass sockets by calling
 `NetworkActor::with_transport` with an in-process `GossipTransport`.
 

@@ -1,4 +1,7 @@
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 
 use alloy_primitives::Address;
 use base_consensus_disc::Discv5Driver;
@@ -19,8 +22,13 @@ use crate::actors::network::handler::NetworkHandler;
 pub struct NetworkDriver {
     /// The gossip driver.
     pub gossip: GossipDriver<ConnectionGater>,
-    /// The discovery driver.
-    pub discovery: Discv5Driver,
+    /// The discovery driver, or `None` if discovery is disabled.
+    pub discovery: Option<Discv5Driver>,
+    /// Peers dialed once the libp2p Swarm is started and redialed every
+    /// [`Self::static_peer_dial_interval`]. Only set when discovery is disabled.
+    pub static_peers: Vec<Multiaddr>,
+    /// The interval at which [`Self::static_peers`] are redialed.
+    pub static_peer_dial_interval: Duration,
     /// Whether to update the ENR socket after the libp2p Swarm is started.
     /// This is set to true by default.
     /// This may be set to false if the node is configured to use a static advertised address (when
@@ -52,7 +60,9 @@ impl NetworkDriver {
         // Start the libp2p Swarm
         let gossip_listen_addr = self.gossip.start().await?;
 
-        if self.enr_update {
+        if self.enr_update
+            && let Some(discovery) = &self.discovery
+        {
             // Update the local ENR socket to the gossip listen address.
             // Parse the multiaddr to a socket address.
             let ip_address = gossip_listen_addr
@@ -75,11 +85,21 @@ impl NetworkDriver {
                     NetworkDriverError::InvalidGossipListenAddr(gossip_listen_addr.clone())
                 })?;
 
-            self.discovery.disc.update_local_enr_socket(SocketAddr::new(ip_address, port), true);
+            discovery.disc.update_local_enr_socket(SocketAddr::new(ip_address, port), true);
         }
 
-        // Start the discovery service.
-        let (handler, enr_receiver) = self.discovery.start();
+        let (discovery, enr_receiver) = self.discovery.map(Discv5Driver::start).unzip();
+        if discovery.is_none() {
+            info!(
+                target: "network",
+                static_peers = self.static_peers.len(),
+                "Discovery disabled"
+            );
+        }
+
+        // The first tick fires immediately, so static peers are dialed right away.
+        let mut static_peer_dialer = tokio::time::interval(self.static_peer_dial_interval);
+        static_peer_dialer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         // We are checking the peer scores every [`PEER_SCORE_INSPECT_FREQUENCY`] seconds.
         let peer_score_inspector = tokio::time::interval(PEER_SCORE_INSPECT_FREQUENCY);
@@ -96,8 +116,10 @@ impl NetworkDriver {
 
         Ok(NetworkHandler {
             gossip: self.gossip,
-            discovery: handler,
+            discovery,
             enr_receiver,
+            static_peers: self.static_peers,
+            static_peer_dialer,
             unsafe_block_signer_sender: self.unsafe_block_signer_sender,
             peer_score_inspector,
             gater_pruner,

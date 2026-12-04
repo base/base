@@ -27,6 +27,7 @@ pub(crate) struct TestNetworkBuilder {
     unsafe_block_signer: Address,
     custom_keypair: Option<Keypair>,
     connection_limits_config: Option<ConnectionLimitsConfig>,
+    discovery_disabled: bool,
 }
 
 impl TestNetworkBuilder {
@@ -42,7 +43,14 @@ impl TestNetworkBuilder {
             unsafe_block_signer: Address::ZERO,
             custom_keypair: None,
             connection_limits_config: None,
+            discovery_disabled: false,
         }
+    }
+
+    /// Disables discovery for the next network built.
+    pub(crate) const fn without_discovery(mut self) -> Self {
+        self.discovery_disabled = true;
+        self
     }
 
     /// Sets the connection limits configuration for the next network built.
@@ -111,7 +119,8 @@ impl TestNetworkBuilder {
             discovery_config,
             Some(BlockSigner::Local(local_node_key.into())),
         )
-        .with_bootnodes(bootnodes.into_iter().map(Into::into).collect::<Vec<BootNode>>().into());
+        .with_bootnodes(bootnodes.into_iter().map(Into::into).collect::<Vec<BootNode>>().into())
+        .with_discovery_enabled(!std::mem::take(&mut self.discovery_disabled));
 
         if let Some(connection_limits_config) = self.connection_limits_config.take() {
             builder = builder.with_connection_limits_config(connection_limits_config);

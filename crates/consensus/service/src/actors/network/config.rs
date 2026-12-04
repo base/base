@@ -19,10 +19,13 @@ pub struct NetworkConfig {
     /// The local node's advertised address to external peers.
     /// Note: This may be different from the node's discovery listen address.
     pub discovery_address: LocalNode,
-    /// The interval to find peers.
+    /// The interval to find peers. Without discovery, the interval to redial [`Self::bootnodes`].
     pub discovery_interval: Duration,
     /// The interval to remove peers from the discovery service.
     pub discovery_randomize: Option<Duration>,
+    /// Whether to run discv5 peer discovery. When disabled, the node binds no UDP port, publishes
+    /// no ENR, ignores the bootstore and built-in bootnodes, and dials only [`Self::bootnodes`].
+    pub discovery_enabled: bool,
     /// Whether to update the ENR socket when the gossip listen address changes.
     pub enr_update: bool,
     /// The gossip address.
@@ -58,7 +61,8 @@ pub struct NetworkConfig {
 }
 
 impl NetworkConfig {
-    const DEFAULT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
+    /// The default interval between discovery lookups.
+    pub const DEFAULT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
     const DEFAULT_DISCOVERY_RANDOMIZE: Option<Duration> = None;
 
     /// Returns the [`discv5::Config`] from the CLI arguments.
@@ -91,6 +95,7 @@ impl NetworkConfig {
             discovery_address: discovery_listen,
             discovery_interval: Self::DEFAULT_DISCOVERY_INTERVAL,
             discovery_randomize: Self::DEFAULT_DISCOVERY_RANDOMIZE,
+            discovery_enabled: true,
             gossip_address,
             reuse_listener_port: true,
             unsafe_block_signer,

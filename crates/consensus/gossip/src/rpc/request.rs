@@ -6,9 +6,11 @@ use alloy_primitives::map::{HashMap, HashSet};
 use base_consensus_disc::Discv5Handler;
 use base_consensus_peers::BaseEnr;
 use discv5::{
+    Enr,
     enr::{NodeId, k256::ecdsa},
     multiaddr::Protocol,
 };
+use futures::future::OptionFuture;
 use ipnet::IpNet;
 use libp2p::{Multiaddr, PeerId, gossipsub::TopicHash};
 use tokio::sync::oneshot::Sender;
@@ -105,8 +107,13 @@ pub enum P2pRpcRequest {
 }
 
 impl P2pRpcRequest {
-    /// Handles the peer count request.
-    pub fn handle<G: ConnectionGate>(self, gossip: &mut GossipDriver<G>, disc: &Discv5Handler) {
+    /// Handles the request. `disc` is `None` when discovery is disabled, in which case discovery
+    /// fields report no ENR and an empty table.
+    pub fn handle<G: ConnectionGate>(
+        self,
+        gossip: &mut GossipDriver<G>,
+        disc: Option<&Discv5Handler>,
+    ) {
         match self {
             Self::PeerCount(s) => Self::handle_peer_count(s, gossip, disc),
             Self::DiscoveryTable(s) => Self::handle_discovery_table(s, disc),
@@ -180,16 +187,16 @@ impl P2pRpcRequest {
         }
     }
 
-    fn handle_discovery_table(sender: Sender<Vec<String>>, disc: &Discv5Handler) {
-        let enrs = disc.table_enrs();
+    fn handle_discovery_table(sender: Sender<Vec<String>>, disc: Option<&Discv5Handler>) {
+        let enrs = disc.map(Discv5Handler::table_enrs);
         tokio::spawn(async move {
-            let dt = match enrs.await {
-                Ok(dt) => dt.into_iter().map(|e| e.to_string()).collect(),
-
-                Err(e) => {
+            let dt = match OptionFuture::from(enrs).await {
+                Some(Ok(dt)) => dt.into_iter().map(|e| e.to_string()).collect(),
+                Some(Err(e)) => {
                     warn!(target: "p2p_rpc", error = ?e, "Failed to receive discovery table");
                     return;
                 }
+                None => Vec::new(),
             };
 
             if let Err(e) = sender.send(dt) {
@@ -202,7 +209,7 @@ impl P2pRpcRequest {
         sender: Sender<PeerDump>,
         connected: bool,
         gossip: &GossipDriver<G>,
-        disc: &Discv5Handler,
+        disc: Option<&Discv5Handler>,
     ) {
         let Ok(total_connected) = gossip.swarm.network_info().num_peers().try_into() else {
             error!(target: "p2p::rpc", "Failed to get total connected peers. The number of connected peers is too large and overflows u32.");
@@ -318,35 +325,24 @@ impl P2pRpcRequest {
             })
             .collect::<HashSet<_>>();
 
-        let disc_table_infos = disc.table_infos();
+        let disc_table_infos = disc.map(Discv5Handler::table_infos);
 
         tokio::spawn(async move {
-            let Ok(table_infos) = disc_table_infos.await else {
-                error!(target: "p2p::rpc", "Failed to get table infos. The connection to the gossip driver is closed.");
-                return;
+            let table_infos = match OptionFuture::from(disc_table_infos).await {
+                Some(Ok(table_infos)) => table_infos,
+                Some(Err(_)) => {
+                    error!(target: "p2p::rpc", "Failed to get table infos. The connection to the discovery service is closed.");
+                    return;
+                }
+                None => Vec::new(),
             };
 
             let pings = { pings.lock().await.clone() };
 
-            let node_to_peer_id: HashMap<NodeId, PeerId> = peer_ids.into_iter().filter_map(|id|
-            {
-                let Ok(pubkey) = libp2p_identity::PublicKey::try_decode_protobuf(&id.to_bytes()[2..]) else {
-                    error!(target: "p2p::rpc", peer_id = %id, "Failed to decode public key from peer id. This is a bug as all the peer ids should be decodable (because they come from secp256k1 public keys).");
-                    return None;
-                };
-
-                let key =
-                match pubkey.try_into_secp256k1().map_err(|err| err.to_string()).and_then(
-                    |key| ecdsa::VerifyingKey::from_sec1_bytes(key.to_bytes().as_slice()).map_err(|err| err.to_string())
-                )    {                     Ok(key) => key,
-                        Err(err) => {
-                            error!(target: "p2p::rpc", peer_id = %id, error = ?err, "Failed to convert public key to secp256k1 public key. This is a bug.");
-                            return None;
-                        }};
-                let node_id = NodeId::from(key);
-                Some((node_id, id))
-            }
-            ).collect();
+            let node_to_peer_id: HashMap<NodeId, PeerId> = peer_ids
+                .into_iter()
+                .filter_map(|id| Some((Self::peer_id_to_node_id(&id)?, id)))
+                .collect();
 
             // Filter out peers that are not in the gossip network.
             let node_to_table_infos = table_infos
@@ -443,15 +439,35 @@ impl P2pRpcRequest {
         });
     }
 
+    /// Derives the discv5 [`NodeId`] from a secp256k1 libp2p [`PeerId`].
+    fn peer_id_to_node_id(id: &PeerId) -> Option<NodeId> {
+        let Ok(pubkey) = libp2p_identity::PublicKey::try_decode_protobuf(&id.to_bytes()[2..])
+        else {
+            error!(target: "p2p::rpc", peer_id = %id, "Failed to decode public key from peer id. This is a bug as all the peer ids should be decodable (because they come from secp256k1 public keys).");
+            return None;
+        };
+
+        match pubkey.try_into_secp256k1().map_err(|err| err.to_string()).and_then(|key| {
+            ecdsa::VerifyingKey::from_sec1_bytes(key.to_bytes().as_slice())
+                .map_err(|err| err.to_string())
+        }) {
+            Ok(key) => Some(NodeId::from(key)),
+            Err(err) => {
+                error!(target: "p2p::rpc", peer_id = %id, error = ?err, "Failed to convert public key to secp256k1 public key. This is a bug.");
+                None
+            }
+        }
+    }
+
     /// Handles a peer info request by spawning a task.
     fn handle_peer_info<G: ConnectionGate>(
         sender: Sender<PeerInfo>,
         gossip: &GossipDriver<G>,
-        disc: &Discv5Handler,
+        disc: Option<&Discv5Handler>,
     ) {
         let peer_id = *gossip.local_peer_id();
-        let chain_id = disc.chain_id;
-        let local_enr = disc.local_enr();
+        let chain_id = gossip.handler.rollup_config.l2_chain_id.id();
+        let local_enr = disc.map(Discv5Handler::local_enr);
         let mut addresses = gossip
             .swarm
             .listeners()
@@ -467,7 +483,7 @@ impl P2pRpcRequest {
         );
 
         tokio::spawn(async move {
-            let enr = match local_enr.await {
+            let enr = match OptionFuture::from(local_enr).await.transpose() {
                 Ok(enr) => enr,
                 Err(e) => {
                     warn!(target: "p2p::rpc", error = ?e, "Failed to receive local ENR");
@@ -475,9 +491,14 @@ impl P2pRpcRequest {
                 }
             };
 
+            let Some(node_id) =
+                enr.as_ref().map(Enr::node_id).or_else(|| Self::peer_id_to_node_id(&peer_id))
+            else {
+                return;
+            };
             // Note: we need to use `Debug` impl here because the `Display` impl of
             // `NodeId` strips some part of the hex string and replaces it with "...".
-            let node_id = format!("{:?}", &enr.node_id());
+            let node_id = format!("{node_id:?}");
 
             // We need to add the local multiaddr to the list of known addresses.
             let peer_info = PeerInfo {
@@ -485,7 +506,7 @@ impl P2pRpcRequest {
                 node_id,
                 user_agent: "base".to_string(),
                 protocol_version: String::new(),
-                enr: Some(enr.to_string()),
+                enr: enr.map(|enr| enr.to_string()),
                 addresses,
                 protocols: Some(vec![
                     "/ipfs/id/push/1.0.0".to_string(),
@@ -513,11 +534,11 @@ impl P2pRpcRequest {
     fn handle_peer_stats<G: ConnectionGate>(
         sender: Sender<PeerStats>,
         gossip: &GossipDriver<G>,
-        disc: &Discv5Handler,
+        disc: Option<&Discv5Handler>,
     ) {
         let peers_known = gossip.peerstore.len();
         let gossip_network_info = gossip.swarm.network_info();
-        let table_info = disc.peer_count();
+        let table_info = disc.map(Discv5Handler::peer_count);
 
         let banned_peers = gossip.connection_gate.list_blocked_peers().len();
         let max_peer_count = gossip.connection_limits_config.max_established;
@@ -546,9 +567,13 @@ impl P2pRpcRequest {
         let v4_topic_hash = gossip.handler.blocks_v4_topic.hash();
 
         tokio::spawn(async move {
-            let Ok(table) = table_info.await else {
-                error!(target: "p2p::rpc", "failed to get discovery table size. The sender has been dropped. The discv5 service may not be running anymore.");
-                return;
+            let table = match OptionFuture::from(table_info).await {
+                Some(Ok(table)) => table,
+                Some(Err(_)) => {
+                    error!(target: "p2p::rpc", "failed to get discovery table size. The sender has been dropped. The discv5 service may not be running anymore.");
+                    return;
+                }
+                None => 0,
             };
 
             let Ok(table) = table.try_into() else {
@@ -615,17 +640,18 @@ impl P2pRpcRequest {
     fn handle_peer_count<G: ConnectionGate>(
         sender: Sender<(Option<usize>, usize)>,
         gossip: &GossipDriver<G>,
-        disc: &Discv5Handler,
+        disc: Option<&Discv5Handler>,
     ) {
-        let pc_req = disc.peer_count();
+        let pc_req = disc.map(Discv5Handler::peer_count);
         let gossip_pc = gossip.connected_peers();
         tokio::spawn(async move {
-            let pc = match pc_req.await {
-                Ok(pc) => Some(pc),
-                Err(e) => {
+            let pc = match OptionFuture::from(pc_req).await {
+                Some(Ok(pc)) => Some(pc),
+                Some(Err(e)) => {
                     warn!(target: "p2p_rpc", error = ?e, "Failed to receive peer count");
                     None
                 }
+                None => None,
             };
             if let Err(e) = sender.send((pc, gossip_pc)) {
                 warn!(target: "p2p_rpc", error = ?e, "Failed to send peer count through response channel");

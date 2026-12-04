@@ -18,12 +18,14 @@ use crate::{
 };
 
 /// The network actor handles two core networking components of the rollup node:
-/// - *discovery*: Peer discovery over UDP using discv5.
+/// - *discovery*: Peer discovery over UDP using discv5. Disabled by `--p2p.no-discovery`, in which
+///   case the node only dials its configured bootnodes over TCP.
 /// - *gossip*: Block gossip over TCP using libp2p.
 ///
 /// `NetworkActor` is generic over the gossip transport backend via [`GossipTransport`]. The
-/// production transport is [`NetworkHandler`], which opens real TCP and UDP sockets. Test
-/// environments can supply an in-process channel-based transport to avoid binding ports.
+/// production transport is [`NetworkHandler`], which opens real TCP and UDP sockets (no UDP
+/// socket when discovery is disabled). Test environments can supply an in-process
+/// channel-based transport to avoid binding ports.
 ///
 /// ## Example
 ///
@@ -76,7 +78,8 @@ impl<E: NetworkEngineClient> NetworkActor<E, NetworkHandler> {
     /// provided [`NetworkBuilder`].
     ///
     /// This is the standard constructor for production use. It performs the async startup of the
-    /// libp2p swarm and discv5 discovery service before returning.
+    /// libp2p swarm and, unless discovery is disabled, the discv5 discovery service before
+    /// returning.
     pub async fn new(
         engine_client: E,
         cancellation_token: CancellationToken,

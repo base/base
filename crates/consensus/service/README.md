@@ -113,6 +113,8 @@ The `GossipTransport` trait abstracts the transport backend. The production impl
 
 `NetworkBuilder::build()` produces a `NetworkDriver`. `NetworkDriver::start()` then starts the libp2p swarm, resolves the local external address from the TCP listen multiaddr, updates the discv5 ENR socket, starts the discv5 daemon, and wires together the peer score interval before returning the `NetworkHandler`.
 
+With `--p2p.no-discovery`, no discv5 service is built: the handler has no `Discv5Handler` or ENR receiver, and instead redials the configured bootnodes over TCP every discovery interval.
+
 ## L1 Watcher Actor
 
 The L1 watcher actor is the service's source of truth for L1 chain state. It runs two concurrent streams: `head_stream` polls `eth_getBlockByNumber("latest")` every four seconds and `finalized_stream` polls `eth_getBlockByNumber("finalized")` at the interval configured in `L1Config`. Both streams are deduplicated — they only emit when the block changes.

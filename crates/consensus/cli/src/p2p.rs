@@ -44,6 +44,10 @@ fn parse_nonzero_usize(arg: &str) -> Result<NonZeroUsize, String> {
 #[derive(Parser, Clone, Debug, PartialEq, Eq)]
 pub struct P2PNetworkArgs {
     /// Disable Discv5 (node discovery).
+    ///
+    /// The node binds no UDP port, publishes no ENR, and ignores the bootstore and built-in
+    /// bootnodes. It dials only the peers given with `p2p.bootnodes` or `p2p.bootnodes-file`, and
+    /// otherwise connects only to peers that dial it or are added with `opp2p_connectPeer`.
     #[arg(long = "p2p.no-discovery", default_value = "false", env = "BASE_NODE_P2P_NO_DISCOVERY")]
     pub no_discovery: bool,
     /// Read the hex-encoded 32-byte private key for the peer ID from this txt file.
@@ -171,7 +175,8 @@ pub struct P2PNetworkArgs {
     #[arg(long = "p2p.ban.duration", default_value = "60", env = "BASE_NODE_P2P_BAN_DURATION")]
     pub ban_duration: u64,
 
-    /// The interval in seconds to find peers using the discovery service.
+    /// The interval in seconds to find peers using the discovery service. With
+    /// `p2p.no-discovery`, the interval to redial the bootnodes.
     /// Defaults to 5 seconds.
     #[arg(
         id = "consensus_p2p_discovery_interval",
@@ -362,19 +367,17 @@ pub enum P2PConfigError {
 impl P2PArgs {
     /// Checks if the listen ports are available on the system.
     ///
-    /// If either of the ports are `0`, this check is skipped.
+    /// Each port is checked independently and skipped if it is `0`. The UDP port is only checked
+    /// when discovery is enabled.
     ///
     /// ## Errors
     ///
     /// - If the TCP port is already in use.
-    /// - If the UDP port is already in use.
+    /// - If discovery is enabled and the UDP port is already in use.
     pub fn check_ports(&self) -> Result<()> {
-        if self.listen_tcp_port == 0 || self.listen_udp_port == 0 {
-            return Ok(());
-        }
-        let tcp_socket = std::net::TcpListener::bind((self.listen_ip, self.listen_tcp_port));
-        let udp_socket = std::net::UdpSocket::bind((self.listen_ip, self.listen_udp_port));
-        if let Err(e) = tcp_socket {
+        if self.listen_tcp_port != 0
+            && let Err(e) = std::net::TcpListener::bind((self.listen_ip, self.listen_tcp_port))
+        {
             error!(
                 target: "p2p::flags",
                 tcp_port = self.listen_tcp_port,
@@ -383,7 +386,10 @@ impl P2PArgs {
             );
             eyre::bail!("Error binding TCP socket on port {}: {e}", self.listen_tcp_port);
         }
-        if let Err(e) = udp_socket {
+        if !self.no_discovery
+            && self.listen_udp_port != 0
+            && let Err(e) = std::net::UdpSocket::bind((self.listen_ip, self.listen_udp_port))
+        {
             error!(
                 target: "p2p::flags",
                 udp_port = self.listen_udp_port,
@@ -672,6 +678,7 @@ impl P2PArgs {
             discovery_interval: Duration::from_secs(self.discovery_interval),
             discovery_address,
             discovery_randomize: self.discovery_randomize.map(Duration::from_secs),
+            discovery_enabled: !self.no_discovery,
             enr_update: !static_ip,
             gossip_address,
             reuse_listener_port: true,
@@ -823,10 +830,58 @@ mod tests {
         assert_eq!(args.p2p.discovery_randomize, None);
     }
 
+    #[rstest]
+    #[case::default(&[], true)]
+    #[case::no_discovery(&["--p2p.no-discovery"], false)]
+    #[tokio::test]
+    async fn test_p2p_config_wires_discovery_enabled(
+        #[case] flags: &[&str],
+        #[case] expected: bool,
+    ) {
+        let args = MockCommand::parse_from(std::iter::once("test").chain(flags.iter().copied()));
+
+        let config = args
+            .p2p
+            .config(&RollupConfig::default(), 8453, None, L1_RPC_TIMEOUT, Some(Address::ZERO))
+            .await
+            .unwrap();
+
+        assert_eq!(config.discovery_enabled, expected);
+    }
+
+    #[rstest]
+    #[case::discovery(&[], true)]
+    #[case::no_discovery(&["--p2p.no-discovery"], false)]
+    fn test_p2p_check_ports_ignores_udp_without_discovery(
+        #[case] flags: &[&str],
+        #[case] fails: bool,
+    ) {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = udp.local_addr().unwrap().port().to_string();
+        let args = ["test", "--p2p.listen.ip", "127.0.0.1", "--p2p.listen.tcp", "0"];
+        let args = MockCommand::parse_from(
+            args.into_iter().chain(["--p2p.listen.udp", &udp_port]).chain(flags.iter().copied()),
+        );
+
+        assert_eq!(args.p2p.check_ports().is_err(), fails);
+    }
+
     #[test]
-    fn test_p2p_args_no_discovery() {
-        let args = MockCommand::parse_from(["test", "--p2p.no-discovery"]);
-        assert!(args.p2p.no_discovery);
+    fn test_p2p_check_ports_rejects_taken_tcp_without_discovery() {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_port = tcp.local_addr().unwrap().port().to_string();
+        let args = MockCommand::parse_from([
+            "test",
+            "--p2p.no-discovery",
+            "--p2p.listen.ip",
+            "127.0.0.1",
+            "--p2p.listen.tcp",
+            &tcp_port,
+            "--p2p.listen.udp",
+            "0",
+        ]);
+
+        assert!(args.p2p.check_ports().is_err());
     }
 
     #[test]

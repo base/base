@@ -184,7 +184,8 @@ ones when full.
 ### Discovery: finding peers with discv5
 
 The [`base-consensus-disc`](https://github.com/base/base/tree/main/crates/consensus/disc) crate
-implements peer discovery using the discv5 protocol. Discv5 is a UDP-based protocol that maintains a
+implements peer discovery using the discv5 protocol. It runs unless the node is started with
+`--p2p.no-discovery`. Discv5 is a UDP-based protocol that maintains a
 distributed hash table (DHT) of node records. It is the successor to discv4 (used by the EL) and was
 designed specifically for the consensus layer's needs.
 
@@ -536,6 +537,11 @@ handles the startup sequence. It starts the gossip swarm first, gets back the ac
 optionally updates the local ENR with that address (so that other nodes discover the correct port),
 and then starts the discovery service. This ordering matters because the ENR needs to contain the
 real TCP port that gossip is listening on.
+
+With `--p2p.no-discovery`, the driver starts no discv5 service, so the node binds no UDP port and
+publishes no ENR. The `NetworkHandler` instead dials the `--p2p.bootnodes` peers over TCP and
+redials them every discovery interval; other peers can still connect inbound or be added with
+`opp2p_connectPeer`.
 
 The `NetworkActor` communicates with the rest of the consensus node through `mpsc` channels bundled
 in a

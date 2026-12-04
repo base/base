@@ -63,6 +63,35 @@ async fn test_large_network_conn() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A node without discovery runs no discv5 service, so it has no ENR, yet still connects to the
+/// bootnodes it is given by dialing them directly.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_no_discovery_dials_bootnodes() -> anyhow::Result<()> {
+    let mut builder = TestNetworkBuilder::new();
+    let bootnode = builder.build(vec![]).await;
+    let bootnode_enr = bootnode.peer_enr().await?;
+
+    let mut builder = builder.without_discovery();
+    let node = builder.build(vec![bootnode_enr]).await;
+
+    node.is_connected_to_with_retries(&bootnode).await?;
+    bootnode.is_connected_to_with_retries(&node).await?;
+
+    let (_server, rpc) = node.spawn_p2p_rpc().await?;
+    let info = rpc.opp2p_self().await?;
+    assert!(info.enr.is_none(), "discovery must not run");
+    assert!(!info.node_id.is_empty());
+    assert!(rpc.opp2p_discovery_table().await?.is_empty());
+    let count = rpc.opp2p_peer_count().await?;
+    assert_eq!(count.connected_discovery, None);
+    assert!(count.connected_gossip >= 1);
+    let stats = rpc.opp2p_peer_stats().await?;
+    assert_eq!(stats.table, 0);
+    assert!(stats.connected >= 1);
+
+    Ok(())
+}
+
 /// A node at its connection limit refuses `opp2p_connectPeer` from another node unless it has
 /// protected that node with `opp2p_protectPeer`.
 #[tokio::test(flavor = "multi_thread")]

@@ -9,7 +9,7 @@ use base_consensus_gossip::{ConnectionLimitsConfig, GaterConfig, GossipDriverBui
 use base_consensus_peers::{BootNodes, BootStoreFile, PeerMonitoring, PeerScoreLevel};
 use base_consensus_sources::BlockSigner;
 use discv5::Config as Discv5Config;
-use libp2p::{Multiaddr, identity::Keypair};
+use libp2p::{Multiaddr, identity::Keypair, multiaddr::Protocol};
 
 use crate::{
     NetworkBuilderError,
@@ -30,6 +30,13 @@ pub struct NetworkBuilder {
     /// This may be set to false if the node is configured to use a static advertised address (when
     /// used with a nat for example).
     pub(super) enr_update: bool,
+    /// Whether to run discv5 peer discovery.
+    pub(super) discovery_enabled: bool,
+    /// Bootnodes added to the discovery table, or dialed directly when discovery is disabled.
+    pub(super) bootnodes: BootNodes,
+    /// The interval between discovery lookups, or between redials of the bootnodes when discovery
+    /// is disabled.
+    pub(super) discovery_interval: Duration,
 }
 
 impl From<NetworkConfig> for NetworkBuilder {
@@ -44,6 +51,7 @@ impl From<NetworkConfig> for NetworkBuilder {
             config.gossip_signer,
         )
         .with_enr_update(config.enr_update)
+        .with_discovery_enabled(config.discovery_enabled)
         .with_discovery_randomize(config.discovery_randomize)
         .with_bootstore(config.bootstore)
         .with_bootnodes(config.bootnodes)
@@ -85,12 +93,20 @@ impl NetworkBuilder {
             ),
             signer,
             enr_update: true,
+            discovery_enabled: true,
+            bootnodes: BootNodes::default(),
+            discovery_interval: NetworkConfig::DEFAULT_DISCOVERY_INTERVAL,
         }
     }
 
     /// Sets the ENR update flag for the [`NetworkBuilder`].
     pub fn with_enr_update(self, enr_update: bool) -> Self {
         Self { enr_update, ..self }
+    }
+
+    /// Enables or disables discv5 peer discovery.
+    pub fn with_discovery_enabled(self, discovery_enabled: bool) -> Self {
+        Self { discovery_enabled, ..self }
     }
 
     /// Sets the configuration for the connection gater.
@@ -118,9 +134,10 @@ impl NetworkBuilder {
         Self { discovery: self.discovery.with_discovery_randomize(randomize), ..self }
     }
 
-    /// Sets the initial bootnodes to add to the bootstore.
+    /// Sets the bootnodes. With discovery enabled they seed the discovery table; without it they
+    /// are the only peers the node dials.
     pub fn with_bootnodes(self, bootnodes: BootNodes) -> Self {
-        Self { discovery: self.discovery.with_bootnodes(bootnodes), ..self }
+        Self { bootnodes, ..self }
     }
 
     /// Sets the peer scoring based on the given [`PeerScoreLevel`].
@@ -138,9 +155,9 @@ impl NetworkBuilder {
         Self { gossip: self.gossip.with_peer_monitoring(peer_monitoring), ..self }
     }
 
-    /// Sets the discovery interval for the [`Discv5Builder`].
-    pub fn with_discovery_interval(self, interval: tokio::time::Duration) -> Self {
-        Self { discovery: self.discovery.with_interval(interval), ..self }
+    /// Sets the discovery interval. Without discovery, the bootnodes are redialed at this interval.
+    pub fn with_discovery_interval(self, discovery_interval: Duration) -> Self {
+        Self { discovery_interval, ..self }
     }
 
     /// Sets the address for the [`Discv5Builder`].
@@ -166,15 +183,51 @@ impl NetworkBuilder {
     /// Builds the [`NetworkDriver`].
     pub fn build(self) -> Result<NetworkDriver, NetworkBuilderError> {
         let (gossip, unsafe_block_signer_sender) = self.gossip.build()?;
-        let discovery = self.discovery.build()?;
+        // Building discv5 binds its UDP socket, so skip it entirely when discovery is disabled.
+        let (discovery, static_peers) = if self.discovery_enabled {
+            let discovery = self
+                .discovery
+                .with_bootnodes(self.bootnodes)
+                .with_interval(self.discovery_interval);
+            (Some(discovery.build()?), Vec::new())
+        } else {
+            (None, Self::bootnode_dial_addrs(&self.bootnodes))
+        };
 
         Ok(NetworkDriver {
             gossip,
             discovery,
+            static_peers,
+            static_peer_dial_interval: self.discovery_interval,
             unsafe_block_signer_sender,
             signer: self.signer,
             enr_update: self.enr_update,
         })
+    }
+
+    /// Returns the libp2p dial addresses of the given bootnodes, skipping any without a non-zero
+    /// TCP port.
+    ///
+    /// Enode bootnodes carry their discovery UDP port, which the TCP transport rejects, so it is
+    /// stripped.
+    pub fn bootnode_dial_addrs(bootnodes: &BootNodes) -> Vec<Multiaddr> {
+        bootnodes
+            .iter()
+            .filter_map(|bootnode| {
+                let addr = bootnode
+                    .to_multiaddr()
+                    .map(|addr| {
+                        addr.into_iter().filter(|p| !matches!(p, Protocol::Udp(_))).collect()
+                    })
+                    .filter(|addr: &Multiaddr| {
+                        addr.iter().any(|p| matches!(p, Protocol::Tcp(port) if port != 0))
+                    });
+                if addr.is_none() {
+                    warn!(target: "network", bootnode = %bootnode, "Bootnode has no TCP address, not dialing it");
+                }
+                addr
+            })
+            .collect()
     }
 }
 
@@ -183,6 +236,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     use alloy_chains::Chain;
+    use base_consensus_peers::BootNode;
     use discv5::{ConfigBuilder, ListenConfig, enr::CombinedKey};
     use libp2p::gossipsub::IdentTopic;
 
@@ -256,9 +310,10 @@ mod tests {
 
         // Driver Assertions
         let id = 8453;
+        let discovery = driver.discovery.as_ref().expect("discovery is enabled by default");
         assert_eq!(driver.gossip.addr, gossip_addr);
-        assert_eq!(driver.discovery.chain_id, id);
-        assert_eq!(driver.discovery.disc.local_enr().tcp4().unwrap(), 9098);
+        assert_eq!(discovery.chain_id, id);
+        assert_eq!(discovery.disc.local_enr().tcp4().unwrap(), 9098);
 
         // Block Handler Assertions
         assert_eq!(driver.gossip.handler.rollup_config.l2_chain_id, id);
@@ -293,6 +348,28 @@ mod tests {
             .build()
             .unwrap();
 
-        assert_eq!(driver.discovery.disc.local_enr().tcp4().unwrap(), 9097);
+        assert_eq!(driver.discovery.unwrap().disc.local_enr().tcp4().unwrap(), 9097);
+    }
+
+    #[test]
+    fn test_build_without_discovery_dials_bootnodes_over_tcp() {
+        let enode = "enode://2bd2e657bb3c8efffb8ff6db9071d9eb7be70d7c6d7d980ff80fc93b2629675c5f750bc0a5ef27cd788c2e491b8795a7e9a4a6e72178c14acc6753c0e5d77ae4@34.65.205.244:30305?discport=30306";
+        let bootnode = BootNode::parse_bootnode(enode).unwrap();
+        let Some(Protocol::P2p(peer_id)) = bootnode.to_multiaddr().unwrap().iter().last() else {
+            unreachable!()
+        };
+        let expected: Multiaddr =
+            format!("/ip4/34.65.205.244/tcp/30305/p2p/{peer_id}").parse().unwrap();
+        let no_tcp = "enode://6f8a80d14311c39f35f516fa664deaaaa13e85b2f7493f37f6144d86991ec012937307647bd3b9a82abe2974e1407241d54947bbb39763a4cac9f77166ad92a0@10.3.58.6:0?discport=30301";
+        let no_tcp = BootNode::parse_bootnode(no_tcp).unwrap();
+
+        let driver = network_builder(Default::default())
+            .with_bootnodes(vec![bootnode, no_tcp].into())
+            .with_discovery_enabled(false)
+            .build()
+            .unwrap();
+
+        assert!(driver.discovery.is_none());
+        assert_eq!(driver.static_peers, vec![expected]);
     }
 }
