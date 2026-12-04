@@ -5,7 +5,7 @@
 //! The structs implemented throughout this module form three chains of
 //! embedding to emulate inheritance.  By `a < b` we denote that the fields of
 //! struct `a` are a subset of the fields of struct `b`.  Delegation is
-//! implemented through accessors and by help of the `ambassador` crate.  The
+//! implemented through accessors and local delegation macros.  The
 //! upgrades `Bedrock` and `Ecotone` each contain both fields that are used by
 //! all later upgrades and some that are not.  They are implemented by
 //! splitting them in two, e.g.  `L1BlockInfoBedrockBase` and
@@ -18,6 +18,47 @@
 //! 1. `L1BlockInfoBedrockBase` < `L1BlockInfoEcotoneBase` < `L1BlockInfoIsthmus` < `L1BlockInfoJovian`
 //! 2. `L1BlockInfoBedrockBase` < `L1BlockInfoBedrock`
 //! 3. `L1BlockInfoEcotoneBase` < `L1BlockInfoEcotone`
+
+macro_rules! delegate_bedrock_base_fields {
+    ($ty:ty, $field:ident) => {
+        impl L1BlockInfoBedrockBaseFields for $ty {
+            fn number(&self) -> u64 {
+                self.$field.number()
+            }
+            fn time(&self) -> u64 {
+                self.$field.time()
+            }
+            fn base_fee(&self) -> u64 {
+                self.$field.base_fee()
+            }
+            fn block_hash(&self) -> alloy_primitives::B256 {
+                self.$field.block_hash()
+            }
+            fn sequence_number(&self) -> u64 {
+                self.$field.sequence_number()
+            }
+            fn batcher_address(&self) -> alloy_primitives::Address {
+                self.$field.batcher_address()
+            }
+        }
+    };
+}
+
+macro_rules! delegate_ecotone_base_fields {
+    ($ty:ty, $field:ident) => {
+        impl L1BlockInfoEcotoneBaseFields for $ty {
+            fn blob_base_fee(&self) -> u128 {
+                self.$field.blob_base_fee()
+            }
+            fn blob_base_fee_scalar(&self) -> u32 {
+                self.$field.blob_base_fee_scalar()
+            }
+            fn base_fee_scalar(&self) -> u32 {
+                self.$field.base_fee_scalar()
+            }
+        }
+    };
+}
 
 mod variant;
 pub use variant::L1BlockInfoTx;

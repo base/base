@@ -3,16 +3,12 @@
 use alloc::vec::Vec;
 
 use alloy_primitives::{Address, B256, Bytes, U256};
-use ambassador::Delegate;
 
 use crate::{
     DecodeError,
     info::{
-        L1BlockInfoEcotoneBaseFields,
-        bedrock_base::{
-            L1BlockInfoBedrockBaseFields, ambassador_impl_L1BlockInfoBedrockBaseFields,
-        },
-        ecotone_base::{L1BlockInfoEcotoneBase, ambassador_impl_L1BlockInfoEcotoneBaseFields},
+        L1BlockInfoEcotoneBaseFields, bedrock_base::L1BlockInfoBedrockBaseFields,
+        ecotone_base::L1BlockInfoEcotoneBase,
     },
 };
 
@@ -33,10 +29,7 @@ use crate::{
 /// | 32      | `BlockHash`                |
 /// | 32      | `BatcherHash`              |
 /// +---------+--------------------------+
-#[derive(Debug, Clone, Hash, Eq, PartialEq, Default, Copy, Delegate)]
-#[allow(clippy::duplicated_attributes)]
-#[delegate(L1BlockInfoBedrockBaseFields, target = "base")]
-#[delegate(L1BlockInfoEcotoneBaseFields, target = "base")]
+#[derive(Debug, Clone, Hash, Eq, PartialEq, Default, Copy)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct L1BlockInfoEcotone {
     #[cfg_attr(feature = "serde", serde(flatten))]
@@ -51,6 +44,9 @@ pub struct L1BlockInfoEcotone {
     /// This field is deprecated in the Ecotone Upgrade.
     pub l1_fee_overhead: U256,
 }
+
+delegate_bedrock_base_fields!(L1BlockInfoEcotone, base);
+delegate_ecotone_base_fields!(L1BlockInfoEcotone, base);
 
 /// Accessors to fields deprecated in later Isthmus.
 pub trait L1BlockInfoEcotoneOnlyFields {

@@ -571,7 +571,7 @@ backtrace = "0.3"
 thiserror = { version = "2.0", default-features = false }
 
 # collections and concurrency
-lru = "0.16"
+lru = "0.18"
 moka = "0.12"
 rayon = "1.11"
 dashmap = "6.2"
@@ -607,7 +607,6 @@ quote = "1"
 ctor = "0.6"
 proc-macro2 = "1"
 auto_impl = "1.2.0"
-ambassador = "0.4.2"
 modular-bitfield = "0.13.1"
 static_assertions = { version = "1.1.0" }
 strum = { version = "0.27", default-features = false }
