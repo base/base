@@ -236,11 +236,10 @@ impl Check {
             }
             others.push(Charge { account: authority, value: U256::ZERO });
         }
-        reader.set_lane_nonce(account.nonce);
 
         let max_fee_per_gas = tx.max_fee_per_gas();
         Ok(Reduced {
-            slot: Slot::Nonce { key: U256::ZERO, nonce: tx.nonce() },
+            slot: Slot::Nonce(tx.nonce()),
             fees: Fees {
                 gas_limit,
                 max_fee_per_gas,
@@ -330,10 +329,9 @@ impl Check {
             if reader.once_expiry_ms(id)? > head.timestamp_ms() {
                 return Err(Invalid::Replayed.into());
             }
-            Slot::Once { id }
+            Slot::Once(id)
         } else {
-            reader.set_lane_nonce(account.nonce);
-            Slot::Nonce { key: U256::ZERO, nonce: tx.nonce_sequence }
+            Slot::Nonce(tx.nonce_sequence)
         };
 
         let coinbase_tip = CoinbaseTip::decode(tx).unwrap_or_default();

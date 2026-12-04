@@ -15,57 +15,32 @@ pub const MAX_ACCOUNTS: usize = 16;
 /// funded, so the clamp changes no outcome, and it keeps every rank computation exact in `i128`.
 pub const MAX_RANK_TERM: u128 = 1 << 120;
 
-/// A nonce sequence: the sender and the nonce key. Classic transactions use key zero, which
-/// follows the account nonce.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct LaneId {
-    /// Account whose sequence this is.
-    pub sender: Address,
-    /// Nonce key; zero is the account nonce.
-    pub key: U256,
-}
-
-impl LaneId {
-    /// The lane of the account nonce.
-    pub const fn account(sender: Address) -> Self {
-        Self { sender, key: U256::ZERO }
-    }
-}
-
 /// What inclusion consumes. Two transactions with the same slot cannot both be included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
-    /// A position in one of the sender's nonce sequences.
-    Nonce {
-        /// Nonce key; zero is the account nonce.
-        key: U256,
-        /// Position in the sequence.
-        nonce: u64,
-    },
-    /// A one-time id. The protocol records it in one chain-wide set, and the id commits to the
+    /// A position in the sender's account nonce sequence.
+    Nonce(u64),
+    /// A one-time id. Inclusion records it in one chain-wide set, and the id commits to the
     /// sender, so the id alone names the slot. The transaction's window must end, so it cannot
     /// occupy the pool forever.
-    Once {
-        /// The id inclusion records on chain.
-        id: B256,
-    },
+    Once(B256),
 }
 
 impl Slot {
     /// Position in its lane; zero for a one-time id, which is alone in its lane.
     pub const fn nonce(&self) -> u64 {
         match *self {
-            Self::Nonce { nonce, .. } => nonce,
-            Self::Once { .. } => 0,
+            Self::Nonce(nonce) => nonce,
+            Self::Once(_) => 0,
         }
     }
 }
 
-/// A lane: a nonce sequence, or the single transaction holding a one-time id.
+/// A lane: an account's nonce sequence, or the single transaction holding a one-time id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LaneKey {
-    /// A nonce sequence.
-    Nonce(LaneId),
+    /// The nonce sequence of an account.
+    Nonce(Address),
     /// A one-time id.
     Once(B256),
 }
@@ -270,7 +245,7 @@ impl Facts {
         if window.first_ms > window.last_ms {
             return Err(FactsError::EmptyWindow);
         }
-        if matches!(slot, Slot::Once { .. }) && !window.ends() {
+        if matches!(slot, Slot::Once(_)) && !window.ends() {
             return Err(FactsError::UnboundedOnce);
         }
         let mut preds = Vec::with_capacity(conds.len());
@@ -352,8 +327,8 @@ impl Facts {
     /// The lane the slot belongs to.
     pub fn lane_key(&self) -> LaneKey {
         match self.slot {
-            Slot::Nonce { key, .. } => LaneKey::Nonce(LaneId { sender: self.sender(), key }),
-            Slot::Once { id } => LaneKey::Once(id),
+            Slot::Nonce(_) => LaneKey::Nonce(self.sender()),
+            Slot::Once(id) => LaneKey::Once(id),
         }
     }
 
@@ -417,7 +392,7 @@ mod tests {
     }
 
     fn facts_of(accounts: Accounts, window: Window, conds: &[Cond]) -> Result<Facts, FactsError> {
-        let slot = Slot::Nonce { key: U256::ZERO, nonce: 0 };
+        let slot = Slot::Nonce(0);
         Facts::new(TxHash::ZERO, 100, slot, fees(), accounts, window, conds)
     }
 
@@ -506,7 +481,7 @@ mod tests {
         let empty = Window { first_ms: 21, last_ms: 20 };
         assert_eq!(facts_of(sender(), empty, &[]), Err(FactsError::EmptyWindow));
         let once = |window| {
-            let slot = Slot::Once { id: B256::repeat_byte(1) };
+            let slot = Slot::Once(B256::repeat_byte(1));
             Facts::new(TxHash::ZERO, 100, slot, fees(), sender(), window, &[])
         };
         assert_eq!(once(Window::ANY), Err(FactsError::UnboundedOnce));

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 
-use crate::{Facts, Key, Slot, StorageSlot};
+use crate::{Facts, Key, StorageSlot};
 
 /// The part of an account the pool tracks. A deleted account reads as the default: balance 0,
 /// nonce 0, no code.
@@ -53,8 +53,6 @@ pub struct Reads {
     pub accounts: Vec<(Address, AccountState)>,
     /// Every slot a storage condition reads.
     pub storage: Vec<(StorageSlot, U256)>,
-    /// The next nonce of the transaction's lane, for a nonce slot.
-    pub lane_nonce: Option<u64>,
 }
 
 impl Reads {
@@ -85,9 +83,6 @@ pub enum CheckedError {
     /// A condition's key was not read.
     #[error("condition key not read")]
     MissingKey,
-    /// The lane nonce was not read, or for key zero it differs from the account nonce.
-    #[error("lane nonce missing or inconsistent")]
-    LaneNonce,
 }
 
 /// A transaction the check accepted at head `at`. Only check builds it; the pool commits it
@@ -115,14 +110,6 @@ impl<T> Checked<T> {
         }
         if facts.keys().any(|key| key.is_state() && reads.value(key).is_none()) {
             return Err(CheckedError::MissingKey);
-        }
-        if let Slot::Nonce { key, .. } = facts.slot() {
-            let nonce = reads.lane_nonce.ok_or(CheckedError::LaneNonce)?;
-            if key.is_zero()
-                && reads.account(facts.sender()).map(|state| state.nonce) != Some(nonce)
-            {
-                return Err(CheckedError::LaneNonce);
-            }
         }
         Ok(Self { tx, at, facts, reads })
     }

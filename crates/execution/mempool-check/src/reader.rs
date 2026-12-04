@@ -47,11 +47,6 @@ impl<'a, S: State + ?Sized> Reader<'a, S> {
         Ok(value)
     }
 
-    /// Records the next nonce of the transaction's lane, for an account nonce lane.
-    pub const fn set_lane_nonce(&mut self, nonce: u64) {
-        self.reads.lane_nonce = Some(nonce);
-    }
-
     /// Until when, in milliseconds, the nonce manager holds the one-time id `id` as used; zero
     /// if it does not. It is not recorded: the pool learns used ids from the blocks it follows.
     pub fn once_expiry_ms(&mut self, id: B256) -> Result<u64, StateError> {

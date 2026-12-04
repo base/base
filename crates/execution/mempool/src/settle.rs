@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use alloy_primitives::U256;
 
-use crate::{AccountIdx, Effects, EntryId, LaneIdx, Pool, Status, Terms, Wakeable};
+use crate::{AccountIdx, Effects, EntryId, Lane, LaneIdx, Pool, Status, Terms, Wakeable};
 
 impl<T> Pool<T> {
     /// Recomputes everything derived for the lanes and accounts the input touched, in
@@ -89,7 +89,8 @@ impl<T> Pool<T> {
     /// place in the order. The wake record changes only when the wakeable transaction or its
     /// terms do, so a flip that leaves them as they were costs the index nothing.
     fn derive_readiness(&mut self, lane: LaneIdx, fx: &mut Effects<T>) {
-        let Some(state) = self.lanes.get_mut(lane) else { return };
+        let Some(next) = self.lanes.get(lane).map(|state| self.lane_next(state)) else { return };
+        let state = &mut self.lanes[lane];
         state.dirty = false;
         let ready = state
             .txs
@@ -97,7 +98,7 @@ impl<T> Pool<T> {
             .enumerate()
             .take_while(|(index, id)| {
                 let entry = &self.entries[**id];
-                state.in_order(*index, entry.nonce) && entry.waits().is_empty()
+                Lane::in_order(next, *index, entry.nonce) && entry.waits().is_empty()
             })
             .count();
         state.ready = ready as u16;
@@ -105,7 +106,7 @@ impl<T> Pool<T> {
             .txs
             .get(ready)
             .map(|id| &self.entries[*id])
-            .filter(|entry| state.in_order(ready, entry.nonce))
+            .filter(|entry| Lane::in_order(next, ready, entry.nonce))
             .and_then(|entry| Some((entry, entry.waits_only_on()?)));
         let record = wakeable.map(|(entry, waits_on)| (entry.hash, entry.terms, waits_on));
         if state.wakeable != record {

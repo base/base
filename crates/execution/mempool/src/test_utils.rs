@@ -8,7 +8,7 @@ use alloy_primitives::{Address, B256, TxHash, U256, map::HashMap};
 
 use crate::{
     AccountState, Accounts, Block, Change, Changes, Charge, Checked, Cond, Env, Facts, FactsError,
-    Fees, Key, LaneId, LaneKey, Prices, Reads, Slot, StorageSlot, Window,
+    Fees, Key, Prices, Reads, Slot, StorageSlot, Window,
 };
 
 /// The hash of test transaction `id`.
@@ -23,8 +23,6 @@ pub struct TestTx {
     pub id: u64,
     /// Sender.
     pub sender: Address,
-    /// Nonce key.
-    pub key: U256,
     /// Nonce, unless `once` is set.
     pub nonce: u64,
     /// One-time id, instead of a nonce. Needs a window that ends.
@@ -59,7 +57,6 @@ impl TestTx {
         Self {
             id,
             sender,
-            key: U256::ZERO,
             nonce,
             once: None,
             window: Window::ANY,
@@ -84,16 +81,8 @@ impl TestTx {
     /// Its slot.
     pub const fn slot(&self) -> Slot {
         match self.once {
-            Some(id) => Slot::Once { id },
-            None => Slot::Nonce { key: self.key, nonce: self.nonce },
-        }
-    }
-
-    /// Its lane.
-    pub const fn lane_key(&self) -> LaneKey {
-        match self.once {
-            Some(id) => LaneKey::Once(id),
-            None => LaneKey::Nonce(LaneId { sender: self.sender, key: self.key }),
+            Some(id) => Slot::Once(id),
+            None => Slot::Nonce(self.nonce),
         }
     }
 
@@ -144,8 +133,6 @@ pub struct Edits {
     pub accounts: Vec<(Address, AccountState)>,
     /// Storage.
     pub storage: Vec<(StorageSlot, U256)>,
-    /// Nonzero-key lanes.
-    pub sequences: Vec<(LaneId, u64)>,
     /// Transactions included.
     pub txs: Vec<TxHash>,
     /// One-time ids consumed.
@@ -165,8 +152,6 @@ pub struct World {
     pub accounts: HashMap<Address, AccountState>,
     /// Storage; absent is zero.
     pub storage: HashMap<StorageSlot, U256>,
-    /// Next nonce of nonzero-key lanes; absent is zero.
-    pub sequences: HashMap<LaneId, u64>,
     blocks: Vec<(Arc<Block>, Env)>,
     minted: u64,
 }
@@ -187,7 +172,6 @@ impl World {
             env,
             accounts: HashMap::default(),
             storage: HashMap::default(),
-            sequences: HashMap::default(),
             blocks: Vec::new(),
             minted: 0,
         }
@@ -205,15 +189,6 @@ impl World {
             Key::Nonce(address) => U256::from(self.account(address).nonce),
             Key::Storage(slot) => self.storage.get(&slot).copied().unwrap_or_default(),
             _ => self.env.value(key).expect("environment key"),
-        }
-    }
-
-    /// Next nonce of a lane.
-    pub fn lane_nonce(&self, lane: LaneId) -> u64 {
-        if lane.key.is_zero() {
-            self.account(lane.sender).nonce
-        } else {
-            self.sequences.get(&lane).copied().unwrap_or_default()
         }
     }
 
@@ -245,10 +220,6 @@ impl World {
                 .map(|address| (address, self.account(address)))
                 .collect(),
             storage,
-            lane_nonce: match tx.lane_key() {
-                LaneKey::Nonce(lane) => Some(self.lane_nonce(lane)),
-                LaneKey::Once(_) => None,
-            },
         };
         Checked::new(Arc::new(()), at, facts, reads).expect("consistent test reads")
     }
@@ -274,15 +245,6 @@ impl World {
                     .push((slot, Change { before: self.value(Key::Storage(slot)), after })),
             }
             self.storage.insert(slot, after);
-        }
-        for (lane, after) in edits.sequences {
-            match changes.sequences.iter_mut().find(|(changed, _)| *changed == lane) {
-                Some((_, change)) => change.after = after,
-                None => {
-                    changes.sequences.push((lane, Change { before: self.lane_nonce(lane), after }))
-                }
-            }
-            self.sequences.insert(lane, after);
         }
         self.minted += 1;
         let id = BlockNumHash {
@@ -316,9 +278,6 @@ impl World {
         }
         for (slot, change) in &block.changes.storage {
             self.storage.insert(*slot, change.before);
-        }
-        for (lane, change) in &block.changes.sequences {
-            self.sequences.insert(*lane, change.before);
         }
         self.head = block.parent_id();
         self.env = env;

@@ -4,7 +4,8 @@
 use alloy_consensus::{Block, BlockBody, Header, Sealed, Signed, TxEip1559};
 use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256};
 use base_common_consensus::{
-    BaseBlock, BaseTxEnvelope, L1BlockInfoJovian, Predeploys, TxBase, TxBaseSigned, TxDeposit,
+    BaseBlock, BaseTxEnvelope, L1BlockInfoJovian, Predeploys, TxBase, TxBaseConstants,
+    TxBaseSigned, TxDeposit,
 };
 use reth_primitives_traits::RecoveredBlock;
 use revm::{
@@ -110,10 +111,13 @@ impl TestBlocks {
         BaseTxEnvelope::Eip1559(Signed::new_unhashed(tx, Signature::test_signature()))
     }
 
-    /// A Base transaction on lane `nonce_key` at `nonce_sequence`; the maximum key makes it
-    /// nonce-free.
-    pub fn base_tx(nonce_key: U256, nonce_sequence: u64) -> BaseTxEnvelope {
-        let tx = TxBase { nonce_key, nonce_sequence, valid_before: 9, ..TxBase::default() };
+    /// A nonce-free Base transaction.
+    pub fn nonce_free_tx() -> BaseTxEnvelope {
+        let tx = TxBase {
+            nonce_key: TxBaseConstants::NONCE_KEY_MAX,
+            valid_before: 9,
+            ..TxBase::default()
+        };
         BaseTxEnvelope::Base(TxBaseSigned::new(tx, Bytes::from(vec![1; 65]), Bytes::new()))
     }
 

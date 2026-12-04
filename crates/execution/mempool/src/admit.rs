@@ -9,9 +9,9 @@ use alloy_primitives::{
 };
 
 use crate::{
-    Admission, Budget, Checked, CondKind, Effects, EntryId, Facts, Field, Final, Key, LaneIdx,
-    LiveCond, NotNow, Pool, Predicate, Reads, Removal, Removed, Standing, Status, Terms, Test,
-    Usage, Wait, Waits,
+    Admission, Budget, Checked, CondKind, Effects, EntryId, Facts, Field, Final, Key, Lane,
+    LaneIdx, LiveCond, NotNow, Pool, Predicate, Reads, Removal, Removed, Slot, Standing, Status,
+    Terms, Test, Usage, Wait, Waits,
 };
 
 /// What a transaction keeps from its first entry until it leaves the pool: its arrival, its
@@ -179,13 +179,16 @@ impl<T> Pool<T> {
         }
         let (tx, facts, reads) = checked.into_parts();
         let lane = self.lane_ids.get(&facts.lane_key()).copied();
-        let nonce = facts.slot().nonce();
-
-        if let Some(next) = lane.map_or(reads.lane_nonce, |lane| self.lanes[lane].next)
-            && nonce < next
-        {
-            return Admission::Final(Final::SlotConsumed);
-        }
+        let (nonce, next) = match facts.slot() {
+            Slot::Nonce(nonce) => {
+                let next = self.value(Key::Nonce(facts.sender()), &reads, fx).to::<u64>();
+                if nonce < next {
+                    return Admission::Final(Final::SlotConsumed);
+                }
+                (nonce, Some(next))
+            }
+            Slot::Once(_) => (0, None),
+        };
 
         let mut room = Room::new(lane.and_then(|lane| {
             self.lanes[lane].txs.iter().copied().find(|id| self.entries[*id].nonce == nonce)
@@ -230,7 +233,7 @@ impl<T> Pool<T> {
             return Admission::NotNow(NotNow::SlotFieldsFull);
         }
 
-        let standing = self.newcomer_standing(&facts, &reads, lane, &room, &newcomer);
+        let standing = self.newcomer_standing(&facts, &reads, lane, next, &room, &newcomer);
 
         // At the account cap, a Ready newcomer evicts the lowest Parked transaction naming the
         // account, with its whole lane suffix in any budget. A victim outside the newcomer's
@@ -311,13 +314,15 @@ impl<T> Pool<T> {
         })
     }
 
-    /// Where the newcomer would stand once inserted, before any eviction. Evictions can only
-    /// lower the sums its funding is checked against, so this never overstates it.
+    /// Where the newcomer would stand once inserted, before any eviction, with `next` its
+    /// lane's next nonce in state. Evictions can only lower the sums its funding is checked
+    /// against, so this never overstates it.
     fn newcomer_standing(
         &self,
         facts: &Facts,
         reads: &Reads,
         lane: Option<LaneIdx>,
+        next: Option<u64>,
         room: &Room,
         newcomer: &Newcomer,
     ) -> Standing {
@@ -325,7 +330,7 @@ impl<T> Pool<T> {
         let seq = newcomer.identity.seq;
         let mut terms = Terms::own(facts.fees(), seq);
         let in_order = lane.map_or_else(
-            || reads.lane_nonce.is_none_or(|next| next == nonce),
+            || Lane::in_order(next, 0, nonce),
             |lane| {
                 let lane = &self.lanes[lane];
                 let before =
@@ -333,7 +338,7 @@ impl<T> Pool<T> {
                 if let Some(previous) = before.checked_sub(1).map(|index| lane.txs[index]) {
                     terms = self.entries[previous].terms.then(terms);
                 }
-                before <= usize::from(lane.ready) && lane.in_order(before, nonce)
+                before <= usize::from(lane.ready) && Lane::in_order(next, before, nonce)
             },
         );
 
