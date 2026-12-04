@@ -145,10 +145,18 @@ impl<T> Pool<T> {
     /// Removes a pooled transaction waiting for a check again that the check refused, or could
     /// not finish. Anything else is left as it is.
     pub fn refused(&mut self, hash: TxHash) -> Effects<T> {
+        if self.by_hash.get(&hash).is_some_and(|id| self.entries[*id].recheck) {
+            return self.refuse(hash);
+        }
+        Effects::default()
+    }
+
+    /// Removes a pooled transaction no block can include, whatever the state: the builder
+    /// refuses one its resource limits exclude for good. Otherwise every build would skip it,
+    /// and it would stay Ready, holding a place among the transactions a build is offered.
+    pub fn refuse(&mut self, hash: TxHash) -> Effects<T> {
         let mut fx = Effects::default();
-        if let Some(&id) = self.by_hash.get(&hash)
-            && self.entries[id].recheck
-        {
+        if let Some(&id) = self.by_hash.get(&hash) {
             self.remove(id, Removal::Refused, &mut fx);
         }
         self.settle(&mut fx);

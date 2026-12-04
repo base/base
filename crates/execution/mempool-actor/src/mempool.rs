@@ -227,7 +227,14 @@ impl Mempool {
     /// the transaction's lane, an account it charges or a key its conditions read, the pool
     /// raises an alert.
     pub fn report(&self, parent: B256, tx: TxHash) {
-        self.shared.mailbox.report(Report { parent, tx });
+        self.shared.mailbox.report(Report::Failed { parent, tx });
+    }
+
+    /// Removes a transaction no block can include, whatever the state: one the builder's
+    /// resource limits exclude for good. Every build would skip it otherwise, and it would hold
+    /// a place among the Ready transactions a build is offered.
+    pub fn refuse(&self, tx: TxHash) {
+        self.shared.mailbox.report(Report::Refused(tx));
     }
 
     /// Tells the pool the node's canonical head may have moved. It carries nothing: the pool

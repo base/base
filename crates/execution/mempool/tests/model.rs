@@ -599,11 +599,11 @@ impl Model {
         }
     }
 
-    /// A check again refused `hash`.
-    fn refuse(&mut self, hash: TxHash) -> Removed {
+    /// A check again refused `hash`, or, if `build`, the builder did.
+    fn refuse(&mut self, hash: TxHash, build: bool) -> Removed {
         let mut removed = Vec::new();
         self.remove_where(&mut removed, |tx| {
-            (tx.tx.hash() == hash && tx.recheck).then_some(Removal::Refused)
+            (tx.tx.hash() == hash && (build || tx.recheck)).then_some(Removal::Refused)
         });
         removed
     }
@@ -911,10 +911,12 @@ enum Action {
         marked: bool,
         stale: bool,
     },
-    /// A check again refused a transaction waiting for one if `marked`, else any.
+    /// A check again refused a transaction waiting for one if `marked`, else any; or, if
+    /// `build`, the builder refused it.
     Refuse {
         pick: usize,
         marked: bool,
+        build: bool,
     },
 }
 
@@ -1034,8 +1036,8 @@ fn action() -> impl Strategy<Value = Action> {
             .prop_map(|(pick, stale)| Action::Report { pick, stale }),
         2 => (any::<usize>(), prop::bool::weighted(0.8), prop::bool::weighted(0.1))
             .prop_map(|(pick, marked, stale)| Action::Recheck { pick, marked, stale }),
-        1 => (any::<usize>(), any::<bool>())
-            .prop_map(|(pick, marked)| Action::Refuse { pick, marked }),
+        1 => (any::<usize>(), any::<bool>(), prop::bool::weighted(0.3))
+            .prop_map(|(pick, marked, build)| Action::Refuse { pick, marked, build }),
     ]
 }
 
@@ -1372,10 +1374,11 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 prop_assert_eq!(answer, admission, "check again of tx {}", tx.id);
                 (fx, admission, removed, Vec::new())
             }
-            Action::Refuse { pick, marked } => {
+            Action::Refuse { pick, marked, build } => {
                 let Some(tx) = pick_tx(&model, &history, pick, marked) else { continue };
-                let removed = model.refuse(tx.hash());
-                (pool.refused(tx.hash()), Admission::Held, removed, Vec::new())
+                let removed = model.refuse(tx.hash(), build);
+                let fx = if build { pool.refuse(tx.hash()) } else { pool.refused(tx.hash()) };
+                (fx, Admission::Held, removed, Vec::new())
             }
         };
         prop_assert_eq!(fx.rechecks.len(), model.marked - marked, "marked after {:?}", admission);

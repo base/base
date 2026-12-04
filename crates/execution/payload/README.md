@@ -20,7 +20,9 @@ standing, so a backrun lands right after the write it waits for. A block wakes e
 at most once, so its waking work is bounded by the number of wakeable transactions however
 often its writes move a key. Every candidate's conditions on state are checked
 against the block's state before it executes: one an earlier write falsified is left out, with
-the rest of its lane. A transaction that fails execution is reported to the mempool. The old
+the rest of its lane. A transaction that fails execution is reported to the mempool, and one
+that resource metering excludes for good, or that the rejection cache holds, is refused, so it
+leaves the mempool instead of staying Ready. The old
 loop builds the block in every other mode.
 
 In shadow mode the old loop builds the block, and `ShadowBuilds` compares it with the
