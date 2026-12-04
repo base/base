@@ -32,7 +32,6 @@ base-upgrade-signal.workspace = true
 base-builder-metering.workspace = true
 base-consensus-engine.workspace = true
 base-execution-chainspec.workspace = true
-base-shadow-indexer.workspace = true
 base-observability-events.workspace = true
 base-cli-utils = { workspace = true, features = ["otlp"] }
 
@@ -79,6 +78,7 @@ batcher = [ "dep:base-batcher-cli" ]
 reth-commands = []
 asm-keccak = [ "base-execution-cli/asm-keccak" ]
 keccak-cache-global = [ "base-execution-cli/keccak-cache-global" ]
+shadow-indexer = [ "base-execution-cli/shadow-indexer" ]
 jemalloc = [
 	"base-builder-core/jemalloc",
 	"base-execution-cli/jemalloc",
