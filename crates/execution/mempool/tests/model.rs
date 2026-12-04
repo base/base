@@ -50,7 +50,8 @@ enum UserCheck {
 }
 
 impl UserCheck {
-    /// The checks the conditions `conds` reduce to.
+    /// The checks the conditions `conds` reduce to. A condition that always holds is dropped
+    /// first, so it does not decide where a merged bound stands.
     fn of(conds: &[Cond]) -> Vec<Self> {
         let mut checks: Vec<Self> = Vec::new();
         let mut bound = |check: Self| {
@@ -69,7 +70,7 @@ impl UserCheck {
                 checks.push(check);
             }
         };
-        for cond in conds {
+        for cond in conds.iter().filter(|cond| !always(cond)) {
             let (subject, value) = (cond.subject, cond.value);
             let next = value.checked_add(U256::from(1));
             match cond.op {
@@ -553,14 +554,24 @@ impl Model {
             let mut candidates: Vec<usize> =
                 (0..self.txs.len()).filter(|i| in_budget(*i)).collect();
             candidates.sort_by_key(|i| current.standing[*i]);
+            // Every entry looked at counts toward the scan: each candidate, and every later
+            // member of a victim's lane, freed already or not.
+            let mut scan = self.config.max_eviction_scan;
             let mut made_room = false;
-            for i in candidates.into_iter().take(self.config.max_eviction_scan) {
+            for i in candidates {
+                let Some(left) = scan.checked_sub(1) else { break };
+                scan = left;
                 if current.standing[i] >= standing {
                     break;
                 }
                 if frees(&victims, i) || self.txs[i].lane() == newcomer.lane() {
                     continue;
                 }
+                let suffix = self.txs.iter().filter(|other| {
+                    other.lane() == self.txs[i].lane() && other.nonce() > self.txs[i].nonce()
+                });
+                let Some(left) = scan.checked_sub(suffix.count()) else { break };
+                scan = left;
                 self.evict(i, &mut victims);
                 if fits(&victims) {
                     made_room = true;
@@ -1386,4 +1397,42 @@ proptest! {
     fn pool_matches_naive_model(actions in prop::collection::vec(action(), 1..80)) {
         run(actions)?;
     }
+}
+
+/// A lane suffix counts toward the eviction scan. The newcomer, Ready on sender 3's empty
+/// nonce, needs room in a full regular budget. Sender 2's Parked nonce 1 is evicted with its
+/// validity successor, which is not enough, and the next candidate, sender 2's Ready nonce 0,
+/// would bring a suffix of three: the scan of six ends before it.
+#[test]
+fn eviction_scan_counts_lane_suffixes() {
+    let admit = |sender, nonce, max_fee, tip, coinbase, size, conds: Vec<(usize, Op, u64)>| {
+        Action::Admit(AdmitSpec {
+            sender,
+            sponsor: None,
+            named: Vec::new(),
+            nonce,
+            once: None,
+            window: None,
+            max_fee,
+            tip,
+            gas: 21_000,
+            value: 0,
+            coinbase,
+            size,
+            l1: 0,
+            conds,
+            stale: false,
+        })
+    };
+    run(vec![
+        admit(3, 2, 1, 0, 21_000, 50, Vec::new()),
+        admit(2, 0, 10, 0, 0, 185, Vec::new()),
+        admit(1, 2, 11, 1, 0, 84, Vec::new()),
+        admit(2, 2, 2, 0, 0, 50, Vec::new()),
+        admit(2, 3, 1, 0, 0, 50, vec![(0, Op::Lt, 1)]),
+        admit(1, 0, 11, 1, 0, 213, Vec::new()),
+        admit(3, 3, 1, 0, 21_000, 273, Vec::new()),
+        admit(3, 0, 10, 0, 21_000, 196, Vec::new()),
+    ])
+    .unwrap();
 }
