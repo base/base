@@ -67,15 +67,19 @@ jobs:
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             inv_rev="$(git rev-parse HEAD)"
             pr_json="$(gh api "repos/$REPO/pulls/$DISPATCH_PR")"
-            base_sha="$(jq -r '.base.sha' <<< "$pr_json")"
-            head_sha="$(jq -r '.head.sha' <<< "$pr_json")"
-            git fetch --no-tags --depth=1 origin "$base_sha" "$head_sha"
-            git checkout --detach "$head_sha"
-            echo "base=$base_sha" >> "$GITHUB_OUTPUT"
-            echo "head=$head_sha" >> "$GITHUB_OUTPUT"
+            merged="$(jq -r '.merged' <<< "$pr_json")"
+            merge_sha="$(jq -r '.merge_commit_sha // ""' <<< "$pr_json")"
+            if [ "$merged" = "true" ] && [ -n "$merge_sha" ]; then
+              git fetch --no-tags --depth=2 origin "$merge_sha"
+            else
+              git fetch --no-tags --depth=2 origin "refs/pull/$DISPATCH_PR/merge"
+            fi
+            git checkout --detach FETCH_HEAD
+            echo "base=HEAD^1" >> "$GITHUB_OUTPUT"
+            echo "head=HEAD" >> "$GITHUB_OUTPUT"
             echo "inv_rev=$inv_rev" >> "$GITHUB_OUTPUT"
             echo "pr_number=$DISPATCH_PR" >> "$GITHUB_OUTPUT"
-            echo "link_sha=$head_sha" >> "$GITHUB_OUTPUT"
+            echo "link_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           else
             echo "base=HEAD^1" >> "$GITHUB_OUTPUT"
             echo "head=HEAD" >> "$GITHUB_OUTPUT"
