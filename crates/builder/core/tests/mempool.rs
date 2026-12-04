@@ -450,6 +450,28 @@ async fn once_on_a_ready_transaction_an_earlier_write_falsifies_is_left_out() ->
     Ok(())
 }
 
+/// A transaction the builder's resource limits excluded for good, here one in the rejection
+/// cache, is left out of the block and leaves the pool, so it does not stay Ready for ever.
+#[tokio::test]
+async fn once_on_a_transaction_no_block_can_include_leaves_the_pool() -> eyre::Result<()> {
+    let (instance, mempool, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let signer = &driver.fund_accounts(1, ONE_ETH).await?[0];
+    let tx = transfer(&driver, signer, 1, Address::random(), 1).await;
+    instance.builder_config().rejection_cache.mark_rejected(&[tx.tx_hash()]);
+    let hashes = submit(&driver, vec![(&tx, Vec::new())]).await?;
+
+    let block = driver.build_new_block().await?;
+    assert!(included(&block, &hashes).is_empty());
+    for _ in 0..500 {
+        if mempool.get(&hashes[0]).is_none() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the pool still holds the refused transaction");
+}
+
 /// A transaction whose nonce a deposit of the same block used fails and is reported, with the
 /// rest of its lane left out. The block explains the failure: the pool drops the transaction and
 /// the next one of its lane joins the next block.

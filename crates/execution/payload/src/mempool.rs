@@ -319,9 +319,16 @@ where
                 validity_index
             });
             let lane = candidate.lane;
+            // A transaction no later block can include either leaves the pool: every build
+            // would skip it, and it would hold a place among the Ready transactions offered.
             let leave_out = |selection: &mut MempoolSelection<'_>, rejection: Option<Rejection>| {
-                if let (Some(index), Some((reason, detail, permanent))) = (index, rejection) {
-                    self.emit_validity_rejection(tx_hash, index, reason, detail, permanent);
+                if let Some((reason, detail, permanent)) = rejection {
+                    if let Some(index) = index {
+                        self.emit_validity_rejection(tx_hash, index, reason, detail, permanent);
+                    }
+                    if permanent {
+                        mempool.refuse(tx_hash);
+                    }
                 }
                 selection.skip(lane);
             };
@@ -350,6 +357,7 @@ where
             if self.builder_config.rejection_cache.is_rejected(&tx_hash) {
                 RejectionCacheMetrics::hits().increment(1);
                 trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping previously rejected transaction");
+                mempool.refuse(tx_hash);
                 leave_out(&mut selection, None);
                 continue;
             }

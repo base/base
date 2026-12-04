@@ -5,10 +5,10 @@ transaction is either Ready for the next block or Parked with its reasons.
 
 ## Overview
 
-Eight methods change the pool: `admit` a checked transaction; `rechecked` and `refused` to answer a
+Nine methods change the pool: `admit` a checked transaction; `rechecked` and `refused` to answer a
 check again; `extend` or `rewind` across a block; `set_env` for the next block; `report` a
-transaction the builder could not include; and `restart` at a block that does not follow the pool's
-blocks. Each returns exactly what it produced. None does I/O, reads a clock or takes a lock, so the
+transaction that failed in a build; `refuse` one no block can include whatever the state; and
+`restart` at a block that does not follow the pool's blocks. Each returns exactly what it produced. None does I/O, reads a clock or takes a lock, so the
 pool is a deterministic function of the inputs it applied. The actor that owns it, the check that
 builds `Checked` transactions, and the reth adapter live elsewhere. A build reads the Ready
 transactions best first with their standing (`Pool::ready`). Each lane's first Parked transaction,

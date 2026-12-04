@@ -25,13 +25,18 @@ pub struct BuildRequest {
     pub reply: mpsc::SyncSender<BuildView>,
 }
 
-/// A transaction the builder failed to include on `parent`.
+/// What the builder says of a transaction it did not include.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Report {
-    /// The parent block of the build.
-    pub parent: B256,
-    /// The transaction.
-    pub tx: TxHash,
+pub enum Report {
+    /// It failed in a build on `parent`.
+    Failed {
+        /// The parent block of the build.
+        parent: B256,
+        /// The transaction.
+        tx: TxHash,
+    },
+    /// No block can include it.
+    Refused(TxHash),
 }
 
 /// Checked transactions to admit, at most [`crate::Mempool::ADMIT_BATCH`].
@@ -63,7 +68,7 @@ pub enum Message {
     Build(BuildRequest),
     /// The chain may have moved.
     Chain,
-    /// A transaction the builder failed to include.
+    /// A transaction the builder did not include.
     Report(Report),
     /// Pooled transactions checked again.
     Rechecked(Rechecked),
@@ -144,7 +149,7 @@ impl Mailbox {
         self.post(|queues| queues.chain = true);
     }
 
-    /// Reports a transaction the builder failed to include.
+    /// Reports a transaction the builder did not include.
     pub fn report(&self, report: Report) {
         self.post(|queues| queues.reports.push_back(report));
     }
@@ -230,7 +235,7 @@ mod tests {
             received: Instant::now(),
             reply: admit_reply,
         });
-        queues.reports.push_back(Report { parent: B256::ZERO, tx: TxHash::ZERO });
+        queues.reports.push_back(Report::Refused(TxHash::ZERO));
         queues.rechecked.push_back(Rechecked {
             at: chain.id(chain.tip_hash()),
             txs: Vec::new(),

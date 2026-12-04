@@ -58,6 +58,8 @@ the change that replaced it.
   from the pool's `Effects::wake`.
   `Mempool::report` parks a transaction that failed in a build, Ready or woken; the builder
   reports every failure, and the pool alerts if the next block does not explain it.
+  `Mempool::refuse` removes one no block can include whatever the state, such as one the
+  builder's resource limits exclude for good, so it does not stay Ready for ever.
 - **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a
   table only the actor writes, from the pool's effects, before it answers an admission.
 
