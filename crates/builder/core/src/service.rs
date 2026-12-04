@@ -2,6 +2,7 @@
 
 use base_common_rpc_types_engine::PayloadReady;
 use base_execution_evm::BaseEvmConfig;
+use base_execution_payload_builder::PoolSource;
 use base_mempool_reth::RethProvider;
 use base_node_core::{
     BaseConsensusBuilder, BaseEngineTypes, BaseExecutorBuilder, BaseNetworkBuilder,
@@ -78,7 +79,7 @@ where
             )
             .with_task_executor(ctx.task_executor().clone())
             .with_payload_ready(self.payload_ready)
-            .with_mempool(mempool);
+            .with_source(PoolSource::start(mempool));
 
         let payload_config = ctx.config().builder.clone();
         let payload_job_config = BasicPayloadJobGeneratorConfig::default()

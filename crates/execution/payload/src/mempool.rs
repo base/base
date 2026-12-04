@@ -200,22 +200,17 @@ where
     Attrs: Attributes<Transaction = TxTy<Evm::Primitives>>,
 {
     /// What a mempool build of this block sets once `info` is in it: the block's timestamp in
-    /// milliseconds, and the gas left for pool transactions.
+    /// milliseconds, and the gas `block_gas_limit` leaves for pool transactions.
     pub fn mempool_attributes<Builder>(
         &self,
         info: &ExecutionInfo,
+        block_gas_limit: u64,
         builder: &mut Builder,
     ) -> BuildAttributes
     where
         Builder: BlockBuilder<Primitives = Evm::Primitives>,
         <<Builder::Executor as BlockExecutor>::Evm as AlloyEvm>::DB: Database,
     {
-        let gas_limit = builder.evm_mut().block().gas_limit();
-        let block_gas_limit = self
-            .builder_config
-            .gas_limit_config
-            .gas_limit()
-            .map_or(gas_limit, |cfg| cfg.min(gas_limit));
         // Only deposits write the `BaseTime` predeploy, so the millisecond part the sequencer
         // transactions left holds for the whole block.
         let timestamp_millis_part =
@@ -235,7 +230,7 @@ where
     /// Executes the mempool's transactions on `parent` and updates the execution info. The block
     /// gets no pool transaction if the pool does not hold the parent or has stopped.
     ///
-    /// `pre_selection` holds the writes made before: the system calls and the deposits.
+    /// `system_writes` holds the writes made before: the system calls and the deposits.
     ///
     /// A transaction left out takes the rest of its lane with it. One whose condition a write of
     /// this block falsified is left out silently; one that fails execution, Ready or woken, is
@@ -249,18 +244,13 @@ where
         info: &mut ExecutionInfo,
         builder: &mut Builder,
         mempool: &Mempool,
-        pre_selection: Option<&TransitionState>,
+        system_writes: Option<&TransitionState>,
     ) -> Result<Option<()>, PayloadBuilderError>
     where
         Builder: BlockBuilder<Primitives = Evm::Primitives>,
         <<Builder::Executor as BlockExecutor>::Evm as AlloyEvm>::DB: Database,
     {
-        let gas_limit = builder.evm_mut().block().gas_limit();
-        let block_gas_limit = self
-            .builder_config
-            .gas_limit_config
-            .gas_limit()
-            .map_or(gas_limit, |cfg| cfg.min(gas_limit));
+        let block_gas_limit = self.block_gas_limit(builder.evm_mut().block().gas_limit());
         let block_da_limit = self.builder_config.da_config.max_da_block_size();
         let tx_da_limit = self.builder_config.da_config.max_da_tx_size();
         let block_uncompressed_limit = self.builder_config.max_uncompressed_block_size;
@@ -270,11 +260,12 @@ where
         let block_timestamp = self.attributes().timestamp();
 
         let parent = self.parent().hash();
-        let Some(view) = mempool.build(parent, self.mempool_attributes(info, builder)) else {
+        let attributes = self.mempool_attributes(info, block_gas_limit, builder);
+        let Some(view) = mempool.build(parent, attributes) else {
             return Ok(None);
         };
         let mut selection = MempoolSelection::new(mempool, view, base_fee);
-        if let Some(transitions) = pre_selection {
+        if let Some(transitions) = system_writes {
             selection.wake_by_transitions(transitions);
         }
 

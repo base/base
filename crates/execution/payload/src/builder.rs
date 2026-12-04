@@ -22,7 +22,6 @@ use base_execution_txpool::{
     BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PredicateContext,
     UnixMillis, estimated_da_size::DataAvailabilitySized,
 };
-use base_mempool_actor::MempoolMode;
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
 };
@@ -58,13 +57,13 @@ use revm::{
     database::TransitionState,
 };
 use tokio::sync::broadcast;
-use tracing::{debug, debug_span, error, info, instrument, trace, warn};
+use tracing::{debug, debug_span, info, instrument, trace, warn};
 
 use crate::{
     Attributes, BasePayloadBuilderAttributes, BuilderMetrics, CoinbaseTipAffordability,
     HoldInterrupt, InclusionTracker, MeteringProvider, ParkableBestPayloadTransactions,
-    ParkablePayloadTransactions, ParkedPredicateIndex, PayloadPrimitives, PredicateLoadTracker,
-    PredicateReadRecorder, RejectionCacheMetrics, RestingPredicateStore, ShadowBuilds,
+    ParkablePayloadTransactions, ParkedPredicateIndex, PayloadPrimitives, PoolSource,
+    PredicateLoadTracker, PredicateReadRecorder, RejectionCacheMetrics, RestingPredicateStore,
     SharedRestingPredicates, StateChangeEffects, ValidityEvaluationCounters,
     ValidityEvaluationOutcome, ValidityMetrics, ValidityPredicateEvaluation,
     config::BaseBuilderConfig, error::BasePayloadBuilderError, payload::BaseBuiltPayload,
@@ -123,10 +122,8 @@ pub struct BasePayloadBuilder<
     pub resting_predicates: RestingPredicateStore,
     /// Optional, non-blocking notifications for frozen sequencer payloads.
     pub payload_ready: Option<broadcast::Sender<PayloadReady>>,
-    /// The new mempool; once on, blocks are built from it instead of `pool`.
-    pub mempool: MempoolMode,
-    /// In shadow mode, the thread that compares each build with the mempool's.
-    pub shadow: Option<ShadowBuilds>,
+    /// Where builds take their pool transactions from: `pool`, or the new mempool.
+    pub source: PoolSource,
     /// Marker for the payload attributes type.
     _pd: PhantomData<Attrs>,
 }
@@ -145,8 +142,7 @@ where
             config: self.config.clone(),
             resting_predicates: self.resting_predicates.clone(),
             payload_ready: self.payload_ready.clone(),
-            mempool: self.mempool.clone(),
-            shadow: self.shadow.clone(),
+            source: self.source.clone(),
             _pd: PhantomData,
         }
     }
@@ -182,8 +178,7 @@ impl<Pool, Client, Evm, Attrs> BasePayloadBuilder<Pool, Client, Evm, Attrs> {
             config,
             resting_predicates: RestingPredicateStore::default(),
             payload_ready: None,
-            mempool: MempoolMode::Off,
-            shadow: None,
+            source: PoolSource::Node,
             _pd: PhantomData,
         }
     }
@@ -194,18 +189,9 @@ impl<Pool, Client, Evm, Attrs> BasePayloadBuilder<Pool, Client, Evm, Attrs> {
         self
     }
 
-    /// Runs the new mempool as `mempool` says: once on, blocks are built from it. In shadow
-    /// mode, this starts the thread that compares each build with the mempool's; if it does
-    /// not start, builds are not compared.
-    pub fn with_mempool(mut self, mempool: MempoolMode) -> Self {
-        if let MempoolMode::Shadow(pool) = &mempool {
-            self.shadow = ShadowBuilds::spawn(pool.clone())
-                .inspect_err(|error| {
-                    error!(target: "payload_builder", error = %error, "the shadow build thread did not start; builds are not compared");
-                })
-                .ok();
-        }
-        self.mempool = mempool;
+    /// Sets where builds take their pool transactions from.
+    pub fn with_source(mut self, source: PoolSource) -> Self {
+        self.source = source;
         self
     }
 
@@ -297,7 +283,7 @@ where
             })
             .with_resting_predicates(self.resting_predicates.clone())
             .with_dormancy(begin_dormancy)
-            .with_mempool(self.mempool.clone(), self.shadow.clone());
+            .with_source(self.source.clone());
 
         let state_provider = crate::BuilderStateProvider::new(
             self.client.state_by_block_hash(ctx.parent().hash())?,
@@ -488,10 +474,8 @@ pub struct Builder<'a, Txs> {
     /// Starts the build against the validity pool's dormancy index; used from Denim on.
     #[debug(skip)]
     begin_dormancy: Box<BeginDormancyFn<'a>>,
-    /// The new mempool; once on, the build takes its transactions instead of `best`.
-    mempool: MempoolMode,
-    /// In shadow mode, the thread that compares the build with the mempool's.
-    shadow: Option<ShadowBuilds>,
+    /// Where the build takes its pool transactions from: `best`, or the new mempool.
+    source: PoolSource,
 }
 
 impl<'a, Txs> Builder<'a, Txs> {
@@ -511,8 +495,7 @@ impl<'a, Txs> Builder<'a, Txs> {
             evict_permanently_rejected: Box::new(|_| {}),
             resting_predicates: None,
             begin_dormancy: Box::new(|_, _, _| None),
-            mempool: MempoolMode::Off,
-            shadow: None,
+            source: PoolSource::Node,
         }
     }
 
@@ -541,11 +524,9 @@ impl<'a, Txs> Builder<'a, Txs> {
         self
     }
 
-    /// Sets the new mempool; once on, the build takes its transactions instead of `best`. In
-    /// shadow mode, `shadow` compares the build with the mempool's.
-    pub fn with_mempool(mut self, mempool: MempoolMode, shadow: Option<ShadowBuilds>) -> Self {
-        self.mempool = mempool;
-        self.shadow = shadow;
+    /// Sets where the build takes its pool transactions from.
+    pub fn with_source(mut self, source: PoolSource) -> Self {
+        self.source = source;
         self
     }
 }
@@ -571,14 +552,8 @@ impl<Txs> Builder<'_, Txs> {
         >,
         Attrs: Attributes<Transaction = N::SignedTx>,
     {
-        let Self {
-            best,
-            evict_permanently_rejected,
-            resting_predicates,
-            begin_dormancy,
-            mempool,
-            shadow,
-        } = self;
+        let Self { best, evict_permanently_rejected, resting_predicates, begin_dormancy, source } =
+            self;
         // The pool iterator's hold watches the job's cancellation through a weak reference. A
         // dropped `CancelOnDrop` clone cancels the job, so only this owner, dropped with `ctx` when
         // the build returns, keeps one.
@@ -613,21 +588,23 @@ impl<Txs> Builder<'_, Txs> {
         let mut dormancy = None;
         let mut shadow_included = None;
         if !ctx.attributes().no_tx_pool() {
-            let cancelled = if let MempoolMode::On(mempool) = &mempool {
+            let cancelled = if let PoolSource::Mempool(mempool) = &source {
                 // The system calls and deposits, a few accounts, may make Parked transactions
                 // Ready.
-                let pre_selection = builder.evm_mut().db_mut().transition_state.clone();
+                let system_writes = builder.evm_mut().db_mut().transition_state.clone();
                 ctx.execute_mempool_transactions(
                     &mut info,
                     &mut builder,
                     mempool,
-                    pre_selection.as_ref(),
+                    system_writes.as_ref(),
                 )?
             } else {
                 // In shadow mode the mempool builds the same block on a thread of its own.
-                shadow_included = shadow.as_ref().and_then(|shadow| {
-                    shadow.start(ctx.parent().hash(), ctx.mempool_attributes(&info, &mut builder))
-                });
+                if let PoolSource::Shadow(shadow) = &source {
+                    let gas_limit = ctx.block_gas_limit(builder.evm_mut().block().gas_limit());
+                    let attributes = ctx.mempool_attributes(&info, gas_limit, &mut builder);
+                    shadow_included = shadow.start(ctx.parent().hash(), attributes);
+                }
                 // Parked transactions stay dormant in the pool across blocks, from Denim on, when
                 // the pool runs dormancy and no other build owns its index. The transitions hold
                 // the system calls and deposits applied on top of the parent state.
@@ -1008,6 +985,12 @@ where
         )
     }
 
+    /// The gas pool transactions may fill in a block whose gas limit is `gas_limit`: a
+    /// configured limit when it is lower.
+    pub fn block_gas_limit(&self, gas_limit: u64) -> u64 {
+        self.builder_config.gas_limit_config.gas_limit().map_or(gas_limit, |cfg| cfg.min(gas_limit))
+    }
+
     /// Returns the unique id for this payload job.
     pub const fn payload_id(&self) -> PayloadId {
         self.config.payload_id()
@@ -1245,14 +1228,7 @@ where
         Builder: BlockBuilder<Primitives = Evm::Primitives>,
         <<Builder::Executor as BlockExecutor>::Evm as AlloyEvm>::DB: Database,
     {
-        let gas_limit = builder.evm_mut().block().gas_limit();
-        // If a gas limit is configured, use that limit as target if it's smaller, otherwise use
-        // the block's actual gas limit.
-        let block_gas_limit = self
-            .builder_config
-            .gas_limit_config
-            .gas_limit()
-            .map_or(gas_limit, |cfg| cfg.min(gas_limit));
+        let block_gas_limit = self.block_gas_limit(builder.evm_mut().block().gas_limit());
         let block_da_limit = self.builder_config.da_config.max_da_block_size();
         let tx_da_limit = self.builder_config.da_config.max_da_tx_size();
         let block_uncompressed_limit = self.builder_config.max_uncompressed_block_size;
