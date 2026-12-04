@@ -15,7 +15,6 @@ workspace = true
 eyre.workspace = true
 url.workspace = true
 tracing.workspace = true
-reqwest.workspace = true
 humantime.workspace = true
 alloy-provider.workspace = true
 alloy-consensus.workspace = true
@@ -28,6 +27,7 @@ base-common-consensus.workspace = true
 base-tx-manager.workspace = true
 base-proof-contracts.workspace = true
 base-zk-fork-dispute.workspace = true
+reqwest = { workspace = true, default-features = true }
 # `test-utils` for the SP1 PLONK receipt fixture the mock prover returns.
 base-proof-submission = { workspace = true, features = ["test-utils"] }
 base-prover-service-protocol = { workspace = true, features = ["rpc-server"] }

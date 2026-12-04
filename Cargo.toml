@@ -312,7 +312,6 @@ evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "9b037449c846515624ff6a
 alloy-signer = "2.5.0"
 alloy-pubsub = "2.3.0"
 alloy-network = "2.5.0"
-alloy-provider = "2.5.0"
 alloy-contract = "2.5.0"
 alloy-json-rpc = "2.5.0"
 alloy-transport = "2.5.0"
@@ -342,6 +341,7 @@ alloy-transport-http = { version = "2.3.0", default-features = false }
 alloy-rpc-types-txpool = { version = "2.5.0", default-features = false }
 alloy-rpc-types-engine = { version = "2.5.0", default-features = false }
 alloy-network-primitives = { version = "2.3.0", default-features = false }
+alloy-provider = { version = "2.5.0", default-features = false, features = ["reqwest"] }
 
 # reth
 reth-zstd-compressors = { version = "0.8.2", default-features = false }
@@ -426,10 +426,10 @@ tokio-tungstenite = "0.29.0"
 
 # async
 futures = "0.3.31"
-reqwest = "0.13.1"
 async-stream = "0.3"
 async-channel = "2.5"
 async-trait = "0.1.83"
+reqwest = { version = "0.13.1", default-features = false }
 
 # grpc
 tonic = "0.14"
@@ -486,7 +486,6 @@ p256 = "0.13"
 p384 = "0.13"
 blake3 = "1.8"
 getrandom = "0.4"
-rustls = "0.23.43"
 secp256k1 = "0.30"
 hex-literal = "1.1"
 x509-parser = "0.17"
@@ -494,6 +493,7 @@ sha2 = { version = "0.10", default-features = false }
 c-kzg = { version = "2.1.5", default-features = false }
 kzg-rs = { version = "0.2.9", default-features = false }
 ark-ff = { version = "0.6.0", default-features = false }
+rustls = { version = "0.23.43", default-features = false }
 coins-bip32 = { version = "0.12", default-features = false }
 coins-bip39 = { version = "0.12", default-features = false }
 ark-bls12-381 = { version = "0.6.0", default-features = false }
