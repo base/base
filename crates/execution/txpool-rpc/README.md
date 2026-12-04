@@ -31,6 +31,43 @@ the complete sidecar and upstream error response instead of admitting it locally
 See the [wallet signing contract](../txpool/README.md#signed-validity-predicates) for
 EIP-712 types, signature encoding, rollout requirements, and security limitations.
 
+### Pool-full rejections
+
+When the validity pool is at capacity, `base_sendRawTransactionValidity` rejects a submission
+with code `-32003` and a message starting with `txpool is full`. The rest of the message, and the
+structured `error.data` (`ValidityPoolFullData`), say why: either the fee that would have
+admitted the submission, or a blocker that no fee on that transaction can lift.
+
+```json
+{
+  "code": -32003,
+  "message": "txpool is full: minimum priority fee per gas to admit is 1000000001 wei",
+  "data": { "reason": "priorityFeeTooLow", "minPriorityFeePerGas": "0x3b9aca01" }
+}
+```
+
+The `reason` tag and field names are camelCase, and every number is a `0x`-prefixed hex
+quantity. Fees are in wei.
+
+| `reason` | Fields | Meaning |
+| --- | --- | --- |
+| `priorityFeeTooLow` | `minPriorityFeePerGas` | Resubmit with at least this `maxPriorityFeePerGas` and a `maxFeePerGas` that covers it above the base fee. |
+| `feeCapTooLow` | `minMaxFeePerGas`, `baseFeePerGas`, `requiredPriorityFeePerGas` | The priority fee is enough, but `maxFeePerGas` (or a legacy `gasPrice`) must reach `minMaxFeePerGas` to pay it at the pending base fee. |
+| `coinbaseTipTooLow` | `minCoinbaseTip`, `gasLimit`, `minMaxFeePerGas`, `requiredPriorityFeePerGas` | A Base transaction's coinbase payment is too small for its gas limit. Raise it to `minCoinbaseTip` with a `maxFeePerGas` of at least `minMaxFeePerGas`. |
+| `ancestorUnderpriced` | `ancestorPriorityFeePerGas`, `requiredPriorityFeePerGas` | An earlier pooled transaction from the same sender holds the whole lane below the floor. Replace that one. |
+| `ancestorFeeCapBelowBaseFee` | `ancestorMaxFeePerGas`, `baseFeePerGas` | An earlier pooled transaction from the same sender cannot pay the pending base fee. Replace that one. |
+| `nonceGap` | `expectedNonce`, `txNonce` | The transaction sits behind a missing nonce. Submit `expectedNonce` first. |
+| `senderSlotLimitReached` | `maxAccountSlots` | The sender already holds its per-account maximum in the validity pool. |
+| `insufficientCapacity` | none | The transaction cannot fit even after every lower-ranked transaction is evicted. |
+
+A fee floor describes the pool at the moment of the rejection. It is not a quote: higher bids can
+arrive before the resubmission does. Under the pool's byte cap it is also the floor for a
+transaction of the rejected one's size. A resubmission that encodes longer, for instance because
+the higher fee needs one more byte, can have to displace one more transaction and meet a higher
+floor. A forwarding node returns the sequencer's error unchanged,
+including `data`. Builder inserts (`base_insertValidatedTransaction`) do not request the diagnosis
+and keep their existing rejection.
+
 ## Usage
 
 Add the dependency to your `Cargo.toml`:
