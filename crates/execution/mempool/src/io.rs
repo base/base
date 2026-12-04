@@ -34,6 +34,9 @@ pub enum NotNow {
     /// A storage slot it reads already has the most distinct fields allowed.
     #[error("a storage slot it reads has the most distinct fields allowed")]
     SlotFieldsFull,
+    /// An account it charges cannot pay for it alone at the head.
+    #[error("an account it charges cannot pay for it")]
+    InsufficientFunds,
 }
 
 /// Why a transaction is refused for good.

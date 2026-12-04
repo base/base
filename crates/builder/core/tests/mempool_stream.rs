@@ -1,8 +1,6 @@
 //! A seeded random stream of builder inserts on a node in shadow mode. Both pools get every
 //! insert and the node's pool builds the blocks: the two pools must give the same verdicts, and
-//! every pool transaction a block includes must be one the mempool's build of it offered. The
-//! one verdict they differ on by design is a transaction its sender cannot pay for: the node's
-//! pool refuses it, the mempool holds it Parked.
+//! every pool transaction a block includes must be one the mempool's build of it offered.
 //!
 //! The stream mixes in-order transfers, nonce gaps filled a block later, duplicates,
 //! replacements at 5, 10 and 20%, fee caps under the base fee replaced later, balances too low,
@@ -423,14 +421,9 @@ async fn run(seed: u64) -> eyre::Result<()> {
         format!("round {round} {kind}: node pool {refused:?}, mempool {held:?}")
     });
     let report = format!("{summary}\n{}", log.collect::<Vec<_>>().join("\n"));
-    // The one class the pools disagree on by design: the node's pool refuses a transaction its
-    // sender cannot pay for, the mempool holds it Parked until the balance covers it.
-    let poor = stream.log.iter().filter(|entry| entry.1 == "balance too low").count() as f64;
-    for (series, count) in &verdicts {
+    for series in verdicts.keys() {
         let accepted = series.contains(r#"old="accepted""#);
-        if accepted != series.contains(r#"new="held""#) {
-            assert!(!accepted && *count == poor, "{series} {count}\n{report}");
-        }
+        assert_eq!(accepted, series.contains(r#"new="held""#), "{series}\n{report}");
     }
     for status in ["ready", "parked", "absent"] {
         assert!(!included.keys().any(|series| series.contains(status)), "{report}");

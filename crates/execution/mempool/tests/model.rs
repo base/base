@@ -474,6 +474,13 @@ impl Model {
         if checks(tx, lifetime).iter().any(|check| check.expired(world)) {
             return refuse(Admission::Final(Final::Expired));
         }
+        let prices = &world.env.prices;
+        if accounts(tx)
+            .into_iter()
+            .any(|account| cost(tx, account, prices) > world.account(account).balance)
+        {
+            return refuse(Admission::NotNow(NotNow::InsufficientFunds));
+        }
         if let Some(old) = replaced
             && !allows_replacement(&self.config, &self.txs[old].tx, tx)
         {
