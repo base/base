@@ -375,9 +375,7 @@ fn expand_asset(input: DeriveInput) -> syn::Result<TokenStream> {
                 key: &str,
             ) -> ::base_precompile_storage::Result<::alloc::string::String> {
                 ::base_precompile_storage::Handler::read(
-                    self.asset
-                        .extra_metadata
-                        .at(&::alloc::string::String::from(key)),
+                    self.asset.extra_metadata.at_borrowed(key),
                 )
             }
 
@@ -402,9 +400,7 @@ fn expand_asset(input: DeriveInput) -> syn::Result<TokenStream> {
                 id: &str,
             ) -> ::base_precompile_storage::Result<bool> {
                 ::base_precompile_storage::Handler::read(
-                    self.asset
-                        .used_announcement_ids
-                        .at(&::alloc::string::String::from(id)),
+                    self.asset.used_announcement_ids.at_borrowed(id),
                 )
             }
 

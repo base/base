@@ -9,8 +9,8 @@ mod primitives;
 mod slot;
 mod vec;
 
-use alloc::{boxed::Box, collections::BTreeMap};
-use core::cell::RefCell;
+use alloc::{borrow::ToOwned, boxed::Box, collections::BTreeMap};
+use core::{borrow::Borrow, cell::RefCell};
 
 pub use array::ArrayHandler;
 pub use bytes_like::BytesLikeHandler;
@@ -44,22 +44,30 @@ impl<K, H> Clone for HandlerCache<K, H> {
     }
 }
 
+impl<K: Ord, H> HandlerCache<K, H> {
+    /// Looks up a borrowed key. Only a miss needs an owned key, which the initializer
+    /// can also use to construct the handler.
+    pub fn get_or_insert_borrowed<Q>(&self, key: &Q, f: impl FnOnce(&K) -> H) -> &H
+    where
+        K: Borrow<Q>,
+        Q: Ord + ToOwned<Owned = K> + ?Sized,
+    {
+        let mut cache = self.inner.borrow_mut();
+        if let Some(boxed) = cache.get(key) {
+            // SAFETY: Entries are never removed or replaced. Inserts may move the Box, but
+            // not its heap allocation, so this reference stays valid after the guard drops.
+            return unsafe { &*(boxed.as_ref() as *const H) };
+        }
+        let boxed = cache.entry(key.to_owned()).or_insert_with_key(|owned| Box::new(f(owned)));
+        // SAFETY: As on the hit path, the entry owns a stable heap allocation.
+        unsafe { &*(boxed.as_ref() as *const H) }
+    }
+}
+
 impl<K: Ord + Clone, H> HandlerCache<K, H> {
     /// Returns a reference to a lazily initialized handler for the given key.
     pub fn get_or_insert(&self, key: &K, f: impl FnOnce() -> H) -> &H {
-        let mut cache = self.inner.borrow_mut();
-        if let Some(boxed) = cache.get(key) {
-            // SAFETY: The returned reference intentionally outlives this `RefMut` guard.
-            // `Box` gives `H` a stable heap address, this cache never removes or replaces
-            // entries, and later `BTreeMap` inserts may move the `Box` pointer value but
-            // not the boxed `H` allocation.
-            return unsafe { &*(boxed.as_ref() as *const H) };
-        }
-        cache.insert(key.clone(), Box::new(f()));
-        let boxed = cache.get(key).expect("handler cache was just populated");
-        // SAFETY: See the safety note above. The newly inserted handler is also stored in
-        // an append-only entry whose boxed allocation remains stable after this borrow ends.
-        unsafe { &*(boxed.as_ref() as *const H) }
+        self.get_or_insert_borrowed(key, |_| f())
     }
 
     /// Fallible variant of [`get_or_insert`]: the initializer may return `Err`, in which
@@ -97,5 +105,28 @@ impl<K: Ord + Clone, H> HandlerCache<K, H> {
             cache.insert(key.clone(), Box::new(f()?));
         }
         Ok(cache.get_mut(key).expect("handler cache was just populated").as_mut())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::String;
+
+    use super::*;
+
+    #[test]
+    fn owned_and_borrowed_lookups_share_handlers() {
+        let cache = HandlerCache::<String, usize>::new();
+        let first = cache.get_or_insert_borrowed("category", String::len);
+        let other_key = String::from("symbol");
+        let other = cache.get_or_insert(&other_key, || 7);
+
+        assert_eq!(*first, 8);
+        assert_eq!(*other, 7);
+        assert!(core::ptr::eq(
+            first,
+            cache.get_or_insert(&String::from("category"), || unreachable!())
+        ));
+        assert!(core::ptr::eq(other, cache.get_or_insert_borrowed("symbol", |_| unreachable!())));
     }
 }

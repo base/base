@@ -1,6 +1,8 @@
 //! Type-safe wrapper for EVM storage mappings (hash-based key-value storage).
 
+use alloc::borrow::ToOwned;
 use core::{
+    borrow::Borrow,
     marker::PhantomData,
     ops::{Index, IndexMut},
 };
@@ -55,6 +57,23 @@ impl<'a, K, V: StorableType> MappingHandler<'a, K, V> {
         let (base_slot, address, storage) = (self.base_slot, self.address, self.storage);
         self.cache.get_or_insert(key, || {
             V::handle(key.mapping_slot(base_slot), LayoutCtx::FULL, address, storage)
+        })
+    }
+
+    /// Looks up a handler by a borrowed key, deriving the slot from the owned mapping
+    /// key only when inserting a new handler.
+    pub fn at_borrowed<Q>(&self, key: &Q) -> &V::Handler<'a>
+    where
+        K: StorageKey + Borrow<Q> + Ord,
+        Q: Ord + ToOwned<Owned = K> + ?Sized,
+    {
+        self.cache.get_or_insert_borrowed(key, |owned| {
+            V::handle(
+                owned.mapping_slot(self.base_slot),
+                LayoutCtx::FULL,
+                self.address,
+                self.storage,
+            )
         })
     }
 
@@ -115,6 +134,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     use alloy_primitives::{Address, B256, U256, keccak256};
 
     use super::*;
@@ -159,6 +180,21 @@ mod tests {
         buf.extend_from_slice(&slot.to_be_bytes::<32>());
 
         assert_eq!(key.mapping_slot(slot), U256::from_be_bytes(keccak256(buf).0));
+    }
+
+    #[test]
+    fn borrowed_string_key_uses_the_owned_mapping_slot() {
+        let base_slot = U256::from(123u64);
+        let (mut storage, _) = crate::hashmap::setup_storage();
+        crate::StorageCtx::enter(&mut storage, |ctx| {
+            let mapping = MappingHandler::<String, U256>::new(base_slot, Address::ZERO, ctx);
+            for key in ["", "category", "metadata/地域"] {
+                let owned = key.to_owned();
+                let handle = mapping.at_borrowed(key);
+                assert_eq!(handle.slot(), owned.mapping_slot(base_slot));
+                assert!(core::ptr::eq(handle, mapping.at(&owned)));
+            }
+        });
     }
 
     #[test]
