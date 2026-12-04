@@ -33,11 +33,15 @@ impl NonceManagerStorage<'_> {
             return ctx.error_result(error);
         }
         // `getNonce` is a read-only getter and never produces a gas refund.
-        ctx.result_output(self.inner(calldata), |output| output)
+        ctx.result_output(self.inner(ctx, calldata), |output| output)
     }
 
-    fn inner(&self, calldata: &[u8]) -> base_precompile_storage::Result<Bytes> {
-        match decode_precompile_call!(calldata, INonceManager::INonceManagerCalls) {
+    fn inner(
+        &self,
+        ctx: StorageCtx<'_>,
+        calldata: &[u8],
+    ) -> base_precompile_storage::Result<Bytes> {
+        match decode_precompile_call!(calldata, INonceManager::INonceManagerCalls, ctx: ctx) {
             C::getNonce(call) => Ok(INonceManager::getNonceCall::abi_encode_returns(
                 &self.get_nonce(call.account, call.nonceKey)?,
             )
@@ -50,7 +54,7 @@ impl NonceManagerStorage<'_> {
 mod tests {
     use alloy_primitives::{Address, Bytes, U256, address};
     use alloy_sol_types::{SolCall, SolError};
-    use base_precompile_storage::{HashMapStorageProvider, StorageCtx};
+    use base_precompile_storage::{HashMapStorageProvider, StorageCtx, StorageFeatures};
 
     use crate::{INonceManager, NonceManagerStorage};
 
@@ -122,16 +126,24 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_returns_selector_only_for_decode_failure_at_cobalt() {
-        let mut storage = HashMapStorageProvider::new_with_storage_features(
-            1,
-            base_precompile_storage::StorageFeatures::Cobalt,
-        );
+    fn dispatch_preserves_fork_specific_decode_failure() {
         let selector = INonceManager::getNonceCall::SELECTOR;
+        let legacy_bytes = [
+            selector.as_slice(),
+            br#"type check failed for "INonceManagerCalls" with data: 89535803"#,
+        ]
+        .concat();
+        for (features, expected) in [
+            (StorageFeatures::Legacy, legacy_bytes.as_slice()),
+            (StorageFeatures::Cobalt, selector.as_slice()),
+            (StorageFeatures::Everest, selector.as_slice()),
+        ] {
+            let mut storage = HashMapStorageProvider::new_with_storage_features(1, features);
+            let output = dispatch(&mut storage, &selector);
 
-        let output = dispatch(&mut storage, &selector);
-
-        assert!(output.is_revert());
-        assert_eq!(output.bytes, Bytes::from(selector));
+            assert!(output.is_revert());
+            assert_eq!(output.bytes.as_ref(), expected, "{features:?}");
+            assert_eq!(storage.gas_deducted(), revm::interpreter::gas::KECCAK256WORD);
+        }
     }
 }
