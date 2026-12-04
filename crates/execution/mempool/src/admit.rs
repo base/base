@@ -10,8 +10,8 @@ use alloy_primitives::{
 
 use crate::{
     Admission, Budget, Checked, CondKind, Effects, EntryId, Facts, Field, Final, Key, Lane,
-    LaneIdx, LiveCond, NotNow, Pool, Predicate, Reads, Removal, Removed, Slot, Standing, Status,
-    Terms, Test, Usage, Wait, Waits,
+    LaneIdx, LiveCond, NotNow, Pool, Predicate, Removal, Removed, Slot, Standing, Status, Terms,
+    Test, Usage, Wait, Waits,
 };
 
 /// What a transaction keeps from its first entry until it leaves the pool: its arrival, its
@@ -105,8 +105,8 @@ impl Room {
 }
 
 impl<T> Pool<T> {
-    /// Admits a checked transaction, in this order: known, stale, slot, expiry, replacement,
-    /// field limit, account limit, budget.
+    /// Admits a checked transaction, in this order: known, stale, slot, expiry, funds,
+    /// replacement, field limit, account limit, budget.
     pub fn admit(&mut self, checked: Checked<T>) -> (Admission, Effects<T>) {
         let mut fx = Effects::default();
         let admission = self.insert(checked, None, &mut fx);
@@ -221,6 +221,16 @@ impl<T> Pool<T> {
             newcomer.values.push(value);
         }
 
+        // An account that cannot pay for the transaction alone refuses it at this head, as
+        // execution would. Only a shortfall the account's other pooled transactions cause makes
+        // it wait for funds, so an unfunded sender cannot fill the pool for free.
+        for (index, charge) in facts.charges().iter().enumerate() {
+            let balance = self.value(Key::Balance(charge.account), &reads, fx);
+            if facts.cost(index, &self.env.prices) > balance {
+                return Admission::NotNow(NotNow::InsufficientFunds);
+            }
+        }
+
         if let Some(old) = room.replaced {
             let old = &self.entries[old];
             if !self.config.allows_replacement(old.budget, &old.fees, facts.budget(), facts.fees())
@@ -233,7 +243,7 @@ impl<T> Pool<T> {
             return Admission::NotNow(NotNow::SlotFieldsFull);
         }
 
-        let standing = self.newcomer_standing(&facts, &reads, lane, next, &room, &newcomer);
+        let standing = self.newcomer_standing(&facts, lane, next, &room, &newcomer);
 
         // At the account cap, a Ready newcomer evicts the lowest Parked transaction naming the
         // account, with its whole lane suffix in any budget. A victim outside the newcomer's
@@ -320,7 +330,6 @@ impl<T> Pool<T> {
     fn newcomer_standing(
         &self,
         facts: &Facts,
-        reads: &Reads,
         lane: Option<LaneIdx>,
         next: Option<u64>,
         room: &Room,
@@ -343,12 +352,9 @@ impl<T> Pool<T> {
         );
 
         let funded = facts.charges().iter().enumerate().all(|(index, charge)| {
+            // An account no pooled transaction charges pays for this one: admission checked it.
+            let Some(account) = self.account(charge.account) else { return true };
             let cost = facts.cost(index, &self.env.prices);
-            let Some(account) = self.account(charge.account) else {
-                let balance =
-                    reads.account(charge.account).map(|state| state.balance).unwrap_or_default();
-                return cost <= balance;
-            };
             let before = account
                 .charged
                 .iter()

@@ -672,6 +672,25 @@ mod tests {
         assert_eq!(pool.ready_len(), 3);
     }
 
+    /// Funds parked only for a shortfall the account's other pooled transactions cause: an
+    /// account that cannot pay for a transaction alone refuses it for now.
+    #[test]
+    fn a_transaction_no_charged_account_can_pay_alone_is_refused_for_now() {
+        let (mut world, mut pool) = setup(Config::default(), &[ALICE]);
+        let refused = Admission::NotNow(NotNow::InsufficientFunds);
+        assert_eq!(admit(&world, &mut pool, &TestTx::new(0, BOB, 0)), refused);
+        let mut sponsored = TestTx::new(1, ALICE, 0);
+        sponsored.sponsor = Some(BOB);
+        assert_eq!(admit(&world, &mut pool, &sponsored), refused);
+        assert!(pool.is_empty());
+
+        let state = AccountState { balance: U256::from(21_000u64 * 100), ..Default::default() };
+        extend(&mut world, &mut pool, accounts(&[(BOB, state)]));
+        assert_eq!(admit(&world, &mut pool, &TestTx::new(0, BOB, 0)), Admission::Held);
+        assert_eq!(admit(&world, &mut pool, &sponsored), Admission::Held);
+        assert!(status(&pool, 1).unwrap().1.contains(Wait::Funds));
+    }
+
     #[test]
     fn base_fee_parks_and_releases() {
         let (mut world, mut pool) = setup(Config::default(), &[ALICE]);

@@ -186,7 +186,7 @@ async fn once_on_a_bounded_soak_includes_every_valid_transaction_and_drains() ->
                 value: U256::from(1),
             }];
             let waiting = transfer(&spare[2 * round + 1], chain_id, 1, 1, to, waits);
-            never.extend([keccak256(&poor.raw), keccak256(&waiting.raw)]);
+            never.insert(keccak256(&waiting.raw));
             for tx in [foreign, used, poor, waiting] {
                 invalid.insert(keccak256(&tx.raw));
                 first.push(tx);

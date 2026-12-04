@@ -26,9 +26,10 @@ rules read nothing else.
 
 - **Lanes.** The transactions of an account's nonce sequence form a lane, whose next nonce is
   the account's; a one-time id is a lane of its own. Ready is a prefix of a lane.
-- **Funding.** For each account, the charges of every pooled transaction (Ready or Parked, in
-  any role) are summed in arrival order, nonce order within a lane; those the balance does not
-  cover wait.
+- **Funding.** A transaction an account it charges cannot pay for alone is refused for now
+  (`NotNow::InsufficientFunds`), as execution would refuse it at the head. Past that, for each
+  account, the charges of every pooled transaction (Ready or Parked, in any role) are summed in
+  arrival order, nonce order within a lane; those the balance does not cover wait.
 - **Order.** One fee order per budget, read from the top by the builder and from the bottom by
   eviction, Parked first. Evicting a transaction takes the rest of its lane, in any budget and
   at the account cap too, so eviction never opens a nonce gap; every entry an eviction looks

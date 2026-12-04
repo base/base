@@ -220,10 +220,11 @@ async fn a_gap_beyond_the_reorg_depth_resyncs_from_state() {
     });
     let tip = chain.extend_empty(drained, 70);
     advance(&mempool, &chain, tip);
+    // Both are checked again in one batch: Bob can no longer pay for his.
     wait_for("every transaction to be checked again", || {
-        status(&mempool, &unpaid) == Some(Status::Parked)
+        status(&mempool, &paid) == Some(Status::Ready)
     });
-    assert_eq!(status(&mempool, &paid), Some(Status::Ready));
+    assert_eq!(status(&mempool, &unpaid), None);
 
     // The pool follows the chain again from the new head.
     let next = chain.child(tip, vec![hash_of(&paid)], spend(&alice, 1));
