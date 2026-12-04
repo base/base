@@ -676,23 +676,23 @@ where
         Ok(())
     }
 
-    /// Wakes the seal ticker only for a frozen payload belonging to the active Denim build, and
-    /// counts every other hint by the reason it was dropped.
+    /// Marks the active Denim build frozen and returns `true` when `ready` belongs to it, so the
+    /// caller seals it now. Counts every other hint by the reason it was dropped.
     pub fn handle_payload_ready(
         &self,
         ready: PayloadReady,
         pipeline: &mut BuildPipelineState,
-        build_ticker: &mut ScheduledTicker,
-    ) {
+    ) -> bool {
         match self.ready_hint_drop_reason(ready, pipeline) {
             Some(reason) => {
                 Metrics::sequencer_payload_ready_hints_dropped_total(reason.as_str()).increment(1);
+                false
             }
             None => {
                 if let Some(handle) = &mut pipeline.next_payload_to_seal {
                     handle.frozen = true;
                 }
-                build_ticker.reset_immediately();
+                true
             }
         }
     }
@@ -734,6 +734,11 @@ where
             return Some(ReadyHintDropReason::PreDenim);
         }
         None
+    }
+
+    /// Funding for the next build: set only for the first private block of a shadow cycle.
+    fn cycle_start_funding(&self, shadow: Option<&ShadowSequencingState>) -> Option<ShadowFunding> {
+        shadow.filter(|state| state.cycle.is_at_start()).and(self.shadow_funding)
     }
 
     /// Dispatches one build-ticker tick to whichever of the three build states is active:
@@ -862,7 +867,18 @@ where
                     }
                 }, if self.sealer.is_none() => {
                     match ready {
-                        Ok(ready) => self.handle_payload_ready(ready, &mut pipeline, &mut build_ticker),
+                        // A cycle awaiting reconciliation holds no build to hint at, so the
+                        // second condition only mirrors the ticker arm's gate.
+                        Ok(ready)
+                            if self.handle_payload_ready(ready, &mut pipeline)
+                                && shadow.as_ref().is_none_or(|s| !s.is_awaiting_reconciliation()) =>
+                        {
+                            // Run the tick in this iteration instead of waking the ticker for
+                            // it: a timer fires on the next millisecond boundary at the earliest.
+                            let shadow_funding = self.cycle_start_funding(shadow.as_ref());
+                            self.handle_build_tick(&mut pipeline, &mut build_ticker, shadow_funding).await?;
+                        }
+                        Ok(_) => {}
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             Metrics::sequencer_payload_ready_hints_dropped_total(
                                 ReadyHintDropReason::Lagged.as_str(),
@@ -880,10 +896,7 @@ where
                 // sealer arm complete all three steps (commit → gossip → insert) before the
                 // next block starts, so the canonical head actually advances.
                 _ = build_ticker.tick(), if self.is_active && self.sealer.is_none() && shadow.as_ref().is_none_or(|s| !s.is_awaiting_reconciliation()) => {
-                    let shadow_funding = shadow
-                        .as_ref()
-                        .filter(|state| state.cycle.is_at_start())
-                        .and(self.shadow_funding);
+                    let shadow_funding = self.cycle_start_funding(shadow.as_ref());
                     self.handle_build_tick(&mut pipeline, &mut build_ticker, shadow_funding).await?;
                 }
             }
@@ -1225,6 +1238,7 @@ mod tests {
     #[case("lagged", true)]
     #[case("closed", false)]
     #[case("missing", false)]
+    #[case("wrong_parent", false)]
     #[tokio::test(start_paused = true)]
     async fn actor_receives_ready_hints_or_uses_deadline(
         #[case] delivery: &'static str,
@@ -1278,6 +1292,9 @@ mod tests {
                     tx.send(ready).unwrap();
                 }
             }
+            if delivery == "wrong_parent" {
+                tx.send(PayloadReady { parent_hash: B256::repeat_byte(9), ..ready }).unwrap();
+            }
             // Notify before FCU returns: the actor must retain this fast-build signal.
             built_tx.send(()).unwrap();
             Ok(id)
@@ -1297,7 +1314,7 @@ mod tests {
         if early {
             first.expect("ready hint must fetch before the seal deadline").unwrap();
         } else {
-            assert!(first.is_err(), "no hint must preserve the scheduled seal");
+            assert!(first.is_err(), "no usable hint must preserve the scheduled seal");
             tokio::time::timeout(Duration::from_secs(20), sealed_rx).await.unwrap().unwrap();
         }
         task.await.unwrap().unwrap();
@@ -1324,6 +1341,69 @@ mod tests {
                 lagged.as_ref()
             );
         }
+    }
+
+    /// The loop iteration that reads a frozen-payload hint also requests the payload. Timers fire
+    /// on millisecond boundaries, so waking one instead would let the paused clock advance
+    /// before `getPayload` is requested.
+    #[tokio::test(start_paused = true)]
+    async fn ready_hint_requests_the_payload_without_a_timer_wait() {
+        let mut actor = test_actor();
+        let future = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 10;
+        let config = Arc::new(RollupConfig {
+            genesis: ChainGenesis { l2_time: future, ..Default::default() },
+            block_time: 2,
+            upgrades: UpgradeConfig {
+                base: BaseUpgradeConfig { denim: Some(0), ..Default::default() },
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        actor.rollup_config = Arc::clone(&config);
+        actor.builder.rollup_config = config;
+        let mut attributes = BasePayloadAttributes::default();
+        attributes.payload_attributes.timestamp = future;
+        actor.builder.attributes_builder.attributes = vec![Ok(attributes)];
+        actor
+            .builder
+            .origin_selector
+            .expect_next_l1_origin()
+            .times(1)
+            .return_once(|_| Ok(BlockInfo::default()));
+        let (tx, rx) = broadcast::channel(1);
+        actor.payload_ready = Some(rx);
+        let (built_tx, built_rx) = oneshot::channel();
+        let (requested_tx, requested_rx) = oneshot::channel();
+        let cancel = actor.cancellation_token.clone();
+        let mut engine = MockSequencerEngineClient::new();
+        engine.expect_reset_engine_forkchoice().times(1).return_once(|_| Ok(()));
+        engine.expect_get_unsafe_head().times(2).returning(|| Ok(L2BlockInfo::default()));
+        engine.expect_start_build_block().times(1).return_once(move |attributes| {
+            let id = PayloadId::new([7; 8]);
+            let ready =
+                PayloadReady { payload_id: id, parent_hash: attributes.parent().block_info.hash };
+            built_tx.send(ready).unwrap();
+            Ok(id)
+        });
+        engine.expect_get_sealed_payload().times(1).return_once(move |_, _| {
+            requested_tx.send(tokio::time::Instant::now()).unwrap();
+            cancel.cancel();
+            Ok(valid_sealer().0.envelope)
+        });
+        let engine = Arc::new(engine);
+        actor.engine_client = Arc::clone(&engine);
+        actor.builder.engine_client = engine;
+        let task = tokio::spawn(actor.start(()));
+        let ready = built_rx.await.unwrap();
+        // Leave the millisecond boundary the paused clock starts on.
+        tokio::time::advance(Duration::from_micros(300)).await;
+        let hinted_at = tokio::time::Instant::now();
+
+        tx.send(ready).unwrap();
+
+        let requested_at = requested_rx.await.unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(requested_at.duration_since(hinted_at), Duration::ZERO);
     }
 
     /// Seals block 1, whose slot began when its parent's timestamp passed about five seconds
@@ -1368,7 +1448,7 @@ mod tests {
 
         let before = since_slot_start();
         if hinted {
-            actor.handle_payload_ready(ready, &mut pipeline, &mut ticker);
+            assert!(actor.handle_payload_ready(ready, &mut pipeline));
         }
         actor.handle_build_tick(&mut pipeline, &mut ticker, None).await.unwrap();
         let at_request = at_request_rx.try_recv().unwrap();
@@ -1531,8 +1611,8 @@ mod tests {
         let parent =
             *pipeline.next_payload_to_seal.as_ref().unwrap().attributes_with_parent.parent();
         let mut ticker = ScheduledTicker::new(Duration::from_secs(2));
-        actor.handle_payload_ready(ready, &mut pipeline, &mut ticker);
-        // A stop and restart rebuilds the same block before the woken ticker is serviced.
+        assert!(actor.handle_payload_ready(ready, &mut pipeline));
+        // A stop and restart rebuilds the same block before the hinted payload is sealed.
         pipeline.next_payload_to_seal = ready_build().1.next_payload_to_seal;
         let (sealer, _, _) = valid_sealer();
         let mut engine = MockSequencerEngineClient::new();
@@ -1589,16 +1669,12 @@ mod tests {
         actor.engine_client = Arc::new(engine);
         let mut ticker = ScheduledTicker::new(Duration::from_secs(2));
         ticker.reset_at(SystemTime::now() + Duration::from_secs(10));
-        assert!(ticker.tick().now_or_never().is_none());
-        actor.handle_payload_ready(ready, &mut pipeline, &mut ticker);
-        assert!(ticker.tick().now_or_never().is_some());
+        assert!(actor.handle_payload_ready(ready, &mut pipeline));
         actor.handle_build_tick(&mut pipeline, &mut ticker, None).await.unwrap();
         assert!(actor.sealer.is_some());
         assert!(pipeline.next_payload_to_seal.is_none());
-        // A duplicate cannot wake the ticker while the payload is already sealing.
-        ticker.reset_at(SystemTime::now() + Duration::from_secs(10));
-        actor.handle_payload_ready(ready, &mut pipeline, &mut ticker);
-        assert!(ticker.tick().now_or_never().is_none());
+        // A duplicate cannot seal again while the payload is already sealing.
+        assert!(!actor.handle_payload_ready(ready, &mut pipeline));
     }
 
     #[rstest]
@@ -1611,10 +1687,7 @@ mod tests {
     #[case("pre_denim", "pre_denim")]
     #[case("no_build", "no_build")]
     #[tokio::test(start_paused = true)]
-    async fn unrelated_ready_hints_preserve_seal_deadline(
-        #[case] scenario: &str,
-        #[case] reason: &str,
-    ) {
+    async fn unrelated_ready_hints_do_not_seal(#[case] scenario: &str, #[case] reason: &str) {
         #[cfg(feature = "metrics")]
         let recorder = DebuggingRecorder::new();
         #[cfg(feature = "metrics")]
@@ -1649,12 +1722,15 @@ mod tests {
             actor.ready_hint_drop_reason(ready, &pipeline).map(ReadyHintDropReason::as_str),
             Some(reason)
         );
-        let mut ticker = ScheduledTicker::new(Duration::from_secs(2));
-        ticker.reset_at(SystemTime::now() + Duration::from_secs(10));
-        actor.handle_payload_ready(ready, &mut pipeline, &mut ticker);
-        assert!(ticker.tick().now_or_never().is_none());
-        tokio::time::advance(Duration::from_secs(10)).await;
-        assert!(ticker.tick().now_or_never().is_some());
+        let frozen_before = pipeline.next_payload_to_seal.as_ref().map(|handle| handle.frozen);
+
+        assert!(!actor.handle_payload_ready(ready, &mut pipeline));
+
+        // A rejected hint leaves the waiting build, if any, marked for its deadline seal.
+        assert_eq!(
+            pipeline.next_payload_to_seal.as_ref().map(|handle| handle.frozen),
+            frozen_before
+        );
 
         #[cfg(feature = "metrics")]
         {
@@ -1681,12 +1757,8 @@ mod tests {
         Arc::make_mut(&mut actor.rollup_config).upgrades.base.denim = Some(0);
         let (ready, mut pipeline) = ready_build();
         pipeline.sealed_payload_id = Some(ready.payload_id);
-        let mut ticker = ScheduledTicker::new(Duration::from_secs(2));
-        ticker.reset_at(SystemTime::now() + Duration::from_secs(10));
 
-        actor.handle_payload_ready(ready, &mut pipeline, &mut ticker);
-
-        assert!(ticker.tick().now_or_never().is_some());
+        assert!(actor.handle_payload_ready(ready, &mut pipeline));
     }
 
     #[tokio::test(start_paused = true)]
