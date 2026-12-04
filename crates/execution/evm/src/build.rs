@@ -1,13 +1,13 @@
 use alloc::sync::Arc;
 
 use alloy_consensus::{
-    Block, BlockBody, EMPTY_OMMER_ROOT_HASH, Header, TxReceipt, constants::EMPTY_WITHDRAWALS,
-    proofs,
+    Block, BlockBody, BlockHeader, EMPTY_OMMER_ROOT_HASH, Header, TxReceipt,
+    constants::EMPTY_WITHDRAWALS, proofs,
 };
 use alloy_eips::{eip7685::EMPTY_REQUESTS_HASH, merge::BEACON_NONCE};
 use alloy_primitives::{B256, logs_bloom};
 use base_common_chains::{BaseFeature, Upgrades};
-use base_common_consensus::DepositReceiptExt;
+use base_common_consensus::{DepositReceiptExt, Predeploys};
 use base_common_evm2::BaseBlockExecutionCtx;
 use base_execution_consensus::{calculate_receipt_root_no_memo, isthmus};
 use reth_evm::{
@@ -37,7 +37,7 @@ impl<ChainSpec: Upgrades> BaseBlockAssembler<ChainSpec> {
                 Transaction: SignedTransaction,
                 Receipt: Receipt + DepositReceiptExt,
             > + 'static,
-        H,
+        H: BlockHeader,
     >(
         &self,
         input: BlockAssemblerInput<'_, '_, F, H>,
@@ -45,6 +45,7 @@ impl<ChainSpec: Upgrades> BaseBlockAssembler<ChainSpec> {
         let BlockAssemblerInput {
             evm_env,
             execution_ctx: ctx,
+            parent,
             transactions,
             output: BlockExecutionResult { receipts, gas_used, blob_gas_used, requests: _ },
             execution_state,
@@ -68,11 +69,26 @@ impl<ChainSpec: Upgrades> BaseBlockAssembler<ChainSpec> {
 
         let withdrawals_root = if message_root {
             // withdrawals root field in block header is used for storage root of L2 predeploy
-            // `l2tol1-message-passer`
-            Some(
-                isthmus::withdrawals_root(execution_state, state_provider)
-                    .map_err(BlockExecutionError::other)?,
-            )
+            // `l2tol1-message-passer`. Unchanged storage keeps the parent's root, so the common
+            // case skips the trie overlay, which waits for the parent's trie data.
+            let storage_unchanged = execution_state
+                .state()
+                .get(&Predeploys::L2_TO_L1_MESSAGE_PASSER)
+                .is_none_or(|account| account.storage.is_empty() && !account.was_destroyed());
+            let parent_root = parent.withdrawals_root().filter(|_| {
+                storage_unchanged
+                    && self.chain_spec.is_feature_active_at_timestamp(
+                        BaseFeature::L2ToL1MessageRoot,
+                        parent.timestamp(),
+                    )
+            });
+            match parent_root {
+                Some(root) => Some(root),
+                None => Some(
+                    isthmus::withdrawals_root(execution_state, state_provider)
+                        .map_err(BlockExecutionError::other)?,
+                ),
+            }
         } else if self
             .chain_spec
             .is_feature_active_at_timestamp(BaseFeature::Withdrawals, timestamp)

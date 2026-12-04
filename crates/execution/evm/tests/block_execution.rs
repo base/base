@@ -359,18 +359,30 @@ fn stale_nonce_is_an_invalid_transaction() {
     assert!(error.is_nonce_too_low());
 }
 
-#[test]
-fn built_jovian_block_records_the_da_footprint_and_isthmus_fields() {
+/// Builds a Jovian block over `parent_withdrawals_root` whose user transaction calls `to`. The
+/// `L2ToL1MessagePasser` predeploy runs `SSTORE(0, 1)`, and the noop provider's storage root is
+/// zero, so a recomputed withdrawals root reads as zero.
+fn build_jovian_block(
+    parent_withdrawals_root: Option<B256>,
+    to: Address,
+) -> reth_evm::execute::BlockBuilderOutcome<base_common_consensus::BasePrimitives> {
     let chain_spec = Arc::new(BaseChainSpecBuilder::base_mainnet().jovian_activated().build());
     let mut db = create_base_state_provider();
     // DA-footprint gas scalar 400, packed at byte offset 18 of the operator-fee slot.
     db.insert_account_storage(&Predeploys::L1_BLOCK_INFO, &U256::from(8), &(U256::from(400) << 96));
     insert_account(&mut db, USER, funded(), None);
+    insert_account(
+        &mut db,
+        Predeploys::L2_TO_L1_MESSAGE_PASSER,
+        AccountInfo::default(),
+        Some(bytes!("600160005500")),
+    );
     let parent = SealedHeader::seal_slow(Header {
         number: 1,
         timestamp: 1,
         gas_limit: 30_000_000,
         base_fee_per_gas: Some(1),
+        withdrawals_root: parent_withdrawals_root,
         ..Default::default()
     });
     let attributes = BaseNextBlockEnvAttributes {
@@ -392,7 +404,7 @@ fn built_jovian_block_records_the_da_footprint_and_isthmus_fields() {
         chain_id: chain_spec.chain.id(),
         gas_limit: 100_000,
         max_fee_per_gas: 1_000,
-        to: USER.into(),
+        to: to.into(),
         ..Default::default()
     }
     .into_signed(Signature::test_signature())
@@ -408,7 +420,12 @@ fn built_jovian_block_records_the_da_footprint_and_isthmus_fields() {
         ))
         .unwrap();
     builder.execute_transaction(Recovered::new_unchecked(user_tx, USER)).unwrap();
-    let outcome = builder.finish(NoopProvider::default(), None).unwrap();
+    builder.finish(NoopProvider::default(), None).unwrap()
+}
+
+#[test]
+fn built_jovian_block_records_the_da_footprint_and_isthmus_fields() {
+    let outcome = build_jovian_block(None, USER);
 
     let header = outcome.block.header();
     assert!(outcome.execution_result.blob_gas_used > 0, "the user transaction has a DA footprint");
@@ -419,4 +436,15 @@ fn built_jovian_block_records_the_da_footprint_and_isthmus_fields() {
     assert_eq!(header.mix_hash, B256::repeat_byte(0x77));
     assert_eq!(header.gas_used, outcome.execution_result.gas_used);
     assert_eq!(outcome.block.body().withdrawals.as_ref().map(|w| w.len()), Some(0));
+}
+
+#[test]
+fn withdrawals_root_reuses_the_parent_root_only_without_message_passer_writes() {
+    let parent_root = B256::repeat_byte(0x11);
+
+    let untouched = build_jovian_block(Some(parent_root), USER);
+    assert_eq!(untouched.block.header().withdrawals_root, Some(parent_root));
+
+    let written = build_jovian_block(Some(parent_root), Predeploys::L2_TO_L1_MESSAGE_PASSER);
+    assert_eq!(written.block.header().withdrawals_root, Some(B256::ZERO), "recomputed");
 }
