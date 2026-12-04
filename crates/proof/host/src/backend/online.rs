@@ -203,14 +203,22 @@ impl PreimageFetcher for OnlineHostBackend {
 
         let mut backoff = INITIAL_HINT_RETRY_BACKOFF;
         let mut last_error: Option<String> = None;
+        // Latest error from the pending proactive hint, if it never succeeded in this call.
+        let mut proactive_error: Option<String> = None;
         for attempt in 1..=MAX_HINT_ATTEMPTS {
             // The pending proactive hint goes first: it bulk-populates the KV and can supply keys
             // the fine-grained hint cannot, so its failure keeps the attempt failed.
             let proactive = self.retry_pending_proactive_hint().await;
-            if matches!(proactive, Ok(true))
-                && let Some(data) = self.kv.read().await.get(key.into())
-            {
-                return Ok(data);
+            match &proactive {
+                Ok(true) => {
+                    proactive_error = None;
+                    let preimage = self.kv.read().await.get(key.into());
+                    if let Some(data) = preimage {
+                        return Ok(data);
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => proactive_error = Some(e.to_string()),
             }
 
             let mut result = proactive.map(drop);
@@ -237,9 +245,9 @@ impl PreimageFetcher for OnlineHostBackend {
                 Ok(()) => {
                     // The pending proactive hint failed earlier attempts and then spent its
                     // budget; surface its error rather than a bare `KeyNotFound`.
-                    if let Some(last_error) = last_error {
+                    if let Some(proactive_error) = proactive_error {
                         return Err(PreimageOracleError::Other(format!(
-                            "hint attempts for preimage {key} failed: {last_error}",
+                            "pending proactive hint for preimage {key} failed: {proactive_error}",
                         )));
                     }
                     // The hints completed but did not populate the requested key. Retrying them
@@ -275,9 +283,11 @@ impl PreimageFetcher for OnlineHostBackend {
 mod tests {
     use std::sync::Arc;
 
+    use alloy_consensus::Header;
     use alloy_genesis::ChainConfig;
     use alloy_primitives::{B256, Bytes, keccak256};
     use alloy_provider::{RootProvider, builder as provider_builder, mock::Asserter};
+    use alloy_rlp::Encodable;
     use alloy_rpc_types::debug::ExecutionWitness;
     use base_common_genesis::RollupConfig;
     use base_common_network::Base;
@@ -417,6 +427,36 @@ mod tests {
                 .expect("get_preimage should terminate")
                 .expect("witness fetch should be retried");
         assert_eq!(preimage, node.to_vec());
+    }
+
+    /// With no pending proactive hint, a fine-grained hint that fails once and then succeeds
+    /// without populating the key reports `KeyNotFound`, not the stale transient error.
+    #[tokio::test]
+    async fn reports_key_not_found_after_transient_fine_grained_failure() {
+        let header = Header { number: 7, ..Default::default() };
+        let mut raw_header = Vec::new();
+        header.encode(&mut raw_header);
+        let asserter = Asserter::new();
+        asserter.push_failure_msg("l1 unavailable");
+        asserter.push_success(&Bytes::from(raw_header));
+
+        let mut providers = test_providers();
+        providers.l1 = provider_builder().connect_mocked_client(asserter);
+        let backend = OnlineHostBackend::new(test_cfg(), test_kv(), providers);
+
+        let hint = HintType::L1BlockHeader.with_data(&[header.hash_slow().as_slice()]);
+        backend.route_hint(hint.encode()).await.expect("route_hint should accept the hint");
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            backend.get_preimage(unknown_key()),
+        )
+        .await
+        .expect("get_preimage should terminate");
+        assert!(
+            matches!(result, Err(PreimageOracleError::KeyNotFound)),
+            "expected KeyNotFound, got {result:?}",
+        );
     }
 
     /// A persistently failing witness is retried at most `MAX_HINT_ATTEMPTS` times after the eager
