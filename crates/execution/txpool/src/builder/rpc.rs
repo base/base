@@ -5,7 +5,7 @@ use std::{
     time::Instant,
 };
 
-use alloy_primitives::{Signature, TxHash, keccak256};
+use alloy_primitives::{Address, Signature, TxHash, keccak256};
 use base_bundles::MeterBundleResponse;
 use base_mempool_actor::{Mempool, MempoolMode, Verdict};
 use base_observability_events::{
@@ -25,8 +25,9 @@ use tracing::debug;
 
 use super::metrics::Metrics as BuilderApiMetrics;
 use crate::{
-    BasePooledTransaction, NoExtensions, PoolRejectionLabel, ShadowBatch, ValidatedTransaction,
-    ValidatedTransactionExtensions, ValiditySignatureMetrics, ValiditySignatureMode,
+    BasePooledTransaction, MempoolSnapshot, NoExtensions, PoolRejectionLabel, ShadowBatch,
+    ValidatedTransaction, ValidatedTransactionExtensions, ValiditySignatureMetrics,
+    ValiditySignatureMode,
 };
 
 /// Host name of this builder, part of the validated-insert event ID.
@@ -43,6 +44,12 @@ static BUILDER_HOST: LazyLock<String> = LazyLock::new(|| {
 /// Equal to the forwarder's cap on an unlimited batch size; forwarders send larger batches as
 /// individual calls.
 pub const MAX_VALIDATED_INSERT_BATCH: usize = 1024;
+
+/// Most transactions a `base_mempoolSnapshot` page holds, but for one sender's beyond it.
+pub const MAX_SNAPSHOT_PAGE: usize = 1000;
+
+/// EIP-1474's "resource unavailable": what this node's mempool cannot serve in its state.
+const RESOURCE_UNAVAILABLE: i32 = -32002;
 
 /// Writes inbound `insertValidatedTransaction` metering into the builder cache.
 pub trait InsertMetering: core::fmt::Debug + Send + Sync + 'static {
@@ -76,6 +83,20 @@ pub trait BuilderApi<E> {
         &self,
         txs: Vec<ValidatedTransaction<E>>,
     ) -> RpcResult<Vec<Option<ErrorObjectOwned>>>;
+
+    /// A page of the mempool, for a starting copy that loads it: the transactions of the
+    /// senders above `after`, by sender, each sender's in admission order, whole senders until
+    /// the page holds at least `limit` transactions (at most [`MAX_SNAPSHOT_PAGE`]), and where
+    /// the next page starts. Refused while the mempool is off or not loaded yet.
+    ///
+    /// It hands out the whole pool, like the inserts it trusts: serve this API to the other
+    /// copies and their forwarders only, never to the public.
+    #[method(name = "mempoolSnapshot")]
+    async fn mempool_snapshot(
+        &self,
+        after: Option<Address>,
+        limit: usize,
+    ) -> RpcResult<MempoolSnapshot>;
 }
 
 /// Server implementation of [`BuilderApi`] backed by a transaction pool.
@@ -201,6 +222,28 @@ where
             shadow.compare(results.clone());
         }
         Ok(results)
+    }
+
+    async fn mempool_snapshot(
+        &self,
+        after: Option<Address>,
+        limit: usize,
+    ) -> RpcResult<MempoolSnapshot> {
+        let mempool = match &self.mempool {
+            MempoolMode::Shadow(mempool) | MempoolMode::On(mempool) if mempool.is_loaded() => {
+                mempool
+            }
+            _ => {
+                return Err(ErrorObjectOwned::owned(
+                    RESOURCE_UNAVAILABLE,
+                    "the mempool is off or not loaded yet",
+                    None::<()>,
+                ));
+            }
+        };
+        let (records, next) = mempool.page(after, limit.clamp(1, MAX_SNAPSHOT_PAGE));
+        let txs = records.iter().map(|record| ValidatedTransaction::from(&*record.tx)).collect();
+        Ok(MempoolSnapshot { txs, next })
     }
 }
 
@@ -600,6 +643,12 @@ mod tests {
         let results =
             handler.insert_validated_transactions(vec![tx; MAX_VALIDATED_INSERT_BATCH]).await;
         assert_eq!(results.unwrap().len(), MAX_VALIDATED_INSERT_BATCH);
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_is_refused_while_the_mempool_is_off() {
+        let error = handler().mempool_snapshot(None, 10).await.unwrap_err();
+        assert_eq!(error.code(), RESOURCE_UNAVAILABLE);
     }
 
     #[tokio::test]

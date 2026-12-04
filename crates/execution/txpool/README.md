@@ -59,6 +59,15 @@ for a transaction it holds, a duplicate included, otherwise an error with its re
 transaction events and metrics stay as they are. `ValidatedTransactionExtensions::mempool_validity`
 gives the mempool the predicates and signature a payload carries.
 
+`base_mempoolSnapshot(after, limit)` serves a page of the mempool, in `Shadow` and `On`, once
+it is loaded (`Mempool::is_loaded`), to a starting copy that loads it: the transactions of the
+senders above `after`, by sender, each sender's in admission order, as
+`ValidatedTransaction<TransactionValidity>` (`TransactionValidity::from(&Validity)` is the
+inverse of `mempool_validity`), whole senders until at least `limit` transactions (at most
+`MAX_SNAPSHOT_PAGE`), and `next`, where the next page starts. Off or not loaded yet, it answers
+`-32002`, so a starting copy never loads another starting one, itself included. It hands out
+the whole pool: this API must only be reachable by the other copies and their forwarders.
+
 In `On` this pool is closed: `BaseTransactionValidator::with_closed` refuses every transaction
 with `BaseTxPoolError::Closed`, "this node's transaction pool is closed; it builds from base-mempool", so a
 transaction sent straight to the node is never left in a pool that does not build.

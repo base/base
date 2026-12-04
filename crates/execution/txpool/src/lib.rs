@@ -98,13 +98,14 @@ pub use pool_error_label::PoolRejectionLabel;
 
 mod builder;
 pub use builder::{
-    BuilderApiImpl, BuilderApiMetrics, BuilderApiServer, InsertMetering,
+    BuilderApiImpl, BuilderApiMetrics, BuilderApiServer, InsertMetering, MAX_SNAPSHOT_PAGE,
     MAX_VALIDATED_INSERT_BATCH, ShadowBatch, ShadowMetrics, is_already_imported_rejection,
 };
 
 mod wire;
 pub use wire::{
-    ExtensionError, NoExtensions, ValidatedTransaction, ValidatedTransactionExtensions,
+    ExtensionError, MempoolSnapshot, NoExtensions, ValidatedTransaction,
+    ValidatedTransactionExtensions,
 };
 
 mod two_d_nonce_pool;
