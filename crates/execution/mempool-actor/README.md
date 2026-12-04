@@ -48,9 +48,12 @@ the change that replaced it.
   one of whose transactions is left out of a block cannot follow in that block. The block's
   environment is the builder's `BuildAttributes` (timestamp, per-transaction gas limit) over
   the parent's (number, base fee, rollup fee prices, rules). While the block executes, the
-  builder asks `Mempool::waiting_on(key, old, new)` for the Parked transactions whose condition
-  on `key` the write flips, at a cost that follows how many it returns; the actor keeps that
-  index in the read table, by threshold, from the pool's `Effects::wake`.
+  builder takes `Mempool::waiters(key)` on its first write to `key`: the Parked transactions
+  whose one unmet condition is on `key`, by threshold. `Waiters::wake(old, new)` removes and
+  returns those the write makes true, so a build wakes each at most once, and its waking work
+  is bounded by the number of wakeable transactions whatever its writes do. A transaction with
+  two unmet conditions waits for the next block. The actor keeps that index in the read table,
+  from the pool's `Effects::wake`.
   `Mempool::report` parks a transaction that failed in a build; the builder reports every
   failure, and the pool alerts if the next block does not explain it.
 - **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a

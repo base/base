@@ -12,8 +12,8 @@ blocks. Each returns exactly what it produced. None does I/O, reads a clock or t
 pool is a deterministic function of the inputs it applied. The actor that owns it, the check that
 builds `Checked` transactions, and the reth adapter live elsewhere. A build reads the Ready
 transactions best first with their standing (`Pool::ready`). Each lane's first Parked transaction,
-when only user conditions on state keys hold it, is `Wakeable`: a block's own writes can make it
-Ready. The pool derives that set when it settles a lane and reports every change to it in
+when one user condition on a state key is all that holds it, is `Wakeable`: a write of the block
+to that key can make it Ready. The pool derives that set when it settles a lane and reports every change to it in
 `Effects::wake`, which is the only source of the wake index the actor keeps. A Ready or
 `Wakeable` transaction carries its lane's key, so a builder that leaves one out can leave out
 the rest of its lane.

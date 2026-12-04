@@ -42,7 +42,7 @@ impl IndexRef for TxHash {
 }
 
 /// Conditions on one field of one value.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Group<C> {
     field: Field,
     ordered: BTreeSet<(U256, C)>,
@@ -85,7 +85,7 @@ impl<C: IndexRef> Group<C> {
 
 /// The conditions on one value, by field and by the threshold where their truth changes, so
 /// that a change of the value visits only the conditions it flips.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Thresholds<C> {
     groups: Vec<Group<C>>,
 }

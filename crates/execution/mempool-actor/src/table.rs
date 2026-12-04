@@ -16,15 +16,58 @@ pub struct TxRecord {
     pub status: Status,
 }
 
+/// The wakeable transactions waiting on one state key, by the threshold where the condition
+/// they wait on becomes true.
+///
+/// A build takes a copy of each key's waiters the first time it writes the key, and
+/// [`Self::wake`] removes what it returns, so a build wakes each transaction at most once
+/// however often its writes move the key.
+#[derive(Debug, Clone, Default)]
+pub struct Waiters {
+    conds: Thresholds<TxHash>,
+    records: HashMap<TxHash, Arc<Wakeable<PooledTx>>>,
+}
+
+impl Waiters {
+    fn insert(&mut self, record: &Arc<Wakeable<PooledTx>>) {
+        self.conds.insert(record.waits_on, record.hash);
+        self.records.insert(record.hash, Arc::clone(record));
+    }
+
+    fn remove(&mut self, hash: &TxHash) -> Option<Arc<Wakeable<PooledTx>>> {
+        let record = self.records.remove(hash)?;
+        self.conds.remove(record.waits_on, *hash);
+        Some(record)
+    }
+
+    /// Removes and returns the transactions whose condition a write from `old` to `new` makes
+    /// true. The cost follows how many it returns.
+    pub fn wake(&mut self, old: U256, new: U256) -> Vec<Arc<Wakeable<PooledTx>>> {
+        let mut flipped = Vec::new();
+        self.conds.flips(old, new, &mut flipped);
+        flipped.retain(|hash| self.records[hash].waits_on.holds(new));
+        flipped.iter().filter_map(|hash| self.remove(hash)).collect()
+    }
+
+    /// Number of waiting transactions.
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Whether no transaction waits.
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+}
+
 /// The records, by hash and by sender, and the wake index: the Parked transactions a block's
-/// own writes can make Ready, by the state keys they read and the thresholds where their
-/// conditions change.
+/// own writes can make Ready, each under the state key of the one condition it waits on.
 #[derive(Debug, Default)]
 pub struct Records {
     by_hash: HashMap<TxHash, TxRecord>,
     by_sender: HashMap<Address, Vec<TxHash>>,
-    wake: HashMap<TxHash, Arc<Wakeable<PooledTx>>>,
-    by_key: HashMap<Key, Thresholds<TxHash>>,
+    wake: HashMap<TxHash, Key>,
+    by_key: HashMap<Key, Waiters>,
 }
 
 impl Records {
@@ -38,23 +81,19 @@ impl Records {
         }
     }
 
-    /// Sets or drops a transaction's wake record, and its entries under the keys it reads.
+    /// Sets or drops a transaction's wake record, filed under the key it waits on.
     fn set_wake(&mut self, hash: TxHash, record: Option<&Arc<Wakeable<PooledTx>>>) {
-        if let Some(old) = self.wake.remove(&hash) {
-            for pred in &old.preds {
-                if let Some(conds) = self.by_key.get_mut(&pred.key) {
-                    conds.remove(*pred, hash);
-                    if conds.is_empty() {
-                        self.by_key.remove(&pred.key);
-                    }
-                }
+        if let Some(key) = self.wake.remove(&hash)
+            && let Some(waiters) = self.by_key.get_mut(&key)
+        {
+            waiters.remove(&hash);
+            if waiters.is_empty() {
+                self.by_key.remove(&key);
             }
         }
         if let Some(record) = record {
-            for pred in &record.preds {
-                self.by_key.entry(pred.key).or_default().insert(*pred, hash);
-            }
-            self.wake.insert(hash, Arc::clone(record));
+            self.by_key.entry(record.waits_on.key).or_default().insert(record);
+            self.wake.insert(hash, record.waits_on.key);
         }
     }
 
@@ -96,17 +135,9 @@ impl ReadTable {
             .collect()
     }
 
-    /// The Parked transactions with a condition on `key` whose truth changes when a write
-    /// moves it from `old` to `new`, each once; each still needs [`Wakeable::holds`] at the
-    /// block's values.
-    pub fn waiting_on(&self, key: Key, old: U256, new: U256) -> Vec<Arc<Wakeable<PooledTx>>> {
-        let records = self.records.read();
-        let Some(conds) = records.by_key.get(&key) else { return Vec::new() };
-        let mut hashes = Vec::new();
-        conds.flips(old, new, &mut hashes);
-        hashes.sort_unstable();
-        hashes.dedup();
-        hashes.iter().map(|hash| Arc::clone(&records.wake[hash])).collect()
+    /// A copy of the transactions waiting on `key`.
+    pub fn waiters(&self, key: Key) -> Waiters {
+        self.records.read().by_key.get(&key).cloned().unwrap_or_default()
     }
 
     /// Number of pooled transactions.
@@ -141,7 +172,7 @@ impl ReadTable {
     }
 
     /// Compares the table with the pool it records: the same transactions with the same
-    /// statuses, and the same wake index, each record filed under every condition it has and
+    /// statuses, and the same wake index, each record filed under the condition it waits on and
     /// nothing else.
     pub fn audit(&self, pool: &Pool<PooledTx>) -> Result<(), AuditError> {
         let records = self.records.read();
@@ -158,33 +189,44 @@ impl ReadTable {
         let mut wakeable = 0;
         for expected in pool.wakeable() {
             wakeable += 1;
-            let Some(record) = records.wake.get(&expected.hash) else {
+            let record = records
+                .wake
+                .get(&expected.hash)
+                .and_then(|key| records.by_key.get(key))
+                .and_then(|waiters| waiters.records.get(&expected.hash));
+            let Some(record) = record else {
                 return fail(format!("{}: no wake record", expected.hash));
             };
-            if (record.terms, record.nonce, record.lane, &record.preds)
-                != (expected.terms, expected.nonce, expected.lane, &expected.preds)
+            if (record.terms, record.nonce, record.lane, record.waits_on, &record.preds)
+                != (
+                    expected.terms,
+                    expected.nonce,
+                    expected.lane,
+                    expected.waits_on,
+                    &expected.preds,
+                )
             {
                 return fail(format!("{}: stale wake record", expected.hash));
+            }
+            if !records.by_key[&record.waits_on.key].conds.contains(record.waits_on, record.hash) {
+                return fail(format!("{}: its condition is not filed", expected.hash));
             }
         }
         if records.wake.len() != wakeable {
             return fail(format!("{} wake records, pool {wakeable}", records.wake.len()));
         }
-        let mut expected = HashMap::<Key, Thresholds<TxHash>>::default();
-        for (hash, record) in &records.wake {
-            for pred in &record.preds {
-                if !records.by_key.get(&pred.key).is_some_and(|conds| conds.contains(*pred, *hash))
-                {
-                    return fail(format!("{hash}: a condition is not filed"));
-                }
-                expected.entry(pred.key).or_default().insert(*pred, *hash);
+        for (key, waiters) in &records.by_key {
+            if waiters.is_empty() || waiters.conds.len() != waiters.len() {
+                return fail(format!(
+                    "{key:?}: {} filed, {} records",
+                    waiters.conds.len(),
+                    waiters.len()
+                ));
             }
         }
-        let filed = |index: &HashMap<Key, Thresholds<TxHash>>| {
-            index.values().map(Thresholds::len).sum::<usize>()
-        };
-        if records.by_key.len() != expected.len() || filed(&records.by_key) != filed(&expected) {
-            return fail("the wake index files a condition no record has".into());
+        let filed = records.by_key.values().map(Waiters::len).sum::<usize>();
+        if filed != wakeable {
+            return fail(format!("{filed} filed wake records, pool {wakeable}"));
         }
         Ok(())
     }

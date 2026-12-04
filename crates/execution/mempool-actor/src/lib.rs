@@ -10,7 +10,7 @@ mod view;
 pub use view::{BuildAttributes, BuildView, Candidate};
 
 mod table;
-pub use table::{ReadTable, Records, TxRecord};
+pub use table::{ReadTable, Records, TxRecord, Waiters};
 
 mod mailbox;
 pub use mailbox::{AdmitRequest, BuildRequest, Mailbox, Message, Queues, Rechecked, Report};
