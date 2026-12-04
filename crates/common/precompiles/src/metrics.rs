@@ -576,13 +576,6 @@ impl PrecompileCallTimer {
     }
 }
 
-/// Per-word calldata ingestion cost charged by native precompile dispatchers.
-///
-/// Emulates the cost a Solidity predeploy would incur reading its calldata:
-/// `G_copy` (3 gas/word) + `G_memory` (3 gas/word) = 6 gas/word.
-/// Part of the receipts/gas-used commitment: must be identical across all Base execution clients.
-pub const CALLDATA_WORD_GAS: u64 = 6;
-
 /// Per-call recorder for native precompile observations.
 #[derive(Debug)]
 pub struct PrecompileCallRecorder<O> {
@@ -611,16 +604,6 @@ where
     /// Returns the current call metadata.
     pub const fn call(&self) -> &PrecompileCallMetric {
         &self.call
-    }
-
-    /// Computes the calldata gas cost for the given calldata slice.
-    pub const fn calldata_gas_cost(calldata: &[u8]) -> u64 {
-        (calldata.len() as u64).div_ceil(32).saturating_mul(CALLDATA_WORD_GAS)
-    }
-
-    /// Deducts the common calldata gas charged by native precompile dispatch.
-    pub fn deduct_calldata_gas(&self, ctx: StorageCtx<'_>, calldata: &[u8]) -> Result<()> {
-        ctx.deduct_gas(Self::calldata_gas_cost(calldata))
     }
 
     /// Records a Base precompile error before it is converted to a [`PrecompileResult`].
@@ -688,8 +671,7 @@ mod tests {
     #[cfg(not(feature = "metrics"))]
     use crate::PrecompileCallTimer;
     use crate::{
-        CALLDATA_WORD_GAS, IActivationRegistry, IB20, IB20Asset, IB20Factory, IPolicyRegistry,
-        NoopPrecompileCallObserver, PrecompileCallRecorder, PrecompileCallStatus,
+        IActivationRegistry, IB20, IB20Asset, IB20Factory, IPolicyRegistry, PrecompileCallStatus,
         PrecompileErrorKind, PrecompileMetricLabels, PrecompileSelector,
     };
 
@@ -782,17 +764,6 @@ mod tests {
         assert_eq!(PrecompileCallStatus::from_result(&success), PrecompileCallStatus::Success);
         assert_eq!(PrecompileCallStatus::from_result(&revert), PrecompileCallStatus::Revert);
         assert_eq!(PrecompileCallStatus::from_result(&fatal), PrecompileCallStatus::Fatal);
-    }
-
-    #[test]
-    fn deduct_calldata_cost_gas_formula() {
-        type Recorder = PrecompileCallRecorder<NoopPrecompileCallObserver>;
-
-        // 32 bytes = 1 word => CALLDATA_WORD_GAS
-        assert_eq!(Recorder::calldata_gas_cost(&[0u8; 32]), CALLDATA_WORD_GAS);
-
-        // 36 bytes (4-byte selector + 32-byte arg) = ceil(36/32) = 2 words => 2 * CALLDATA_WORD_GAS
-        assert_eq!(Recorder::calldata_gas_cost(&[0u8; 36]), 2 * CALLDATA_WORD_GAS);
     }
 
     #[test]

@@ -9,6 +9,14 @@ const _: () = assert!(
     "separate storage feature activations require separate storage profiles",
 );
 
+// The Everest storage profile likewise carries both read admission and internal-call calldata
+// gas, so the two behaviors must activate together.
+const _: () = assert!(
+    BaseFeature::CheckGasBeforePrecompileRead.activation_upgrade() as u8
+        == BaseFeature::ChargeB20InternalCallCalldata.activation_upgrade() as u8,
+    "separate storage feature activations require separate storage profiles",
+);
+
 /// Resolves Base upgrades into fork-dependent persistent-storage features.
 #[derive(Debug, Clone, Copy)]
 pub struct UpgradeGatedStorageFeatures;
@@ -51,6 +59,11 @@ mod tests {
             let features = UpgradeGatedStorageFeatures::from_upgrade(upgrade);
             assert_eq!(
                 features.read_admission_enabled(),
+                upgrade >= BaseUpgrade::Everest,
+                "{upgrade:?}"
+            );
+            assert_eq!(
+                features.internal_call_calldata_gas_enabled(),
                 upgrade >= BaseUpgrade::Everest,
                 "{upgrade:?}"
             );

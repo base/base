@@ -175,13 +175,19 @@ pub enum StorageFeatures {
     Legacy,
     /// Apply Cobalt behavior, including dynamic tail cleanup and compact ABI decode errors.
     Cobalt,
-    /// Preserve Cobalt behavior and require gas admission for journal reads.
+    /// Preserve Cobalt behavior, require gas admission for journal reads, and charge calldata gas
+    /// for internal calls routed by batch entry points.
     Everest,
 }
 
 impl StorageFeatures {
     /// Returns whether EVM reads must check affordability before loading cold data.
     pub const fn read_admission_enabled(self) -> bool {
+        matches!(self, Self::Everest)
+    }
+
+    /// Returns whether batch entry points charge calldata gas for each internal call they route.
+    pub const fn internal_call_calldata_gas_enabled(self) -> bool {
         matches!(self, Self::Everest)
     }
 
