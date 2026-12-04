@@ -759,6 +759,101 @@ mod tests {
         }
     }
 
+    /// A reverting first init call must not run before the full batch is charged.
+    #[test]
+    fn create_b20_charges_full_batch_before_reverting_init_call() {
+        let admin = Address::repeat_byte(0x11);
+        let references = 256;
+        let init_call = vec![0xff; 32 * 1024];
+        let gas_limit = 1_000_000;
+        assert!(init_call.len() as u64 / 32 * CALLDATA_WORD_GAS < gas_limit);
+        assert!(references as u64 * (init_call.len() as u64 / 32) * CALLDATA_WORD_GAS > gas_limit);
+        let create = aliased_create_b20_calldata(B256::repeat_byte(0x33), references, &init_call);
+        let activate: Bytes =
+            IActivationRegistry::activateCall { feature: ActivationFeature::B20Asset.id() }
+                .abi_encode()
+                .into();
+
+        for (upgrade, expected) in [
+            (BaseUpgrade::Denim, InstructionResult::Revert),
+            (BaseUpgrade::Everest, InstructionResult::PrecompileOOG),
+        ] {
+            assert_calls_on_both_factories(
+                upgrade,
+                admin,
+                gas_limit,
+                &[
+                    (
+                        ActivationRegistryStorage::ADDRESS,
+                        activate.clone(),
+                        InstructionResult::Return,
+                    ),
+                    (B20FactoryStorage::ADDRESS, create.clone(), expected),
+                ],
+            );
+        }
+    }
+
+    /// A reverting first internal call must not run before the full batch is charged.
+    #[test]
+    fn announce_charges_full_batch_before_reverting_internal_call() {
+        let admin = Address::repeat_byte(0x11);
+        let salt = B256::repeat_byte(0x44);
+        let (token, _) = B20Variant::Asset.compute_address(admin, salt);
+        let references = 256;
+        let internal_call = vec![0xff; 32 * 1024];
+        let gas_limit = 1_000_000;
+        assert!(internal_call.len() as u64 / 32 * CALLDATA_WORD_GAS < gas_limit);
+        assert!(
+            references as u64 * (internal_call.len() as u64 / 32) * CALLDATA_WORD_GAS > gas_limit
+        );
+        let activate: Bytes =
+            IActivationRegistry::activateCall { feature: ActivationFeature::B20Asset.id() }
+                .abi_encode()
+                .into();
+        let grant_operator: Bytes =
+            IB20::grantRoleCall { role: keccak256("OPERATOR_ROLE"), account: admin }
+                .abi_encode()
+                .into();
+        let create: Bytes = IB20Factory::createB20Call {
+            variant: IB20Factory::B20Variant::ASSET,
+            salt,
+            params: IB20Factory::B20AssetCreateParams {
+                version: B20Variant::Asset.supported_version(),
+                name: "Announced Token".into(),
+                symbol: "ANN".into(),
+                initialAdmin: admin,
+                decimals: B20AssetStorage::MIN_DECIMALS,
+            }
+            .abi_encode()
+            .into(),
+            initCalls: Vec::from([grant_operator]),
+        }
+        .abi_encode()
+        .into();
+        let announce = aliased_announce_calldata(references, &internal_call);
+
+        for (upgrade, expected) in [
+            (BaseUpgrade::Denim, InstructionResult::Revert),
+            (BaseUpgrade::Everest, InstructionResult::PrecompileOOG),
+        ] {
+            assert_calls_on_both_factories(
+                upgrade,
+                admin,
+                gas_limit,
+                &[
+                    (
+                        ActivationRegistryStorage::ADDRESS,
+                        activate.clone(),
+                        InstructionResult::Return,
+                    ),
+                    (B20FactoryStorage::ADDRESS, create.clone(), InstructionResult::Return),
+                    (token, announce.clone(), expected),
+                ],
+            );
+        }
+    }
+
     #[test]
     fn test_azul_uses_osaka_p256verify() {
         let p256_addr = *secp256r1::P256VERIFY.address();

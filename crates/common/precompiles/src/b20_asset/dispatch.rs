@@ -547,9 +547,9 @@ impl<'a> DecodedAnnounce<'a> {
     ///   then get discarded.
     /// - `Some(Err(_))`: `valid_token` rejects the payload. V1 (Beryl) returns `None` here
     ///   instead: a cheap rejection would change consensus-frozen revert bytes, so it falls
-    ///   through to the same expensive owned diagnostic it always has. V2 (Cobalt, not live on
-    ///   any network) returns the bounded rejection directly, skipping that diagnostic's
-    ///   O(aliases · `tail_bytes`) cost (Cantina #16 follow-up).
+    ///   through to the same expensive owned diagnostic it always has. V2 and V3 return the
+    ///   bounded rejection directly, skipping that diagnostic's O(aliases · `tail_bytes`) cost
+    ///   (Cantina #16 follow-up).
     ///
     /// `valid_selector` future-proofs a fork that drops `announce`.
     fn decode_if_announce(
@@ -571,8 +571,7 @@ impl<'a> DecodedAnnounce<'a> {
                 // V1/Beryl: revert bytes are already consensus-frozen — keep falling through to
                 // the owned decoder's diagnostic, however expensive, unchanged.
                 AssetVersion::V1 => None,
-                // V2/Cobalt and V3/Denim: not scheduled on any network yet, so this can
-                // short-circuit cheaply without touching any live consensus bytes.
+                // V2 and V3 use the bounded diagnostic established for those versions.
                 AssetVersion::V2 | AssetVersion::V3 => {
                     Some(Err(BasePrecompileError::AbiDecodeFailed {
                         selector,
