@@ -109,21 +109,20 @@ impl Actor {
         };
         let fx = self.pool.set_env(env);
         self.absorb(fx);
-        let view = BuildView {
-            parent: self.pool.head(),
-            env: *self.pool.env(),
-            txs: self
-                .pool
-                .ready()
-                .take(self.max_build_txs)
-                .map(|ranked| Candidate {
-                    tx: Arc::clone(ranked.tx),
-                    standing: ranked.standing,
-                    lane: ranked.lane,
-                    preds: ranked.preds,
-                })
-                .collect(),
-        };
+        let txs: Vec<Candidate> = self
+            .pool
+            .ready()
+            .take(self.max_build_txs)
+            .map(|ranked| Candidate {
+                tx: Arc::clone(ranked.tx),
+                standing: ranked.standing,
+                lane: ranked.lane,
+                preds: ranked.preds,
+            })
+            .collect();
+        let cut = txs.len() < self.pool.ready_len();
+        let floor = txs.last().filter(|_| cut).map(|last| last.standing);
+        let view = BuildView { parent: self.pool.head(), env: *self.pool.env(), txs, floor };
         let _ = request.reply.send(view);
     }
 

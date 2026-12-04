@@ -39,11 +39,12 @@ rules read nothing else.
   a transaction puts on one field merge into one interval (the highest lower bound, the lowest
   upper bound), and an empty interval is refused, so a value change visits at most two ordered
   conditions per field. Each key change that flips a user condition counts once toward the
-  flip cap. A transaction the builder reported waits, Unexplained, until its lane's next nonce,
-  the state of an account it charges, or a key one of its conditions reads changes; the base
-  fee, the gas limit, its window and the prices have their own waits and do not release it.
-  The builder reports every failure, and the next block decides: if it leaves the transaction
-  Unexplained, the pool raises `Alert::Unexplained`.
+  flip cap. A transaction the builder reported, Ready or woken by the block's writes, waits,
+  Unexplained, until its lane's next nonce, the state of an account it charges, or a key one
+  of its conditions reads changes; the base fee, the gas limit, its window and the prices have
+  their own waits and do not release it. The builder reports every failure, and the next block
+  decides: if it leaves the transaction Unexplained, the pool raises `Alert::Unexplained`. A
+  rewind of the block the failure was reported on raises nothing.
 - **Checks again.** When a block changes the code of an account a transaction names, or the
   rules (`Env::rules`) change, the transaction's check may answer differently. The pool marks
   it (`Wait::Recheck`: Parked, in its place) and lists it in `Effects::rechecks`; the caller

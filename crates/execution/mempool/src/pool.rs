@@ -1145,12 +1145,34 @@ mod tests {
     }
 
     #[test]
-    fn report_ignores_a_transaction_that_is_not_ready() {
+    fn report_ignores_a_transaction_that_is_neither_ready_nor_wakeable() {
         let (world, mut pool) = setup(Config::default(), &[ALICE]);
         admit(&world, &mut pool, &TestTx::new(1, ALICE, 1));
         let fx = pool.report(world.head.hash, tx_hash(1));
         assert!(fx.alerts.is_empty());
         assert_eq!(status(&pool, 1), Some((Status::Parked, Waits::NONE)));
+    }
+
+    /// A wakeable transaction that failed after a write woke it is parked like a Ready one:
+    /// it leaves the wake index, and a next block that leaves its key as it was alerts.
+    #[test]
+    fn report_parks_a_woken_transaction() {
+        let (mut world, mut pool) = setup(Config::default(), &[ALICE]);
+        let slot = StorageSlot { address: BOB, slot: U256::ZERO };
+        let mut tx = TestTx::new(0, ALICE, 0);
+        tx.conds = vec![Cond {
+            subject: Subject::Storage(slot, Field::FULL),
+            op: Op::Eq,
+            value: U256::from(1),
+        }];
+        admit(&world, &mut pool, &tx);
+        assert_eq!(pool.wakeable().count(), 1);
+        let fx = pool.report(world.head.hash, tx_hash(0));
+        assert_eq!(fx.wake.len(), 1);
+        assert!(fx.wake[0].1.is_none(), "it leaves the wake index");
+        assert_eq!(pool.wakeable().count(), 0);
+        let fx = extend(&mut world, &mut pool, Edits::default());
+        assert_eq!(fx.alerts, vec![Alert::Unexplained(tx_hash(0))]);
     }
 
     #[test]
