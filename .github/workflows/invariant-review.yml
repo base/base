@@ -174,7 +174,7 @@ jobs:
 
           # Capture pre-existing bot comments before posting so we never delete a newer run.
           stale_ids=$(gh api --paginate --slurp "repos/$REPO/issues/$PR_NUMBER/comments" \
-            | jq -r --arg m "$marker" '[.[][] | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and ((.body // "") | contains($m)))] | .[].id')
+            | jq -r --arg m "$marker" '[.[][] | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and ((.body // "") | startswith($m)))] | .[].id')
 
           if [ "$status" = "findings" ] && [ "$count" -gt 0 ]; then
             gh pr comment "$PR_NUMBER" --body-file "$OUT_DIR/comment.md"

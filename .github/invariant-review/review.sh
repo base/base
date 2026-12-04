@@ -63,7 +63,6 @@ run_agent() {
 # 1. Materialize diff and base-branch invariant docs.
 git diff --no-renames "$base" "$head" > "$out/pr.diff"
 git diff --no-renames --name-only "$base" "$head" > "$out/files.txt"
-git diff --no-renames --numstat "$base" "$head" > "$out/numstat.txt"
 
 rm -f "$out/invariants/"*.md
 if git rev-parse -q --verify "$inv_rev:docs/invariants" > /dev/null 2>&1; then
