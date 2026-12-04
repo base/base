@@ -235,6 +235,13 @@ impl PreimageFetcher for OnlineHostBackend {
 
             match result {
                 Ok(()) => {
+                    // The pending proactive hint failed earlier attempts and then spent its
+                    // budget; surface its error rather than a bare `KeyNotFound`.
+                    if let Some(last_error) = last_error {
+                        return Err(PreimageOracleError::Other(format!(
+                            "hint attempts for preimage {key} failed: {last_error}",
+                        )));
+                    }
                     // The hints completed but did not populate the requested key. Retrying them
                     // will not produce a different result, so fail fast.
                     warn!(
