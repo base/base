@@ -17,6 +17,8 @@ base_metrics::define_metrics! {
     txs: gauge,
     #[describe("Submitted transactions answered busy because the check queue was full")]
     busy: counter,
+    #[describe("1 once the pool loaded a peer's pool at start, or found none to load from; 0 before")]
+    loaded: gauge,
     #[describe("Seconds the pool takes to offer a transaction to builds: from its submission to its admission as Ready. Parked transactions are left out: they wait on the chain")]
     ready_latency: histogram,
     #[describe("Seconds a build waits for the mempool's transactions: the full round trip of a build request")]

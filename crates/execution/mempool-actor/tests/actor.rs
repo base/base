@@ -141,6 +141,68 @@ async fn batches_beyond_one_admission_are_split_and_answered_in_order() {
     stop(mempool, threads);
 }
 
+/// With room for one job in the check queue, a batch of several jobs gets busy answers, and a
+/// waiting one waits for room instead.
+#[tokio::test]
+async fn a_waiting_submission_waits_for_room_instead_of_busy() {
+    let chain = Arc::new(MemoryChain::new(funded(1000), BaseUpgrade::Jovian, &[]));
+    let config = MempoolConfig {
+        workers: NonZeroUsize::MIN,
+        max_queued_checks: NonZeroUsize::MIN,
+        ..MempoolConfig::new(CHAIN_ID)
+    };
+    let (mempool, threads) = start_on(Arc::clone(&chain) as Arc<dyn ChainSource>, config);
+    let batch = |signers: core::ops::Range<u64>| -> Vec<Submission> {
+        signers.map(|n| transfer(&signer(n), 0, 2 * GWEI, GWEI)).collect()
+    };
+
+    let verdicts = mempool.submit(batch(0..500)).await;
+    assert!(verdicts.contains(&Verdict::NotNow(Later::Busy)), "a full queue answers busy");
+    let verdicts = mempool.submit_waiting(batch(500..1000)).await;
+    assert!(verdicts.iter().all(|verdict| *verdict == Verdict::Held), "{verdicts:?}");
+    stop(mempool, threads);
+}
+
+/// Pages cover the pool by sender, senders in order and each one's transactions in admission
+/// order, whole senders until the limit. A transaction held from the first page to the last is
+/// in exactly one, whatever is admitted between pages.
+#[tokio::test]
+async fn pages_cover_the_pool_by_sender_in_admission_order() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let mut txs: Vec<Submission> =
+        [2, 0, 1].into_iter().map(|nonce| transfer(&signer(0), nonce, 2 * GWEI, GWEI)).collect();
+    txs.extend((1..6).map(|n| transfer(&signer(n), 0, 2 * GWEI, GWEI)));
+    assert!(mempool.submit(txs.clone()).await.iter().all(|verdict| *verdict == Verdict::Held));
+
+    let (mut seen, mut after, mut late) = (Vec::new(), None, 6..8);
+    loop {
+        let (page, next) = mempool.page(after, 2);
+        assert!(next.is_none() || page.len() >= 2, "a page fills up to its limit");
+        seen.extend(page);
+        if let Some(n) = late.next() {
+            mempool.submit(vec![transfer(&signer(n), 0, 2 * GWEI, GWEI)]).await;
+        }
+        let Some(next) = next else { break };
+        after = Some(next);
+    }
+
+    let mut runs: Vec<Address> = seen.iter().map(|record| record.tx.sender()).collect();
+    runs.dedup();
+    assert!(runs.windows(2).all(|pair| pair[0] < pair[1]), "by sender, each sender once");
+    for tx in &txs {
+        let copies = seen.iter().filter(|record| record.tx.hash() == hash_of(tx)).count();
+        assert_eq!(copies, 1, "held throughout, so in exactly one page");
+    }
+    let first: Vec<_> = seen
+        .iter()
+        .filter(|record| record.tx.sender() == signer(0).address())
+        .map(|record| record.tx.hash())
+        .collect();
+    assert_eq!(first, txs[..3].iter().map(hash_of).collect::<Vec<_>>(), "admission order");
+    stop(mempool, threads);
+}
+
 #[tokio::test]
 async fn a_new_block_removes_what_it_included() {
     let chain = chain(BaseUpgrade::Jovian);
