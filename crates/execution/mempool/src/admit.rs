@@ -179,16 +179,12 @@ impl<T> Pool<T> {
         }
         let (tx, facts, reads) = checked.into_parts();
         let lane = self.lane_ids.get(&facts.lane_key()).copied();
-        let (nonce, next) = match facts.slot() {
-            Slot::Nonce(nonce) => {
-                let next = self.value(Key::Nonce(facts.sender()), &reads, fx).to::<u64>();
-                if nonce < next {
-                    return Admission::Final(Final::SlotConsumed);
-                }
-                (nonce, Some(next))
-            }
-            Slot::Once(_) => (0, None),
-        };
+        let nonce = facts.slot().nonce();
+        let next = matches!(facts.slot(), Slot::Nonce(_))
+            .then(|| self.value(Key::Nonce(facts.sender()), &reads, fx).to::<u64>());
+        if next.is_some_and(|next| nonce < next) {
+            return Admission::Final(Final::SlotConsumed);
+        }
 
         let mut room = Room::new(lane.and_then(|lane| {
             self.lanes[lane].txs.iter().copied().find(|id| self.entries[*id].nonce == nonce)
