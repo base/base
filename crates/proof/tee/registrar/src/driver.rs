@@ -407,6 +407,7 @@ mod tests {
     };
 
     use alloy_primitives::B256;
+    use alloy_provider::RootProvider;
     use async_trait::async_trait;
     use base_proof_contracts::{CertManagerContractClient, ContractError};
     use tokio::sync::Notify;
@@ -419,8 +420,8 @@ mod tests {
         InstanceHealthStatus, RegistrarError, Result, SignerManagerConfig,
         test_utils::{
             EP1, EP2, EP3, HARDHAT_KEY_0, HARDHAT_KEY_1, HARDHAT_KEY_2, NoopTxManager,
-            TEST_REGISTRY_ADDRESS, healthy_prover_instance, prover_instance,
-            public_key_from_private, signer_from_private_key,
+            StaticCertManagerResolver, TEST_REGISTRY_ADDRESS, healthy_prover_instance,
+            prover_instance, public_key_from_private, signer_from_private_key,
         },
     };
 
@@ -602,7 +603,7 @@ mod tests {
         let signer_manager = Arc::new(
             SignerManager::new(
                 (),
-                (),
+                StaticCertManagerResolver(()),
                 NoopTxManager,
                 SignerManagerConfig {
                     registry_address: TEST_REGISTRY_ADDRESS,
@@ -651,7 +652,10 @@ mod tests {
             let failed = Arc::new(Notify::new());
             let manager = SignerManager::new(
                 CountingRegistry { reads: Arc::clone(&reads), cancel: cancel.clone() },
-                CertManagerContractClient::new(Address::ZERO, endpoint_url(EP1)),
+                StaticCertManagerResolver(CertManagerContractClient::new(
+                    Address::ZERO,
+                    RootProvider::new_http(endpoint_url(EP1)),
+                )),
                 NoopTxManager,
                 SignerManagerConfig {
                     registry_address: TEST_REGISTRY_ADDRESS,
@@ -799,7 +803,10 @@ mod tests {
         let fixture = cycle_driver(vec![], MockEnclaveEndpointClient::default(), cancel.clone());
         let manager = SignerManager::new(
             CountingRegistry { reads: Arc::new(AtomicUsize::new(0)), cancel },
-            CertManagerContractClient::new(Address::ZERO, cert_manager_url),
+            StaticCertManagerResolver(CertManagerContractClient::new(
+                Address::ZERO,
+                RootProvider::new_http(cert_manager_url),
+            )),
             NoopTxManager,
             SignerManagerConfig {
                 registry_address: TEST_REGISTRY_ADDRESS,
@@ -1179,7 +1186,10 @@ mod tests {
         let cancel = CancellationToken::new();
         let manager = SignerManager::new(
             CountingRegistry { reads: Arc::new(AtomicUsize::new(0)), cancel: cancel.clone() },
-            CertManagerContractClient::new(Address::ZERO, endpoint_url(EP1)),
+            StaticCertManagerResolver(CertManagerContractClient::new(
+                Address::ZERO,
+                RootProvider::new_http(endpoint_url(EP1)),
+            )),
             NoopTxManager,
             SignerManagerConfig {
                 registry_address: TEST_REGISTRY_ADDRESS,

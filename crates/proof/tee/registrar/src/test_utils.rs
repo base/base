@@ -3,11 +3,13 @@
 use alloy_consensus::{Eip658Value, Receipt, ReceiptEnvelope};
 use alloy_primitives::{Address, B256};
 use alloy_rpc_types_eth::TransactionReceipt;
+use async_trait::async_trait;
+use base_proof_contracts::TEEProverRegistryClient;
 use base_tx_manager::{SendHandle, TxCandidate, TxManager};
 use hex_literal::hex;
 use k256::ecdsa::SigningKey;
 
-use crate::{InstanceHealthStatus, ProverClient, ProverInstance};
+use crate::{CertManagerResolver, InstanceHealthStatus, ProverClient, ProverInstance, Result};
 
 mod crl_server;
 pub use crl_server::CrlTestServer;
@@ -51,6 +53,21 @@ impl TxManager for NoopTxManager {
 
     fn sender_address(&self) -> Address {
         Address::ZERO
+    }
+}
+
+/// Certificate-manager resolver that returns the same binding for every attempt, for tests that do
+/// not model a registry upgrade.
+#[derive(Debug, Clone)]
+pub struct StaticCertManagerResolver<C>(pub C);
+
+#[async_trait]
+impl<C> CertManagerResolver<C> for StaticCertManagerResolver<C>
+where
+    C: Clone + Send + Sync + std::fmt::Debug,
+{
+    async fn resolve(&self, _registry: &dyn TEEProverRegistryClient) -> Result<C> {
+        Ok(self.0.clone())
     }
 }
 
