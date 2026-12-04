@@ -70,6 +70,7 @@ impl Actor {
 
     /// Handles messages until told to stop.
     pub fn run(mut self) {
+        let (ready_txs, parked_txs) = (MempoolMetrics::txs("ready"), MempoolMetrics::txs("parked"));
         loop {
             match self.shared.mailbox.next() {
                 Message::Build(request) => self.build(request),
@@ -84,8 +85,8 @@ impl Actor {
             }
             self.flush_rechecks();
             let ready = self.pool.ready_len();
-            MempoolMetrics::txs("ready").set(ready as f64);
-            MempoolMetrics::txs("parked").set((self.pool.len() - ready) as f64);
+            ready_txs.set(ready as f64);
+            parked_txs.set((self.pool.len() - ready) as f64);
         }
     }
 
@@ -149,18 +150,20 @@ impl Actor {
     fn admit(&mut self, request: AdmitRequest) {
         let mut admissions = Vec::with_capacity(request.txs.len());
         let mut fxs = Vec::with_capacity(request.txs.len());
-        let mut hashes = Vec::with_capacity(request.txs.len());
         for checked in request.txs {
-            hashes.push(checked.tx().hash());
             let (admission, fx) = self.pool.admit(checked);
             admissions.push(admission);
             fxs.push(fx);
         }
         self.shared.table.apply(&fxs);
-        let latency = request.received.elapsed().as_secs_f64();
-        for hash in hashes {
-            if self.pool.get(&hash).is_some_and(|info| info.status == Status::Ready) {
-                MempoolMetrics::ready_latency().record(latency);
+        // Only the transactions this batch added: a duplicate was offered when it first came.
+        let (ready_latency, latency) =
+            (MempoolMetrics::ready_latency(), request.received.elapsed().as_secs_f64());
+        for fx in &fxs {
+            if let Some(tx) = &fx.added
+                && fx.moved.contains(&(tx.hash(), Status::Ready))
+            {
+                ready_latency.record(latency);
             }
         }
         let _ = request.reply.send(admissions);

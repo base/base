@@ -26,11 +26,14 @@ leaves the mempool instead of staying Ready. The old
 loop builds the block in every other mode.
 
 In shadow mode the old loop builds the block, and `ShadowBuilds` compares it with the
-mempool's, on a thread of its own: it asks the mempool for the same build, times the round
-trip, then counts the block's pool transactions by whether the mempool offered them as Ready,
-and logs one it did not offer at most once a second. The live build hands it the request and,
-once the block is sealed, its pool transactions, and never waits on it: a request that finds
-the thread busy is dropped and counted.
+mempool's, on a thread of its own: it asks the mempool for the same build, then counts the
+block's pool transactions in `ShadowMetrics::shadow_included` (`mempool_shadow_included`) by
+`status`: `offered` by that build, or else their status in the mempool when compared, `ready`
+(offered too late), `parked` (such as one the block's own writes woke) or `absent` (such as
+one that reached the node's pool first), and logs one it did not offer at most once a second.
+The live build hands it the request and, once the block is sealed, its pool transactions, and
+never waits on it: a request that finds the thread busy is dropped and counted in
+`shadow_dropped`.
 
 ## Benchmarks
 

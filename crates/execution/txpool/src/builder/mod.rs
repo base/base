@@ -7,7 +7,7 @@ pub use rpc::{
 };
 
 mod shadow;
-pub use shadow::ShadowBatch;
+pub use shadow::{ShadowBatch, ShadowMetrics};
 
 mod metrics;
 pub use metrics::Metrics as BuilderApiMetrics;

@@ -18,7 +18,7 @@ pub use config::{BuilderStateProvider, ResourceMeteringConfig};
 mod mempool;
 pub use mempool::{MempoolSelection, Rejection};
 mod shadow;
-pub use shadow::{ShadowBuild, ShadowBuilds};
+pub use shadow::{ShadowBuild, ShadowBuilds, ShadowMetrics};
 mod rejection_cache;
 pub use rejection_cache::{REJECTION_CACHE_MAX_CAPACITY, REJECTION_CACHE_TTL, RejectionCache};
 pub mod error;

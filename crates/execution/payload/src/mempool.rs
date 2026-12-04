@@ -5,7 +5,6 @@ use std::{
     collections::{BinaryHeap, HashSet},
     iter::Peekable,
     sync::Arc,
-    time::Instant,
     vec,
 };
 
@@ -20,7 +19,7 @@ use base_common_consensus::{BasePooledTransaction, CoinbaseTip, DepositReceiptEx
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
 use base_execution_base_tx::IntrinsicGas;
 use base_mempool::{Key, LaneKey, Predicate, Standing, StorageSlot, Wakeable};
-use base_mempool_actor::{BuildAttributes, BuildView, Candidate, Mempool, MempoolMetrics, Waiters};
+use base_mempool_actor::{BuildAttributes, BuildView, Candidate, Mempool, Waiters};
 use base_mempool_check::PooledTx;
 use reth_evm::{
     ConfigureEvm, Database,
@@ -271,10 +270,7 @@ where
         let block_timestamp = self.attributes().timestamp();
 
         let parent = self.parent().hash();
-        let start = Instant::now();
-        let view = mempool.build(parent, self.mempool_attributes(info, builder));
-        MempoolMetrics::build_seconds().record(start.elapsed().as_secs_f64());
-        let Some(view) = view else {
+        let Some(view) = mempool.build(parent, self.mempool_attributes(info, builder)) else {
             return Ok(None);
         };
         let mut selection = MempoolSelection::new(mempool, view, base_fee);

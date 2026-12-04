@@ -69,15 +69,18 @@ async fn in_shadow_the_block_includes_only_what_the_mempool_offered() -> eyre::R
     let block = driver.build_new_block().await?;
     assert!(hashes.iter().all(|hash| block.transactions.hashes().any(|tx| tx == *hash)));
 
-    let ready = r#"reth_mempool_shadow_included{ready="true"}"#;
+    let offered = r#"reth_mempool_shadow_included{status="offered"}"#;
     for _ in 0..500 {
-        if metric(ready) >= hashes.len() as f64 {
+        if metric(offered) >= hashes.len() as f64 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(metric(ready) >= hashes.len() as f64);
-    assert_eq!(metric(r#"reth_mempool_shadow_included{ready="false"}"#), 0.0);
+    assert!(metric(offered) >= hashes.len() as f64);
+    for missed in ["ready", "parked", "absent"] {
+        let name = format!(r#"reth_mempool_shadow_included{{status="{missed}"}}"#);
+        assert_eq!(metric(&name), 0.0, "{name}");
+    }
     assert!(metric("reth_mempool_build_seconds_count") >= 1.0);
     Ok(())
 }

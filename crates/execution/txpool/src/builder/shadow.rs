@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloy_primitives::{Bytes, keccak256};
-use base_mempool_actor::{Mempool, MempoolMetrics, Verdict};
+use base_mempool_actor::{Mempool, Verdict};
 use base_mempool_check::Submission;
 use jsonrpsee::types::{ErrorObjectOwned, error::INVALID_PARAMS_CODE};
 use tracing::warn;
@@ -14,6 +14,15 @@ use crate::{
     BasePooledTransaction, ValidatedTransaction, ValidatedTransactionExtensions,
     is_already_imported_rejection,
 };
+
+base_metrics::define_metrics! {
+    mempool,
+    struct = ShadowMetrics,
+    #[describe("Builder submissions in shadow mode, by the answer of the node's own pool and the mempool's")]
+    #[label(name = "old", default = ["accepted", "rejected"])]
+    #[label(name = "new", default = ["held", "not_now", "final"])]
+    shadow_verdicts: counter,
+}
 
 /// Transactions the node's pool answers, to submit to the mempool as well.
 #[derive(Debug)]
@@ -61,7 +70,7 @@ impl ShadowBatch {
                     Verdict::Final(_) => "final",
                 };
                 let old = if accepted { "accepted" } else { "rejected" };
-                MempoolMetrics::shadow_verdicts(old, new).increment(1);
+                ShadowMetrics::shadow_verdicts(old, new).increment(1);
                 if accepted != (*verdict == Verdict::Held) && Self::may_log() {
                     warn!(
                         tx = %keccak256(raw),

@@ -89,13 +89,13 @@ fn the_shadow_thread_compares_each_build_and_drops_one_while_busy() {
     let mut totals = Totals::default();
     for _ in 0..1_000 {
         totals.add(&snapshotter);
-        if totals.get("mempool.shadow_included", &["false"]) > 0.0 {
+        if totals.get("mempool.shadow_included", &["absent"]) > 0.0 {
             break;
         }
         thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(totals.get("mempool.shadow_included", &["true"]), 1.0);
-    assert_eq!(totals.get("mempool.shadow_included", &["false"]), 1.0);
+    assert_eq!(totals.get("mempool.shadow_included", &["offered"]), 1.0);
+    assert_eq!(totals.get("mempool.shadow_included", &["absent"]), 1.0);
     assert_eq!(totals.get("mempool.build_seconds", &[]), 1.0);
     assert_eq!(totals.get("mempool.shadow_dropped", &[]), f64::from(dropped));
 
