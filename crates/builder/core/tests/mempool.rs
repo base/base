@@ -16,20 +16,22 @@ use base_builder_core::{
     BuilderApiExtension, BuilderApiExtensionConfig, BuilderConfig, MempoolFlag,
     test_utils::{
         ChainDriver, ChainDriverExt, Ipc, LocalInstance, LocalInstanceBuilder, ONE_ETH,
-        sign_base_tx,
+        default_node_config, sign_base_tx,
     },
 };
 use base_common_consensus::{BaseTxEnvelope, BaseTypedTransaction, TxDeposit};
 use base_common_rpc_types::Transaction;
+use base_execution_chainspec::BaseChainSpec;
 use base_execution_txpool::{
     MAX_VALIDATED_INSERT_BATCH, TransactionValidity, ValidatedTransaction, ValidityOperator,
-    ValidityPredicate,
+    ValidityPredicate, ValiditySignatureMode,
 };
 use base_mempool::Status;
 use base_mempool_actor::{ChainSource, Mempool, MempoolMode};
 use base_mempool_check::Head;
 use base_mempool_reth::RethChain;
 use base_node_runner::{BaseNodeExtension, NodeHooks};
+use reth_node_builder::NodeConfig;
 use serde_json::Value;
 
 const GWEI: u128 = 1_000_000_000;
@@ -53,12 +55,20 @@ impl BaseNodeExtension for ChainProbe {
 async fn instance(
     flag: MempoolFlag,
 ) -> eyre::Result<(LocalInstance, Mempool, Arc<dyn ChainSource>)> {
+    instance_with(flag, default_node_config(), BuilderApiExtensionConfig::default()).await
+}
+
+/// [`instance`] on `node` with the builder RPC configured as `rpc`.
+async fn instance_with(
+    flag: MempoolFlag,
+    node: NodeConfig<BaseChainSpec>,
+    rpc: BuilderApiExtensionConfig,
+) -> eyre::Result<(LocalInstance, Mempool, Arc<dyn ChainSource>)> {
     let probe = ChainProbe::default();
     let config = BuilderConfig::for_tests().with_mempool_flag(flag);
-    let rpc = BuilderApiExtensionConfig::default()
-        .with_noop_metering()
-        .with_mempool(Arc::clone(&config.mempool));
+    let rpc = rpc.with_noop_metering().with_mempool(Arc::clone(&config.mempool));
     let instance = LocalInstanceBuilder::new(config)
+        .with_node_config(node)
         .with_extension(Box::new(probe.clone()))
         .install_ext::<BuilderApiExtension>(rpc)
         .build()
@@ -292,6 +302,75 @@ async fn in_shadow_both_pools_get_each_insert() -> eyre::Result<()> {
     }
     assert!(held, "the mempool gets the insert too");
     assert!(mempool.get(&foreign_hash).is_none(), "and refuses what the node's pool refused");
+    Ok(())
+}
+
+/// What the builder RPC refuses itself, here predicates without the signature its policy
+/// requires, never reaches the mempool: shadow compares the two pools alone.
+#[tokio::test]
+async fn in_shadow_the_mempool_does_not_get_what_the_rpc_refused() -> eyre::Result<()> {
+    let rpc = BuilderApiExtensionConfig::default()
+        .with_validity_signature_mode(ValiditySignatureMode::Required);
+    let (instance, mempool, _) =
+        instance_with(MempoolFlag::Shadow, default_node_config(), rpc).await?;
+    let driver = instance.driver().await?;
+    let accounts = driver.fund_accounts(2, ONE_ETH).await?;
+    let unsigned = transfer(&driver, &accounts[0], 1, Address::random(), 1).await;
+    let plain = transfer(&driver, &accounts[1], 1, Address::random(), 1).await;
+    let waits = ValidityPredicate::Balance {
+        address: accounts[0].address(),
+        op: ValidityOperator::GreaterThanOrEqual,
+        value: U256::ZERO,
+    };
+    let (unsigned_hash, unsigned) = wire(&unsigned, vec![waits]);
+    let (plain_hash, plain) = wire(&plain, Vec::new());
+
+    let answers = insert(&driver, vec![unsigned, plain]).await?;
+    message(&answers[0]);
+    assert_eq!(answers[1], Value::Null);
+    let mut held = false;
+    for _ in 0..500 {
+        held = mempool.get(&plain_hash).is_some();
+        if held {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(held, "the mempool gets what the RPC passed");
+    assert!(mempool.get(&unsigned_hash).is_none(), "and not what it refused");
+    Ok(())
+}
+
+/// Once on, the mempool applies the node's admission policy: the most gas one transaction may
+/// reserve, the smallest tip, and the largest transaction.
+#[tokio::test]
+async fn once_on_the_mempool_applies_the_node_txpool_policy() -> eyre::Result<()> {
+    let mut node = default_node_config();
+    node.txpool.max_tx_gas_limit = Some(100_000);
+    node.txpool.minimum_priority_fee = Some(GWEI);
+    node.txpool.max_tx_input_bytes = 1_000;
+    let rpc = BuilderApiExtensionConfig::default();
+    let (instance, _, _) = instance_with(MempoolFlag::On, node, rpc).await?;
+    let driver = instance.driver().await?;
+    let accounts = driver.fund_accounts(4, ONE_ETH).await?;
+    let tx =
+        |n: usize| driver.create_transaction().with_signer(&accounts[n]).with_gas_limit(60_000);
+    let fits = tx(0).with_max_priority_fee_per_gas(GWEI).build().await;
+    let heavy = tx(1).with_max_priority_fee_per_gas(GWEI).with_gas_limit(150_000).build().await;
+    let cheap = tx(2).with_max_priority_fee_per_gas(GWEI / 2).build().await;
+    let large = tx(3)
+        .with_max_priority_fee_per_gas(GWEI)
+        .with_gas_limit(100_000)
+        .with_input(Bytes::from(vec![1; 2_000]))
+        .build()
+        .await;
+    let txs = [&fits, &heavy, &cheap, &large].map(|tx| wire(tx, Vec::new()).1);
+
+    let answers = insert(&driver, txs.to_vec()).await?;
+    assert_eq!(answers[0], Value::Null, "{answers:?}");
+    for (answer, refusal) in answers[1..].iter().zip(["gas", "priority fee", "bytes"]) {
+        assert!(message(answer).contains(refusal), "{answer}");
+    }
     Ok(())
 }
 

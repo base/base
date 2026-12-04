@@ -28,7 +28,10 @@ impl MempoolFlag {
     pub const DEFAULT_WORKERS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
     /// Starts the new mempool on the node of `ctx`, with `workers` check workers, as this
-    /// flag asks.
+    /// flag asks. Its check applies the node's admission policy, as the node's own pool does:
+    /// the largest transaction, the most gas one transaction may reserve, and the smallest
+    /// tip. The signature policy over validity predicates is the builder RPC's alone, so the
+    /// check leaves it off.
     ///
     /// A shadow pool that does not start leaves the node running without it; in `On` the
     /// error stops the node.
@@ -40,7 +43,12 @@ impl MempoolFlag {
     where
         Node: NodeBounds<Provider: RethProvider>,
     {
-        let config = MempoolConfig { workers, ..MempoolConfig::new(ctx.chain_spec().chain_id()) };
+        let txpool = &ctx.config().txpool;
+        let mut config =
+            MempoolConfig { workers, ..MempoolConfig::new(ctx.chain_spec().chain_id()) };
+        config.check.max_tx_bytes = txpool.max_tx_input_bytes;
+        config.check.max_tx_gas = txpool.max_tx_gas_limit;
+        config.check.min_priority_fee = txpool.minimum_priority_fee.unwrap_or_default();
         let start = |critical| {
             let mempool =
                 RethMempool::start(ctx.provider().clone(), ctx.task_executor(), config, critical)?;

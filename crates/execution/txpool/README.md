@@ -51,7 +51,8 @@ Extension payloads must serialize as a JSON map (a braced struct, not a unit str
 `BuilderApiImpl::with_mempool` takes the new mempool (`base-mempool-actor`) in its mode. In
 `Shadow` this pool still answers every insert, and a `ShadowBatch` submits the same
 transactions to the mempool on a task of its own, so an insert never waits on it, and counts
-each pair of answers in `mempool_shadow_verdicts`. In `On` the mempool answers instead: `null`
+each pair of answers in `mempool_shadow_verdicts`. What the RPC's own checks refuse (decoding,
+extensions, signature policy) reaches neither pool, so the mempool does not get it either. In `On` the mempool answers instead: `null`
 for a transaction it holds, a duplicate included, otherwise an error with its reason; metering,
 transaction events and metrics stay as they are. `ValidatedTransactionExtensions::mempool_validity`
 gives the mempool the predicates and signature a payload carries.
