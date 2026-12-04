@@ -11,8 +11,8 @@ pub use env::{Env, Prices, Ratio};
 
 mod facts;
 pub use facts::{
-    Accounts, Budget, Charge, Facts, FactsError, Fees, LaneId, LaneKey, MAX_ACCOUNTS,
-    MAX_CONDITIONS, MAX_RANK_TERM, Slot, Window,
+    Accounts, Budget, Charge, Facts, FactsError, Fees, LaneKey, MAX_ACCOUNTS, MAX_CONDITIONS,
+    MAX_RANK_TERM, Slot, Window,
 };
 
 mod checked;

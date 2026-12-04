@@ -2,14 +2,13 @@
 
 use alloy_consensus::BlockHeader;
 use alloy_primitives::B256;
-use base_common_base_tx::NonceManagerSlots;
 use base_common_chains::{BaseUpgradeExt, Upgrades};
 use base_common_consensus::{BaseBlock, BaseTimeUpdateTx, BaseTxEnvelope, TxBaseConstants};
 use base_common_evm::L1BlockInfo;
 use base_common_genesis::{BaseFeature, BaseUpgrade};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::{BaseBlockExecutionError, extract_l1_info};
-use base_mempool::{AccountState, Block, Change, Changes, CodeHash, Env, LaneId, StorageSlot};
+use base_mempool::{AccountState, Block, Change, Changes, CodeHash, Env, StorageSlot};
 use base_mempool_actor::ChainBlock;
 use base_mempool_check::{Head, HeadError};
 use reth_chainspec::EthChainSpec;
@@ -69,39 +68,35 @@ impl RethBlock {
             prices: head.prices(),
             rules: upgrade as u64,
         };
-        let (lanes, onces) = Self::lanes_and_onces(block);
         let block = Block {
             id,
             parent: header.parent_hash(),
-            changes: Self::changes(bundle, lanes),
+            changes: Self::changes(bundle),
             txs: txs.iter().map(BaseTxEnvelope::tx_hash).collect(),
-            onces,
+            onces: Self::onces(block),
         };
         Ok(ChainBlock::new(block, head, env))
     }
 
-    /// The lanes with a nonzero key the block's transactions used, and the one-time ids its
-    /// nonce-free transactions consumed. Both come from the transactions: a lane's nonce slot is
-    /// a hash, so the lane cannot be read back from the slot.
-    fn lanes_and_onces(block: &RecoveredBlock<BaseBlock>) -> (Vec<LaneId>, Vec<B256>) {
-        let (mut lanes, mut onces) = (Vec::new(), Vec::new());
-        for (sender, tx) in block.transactions_with_sender() {
-            let BaseTxEnvelope::Base(signed) = tx else { continue };
-            let key = signed.tx().nonce_key;
-            if key == TxBaseConstants::NONCE_KEY_MAX {
-                onces.push(signed.tx().replay_id(*sender));
-            } else if !key.is_zero() {
-                lanes.push(LaneId { sender: *sender, key });
-            }
-        }
-        lanes.sort_unstable();
-        lanes.dedup();
-        (lanes, onces)
+    /// The one-time ids the block's nonce-free transactions consumed. They come from the
+    /// transactions: the nonce manager records a hash of each id, which cannot be read back.
+    fn onces(block: &RecoveredBlock<BaseBlock>) -> Vec<B256> {
+        block
+            .transactions_with_sender()
+            .filter_map(|(sender, tx)| match tx {
+                BaseTxEnvelope::Base(signed)
+                    if signed.tx().nonce_key == TxBaseConstants::NONCE_KEY_MAX =>
+                {
+                    Some(signed.tx().replay_id(*sender))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// The values `bundle` changed. A bundle also lists what the block loaded without changing,
     /// so only entries whose value moved are kept.
-    fn changes(bundle: &BundleState, lanes: Vec<LaneId>) -> Changes {
+    fn changes(bundle: &BundleState) -> Changes {
         let mut changes = Changes::default();
         for (address, account) in &bundle.state {
             // The bundle compares a destroyed account's storage against zero. EIP-6780 and
@@ -124,19 +119,6 @@ impl RethBlock {
                     };
                     changes.storage.push((StorageSlot { address: *address, slot: *slot }, change));
                 }
-            }
-        }
-        let nonces = bundle.state.get(&NonceManagerSlots::ADDRESS);
-        for lane in lanes {
-            let slot = NonceManagerSlots::nonce_slot(lane.sender, lane.key)
-                .expect("a nonzero nonce key has a nonce manager slot");
-            if let Some(value) = nonces.and_then(|account| account.storage.get(&slot))
-                && value.is_changed()
-            {
-                let before = value.previous_or_original_value.as_limbs()[0];
-                changes
-                    .sequences
-                    .push((lane, Change { before, after: value.present_value.as_limbs()[0] }));
             }
         }
         changes

@@ -3,7 +3,7 @@
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, TxHash, U256};
 
-use crate::{AccountState, LaneId, StorageSlot};
+use crate::{AccountState, StorageSlot};
 
 /// A value before and after a block. Extending applies `after`; rewinding restores `before`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,12 +37,10 @@ impl<V: Copy> Change<V> {
 /// of its storage slots is a change to zero, like any other change.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Changes {
-    /// Account changes. The nonce of an account is also the next nonce of its key-zero lane.
+    /// Account changes. The nonce of an account is also the next nonce of its lane.
     pub accounts: Vec<(Address, Change<AccountState>)>,
     /// Storage changes.
     pub storage: Vec<(StorageSlot, Change<U256>)>,
-    /// Next nonce of the lanes with a nonzero key whose sequence moved.
-    pub sequences: Vec<(LaneId, Change<u64>)>,
 }
 
 /// One block, reduced to what the pool applies.

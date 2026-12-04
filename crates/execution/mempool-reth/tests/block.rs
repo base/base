@@ -1,18 +1,17 @@
 //! Converting the blocks reth executed: the head from the L1 info transaction, the values a
-//! bundle changed, the lanes and one-time ids of Base transactions.
+//! bundle changed, the one-time ids of Base transactions.
 
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{
     Address, B256, Bytes, U256,
     map::{AddressMap, Entry},
 };
-use base_common_base_tx::NonceManagerSlots;
-use base_common_consensus::{BaseTxEnvelope, L1BlockInfoEcotone, TxBaseConstants};
+use base_common_consensus::{BaseTxEnvelope, L1BlockInfoEcotone};
 use base_common_genesis::{BaseFeature, BaseUpgrade};
 use base_common_l1_fees::L1FeeParams;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::parse_l1_info;
-use base_mempool::{AccountState, Change, CodeHash, LaneId, StorageSlot};
+use base_mempool::{AccountState, Change, CodeHash, StorageSlot};
 use base_mempool_check::{Head, test_utils::MemoryState};
 use base_mempool_reth::{
     RethBlock,
@@ -133,22 +132,15 @@ fn block_with(
     TestBlocks::block(5, B256::repeat_byte(4), 1_000, all)
 }
 
-/// The changes are the accounts and slots whose value moved, a created account included; the
-/// lanes of Base transactions give the sequences their nonce slots moved, and nonce-free ones
-/// the one-time ids they consumed.
+/// The changes are the accounts and slots whose value moved, a created account included, and
+/// nonce-free Base transactions give the one-time ids they consumed.
 #[test]
 fn a_bundle_gives_the_values_it_changed() {
     let spec = BaseChainSpec::devnet();
     let alice = Address::repeat_byte(0xa1);
     let (contract, created, idle) =
         (Address::repeat_byte(0xc0), Address::repeat_byte(0xf0), Address::repeat_byte(0x1d));
-    let (moved, unmoved) = (U256::from(5), U256::from(7));
-    let lane_slot = NonceManagerSlots::nonce_slot(alice, moved).unwrap();
     let code_hash = B256::repeat_byte(0xcc);
-    let nonce_manager = BundleEntry {
-        slots: vec![(lane_slot, U256::from(3), U256::from(4))],
-        ..entry(NonceManagerSlots::ADDRESS, (0, 1), (0, 1), &[])
-    };
     let bundle = TestBlocks::bundle([
         entry(alice, (100, 3), (60, 4), &[]),
         entry(idle, (7, 1), (7, 1), &[(1, 9, 9)]),
@@ -158,16 +150,9 @@ fn a_bundle_gives_the_values_it_changed() {
             ..entry(created, (0, 0), (0, 0), &[])
         },
         entry(contract, (0, 1), (0, 1), &[(1, 2, 3), (2, 4, 4)]),
-        nonce_manager,
     ]);
-    let nonce_free = TestBlocks::base_tx(TxBaseConstants::NONCE_KEY_MAX, 0);
-    let block = block_with(vec![
-        (alice, TestBlocks::transfer(3)),
-        (alice, TestBlocks::base_tx(moved, 3)),
-        (alice, TestBlocks::base_tx(moved, 4)),
-        (alice, TestBlocks::base_tx(unmoved, 0)),
-        (alice, nonce_free.clone()),
-    ]);
+    let nonce_free = TestBlocks::nonce_free_tx();
+    let block = block_with(vec![(alice, TestBlocks::transfer(3)), (alice, nonce_free.clone())]);
 
     let converted = RethBlock::convert(&block, &bundle, &spec).unwrap();
     let changes = &converted.block().changes;
@@ -181,23 +166,12 @@ fn a_bundle_gives_the_values_it_changed() {
             (created, Change { before: AccountState::default(), after: created_state }),
         ]
     );
-    let mut storage = changes.storage.clone();
-    storage.sort_by_key(|(slot, _)| (slot.address, slot.slot));
-    let mut expected = vec![
-        (
+    assert_eq!(
+        changes.storage,
+        vec![(
             StorageSlot { address: contract, slot: U256::from(1) },
             Change { before: U256::from(2), after: U256::from(3) },
-        ),
-        (
-            StorageSlot { address: NonceManagerSlots::ADDRESS, slot: lane_slot },
-            Change { before: U256::from(3), after: U256::from(4) },
-        ),
-    ];
-    expected.sort_by_key(|(slot, _)| (slot.address, slot.slot));
-    assert_eq!(storage, expected);
-    assert_eq!(
-        changes.sequences,
-        vec![(LaneId { sender: alice, key: moved }, Change { before: 3, after: 4 })]
+        )]
     );
     let BaseTxEnvelope::Base(signed) = &nonce_free else { unreachable!() };
     assert_eq!(converted.block().onces, vec![signed.tx().replay_id(alice)]);

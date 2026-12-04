@@ -153,7 +153,7 @@ fn eip1559_reduces_to_its_facts_and_reads() {
     assert_eq!(checked.at(), HEAD);
     assert_eq!(facts.hash(), checked.tx().hash());
     assert_eq!(facts.size() as usize, raw.len());
-    assert_eq!(facts.slot(), Slot::Nonce { key: U256::ZERO, nonce: 3 });
+    assert_eq!(facts.slot(), Slot::Nonce(3));
     assert_eq!(facts.sender(), alice().address());
     assert_eq!(facts.fee_payer(), alice().address());
     assert_eq!(facts.charges(), &[Charge { account: alice().address(), value: U256::from(1_000) }]);
@@ -167,7 +167,7 @@ fn eip1559_reduces_to_its_facts_and_reads() {
     assert_eq!(fees.coinbase_tip, U256::ZERO);
     assert_eq!(fees.l1_units, head().l1_units(&raw));
     let reads = checked.reads();
-    assert_eq!(reads.lane_nonce, Some(2));
+    assert_eq!(reads.account(alice().address()).map(|state| state.nonce), Some(2));
     assert_eq!(reads.account(alice().address()).map(|state| state.balance), Some(U256::from(5)));
     assert_eq!(checked.tx().sender(), alice().address());
     assert_eq!(checked.tx().raw(), &raw);
@@ -556,7 +556,7 @@ fn base_transaction_reduces_to_its_facts_and_reads() {
     };
     let checked = run(&head(), &state, submit(encode(eoa(tx)))).unwrap();
     let facts = checked.facts();
-    assert_eq!(facts.slot(), Slot::Nonce { key: U256::ZERO, nonce: 4 });
+    assert_eq!(facts.slot(), Slot::Nonce(4));
     assert_eq!(facts.charges(), &[Charge { account: alice().address(), value: U256::ZERO }]);
     assert_eq!(facts.fee_payer(), alice().address());
     assert_eq!(facts.fees().gas_limit, 200_000);
@@ -565,7 +565,7 @@ fn base_transaction_reduces_to_its_facts_and_reads() {
         Window { first_ms: NOW_MS, last_ms: NOW_MS + 10_000 },
         "seconds and milliseconds normalize, and a sequenced window ends inclusive"
     );
-    assert_eq!(checked.reads().lane_nonce, Some(4));
+    assert_eq!(checked.reads().account(alice().address()).map(|state| state.nonce), Some(4));
     assert_eq!(checked.tx().ty(), 0x79);
 }
 
@@ -649,9 +649,8 @@ fn nonce_free_transactions_use_their_one_time_id() {
     let tx = nonce_free(NOW_MS + window);
     let id = tx.replay_id(alice().address());
     let checked = accept(submit(encode(eoa(tx))));
-    assert_eq!(checked.facts().slot(), Slot::Once { id });
+    assert_eq!(checked.facts().slot(), Slot::Once(id));
     assert_eq!(checked.facts().window(), Window { first_ms: 0, last_ms: NOW_MS + window - 1 });
-    assert_eq!(checked.reads().lane_nonce, None);
 
     let too_far = submit(encode(eoa(nonce_free(NOW_MS + window + 1))));
     assert_eq!(

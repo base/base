@@ -7,8 +7,8 @@ use alloy_eips::BlockNumHash;
 use alloy_primitives::{B256, TxHash, U256, map::HashSet};
 
 use crate::{
-    AccountIdx, Alert, Block, CondKind, CondRef, Direction, Effects, EntryId, Env, Key, LaneId,
-    LaneIdx, LaneKey, Pool, Removal, Removed, Status,
+    AccountIdx, Alert, Block, CondKind, CondRef, Direction, Effects, EntryId, Env, Key, LaneKey,
+    Pool, Removal, Removed, Status,
 };
 
 impl<T> Pool<T> {
@@ -42,7 +42,7 @@ impl<T> Pool<T> {
     pub fn set_env(&mut self, env: Env) -> Effects<T> {
         let mut fx = Effects::default();
         let changed = self.env.changed_keys(&env).collect();
-        self.release_unexplained(&changed, &HashSet::default());
+        self.release_unexplained(&changed);
         self.apply_env(env, &mut fx);
         self.settle(&mut fx);
         fx
@@ -103,7 +103,8 @@ impl<T> Pool<T> {
         // Balance and nonce of every account whose state changed, code included, and every
         // storage slot that changed.
         let mut changed_keys = HashSet::<Key>::default();
-        let mut moved_lanes = HashSet::<LaneIdx>::default();
+        // The lanes whose sender's nonce moved.
+        let mut moved_lanes = Vec::new();
         let mut doomed = Vec::new();
         let mut code_changed = Vec::new();
 
@@ -124,6 +125,7 @@ impl<T> Pool<T> {
                     fx.alert(Alert::CodeDiverged(*address));
                 }
                 let balance_changed = account.state.balance != value.balance;
+                let nonce_moved = account.state.nonce != value.nonce;
                 if account.state.code_hash != value.code_hash {
                     code_changed.push(id);
                 }
@@ -131,8 +133,11 @@ impl<T> Pool<T> {
                 if balance_changed {
                     self.touch_account(id);
                 }
+                if nonce_moved && let Some(&lane) = self.lane_ids.get(&LaneKey::Nonce(*address)) {
+                    moved_lanes.push(lane);
+                    self.touch_lane(lane);
+                }
             }
-            self.set_lane_next(LaneId::account(*address), value.nonce, &mut moved_lanes);
             let balance = (expected.balance, value.balance);
             self.set_value(Key::Balance(*address), balance, &mut doomed, &mut fx);
             let nonce = (U256::from(expected.nonce), U256::from(value.nonce));
@@ -144,11 +149,6 @@ impl<T> Pool<T> {
                 changed_keys.insert(Key::Storage(*slot));
             }
             self.set_value(Key::Storage(*slot), (expected, value), &mut doomed, &mut fx);
-        }
-        for (lane, change) in &block.changes.sequences {
-            if !lane.key.is_zero() {
-                self.set_lane_next(*lane, change.toward(direction).1, &mut moved_lanes);
-            }
         }
 
         let included: HashSet<TxHash> = match direction {
@@ -162,9 +162,9 @@ impl<T> Pool<T> {
                 Removal::SlotConsumed
             }
         };
-        for &lane in &moved_lanes {
+        for lane in moved_lanes {
             while let Some(state) = self.lanes.get(lane)
-                && let (Some(&first), Some(next)) = (state.txs.front(), state.next)
+                && let (Some(&first), Some(next)) = (state.txs.front(), self.lane_next(state))
                 && self.entries[first].nonce < next
             {
                 let reason = consumed(self, first);
@@ -192,7 +192,7 @@ impl<T> Pool<T> {
         }
 
         changed_keys.extend(self.env.changed_keys(&env));
-        self.release_unexplained(&changed_keys, &moved_lanes);
+        self.release_unexplained(&changed_keys);
         self.bury(doomed, &mut fx);
         self.apply_env(env, &mut fx);
         // A failure reported on this block's parent that the block did not explain. A rewind
@@ -209,44 +209,33 @@ impl<T> Pool<T> {
     }
 
     /// Clears [`crate::Wait::Unexplained`] on the transactions whose failure a change may
-    /// explain: their lane's next nonce moved, the state of an account they charge changed
-    /// (`changed` then holds its balance and nonce keys), or a key one of their user
-    /// conditions reads changed. The base fee, the gas limit, the window and the prices do not
-    /// release them: each has its own wait, so a change of it explains no failure.
-    fn release_unexplained(&mut self, changed: &HashSet<Key>, moved_lanes: &HashSet<LaneIdx>) {
+    /// explain: the state of an account they charge changed, their sender's nonce included
+    /// (`changed` then holds its balance and nonce keys), or a key one of their user conditions
+    /// reads changed. The base fee, the gas limit, the window and the prices do not release
+    /// them: each has its own wait, so a change of it explains no failure.
+    fn release_unexplained(&mut self, changed: &HashSet<Key>) {
         if self.unexplained.is_empty() {
             return;
         }
-        let released: Vec<EntryId> =
-            self.unexplained
-                .iter()
-                .copied()
-                .filter(|id| {
-                    let entry = &self.entries[*id];
-                    moved_lanes.contains(&entry.lane)
-                        || entry.charges.iter().any(|live| {
-                            changed.contains(&Key::Balance(self.accounts[live.account].address))
-                        })
-                        || entry.conds.iter().any(|live| {
-                            live.kind == CondKind::User && changed.contains(&live.pred.key)
-                        })
-                })
-                .collect();
+        let released: Vec<EntryId> = self
+            .unexplained
+            .iter()
+            .copied()
+            .filter(|id| {
+                let entry = &self.entries[*id];
+                entry.charges.iter().any(|live| {
+                    changed.contains(&Key::Balance(self.accounts[live.account].address))
+                }) || entry
+                    .conds
+                    .iter()
+                    .any(|live| live.kind == CondKind::User && changed.contains(&live.pred.key))
+            })
+            .collect();
         for id in released {
             self.unexplained.remove(&id);
             self.entries[id].unexplained = false;
             let lane = self.entries[id].lane;
             self.touch_lane(lane);
-        }
-    }
-
-    fn set_lane_next(&mut self, lane: LaneId, next: u64, moved: &mut HashSet<LaneIdx>) {
-        let Some(&id) = self.lane_ids.get(&LaneKey::Nonce(lane)) else { return };
-        let state = &mut self.lanes[id];
-        if state.next != Some(next) {
-            state.next = Some(next);
-            moved.insert(id);
-            self.touch_lane(id);
         }
     }
 

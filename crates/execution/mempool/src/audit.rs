@@ -3,7 +3,7 @@
 
 use alloy_primitives::U256;
 
-use crate::{CondKind, CondRef, Env, Key, Pool, Status, Terms, Usage};
+use crate::{CondKind, CondRef, Env, Key, Lane, LaneKey, Pool, Status, Terms, Usage};
 
 /// A derived value the pool maintains differs from its recomputation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -73,6 +73,10 @@ impl<T> Pool<T> {
                 self.lanes.get(entry.lane).is_some_and(|lane| lane.txs.contains(&id)),
                 "lane of {id:?}"
             );
+            if let Some(LaneKey::Nonce(sender)) = self.lanes.get(entry.lane).map(|lane| lane.key) {
+                let address = self.accounts[entry.charges[0].account].address;
+                ensure!(address == sender, "lane sender of {id:?}");
+            }
         }
         ensure!(usage == self.usage, "budget usage");
         ensure!(indexed == self.watches.len(), "condition index size");
@@ -113,7 +117,11 @@ impl<T> Pool<T> {
         for (index, lane) in self.lanes.iter() {
             ensure!(self.lane_ids.get(&lane.key) == Some(&index), "lane index");
             ensure!(!lane.txs.is_empty(), "empty lane");
-            ensure!(lane.next.is_some() || lane.txs.len() == 1, "one-time lane size");
+            ensure!(
+                matches!(lane.key, LaneKey::Nonce(_)) || lane.txs.len() == 1,
+                "one-time lane size"
+            );
+            let next = self.lane_next(lane);
             let mut prefix: Option<Terms> = None;
             let mut ready = 0;
             let mut blocked = false;
@@ -127,7 +135,8 @@ impl<T> Pool<T> {
                 let terms = prefix.map_or(own, |prefix| prefix.then(own));
                 ensure!(entry.terms == terms, "terms of {id:?}");
                 prefix = Some(terms);
-                blocked |= !lane.in_order(position, entry.nonce) || !entry.waits().is_empty();
+                blocked |=
+                    !Lane::in_order(next, position, entry.nonce) || !entry.waits().is_empty();
                 let status = if blocked { Status::Parked } else { Status::Ready };
                 ready += usize::from(!blocked);
                 let place = self.order.place(entry.budget, status, terms, entry.nonce, *id);
@@ -138,7 +147,7 @@ impl<T> Pool<T> {
                 .txs
                 .get(ready)
                 .map(|id| &self.entries[*id])
-                .filter(|entry| lane.in_order(ready, entry.nonce))
+                .filter(|entry| Lane::in_order(next, ready, entry.nonce))
                 .and_then(|entry| Some((entry.hash, entry.terms, entry.waits_only_on()?)));
             ensure!(lane.wakeable == record, "wakeable of lane");
         }

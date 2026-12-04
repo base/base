@@ -12,8 +12,8 @@ use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, TxHash, U256};
 use base_mempool::{
     AccountState, Admission, Alert, Block, BudgetLimits, CodeHash, Cond, Config, Effects, Env,
-    FactsError, Field, Final, Key, LaneId, NotNow, Op, Pool, Prices, Ratio, Removal, Status,
-    StorageSlot, Subject, Wait, Waits, Wakeable, Window,
+    FactsError, Field, Final, Key, NotNow, Op, Pool, Prices, Ratio, Removal, Status, StorageSlot,
+    Subject, Wait, Waits, Wakeable, Window,
     test_utils::{Edits, TestTx, World},
 };
 use proptest::prelude::*;
@@ -221,10 +221,10 @@ impl ModelTx {
         checks(&self.tx, self.lifetime)
     }
 
-    const fn lane(&self) -> (Address, U256, Option<B256>) {
+    const fn lane(&self) -> (Address, Option<B256>) {
         match self.tx.once {
-            Some(id) => (Address::ZERO, U256::ZERO, Some(id)),
-            None => (self.tx.sender, self.tx.key, None),
+            Some(id) => (Address::ZERO, Some(id)),
+            None => (self.tx.sender, None),
         }
     }
 
@@ -283,7 +283,7 @@ fn own_terms(tx: &TestTx) -> (u128, u128) {
     (tx.tip.min(LIMIT) + coinbase, tx.max_fee.min(LIMIT) + coinbase)
 }
 
-type LaneOf = (Address, U256, Option<B256>);
+type LaneOf = (Address, Option<B256>);
 
 fn lanes(txs: &[ModelTx]) -> BTreeMap<LaneOf, Vec<usize>> {
     let mut lanes: BTreeMap<LaneOf, Vec<usize>> = BTreeMap::new();
@@ -351,9 +351,9 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
     let mut status = vec![Status::Parked; n];
     let mut wakeable = vec![None; n];
     for (lane, members) in &lanes {
-        let next = match lane.2 {
+        let next = match lane.1 {
             Some(_) => None,
-            None => Some(world.lane_nonce(LaneId { sender: lane.0, key: lane.1 })),
+            None => Some(world.account(lane.0).nonce),
         };
         let in_order = |position: usize, i: usize| {
             next.is_none_or(|next| txs[i].nonce() == next + position as u64)
@@ -415,7 +415,7 @@ fn allows_replacement(config: &Config, old: &TestTx, new: &TestTx) -> bool {
 fn same_slot(a: &TestTx, b: &TestTx) -> bool {
     match (a.once, b.once) {
         (Some(x), Some(y)) => x == y,
-        (None, None) => a.sender == b.sender && a.key == b.key && a.nonce == b.nonce,
+        (None, None) => a.sender == b.sender && a.nonce == b.nonce,
         _ => false,
     }
 }
@@ -451,9 +451,7 @@ impl Model {
         if stale {
             return refuse(Admission::Stale);
         }
-        if tx.once.is_none()
-            && tx.nonce < world.lane_nonce(LaneId { sender: tx.sender, key: tx.key })
-        {
+        if tx.once.is_none() && tx.nonce < world.account(tx.sender).nonce {
             return refuse(Admission::Final(Final::SlotConsumed));
         }
         let validity = is_validity(tx);
@@ -730,7 +728,7 @@ impl Model {
         };
         self.remove_where(&mut removed, |tx| {
             let consumed = tx.tx.once.map_or_else(
-                || tx.tx.nonce < world.lane_nonce(LaneId { sender: tx.tx.sender, key: tx.tx.key }),
+                || tx.tx.nonce < world.account(tx.tx.sender).nonce,
                 |id| extend && block.onces.contains(&id),
             );
             consumed.then(|| reason(tx.tx.hash()))
@@ -764,30 +762,14 @@ impl Model {
                 .filter(|(_, change)| change.before != change.after)
                 .map(|(slot, _)| Key::Storage(*slot)),
         );
-        let mut moved_lanes: Vec<LaneId> = block
-            .changes
-            .accounts
-            .iter()
-            .filter(|(_, change)| change.before.nonce != change.after.nonce)
-            .map(|(address, _)| LaneId::account(*address))
-            .collect();
-        moved_lanes.extend(
-            block
-                .changes
-                .sequences
-                .iter()
-                .filter(|(lane, change)| !lane.key.is_zero() && change.before != change.after)
-                .map(|(lane, _)| *lane),
-        );
         for tx in &mut self.txs {
-            let released = tx.tx.once.is_none()
-                && moved_lanes.contains(&LaneId { sender: tx.tx.sender, key: tx.tx.key })
-                || accounts(&tx.tx).iter().any(|account| changed_accounts.contains(account))
-                || tx
-                    .tx
-                    .conds
-                    .iter()
-                    .any(|cond| !always(cond) && changed_keys.contains(&cond.subject.key()));
+            let released =
+                accounts(&tx.tx).iter().any(|account| changed_accounts.contains(account))
+                    || tx
+                        .tx
+                        .conds
+                        .iter()
+                        .any(|cond| !always(cond) && changed_keys.contains(&cond.subject.key()));
             if released {
                 tx.unexplained = false;
             }
@@ -866,7 +848,6 @@ struct AdmitSpec {
     sender: usize,
     sponsor: Option<usize>,
     named: Vec<usize>,
-    key: u64,
     nonce: u64,
     once: Option<u8>,
     /// Start and length of the window, in blocks from the next one; no end if `None`.
@@ -885,7 +866,7 @@ struct AdmitSpec {
 #[derive(Debug, Clone)]
 struct BlockSpec {
     balances: Vec<(usize, usize)>,
-    bumps: Vec<(usize, u64, u64)>,
+    bumps: Vec<(usize, u64)>,
     include: bool,
     storage: Vec<(u64, u64)>,
     code: Option<usize>,
@@ -939,7 +920,6 @@ fn admit_spec() -> impl Strategy<Value = AdmitSpec> {
             0..4usize,
             prop::option::weighted(0.2, 0..4usize),
             prop::collection::vec(0..4usize, 0..2),
-            prop_oneof![4 => Just(0u64), 1 => Just(1u64)],
             0..5u64,
         ),
         (
@@ -965,7 +945,7 @@ fn admit_spec() -> impl Strategy<Value = AdmitSpec> {
     )
         .prop_map(
             |(
-                (sender, sponsor, named, key, nonce),
+                (sender, sponsor, named, nonce),
                 (once, window),
                 (max_fee, tip, gas, value, coinbase),
                 (size, l1),
@@ -975,7 +955,6 @@ fn admit_spec() -> impl Strategy<Value = AdmitSpec> {
                 sender,
                 sponsor,
                 named,
-                key,
                 nonce,
                 once,
                 window,
@@ -995,10 +974,7 @@ fn admit_spec() -> impl Strategy<Value = AdmitSpec> {
 fn block_spec() -> impl Strategy<Value = BlockSpec> {
     (
         prop::collection::vec((0..4usize, prop_oneof![1 => 0..3usize, 3 => 3..5usize]), 0..3),
-        prop::collection::vec(
-            (0..4usize, prop_oneof![3 => Just(0u64), 1 => Just(1u64)], 1..3u64),
-            0..3,
-        ),
+        prop::collection::vec((0..4usize, 1..3u64), 0..3),
         any::<bool>(),
         prop::collection::vec((0..2u64, 0..0x600u64), 0..3),
         prop::option::weighted(0.1, 0..4usize),
@@ -1057,10 +1033,9 @@ const fn once_id(index: u8) -> B256 {
 /// A transaction from `spec`, made well formed: no account named twice, no condition that can
 /// never hold, and a window that ends for a one-time id.
 fn test_tx(id: u64, spec: &AdmitSpec, world: &World) -> TestTx {
-    let lane = LaneId { sender: ADDRESSES[spec.sender], key: U256::from(spec.key) };
+    let sender = ADDRESSES[spec.sender];
     let mut tx =
-        TestTx::new(id, lane.sender, (world.lane_nonce(lane) + spec.nonce).saturating_sub(1));
-    tx.key = lane.key;
+        TestTx::new(id, sender, (world.account(sender).nonce + spec.nonce).saturating_sub(1));
     tx.once = spec.once.map(once_id);
     let block = |blocks: u64| world.env.timestamp_ms + blocks * 2_000;
     tx.window = match spec.window {
@@ -1228,25 +1203,17 @@ fn edits(spec: &BlockSpec, world: &World, model: &Model) -> Edits {
         let balance = U256::from(BALANCES[*balance]);
         edits.accounts.push((address, AccountState { balance, ..state(&edits, address) }));
     }
-    for (address, key, by) in &spec.bumps {
-        let lane = LaneId { sender: ADDRESSES[*address], key: U256::from(*key) };
-        let next = world.lane_nonce(lane) + by;
-        if *key == 0 {
-            let after = AccountState { nonce: next, ..state(&edits, lane.sender) };
-            edits.accounts.push((lane.sender, after));
-        } else {
-            edits.sequences.push((lane, next));
-        }
+    for (address, by) in &spec.bumps {
+        let sender = ADDRESSES[*address];
+        let next = world.account(sender).nonce + by;
+        edits.accounts.push((sender, AccountState { nonce: next, ..state(&edits, sender) }));
         if spec.include {
             edits.txs.extend(
                 model
                     .txs
                     .iter()
                     .filter(|tx| {
-                        tx.tx.once.is_none()
-                            && tx.tx.sender == lane.sender
-                            && tx.tx.key == lane.key
-                            && tx.tx.nonce < next
+                        tx.tx.once.is_none() && tx.tx.sender == sender && tx.tx.nonce < next
                     })
                     .map(|tx| tx.tx.hash()),
             );

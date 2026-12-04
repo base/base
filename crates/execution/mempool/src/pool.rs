@@ -11,7 +11,7 @@ use alloy_primitives::{
 use crate::{
     AccountIdx, AccountState, Alert, Arena, Budget, CondRef, Config, Effects, EntryId, Env, Facts,
     Fees, Identity, Key, LaneIdx, LaneKey, Newcomer, Order, Place, Predicate, Prices, Reads,
-    Removal, Removed, Slot, Standing, Status, Terms, Wait, Waits, Wakeable, Watches,
+    Removal, Removed, Standing, Status, Terms, Wait, Waits, Wakeable, Watches,
 };
 
 /// How a condition affects its transaction.
@@ -142,8 +142,6 @@ impl<T> Entry<T> {
 #[derive(Debug)]
 pub struct Lane {
     pub(crate) key: LaneKey,
-    /// Next nonce in state; `None` for a one-time id.
-    pub(crate) next: Option<u64>,
     pub(crate) txs: VecDeque<EntryId>,
     pub(crate) ready: u16,
     /// Its first Parked transaction, if a block's own writes can make it Ready (in order, and
@@ -154,10 +152,10 @@ pub struct Lane {
 }
 
 impl Lane {
-    /// Whether a transaction with `nonce` at position `index` follows the lane's next nonce
-    /// without a gap.
-    pub fn in_order(&self, index: usize, nonce: u64) -> bool {
-        self.next.is_none_or(|next| nonce == next + index as u64)
+    /// Whether a transaction with `nonce` at position `index` follows `next`, the lane's next
+    /// nonce in state, without a gap.
+    pub fn in_order(next: Option<u64>, index: usize, nonce: u64) -> bool {
+        next.is_none_or(|next| nonce == next + index as u64)
     }
 }
 
@@ -375,6 +373,15 @@ impl<T> Pool<T> {
         self.account_ids.get(&address).map(|id| &self.accounts[*id])
     }
 
+    /// The next nonce in state of `lane`: its sender's account nonce, tracked while the lane
+    /// has a transaction, which charges it; none for a one-time id.
+    pub(crate) fn lane_next(&self, lane: &Lane) -> Option<u64> {
+        match lane.key {
+            LaneKey::Nonce(sender) => Some(self.accounts[self.account_ids[&sender]].state.nonce),
+            LaneKey::Once(_) => None,
+        }
+    }
+
     /// Adds a transaction the admission accepted, filed Parked. Statuses are derived by
     /// [`Self::settle`].
     pub(crate) fn link(&mut self, tx: Arc<T>, facts: Facts, reads: &Reads, newcomer: Newcomer) {
@@ -385,15 +392,8 @@ impl<T> Pool<T> {
         let lane = match self.lane_ids.get(&lane_key) {
             Some(lane) => *lane,
             None => {
-                let next = match facts.slot() {
-                    Slot::Nonce { .. } => {
-                        Some(reads.lane_nonce.expect("checked nonce slot reads its lane"))
-                    }
-                    Slot::Once { .. } => None,
-                };
                 let lane = self.lanes.insert(Lane {
                     key: lane_key,
-                    next,
                     txs: VecDeque::new(),
                     ready: 0,
                     wakeable: None,
@@ -762,8 +762,6 @@ mod tests {
         assert_eq!(admit(&world, &mut pool, &validity), Admission::Held);
         assert_eq!(pool.len(), 3);
         let mut better = TestTx::new(4, CAROL, 1);
-        better.key = U256::from(1);
-        better.nonce = 0;
         better.tip = 6;
         let (admission, fx) = admit_fx(&world, &mut pool, &better);
         assert_eq!(admission, Admission::Held);
