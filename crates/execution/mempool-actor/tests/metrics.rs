@@ -34,8 +34,9 @@ fn value(snapshot: &Snapshot, kind: MetricKind, name: &str, label: Option<&str>)
     }
 }
 
-/// A Ready admission shows in the size gauges and in the latency to Ready, a Parked one only
-/// in the gauges, and a build on a parent the node dropped is counted.
+/// A Ready admission shows in the size gauges and in the latency to Ready, a Parked one or a
+/// duplicate only in the gauges, a build's round trip is timed, and a build on a parent the
+/// node dropped is counted.
 #[tokio::test]
 async fn a_recorder_sees_admissions_and_a_build_on_a_dropped_parent() {
     let recorder = DebuggingRecorder::new();
@@ -53,7 +54,8 @@ async fn a_recorder_sees_admissions_and_a_build_on_a_dropped_parent() {
     // The second transaction leaves a nonce gap, so it is Parked.
     let txs =
         vec![transfer(&signer(0), 0, 2 * GWEI, GWEI), transfer(&signer(1), 1, 2 * GWEI, GWEI)];
-    assert_eq!(mempool.submit(txs).await, vec![Verdict::Held, Verdict::Held]);
+    assert_eq!(mempool.submit(txs.clone()).await, vec![Verdict::Held, Verdict::Held]);
+    assert_eq!(mempool.submit(txs).await, vec![Verdict::Held, Verdict::Held], "duplicates");
 
     let dropped = chain.tip_hash();
     let head = chain.extend_empty(dropped, 1);
@@ -74,6 +76,7 @@ async fn a_recorder_sees_admissions_and_a_build_on_a_dropped_parent() {
     assert_eq!(latencies, 1.0);
     let unknown = value(&snapshot, MetricKind::Counter, "mempool.build_parent_unknown", None);
     assert_eq!(unknown, 1.0);
+    assert_eq!(value(&snapshot, MetricKind::Histogram, "mempool.build_seconds", None), 1.0);
     mempool.stop();
     threads.join().unwrap();
 }

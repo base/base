@@ -11,9 +11,20 @@ use std::{
 };
 
 use alloy_primitives::{B256, TxHash};
-use base_mempool_actor::{BuildAttributes, Mempool, MempoolMetrics};
+use base_mempool::Status;
+use base_mempool_actor::{BuildAttributes, Mempool};
 use tokio::sync::oneshot;
 use tracing::warn;
+
+base_metrics::define_metrics! {
+    mempool,
+    struct = ShadowMetrics,
+    #[describe("Pool transactions the live block included in shadow mode: offered by the mempool's build of the block, or else by their status in the mempool when compared (a Ready one offered too late, a Parked one, or one it does not hold)")]
+    #[label(name = "status", default = ["offered", "ready", "parked", "absent"])]
+    shadow_included: counter,
+    #[describe("Shadow builds dropped because the shadow thread was busy with an earlier one")]
+    shadow_dropped: counter,
+}
 
 /// A build to compare: its parent, its attributes, and where the block's pool transactions
 /// arrive once it is built.
@@ -50,33 +61,43 @@ impl ShadowBuilds {
     ) -> Option<oneshot::Sender<Vec<TxHash>>> {
         let (included, receiver) = oneshot::channel();
         if self.requests.try_send((parent, attributes, receiver)).is_err() {
-            MempoolMetrics::shadow_dropped().increment(1);
+            ShadowMetrics::shadow_dropped().increment(1);
             return None;
         }
         Some(included)
     }
 
-    /// Builds each request on the mempool, timing the round trip, then counts the block's pool
-    /// transactions by whether the build offered them as Ready.
+    /// Builds each request on the mempool, then counts the block's pool transactions: those
+    /// the build offered, and the others by their status in the mempool now. A Parked one may
+    /// be one the block's own writes woke, and an absent one may have reached the node's pool
+    /// first; a Ready one was offered too late.
     fn run(mempool: &Mempool, requests: &Receiver<ShadowBuild>) {
+        let [offered_count, ready_count, parked_count, absent_count] =
+            ["offered", "ready", "parked", "absent"].map(ShadowMetrics::shadow_included);
         let mut last_log: Option<Instant> = None;
         while let Ok((parent, attributes, included)) = requests.recv() {
-            let start = Instant::now();
-            let view = mempool.build(parent, attributes);
-            MempoolMetrics::build_seconds().record(start.elapsed().as_secs_f64());
-            let Some(view) = view else { continue };
+            let Some(view) = mempool.build(parent, attributes) else { continue };
             let Ok(included) = included.blocking_recv() else { continue };
-            let ready: HashSet<TxHash> =
+            let offered: HashSet<TxHash> =
                 view.txs.iter().map(|candidate| candidate.tx.hash()).collect();
             for hash in included {
-                let offered = ready.contains(&hash);
-                MempoolMetrics::shadow_included(if offered { "true" } else { "false" })
-                    .increment(1);
-                if !offered && last_log.is_none_or(|at| at.elapsed() >= Self::LOG_INTERVAL) {
+                if offered.contains(&hash) {
+                    offered_count.increment(1);
+                    continue;
+                }
+                let record = mempool.get(&hash);
+                let (status, counter) = match record.as_ref().map(|record| record.status) {
+                    Some(Status::Ready) => ("ready", &ready_count),
+                    Some(Status::Parked) => ("parked", &parked_count),
+                    None => ("absent", &absent_count),
+                };
+                counter.increment(1);
+                if last_log.is_none_or(|at| at.elapsed() >= Self::LOG_INTERVAL) {
                     last_log = Some(Instant::now());
                     warn!(
                         tx = %hash,
-                        record = ?mempool.get(&hash),
+                        status,
+                        record = ?record,
                         "the block included a transaction the mempool did not offer"
                     );
                 }

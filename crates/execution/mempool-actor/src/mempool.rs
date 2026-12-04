@@ -219,7 +219,10 @@ impl Mempool {
     /// no pool transactions. Blocks until the actor answers, so call it from the payload job's
     /// blocking thread, never from an async task.
     pub fn build(&self, parent: B256, attributes: BuildAttributes) -> Option<BuildView> {
-        self.shared.mailbox.build(parent, attributes)
+        let start = Instant::now();
+        let view = self.shared.mailbox.build(parent, attributes);
+        MempoolMetrics::build_seconds().record(start.elapsed().as_secs_f64());
+        view
     }
 
     /// Reports a transaction that failed in a build on `parent`; the pool parks it. The

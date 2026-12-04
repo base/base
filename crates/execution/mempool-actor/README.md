@@ -73,13 +73,9 @@ Under the `mempool` scope, with the `metrics` feature (on by default): `alerts` 
 `build_parent_unknown`, `txs` by status (`ready`, `parked`), `busy` (submitted
 transactions answered busy because the check queue was full), and `ready_latency`: the
 seconds from a submission to its admission as Ready, the delay the pool adds before a build
-can take the transaction. Parked admissions are left out: they wait on the chain. The payload
-builder records `build_seconds`, the round trip of each build request. In shadow mode the node
-records `shadow_verdicts`: each builder submission by the answer of its own pool (`accepted`,
-which includes one it already held, or `rejected`) and the mempool's (`held`, `not_now`,
-`final`); `shadow_included`: each pool transaction of a block its own pool built, by whether
-the mempool's build of that block offered it as Ready (`ready` is `true` or `false`); and
-`shadow_dropped`: the builds the shadow thread was too busy to compare.
+can take the transaction. Parked admissions and duplicates are left out: the first wait on the
+chain, the second were offered when they first came. `build_seconds` is the round trip of
+each `Mempool::build`. The node's shadow mode records its own metrics, next to its code.
 
 ## API
 
