@@ -502,6 +502,41 @@ async fn once_on_a_transaction_waiting_on_two_writes_joins_after_the_second() ->
     Ok(())
 }
 
+/// One transfer writes the sender's nonce and the target's balance: the transaction waiting on
+/// both, filed under the first, is woken by that transfer and lands right after it.
+#[tokio::test]
+async fn once_on_a_transaction_waiting_on_two_keys_one_write_meets_joins_after_it()
+-> eyre::Result<()> {
+    let (instance, _, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let accounts = driver.fund_accounts(3, ONE_ETH).await?;
+    let writer = accounts[1].address();
+    let nonce = driver.provider().get_transaction_count(writer).await?;
+    let target = Address::random();
+    let waits = vec![
+        ValidityPredicate::Balance {
+            address: target,
+            op: ValidityOperator::GreaterThanOrEqual,
+            value: U256::from(1),
+        },
+        ValidityPredicate::Nonce {
+            address: writer,
+            op: ValidityOperator::Equal,
+            value: U256::from(nonce + 1),
+        },
+    ];
+    let backrun = transfer(&driver, &accounts[0], 10, Address::random(), 1).await;
+    let write = transfer(&driver, &accounts[1], 5, target, 1).await;
+    let after = transfer(&driver, &accounts[2], 1, Address::random(), 1).await;
+    let hashes =
+        submit(&driver, vec![(&backrun, waits), (&write, Vec::new()), (&after, Vec::new())])
+            .await?;
+
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), [hashes[1], hashes[0], hashes[2]]);
+    Ok(())
+}
+
 /// A Ready transaction whose condition a better-paying transaction of the same block falsifies
 /// is left out, unreported: the pool parks it from the next block, as its condition fails there.
 #[tokio::test]

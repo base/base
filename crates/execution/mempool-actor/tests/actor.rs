@@ -475,11 +475,11 @@ async fn a_report_parks_the_transaction_until_its_state_changes() {
     stop(mempool, threads);
 }
 
-/// A write to a key wakes the waiting transactions whose one unmet condition it makes true,
-/// each once per copy however often the key moves; a transaction with two unmet conditions is
-/// not listed.
+/// A write to a key wakes the waiting transactions filed under it whose condition it makes
+/// true, each once per copy however often the key moves. A transaction with two unmet
+/// conditions is filed under its first.
 #[tokio::test]
-async fn the_wake_index_lists_txs_waiting_on_one_state_condition() {
+async fn the_wake_index_files_each_tx_under_its_first_unmet_state_condition() {
     let chain = chain(BaseUpgrade::Jovian);
     let (mempool, threads) = start(&chain);
     let slot = StorageSlot { address: CONTRACT, slot: U256::from(7) };
@@ -504,12 +504,16 @@ async fn the_wake_index_lists_txs_waiting_on_one_state_condition() {
     assert!(view.txs.is_empty());
     let key = Key::Storage(slot);
     let mut waiters = mempool.waiters(key);
-    assert_eq!(waiters.len(), 2, "the transaction with two unmet conditions waits");
+    assert_eq!(waiters.len(), 3);
+    assert!(mempool.waiters(Key::Storage(StorageSlot { slot: U256::from(8), ..slot })).is_empty());
     assert!(waiters.wake(U256::ZERO, U256::from(5)).is_empty());
     let woken = waiters.wake(U256::ZERO, U256::from(1));
-    assert_eq!(woken.len(), 1);
-    assert_eq!(woken[0].tx.hash(), hash_of(&backrun));
-    assert!(woken[0].standing(view.env.base_fee).ready);
+    let mut hashes: Vec<_> = woken.iter().map(|wakeable| wakeable.tx.hash()).collect();
+    hashes.sort();
+    let mut expected = vec![hash_of(&backrun), hash_of(&both)];
+    expected.sort();
+    assert_eq!(hashes, expected);
+    assert!(woken.iter().all(|wakeable| wakeable.standing(view.env.base_fee).ready));
     let woken = waiters.wake(U256::from(1), U256::from(2));
     assert_eq!(woken.len(), 1, "the one that stops holding is not woken");
     assert_eq!(woken[0].tx.hash(), hash_of(&other));
@@ -517,16 +521,19 @@ async fn the_wake_index_lists_txs_waiting_on_one_state_condition() {
         assert!(waiters.wake(U256::from(value), U256::from((value + 1) % 3)).is_empty());
     }
     assert!(waiters.is_empty());
-    assert_eq!(mempool.waiters(key).len(), 2, "each build takes its own copy");
+    assert_eq!(mempool.waiters(key).len(), 3, "each build takes its own copy");
     assert!(mempool.waiters(Key::Balance(CONTRACT)).is_empty());
 
-    // A block that writes the slot makes one Ready: it leaves the index.
+    // A block that writes the slot makes one Ready, which leaves the index, and moves the
+    // transaction with two conditions under its other one.
     let written = chain.child(chain.tip_hash(), Vec::new(), |state| {
         state.set_storage(CONTRACT, slot.slot, U256::from(1));
     });
     advance(&mempool, &chain, written);
     assert_eq!(status(&mempool, &backrun), Some(Status::Ready));
     assert_eq!(mempool.waiters(key).len(), 1);
+    let second = mempool.waiters(Key::Storage(StorageSlot { slot: U256::from(8), ..slot }));
+    assert_eq!(second.len(), 1);
     stop(mempool, threads);
 }
 

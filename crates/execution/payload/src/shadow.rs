@@ -19,7 +19,7 @@ use tracing::warn;
 base_metrics::define_metrics! {
     mempool,
     struct = ShadowMetrics,
-    #[describe("Pool transactions the live block included in shadow mode: offered by the mempool's build of the block, or else by their status in the mempool when compared (a Ready one offered too late, a Parked one, or one it does not hold)")]
+    #[describe("Pool transactions the live block included in shadow mode: offered by the mempool's build of the block, or else by their status in the mempool when compared (a Ready one offered too late, a Parked one, or one it does not hold). The status is read once the block is sealed: a mempool that already applied the block no longer holds its transactions, so a real miss can count as absent")]
     #[label(name = "status", default = ["offered", "ready", "parked", "absent"])]
     shadow_included: counter,
     #[describe("Shadow builds dropped because the shadow thread was busy with an earlier one")]
@@ -70,7 +70,8 @@ impl ShadowBuilds {
     /// Builds each request on the mempool, then counts the block's pool transactions: those
     /// the build offered, and the others by their status in the mempool now. A Parked one may
     /// be one the block's own writes woke, and an absent one may have reached the node's pool
-    /// first; a Ready one was offered too late.
+    /// first, or the mempool may already have applied the sealed block; a Ready one was offered
+    /// too late.
     fn run(mempool: &Mempool, requests: &Receiver<ShadowBuild>) {
         let [offered_count, ready_count, parked_count, absent_count] =
             ["offered", "ready", "parked", "absent"].map(ShadowMetrics::shadow_included);

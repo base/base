@@ -7,9 +7,11 @@ use alloy_primitives::TxHash;
 
 use crate::{Entry, LaneKey, Predicate, Standing, Terms};
 
-/// A Parked transaction a block built on the head can make Ready with one write: the first
-/// Parked transaction of its lane, waiting only on one user condition on a state key. One with
-/// two unmet conditions waits for a block to meet one of them first.
+/// A Parked transaction a block built on the head can make Ready with its own writes: the first
+/// Parked transaction of its lane, waiting only on user conditions on state keys. It is filed
+/// under its first unmet condition alone, so a block wakes it at most once: when a write makes
+/// that condition true. If its other conditions do not hold by the time it comes up, it waits
+/// for the next block.
 #[derive(Debug)]
 pub struct Wakeable<T> {
     /// Its hash.

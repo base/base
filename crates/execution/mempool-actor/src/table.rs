@@ -61,7 +61,7 @@ impl Waiters {
 }
 
 /// The records, by hash and by sender, and the wake index: the Parked transactions a block's
-/// own writes can make Ready, each under the state key of the one condition it waits on.
+/// own writes can make Ready, each under the state key of its first unmet condition.
 #[derive(Debug, Default)]
 pub struct Records {
     by_hash: HashMap<TxHash, TxRecord>,

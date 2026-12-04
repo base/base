@@ -51,10 +51,12 @@ the change that replaced it.
   environment is the builder's `BuildAttributes` (timestamp, per-transaction gas limit) over
   the parent's (number, base fee, rollup fee prices, rules). While the block executes, the
   builder takes `Mempool::waiters(key)` on its first write to `key`: the Parked transactions
-  whose one unmet condition is on `key`, by threshold. `Waiters::wake(old, new)` removes and
+  that wait only on user conditions on state and whose first unmet one is on `key`, by
+  threshold. `Waiters::wake(old, new)` removes and
   returns those the write makes true, so a build wakes each at most once, and its waking work
-  is bounded by the number of wakeable transactions whatever its writes do. A transaction with
-  two unmet conditions waits for the next block. The actor keeps that index in the read table,
+  is bounded by the number of wakeable transactions whatever its writes do. A woken
+  transaction whose other conditions do not hold yet when it comes up waits for the next
+  block. The actor keeps that index in the read table,
   from the pool's `Effects::wake`.
   `Mempool::report` parks a transaction that failed in a build, Ready or woken; the builder
   reports every failure, and the pool alerts if the next block does not explain it.

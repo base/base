@@ -11,14 +11,16 @@ use base_mempool_actor::{
     test_utils::{CHAIN_ID, GWEI, MemoryChain, hash_of, signer, transfer, with_predicates},
 };
 use base_mempool_check::{Predicate, test_utils::MemoryState};
+use revm::database::{CacheDB, EmptyDB};
 use tokio::runtime::Runtime;
 
 const CONTRACT: Address = Address::repeat_byte(0xc0);
 const WAITING: u64 = 100;
 
-/// A block whose writes toggle a key many times wakes each transaction waiting on it once, so
+/// A block whose writes toggle a key many times wakes each transaction filed under it once, so
 /// its waking work is bounded by the number of waiting transactions, not by the number of
-/// writes. A transaction with a second unmet condition is not woken at all.
+/// writes. A transaction with a second unmet condition is filed under its first, woken once
+/// too, and its conditions do not hold when it comes up.
 #[test]
 fn toggling_a_key_wakes_each_waiting_transaction_once() {
     let mut state = MemoryState::default();
@@ -59,9 +61,19 @@ fn toggling_a_key_wakes_each_waiting_transaction_once() {
         selection.wake(key, U256::from(1), U256::ZERO);
     }
 
-    let woken: Vec<_> = core::iter::from_fn(|| selection.pop()).map(|c| c.tx.hash()).collect();
-    assert_eq!(woken.len(), WAITING as usize);
-    assert!(!woken.contains(&hash_of(&two_unmet)));
+    let woken: Vec<_> = core::iter::from_fn(|| selection.pop()).collect();
+    assert_eq!(woken.len(), WAITING as usize + 1);
+    let mut hashes: Vec<_> = woken.iter().map(|candidate| candidate.tx.hash()).collect();
+    hashes.sort();
+    hashes.dedup();
+    assert_eq!(hashes.len(), woken.len(), "each is woken once");
+
+    let mut db = CacheDB::new(EmptyDB::default());
+    db.insert_account_storage(CONTRACT, U256::from(7), U256::from(1)).unwrap();
+    for candidate in &woken {
+        let holds = MempoolSelection::conditions_hold(&candidate.preds, &mut db).unwrap();
+        assert_eq!(holds, candidate.tx.hash() != hash_of(&two_unmet));
+    }
     mempool.stop();
     threads.join().unwrap();
 }
