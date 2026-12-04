@@ -160,6 +160,16 @@ impl<P: EngineProtocol> EngineApi<P> {
         .await?)
     }
 
+    /// Sends one JSON-RPC request over the Engine endpoint (the authenticated server, which
+    /// also serves `eth_`).
+    pub async fn request<R: jsonrpsee::core::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: jsonrpsee::core::params::ArrayParams,
+    ) -> Result<R, jsonrpsee::core::ClientError> {
+        jsonrpsee::core::client::ClientT::request(&self.client().await, method, params).await
+    }
+
     /// Update forkchoice on the Engine API
     pub async fn update_forkchoice(
         &self,
@@ -167,6 +177,19 @@ impl<P: EngineProtocol> EngineApi<P> {
         new_head: B256,
         payload_attributes: Option<<BaseEngineTypes as PayloadTypes>::PayloadAttributes>,
     ) -> eyre::Result<ForkchoiceUpdated> {
+        self.update_forkchoice_with_labels(current_head, new_head, None, payload_attributes).await
+    }
+
+    /// Update forkchoice on the Engine API with `labels` as the safe and finalized hashes
+    /// (`B256::ZERO` leaves a label unset), or `current_head` for both when `None`.
+    pub async fn update_forkchoice_with_labels(
+        &self,
+        current_head: B256,
+        new_head: B256,
+        labels: Option<(B256, B256)>,
+        payload_attributes: Option<<BaseEngineTypes as PayloadTypes>::PayloadAttributes>,
+    ) -> eyre::Result<ForkchoiceUpdated> {
+        let (safe, finalized) = labels.unwrap_or((current_head, current_head));
         debug!(
             "Updating forkchoice at {} (current: {}, new: {})",
             chrono::Utc::now(),
@@ -177,8 +200,8 @@ impl<P: EngineProtocol> EngineApi<P> {
             &self.client().await,
             ForkchoiceState {
                 head_block_hash: new_head,
-                safe_block_hash: current_head,
-                finalized_block_hash: current_head,
+                safe_block_hash: safe,
+                finalized_block_hash: finalized,
             },
             payload_attributes,
         )

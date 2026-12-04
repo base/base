@@ -6,7 +6,7 @@ use base_batcher_cli::BatcherArgs;
 use base_cli_utils::RuntimeManager;
 use base_execution_cli::{
     chainspec::BaseChainSpecParser,
-    commands::{MaintenanceCommand, base_proofs},
+    commands::{ArchiveBackfillCommand, MaintenanceCommand, base_proofs},
 };
 use clap::Subcommand;
 
@@ -63,6 +63,10 @@ pub(crate) enum BaseCommand {
     /// Snapshot manifest generation and download utilities (uses its own --chain flag).
     #[command(name = "snapshot")]
     Snapshot(Box<SnapshotCommand>),
+    /// Export finalized history from an archival datadir into the Exoware archive (uses its own
+    /// --chain flag).
+    #[command(name = "archive-backfill")]
+    ArchiveBackfill(Box<ArchiveBackfillCommand>),
 }
 
 impl BaseCommand {
@@ -101,6 +105,10 @@ impl BaseCommand {
                 chain_resolver.reject_for_reth_command("base snapshot")?;
                 snapshot.command.run()
             }
+            Self::ArchiveBackfill(command) => {
+                chain_resolver.reject_for_reth_command("base archive-backfill")?;
+                MaintenanceCommand::ArchiveBackfill(command).run_with_default_runner()
+            }
         }
     }
 }
@@ -111,9 +119,9 @@ mod tests {
 
     use clap::Parser;
 
-    use crate::cli::BaseCli;
     #[cfg(feature = "reth-commands")]
     use crate::config::ChainResolver;
+    use crate::{cli::BaseCli, commands::BaseCommand};
 
     #[test]
     fn rejects_legacy_node_rpc_path() {
@@ -152,6 +160,42 @@ mod tests {
         let err = BaseCli::try_parse_from(["base", "snapshot", "--help"]).unwrap_err();
 
         assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+    }
+
+    /// `base archive-backfill` parses the datadir, its own chain and the archive flags.
+    #[test]
+    fn parses_archive_backfill() {
+        let cli = BaseCli::try_parse_from([
+            "base",
+            "archive-backfill",
+            "--chain",
+            "dev",
+            "--datadir",
+            "/data",
+            "--archive.exoware.url",
+            "http://store:8080",
+            "--archive.exoware.namespace",
+            "backfill/",
+        ])
+        .unwrap();
+
+        let BaseCommand::ArchiveBackfill(command) = cli.command else {
+            panic!("expected archive-backfill command");
+        };
+        assert_eq!(
+            command.backfill.archive.archive_exoware_url.as_deref(),
+            Some("http://store:8080"),
+            "the store url reaches the backfill args"
+        );
+        assert_eq!(
+            command.backfill.archive.archive_exoware_namespace, "backfill/",
+            "the namespace reaches the backfill args"
+        );
+        assert_eq!(
+            command.read_only_config().db_dir,
+            std::path::PathBuf::from("/data/db"),
+            "the datadir resolves to its db dir"
+        );
     }
 
     #[cfg(not(feature = "reth-commands"))]
