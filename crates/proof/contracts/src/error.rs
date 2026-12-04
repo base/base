@@ -72,6 +72,16 @@ impl ContractError {
         source.as_revert_data().is_some_and(|data| !data.is_empty())
     }
 
+    /// Returns whether a contract call reverted with the custom error whose selector is
+    /// `selector`.
+    #[must_use]
+    pub fn is_revert_with(&self, selector: [u8; 4]) -> bool {
+        let Self::Call { source, .. } = self else {
+            return false;
+        };
+        source.as_revert_data().is_some_and(|data| data.starts_with(&selector))
+    }
+
     /// Returns whether a call failed in the transport layer and may succeed on retry.
     ///
     /// Covers HTTP 429/5xx responses and connection-level failures. JSON-RPC error responses,
@@ -163,6 +173,28 @@ mod tests {
         let error = ContractError::call("probe failed", source);
         assert!(!error.is_missing_method());
         assert!(error.is_execution_revert());
+    }
+
+    #[test]
+    fn revert_with_matches_only_the_reverted_selector() {
+        let revert = |data: &str| {
+            ContractError::call(
+                "resolve simulation failed",
+                AlloyContractError::TransportError(alloy_transport::TransportError::ErrorResp(
+                    serde_json::from_str(&format!(
+                        r#"{{"code":3,"message":"execution reverted","data":"{data}"}}"#
+                    ))
+                    .unwrap(),
+                )),
+            )
+        };
+
+        assert!(revert("0x12345678").is_revert_with([0x12, 0x34, 0x56, 0x78]));
+        assert!(!revert("0x12345678").is_revert_with([0xde, 0xad, 0xbe, 0xef]));
+        assert!(!revert("0x").is_revert_with([0x12, 0x34, 0x56, 0x78]));
+        assert!(
+            !ContractError::validation("invalid value").is_revert_with([0x12, 0x34, 0x56, 0x78])
+        );
     }
 
     #[test]

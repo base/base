@@ -25,8 +25,8 @@ use tokio::time::{sleep, timeout};
 use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::{
-    ProofSessionHandle, ProofSubmitterRequest, ZkProofRequestKind, ZkProver, ZkProverError,
-    ZkSessionState,
+    ProofJobAttempt, ProofSessionHandle, ProofSubmitterRequest, ZkProofRequestKind, ZkProver,
+    ZkProverError, ZkSessionState,
 };
 
 /// Minimum delay between backend session polls.
@@ -44,6 +44,8 @@ pub const DEFAULT_PROOF_GENERATOR_HEARTBEAT_FAILURE_DRAIN_TIMEOUT: Duration =
 pub struct ProofGeneratorRequest {
     /// Common worker claim metadata.
     pub claim: ClaimedProofJobMetadata,
+    /// Prover-service job attempt the claim belongs to.
+    pub job_attempt: ProofJobAttempt,
     /// Server-issued claim lease expiry from the claim / latest heartbeat.
     pub lock_expires_at: Option<DateTime<Utc>>,
     /// Concrete ZK proof request.
@@ -55,6 +57,7 @@ impl TryFrom<ProofJob> for ProofGeneratorRequest {
 
     fn try_from(job: ProofJob) -> Result<Self, Self::Error> {
         let claim = ClaimedProofJobMetadata::from_job(&job)?;
+        let job_attempt = ProofJobAttempt::from(&job);
         let lock_expires_at = job.lock_expires_at;
 
         let request = match job.request.request {
@@ -67,7 +70,7 @@ impl TryFrom<ProofJob> for ProofGeneratorRequest {
             }
         };
 
-        Ok(Self { claim, lock_expires_at, request })
+        Ok(Self { claim, job_attempt, lock_expires_at, request })
     }
 }
 
@@ -276,7 +279,7 @@ where
                 &handle,
                 SessionType::Stark,
                 prover,
-                prover.submit(range_request, &request.claim.session_id),
+                prover.submit(range_request, &request.claim.session_id, &request.job_attempt),
             )
             .await?;
 
@@ -293,6 +296,7 @@ where
                         prover.submit_next(
                             proof_request,
                             &request.claim.session_id,
+                            &request.job_attempt,
                             &range_session_id,
                         ),
                     )
@@ -678,4 +682,54 @@ pub enum ProofGeneratorError {
         #[source]
         source: ProofSubmitterError,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use base_prover_service_protocol::{
+        ProofJobStatus, ProofRequest, ProofRequestKind, ZkProofRequest, ZkVm,
+    };
+
+    use super::*;
+
+    fn claimed_job(created_at: DateTime<Utc>, retry_count: u32) -> ProofJob {
+        ProofJob {
+            session_id: "session-1".to_owned(),
+            status: ProofJobStatus::Claimed,
+            request: ProofRequest {
+                session_id: "session-1".to_owned(),
+                request: ProofRequestKind::Compressed(ZkProofRequest {
+                    start_block_number: 10,
+                    number_of_blocks_to_prove: 2,
+                    sequence_window: None,
+                    l1_head: None,
+                    schedule_l2_block_number: None,
+                    intermediate_block_interval: NonZeroU64::MIN,
+                    zk_vm: ZkVm::Sp1,
+                    zk_backend: ZkBackend::Cluster,
+                }),
+            },
+            attempt: 3,
+            retry_count,
+            lock_id: Some("lock-1".to_owned()),
+            worker_id: Some("worker-1".to_owned()),
+            lock_expires_at: None,
+            created_at,
+            updated_at: created_at,
+            completed_at: None,
+            error_message: None,
+        }
+    }
+
+    #[test]
+    fn request_carries_the_claimed_job_attempt() {
+        let created_at = DateTime::from_timestamp_nanos(1_700_000_000_123_456_000);
+
+        let request = ProofGeneratorRequest::try_from(claimed_job(created_at, 2))
+            .expect("claimed zk job should convert");
+
+        assert_eq!(request.job_attempt, ProofJobAttempt { created_at, retry_count: 2 });
+    }
 }

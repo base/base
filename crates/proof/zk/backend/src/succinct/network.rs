@@ -9,7 +9,7 @@ use std::{fmt, sync::Arc, time::Duration};
 
 use alloy_primitives::B256;
 use async_trait::async_trait;
-use base_proof_zk_host::{ZkProver, ZkProverError, ZkSessionState};
+use base_proof_zk_host::{ProofJobAttempt, ZkProver, ZkProverError, ZkSessionState};
 use base_prover_service_protocol::{
     ProofResult, SessionType, SnarkPlonkProofRequest, SnarkPlonkProofResult, ZkProofRequest,
     ZkProofResult, ZkVm,
@@ -272,7 +272,17 @@ impl NetworkZkProver {
                 "proof unfulfillable, execution_status={}",
                 status.execution_status()
             )),
-            Ok(_) => ZkSessionState::Running,
+            Ok(FulfillmentStatus::Reverted) => {
+                ZkSessionState::Failed("proof request reverted".to_string())
+            }
+            Ok(FulfillmentStatus::Expired) => {
+                ZkSessionState::Failed("proof request expired".to_string())
+            }
+            Ok(
+                FulfillmentStatus::UnspecifiedFulfillmentStatus
+                | FulfillmentStatus::Requested
+                | FulfillmentStatus::Assigned,
+            ) => ZkSessionState::Running,
             Err(_) => ZkSessionState::Failed(format!(
                 "unknown network proof fulfillment status: {}",
                 status.fulfillment_status()
@@ -422,6 +432,7 @@ impl ZkProver for NetworkZkProver {
         &self,
         request: &ZkProofRequest,
         request_session_id: &str,
+        _job_attempt: &ProofJobAttempt,
     ) -> Result<String, ZkProverError> {
         self.submit_range_proof(request, request_session_id).await
     }
@@ -430,6 +441,7 @@ impl ZkProver for NetworkZkProver {
         &self,
         request: &SnarkPlonkProofRequest,
         request_session_id: &str,
+        _job_attempt: &ProofJobAttempt,
         completed_backend_session_id: &str,
     ) -> Result<String, ZkProverError> {
         self.submit_aggregation_proof(request, request_session_id, completed_backend_session_id)
@@ -481,5 +493,36 @@ impl ZkProver for NetworkZkProver {
             SessionType::Snark => Ok(ProofResult::SnarkPlonk(SnarkPlonkProofResult { proof })),
             SessionType::Stark => Ok(ProofResult::Compressed(proof)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use sp1_sdk::network::proto::auction_types;
+
+    use super::*;
+
+    #[rstest]
+    #[case::unspecified(FulfillmentStatus::UnspecifiedFulfillmentStatus, ZkSessionState::Running)]
+    #[case::requested(FulfillmentStatus::Requested, ZkSessionState::Running)]
+    #[case::assigned(FulfillmentStatus::Assigned, ZkSessionState::Running)]
+    #[case::fulfilled(FulfillmentStatus::Fulfilled, ZkSessionState::Completed)]
+    #[case::unfulfillable(FulfillmentStatus::Unfulfillable, ZkSessionState::Failed(String::new()))]
+    #[case::reverted(FulfillmentStatus::Reverted, ZkSessionState::Failed(String::new()))]
+    #[case::expired(FulfillmentStatus::Expired, ZkSessionState::Failed(String::new()))]
+    fn session_state_maps_fulfillment_status(
+        #[case] fulfillment_status: FulfillmentStatus,
+        #[case] expected: ZkSessionState,
+    ) {
+        let status =
+            GetProofRequestStatusResponse::Auction(auction_types::GetProofRequestStatusResponse {
+                fulfillment_status: fulfillment_status.into(),
+                ..Default::default()
+            });
+
+        let state = NetworkZkProver::session_state(&status);
+
+        assert_eq!(std::mem::discriminant(&state), std::mem::discriminant(&expected), "{state:?}");
     }
 }

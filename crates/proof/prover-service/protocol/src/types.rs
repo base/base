@@ -431,6 +431,13 @@ pub struct ProofJob {
     pub request: ProofRequest,
     /// Current attempt number.
     pub attempt: u32,
+    /// Number of times the request was requeued after failing or getting stuck.
+    ///
+    /// Unlike `attempt`, this does not change when a worker reclaims an expired lock, so it
+    /// identifies one requeue of the request together with `created_at`. Payloads from servers
+    /// that predate this field decode it as `0`.
+    #[serde(default)]
+    pub retry_count: u32,
     /// Server-issued lock identifier, if the job is claimed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lock_id: Option<String>,
@@ -979,6 +986,45 @@ mod tests {
                 zk_backend: ZkBackend::Cluster,
             }
         );
+    }
+
+    #[test]
+    fn proof_job_without_retry_count_decodes_as_zero() {
+        let now = Utc::now();
+        let job = ProofJob {
+            session_id: "session-1".to_owned(),
+            status: ProofJobStatus::Claimed,
+            request: ProofRequest {
+                session_id: "session-1".to_owned(),
+                request: ProofRequestKind::Compressed(ZkProofRequest {
+                    start_block_number: 10,
+                    number_of_blocks_to_prove: 20,
+                    sequence_window: None,
+                    l1_head: None,
+                    schedule_l2_block_number: None,
+                    intermediate_block_interval: NonZeroU64::new(10).unwrap(),
+                    zk_vm: ZkVm::Sp1,
+                    zk_backend: ZkBackend::Cluster,
+                }),
+            },
+            attempt: 1,
+            retry_count: 2,
+            lock_id: Some("lock-1".to_owned()),
+            worker_id: Some("worker-1".to_owned()),
+            lock_expires_at: None,
+            created_at: now,
+            updated_at: now,
+            completed_at: None,
+            error_message: None,
+        };
+        let mut value = serde_json::to_value(&job).expect("proof job should serialize");
+        assert_eq!(value["retry_count"], json!(2));
+        value.as_object_mut().expect("proof job serializes as an object").remove("retry_count");
+
+        let decoded: ProofJob =
+            serde_json::from_value(value).expect("proof job from an older server should decode");
+
+        assert_eq!(decoded, ProofJob { retry_count: 0, ..job });
     }
 
     #[test]

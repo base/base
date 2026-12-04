@@ -71,6 +71,12 @@ pub struct MockGameState {
     pub is_finalized: bool,
     /// Current anchor root returned by the `AnchorStateRegistry`.
     pub anchor_root: AnchorRoot,
+    /// Selector of the custom error a simulated `resolve()` reverts with (`None` succeeds).
+    pub resolve_revert: Option<[u8; 4]>,
+    /// Status a simulated `resolve()` returns when it does not revert.
+    pub resolve_status: GameStatus,
+    /// Whether reading `status` fails with an RPC error.
+    pub status_read_fails: bool,
 }
 
 impl Default for MockGameState {
@@ -97,6 +103,9 @@ impl Default for MockGameState {
             anchor_state_registry: Address::ZERO,
             is_finalized: true,
             anchor_root: AnchorRoot { root: B256::ZERO, l2_block_number: 0 },
+            resolve_revert: None,
+            resolve_status: GameStatus::ChallengerWins,
+            status_read_fails: false,
         }
     }
 }
@@ -112,12 +121,27 @@ pub struct MockDisputeGameFactory {
     pub games: Mutex<Vec<GameAtIndex>>,
     /// Games keyed by `(game_type, root_claim, extra_data)` for UUID lookups.
     pub uuid_games: Mutex<HashMap<(u32, B256, Bytes), Address>>,
+    /// Number of times `game_at_index` yields to the runtime before answering, per index, so
+    /// tests can make concurrent lookups complete out of index order.
+    pub index_yields: Mutex<HashMap<u64, usize>>,
+    /// Number of `game_at_index` calls, used by tests that bound factory reads.
+    pub game_at_index_reads: Mutex<usize>,
 }
 
 impl MockDisputeGameFactory {
     /// Creates a new mock from an initial set of games.
     pub fn new(games: Vec<GameAtIndex>) -> Self {
-        Self { games: Mutex::new(games), uuid_games: Mutex::new(HashMap::new()) }
+        Self {
+            games: Mutex::new(games),
+            uuid_games: Mutex::new(HashMap::new()),
+            index_yields: Mutex::new(HashMap::new()),
+            game_at_index_reads: Mutex::new(0),
+        }
+    }
+
+    /// Returns how many times `game_at_index` was called.
+    pub fn game_at_index_read_count(&self) -> usize {
+        *self.game_at_index_reads.lock().unwrap()
     }
 
     /// Appends a single game to the factory.
@@ -144,6 +168,11 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
     }
 
     async fn game_at_index(&self, index: u64) -> Result<GameAtIndex, ContractError> {
+        let yields = self.index_yields.lock().unwrap().get(&index).copied().unwrap_or_default();
+        for _ in 0..yields {
+            tokio::task::yield_now().await;
+        }
+        *self.game_at_index_reads.lock().unwrap() += 1;
         self.games
             .lock()
             .unwrap()
@@ -235,10 +264,16 @@ pub struct MockAggregateVerifier {
     pub games: Mutex<HashMap<Address, MockGameState>>,
     /// Addresses passed to `game_info`, used by tests that assert cached reads.
     pub game_info_reads: Mutex<Vec<Address>>,
+    /// Addresses passed to `parent_address`, used by tests that assert read counts.
+    pub parent_address_reads: Mutex<Vec<Address>>,
+    /// Addresses passed to `resolved_at` and `game_over`, used by tests that assert reads.
+    pub resolution_reads: Mutex<Vec<Address>>,
     /// Addresses passed to `status`, used by tests that assert cached reads.
     pub status_reads: Mutex<Vec<Address>>,
     /// Addresses passed to `delayed_weth`, used by tests that assert cached reads.
     pub delayed_weth_reads: Mutex<Vec<Address>>,
+    /// Addresses passed to `simulate_resolve`, used by tests that assert simulations.
+    pub resolve_simulations: Mutex<Vec<Address>>,
     /// Addresses passed to the interval reads, used by tests that assert read counts.
     pub intermediate_block_interval_reads: Mutex<Vec<Address>>,
     /// `(block_interval, intermediate_block_interval)` returned for starting blocks
@@ -257,8 +292,11 @@ impl MockAggregateVerifier {
         Self {
             games: Mutex::new(games),
             game_info_reads: Mutex::new(Vec::new()),
+            parent_address_reads: Mutex::new(Vec::new()),
+            resolution_reads: Mutex::new(Vec::new()),
             status_reads: Mutex::new(Vec::new()),
             delayed_weth_reads: Mutex::new(Vec::new()),
+            resolve_simulations: Mutex::new(Vec::new()),
             intermediate_block_interval_reads: Mutex::new(Vec::new()),
             intervals: (10, 5),
             fast_activation_block: u64::MAX,
@@ -341,12 +379,22 @@ impl AggregateVerifierClient for MockAggregateVerifier {
         self.get(game_address, |s| s.game_info)
     }
 
+    async fn parent_address(&self, game_address: Address) -> Result<Address, ContractError> {
+        self.parent_address_reads.lock().unwrap().push(game_address);
+        self.get(game_address, |s| s.game_info.parent_address)
+    }
+
     async fn game_type(&self, _game_address: Address) -> Result<u32, ContractError> {
         Ok(1)
     }
 
     async fn status(&self, game_address: Address) -> Result<GameStatus, ContractError> {
         self.status_reads.lock().unwrap().push(game_address);
+        if self.get(game_address, |s| s.status_read_fails)? {
+            return Err(ContractError::Validation(format!(
+                "status read failed for {game_address}"
+            )));
+        }
         self.get(game_address, |s| s.status)
     }
 
@@ -417,11 +465,31 @@ impl AggregateVerifierClient for MockAggregateVerifier {
     }
 
     async fn game_over(&self, game_address: Address) -> Result<bool, ContractError> {
+        self.resolution_reads.lock().unwrap().push(game_address);
         self.get(game_address, |s| s.game_over)
     }
 
     async fn resolved_at(&self, game_address: Address) -> Result<u64, ContractError> {
+        self.resolution_reads.lock().unwrap().push(game_address);
         self.get(game_address, |s| s.resolved_at)
+    }
+
+    async fn simulate_resolve(&self, game_address: Address) -> Result<GameStatus, ContractError> {
+        self.resolve_simulations.lock().unwrap().push(game_address);
+        let (revert, status) = self.get(game_address, |s| (s.resolve_revert, s.resolve_status))?;
+        let Some(selector) = revert else {
+            return Ok(status);
+        };
+        let data = format!(
+            r#"{{"code":3,"message":"execution reverted","data":"{}"}}"#,
+            Bytes::from(selector)
+        );
+        Err(ContractError::call(
+            "resolve simulation failed",
+            alloy_contract::Error::TransportError(alloy_transport::TransportError::ErrorResp(
+                serde_json::from_str(&data).expect("revert payload must parse"),
+            )),
+        ))
     }
 
     async fn bond_recipient(&self, game_address: Address) -> Result<Address, ContractError> {
@@ -829,6 +897,9 @@ pub struct MockTxManager {
     pub responses: Arc<Mutex<VecDeque<SendResponse>>>,
     /// Transaction candidates submitted through [`send`](TxManager::send).
     pub calls: Arc<Mutex<Vec<TxCandidate>>>,
+    /// Verifier whose games resolve when a successful transaction is sent to them, as a
+    /// `resolve()` transaction does onchain. Unset, sent transactions change no game state.
+    pub resolving: Option<Arc<MockAggregateVerifier>>,
 }
 
 impl MockTxManager {
@@ -842,7 +913,15 @@ impl MockTxManager {
         Self {
             responses: Arc::new(Mutex::new(VecDeque::from(responses))),
             calls: Arc::new(Mutex::new(Vec::new())),
+            resolving: None,
         }
+    }
+
+    /// Makes every successful transaction sent to a game of `verifier` resolve that game.
+    #[must_use]
+    pub fn resolving(mut self, verifier: Arc<MockAggregateVerifier>) -> Self {
+        self.resolving = Some(verifier);
+        self
     }
 
     /// Returns the recorded transaction candidates.
@@ -853,8 +932,21 @@ impl MockTxManager {
 
 impl TxManager for MockTxManager {
     async fn send(&self, candidate: TxCandidate) -> SendResponse {
+        let target = candidate.to;
         self.calls.lock().unwrap().push(candidate);
-        self.responses.lock().unwrap().pop_front().expect("MockTxManager has no more responses")
+        let response = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("MockTxManager has no more responses");
+        if let (Some(verifier), Some(target), Ok(receipt)) = (&self.resolving, target, &response)
+            && receipt.inner.status()
+            && let Some(game) = verifier.games.lock().unwrap().get_mut(&target)
+        {
+            game.resolved_at = 1;
+        }
+        response
     }
 
     async fn send_async(&self, _candidate: TxCandidate) -> SendHandle {

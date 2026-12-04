@@ -178,6 +178,10 @@ impl GossipTransport for NetworkHandler {
                     self.gossip.redial_trusted_peers();
                 }
             }
+
+            // Give the actor's select a chance to poll its other branches before processing
+            // another transport event. A swarm event need not consume Tokio's task budget.
+            tokio::task::yield_now().await;
         }
     }
 

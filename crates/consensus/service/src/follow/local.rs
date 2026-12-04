@@ -1,6 +1,6 @@
 use std::{fmt::Debug, sync::Arc};
 
-use alloy_eips::BlockNumberOrTag;
+use alloy_eips::{BlockNumHash, BlockNumberOrTag};
 use alloy_primitives::B256;
 use alloy_provider::{Provider, RootProvider};
 use async_trait::async_trait;
@@ -14,6 +14,8 @@ use crate::follow::error::FollowError;
 #[derive(Debug, Deserialize)]
 struct ProofsSyncStatus {
     latest: Option<u64>,
+    #[serde(rename = "latestHash")]
+    latest_hash: Option<B256>,
 }
 
 #[cfg_attr(test, mockall::automock)]
@@ -24,6 +26,8 @@ pub(super) trait FollowLocalClient: Debug + Send + Sync {
     async fn l1_block_hash(&self, number: u64) -> Result<Option<B256>, FollowError>;
 
     async fn proofs_latest(&self) -> Result<Option<u64>, FollowError>;
+
+    async fn proofs_tip(&self) -> Result<Option<BlockNumHash>, FollowError>;
 }
 
 #[derive(Clone, Debug)]
@@ -80,5 +84,31 @@ impl FollowLocalClient for LocalL2Client {
             .await
             .map(|status| status.latest)
             .map_err(FollowError::ProofsStatus)
+    }
+
+    async fn proofs_tip(&self) -> Result<Option<BlockNumHash>, FollowError> {
+        self.provider
+            .raw_request::<_, ProofsSyncStatus>("debug_proofsSyncStatus".into(), ())
+            .await
+            .map(|status| {
+                status
+                    .latest
+                    .zip(status.latest_hash)
+                    .map(|(number, hash)| BlockNumHash { number, hash })
+            })
+            .map_err(FollowError::ProofsStatus)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_proof_status_has_no_verified_tip_hash() {
+        let status: ProofsSyncStatus =
+            serde_json::from_str(r#"{"earliest":1,"latest":12}"#).expect("legacy proof status");
+        assert_eq!(status.latest, Some(12));
+        assert_eq!(status.latest_hash, None);
     }
 }

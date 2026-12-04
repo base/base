@@ -214,6 +214,7 @@ impl TryFrom<ProofJob> for ProtocolProofJob {
             status: job.job_status.into(),
             request,
             attempt: u32::try_from(job.attempt).unwrap_or(0),
+            retry_count: u32::try_from(job.retry_count).unwrap_or(0),
             lock_id: job.lock_id.map(|id| id.to_string()),
             worker_id: job.worker_id,
             lock_expires_at: job.lock_expires_at,
@@ -298,6 +299,7 @@ mod tests {
             tee_kind: None,
             job_status: ProofJobStatus::Claimed,
             attempt: 2,
+            retry_count: 3,
             worker_id: Some("worker-1".to_owned()),
             lock_id: Some(Uuid::new_v4()),
             lock_expires_at: Some(now),
@@ -412,6 +414,7 @@ mod tests {
         assert_eq!(protocol.session_id, "session-1");
         assert_eq!(protocol.status, ProtocolProofJobStatus::Claimed);
         assert_eq!(protocol.attempt, 2);
+        assert_eq!(protocol.retry_count, 3);
         assert_eq!(protocol.worker_id.as_deref(), Some("worker-1"));
         assert_eq!(protocol.lock_id, lock_id.map(|id| id.to_string()));
         assert!(matches!(protocol.request.request, ProofRequestKind::Compressed(_)));

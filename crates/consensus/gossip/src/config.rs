@@ -1,6 +1,6 @@
 //! Gossipsub Config
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::{cell::RefCell, num::NonZeroUsize, time::Duration};
 
 use libp2p::{
     connection_limits::ConnectionLimits,
@@ -59,6 +59,13 @@ const DOMAIN_INVALID_SNAPPY: [u8; 4] = [0x0, 0x0, 0x0, 0x0];
 
 /// Domain tag for valid snappy messages in gossip message IDs.
 const DOMAIN_VALID_SNAPPY: [u8; 4] = [0x1, 0x0, 0x0, 0x0];
+
+// Larger messages use a temporary buffer so they cannot raise the retained memory per thread.
+const MAX_RETAINED_SNAPPY_BYTES: usize = 1 << 20;
+
+thread_local! {
+    static MESSAGE_ID_SNAPPY_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// The default maximum number of peers to retain identify metadata for.
 pub const DEFAULT_MAX_IDENTIFY_PEERSTORE_PEERS: NonZeroUsize =
@@ -205,15 +212,28 @@ fn compute_message_id(msg: &Message) -> MessageId {
             warn!(target: "cfg", declared, max = MAX_GOSSIP_SIZE, "Rejecting oversized snappy message");
             invalid_snappy_id(msg)
         }
-        Ok(_) => {
-            let mut decoder = Decoder::new();
-            decoder.decompress_vec(&msg.data).map_or_else(
-                |_| {
-                    warn!(target: "cfg", "Failed to decompress message, using invalid snappy");
-                    invalid_snappy_id(msg)
-                },
-                |data| message_id_hash(msg, &DOMAIN_VALID_SNAPPY, &data),
-            )
+        Ok(declared) => {
+            let decode_and_hash = |output: &mut [u8]| {
+                Decoder::new()
+                    .decompress(&msg.data, output)
+                    .map(|written| message_id_hash(msg, &DOMAIN_VALID_SNAPPY, &output[..written]))
+            };
+            let result = if declared <= MAX_RETAINED_SNAPPY_BYTES {
+                MESSAGE_ID_SNAPPY_BUFFER.with(|buffer| {
+                    let mut buffer = buffer.borrow_mut();
+                    if buffer.len() < declared {
+                        // Grow geometrically without exceeding the power-of-two retention limit.
+                        buffer.resize(declared.next_power_of_two(), 0);
+                    }
+                    decode_and_hash(&mut buffer)
+                })
+            } else {
+                decode_and_hash(&mut vec![0; declared])
+            };
+            result.unwrap_or_else(|_| {
+                warn!(target: "cfg", "Failed to decompress message, using invalid snappy");
+                invalid_snappy_id(msg)
+            })
         }
         Err(_) => {
             warn!(target: "cfg", "Failed to read snappy preamble, using invalid snappy");
@@ -311,6 +331,25 @@ mod tests {
         ];
 
         assert_eq!(compute_message_id(&msg).0, expected);
+    }
+
+    #[test]
+    fn message_ids_match_decoded_bytes_across_buffer_sizes() {
+        let cfg = default_config();
+        let mut encoder = snap::raw::Encoder::new();
+        for size in [1 << 20, 5, 0, (1 << 20) + 1, 17] {
+            let payload = vec![42; size];
+            let msg = Message {
+                source: None,
+                data: encoder.compress_vec(&payload).unwrap(),
+                sequence_number: None,
+                topic: libp2p::gossipsub::TopicHash::from_raw("test"),
+            };
+            assert_eq!(
+                cfg.message_id(&msg).0,
+                message_id_hash(&msg, &DOMAIN_VALID_SNAPPY, &payload)
+            );
+        }
     }
 
     #[test]

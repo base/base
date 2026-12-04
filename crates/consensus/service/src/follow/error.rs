@@ -73,6 +73,14 @@ pub enum FollowError {
         remote: B256,
     },
 
+    /// The local engine did not confirm the expected inserted head.
+    #[error("engine did not confirm follow payload {0}")]
+    InsertNotConfirmed(B256),
+
+    /// Reconciliation could not find a shared ancestor within its safety boundary.
+    #[error("no common follow-mode ancestor at or above block {0}")]
+    ReconciliationFloor(u64),
+
     /// The local engine rejected a follow-mode task.
     #[error("engine task failed with {severity} severity: {error}")]
     EngineTask {

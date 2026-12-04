@@ -74,6 +74,9 @@ pub use cursor_cache::{
     CursorMemo, CursorOp, CursorResultCache, CursorResultMap,
 };
 
+mod scoped_storage;
+pub use scoped_storage::{ScopedStorageHashedCursor, ScopedStorageHashedCursorFactory};
+
 pub mod error;
 pub use error::{BaseProofsStorageError, BaseProofsStorageResult};
 
