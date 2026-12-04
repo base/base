@@ -2,8 +2,8 @@
 
 mod rpc;
 pub use rpc::{
-    BuilderApiImpl, BuilderApiServer, InsertMetering, MAX_VALIDATED_INSERT_BATCH,
-    is_already_imported_rejection,
+    BuilderApiImpl, BuilderApiServer, InsertMetering, MAX_SNAPSHOT_PAGE,
+    MAX_VALIDATED_INSERT_BATCH, is_already_imported_rejection,
 };
 
 mod shadow;

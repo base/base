@@ -154,6 +154,19 @@ impl ValidityOperator {
     }
 }
 
+impl From<Op> for ValidityOperator {
+    fn from(op: Op) -> Self {
+        match op {
+            Op::Lt => Self::LessThan,
+            Op::Le => Self::LessThanOrEqual,
+            Op::Eq => Self::Equal,
+            Op::Ne => Self::NotEqual,
+            Op::Gt => Self::GreaterThan,
+            Op::Ge => Self::GreaterThanOrEqual,
+        }
+    }
+}
+
 impl From<ValidityOperator> for Op {
     fn from(op: ValidityOperator) -> Self {
         match op {
@@ -522,6 +535,26 @@ impl From<&ValidityPredicate> for Predicate {
     }
 }
 
+impl From<Predicate> for ValidityPredicate {
+    fn from(predicate: Predicate) -> Self {
+        match predicate {
+            Predicate::Balance { address, op, value } => {
+                Self::Balance { address, op: op.into(), value }
+            }
+            Predicate::Nonce { address, op, value } => {
+                Self::Nonce { address, op: op.into(), value }
+            }
+            Predicate::Storage { address, slot, mask, op, value } => {
+                Self::Storage { address, slot, mask, op: op.into(), value }
+            }
+            Predicate::BlockNumber { op, value } => Self::BlockNumber { op: op.into(), value },
+            Predicate::FlashblockIndex { op, value } => {
+                Self::FlashblockIndex { op: op.into(), value }
+            }
+        }
+    }
+}
+
 /// Deserializes a sequence of [`ValidityPredicate`] while rejecting the batch as
 /// soon as it exceeds [`DEFAULT_MAX_VALIDITY_PREDICATES`].
 ///
@@ -594,6 +627,17 @@ pub struct TransactionValidity {
     /// EIP-712 authorization by the transaction sender, required when enforcement is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validity_signature: Option<Signature>,
+}
+
+/// The wire form of what the mempool holds: the inverse of
+/// [`ValidatedTransactionExtensions::mempool_validity`].
+impl From<&Validity> for TransactionValidity {
+    fn from(validity: &Validity) -> Self {
+        Self {
+            validity: validity.predicates.iter().copied().map(ValidityPredicate::from).collect(),
+            validity_signature: validity.signature,
+        }
+    }
 }
 
 impl ValidatedTransactionExtensions<BasePooledTransaction> for TransactionValidity {
@@ -1636,6 +1680,8 @@ mod tests {
         assert_eq!(ValidityPredicate::block_expiry_bound(&[predicate]), None);
     }
 
+    /// Every predicate kind, under every operator, with a signature, keeps its signing hash in
+    /// the mempool's form and round trips back to the wire form.
     #[test]
     fn the_mempool_form_signs_the_same_predicates() {
         let address = Address::repeat_byte(0x11);
@@ -1671,6 +1717,7 @@ mod tests {
 
         let mempool = wire.mempool_validity();
         assert_eq!(mempool.signature, Some(signature));
+        assert_eq!(TransactionValidity::from(&mempool), wire, "the wire form round trips");
         let hash = B256::repeat_byte(0x22);
         assert_eq!(
             Validity::signing_hash(8453, hash, &mempool.predicates),

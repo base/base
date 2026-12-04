@@ -2,11 +2,11 @@ use core::fmt::Debug;
 
 use alloy_primitives::{Address, Bytes};
 use base_bundles::MeterBundleResponse;
-use base_mempool_check::{Submission, Validity};
+use base_mempool_check::{PooledTx, Submission, Validity};
 use reth_transaction_pool::{PoolTransaction, ValidPoolTransaction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::BasePooledTransaction;
+use crate::{BasePooledTransaction, TransactionValidity};
 
 /// Default extension payload for [`ValidatedTransaction`], contributing no
 /// additional wire fields.
@@ -125,6 +125,26 @@ impl<E: ValidatedTransactionExtensions<BasePooledTransaction>> ValidatedTransact
             validity: self.extensions.mempool_validity(),
         }
     }
+}
+
+impl From<&PooledTx> for ValidatedTransaction<TransactionValidity> {
+    fn from(tx: &PooledTx) -> Self {
+        Self {
+            sender: tx.sender(),
+            raw: tx.raw().clone(),
+            metering: None,
+            extensions: TransactionValidity::from(tx.validity()),
+        }
+    }
+}
+
+/// A page of a copy's pool, as `base_mempoolSnapshot` answers it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MempoolSnapshot {
+    /// The transactions, by sender, each sender's in admission order.
+    pub txs: Vec<ValidatedTransaction<TransactionValidity>>,
+    /// Where the next page starts, or `None` on the last page.
+    pub next: Option<Address>,
 }
 
 #[cfg(test)]
