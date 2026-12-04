@@ -41,7 +41,10 @@ the change that replaced it.
   longer holds, resyncs: the pool drops everything, restarts at the new head, and checks again
   every transaction it held or that an applied block consumed. A batch checked at a head the
   pool has left is checked again at once, whatever its results: a refusal counts only at the
-  pool's head. Builds meanwhile read the pool as it is, at their parent.
+  pool's head. Builds meanwhile read the pool as it is, at their parent, so the first block
+  after a reorg lacks the transactions the abandoned blocks included, and the next one has
+  them. Checking them on the actor before that build would put state reads on the thread
+  every pool input waits on, for a one-block delay in a rare event.
 - **Build.** `Mempool::build(parent, attributes)` blocks until the pool is at `parent`, then
   returns a `BuildView`: the Ready transactions there, best first, with their standing, their
   lane, and their conditions on state, which a write earlier in the block can falsify. A view
