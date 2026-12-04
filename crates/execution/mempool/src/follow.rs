@@ -73,16 +73,18 @@ impl<T> Pool<T> {
         fx
     }
 
-    /// Parks a transaction the builder failed to include on `parent`. The builder reports every
-    /// failure: whether an earlier transaction of its block explains it, the next block says.
-    /// If that block leaves it unexplained, [`Alert::Unexplained`] is raised then. A report
-    /// about a transaction that is no longer Ready is late: the pool already parked it for a
-    /// reason it knows, so the report is ignored.
+    /// Parks a transaction the builder failed to include on `parent`: a Ready one, or a
+    /// wakeable one the block's writes woke. The builder reports every failure: whether an
+    /// earlier transaction of its block explains it, the next block says. If that block leaves
+    /// it unexplained, [`Alert::Unexplained`] is raised then. A report about any other
+    /// transaction is late: the pool already parked it for a reason it knows, so the report is
+    /// ignored.
     pub fn report(&mut self, parent: B256, hash: TxHash) -> Effects<T> {
         let mut fx = Effects::default();
         if parent == self.head.hash
             && let Some(&id) = self.by_hash.get(&hash)
-            && self.entries[id].status() == Status::Ready
+            && (self.entries[id].status() == Status::Ready
+                || self.lanes[self.entries[id].lane].wakeable.is_some_and(|(h, ..)| h == hash))
         {
             let entry = &mut self.entries[id];
             entry.unexplained = true;
@@ -193,9 +195,12 @@ impl<T> Pool<T> {
         self.release_unexplained(&changed_keys, &moved_lanes);
         self.bury(doomed, &mut fx);
         self.apply_env(env, &mut fx);
-        // A failure reported on this block's parent that the block did not explain.
+        // A failure reported on this block's parent that the block did not explain. A rewind
+        // leaves the block the failure was reported on: it parks, but does not alert.
         for hash in core::mem::take(&mut self.reported) {
-            if self.by_hash.get(&hash).is_some_and(|id| self.entries[*id].unexplained) {
+            if direction == Direction::Extend
+                && self.by_hash.get(&hash).is_some_and(|id| self.entries[*id].unexplained)
+            {
                 fx.alert(Alert::Unexplained(hash));
             }
         }

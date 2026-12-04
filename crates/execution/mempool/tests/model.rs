@@ -695,8 +695,8 @@ impl Model {
         }
     }
 
-    /// Moves across `block`; returns what it removed, and an alert for each transaction
-    /// reported on its parent that it leaves unexplained.
+    /// Moves across `block`; returns what it removed, and, when it extends, an alert for each
+    /// transaction reported on its parent that it leaves unexplained.
     fn step(
         &mut self,
         world: &World,
@@ -792,21 +792,22 @@ impl Model {
         for hash in core::mem::take(&mut self.reported) {
             let alert = Alert::Unexplained(hash);
             let unexplained = self.txs.iter().any(|tx| tx.tx.hash() == hash && tx.unexplained);
-            if unexplained && !alerts.contains(&alert) {
+            if extend && unexplained && !alerts.contains(&alert) {
                 alerts.push(alert);
             }
         }
         (removed, alerts)
     }
 
-    /// Parks a reported transaction; the next block decides whether it alerts.
+    /// Parks a reported transaction, Ready or wakeable; the next block decides whether it
+    /// alerts.
     fn report(&mut self, world: &World, parent: B256, hash: TxHash) {
         if parent != world.head.hash {
             return;
         }
-        let status = derive(&self.txs, world).status;
+        let derived = derive(&self.txs, world);
         match self.txs.iter().position(|tx| tx.tx.hash() == hash) {
-            Some(i) if status[i] == Status::Ready => {
+            Some(i) if derived.status[i] == Status::Ready || derived.wakeable[i].is_some() => {
                 self.txs[i].unexplained = true;
                 self.reported.push(hash);
             }

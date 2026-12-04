@@ -53,11 +53,13 @@ use crate::{
 /// transactions, however often the block's writes move a key. A woken transaction whose
 /// condition a later write falsified before it came up is left out, and waits for the next
 /// block. Nothing behind it in its lane is in the selection, so leaving its lane out costs
-/// nothing.
+/// nothing. When the view was cut short, a transaction that ranks below its floor is not woken:
+/// it may follow one the view left out.
 #[derive(Debug)]
 pub struct MempoolSelection<'a> {
     mempool: &'a Mempool,
     base_fee: u64,
+    floor: Option<Standing>,
     ready: Peekable<vec::IntoIter<Candidate>>,
     woken: BinaryHeap<(Standing, usize)>,
     wakeables: Vec<Arc<Wakeable<PooledTx>>>,
@@ -71,6 +73,7 @@ impl<'a> MempoolSelection<'a> {
         Self {
             mempool,
             base_fee,
+            floor: view.floor,
             ready: view.txs.into_iter().peekable(),
             woken: BinaryHeap::new(),
             wakeables: Vec::new(),
@@ -118,10 +121,13 @@ impl<'a> MempoolSelection<'a> {
         let mempool = self.mempool;
         let waiters = self.waiters.entry(key).or_insert_with(|| mempool.waiters(key));
         for woken in waiters.wake(old, new) {
-            if self.skipped.contains(&woken.lane) {
+            let standing = woken.standing(self.base_fee);
+            if self.skipped.contains(&woken.lane)
+                || self.floor.is_some_and(|floor| standing < floor)
+            {
                 continue;
             }
-            self.woken.push((woken.standing(self.base_fee), self.wakeables.len()));
+            self.woken.push((standing, self.wakeables.len()));
             self.wakeables.push(woken);
         }
     }
@@ -233,8 +239,9 @@ where
     /// `pre_selection` holds the writes made before: the system calls and the deposits.
     ///
     /// A transaction left out takes the rest of its lane with it. One whose condition a write of
-    /// this block falsified is left out silently; one that fails execution is reported to the
-    /// pool, which decides from the next block whether an earlier transaction explains it.
+    /// this block falsified is left out silently; one that fails execution, Ready or woken, is
+    /// reported to the pool, which decides from the next block whether an earlier transaction
+    /// explains it.
     ///
     /// Returns `Ok(Some(()))` if the job was cancelled.
     #[instrument(skip_all, fields(phase = "mempool_txs"))]
