@@ -226,7 +226,6 @@ base-execution-base-tx = { path = "crates/execution/base-tx", default-features =
 
 # Infra
 base-acceptance = { path = "acceptance" }
-base-roxy = { path = "crates/infra/roxy" }
 basectl-cli = { path = "crates/infra/basectl" }
 base-fee-jobs = { path = "crates/infra/fee-jobs" }
 base-sidecrush = { path = "crates/infra/sidecrush" }
