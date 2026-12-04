@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use alloy_primitives::{Bytes, keccak256};
 use base_mempool_actor::{Mempool, MempoolMetrics, Verdict};
 use base_mempool_check::Submission;
-use jsonrpsee::types::ErrorObjectOwned;
+use jsonrpsee::types::{ErrorObjectOwned, error::INVALID_PARAMS_CODE};
 use tracing::warn;
 
 use crate::{
@@ -37,10 +37,22 @@ impl ShadowBatch {
     /// Submits the batch to the mempool on a task of its own, so the insert never waits on it,
     /// and counts each of its verdicts against `pool`, the pool's answers in order: `None` for
     /// a transaction it accepted. A transaction the pool already held counts as accepted.
+    ///
+    /// The RPC's own checks (decoding, extensions, signature policy) refuse a transaction with
+    /// `InvalidParams` before the node's pool sees it, and they refuse it in `on` mode too, so
+    /// the mempool does not get it: the comparison is of the two pools alone.
     pub fn compare(self, pool: Vec<Option<ErrorObjectOwned>>) {
         tokio::spawn(async move {
-            let raws: Vec<Bytes> = self.submissions.iter().map(|tx| tx.raw.clone()).collect();
-            let verdicts = self.mempool.submit(self.submissions).await;
+            let (submissions, pool): (Vec<_>, Vec<_>) = self
+                .submissions
+                .into_iter()
+                .zip(pool)
+                .filter(|(_, answer)| {
+                    answer.as_ref().is_none_or(|error| error.code() != INVALID_PARAMS_CODE)
+                })
+                .unzip();
+            let raws: Vec<Bytes> = submissions.iter().map(|tx| tx.raw.clone()).collect();
+            let verdicts = self.mempool.submit(submissions).await;
             for ((raw, pool), verdict) in raws.iter().zip(&pool).zip(&verdicts) {
                 let accepted = pool.as_ref().is_none_or(is_already_imported_rejection);
                 let new = match verdict {
