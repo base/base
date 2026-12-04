@@ -5,7 +5,7 @@ use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 use base_mempool_check::{CheckError, PooledTx, Submission};
 use parking_lot::{Condvar, Mutex};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tracing::debug;
 
 use crate::{Later, Rechecked, Refused, Shared, Verdict};
@@ -35,25 +35,51 @@ pub struct Jobs {
     stopping: bool,
 }
 
-/// The queue in front of the check workers. Submissions are bounded and refused when it is
-/// full; rechecks are not, since they are bounded by the pool, and go first.
+/// The queue in front of the check workers. Submissions are bounded, and refused or kept
+/// waiting when it is full; rechecks are not, since they are bounded by the pool, and go first.
 #[derive(Debug)]
 pub struct CheckQueue {
     jobs: Mutex<Jobs>,
     wake: Condvar,
-    max_submits: NonZeroUsize,
+    /// The free places for submission jobs, handed out in the order they were asked for.
+    room: Semaphore,
 }
 
 impl CheckQueue {
     /// A queue holding at most `max_submits` submission jobs.
     pub fn new(max_submits: NonZeroUsize) -> Self {
-        Self { jobs: Mutex::default(), wake: Condvar::new(), max_submits }
+        Self {
+            jobs: Mutex::default(),
+            wake: Condvar::new(),
+            room: Semaphore::new(max_submits.get()),
+        }
     }
 
     /// Queues a submission job, or gives it back if the queue is full or stopping.
     pub fn submit(&self, job: CheckJob) -> Result<(), CheckJob> {
+        match self.room.try_acquire() {
+            Ok(place) => {
+                place.forget();
+                self.push(job)
+            }
+            Err(_) => Err(job),
+        }
+    }
+
+    /// Queues a submission job once the queue has room for it, or gives it back if stopping.
+    pub async fn submit_waiting(&self, job: CheckJob) -> Result<(), CheckJob> {
+        match self.room.acquire().await {
+            Ok(place) => {
+                place.forget();
+                self.push(job)
+            }
+            Err(_) => Err(job),
+        }
+    }
+
+    fn push(&self, job: CheckJob) -> Result<(), CheckJob> {
         let mut jobs = self.jobs.lock();
-        if jobs.stopping || jobs.submits.len() >= self.max_submits.get() {
+        if jobs.stopping {
             return Err(job);
         }
         jobs.submits.push_back(job);
@@ -77,17 +103,23 @@ impl CheckQueue {
             if jobs.stopping {
                 return None;
             }
-            if let Some(job) = jobs.rechecks.pop_front().or_else(|| jobs.submits.pop_front()) {
+            if let Some(job) = jobs.rechecks.pop_front() {
+                return Some(job);
+            }
+            if let Some(job) = jobs.submits.pop_front() {
+                self.room.add_permits(1);
                 return Some(job);
             }
             self.wake.wait(&mut jobs);
         }
     }
 
-    /// Stops the workers and drops the queued jobs, which their submitters see as busy.
+    /// Stops the workers and drops the queued jobs, which their submitters see as busy, as do
+    /// those waiting for room.
     pub fn stop(&self) {
         let mut jobs = self.jobs.lock();
         jobs.stopping = true;
+        self.room.close();
         jobs.rechecks.clear();
         jobs.submits.clear();
         self.wake.notify_all();
@@ -232,5 +264,30 @@ mod tests {
         queue.stop();
         assert!(queue.submit(submit()).is_err());
         assert!(queue.next().is_none());
+    }
+
+    /// A waiting submission is queued as soon as a worker takes a job, and stopping gives it
+    /// back.
+    #[tokio::test]
+    async fn a_waiting_submission_gets_the_next_free_place() {
+        let queue = Arc::new(CheckQueue::new(NonZeroUsize::MIN));
+        assert!(queue.submit(submit()).is_ok());
+        let waiting = tokio::spawn({
+            let queue = Arc::clone(&queue);
+            async move { queue.submit_waiting(submit()).await.is_ok() }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "full");
+        assert!(matches!(queue.next(), Some(CheckJob::Submit { .. })));
+        assert!(waiting.await.unwrap(), "queued once a worker took a job");
+        assert!(queue.submit(submit()).is_err(), "the waiter took the free place");
+
+        let waiting = tokio::spawn({
+            let queue = Arc::clone(&queue);
+            async move { queue.submit_waiting(submit()).await.is_ok() }
+        });
+        tokio::task::yield_now().await;
+        queue.stop();
+        assert!(!waiting.await.unwrap(), "stopping gives it back");
     }
 }

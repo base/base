@@ -2,7 +2,10 @@
 
 use core::{fmt, num::NonZeroUsize};
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::Instant,
 };
@@ -73,6 +76,8 @@ pub struct Shared {
     pub(crate) chain: Arc<dyn ChainSource>,
     /// The check.
     pub(crate) check: Check,
+    /// Whether the pool is loaded: see [`Mempool::is_loaded`].
+    pub(crate) loaded: AtomicBool,
 }
 
 impl fmt::Debug for Shared {
@@ -150,7 +155,9 @@ impl Mempool {
             table: ReadTable::default(),
             chain,
             check: Check::new(config.check),
+            loaded: AtomicBool::new(false),
         });
+        MempoolMetrics::loaded().set(0.0);
         let actor = Actor::new(Arc::clone(&shared), config.pool, config.max_build_txs, head);
         let mut threads = Threads { handles: Vec::with_capacity(config.workers.get() + 1) };
         let spawned =
@@ -187,6 +194,17 @@ impl Mempool {
     /// [`Self::ADMIT_BATCH`] are split, and a batch the check queue has no room for is
     /// answered [`Later::Busy`].
     pub async fn submit(&self, txs: Vec<Submission>) -> Vec<Verdict> {
+        self.submit_with(txs, false).await
+    }
+
+    /// Checks and admits `txs` as [`Self::submit`] does, but waits for room in the check queue
+    /// instead of answering [`Later::Busy`]. For a trusted caller that keeps a bounded number of
+    /// requests in flight: the wait is its back-pressure.
+    pub async fn submit_waiting(&self, txs: Vec<Submission>) -> Vec<Verdict> {
+        self.submit_with(txs, true).await
+    }
+
+    async fn submit_with(&self, txs: Vec<Submission>, wait: bool) -> Vec<Verdict> {
         let received = Instant::now();
         let total = txs.len();
         let mut answers = Vec::new();
@@ -196,7 +214,12 @@ impl Mempool {
             let len = chunk.len();
             let (reply, answer) = oneshot::channel();
             let job = CheckJob::Submit { txs: chunk, received, reply };
-            answers.push((len, self.shared.checks.submit(job).ok().map(|()| answer)));
+            let queued = if wait {
+                self.shared.checks.submit_waiting(job).await
+            } else {
+                self.shared.checks.submit(job)
+            };
+            answers.push((len, queued.ok().map(|()| answer)));
         }
         let mut verdicts = Vec::with_capacity(total);
         for (len, answer) in answers {
@@ -276,6 +299,24 @@ impl Mempool {
     /// parent, so the builder executes or skips it.
     pub fn waiters(&self, key: Key) -> Waiters {
         self.shared.table.waiters(key)
+    }
+
+    /// A page of the pool for a peer that loads it: see [`ReadTable::page`].
+    pub fn page(&self, after: Option<Address>, limit: usize) -> (Vec<TxRecord>, Option<Address>) {
+        self.shared.table.page(after, limit)
+    }
+
+    /// Whether the pool is loaded: it loaded a peer's pool at start, or found none to load
+    /// from. Only a loaded pool serves its own to peers, so a starting pool never loads another
+    /// starting one, itself included.
+    pub fn is_loaded(&self) -> bool {
+        self.shared.loaded.load(Ordering::Acquire)
+    }
+
+    /// Marks the pool loaded.
+    pub fn mark_loaded(&self) {
+        self.shared.loaded.store(true, Ordering::Release);
+        MempoolMetrics::loaded().set(1.0);
     }
 
     /// Number of pooled transactions.

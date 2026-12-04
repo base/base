@@ -24,7 +24,8 @@ the change that replaced it.
   transactions), or the blocks to apply. It never waits on I/O: blocks come from the node's
   memory, state is read by the workers.
 - **Check workers.** `Mempool::submit` queues batches for the workers (a full queue answers
-  `NotNow(Busy)`). A worker checks a batch at the pool's head, sends the checked transactions to
+  `NotNow(Busy)`; `Mempool::submit_waiting` waits for room instead, for a trusted caller whose
+  requests in flight are bounded, so the wait is its back-pressure). A worker checks a batch at the pool's head, sends the checked transactions to
   the actor, and checks again (at most twice) those the actor answers `Stale` because its head
   moved meanwhile. Each worker has one batch in flight, so the admission queue is bounded by
   the number of workers. The workers also check pool transactions again for the actor, and send
@@ -67,8 +68,12 @@ the change that replaced it.
   builder's resource limits exclude for good, so it does not stay Ready for ever.
 - **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a
   table only the actor writes, from the pool's effects, before it answers an admission.
+  `Mempool::page` reads it for a peer that loads this pool: whole senders in address order,
+  each sender's transactions in admission order, so the peer admits each lane as this pool did.
 
-A restart starts empty. A panic in any mempool thread stops all of them, and `Threads::join`
+A restart starts empty and not loaded. The node loads a peer's pool, then calls
+`Mempool::mark_loaded`; only a loaded pool serves pages to peers (`Mempool::is_loaded`).
+A panic in any mempool thread stops all of them, and `Threads::join`
 returns it so the node stops.
 
 ## Metrics
@@ -76,7 +81,8 @@ returns it so the node stops.
 Under the `mempool` scope, with the `metrics` feature (on by default): `alerts` by kind
 (`unexplained`, `diverged`, `code_diverged`), `resyncs`, `rewinds` (blocks),
 `build_parent_unknown`, `txs` by status (`ready`, `parked`), `busy` (submitted
-transactions answered busy because the check queue was full), and `ready_latency`: the
+transactions answered busy because the check queue was full), `loaded` (1 once the pool is
+loaded), and `ready_latency`: the
 seconds from a submission to its admission as Ready, the delay the pool adds before a build
 can take the transaction. Parked admissions and duplicates are left out: the first wait on the
 chain, the second were offered when they first came. `build_seconds` is the round trip of
