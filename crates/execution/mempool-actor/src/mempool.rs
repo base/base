@@ -7,15 +7,15 @@ use std::{
     time::Instant,
 };
 
-use alloy_primitives::{Address, B256, TxHash, U256};
-use base_mempool::{AuditError, Config, Key, Wakeable};
-use base_mempool_check::{Check, CheckConfig, Head, PooledTx, Submission};
+use alloy_primitives::{Address, B256, TxHash};
+use base_mempool::{AuditError, Config, Key};
+use base_mempool_check::{Check, CheckConfig, Head, Submission};
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 use crate::{
     Actor, BuildAttributes, BuildView, ChainSource, CheckJob, CheckQueue, Later, Mailbox,
-    MempoolMetrics, ReadTable, Report, TxRecord, Verdict, Worker,
+    MempoolMetrics, ReadTable, Report, TxRecord, Verdict, Waiters, Worker,
 };
 
 /// Configuration of the mempool.
@@ -250,20 +250,22 @@ impl Mempool {
         self.shared.table.by_sender(sender)
     }
 
-    /// The Parked transactions a write to `key`, from `old` to `new`, may make Ready, for a
-    /// build executing on the pool's head: those with a condition on `key` whose truth the
-    /// write changes. The cost follows how many it returns, not how many wait on `key`. Each
-    /// is the first Parked transaction of its lane and waits only on user conditions on state
-    /// keys; the next transaction of the same lane cannot join the same block, so it is not
-    /// listed. Each still needs [`Wakeable::holds`] at the block's values, and ranks by
-    /// [`Wakeable::standing`] at the block's base fee.
+    /// The Parked transactions a write to `key` may make Ready, for a build executing on the
+    /// pool's head, as a copy the build consumes with [`Waiters::wake`]. Each is the first
+    /// Parked transaction of its lane, and its one unmet condition is on `key`; a transaction
+    /// with two unmet conditions waits for the next block. The next transaction of the same
+    /// lane cannot join the same block, so it is not listed. Each still needs
+    /// [`Predicate::holds`](base_mempool::Predicate::holds) at the block's values when it comes
+    /// up, and ranks by [`Wakeable::standing`](base_mempool::Wakeable::standing) at the block's
+    /// base fee.
+    ///
+    /// The cost is one copy of the key's waiters, so a build that takes each key once does work
+    /// bounded by the number of wakeable transactions, whatever its writes do.
     ///
     /// The index is live: a transaction admitted during the build may be listed, valid at the
-    /// parent, so the builder executes or skips it; and a transaction with conditions on several
-    /// keys is returned for each write that flips one, so the builder skips the hashes it
-    /// already took.
-    pub fn waiting_on(&self, key: Key, old: U256, new: U256) -> Vec<Arc<Wakeable<PooledTx>>> {
-        self.shared.table.waiting_on(key, old, new)
+    /// parent, so the builder executes or skips it.
+    pub fn waiters(&self, key: Key) -> Waiters {
+        self.shared.table.waiters(key)
     }
 
     /// Number of pooled transactions.

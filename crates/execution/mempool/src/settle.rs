@@ -105,16 +105,18 @@ impl<T> Pool<T> {
             .txs
             .get(ready)
             .map(|id| &self.entries[*id])
-            .filter(|entry| state.in_order(ready, entry.nonce) && entry.waits_only_on_state());
-        let record = wakeable.map(|entry| (entry.hash, entry.terms));
+            .filter(|entry| state.in_order(ready, entry.nonce))
+            .and_then(|entry| Some((entry, entry.waits_only_on()?)));
+        let record = wakeable.map(|(entry, waits_on)| (entry.hash, entry.terms, waits_on));
         if state.wakeable != record {
-            if let Some((old, _)) = state.wakeable
-                && Some(old) != record.map(|(hash, _)| hash)
+            if let Some((old, ..)) = state.wakeable
+                && Some(old) != record.map(|(hash, ..)| hash)
             {
                 fx.wake.push((old, None));
             }
-            if let Some(entry) = wakeable {
-                fx.wake.push((entry.hash, Some(Arc::new(Wakeable::new(entry, state.key)))));
+            if let Some((entry, waits_on)) = wakeable {
+                let record = Wakeable::new(entry, state.key, waits_on);
+                fx.wake.push((entry.hash, Some(Arc::new(record))));
             }
             state.wakeable = record;
         }

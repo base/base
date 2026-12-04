@@ -15,8 +15,10 @@ When the new mempool (`base-mempool-actor`) is on, `BasePayloadBuilder::with_mem
 the source of the block's pool transactions: `BasePayloadBuilderCtx::execute_mempool_transactions`
 asks it for the Ready transactions at the parent and executes them through a
 `MempoolSelection`. Each write a transaction (or a system call or deposit before it) makes wakes
-the Parked transactions waiting on it, which join the selection at their standing, so a backrun
-lands right after the write it waits for. Every candidate's conditions on state are checked
+the Parked transactions whose one unmet condition it meets, which join the selection at their
+standing, so a backrun lands right after the write it waits for. A block wakes each transaction
+at most once, so its waking work is bounded by the number of wakeable transactions however
+often its writes move a key. Every candidate's conditions on state are checked
 against the block's state before it executes: one an earlier write falsified is left out, with
 the rest of its lane. A transaction that fails execution is reported to the mempool. The old
 loop builds the block in every other mode.

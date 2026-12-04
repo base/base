@@ -14,13 +14,13 @@ use alloy_evm::{
     Evm as AlloyEvm,
     block::{CommitChanges, TxResult},
 };
-use alloy_primitives::{TxHash, U256};
+use alloy_primitives::{U256, map::HashMap};
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{BasePooledTransaction, CoinbaseTip, DepositReceiptExt};
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
 use base_execution_base_tx::IntrinsicGas;
 use base_mempool::{Key, LaneKey, Predicate, Standing, StorageSlot, Wakeable};
-use base_mempool_actor::{BuildAttributes, BuildView, Candidate, Mempool, MempoolMetrics};
+use base_mempool_actor::{BuildAttributes, BuildView, Candidate, Mempool, MempoolMetrics, Waiters};
 use base_mempool_check::PooledTx;
 use reth_evm::{
     ConfigureEvm, Database,
@@ -47,6 +47,13 @@ use crate::{
 /// lands right after the write it waits for.
 ///
 /// A lane left out of the block stays out: its later transactions would fail on the nonce.
+///
+/// The selection takes a copy of a key's waiters on its first write to the key and wakes each
+/// transaction at most once, so its waking work is bounded by the number of wakeable
+/// transactions, however often the block's writes move a key. A woken transaction whose
+/// condition a later write falsified before it came up is left out, and waits for the next
+/// block. Nothing behind it in its lane is in the selection, so leaving its lane out costs
+/// nothing.
 #[derive(Debug)]
 pub struct MempoolSelection<'a> {
     mempool: &'a Mempool,
@@ -54,7 +61,7 @@ pub struct MempoolSelection<'a> {
     ready: Peekable<vec::IntoIter<Candidate>>,
     woken: BinaryHeap<(Standing, usize)>,
     wakeables: Vec<Arc<Wakeable<PooledTx>>>,
-    taken: HashSet<TxHash>,
+    waiters: HashMap<Key, Waiters>,
     skipped: HashSet<LaneKey>,
 }
 
@@ -67,12 +74,12 @@ impl<'a> MempoolSelection<'a> {
             ready: view.txs.into_iter().peekable(),
             woken: BinaryHeap::new(),
             wakeables: Vec::new(),
-            taken: HashSet::new(),
+            waiters: HashMap::default(),
             skipped: HashSet::new(),
         }
     }
 
-    /// The best transaction left that is neither in the block nor in a lane left out of it.
+    /// The best transaction left that is not in a lane left out of the block.
     pub fn pop(&mut self) -> Option<Candidate> {
         loop {
             let woken_first = match (self.ready.peek(), self.woken.peek()) {
@@ -92,16 +99,10 @@ impl<'a> MempoolSelection<'a> {
             } else {
                 self.ready.next()?
             };
-            if !self.taken.contains(&candidate.tx.hash()) && !self.skipped.contains(&candidate.lane)
-            {
+            if !self.skipped.contains(&candidate.lane) {
                 return Some(candidate);
             }
         }
-    }
-
-    /// Records that the block includes `hash`.
-    pub fn take(&mut self, hash: TxHash) {
-        self.taken.insert(hash);
     }
 
     /// Leaves `lane` out of the block.
@@ -114,8 +115,10 @@ impl<'a> MempoolSelection<'a> {
         if old == new {
             return;
         }
-        for woken in self.mempool.waiting_on(key, old, new) {
-            if self.taken.contains(&woken.hash) || self.skipped.contains(&woken.lane) {
+        let mempool = self.mempool;
+        let waiters = self.waiters.entry(key).or_insert_with(|| mempool.waiters(key));
+        for woken in waiters.wake(old, new) {
+            if self.skipped.contains(&woken.lane) {
                 continue;
             }
             self.woken.push((woken.standing(self.base_fee), self.wakeables.len()));
@@ -501,7 +504,6 @@ where
                     &mut info.resource_metering_usage,
                 );
             }
-            selection.take(tx_hash);
 
             let miner_fee = tx
                 .effective_tip_per_gas(base_fee)

@@ -272,9 +272,9 @@ struct Derived {
     status: Vec<Status>,
     waits: Vec<Waits>,
     standing: Vec<(bool, i128, Reverse<u64>, Reverse<u64>)>,
-    /// Whether it is its lane's first Parked transaction, in order, and fails only user checks
-    /// on state keys.
-    wakeable: Vec<bool>,
+    /// The state key it waits on, when it is its lane's first Parked transaction, in order,
+    /// and fails exactly one check: a user check on that key.
+    wakeable: Vec<Option<Key>>,
 }
 
 fn own_terms(tx: &TestTx) -> (u128, u128) {
@@ -349,7 +349,7 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
     }
 
     let mut status = vec![Status::Parked; n];
-    let mut wakeable = vec![false; n];
+    let mut wakeable = vec![None; n];
     for (lane, members) in &lanes {
         let next = match lane.2 {
             Some(_) => None,
@@ -366,13 +366,18 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
         for &i in &members[..ready] {
             status[i] = Status::Ready;
         }
-        if let Some(&i) = members.get(ready) {
-            wakeable[i] = in_order(ready, i)
-                && waits[i] == Waits::from(Wait::Condition)
-                && txs[i].checks().iter().all(|check| {
-                    check.holds(world)
-                        || matches!(check, Check::User(user) if user.subject().key().is_state())
-                });
+        if let Some(&i) = members.get(ready).filter(|i| in_order(ready, **i)) {
+            let checks = txs[i].checks();
+            let mut unmet = checks.iter().filter(|check| !check.holds(world));
+            wakeable[i] = match (unmet.next(), unmet.next()) {
+                (Some(Check::User(user)), None)
+                    if waits[i] == Waits::from(Wait::Condition)
+                        && user.subject().key().is_state() =>
+                {
+                    Some(user.subject().key())
+                }
+                _ => None,
+            };
         }
     }
 
@@ -1114,7 +1119,9 @@ fn fold_wake(index: &mut WakeIndex, fx: &Effects<()>) -> Result<(), TestCaseErro
             Some(record) => {
                 let old = index.insert(*hash, Arc::clone(record));
                 prop_assert!(
-                    old.is_none_or(|old| old.terms != record.terms),
+                    old.is_none_or(|old| {
+                        (old.terms, old.waits_on) != (record.terms, record.waits_on)
+                    }),
                     "re-emitted an unchanged record"
                 );
             }
@@ -1164,14 +1171,14 @@ fn check(
     prop_assert_eq!(actual, expected);
 
     let mut expected: Vec<_> = (0..model.txs.len())
-        .filter(|i| derived.wakeable[*i])
-        .map(|i| {
+        .filter_map(|i| Some((i, derived.wakeable[i]?)))
+        .map(|(i, waits_on)| {
             let tx = &model.txs[i].tx;
             let (_, rank, arrival, nonce) = derived.standing[i];
             // The pool drops the conditions that always hold.
             let keys = tx.conds.iter().filter(|cond| !always(cond)).map(|cond| cond.subject.key());
             let keys = state_keys(keys);
-            (tx.hash(), (true, rank, arrival, nonce), keys)
+            (tx.hash(), (true, rank, arrival, nonce), keys, waits_on)
         })
         .collect();
     expected.sort_by_key(|(hash, ..)| *hash);
@@ -1180,7 +1187,8 @@ fn check(
         .map(|(hash, record)| {
             let standing = record.standing(world.env.base_fee);
             let keys = state_keys(record.preds.iter().map(|pred| pred.key));
-            (*hash, (standing.ready, standing.rank, standing.arrival, standing.nonce), keys)
+            let standing = (standing.ready, standing.rank, standing.arrival, standing.nonce);
+            (*hash, standing, keys, record.waits_on.key)
         })
         .collect();
     prop_assert_eq!(actual, expected, "wake index");

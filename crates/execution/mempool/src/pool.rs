@@ -126,10 +126,17 @@ impl<T> Entry<T> {
         self.conds.iter().filter(|live| live.on_state()).map(|live| live.pred).collect()
     }
 
-    /// Whether it waits on nothing but user conditions on state keys.
-    pub fn waits_only_on_state(&self) -> bool {
-        self.waits() == Waits::from(Wait::Condition)
-            && self.conds.iter().all(|live| live.holds || live.on_state())
+    /// The one condition it waits on, if that is all it waits on and a block's own writes can
+    /// meet it: a user condition on a state key.
+    pub fn waits_only_on(&self) -> Option<Predicate> {
+        if self.waits() != Waits::from(Wait::Condition) || self.unmet != 1 {
+            return None;
+        }
+        self.conds
+            .iter()
+            .find(|live| !live.holds)
+            .filter(|live| live.on_state())
+            .map(|live| live.pred)
     }
 }
 
@@ -141,9 +148,10 @@ pub struct Lane {
     pub(crate) next: Option<u64>,
     pub(crate) txs: VecDeque<EntryId>,
     pub(crate) ready: u16,
-    /// Its first Parked transaction, if a block's own writes can make it Ready (in order, and
-    /// waiting only on user conditions on state keys), with the terms its wake record carries.
-    pub(crate) wakeable: Option<(TxHash, Terms)>,
+    /// Its first Parked transaction, if a block's own write can make it Ready (in order, and
+    /// waiting only on one user condition on a state key), with the terms and the condition its
+    /// wake record carries.
+    pub(crate) wakeable: Option<(TxHash, Terms, Predicate)>,
     pub(crate) dirty: bool,
 }
 
@@ -310,13 +318,13 @@ impl<T> Pool<T> {
     }
 
     /// The wake index, recomputed: one record per lane whose first Parked transaction waits
-    /// only on state. [`Effects::wake`] reports each change of it; this read audits a copy kept
-    /// from them.
+    /// only on one condition on state. [`Effects::wake`] reports each change of it; this read
+    /// audits a copy kept from them.
     pub fn wakeable(&self) -> impl Iterator<Item = Wakeable<T>> + '_ {
-        self.lanes
-            .iter()
-            .filter_map(|(_, lane)| lane.wakeable.map(|(hash, _)| (hash, lane.key)))
-            .map(|(hash, lane)| Wakeable::new(&self.entries[self.by_hash[&hash]], lane))
+        self.lanes.iter().filter_map(|(_, lane)| {
+            let (hash, _, waits_on) = lane.wakeable?;
+            Some(Wakeable::new(&self.entries[self.by_hash[&hash]], lane.key, waits_on))
+        })
     }
 
     /// Number of Ready transactions.
@@ -495,7 +503,7 @@ impl<T> Pool<T> {
         let lane = &mut self.lanes[entry.lane];
         lane.txs.retain(|other| *other != id);
         if lane.txs.is_empty() {
-            if let Some((hash, _)) = lane.wakeable {
+            if let Some((hash, ..)) = lane.wakeable {
                 fx.wake.push((hash, None));
             }
             self.lane_ids.remove(&lane.key);
@@ -542,6 +550,7 @@ mod tests {
     const ALICE: Address = Address::repeat_byte(0xa1);
     const BOB: Address = Address::repeat_byte(0xb0);
     const CAROL: Address = Address::repeat_byte(0xc0);
+    const DAVE: Address = Address::repeat_byte(0xd0);
     const RICH: U256 = U256::from_limbs([u64::MAX, 0, 0, 0]);
 
     fn funded(world: &mut World, pool: &mut Pool<()>, accounts: &[Address]) {
@@ -1258,14 +1267,21 @@ mod tests {
         assert!(status(&pool, 0).unwrap().1.contains(Wait::Funds));
     }
 
-    /// Only the first Parked transaction of a lane, waiting only on user conditions on state
-    /// keys, can be woken by a block's writes; it stands as it would once Ready.
+    /// Only the first Parked transaction of a lane, waiting only on one user condition on a
+    /// state key, can be woken by a block's write. One waiting on two becomes wakeable once a
+    /// block meets one of them.
     #[test]
-    fn wakeable_lists_lane_heads_waiting_only_on_state_conditions() {
-        let (mut world, mut pool) = setup(Config::default(), &[ALICE, BOB, CAROL]);
+    fn wakeable_lists_lane_heads_waiting_only_on_one_state_condition() {
+        let (mut world, mut pool) = setup(Config::default(), &[ALICE, BOB, CAROL, DAVE]);
         let slot = StorageSlot { address: BOB, slot: U256::from(7) };
         let on_slot =
             Cond { subject: Subject::Storage(slot, Field::FULL), op: Op::Eq, value: U256::from(1) };
+        let other = StorageSlot { address: BOB, slot: U256::from(8) };
+        let on_other = Cond {
+            subject: Subject::Storage(other, Field::FULL),
+            op: Op::Eq,
+            value: U256::from(1),
+        };
         let mut waiting = TestTx::new(0, ALICE, 0);
         waiting.conds = vec![on_slot];
         let mut behind = TestTx::new(1, ALICE, 1);
@@ -1274,6 +1290,8 @@ mod tests {
         later.conds = vec![Cond { subject: Subject::Number, op: Op::Ge, value: U256::from(1_000) }];
         let mut gapped = TestTx::new(3, CAROL, 1);
         gapped.conds = vec![on_slot];
+        let mut two = TestTx::new(4, DAVE, 0);
+        two.conds = vec![on_slot, on_other];
         let mut wake: HashMap<TxHash, Arc<Wakeable<()>>> = HashMap::default();
         let mut fold = |fx: Effects<()>| {
             for (hash, record) in fx.wake {
@@ -1285,7 +1303,7 @@ mod tests {
             wake.keys().copied().collect::<Vec<_>>()
         };
         let mut listed = Vec::new();
-        for tx in [&waiting, &behind, &later, &gapped] {
+        for tx in [&waiting, &behind, &later, &gapped, &two] {
             let (admission, fx) = admit_fx(&world, &mut pool, tx);
             assert_eq!(admission, Admission::Held);
             listed = fold(fx);
@@ -1295,6 +1313,8 @@ mod tests {
         let edits = Edits { storage: vec![(slot, U256::from(1))], ..Default::default() };
         let listed = fold(extend(&mut world, &mut pool, edits));
         assert_eq!(ready(&pool), vec![tx_hash(0), tx_hash(1)]);
-        assert!(listed.is_empty());
+        assert_eq!(listed, vec![tx_hash(4)]);
+        let waits_on = pool.wakeable().map(|wakeable| wakeable.waits_on.key).collect::<Vec<_>>();
+        assert_eq!(waits_on, vec![Key::Storage(other)]);
     }
 }

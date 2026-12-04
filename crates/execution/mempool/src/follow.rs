@@ -67,7 +67,7 @@ impl<T> Pool<T> {
             .lanes
             .iter()
             .filter_map(|(_, lane)| lane.wakeable)
-            .map(|(hash, _)| (hash, None))
+            .map(|(hash, ..)| (hash, None))
             .collect();
         *self = Self::new(self.config, head, env);
         fx

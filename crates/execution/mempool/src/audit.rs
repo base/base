@@ -134,11 +134,12 @@ impl<T> Pool<T> {
                 ensure!(entry.place == place, "place of {id:?}");
             }
             ensure!(usize::from(lane.ready) == ready, "ready prefix");
-            let wakeable =
-                lane.txs.get(ready).map(|id| &self.entries[*id]).filter(|entry| {
-                    lane.in_order(ready, entry.nonce) && entry.waits_only_on_state()
-                });
-            let record = wakeable.map(|entry| (entry.hash, entry.terms));
+            let record = lane
+                .txs
+                .get(ready)
+                .map(|id| &self.entries[*id])
+                .filter(|entry| lane.in_order(ready, entry.nonce))
+                .and_then(|entry| Some((entry.hash, entry.terms, entry.waits_only_on()?)));
             ensure!(lane.wakeable == record, "wakeable of lane");
         }
         ensure!(self.lane_ids.len() == self.lanes.len(), "lane index size");
