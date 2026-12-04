@@ -9,7 +9,7 @@ use alloy_primitives::{B256, Bytes, U256, map::B256Map};
 use base_execution_trie::{
     BaseProofsHashedAccountCursorFactory, BaseProofsInitialStateStore, BaseProofsStorage,
     BaseProofsStore, BaseProofsTrieCursorFactory, BlockStateDiff, CachedHashedCursorFactory,
-    CachedTrieCursorFactory, CursorResultCache, MdbxProofsStorage, RocksdbProofsStorage,
+    CachedTrieCursorFactory, CursorResultCache, RocksdbProofsStorage,
     proof::{DatabaseTrieWitness, WitnessPrewarm},
     provider::BaseProofsStateProviderRef,
 };
@@ -245,15 +245,10 @@ fn cached_witness_matches_uncached_rocksdb() {
 }
 
 #[test]
-fn cached_witness_matches_uncached_mdbx() {
-    check_backend(|path| MdbxProofsStorage::new(path).expect("mdbx"));
-}
-
-#[test]
 fn witness_account_boundaries_match_serial_at_each_thread_count() {
     let dir = TempDir::new().expect("temp dir");
-    let store = Arc::new(MdbxProofsStorage::new(dir.path()).expect("mdbx"));
-    let storage: BaseProofsStorage<Arc<MdbxProofsStorage>> =
+    let store = Arc::new(RocksdbProofsStorage::new(dir.path()).expect("rocksdb"));
+    let storage: BaseProofsStorage<Arc<RocksdbProofsStorage>> =
         BaseProofsStorage::from(Arc::clone(&store));
     let slot = B256::repeat_byte(1);
     let keys = (0..34).map(|n| B256::repeat_byte(n * 7)).collect::<Vec<_>>();

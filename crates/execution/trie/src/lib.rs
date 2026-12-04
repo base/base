@@ -28,12 +28,11 @@ pub use in_memory::{
 
 pub mod db;
 pub use db::{
-    MdbxAccountCursor, MdbxBatchSession, MdbxProofsStorage, MdbxProofsStorageOptions,
-    MdbxStorageCursor, MdbxTrieCursor, ProofWindowValue, RocksDbHistoryTable,
-    RocksDbLatestVersionResult, RocksdbAccountCursor, RocksdbBatchSession,
-    RocksdbHistoryDeleteBatch, RocksdbHistoryIterator, RocksdbPreparedHistoryDeletes,
-    RocksdbPreparedPrune, RocksdbProofsStorage, RocksdbProofsStorageOptions, RocksdbPrunePlan,
-    RocksdbReadSnapshot, RocksdbStorageCursor, RocksdbTrieCursor, RocksdbVersionedCursor,
+    ProofWindowValue, RocksDbHistoryTable, RocksDbLatestVersionResult, RocksdbAccountCursor,
+    RocksdbBatchSession, RocksdbHistoryDeleteBatch, RocksdbHistoryIterator,
+    RocksdbPreparedHistoryDeletes, RocksdbPreparedPrune, RocksdbProofsStorage,
+    RocksdbProofsStorageOptions, RocksdbPrunePlan, RocksdbReadSnapshot, RocksdbStorageCursor,
+    RocksdbTrieCursor, RocksdbVersionedCursor,
 };
 
 pub mod metrics;

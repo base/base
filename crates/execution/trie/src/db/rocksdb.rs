@@ -416,11 +416,30 @@ impl RocksdbProofsStorage {
         Ok(())
     }
 
+    /// Rejects legacy MDBX proofs directories before `RocksDB` can create any files there.
+    pub fn ensure_storage_path_matches(path: &Path) -> BaseProofsStorageResult<()> {
+        for name in ["mdbx.dat", "mdbx.lck"] {
+            let marker = path.join(name);
+            match std::fs::symlink_metadata(&marker) {
+                Ok(_) => return Err(DatabaseError::Other(format!(
+                    "MDBX proofs history is no longer supported (found {}); leave this directory intact and initialize RocksDB proofs history at a separate path",
+                    marker.display(),
+                )).into()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(DatabaseError::Other(format!(
+                    "cannot inspect proofs history path {}: {error}", marker.display(),
+                )).into()),
+            }
+        }
+        Ok(())
+    }
+
     /// Creates a new [`RocksdbProofsStorage`] instance with the given path and options.
     pub fn new_with_options(
         path: &Path,
         storage_options: RocksdbProofsStorageOptions,
     ) -> Result<Self, BaseProofsStorageError> {
+        Self::ensure_storage_path_matches(path)?;
         let block_cache = Cache::new_lru_cache(storage_options.block_cache_size);
         let db_options = Self::db_options(&block_cache, storage_options);
         let descriptors = Self::column_families().into_iter().map(|name| {
@@ -1975,8 +1994,7 @@ impl BaseProofsInitialStateStore for RocksdbProofsStorage {
 
 /// Batch session for [`RocksdbProofsStorage`].
 ///
-/// Unlike the MDBX implementation, `RocksDB` does not expose a transaction cursor readable
-/// mid-session; each `store_trie_updates` call commits immediately via a write batch. To
+/// Each `store_trie_updates` call commits immediately via a write batch. To
 /// avoid the per-cursor cost of `db.snapshot()` (which pins SST files against compaction
 /// and is expensive enough at the thousands-per-block scale to stall sync), the session
 /// holds ONE snapshot and reuses it across all cursor reads. The snapshot is refreshed
@@ -3101,6 +3119,24 @@ mod tests {
             RocksdbProofsStorage::history_prefix_len(<HashedStorageHistory as Table>::NAME)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn refuses_to_open_mdbx_proofs_directories_without_writing() {
+        for markers in [vec!["mdbx.dat"], vec!["mdbx.lck"], vec!["mdbx.dat", "CURRENT"]] {
+            let dir = tempfile::tempdir().unwrap();
+            for marker in &markers {
+                std::fs::write(dir.path().join(marker), marker).unwrap();
+            }
+            let Err(error) = RocksdbProofsStorage::new(dir.path()) else {
+                panic!("opened a legacy MDBX directory");
+            };
+            assert!(error.to_string().contains("MDBX proofs history is no longer supported"));
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), markers.len());
+            for marker in markers {
+                assert_eq!(std::fs::read(dir.path().join(marker)).unwrap(), marker.as_bytes());
+            }
+        }
     }
 
     #[test]

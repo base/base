@@ -6,8 +6,8 @@ use alloy_eips::{BlockNumHash, NumHash, eip1898::BlockWithParent};
 use alloy_primitives::{Address, B256, U256};
 use base_execution_trie::{
     BaseProofsBatchSession, BaseProofsBatchStateProviderRef, BaseProofsBatchStore,
-    BaseProofsInitialStateStore, BaseProofsStorage, BlockStateDiff, MdbxProofsStorage,
-    RocksdbProofsStorage, provider::BaseProofsStateProviderRef,
+    BaseProofsInitialStateStore, BaseProofsStorage, BlockStateDiff, RocksdbProofsStorage,
+    provider::BaseProofsStateProviderRef,
 };
 use reth_primitives_traits::Account;
 use reth_provider::{
@@ -217,17 +217,6 @@ impl StorageLifecycle {
             let provider =
                 BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), &storage, number);
             Self::assert_state(&provider, number, recreated);
-        }
-    }
-}
-
-/// MDBX must retain historical proofs across committed and transaction-local destruction.
-#[test]
-pub fn storage_lifecycle_mdbx() {
-    for batched in [false, true] {
-        for recreated in [false, true] {
-            let dir = TempDir::new().unwrap();
-            StorageLifecycle::run(MdbxProofsStorage::new(dir.path()).unwrap(), batched, recreated);
         }
     }
 }

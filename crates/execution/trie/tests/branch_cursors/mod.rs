@@ -12,7 +12,6 @@ use super::*;
 /// Test cursor operations on empty trie
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_cursor_empty_trie<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -32,7 +31,6 @@ fn test_cursor_empty_trie<S: BaseProofsStore + BaseProofsInitialStateStore>(
 /// Test cursor operations with single entry
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_cursor_single_entry<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -62,7 +60,6 @@ fn test_cursor_single_entry<S: BaseProofsStore + BaseProofsInitialStateStore>(
 /// `seek_exact` on an absent key returns `None` and leaves `current()` unset.
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_seek_exact_absent_key_returns_none<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -86,7 +83,6 @@ fn test_seek_exact_absent_key_returns_none<S: BaseProofsStore + BaseProofsInitia
 /// Test cursor operations with multiple entries
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_cursor_multiple_entries<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -129,7 +125,6 @@ fn test_cursor_multiple_entries<S: BaseProofsStore + BaseProofsInitialStateStore
 /// Test `seek_exact` with empty path
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_seek_exact_empty_path<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -150,7 +145,6 @@ fn test_seek_exact_empty_path<S: BaseProofsStore + BaseProofsInitialStateStore>(
 /// Test seek to existing path
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_seek_to_existing_path<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -171,7 +165,6 @@ fn test_seek_to_existing_path<S: BaseProofsStore + BaseProofsInitialStateStore>(
 /// Test seek between existing nodes
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_seek_between_existing_nodes<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -196,7 +189,6 @@ fn test_seek_between_existing_nodes<S: BaseProofsStore + BaseProofsInitialStateS
 /// Test seek after all nodes
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_seek_after_all_nodes<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -218,7 +210,6 @@ fn test_seek_after_all_nodes<S: BaseProofsStore + BaseProofsInitialStateStore>(
 /// Test seek before all nodes
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_seek_before_all_nodes<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -245,7 +236,6 @@ fn test_seek_before_all_nodes<S: BaseProofsStore + BaseProofsInitialStateStore>(
 /// Test next after seek
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_next_after_seek<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -271,7 +261,6 @@ fn test_next_after_seek<S: BaseProofsStore + BaseProofsInitialStateStore>(
 /// Test multiple consecutive next calls
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_multiple_consecutive_next<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -301,7 +290,6 @@ fn test_multiple_consecutive_next<S: BaseProofsStore + BaseProofsInitialStateSto
 /// Test current after operations
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_current_after_operations<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -337,7 +325,6 @@ fn test_current_after_operations<S: BaseProofsStore + BaseProofsInitialStateStor
 /// Test that rewriting the same path keeps only the latest node
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_rewriting_same_path_keeps_latest_node<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -360,7 +347,6 @@ fn test_rewriting_same_path_keeps_latest_node<S: BaseProofsStore + BaseProofsIni
 /// Test deleted branch nodes
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_deleted_branch_nodes<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -399,7 +385,6 @@ fn test_deleted_branch_nodes<S: BaseProofsStore + BaseProofsInitialStateStore>(
 /// Test account-specific cursor
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_account_specific_cursor<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -438,7 +423,6 @@ fn test_account_specific_cursor<S: BaseProofsStore + BaseProofsInitialStateStore
 /// Test state trie cursor
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_state_trie_cursor<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -472,7 +456,6 @@ fn test_state_trie_cursor<S: BaseProofsStore + BaseProofsInitialStateStore>(
 /// Test mixed account and state data
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_mixed_account_state_data<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -515,7 +498,6 @@ fn test_mixed_account_state_data<S: BaseProofsStore + BaseProofsInitialStateStor
 /// Test lexicographic ordering
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_lexicographic_ordering<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -556,7 +538,6 @@ fn test_lexicographic_ordering<S: BaseProofsStore + BaseProofsInitialStateStore>
 /// Test path prefix scenarios
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_path_prefix_scenarios<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -592,7 +573,6 @@ fn test_path_prefix_scenarios<S: BaseProofsStore + BaseProofsInitialStateStore>(
 /// Test complex nibble combinations
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_complex_nibble_combinations<S: BaseProofsStore + BaseProofsInitialStateStore>(

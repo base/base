@@ -15,7 +15,6 @@ use super::*;
 /// Test storing and retrieving trie updates
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_trie_updates_operations<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -43,7 +42,6 @@ fn test_trie_updates_operations<S: BaseProofsStore + BaseProofsInitialStateStore
 /// Explicit zero-valued updates remove all storage slots while preserving historical reads.
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_store_trie_updates_with_wiped_storage<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -130,7 +128,6 @@ fn test_store_trie_updates_with_wiped_storage<S: BaseProofsStore + BaseProofsIni
 /// and leaves earlier historical values readable.
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_store_trie_updates_with_wiped_storage_and_new_slots<
@@ -216,7 +213,6 @@ fn test_store_trie_updates_with_wiped_storage_and_new_slots<
 /// through the cursor APIs.
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_store_trie_updates_comprehensive<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -391,7 +387,6 @@ fn test_store_trie_updates_comprehensive<S: BaseProofsStore + BaseProofsInitialS
 /// (`hashed_accounts`, `hashed_storages`, `account_branches`, `storage_branches`).
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_replace_updates_applies_all_updates<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -656,7 +651,6 @@ fn test_replace_updates_applies_all_updates<S: BaseProofsStore + BaseProofsIniti
 /// replacement chain.
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_replace_updates_wipes_storage_added_by_prior_replacement_block<
@@ -731,7 +725,6 @@ fn test_replace_updates_wipes_storage_added_by_prior_replacement_block<
 /// it is properly stored as a deletion and subsequent queries return None for that path.
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_pure_deletions_stored_correctly<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -865,7 +858,6 @@ fn test_pure_deletions_stored_correctly<S: BaseProofsStore + BaseProofsInitialSt
 /// when processing trie updates that both remove and update the same node.
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_updates_take_precedence_over_removals<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -984,7 +976,6 @@ fn test_updates_take_precedence_over_removals<S: BaseProofsStore + BaseProofsIni
 /// Destruction clears unread parent slots; recreation keeps the new values for overwritten slots.
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn destroyed_storage_materializes_parent_slots<

@@ -1,16 +1,10 @@
-//! Verifies that the production overlay paths acquire exactly one MDBX
+//! Verifies that the production overlay paths acquire exactly one proofs storage
 //! read-only transaction per request.
 //!
 //! Each `Proof::overlay_*`, `TrieWitness::overlay_witness`, `StateRoot::overlay_*`,
 //! and `StorageRoot::overlay_root` call must acquire its own transaction at entry
 //! and reuse it across every internal cursor open. Acquiring more than one tx
-//! per request reintroduces the libmdbx `lck_rdt_lock` mutex contention that
-//! reth PR #22631 fixes upstream and that this crate fixes locally for
-//! `v1.11.4`.
-//!
-//! This test runs only with the `metrics` feature because the
-//! [`BaseProofsStorage`] alias resolves to [`BaseProofsStorageWithMetrics`]
-//! there, which exposes the per-instance `tx_acquisitions` counter we need.
+//! per request adds an unnecessary database snapshot.
 
 #![cfg(feature = "metrics")]
 
@@ -22,7 +16,7 @@ use alloy_primitives::{
     map::{B256Map, B256Set},
 };
 use base_execution_trie::{
-    BaseProofsInitialStateStore, BaseProofsStorage, MdbxProofsStorage,
+    BaseProofsInitialStateStore, BaseProofsStorage, RocksdbProofsStorage,
     provider::BaseProofsStateProviderRef,
 };
 use reth_primitives_traits::Account;
@@ -63,15 +57,15 @@ fn seed_layout() -> Vec<(Address, Vec<B256>)> {
         .collect()
 }
 
-/// Builds an MDBX-backed storage seeded with several accounts and storage
+/// Builds a `RocksDB`-backed storage seeded with several accounts and storage
 /// slots so cursor walks have non-trivial work to do.
 ///
 /// Returns the temp dir (must be kept alive for the duration of the test) and
 /// the wrapped storage so the test can read its `tx_acquisitions` counter
 /// before and after each call.
-fn setup() -> (TempDir, BaseProofsStorage<Arc<MdbxProofsStorage>>) {
+fn setup() -> (TempDir, BaseProofsStorage<Arc<RocksdbProofsStorage>>) {
     let dir = TempDir::new().expect("temp dir");
-    let mdbx = Arc::new(MdbxProofsStorage::new(dir.path()).expect("mdbx env"));
+    let store = Arc::new(RocksdbProofsStorage::new(dir.path()).expect("rocksdb"));
 
     let mut hashed_accounts = Vec::with_capacity(ACCOUNTS as usize);
     for (i, (address, slots)) in seed_layout().into_iter().enumerate() {
@@ -88,14 +82,14 @@ fn setup() -> (TempDir, BaseProofsStorage<Arc<MdbxProofsStorage>>) {
             .enumerate()
             .map(|(j, slot)| (keccak256(slot), U256::from(42 + j as u64)))
             .collect();
-        mdbx.store_hashed_storages(hashed_address, hashed_slots).expect("store hashed storages");
+        store.store_hashed_storages(hashed_address, hashed_slots).expect("store hashed storages");
     }
-    mdbx.store_hashed_accounts(hashed_accounts).expect("store hashed accounts");
+    store.store_hashed_accounts(hashed_accounts).expect("store hashed accounts");
 
-    mdbx.set_initial_state_anchor(BlockNumHash::new(0, B256::ZERO)).expect("anchor");
-    mdbx.commit_initial_state().expect("commit");
+    store.set_initial_state_anchor(BlockNumHash::new(0, B256::ZERO)).expect("anchor");
+    store.commit_initial_state().expect("commit");
 
-    (dir, BaseProofsStorage::from(mdbx))
+    (dir, BaseProofsStorage::from(store))
 }
 
 /// Builds [`MultiProofTargets`] covering every seeded account and slot so the
@@ -137,7 +131,7 @@ fn full_post_state() -> HashedPostState {
 
 /// Asserts that `body` causes exactly `expected` increments on `storage.tx_acquisitions()`.
 fn assert_tx_acquisitions<F>(
-    storage: &BaseProofsStorage<Arc<MdbxProofsStorage>>,
+    storage: &BaseProofsStorage<Arc<RocksdbProofsStorage>>,
     expected: u64,
     label: &str,
     body: F,

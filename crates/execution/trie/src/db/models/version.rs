@@ -58,21 +58,10 @@ impl<T: Decompress> Decompress for MaybeDeleted<T> {
     }
 }
 
-/// Versioned value wrapper for [`DupSort`] tables
-///
-/// For [`DupSort`] tables in MDBX, the Value type must contain the [`DupSort::SubKey`] as a field.
-/// This wrapper combines a [`block_number`] (the [`DupSort::SubKey`]) with
-/// the actual value.
-///
-/// [`DupSort`]: reth_db::table::DupSort
-/// [`DupSort::SubKey`]: reth_db::table::DupSort::SubKey
-/// [`block_number`]: Self::block_number
+/// A history entry with its block number and possibly deleted value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionedValue<T> {
-    /// Block number ([`DupSort::SubKey`] for [`DupSort`])
-    ///
-    /// [`DupSort`]: reth_db::table::DupSort
-    /// [`DupSort::SubKey`]: reth_db::table::DupSort::SubKey
+    /// Block number of the entry.
     pub block_number: u64,
     /// The actual value (may be deleted)
     pub value: MaybeDeleted<T>,

@@ -7,7 +7,6 @@ use super::*;
 
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_fetch_trie_updates_basic<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -57,7 +56,6 @@ fn test_fetch_trie_updates_basic<S: BaseProofsStore + BaseProofsInitialStateStor
 }
 
 #[rstest]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_store_trie_updates_out_of_order_rejects<
@@ -77,7 +75,6 @@ fn test_store_trie_updates_out_of_order_rejects<
 }
 
 #[rstest]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_prune_earliest_state_comprehensive<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -140,7 +137,6 @@ fn test_prune_earliest_state_comprehensive<S: BaseProofsStore + BaseProofsInitia
 }
 
 #[rstest]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_prune_earliest_state_returns_correct_counts<
@@ -190,7 +186,6 @@ fn test_prune_earliest_state_returns_correct_counts<
 }
 
 #[rstest]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_prune_earliest_state_no_entries_to_prune<
@@ -209,7 +204,6 @@ fn test_prune_earliest_state_no_entries_to_prune<
 }
 
 #[rstest]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_unwind_history_with_trie_nodes<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -240,7 +234,6 @@ fn test_unwind_history_with_trie_nodes<S: BaseProofsStore + BaseProofsInitialSta
 }
 
 #[rstest]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_unwind_history_comprehensive<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -308,7 +301,6 @@ fn test_unwind_history_comprehensive<S: BaseProofsStore + BaseProofsInitialState
 }
 
 #[rstest]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_unwind_history_idempotent<S: BaseProofsStore + BaseProofsInitialStateStore>(
