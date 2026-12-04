@@ -74,8 +74,8 @@ pub enum BaseTxPoolError {
     /// transaction or comes from an EIP-7702 delegated sender.
     #[error("validity predicates are not allowed on EIP-7702 transactions or delegated senders")]
     DelegatedValidityTransaction,
-    /// The pool is closed: this node builds its blocks from the new mempool.
-    #[error("this sequencer builds from the new mempool")]
+    /// The pool is closed: this node builds its blocks from `base-mempool`.
+    #[error("this node's transaction pool is closed; it builds from base-mempool")]
     Closed,
 }
 
@@ -345,7 +345,7 @@ pub struct BaseTransactionValidator<Client, Tx, Evm> {
     /// validator holds the same value but does not expose it, and Base transaction
     /// admission does not run the inner validator.
     max_tx_gas_limit: Option<u64>,
-    /// Whether every transaction is refused, because the node builds from the new mempool.
+    /// Whether every transaction is refused, because the node builds from `base-mempool`.
     closed: bool,
     /// Allowlisted payers validated since their last balance change. Bounded by
     /// the operator allowlist, so it needs no eviction.
@@ -412,7 +412,7 @@ impl<Client, Tx, Evm> BaseTransactionValidator<Client, Tx, Evm> {
     }
 
     /// Refuses every transaction when `closed`, with [`BaseTxPoolError::Closed`]: the node
-    /// builds its blocks from the new mempool, and a transaction must not wait in a pool that
+    /// builds its blocks from `base-mempool`, and a transaction must not wait in a pool that
     /// does not build.
     #[must_use]
     pub const fn with_closed(mut self, closed: bool) -> Self {

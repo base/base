@@ -112,20 +112,6 @@ pub struct Place {
     pub threshold: u128,
 }
 
-impl Place {
-    const fn set(&self) -> usize {
-        let status = match self.status {
-            Status::Ready => 0,
-            Status::Parked => 1,
-        };
-        let band = match self.band {
-            Band::Flat => 0,
-            Band::Squeezed => 1,
-        };
-        self.budget.index() * 4 + status * 2 + band
-    }
-}
-
 /// Every pooled transaction, by budget, status and band.
 #[derive(Debug, Default)]
 pub struct Order {
@@ -161,14 +147,16 @@ impl Order {
 
     /// Files a transaction.
     pub fn insert(&mut self, place: Place) {
-        let inserted = self.sets[place.set()].insert(place.key);
+        let inserted =
+            self.sets[Self::set(place.budget, place.status, place.band)].insert(place.key);
         debug_assert!(inserted, "transaction filed twice");
         self.thresholds.insert((place.threshold, place.key.id));
     }
 
     /// Unfiles a transaction.
     pub fn remove(&mut self, place: Place) {
-        let removed = self.sets[place.set()].remove(&place.key);
+        let removed =
+            self.sets[Self::set(place.budget, place.status, place.band)].remove(&place.key);
         debug_assert!(removed, "transaction not filed");
         self.thresholds.remove(&(place.threshold, place.key.id));
     }
@@ -224,15 +212,21 @@ impl Order {
         Walk::new(self, streams, WalkDirection::WorstFirst)
     }
 
-    fn stream(&self, budget: Budget, status: Status, band: Band) -> Stream<'_> {
-        let probe = Place {
-            budget,
-            status,
-            band,
-            key: OrderKey { term: 0, arrival: Reverse(0), nonce: Reverse(0), id: EntryId::MIN },
-            threshold: 0,
+    /// The index in `sets` of the transactions with `budget`, `status` and `band`.
+    const fn set(budget: Budget, status: Status, band: Band) -> usize {
+        let status = match status {
+            Status::Ready => 0,
+            Status::Parked => 1,
         };
-        Stream { status, band, iter: self.sets[probe.set()].iter(), head: None }
+        let band = match band {
+            Band::Flat => 0,
+            Band::Squeezed => 1,
+        };
+        budget.index() * 4 + status * 2 + band
+    }
+
+    fn stream(&self, budget: Budget, status: Status, band: Band) -> Stream<'_> {
+        Stream { status, band, iter: self.sets[Self::set(budget, status, band)].iter(), head: None }
     }
 
     /// Number of filed transactions.
@@ -245,7 +239,7 @@ impl Order {
         [Budget::Regular, Budget::Validity]
             .into_iter()
             .flat_map(|budget| [Band::Flat, Band::Squeezed].map(|band| (budget, band)))
-            .map(|(budget, band)| self.stream(budget, status, band).iter.len())
+            .map(|(budget, band)| self.sets[Self::set(budget, status, band)].len())
             .sum()
     }
 

@@ -22,6 +22,9 @@ impl RethMempool {
     /// the head and pulls the blocks it lacks. When `critical`, a panic in the pool stops the
     /// node; otherwise it is logged and the pool stays stopped while the node runs: builds
     /// get no pool transactions and submissions are answered busy.
+    ///
+    /// The pool reads the head's state from reth's in-memory chain, so reth must keep the head
+    /// in memory (`--engine.memory-block-buffer-target` above 0, as by default).
     pub fn start<P: RethProvider>(
         provider: P,
         executor: &TaskExecutor,
