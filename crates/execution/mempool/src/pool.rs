@@ -126,17 +126,15 @@ impl<T> Entry<T> {
         self.conds.iter().filter(|live| live.on_state()).map(|live| live.pred).collect()
     }
 
-    /// The one condition it waits on, if that is all it waits on and a block's own writes can
-    /// meet it: a user condition on a state key.
+    /// Its first unmet condition, if it waits on nothing but conditions a block's own writes
+    /// can meet: user conditions on state keys. It is filed for waking under that one alone.
     pub fn waits_only_on(&self) -> Option<Predicate> {
-        if self.waits() != Waits::from(Wait::Condition) || self.unmet != 1 {
+        if self.waits() != Waits::from(Wait::Condition)
+            || !self.conds.iter().all(|live| live.holds || live.on_state())
+        {
             return None;
         }
-        self.conds
-            .iter()
-            .find(|live| !live.holds)
-            .filter(|live| live.on_state())
-            .map(|live| live.pred)
+        self.conds.iter().find(|live| !live.holds).map(|live| live.pred)
     }
 }
 
@@ -148,9 +146,9 @@ pub struct Lane {
     pub(crate) next: Option<u64>,
     pub(crate) txs: VecDeque<EntryId>,
     pub(crate) ready: u16,
-    /// Its first Parked transaction, if a block's own write can make it Ready (in order, and
-    /// waiting only on one user condition on a state key), with the terms and the condition its
-    /// wake record carries.
+    /// Its first Parked transaction, if a block's own writes can make it Ready (in order, and
+    /// waiting only on user conditions on state keys), with the terms and the first unmet
+    /// condition its wake record carries.
     pub(crate) wakeable: Option<(TxHash, Terms, Predicate)>,
     pub(crate) dirty: bool,
 }
@@ -318,7 +316,7 @@ impl<T> Pool<T> {
     }
 
     /// The wake index, recomputed: one record per lane whose first Parked transaction waits
-    /// only on one condition on state. [`Effects::wake`] reports each change of it; this read
+    /// only on conditions on state, filed under its first unmet one. [`Effects::wake`] reports each change of it; this read
     /// audits a copy kept from them.
     pub fn wakeable(&self) -> impl Iterator<Item = Wakeable<T>> + '_ {
         self.lanes.iter().filter_map(|(_, lane)| {
@@ -1289,11 +1287,11 @@ mod tests {
         assert!(status(&pool, 0).unwrap().1.contains(Wait::Funds));
     }
 
-    /// Only the first Parked transaction of a lane, waiting only on one user condition on a
-    /// state key, can be woken by a block's write. One waiting on two becomes wakeable once a
-    /// block meets one of them.
+    /// Only the first Parked transaction of a lane, waiting only on user conditions on state
+    /// keys, can be woken by a block's writes. It is filed under its first unmet condition, and
+    /// moves to the next once a block meets that one.
     #[test]
-    fn wakeable_lists_lane_heads_waiting_only_on_one_state_condition() {
+    fn wakeable_lists_lane_heads_waiting_only_on_state_conditions() {
         let (mut world, mut pool) = setup(Config::default(), &[ALICE, BOB, CAROL, DAVE]);
         let slot = StorageSlot { address: BOB, slot: U256::from(7) };
         let on_slot =
@@ -1322,7 +1320,9 @@ mod tests {
                     None => wake.remove(&hash),
                 };
             }
-            wake.keys().copied().collect::<Vec<_>>()
+            let mut listed = wake.keys().copied().collect::<Vec<_>>();
+            listed.sort();
+            listed
         };
         let mut listed = Vec::new();
         for tx in [&waiting, &behind, &later, &gapped, &two] {
@@ -1330,7 +1330,9 @@ mod tests {
             assert_eq!(admission, Admission::Held);
             listed = fold(fx);
         }
-        assert_eq!(listed, vec![tx_hash(0)]);
+        assert_eq!(listed, vec![tx_hash(0), tx_hash(4)]);
+        let waits_on = pool.wakeable().map(|wakeable| wakeable.waits_on.key).collect::<Vec<_>>();
+        assert_eq!(waits_on, vec![Key::Storage(slot); 2]);
 
         let edits = Edits { storage: vec![(slot, U256::from(1))], ..Default::default() };
         let listed = fold(extend(&mut world, &mut pool, edits));

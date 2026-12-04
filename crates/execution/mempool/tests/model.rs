@@ -272,8 +272,8 @@ struct Derived {
     status: Vec<Status>,
     waits: Vec<Waits>,
     standing: Vec<(bool, i128, Reverse<u64>, Reverse<u64>)>,
-    /// The state key it waits on, when it is its lane's first Parked transaction, in order,
-    /// and fails exactly one check: a user check on that key.
+    /// The state key it is filed under, when it is its lane's first Parked transaction, in
+    /// order, and fails only user checks on state keys: the key of the first one.
     wakeable: Vec<Option<Key>>,
 }
 
@@ -368,13 +368,22 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
         }
         if let Some(&i) = members.get(ready).filter(|i| in_order(ready, **i)) {
             let checks = txs[i].checks();
-            let mut unmet = checks.iter().filter(|check| !check.holds(world));
-            wakeable[i] = match (unmet.next(), unmet.next()) {
-                (Some(Check::User(user)), None)
+            let unmet: Vec<_> = checks
+                .iter()
+                .filter(|check| !check.holds(world))
+                .map(|check| match check {
+                    Check::User(user) if user.subject().key().is_state() => {
+                        Some(user.subject().key())
+                    }
+                    _ => None,
+                })
+                .collect();
+            wakeable[i] = match unmet.first() {
+                Some(&first)
                     if waits[i] == Waits::from(Wait::Condition)
-                        && user.subject().key().is_state() =>
+                        && unmet.iter().all(Option::is_some) =>
                 {
-                    Some(user.subject().key())
+                    first
                 }
                 _ => None,
             };

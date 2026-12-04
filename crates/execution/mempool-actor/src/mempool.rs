@@ -262,8 +262,8 @@ impl Mempool {
 
     /// The Parked transactions a write to `key` may make Ready, for a build executing on the
     /// pool's head, as a copy the build consumes with [`Waiters::wake`]. Each is the first
-    /// Parked transaction of its lane, and its one unmet condition is on `key`; a transaction
-    /// with two unmet conditions waits for the next block. The next transaction of the same
+    /// Parked transaction of its lane, it waits only on user conditions on state, and its first
+    /// unmet one is on `key`. The next transaction of the same
     /// lane cannot join the same block, so it is not listed. Each still needs
     /// [`Predicate::holds`](base_mempool::Predicate::holds) at the block's values when it comes
     /// up, and ranks by [`Wakeable::standing`](base_mempool::Wakeable::standing) at the block's
