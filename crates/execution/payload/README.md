@@ -11,10 +11,12 @@ verifies
 built payloads against consensus rules. Also provides data availability configuration via
 `BaseDAConfig` for fee calculation.
 
-When the new mempool (`base-mempool-actor`) is on, `BasePayloadBuilder::with_mempool` makes it
-the source of the block's pool transactions: `BasePayloadBuilderCtx::execute_mempool_transactions`
-asks it for the Ready transactions at the parent and executes them through a
-`MempoolSelection`. Each write a transaction (or a system call or deposit before it) makes wakes
+`BasePayloadBuilder::with_source` sets where builds take their pool transactions from, as a
+`PoolSource` that `PoolSource::start` makes from the node's mempool mode: the node's own pool
+(`Node`), the same compared with the new mempool (`Shadow`), or the new mempool
+(`base-mempool-actor`, `Mempool`). From the mempool,
+`BasePayloadBuilderCtx::execute_mempool_transactions` asks it for the Ready transactions at
+the parent and executes them through a `MempoolSelection`. Each write a transaction (or a system call or deposit before it) makes wakes
 the Parked transactions whose one unmet condition it meets, which join the selection at their
 standing, so a backrun lands right after the write it waits for. A block wakes each transaction
 at most once, so its waking work is bounded by the number of wakeable transactions however
