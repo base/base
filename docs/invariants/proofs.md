@@ -1,6 +1,6 @@
 # Proofs Invariants
 
-Security and soundness invariants for the Base proofs stack, covering TEE and ZK proving, enclave signer registration and revocation, dispute game proposing and challenging, and persistent proof history. Every PR is expected to preserve these properties.
+Security and soundness invariants for the Base proofs stack, covering TEE and ZK proving, enclave signer registration and revocation, dispute game proposing and challenging, and persistent proof history.
 
 ## Forge a state transition with untrusted host data
 
