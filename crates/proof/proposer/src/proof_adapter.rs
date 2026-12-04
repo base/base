@@ -1,6 +1,6 @@
 //! Adapters between proposer proof types and the shared prover-service protocol.
 
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256};
 use base_proof_primitives::ProofRequest as PrimitiveProofRequest;
 use base_prover_service_protocol::{
     ProofRequest, ProofRequestKind, ProofResult, ProofSessionId, ProveBlockRangeRequest, TeeKind,
@@ -14,18 +14,22 @@ use crate::ProposerError;
 pub struct ProposerProofAdapter;
 
 impl ProposerProofAdapter {
-    const SESSION_NAMESPACE: &'static [u8] = b"base/proposer/proof-session/v2";
+    const SESSION_NAMESPACE: &'static [u8] = b"base/proposer/proof-session/v3";
 
     const TEE_SESSION_LABEL: &'static str = "tee/aws_nitro";
 
-    /// Derives an idempotent TEE proof session ID from proof subtype and claimed root.
-    pub fn tee_session_id_for_root(root: B256) -> String {
-        ProofSessionId::derive(Self::SESSION_NAMESPACE, Self::TEE_SESSION_LABEL, root)
+    /// Derives an idempotent TEE proof session ID scoped to the account in the signed journal.
+    pub fn tee_session_id(root: B256, proposer: Address) -> String {
+        ProofSessionId::derive_from_components(
+            Self::SESSION_NAMESPACE,
+            Self::TEE_SESSION_LABEL,
+            &[root.as_slice(), proposer.as_slice()],
+        )
     }
 
     /// Builds a prover-service request for a TEE proposal proof.
     pub fn tee_prove_block_range_request(request: PrimitiveProofRequest) -> ProveBlockRangeRequest {
-        let session_id = Self::tee_session_id_for_root(request.claimed_l2_output_root);
+        let session_id = Self::tee_session_id(request.claimed_l2_output_root, request.proposer);
         Self::tee_prove_block_range_request_with_session_id(request, session_id)
     }
 
@@ -103,7 +107,7 @@ mod tests {
     fn tee_prove_block_range_request_wraps_primitive_request() {
         let root = B256::repeat_byte(0xaa);
         let request = test_request(root);
-        let expected_session_id = ProposerProofAdapter::tee_session_id_for_root(root);
+        let expected_session_id = ProposerProofAdapter::tee_session_id(root, request.proposer);
 
         let wrapped = ProposerProofAdapter::tee_prove_block_range_request(request.clone());
 
@@ -115,6 +119,21 @@ mod tests {
             }
             other => panic!("unexpected proof request kind: {other:?}"),
         }
+    }
+
+    #[test]
+    fn tee_requests_after_rotation_use_a_new_session() {
+        let old = test_request(B256::repeat_byte(0xaa));
+        let new =
+            base_proof_primitives::ProofRequest { proposer: Address::repeat_byte(0x05), ..old };
+        let old_id = ProposerProofAdapter::tee_prove_block_range_request(old).proof.session_id;
+        let new_id =
+            ProposerProofAdapter::tee_prove_block_range_request(new.clone()).proof.session_id;
+        assert_ne!(old_id, new_id);
+        assert_eq!(
+            new_id,
+            ProposerProofAdapter::tee_prove_block_range_request(new).proof.session_id
+        );
     }
 
     #[test]

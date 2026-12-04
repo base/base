@@ -274,6 +274,7 @@ mod tests {
             proof_submitter,
             intervals,
             config.submit_timeout,
+            config.proposer_address,
         );
         let pipeline =
             ProvingPipeline::new(config, proof_dispatcher, proof_recovery, proof_collector);

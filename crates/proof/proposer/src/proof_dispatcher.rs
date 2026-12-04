@@ -126,7 +126,7 @@ impl ProofDispatcher {
     #[instrument(name = "proposer.dispatch_request", skip_all, fields(session_id), err(Display))]
     async fn dispatch_request(&self, request: ProofRequest) -> Result<String, ProposerError> {
         let session_id =
-            ProposerProofAdapter::tee_session_id_for_root(request.claimed_l2_output_root);
+            ProposerProofAdapter::tee_session_id(request.claimed_l2_output_root, request.proposer);
         tracing::Span::current().record("session_id", session_id.as_str());
         let mut reset_attempted = false;
 
@@ -289,6 +289,8 @@ mod tests {
         test_l1_block_ref, test_l1_header, test_l2_block_ref, test_proof_request, test_sync_status,
     };
 
+    const PROPOSER: Address = Address::repeat_byte(0x17);
+
     mockall::mock! {
         Requester {}
 
@@ -348,7 +350,7 @@ mod tests {
                 max_safe_block: None,
             }),
             test_fixed_interval_resolver(100, 100),
-            Address::ZERO,
+            PROPOSER,
         )
     }
 
@@ -485,7 +487,7 @@ mod tests {
 
         for target in [200, 300, 400] {
             let root = B256::repeat_byte(target as u8);
-            let session_id = ProposerProofAdapter::tee_session_id_for_root(root);
+            let session_id = ProposerProofAdapter::tee_session_id(root, PROPOSER);
             for attempt in 0..2 {
                 let expected_session_id = session_id.clone();
                 requester
@@ -497,6 +499,7 @@ mod tests {
                             return false;
                         };
                         request.proof.session_id == expected_session_id
+                            && tee.proof.proposer == PROPOSER
                             && tee.proof.claimed_l2_block_number == target
                             && tee.proof.agreed_l2_output_root == expected_parent
                             && tee.proof.l1_head_number == 1000

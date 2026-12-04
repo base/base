@@ -253,6 +253,7 @@ impl ProposerService {
             proof_submitter,
             Arc::clone(&intervals),
             driver_config.submit_timeout,
+            driver_config.proposer_address,
         );
         let pipeline =
             ProvingPipeline::new(driver_config, proof_dispatcher, proof_recovery, proof_collector);
