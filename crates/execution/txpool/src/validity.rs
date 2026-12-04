@@ -152,16 +152,17 @@ impl ValidityOperator {
             Self::GreaterThanOrEqual => left >= right,
         }
     }
+}
 
-    /// The mempool's form of this comparison.
-    pub const fn op(self) -> Op {
-        match self {
-            Self::LessThan => Op::Lt,
-            Self::LessThanOrEqual => Op::Le,
-            Self::Equal => Op::Eq,
-            Self::NotEqual => Op::Ne,
-            Self::GreaterThan => Op::Gt,
-            Self::GreaterThanOrEqual => Op::Ge,
+impl From<ValidityOperator> for Op {
+    fn from(op: ValidityOperator) -> Self {
+        match op {
+            ValidityOperator::LessThan => Self::Lt,
+            ValidityOperator::LessThanOrEqual => Self::Le,
+            ValidityOperator::Equal => Self::Eq,
+            ValidityOperator::NotEqual => Self::Ne,
+            ValidityOperator::GreaterThan => Self::Gt,
+            ValidityOperator::GreaterThanOrEqual => Self::Ge,
         }
     }
 }
@@ -247,23 +248,6 @@ impl ValidityPredicate {
             Self::BlockNumber { .. } => ValidityPredicateKind::BlockNumber,
             Self::FlashblockIndex { .. } => ValidityPredicateKind::FlashblockIndex,
             Self::Nonce { .. } => ValidityPredicateKind::Nonce,
-        }
-    }
-
-    /// The mempool's form of this predicate.
-    pub const fn predicate(&self) -> Predicate {
-        match *self {
-            Self::Balance { address, op, value } => {
-                Predicate::Balance { address, op: op.op(), value }
-            }
-            Self::Nonce { address, op, value } => Predicate::Nonce { address, op: op.op(), value },
-            Self::Storage { address, slot, mask, op, value } => {
-                Predicate::Storage { address, slot, mask, op: op.op(), value }
-            }
-            Self::BlockNumber { op, value } => Predicate::BlockNumber { op: op.op(), value },
-            Self::FlashblockIndex { op, value } => {
-                Predicate::FlashblockIndex { op: op.op(), value }
-            }
         }
     }
 
@@ -516,6 +500,28 @@ impl ValidityPredicate {
     }
 }
 
+impl From<&ValidityPredicate> for Predicate {
+    fn from(predicate: &ValidityPredicate) -> Self {
+        match *predicate {
+            ValidityPredicate::Balance { address, op, value } => {
+                Self::Balance { address, op: op.into(), value }
+            }
+            ValidityPredicate::Nonce { address, op, value } => {
+                Self::Nonce { address, op: op.into(), value }
+            }
+            ValidityPredicate::Storage { address, slot, mask, op, value } => {
+                Self::Storage { address, slot, mask, op: op.into(), value }
+            }
+            ValidityPredicate::BlockNumber { op, value } => {
+                Self::BlockNumber { op: op.into(), value }
+            }
+            ValidityPredicate::FlashblockIndex { op, value } => {
+                Self::FlashblockIndex { op: op.into(), value }
+            }
+        }
+    }
+}
+
 /// Deserializes a sequence of [`ValidityPredicate`] while rejecting the batch as
 /// soon as it exceeds [`DEFAULT_MAX_VALIDITY_PREDICATES`].
 ///
@@ -614,7 +620,7 @@ impl ValidatedTransactionExtensions<BasePooledTransaction> for TransactionValidi
 
     fn mempool_validity(&self) -> Validity {
         Validity {
-            predicates: self.validity.iter().map(ValidityPredicate::predicate).collect(),
+            predicates: self.validity.iter().map(Predicate::from).collect(),
             signature: self.validity_signature,
         }
     }

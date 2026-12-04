@@ -229,13 +229,13 @@ pub struct Args {
     )]
     pub manifest_precheck_enabled: bool,
 
-    /// How the node runs the new mempool: `off`; `shadow`, next to the node's own pool, which
+    /// How the node runs `base-mempool`: `off`; `shadow`, next to the node's own pool, which
     /// builds the blocks; or `on`, building the blocks while the node's own pool refuses every
     /// transaction.
     #[arg(long = "mempool.mode", value_enum, default_value_t = MempoolFlag::Off)]
     pub mempool_mode: MempoolFlag,
 
-    /// Check workers of the new mempool.
+    /// Check workers of `base-mempool`.
     #[arg(long = "mempool.workers", default_value_t = MempoolFlag::DEFAULT_WORKERS)]
     pub mempool_workers: NonZeroUsize,
 

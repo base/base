@@ -274,7 +274,7 @@ async fn once_on_the_mempool_answers_inserts() -> eyre::Result<()> {
 
     let local = driver.provider().send_raw_transaction(&tx.raw).await;
     let error = local.expect_err("the node's own pool is closed").to_string();
-    assert!(error.contains("this sequencer builds from the new mempool"), "{error}");
+    assert!(error.contains("transaction pool is closed"), "{error}");
     Ok(())
 }
 

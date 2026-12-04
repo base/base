@@ -60,7 +60,7 @@ transaction events and metrics stay as they are. `ValidatedTransactionExtensions
 gives the mempool the predicates and signature a payload carries.
 
 In `On` this pool is closed: `BaseTransactionValidator::with_closed` refuses every transaction
-with `BaseTxPoolError::Closed`, "this sequencer builds from the new mempool", so a
+with `BaseTxPoolError::Closed`, "this node's transaction pool is closed; it builds from base-mempool", so a
 transaction sent straight to the node is never left in a pool that does not build.
 
 ### Signed validity predicates
