@@ -1,5 +1,7 @@
 # Proofs Invariants
 
+Security and soundness invariants for the Base proofs stack, covering TEE and ZK proving, enclave signer registration and revocation, dispute game proposing and challenging, and persistent proof history. Every PR is expected to preserve these properties.
+
 ## Forge a state transition with untrusted host data
 
 1. **Authenticate host data before use.** Every hash-keyed preimage must match its key digest, and every blob must match the KZG commitment behind its batcher versioned hash before reaching derivation.
