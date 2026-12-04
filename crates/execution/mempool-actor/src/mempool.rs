@@ -1,0 +1,306 @@
+//! The mempool as the node uses it: start it on a chain, submit transactions, build, report.
+
+use core::{fmt, num::NonZeroUsize};
+use std::{
+    sync::Arc,
+    thread::{self, JoinHandle},
+    time::Instant,
+};
+
+use alloy_primitives::{Address, B256, TxHash};
+use base_mempool::{AuditError, Config, Key};
+use base_mempool_check::{Check, CheckConfig, Head, Submission};
+use parking_lot::Mutex;
+use tokio::sync::oneshot;
+
+use crate::{
+    Actor, BuildAttributes, BuildView, ChainSource, CheckJob, CheckQueue, Later, Mailbox,
+    MempoolMetrics, ReadTable, Report, TxRecord, Verdict, Waiters, Worker,
+};
+
+/// Configuration of the mempool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MempoolConfig {
+    /// The pool's limits and parameters.
+    pub pool: Config,
+    /// The check's policy.
+    pub check: CheckConfig,
+    /// Number of check workers. The default takes every core; on a sequencer the node sets it
+    /// to leave cores to block execution.
+    pub workers: NonZeroUsize,
+    /// Most submission jobs, of up to [`Mempool::ADMIT_BATCH`] transactions, waiting for a
+    /// worker; beyond it submissions are answered [`Later::Busy`].
+    pub max_queued_checks: NonZeroUsize,
+    /// Most Ready transactions handed to one build.
+    pub max_build_txs: usize,
+}
+
+impl MempoolConfig {
+    /// The default configuration for chain `chain_id`.
+    pub fn new(chain_id: u64) -> Self {
+        Self {
+            pool: Config::default(),
+            check: CheckConfig::new(chain_id),
+            workers: thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
+            max_queued_checks: NonZeroUsize::new(64).expect("nonzero"),
+            max_build_txs: 20_000,
+        }
+    }
+}
+
+/// Why the mempool did not start.
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    /// The node does not hold its canonical head.
+    #[error("the canonical head {0} is not available")]
+    TipUnavailable(B256),
+    /// A thread could not be spawned.
+    #[error("cannot spawn a mempool thread: {0}")]
+    Spawn(#[from] std::io::Error),
+}
+
+/// What the actor, the workers and the handles share.
+pub struct Shared {
+    /// The actor's mailbox.
+    pub(crate) mailbox: Mailbox,
+    /// The queue in front of the check workers.
+    pub(crate) checks: CheckQueue,
+    /// The pool's head, which checks read at.
+    pub(crate) head: Mutex<Head>,
+    /// The read table.
+    pub(crate) table: ReadTable,
+    /// The chain.
+    pub(crate) chain: Arc<dyn ChainSource>,
+    /// The check.
+    pub(crate) check: Check,
+}
+
+impl fmt::Debug for Shared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Shared")
+            .field("head", &self.head.lock().id())
+            .field("table", &self.table.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Shared {
+    /// Stops the actor and the workers.
+    pub(crate) fn stop(&self) {
+        self.mailbox.stop();
+        self.checks.stop();
+    }
+}
+
+/// Stops every mempool thread when the thread holding it panics: a panic in the pool stops the
+/// node, which sees it when joining [`Threads`].
+#[derive(Debug)]
+pub struct StopOnPanic(Arc<Shared>);
+
+impl Drop for StopOnPanic {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.stop();
+        }
+    }
+}
+
+/// The mempool's threads: the actor and the check workers.
+#[derive(Debug)]
+pub struct Threads {
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl Threads {
+    /// Waits for every thread to end, after [`Mempool::stop`] or a panic. Returns an error if
+    /// any thread panicked; the node must then stop.
+    pub fn join(self) -> thread::Result<()> {
+        let mut result = Ok(());
+        for handle in self.handles {
+            if let Err(panic) = handle.join() {
+                result = result.and(Err(panic));
+            }
+        }
+        result
+    }
+}
+
+/// A handle on the mempool. Cloning it is cheap; every clone talks to the same pool.
+#[derive(Debug, Clone)]
+pub struct Mempool {
+    shared: Arc<Shared>,
+}
+
+impl Mempool {
+    /// Most transactions the actor admits between two looks at its mailbox: one check job.
+    pub const ADMIT_BATCH: usize = 100;
+
+    /// Starts an empty pool at the node's canonical head, its actor thread and its check
+    /// workers.
+    pub fn start(
+        config: MempoolConfig,
+        chain: Arc<dyn ChainSource>,
+    ) -> Result<(Self, Threads), StartError> {
+        let tip = chain.tip();
+        let head = chain.block(tip).ok_or(StartError::TipUnavailable(tip))?;
+        let shared = Arc::new(Shared {
+            mailbox: Mailbox::default(),
+            checks: CheckQueue::new(config.max_queued_checks),
+            head: Mutex::new(*head.head()),
+            table: ReadTable::default(),
+            chain,
+            check: Check::new(config.check),
+        });
+        let actor = Actor::new(Arc::clone(&shared), config.pool, config.max_build_txs, head);
+        let mut threads = Threads { handles: Vec::with_capacity(config.workers.get() + 1) };
+        let spawned =
+            Self::spawn(&shared, "mempool-actor".into(), move || actor.run()).and_then(|handle| {
+                threads.handles.push(handle);
+                for index in 0..config.workers.get() {
+                    let worker = Worker::new(Arc::clone(&shared));
+                    let name = format!("mempool-check-{index}");
+                    threads.handles.push(Self::spawn(&shared, name, move || worker.run())?);
+                }
+                Ok(())
+            });
+        if let Err(error) = spawned {
+            shared.stop();
+            let _ = threads.join();
+            return Err(error.into());
+        }
+        Ok((Self { shared }, threads))
+    }
+
+    fn spawn(
+        shared: &Arc<Shared>,
+        name: String,
+        run: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<JoinHandle<()>> {
+        let guard = StopOnPanic(Arc::clone(shared));
+        thread::Builder::new().name(name).spawn(move || {
+            let _guard = guard;
+            run();
+        })
+    }
+
+    /// Checks and admits `txs`; one verdict each, in order. Batches beyond
+    /// [`Self::ADMIT_BATCH`] are split, and a batch the check queue has no room for is
+    /// answered [`Later::Busy`].
+    pub async fn submit(&self, txs: Vec<Submission>) -> Vec<Verdict> {
+        let received = Instant::now();
+        let total = txs.len();
+        let mut answers = Vec::new();
+        let mut txs = txs.into_iter().peekable();
+        while txs.peek().is_some() {
+            let chunk: Vec<Submission> = txs.by_ref().take(Self::ADMIT_BATCH).collect();
+            let len = chunk.len();
+            let (reply, answer) = oneshot::channel();
+            let job = CheckJob::Submit { txs: chunk, received, reply };
+            answers.push((len, self.shared.checks.submit(job).ok().map(|()| answer)));
+        }
+        let mut verdicts = Vec::with_capacity(total);
+        for (len, answer) in answers {
+            match answer {
+                Some(answer) => match answer.await {
+                    Ok(chunk) => verdicts.extend(chunk),
+                    Err(_) => verdicts.extend((0..len).map(|_| Verdict::NotNow(Later::Busy))),
+                },
+                None => {
+                    MempoolMetrics::busy().increment(len as u64);
+                    verdicts.extend((0..len).map(|_| Verdict::NotNow(Later::Busy)));
+                }
+            }
+        }
+        verdicts
+    }
+
+    /// The Ready transactions at `parent` for a block with `attributes`, or `None` when the
+    /// node no longer holds `parent` in memory or the mempool stopped: the block then carries
+    /// no pool transactions. Blocks until the actor answers, so call it from the payload job's
+    /// blocking thread, never from an async task.
+    pub fn build(&self, parent: B256, attributes: BuildAttributes) -> Option<BuildView> {
+        let start = Instant::now();
+        let view = self.shared.mailbox.build(parent, attributes);
+        MempoolMetrics::build_seconds().record(start.elapsed().as_secs_f64());
+        view
+    }
+
+    /// Reports a transaction that failed in a build on `parent`; the pool parks it. The
+    /// builder reports every failure: if the next block does not explain it, by a change to
+    /// the transaction's lane, an account it charges or a key its conditions read, the pool
+    /// raises an alert.
+    pub fn report(&self, parent: B256, tx: TxHash) {
+        self.shared.mailbox.report(Report::Failed { parent, tx });
+    }
+
+    /// Removes a transaction no block can include, whatever the state: one the builder's
+    /// resource limits exclude for good. Every build would skip it otherwise, and it would hold
+    /// a place among the Ready transactions a build is offered.
+    pub fn refuse(&self, tx: TxHash) {
+        self.shared.mailbox.report(Report::Refused(tx));
+    }
+
+    /// Tells the pool the node's canonical head may have moved. It carries nothing: the pool
+    /// reads the head and pulls the blocks it misses, so a lost or late call loses nothing.
+    ///
+    /// The node calls it on every change of its canonical head. A build on a parent behind the
+    /// head leaves the pool at that parent until the next message, and the call for the head
+    /// is already queued.
+    pub fn chain_changed(&self) {
+        self.shared.mailbox.chain();
+    }
+
+    /// The pooled transaction with hash `hash`.
+    pub fn get(&self, hash: &TxHash) -> Option<TxRecord> {
+        self.shared.table.get(hash)
+    }
+
+    /// The pooled transactions sent by `sender`, in admission order.
+    pub fn by_sender(&self, sender: Address) -> Vec<TxRecord> {
+        self.shared.table.by_sender(sender)
+    }
+
+    /// The Parked transactions a write to `key` may make Ready, for a build executing on the
+    /// pool's head, as a copy the build consumes with [`Waiters::wake`]. Each is the first
+    /// Parked transaction of its lane, it waits only on user conditions on state, and its first
+    /// unmet one is on `key`. The next transaction of the same
+    /// lane cannot join the same block, so it is not listed. Each still needs
+    /// [`Predicate::holds`](base_mempool::Predicate::holds) at the block's values when it comes
+    /// up, and ranks by [`Wakeable::standing`](base_mempool::Wakeable::standing) at the block's
+    /// base fee.
+    ///
+    /// The cost is one copy of the key's waiters, so a build that takes each key once does work
+    /// bounded by the number of wakeable transactions, whatever its writes do.
+    ///
+    /// The index is live: a transaction admitted during the build may be listed, valid at the
+    /// parent, so the builder executes or skips it.
+    pub fn waiters(&self, key: Key) -> Waiters {
+        self.shared.table.waiters(key)
+    }
+
+    /// Number of pooled transactions.
+    pub fn len(&self) -> usize {
+        self.shared.table.len()
+    }
+
+    /// Whether the pool holds nothing.
+    pub fn is_empty(&self) -> bool {
+        self.shared.table.is_empty()
+    }
+
+    /// The head checks read at: the pool's head.
+    pub fn head(&self) -> Head {
+        *self.shared.head.lock()
+    }
+
+    /// Audits the pool and compares the read table with it, between two messages of the actor,
+    /// or `None` once the mempool stopped. Walks the whole pool: for tests and diagnostics.
+    pub fn audit(&self) -> Option<Result<(), AuditError>> {
+        self.shared.mailbox.audit()
+    }
+
+    /// Stops the actor and the workers; queued requests are answered as if busy.
+    pub fn stop(&self) {
+        self.shared.stop();
+    }
+}

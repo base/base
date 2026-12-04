@@ -1,0 +1,69 @@
+[package]
+name = "base-mempool-actor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "The Base mempool's actor: the single writer of the pool, following the chain"
+
+[lints]
+workspace = true
+
+[dependencies]
+# ethereum
+alloy-eips.workspace = true
+alloy-primitives.workspace = true
+alloy-signer = { workspace = true, optional = true }
+alloy-consensus = { workspace = true, optional = true }
+alloy-signer-local = { workspace = true, optional = true }
+
+# base
+base-metrics.workspace = true
+base-mempool.workspace = true
+base-mempool-check.workspace = true
+base-common-l1-fees = { workspace = true, optional = true }
+base-common-genesis = { workspace = true, optional = true }
+base-common-consensus = { workspace = true, optional = true }
+
+# misc
+metrics = { workspace = true, optional = true }
+thiserror.workspace = true
+parking_lot.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+criterion.workspace = true
+metrics.workspace = true
+metrics-util = { workspace = true, features = ["debugging"] }
+base-mempool-actor = { path = ".", features = ["test-utils"] }
+base-mempool-check = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+
+[[test]]
+name = "actor"
+required-features = ["test-utils"]
+
+[[test]]
+name = "metrics"
+required-features = ["test-utils", "metrics"]
+
+[[bench]]
+name = "actor"
+harness = false
+required-features = ["test-utils"]
+
+[features]
+default = ["metrics"]
+metrics = ["base-metrics/metrics", "dep:metrics"]
+test-utils = [
+  "base-mempool-check/test-utils",
+  "dep:alloy-signer",
+  "dep:alloy-signer-local",
+  "dep:alloy-consensus",
+  "dep:base-common-l1-fees",
+  "dep:base-common-genesis",
+  "dep:base-common-consensus",
+]

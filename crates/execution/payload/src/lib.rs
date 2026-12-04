@@ -15,6 +15,13 @@ pub mod builder;
 pub use builder::BasePayloadBuilder;
 pub mod config;
 pub use config::{BuilderStateProvider, ResourceMeteringConfig};
+mod mempool;
+pub use mempool::{MempoolSelection, Rejection};
+mod shadow;
+pub use shadow::{ShadowBuild, ShadowBuilds, ShadowMetrics};
+
+mod source;
+pub use source::PoolSource;
 mod rejection_cache;
 pub use rejection_cache::{REJECTION_CACHE_MAX_CAPACITY, REJECTION_CACHE_TTL, RejectionCache};
 pub mod error;

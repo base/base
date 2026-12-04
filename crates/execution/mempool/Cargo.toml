@@ -1,0 +1,34 @@
+[package]
+name = "base-mempool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Core state machine of the Base mempool"
+
+[lints]
+workspace = true
+
+[dependencies]
+alloy-eips.workspace = true
+alloy-primitives = { workspace = true, features = ["map-foldhash"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+base-mempool = { path = ".", features = ["test-utils"] }
+proptest.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "pool"
+harness = false
+required-features = ["test-utils"]
+
+[[test]]
+name = "model"
+required-features = ["test-utils"]
+
+[features]
+test-utils = []

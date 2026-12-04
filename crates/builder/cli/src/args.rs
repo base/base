@@ -1,11 +1,11 @@
 //! Builder CLI arguments and config conversion helpers.
 
-use core::time::Duration;
+use core::{num::NonZeroUsize, time::Duration};
 use std::{path::PathBuf, sync::Arc};
 
 use base_builder_core::{
-    BuilderApiExtensionConfig, BuilderConfig, DEFAULT_MAX_VALIDITY_PREDICATES, RejectionCache,
-    ResourceMeteringConfig, SequencerLeadershipConfig, SharedMeteringProvider,
+    BuilderApiExtensionConfig, BuilderConfig, DEFAULT_MAX_VALIDITY_PREDICATES, MempoolFlag,
+    RejectionCache, ResourceMeteringConfig, SequencerLeadershipConfig, SharedMeteringProvider,
     ValiditySignatureMode,
 };
 use base_builder_metering::MeteringStore;
@@ -229,6 +229,16 @@ pub struct Args {
     )]
     pub manifest_precheck_enabled: bool,
 
+    /// How the node runs `base-mempool`: `off`; `shadow`, next to the node's own pool, which
+    /// builds the blocks; or `on`, building the blocks while the node's own pool refuses every
+    /// transaction.
+    #[arg(long = "mempool.mode", value_enum, default_value_t = MempoolFlag::Off)]
+    pub mempool_mode: MempoolFlag,
+
+    /// Check workers of `base-mempool`.
+    #[arg(long = "mempool.workers", default_value_t = MempoolFlag::DEFAULT_WORKERS)]
+    pub mempool_workers: NonZeroUsize,
+
     /// Transaction event journal configuration
     #[command(flatten)]
     pub transaction_events: TransactionEventsArgs,
@@ -271,6 +281,8 @@ impl Default for Args {
             rejection_cache_max_capacity: 100_000,
             rejection_cache_ttl_secs: 1800,
             manifest_precheck_enabled: true,
+            mempool_mode: MempoolFlag::Off,
+            mempool_workers: MempoolFlag::DEFAULT_WORKERS,
             transaction_events: TransactionEventsArgs::default(),
             shadow_indexer: ShadowIndexerArgs::default(),
         }
@@ -332,6 +344,9 @@ impl Args {
                 Duration::from_secs(self.rejection_cache_ttl_secs),
             ),
             manifest_precheck_enabled: self.manifest_precheck_enabled,
+            mempool_flag: self.mempool_mode,
+            mempool_workers: self.mempool_workers,
+            mempool: Default::default(),
         })
     }
 }
@@ -468,6 +483,30 @@ mod tests {
         let config = convert(parsed.args);
         assert_eq!(config.max_uncompressed_block_size, Some(1_000));
         assert_eq!(config.payload_builder_config().max_uncompressed_block_size, Some(1_000));
+    }
+
+    #[test]
+    fn mempool_flags_map_to_config() {
+        let config = convert(Args::default());
+        assert_eq!(config.mempool_flag, MempoolFlag::Off);
+        assert_eq!(config.mempool_workers, MempoolFlag::DEFAULT_WORKERS);
+        assert!(config.mempool.get().is_none(), "the payload service sets the mempool");
+
+        let parsed = CommandParser::parse_from([
+            "builder",
+            "--mempool.mode",
+            "shadow",
+            "--mempool.workers",
+            "2",
+        ]);
+        let config = convert(parsed.args);
+        assert_eq!(config.mempool_flag, MempoolFlag::Shadow);
+        assert_eq!(config.mempool_workers.get(), 2);
+
+        let on = CommandParser::parse_from(["builder", "--mempool.mode", "on"]);
+        assert_eq!(on.args.mempool_mode, MempoolFlag::On);
+        assert!(CommandParser::try_parse_from(["builder", "--mempool.mode", "both"]).is_err());
+        assert!(CommandParser::try_parse_from(["builder", "--mempool.workers", "0"]).is_err());
     }
 
     #[test]

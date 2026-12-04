@@ -23,6 +23,9 @@ pub use base_execution_payload_builder::{
 };
 pub use traits::{NodeBounds, PoolBounds};
 
+mod mempool;
+pub use mempool::MempoolFlag;
+
 mod service;
 pub use service::NativePayloadServiceBuilder;
 

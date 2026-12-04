@@ -3,6 +3,8 @@
 use std::fmt;
 
 use alloy_primitives::{Address, Signature, U256};
+use base_mempool::Op;
+use base_mempool_check::{Predicate, Validity};
 use reth_transaction_pool::ValidPoolTransaction;
 use revm::Database;
 use serde::{Deserializer, de};
@@ -148,6 +150,19 @@ impl ValidityOperator {
             Self::NotEqual => left != right,
             Self::GreaterThan => left > right,
             Self::GreaterThanOrEqual => left >= right,
+        }
+    }
+}
+
+impl From<ValidityOperator> for Op {
+    fn from(op: ValidityOperator) -> Self {
+        match op {
+            ValidityOperator::LessThan => Self::Lt,
+            ValidityOperator::LessThanOrEqual => Self::Le,
+            ValidityOperator::Equal => Self::Eq,
+            ValidityOperator::NotEqual => Self::Ne,
+            ValidityOperator::GreaterThan => Self::Gt,
+            ValidityOperator::GreaterThanOrEqual => Self::Ge,
         }
     }
 }
@@ -485,6 +500,28 @@ impl ValidityPredicate {
     }
 }
 
+impl From<&ValidityPredicate> for Predicate {
+    fn from(predicate: &ValidityPredicate) -> Self {
+        match *predicate {
+            ValidityPredicate::Balance { address, op, value } => {
+                Self::Balance { address, op: op.into(), value }
+            }
+            ValidityPredicate::Nonce { address, op, value } => {
+                Self::Nonce { address, op: op.into(), value }
+            }
+            ValidityPredicate::Storage { address, slot, mask, op, value } => {
+                Self::Storage { address, slot, mask, op: op.into(), value }
+            }
+            ValidityPredicate::BlockNumber { op, value } => {
+                Self::BlockNumber { op: op.into(), value }
+            }
+            ValidityPredicate::FlashblockIndex { op, value } => {
+                Self::FlashblockIndex { op: op.into(), value }
+            }
+        }
+    }
+}
+
 /// Deserializes a sequence of [`ValidityPredicate`] while rejecting the batch as
 /// soon as it exceeds [`DEFAULT_MAX_VALIDITY_PREDICATES`].
 ///
@@ -581,6 +618,13 @@ impl ValidatedTransactionExtensions<BasePooledTransaction> for TransactionValidi
         }
     }
 
+    fn mempool_validity(&self) -> Validity {
+        Validity {
+            predicates: self.validity.iter().map(Predicate::from).collect(),
+            signature: self.validity_signature,
+        }
+    }
+
     /// Applies the predicates to the builder-inbound transaction.
     ///
     /// This is the builder RPC ingress path, distinct from the mempool node's
@@ -601,12 +645,13 @@ impl ValidatedTransactionExtensions<BasePooledTransaction> for TransactionValidi
 mod tests {
     use alloy_consensus::transaction::Recovered;
     use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::TxKind;
+    use alloy_primitives::{B256, TxKind};
     use base_common_consensus::{BaseTransactionSigned, TxDeposit};
     use revm::{database::InMemoryDB, state::AccountInfo};
     use serde_json::json;
 
     use super::*;
+    use crate::ValidityAuthorization;
 
     /// A predicate context at an arbitrary block.
     fn test_context() -> PredicateContext {
@@ -1589,5 +1634,47 @@ mod tests {
             value: U256::from(u64::MAX) + U256::from(1),
         };
         assert_eq!(ValidityPredicate::block_expiry_bound(&[predicate]), None);
+    }
+
+    #[test]
+    fn the_mempool_form_signs_the_same_predicates() {
+        let address = Address::repeat_byte(0x11);
+        let value = U256::from(7);
+        let ops = [
+            ValidityOperator::LessThan,
+            ValidityOperator::LessThanOrEqual,
+            ValidityOperator::Equal,
+            ValidityOperator::NotEqual,
+            ValidityOperator::GreaterThan,
+            ValidityOperator::GreaterThanOrEqual,
+        ];
+        let validity: Vec<_> = ops
+            .into_iter()
+            .flat_map(|op| {
+                [
+                    ValidityPredicate::Balance { address, op, value },
+                    ValidityPredicate::Nonce { address, op, value },
+                    ValidityPredicate::Storage {
+                        address,
+                        slot: U256::from(3),
+                        mask: U256::from(0xff),
+                        op,
+                        value,
+                    },
+                    ValidityPredicate::BlockNumber { op, value },
+                    ValidityPredicate::FlashblockIndex { op, value },
+                ]
+            })
+            .collect();
+        let signature = Signature::test_signature();
+        let wire = TransactionValidity { validity, validity_signature: Some(signature) };
+
+        let mempool = wire.mempool_validity();
+        assert_eq!(mempool.signature, Some(signature));
+        let hash = B256::repeat_byte(0x22);
+        assert_eq!(
+            Validity::signing_hash(8453, hash, &mempool.predicates),
+            ValidityAuthorization::signing_hash(8453, hash, &wire.validity),
+        );
     }
 }

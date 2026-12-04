@@ -1,0 +1,560 @@
+//! Building a block from the new mempool: the Ready transactions at the parent, best first,
+//! merged with the Parked transactions the block's own writes make Ready.
+
+use std::{
+    collections::{BinaryHeap, HashSet},
+    iter::Peekable,
+    sync::Arc,
+    vec,
+};
+
+use alloy_consensus::{Transaction, transaction::Recovered};
+use alloy_evm::{
+    Evm as AlloyEvm,
+    block::{CommitChanges, TxResult},
+};
+use alloy_primitives::{U256, map::HashMap};
+use base_common_chains::{BaseFeature, Upgrades};
+use base_common_consensus::{BasePooledTransaction, CoinbaseTip, DepositReceiptExt};
+use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
+use base_execution_base_tx::IntrinsicGas;
+use base_mempool::{Key, LaneKey, Predicate, Standing, StorageSlot, Wakeable};
+use base_mempool_actor::{BuildAttributes, BuildView, Candidate, Mempool, Waiters};
+use base_mempool_check::PooledTx;
+use reth_evm::{
+    ConfigureEvm, Database,
+    execute::{BlockBuilder, BlockExecutionError, BlockExecutor, BlockValidationError},
+};
+use reth_payload_builder_primitives::PayloadBuilderError;
+use reth_payload_primitives::BuildNextEnv;
+use reth_primitives_traits::{HeaderTy, TxTy, WithEncoded};
+use revm::{
+    context::Block,
+    database::TransitionState,
+    state::{AccountInfo, EvmState},
+};
+use tracing::{info, instrument, trace, warn};
+
+use crate::{
+    Attributes, BuilderMetrics, CoinbaseTipAffordability, PayloadPrimitives, RejectionCacheMetrics,
+    builder::{BasePayloadBuilderCtx, ExecutionInfo},
+};
+
+/// One block's pick from the mempool: the Ready transactions at the parent in the pool's order,
+/// and the Parked ones the block's writes make Ready, each at its standing. A woken transaction
+/// ranks below the transactions before it in its lane, so it comes after them, and a backrun
+/// lands right after the write it waits for.
+///
+/// A lane left out of the block stays out: its later transactions would fail on the nonce.
+///
+/// The selection takes a copy of a key's waiters on its first write to the key and wakes each
+/// transaction at most once, so its waking work is bounded by the number of wakeable
+/// transactions, however often the block's writes move a key. A woken transaction whose
+/// condition a later write falsified before it came up is left out, and waits for the next
+/// block. Nothing behind it in its lane is in the selection, so leaving its lane out costs
+/// nothing. When the view was cut short, a transaction that ranks below its floor is not woken:
+/// it may follow one the view left out.
+#[derive(Debug)]
+pub struct MempoolSelection<'a> {
+    mempool: &'a Mempool,
+    base_fee: u64,
+    floor: Option<Standing>,
+    ready: Peekable<vec::IntoIter<Candidate>>,
+    woken: BinaryHeap<(Standing, usize)>,
+    wakeables: Vec<Arc<Wakeable<PooledTx>>>,
+    waiters: HashMap<Key, Waiters>,
+    skipped: HashSet<LaneKey>,
+}
+
+impl<'a> MempoolSelection<'a> {
+    /// The pick from `view`, for a block with `base_fee`, waking from `mempool`.
+    pub fn new(mempool: &'a Mempool, view: BuildView, base_fee: u64) -> Self {
+        Self {
+            mempool,
+            base_fee,
+            floor: view.floor,
+            ready: view.txs.into_iter().peekable(),
+            woken: BinaryHeap::new(),
+            wakeables: Vec::new(),
+            waiters: HashMap::default(),
+            skipped: HashSet::new(),
+        }
+    }
+
+    /// The best transaction left that is not in a lane left out of the block.
+    pub fn pop(&mut self) -> Option<Candidate> {
+        loop {
+            let woken_first = match (self.ready.peek(), self.woken.peek()) {
+                (_, None) => false,
+                (None, Some(_)) => true,
+                (Some(ready), Some((standing, _))) => *standing > ready.standing,
+            };
+            let candidate = if woken_first {
+                let (standing, index) = self.woken.pop()?;
+                let woken = &self.wakeables[index];
+                Candidate {
+                    tx: Arc::clone(&woken.tx),
+                    standing,
+                    lane: woken.lane,
+                    preds: woken.preds.clone(),
+                }
+            } else {
+                self.ready.next()?
+            };
+            if !self.skipped.contains(&candidate.lane) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    /// Leaves `lane` out of the block.
+    pub fn skip(&mut self, lane: LaneKey) {
+        self.skipped.insert(lane);
+    }
+
+    /// Queues the Parked transactions a write to `key`, from `old` to `new`, may make Ready.
+    pub fn wake(&mut self, key: Key, old: U256, new: U256) {
+        if old == new {
+            return;
+        }
+        let mempool = self.mempool;
+        let waiters = self.waiters.entry(key).or_insert_with(|| mempool.waiters(key));
+        for woken in waiters.wake(old, new) {
+            let standing = woken.standing(self.base_fee);
+            if self.skipped.contains(&woken.lane)
+                || self.floor.is_some_and(|floor| standing < floor)
+            {
+                continue;
+            }
+            self.woken.push((standing, self.wakeables.len()));
+            self.wakeables.push(woken);
+        }
+    }
+
+    /// Wakes from the writes of one transaction. revm loads each account and slot afresh for
+    /// each transaction, so its original values are those before the transaction.
+    pub fn wake_by_state(&mut self, state: &EvmState) {
+        for (address, account) in state {
+            let original = account.original_info();
+            self.wake(Key::Balance(*address), original.balance, account.info.balance);
+            self.wake(
+                Key::Nonce(*address),
+                U256::from(original.nonce),
+                U256::from(account.info.nonce),
+            );
+            for (slot, value) in &account.storage {
+                let key = Key::Storage(StorageSlot { address: *address, slot: *slot });
+                self.wake(key, value.original_value, value.present_value);
+            }
+        }
+    }
+
+    /// Wakes from the writes the block made before its pool transactions: the system calls and
+    /// the deposits.
+    pub fn wake_by_transitions(&mut self, transitions: &TransitionState) {
+        for (address, account) in &transitions.transitions {
+            let (old, new) = (account.previous_info.as_ref(), account.info.as_ref());
+            let balance = |info: Option<&AccountInfo>| info.map_or(U256::ZERO, |info| info.balance);
+            let nonce = |info: Option<&AccountInfo>| U256::from(info.map_or(0, |info| info.nonce));
+            self.wake(Key::Balance(*address), balance(old), balance(new));
+            self.wake(Key::Nonce(*address), nonce(old), nonce(new));
+            for (slot, value) in &account.storage {
+                let key = Key::Storage(StorageSlot { address: *address, slot: *slot });
+                self.wake(key, value.previous_or_original_value, value.present_value);
+            }
+        }
+    }
+
+    /// Whether every condition in `preds` holds on the block's state so far.
+    pub fn conditions_hold<DB: Database>(
+        preds: &[Predicate],
+        db: &mut DB,
+    ) -> Result<bool, DB::Error> {
+        for pred in preds {
+            let value = match pred.key {
+                Key::Balance(address) => db.basic(address)?.map_or(U256::ZERO, |info| info.balance),
+                Key::Nonce(address) => U256::from(db.basic(address)?.map_or(0, |info| info.nonce)),
+                Key::Storage(slot) => db.storage(slot.address, slot.slot)?,
+                // Candidates carry conditions on state keys only.
+                Key::Timestamp | Key::Number | Key::BaseFee | Key::TxGasLimit => continue,
+            };
+            if !pred.holds(value) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Why a transaction was left out of the block, as the transaction journal names it: the
+/// reason, its detail, and whether no later block can include it either.
+pub type Rejection = (&'static str, &'static str, bool);
+
+impl<Evm, ChainSpec, Attrs> BasePayloadBuilderCtx<Evm, ChainSpec, Attrs>
+where
+    Evm: ConfigureEvm<
+            Primitives: PayloadPrimitives,
+            NextBlockEnvCtx: BuildNextEnv<Attrs, HeaderTy<Evm::Primitives>, ChainSpec>,
+        >,
+    ChainSpec: reth_chainspec::EthChainSpec + Upgrades,
+    Attrs: Attributes<Transaction = TxTy<Evm::Primitives>>,
+{
+    /// What a mempool build of this block sets once `info` is in it: the block's timestamp in
+    /// milliseconds, and the gas `block_gas_limit` leaves for pool transactions.
+    pub fn mempool_attributes<Builder>(
+        &self,
+        info: &ExecutionInfo,
+        block_gas_limit: u64,
+        builder: &mut Builder,
+    ) -> BuildAttributes
+    where
+        Builder: BlockBuilder<Primitives = Evm::Primitives>,
+        <<Builder::Executor as BlockExecutor>::Evm as AlloyEvm>::DB: Database,
+    {
+        // Only deposits write the `BaseTime` predeploy, so the millisecond part the sequencer
+        // transactions left holds for the whole block.
+        let timestamp_millis_part =
+            BaseTime::fetch_timestamp_millis_part(builder.evm_mut().db_mut()).unwrap_or_else(
+                |error| {
+                    warn!(target: "payload_builder", error = %error, "failed to load BaseTime millisecond part");
+                    0
+                },
+            );
+        BuildAttributes {
+            timestamp_ms: BaseTime { timestamp_millis_part }
+                .timestamp_ms(self.attributes().timestamp()),
+            tx_gas_limit: block_gas_limit.saturating_sub(info.cumulative_gas_used),
+        }
+    }
+
+    /// Executes the mempool's transactions on `parent` and updates the execution info. The block
+    /// gets no pool transaction if the pool does not hold the parent or has stopped.
+    ///
+    /// `system_writes` holds the writes made before: the system calls and the deposits.
+    ///
+    /// A transaction left out takes the rest of its lane with it. One whose condition a write of
+    /// this block falsified is left out silently; one that fails execution, Ready or woken, is
+    /// reported to the pool, which decides from the next block whether an earlier transaction
+    /// explains it.
+    ///
+    /// Returns `Ok(Some(()))` if the job was cancelled.
+    #[instrument(skip_all, fields(phase = "mempool_txs"))]
+    pub fn execute_mempool_transactions<Builder>(
+        &self,
+        info: &mut ExecutionInfo,
+        builder: &mut Builder,
+        mempool: &Mempool,
+        system_writes: Option<&TransitionState>,
+    ) -> Result<Option<()>, PayloadBuilderError>
+    where
+        Builder: BlockBuilder<Primitives = Evm::Primitives>,
+        <<Builder::Executor as BlockExecutor>::Evm as AlloyEvm>::DB: Database,
+    {
+        let block_gas_limit = self.block_gas_limit(builder.evm_mut().block().gas_limit());
+        let block_da_limit = self.builder_config.da_config.max_da_block_size();
+        let tx_da_limit = self.builder_config.da_config.max_da_tx_size();
+        let block_uncompressed_limit = self.builder_config.max_uncompressed_block_size;
+        let base_fee = builder.evm_mut().block().basefee();
+        let block_number =
+            builder.evm_mut().block().number().try_into().expect("block number must fit in u64");
+        let block_timestamp = self.attributes().timestamp();
+
+        let parent = self.parent().hash();
+        let attributes = self.mempool_attributes(info, block_gas_limit, builder);
+        let Some(view) = mempool.build(parent, attributes) else {
+            return Ok(None);
+        };
+        let mut selection = MempoolSelection::new(mempool, view, base_fee);
+        if let Some(transitions) = system_writes {
+            selection.wake_by_transitions(transitions);
+        }
+
+        let mut affordability = CoinbaseTipAffordability::load(
+            builder.evm_mut().db_mut(),
+            block_number,
+            BaseSpecId::from_timestamp(&*self.chain_spec, block_timestamp),
+            u128::from(base_fee),
+        );
+        // Only deposits write the L1 block info predeploy, so the scalar the sequencer
+        // transactions left holds for every pool transaction.
+        let da_footprint_gas_scalar = self
+            .chain_spec
+            .is_feature_active_at_timestamp(BaseFeature::DaFootprint, block_timestamp)
+            .then(|| {
+                L1BlockInfo::fetch_da_footprint_gas_scalar(builder.evm_mut().db_mut())
+                    .expect("DA footprint should always be available from the database post jovian")
+            });
+        let can_finalize_early = self.is_one_shot_building_active();
+        let resource_metering = &self.builder_config.resource_metering;
+        let mut resource_throttled = 0u64;
+        let mut validity_index = 0u64;
+        let mut cancelled = false;
+
+        while let Some(candidate) = selection.pop() {
+            if self.cancel.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            if can_finalize_early && self.cancel.is_finalization_requested() {
+                break;
+            }
+            let pooled = &candidate.tx;
+            let tx = pooled.tx();
+            let tx_hash = pooled.hash();
+            let index = (!pooled.validity().predicates.is_empty()).then(|| {
+                validity_index += 1;
+                validity_index
+            });
+            let lane = candidate.lane;
+            // A transaction no later block can include either leaves the pool: every build
+            // would skip it, and it would hold a place among the Ready transactions offered.
+            let leave_out = |selection: &mut MempoolSelection<'_>, rejection: Option<Rejection>| {
+                if let Some((reason, detail, permanent)) = rejection {
+                    if let Some(index) = index {
+                        self.emit_validity_rejection(tx_hash, index, reason, detail, permanent);
+                    }
+                    if permanent {
+                        mempool.refuse(tx_hash);
+                    }
+                }
+                selection.skip(lane);
+            };
+
+            match MempoolSelection::conditions_hold(&candidate.preds, builder.evm_mut().db_mut()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping transaction whose condition this block falsified");
+                    leave_out(&mut selection, None);
+                    continue;
+                }
+                Err(error) => {
+                    warn!(target: "payload_builder", tx_hash = %tx_hash, error = ?error, "failed to read validity predicate state");
+                    leave_out(
+                        &mut selection,
+                        Some((
+                            "validity_predicate_read_failed",
+                            "failed to read state required by a validity predicate",
+                            false,
+                        )),
+                    );
+                    continue;
+                }
+            }
+
+            if self.builder_config.rejection_cache.is_rejected(&tx_hash) {
+                RejectionCacheMetrics::hits().increment(1);
+                trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping previously rejected transaction");
+                mempool.refuse(tx_hash);
+                leave_out(&mut selection, None);
+                continue;
+            }
+
+            let base_tx = match tx {
+                BasePooledTransaction::Base(signed) => Some(signed),
+                _ => None,
+            };
+            let payer_auth = base_tx.map_or(0, IntrinsicGas::payer_auth_cost_of);
+            let coinbase_tip = base_tx.and_then(|signed| CoinbaseTip::decode(signed.tx()));
+            if let Some(tip) = coinbase_tip {
+                let prepay = affordability.prepay(
+                    pooled.raw(),
+                    tx.gas_limit(),
+                    payer_auth,
+                    tx.max_fee_per_gas(),
+                    tx.max_priority_fee_per_gas().unwrap_or_default(),
+                );
+                if CoinbaseTipAffordability::unaffordable_tip(
+                    pooled.sender(),
+                    pooled.payer(),
+                    prepay,
+                    tip,
+                    builder.evm_mut().db_mut(),
+                ) {
+                    trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping transaction unable to pay gas plus declared coinbase tip");
+                    leave_out(
+                        &mut selection,
+                        Some((
+                            "unaffordable_coinbase_tip",
+                            "sender and gas payer cannot cover worst-case gas plus the declared coinbase tip",
+                            false,
+                        )),
+                    );
+                    continue;
+                }
+            }
+
+            let (simulated, admission) =
+                resource_metering.check_simulated_usage(&tx_hash, &info.resource_metering_usage);
+            if admission.should_exclude() {
+                resource_throttled += 1;
+                if admission.is_permanent() {
+                    info.permanently_rejected_txs.push(tx_hash);
+                }
+                trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping transaction excluded by simulated resource metering");
+                leave_out(
+                    &mut selection,
+                    Some((
+                        "resource_metering_excluded",
+                        "simulated resource usage exceeds the resource metering budget",
+                        admission.is_permanent(),
+                    )),
+                );
+                continue;
+            }
+
+            let tx_da_size = pooled.da_size();
+            if info.is_tx_over_limits(
+                tx_da_size,
+                block_gas_limit,
+                tx_da_limit,
+                block_da_limit,
+                tx.gas_limit().saturating_add(payer_auth),
+                da_footprint_gas_scalar,
+            ) {
+                leave_out(
+                    &mut selection,
+                    Some((
+                        "block_limits_exceeded",
+                        "transaction does not fit the remaining block gas or DA budget",
+                        false,
+                    )),
+                );
+                continue;
+            }
+            let tx_uncompressed_size = pooled.raw().len() as u64;
+            if info.is_tx_over_uncompressed_limit(tx_uncompressed_size, block_uncompressed_limit) {
+                leave_out(
+                    &mut selection,
+                    Some((
+                        "block_uncompressed_size_exceeded",
+                        "transaction does not fit the remaining uncompressed block size budget",
+                        false,
+                    )),
+                );
+                continue;
+            }
+
+            let recovered = Recovered::new_unchecked(tx.clone().into(), pooled.sender());
+            let mut pending_resource_usage = None;
+            let mut executed_decision = None;
+            let outcome = builder.execute_transaction_with_commit_condition(
+                WithEncoded::new(pooled.raw().clone(), recovered),
+                |result| {
+                    let result_and_state = result.result();
+                    let decision = resource_metering.check_executed_usage(
+                        &tx_hash,
+                        result_and_state.result.tx_gas_used(),
+                        &result_and_state.state,
+                        simulated.as_ref(),
+                        &info.resource_metering_usage,
+                    );
+                    if decision.should_exclude() {
+                        executed_decision = Some(decision);
+                        return CommitChanges::No;
+                    }
+                    pending_resource_usage = decision.committed_usage();
+                    selection.wake_by_state(&result_and_state.state);
+                    CommitChanges::Yes
+                },
+            );
+            let gas_output = match outcome {
+                Ok(Some(gas_output)) => gas_output,
+                Ok(None) => {
+                    resource_throttled += 1;
+                    let permanent =
+                        executed_decision.is_some_and(|decision| decision.is_permanent());
+                    if permanent {
+                        info.permanently_rejected_txs.push(tx_hash);
+                    }
+                    trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping transaction excluded by resource metering");
+                    leave_out(
+                        &mut selection,
+                        Some((
+                            "resource_metering_excluded",
+                            "executed resource usage exceeds the resource metering budget",
+                            permanent,
+                        )),
+                    );
+                    continue;
+                }
+                Err(BlockExecutionError::Validation(BlockValidationError::InvalidTx {
+                    error,
+                    ..
+                })) => {
+                    trace!(target: "payload_builder", tx_hash = %tx_hash, %error, "reporting invalid transaction");
+                    mempool.report(parent, tx_hash);
+                    leave_out(
+                        &mut selection,
+                        Some(("invalid_transaction", "transaction failed EVM validation", false)),
+                    );
+                    continue;
+                }
+                Err(err) => return Err(PayloadBuilderError::EvmExecutionError(Box::new(err))),
+            };
+            // Taken right after the transaction executed, before anything else runs on this
+            // thread.
+            let metered_gas = MeteredGas::take();
+
+            let gas_used = gas_output.tx_gas_used();
+            info.cumulative_gas_used += gas_used;
+            info.cumulative_da_bytes_used += tx_da_size;
+            info.cumulative_uncompressed_bytes += tx_uncompressed_size;
+            if let Some(usage) = pending_resource_usage {
+                resource_metering.apply_accounted_usage(
+                    &tx_hash,
+                    &usage,
+                    &mut info.resource_metering_usage,
+                );
+            }
+
+            let miner_fee = tx
+                .effective_tip_per_gas(base_fee)
+                .expect("fee is always valid; execution succeeded");
+            info.total_fees += U256::from(miner_fee) * U256::from(gas_used);
+            // The tip is a phase-0 transfer, so it is revenue only if that phase committed.
+            let paid_tip = coinbase_tip.filter(|_| {
+                builder
+                    .executor()
+                    .receipts()
+                    .last()
+                    .and_then(DepositReceiptExt::as_base_tx_receipt)
+                    .is_some_and(|receipt| receipt.phase_committed(0))
+            });
+            info.inclusion.record(
+                index.is_some(),
+                gas_used,
+                miner_fee,
+                base_fee,
+                paid_tip.unwrap_or_default(),
+            );
+            BuilderMetrics::record_tip_per_gas(
+                index.is_some(),
+                coinbase_tip.is_some(),
+                miner_fee as f64,
+            );
+            if let Some(index) = index {
+                self.emit_validity_acceptance(
+                    tx_hash,
+                    index,
+                    tx.gas_limit(),
+                    gas_used,
+                    metered_gas,
+                );
+            }
+        }
+
+        if resource_throttled > 0 {
+            info!(
+                target: "payload_builder",
+                throttled = resource_throttled,
+                permanently_rejected = info.permanently_rejected_txs.len(),
+                "resource metering throttled transactions during payload scan"
+            );
+        }
+        // A cancellation that raced the finalization break must still win.
+        if cancelled || (can_finalize_early && self.cancel.is_cancelled()) {
+            return Ok(Some(()));
+        }
+        Ok(None)
+    }
+}

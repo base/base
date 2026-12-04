@@ -41,6 +41,11 @@ base-execution-txpool.workspace = true
 base-execution-base-tx.workspace = true
 base-observability-events.workspace = true
 
+# mempool
+base-mempool.workspace = true
+base-mempool-check.workspace = true
+base-mempool-actor.workspace = true
+
 # ethereum
 revm.workspace = true
 alloy-rlp.workspace = true
@@ -72,11 +77,16 @@ crossbeam-channel.workspace = true
 reth-ethereum-forks.workspace = true
 base-execution-chainspec.workspace = true
 metrics-exporter-prometheus.workspace = true
+metrics-util = { workspace = true, features = ["debugging"] }
 reth-revm = { workspace = true, features = ["test-utils"] }
 base-observability-events = { workspace = true, features = ["test-utils"] }
 criterion.workspace = true
 tempfile.workspace = true
 iai-callgrind.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+base-common-genesis.workspace = true
+base-mempool-actor = { workspace = true, features = ["test-utils"] }
+base-mempool-check = { workspace = true, features = ["test-utils"] }
 
 [[bench]]
 name = "resource_metering"
