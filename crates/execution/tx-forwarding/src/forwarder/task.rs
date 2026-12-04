@@ -22,7 +22,11 @@ use serde_json::{Map, json, value::RawValue};
 use tokio::{sync::mpsc, time};
 use tracing::{debug, error, info, trace};
 
-use super::{config::ForwarderConfig, metrics::ForwarderMetrics, request::ForwardRequest};
+use super::{
+    config::ForwarderConfig,
+    metrics::ForwarderMetrics,
+    request::{ForwardRequest, ForwardingKey},
+};
 
 /// Builder method that inserts a whole batch of validated transactions in one call.
 const INSERT_BATCH_METHOD: &str = "base_insertValidatedTransactions";
@@ -117,8 +121,8 @@ pub(crate) struct DestinationForwarder<R> {
     limiter: RateLimiter,
     buffer: Vec<R>,
     buffer_limit: usize,
-    /// Where to report hashes whose forward failed, so the reader can resend them.
-    failures: Option<mpsc::Sender<TxHash>>,
+    /// Where to report keys whose forward failed, so the reader can resend them.
+    failures: Option<mpsc::Sender<ForwardingKey>>,
 }
 
 impl<R: ForwardRequest> DestinationForwarder<R> {
@@ -146,17 +150,17 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
         }
     }
 
-    /// Reports the hash of every request whose forward failed on `failures`: those in a batch
+    /// Reports the submission key of every request whose forward failed on `failures`: those in a batch
     /// dropped after its retries, and those the destination rejected for any reason other than
     /// already holding the transaction. Reports are dropped when the channel is full.
-    pub(crate) fn with_failure_reports(mut self, failures: mpsc::Sender<TxHash>) -> Self {
+    pub(crate) fn with_failure_reports(mut self, failures: mpsc::Sender<ForwardingKey>) -> Self {
         self.failures = Some(failures);
         self
     }
 
-    fn report_failure(&self, tx_hash: Option<TxHash>) {
-        if let (Some(failures), Some(tx_hash)) = (&self.failures, tx_hash) {
-            let _ = failures.try_send(tx_hash);
+    fn report_failure(&self, key: Option<ForwardingKey>) {
+        if let (Some(failures), Some(key)) = (&self.failures, key) {
+            let _ = failures.try_send(key);
         }
     }
 
@@ -301,10 +305,6 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
         // Shutdown waits for this in-flight retry loop to finish. With the default backoff and
         // retry count, a down endpoint can add up to 700ms before the forwarder observes channel
         // closure; the service-level shutdown timeout is much larger than that.
-        // Parallel to `batch` by index, so a batch response entry maps back to the request that
-        // produced it. Collected once up front because both are read on every retry attempt.
-        let tx_hashes: Vec<Option<TxHash>> = batch.iter().map(ForwardRequest::tx_hash).collect();
-        let methods: Vec<&'static str> = batch.iter().map(ForwardRequest::method).collect();
         let tx_count = batch.len() as u64;
         let overall_start = Instant::now();
         for attempt in 0..=self.config.max_retries {
@@ -312,11 +312,11 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
             // builder's own insert event, and one that does not ends in a drop event here. Only
             // retries add information.
             if attempt > 0 {
-                for (tx_hash, method) in tx_hashes.iter().zip(&methods) {
+                for request in &batch {
                     self.emit_forward_event(
                         TransactionEventType::TxpoolBuilderForwardAttempt,
-                        *tx_hash,
-                        method,
+                        request.tx_hash(),
+                        request.method(),
                         Some(attempt),
                         Map::from_iter([
                             ("attempt".to_string(), json!(attempt)),
@@ -336,7 +336,6 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
                     let mut ok_count = 0u64;
                     let mut err_count = 0u64;
                     for (idx, res) in response.into_iter().enumerate() {
-                        let tx_hash = tx_hashes.get(idx).copied().flatten();
                         match res {
                             // The destination journals its own verdict as
                             // `TXPOOL_VALIDATED_INSERT_ACCEPTED` or `_REJECTED` while it is the
@@ -351,7 +350,9 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
                                     "batch item rejected",
                                 );
                                 if !is_already_imported_rejection(&e) {
-                                    self.report_failure(tx_hash);
+                                    self.report_failure(
+                                        batch.get(idx).and_then(ForwardRequest::forwarding_key),
+                                    );
                                 }
                                 err_count += 1;
                             }
@@ -381,12 +382,12 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
                 Err(err) => {
                     ForwarderMetrics::rpc_latency(Arc::clone(&self.url_label))
                         .record(overall_start.elapsed().as_secs_f64());
-                    for (tx_hash, method) in tx_hashes.iter().zip(&methods) {
-                        self.report_failure(*tx_hash);
+                    for request in &batch {
+                        self.report_failure(request.forwarding_key());
                         self.emit_forward_event(
                             TransactionEventType::TxpoolBuilderForwardDropped,
-                            *tx_hash,
-                            method,
+                            request.tx_hash(),
+                            request.method(),
                             Some(attempt),
                             Map::from_iter([
                                 ("drop_reason".to_string(), json!("rpc_failure")),
@@ -552,7 +553,7 @@ mod tests {
                 metering: None,
                 extensions: E::default(),
             },
-            tx_hash: B256::with_last_byte(nonce as u8),
+            key: ForwardingKey { tx_hash: B256::with_last_byte(nonce as u8), predicate_hash: None },
         }
     }
 
@@ -872,7 +873,7 @@ mod tests {
             }
             let closed = forwarder.fill_buffer_from_queue();
             batch_sizes.push(forwarder.buffer.len());
-            hashes.extend(forwarder.buffer.drain(..).map(|request| request.tx_hash));
+            hashes.extend(forwarder.buffer.drain(..).map(|request| request.key.tx_hash));
             if closed {
                 break;
             }
@@ -1062,7 +1063,7 @@ mod tests {
         (url::Url::parse(&format!("http://{address}")).unwrap(), server.start(module))
     }
 
-    fn reported(failures: &mut mpsc::Receiver<TxHash>) -> Vec<TxHash> {
+    fn reported(failures: &mut mpsc::Receiver<ForwardingKey>) -> Vec<ForwardingKey> {
         std::iter::from_fn(|| failures.try_recv().ok()).collect()
     }
 
@@ -1077,7 +1078,7 @@ mod tests {
 
         forwarder.send_with_retries(batch).await;
 
-        assert_eq!(reported(&mut failures), [transaction::<NoExtensions>(2).tx_hash]);
+        assert_eq!(reported(&mut failures), [transaction::<NoExtensions>(2).key]);
     }
 
     /// Every transaction in a batch dropped after its retries is reported as a failure.
@@ -1090,7 +1091,7 @@ mod tests {
         let (report, mut failures) = mpsc::channel(8);
         let forwarder = forwarder(url, receiver, config(0, 0)).with_failure_reports(report);
         let batch: Vec<_> = (0..2).map(transaction::<NoExtensions>).collect();
-        let expected: Vec<_> = batch.iter().map(|request| request.tx_hash).collect();
+        let expected: Vec<_> = batch.iter().map(|request| request.key).collect();
 
         forwarder.send_with_retries(batch).await;
 

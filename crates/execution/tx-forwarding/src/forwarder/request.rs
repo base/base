@@ -1,10 +1,26 @@
 //! What a forwarder sends: one JSON-RPC call to one destination.
 
-use alloy_primitives::TxHash;
-use base_execution_txpool::{NoExtensions, ValidatedTransaction};
+use alloy_primitives::{B256, TxHash};
+use base_execution_txpool::{BasePooledTx, NoExtensions, ValidatedTransaction};
 use jsonrpsee::core::params::ArrayParams;
 use serde::Serialize;
 use serde_json::value::RawValue;
+
+/// Identity tracked by a destination. Off-chain predicates are not part of `tx_hash`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ForwardingKey {
+    /// Hash of the signed transaction; used for event attribution.
+    pub tx_hash: TxHash,
+    /// Canonical predicate digest, absent for standard transactions.
+    pub predicate_hash: Option<B256>,
+}
+
+impl ForwardingKey {
+    /// Identifies the transaction and the validity conditions the builder will receive.
+    pub fn from_pooled<T: BasePooledTx>(tx: &T) -> Self {
+        Self { tx_hash: *tx.hash(), predicate_hash: tx.validity_conditions().predicate_hash() }
+    }
+}
 
 /// One JSON-RPC call relayed to one forwarding destination.
 ///
@@ -36,6 +52,12 @@ pub trait ForwardRequest: Send + Sync + 'static {
     /// [`None`] for a call not attributable to a single transaction.
     fn tx_hash(&self) -> Option<TxHash>;
 
+    /// Identity to release from the reader's hold on failure. Requests without off-chain
+    /// predicates use the signed transaction hash alone.
+    fn forwarding_key(&self) -> Option<ForwardingKey> {
+        self.tx_hash().map(|tx_hash| ForwardingKey { tx_hash, predicate_hash: None })
+    }
+
     /// The serialized transaction, when this call is a `base_insertValidatedTransaction` that may
     /// instead travel in one `base_insertValidatedTransactions` call with the rest of its batch.
     ///
@@ -55,8 +77,8 @@ pub trait ForwardRequest: Send + Sync + 'static {
 pub struct InsertValidatedTransaction<E = NoExtensions> {
     /// The transaction in builder-RPC wire form.
     pub transaction: ValidatedTransaction<E>,
-    /// Hash of the transaction being forwarded.
-    pub tx_hash: TxHash,
+    /// Local cache identity (not serialized to the builder).
+    pub key: ForwardingKey,
 }
 
 impl<E> ForwardRequest for InsertValidatedTransaction<E>
@@ -74,7 +96,11 @@ where
     }
 
     fn tx_hash(&self) -> Option<TxHash> {
-        Some(self.tx_hash)
+        Some(self.key.tx_hash)
+    }
+
+    fn forwarding_key(&self) -> Option<ForwardingKey> {
+        Some(self.key)
     }
 
     fn batched_insert(&self) -> Option<Result<Box<RawValue>, serde_json::Error>> {
@@ -98,7 +124,7 @@ mod tests {
                 metering: None,
                 extensions: NoExtensions {},
             },
-            tx_hash,
+            key: ForwardingKey { tx_hash, predicate_hash: None },
         }
     }
 

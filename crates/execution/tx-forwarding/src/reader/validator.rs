@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_primitives::B256;
+use crate::ForwardingKey;
 
 /// Number of [`RecentlySent::was_recently_sent`] calls between pruning sweeps.
 const PRUNE_INTERVAL: u64 = 1000;
@@ -19,7 +19,7 @@ struct Entry {
 
 /// Per-destination deduplication tracker.
 ///
-/// Tracks transaction hashes accepted by one destination's queue. A standard transaction becomes
+/// Tracks (transaction hash, predicate digest) pairs accepted by one destination's queue. A standard transaction becomes
 /// due for a resend `resend_after` after it was queued. A validity transaction is held for
 /// `validity_hold` instead, long enough to outlive any validity transaction, so it is never resent
 /// on a timer: staying in the pool until its predicates hold is its expected state, and the
@@ -30,7 +30,7 @@ struct Entry {
 /// resend can be told apart from one never sent. Older entries are pruned every
 /// [`PRUNE_INTERVAL`] lookups to bound memory, so one can outlive that until the next sweep.
 pub(super) struct RecentlySent {
-    seen: HashMap<B256, Entry>,
+    seen: HashMap<ForwardingKey, Entry>,
     resend_after: Duration,
     validity_hold: Duration,
     check_count: u64,
@@ -45,37 +45,37 @@ impl RecentlySent {
     /// Returns `true` if the hash was sent and is not yet due for a resend.
     ///
     /// Triggers a pruning sweep every [`PRUNE_INTERVAL`] calls.
-    pub(super) fn was_recently_sent(&mut self, hash: &B256) -> bool {
+    pub(super) fn was_recently_sent(&mut self, key: &ForwardingKey) -> bool {
         self.check_count += 1;
         if self.check_count.is_multiple_of(PRUNE_INTERVAL) {
             self.prune_expired();
         }
 
-        self.resend_due(hash).is_some_and(|due| Instant::now() < due)
+        self.resend_due(key).is_some_and(|due| Instant::now() < due)
     }
 
     /// Returns when a transaction sent earlier is or was due for a resend, or `None` if it has no
     /// entry. An entry lasts at least `resend_after` past its due time; see [`RecentlySent`].
-    pub(super) fn resend_due(&self, hash: &B256) -> Option<Instant> {
-        self.seen.get(hash).map(|entry| self.due(entry))
+    pub(super) fn resend_due(&self, key: &ForwardingKey) -> Option<Instant> {
+        self.seen.get(key).map(|entry| self.due(entry))
     }
 
     /// Returns `true` if the hash has an entry, which lasts at least `resend_after` past its due
     /// time; see [`RecentlySent`].
-    pub(super) fn was_sent(&self, hash: &B256) -> bool {
-        self.seen.contains_key(hash)
+    pub(super) fn was_sent(&self, key: &ForwardingKey) -> bool {
+        self.seen.contains_key(key)
     }
 
     /// Records a hash as sent now. A validity transaction is held for the validity hold rather
     /// than resent after the standard window.
-    pub(super) fn mark_sent(&mut self, hash: B256, is_validity: bool) {
-        self.seen.insert(hash, Entry { sent: Instant::now(), held: is_validity });
+    pub(super) fn mark_sent(&mut self, key: ForwardingKey) {
+        self.seen.insert(key, Entry { sent: Instant::now(), held: key.predicate_hash.is_some() });
     }
 
     /// Puts a transaction whose forward failed back on the standard resend schedule. Has no
     /// effect on a transaction without an entry or already on that schedule.
-    pub(super) fn mark_failed(&mut self, hash: &B256) {
-        if let Some(entry) = self.seen.get_mut(hash) {
+    pub(super) fn mark_failed(&mut self, key: &ForwardingKey) {
+        if let Some(entry) = self.seen.get_mut(key) {
             entry.held = false;
         }
     }
@@ -117,7 +117,17 @@ impl std::fmt::Debug for RecentlySent {
 
 #[cfg(test)]
 mod tests {
+    use alloy_primitives::B256;
+
     use super::*;
+
+    fn standard_key() -> ForwardingKey {
+        ForwardingKey { tx_hash: B256::random(), predicate_hash: None }
+    }
+
+    fn validity_key() -> ForwardingKey {
+        ForwardingKey { predicate_hash: Some(B256::random()), ..standard_key() }
+    }
 
     const WINDOW: Duration = Duration::from_secs(5);
     const HOLD: Duration = Duration::from_secs(60);
@@ -125,15 +135,15 @@ mod tests {
     #[test]
     fn unseen_hash_is_not_recent() {
         let mut tracker = RecentlySent::new(WINDOW, HOLD);
-        assert!(!tracker.was_recently_sent(&B256::random()));
+        assert!(!tracker.was_recently_sent(&standard_key()));
     }
 
     #[test]
     fn sent_hash_is_recent() {
         let mut tracker = RecentlySent::new(WINDOW, HOLD);
-        let hash = B256::random();
+        let hash = standard_key();
 
-        tracker.mark_sent(hash, false);
+        tracker.mark_sent(hash);
         assert!(tracker.was_recently_sent(&hash));
     }
 
@@ -141,9 +151,9 @@ mod tests {
     fn trackers_deduplicate_independently() {
         let mut first_destination = RecentlySent::new(WINDOW, HOLD);
         let mut second_destination = RecentlySent::new(WINDOW, HOLD);
-        let hash = B256::random();
+        let hash = standard_key();
 
-        first_destination.mark_sent(hash, false);
+        first_destination.mark_sent(hash);
 
         assert!(first_destination.was_recently_sent(&hash));
         assert!(!second_destination.was_recently_sent(&hash));
@@ -152,9 +162,9 @@ mod tests {
     #[test]
     fn expired_hash_is_not_recent() {
         let mut tracker = RecentlySent::new(Duration::from_millis(10), HOLD);
-        let hash = B256::random();
+        let hash = standard_key();
 
-        tracker.mark_sent(hash, false);
+        tracker.mark_sent(hash);
         std::thread::sleep(Duration::from_millis(15));
         assert!(!tracker.was_recently_sent(&hash));
         assert!(tracker.was_sent(&hash), "a due entry is kept to mark the resend");
@@ -165,10 +175,10 @@ mod tests {
     #[test]
     fn a_validity_transaction_is_held_past_the_resend_window() {
         let mut tracker = RecentlySent::new(Duration::from_millis(10), HOLD);
-        let (standard, validity) = (B256::random(), B256::random());
+        let (standard, validity) = (standard_key(), validity_key());
 
-        tracker.mark_sent(standard, false);
-        tracker.mark_sent(validity, true);
+        tracker.mark_sent(standard);
+        tracker.mark_sent(validity);
         std::thread::sleep(Duration::from_millis(15));
 
         assert!(!tracker.was_recently_sent(&standard));
@@ -180,9 +190,9 @@ mod tests {
     #[test]
     fn a_failed_validity_transaction_follows_the_resend_window() {
         let mut tracker = RecentlySent::new(Duration::from_millis(10), HOLD);
-        let hash = B256::random();
+        let hash = validity_key();
 
-        tracker.mark_sent(hash, true);
+        tracker.mark_sent(hash);
         tracker.mark_failed(&hash);
         assert!(tracker.was_recently_sent(&hash), "still inside the standard window");
 
@@ -194,7 +204,7 @@ mod tests {
     fn marking_an_unsent_hash_failed_adds_nothing() {
         let mut tracker = RecentlySent::new(WINDOW, HOLD);
 
-        tracker.mark_failed(&B256::random());
+        tracker.mark_failed(&standard_key());
 
         assert!(tracker.is_empty());
     }
@@ -202,11 +212,11 @@ mod tests {
     #[test]
     fn resend_due_follows_the_entry_schedule() {
         let mut tracker = RecentlySent::new(WINDOW, HOLD);
-        let (standard, validity) = (B256::random(), B256::random());
+        let (standard, validity) = (standard_key(), validity_key());
         let before = Instant::now();
 
-        tracker.mark_sent(standard, false);
-        tracker.mark_sent(validity, true);
+        tracker.mark_sent(standard);
+        tracker.mark_sent(validity);
 
         let after = Instant::now();
         let due = tracker.resend_due(&standard).unwrap();
@@ -220,11 +230,25 @@ mod tests {
         let mut tracker = RecentlySent::new(WINDOW, HOLD);
         assert!(tracker.is_empty());
 
-        tracker.mark_sent(B256::random(), false);
-        tracker.mark_sent(B256::random(), false);
-        tracker.mark_sent(B256::random(), true);
+        tracker.mark_sent(standard_key());
+        tracker.mark_sent(standard_key());
+        tracker.mark_sent(validity_key());
 
         assert_eq!(tracker.len(), 3);
+    }
+
+    #[test]
+    fn predicate_variants_keep_independent_holds_and_failures() {
+        let mut tracker = RecentlySent::new(Duration::ZERO, HOLD);
+        let first = validity_key();
+        let updated = ForwardingKey { tx_hash: first.tx_hash, ..validity_key() };
+        tracker.mark_sent(first);
+        assert!(!tracker.was_recently_sent(&updated));
+        tracker.mark_sent(updated);
+        assert!(tracker.was_recently_sent(&first));
+        tracker.mark_failed(&first);
+        assert!(!tracker.was_recently_sent(&first));
+        assert!(tracker.was_recently_sent(&updated));
     }
 
     #[test]
@@ -232,7 +256,7 @@ mod tests {
         let mut tracker = RecentlySent::new(Duration::from_millis(10), HOLD);
 
         for _ in 0..5 {
-            tracker.mark_sent(B256::random(), false);
+            tracker.mark_sent(standard_key());
         }
         assert_eq!(tracker.len(), 5);
 
@@ -245,7 +269,7 @@ mod tests {
     #[test]
     fn prune_keeps_held_entries() {
         let mut tracker = RecentlySent::new(Duration::from_millis(10), HOLD);
-        tracker.mark_sent(B256::random(), true);
+        tracker.mark_sent(validity_key());
 
         std::thread::sleep(Duration::from_millis(25));
         tracker.prune_expired();
