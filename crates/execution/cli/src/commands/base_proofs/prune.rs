@@ -100,8 +100,6 @@ impl<C: ChainSpecParser<ChainSpec = BaseChainSpec>> PruneCommand<C> {
         let Environment { provider_factory, .. } =
             env.init::<N>(AccessRights::RoInconsistent, runtime)?;
 
-        // The store is not wrapped in the metrics layer: it records one histogram entry per
-        // pruned item, which a large prune range cannot afford.
         match proofs_history_db {
             ProofsHistoryDbBackend::Rocksdb => {
                 let storage = Arc::new(

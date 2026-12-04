@@ -7,7 +7,6 @@ use base_execution_chainspec::BaseChainSpec;
 use clap::{Parser, Subcommand};
 use reth_cli::chainspec::ChainSpecParser;
 use reth_cli_commands::common::CliNodeTypes;
-use reth_node_metrics::recorder::install_prometheus_recorder;
 
 pub mod init;
 pub mod prune;
@@ -26,10 +25,6 @@ impl<C: ChainSpecParser<ChainSpec = BaseChainSpec>> Command<C> {
         self,
         runtime: reth_tasks::Runtime,
     ) -> eyre::Result<()> {
-        // Histogram buckets are append-only until upkeep drains them. The node drains them from
-        // its metrics endpoint, which these subcommands never start.
-        install_prometheus_recorder().spawn_upkeep();
-
         match self.command {
             Subcommands::Init(cmd) => cmd.execute::<N>(runtime.clone()).await,
             Subcommands::Prune(cmd) => cmd.execute::<N>(runtime.clone()).await,

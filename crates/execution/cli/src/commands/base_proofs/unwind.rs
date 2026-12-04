@@ -71,8 +71,6 @@ impl<C: ChainSpecParser<ChainSpec = BaseChainSpec>> UnwindCommand<C> {
         let Environment { provider_factory, .. } =
             env.init::<N>(AccessRights::RoInconsistent, runtime)?;
 
-        // The store is not wrapped in the metrics layer: it records one histogram entry per
-        // unwound item, which a deep unwind cannot afford.
         match proofs_history_db {
             ProofsHistoryDbBackend::Rocksdb => {
                 let storage = Arc::new(

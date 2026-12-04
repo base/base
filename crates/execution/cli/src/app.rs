@@ -73,8 +73,12 @@ where
 
         self.init_tracing(&runner)?;
 
-        // Install the prometheus recorder to be sure to record all metrics
-        install_prometheus_recorder();
+        // Install the prometheus recorder to be sure to record all metrics. `base-proofs` serves
+        // no metrics endpoint, so upkeep would never drain histogram buckets and they would grow
+        // without bound; without a recorder its metrics are no-ops.
+        if !matches!(self.cli.command, Commands::BaseProofs(_)) {
+            install_prometheus_recorder();
+        }
 
         match self.cli.command.split_node() {
             Ok(command) => {

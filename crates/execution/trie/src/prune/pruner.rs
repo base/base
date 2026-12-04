@@ -252,8 +252,7 @@ mod tests {
                 async fn run_inner_and_and_verify_updated_state() {
                     // --- env/store ---
                     let dir = TempDir::new().unwrap();
-                    let store: BaseProofsStorage<Arc<$storage>> =
-                        BaseProofsStorage::from(Arc::new($storage::new(dir.path()).expect("env")));
+                    let store = Arc::new($storage::new(dir.path()).expect("env"));
 
                     store.set_earliest_block_number(0, B256::ZERO).expect("set earliest");
 
