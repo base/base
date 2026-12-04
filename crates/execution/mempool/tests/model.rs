@@ -222,10 +222,10 @@ impl ModelTx {
         checks(&self.tx, self.lifetime)
     }
 
-    const fn lane(&self) -> (Address, Option<B256>) {
+    const fn lane(&self) -> LaneOf {
         match self.tx.once {
-            Some(id) => (Address::ZERO, Some(id)),
-            None => (self.tx.sender, None),
+            Some(id) => LaneOf::Once(id),
+            None => LaneOf::Nonce(self.tx.sender),
         }
     }
 
@@ -284,7 +284,12 @@ fn own_terms(tx: &TestTx) -> (u128, u128) {
     (tx.tip.min(LIMIT) + coinbase, tx.max_fee.min(LIMIT) + coinbase)
 }
 
-type LaneOf = (Address, Option<B256>);
+/// A lane as the model keys it: a sender's nonce sequence, or a one-time id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LaneOf {
+    Nonce(Address),
+    Once(B256),
+}
 
 fn lanes(txs: &[ModelTx]) -> BTreeMap<LaneOf, Vec<usize>> {
     let mut lanes: BTreeMap<LaneOf, Vec<usize>> = BTreeMap::new();
@@ -352,9 +357,9 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
     let mut status = vec![Status::Parked; n];
     let mut wakeable = vec![None; n];
     for (lane, members) in &lanes {
-        let next = match lane.1 {
-            Some(_) => None,
-            None => Some(world.account(lane.0).nonce),
+        let next = match lane {
+            LaneOf::Nonce(sender) => Some(world.account(*sender).nonce),
+            LaneOf::Once(_) => None,
         };
         let in_order = |position: usize, i: usize| {
             next.is_none_or(|next| txs[i].nonce() == next + position as u64)

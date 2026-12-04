@@ -625,7 +625,7 @@ fn named_senders_sign_with_their_own_key() {
 }
 
 /// A nonce key other than the account nonce and nonce-free is a nonce channel, which the pool
-/// refuses for good.
+/// refuses for good, before recovering any signature.
 #[test]
 fn nonce_channels_are_refused() {
     for nonce_key in [U256::from(1), TxBaseConstants::NONCE_KEY_MAX - U256::from(1)] {
@@ -634,6 +634,9 @@ fn nonce_channels_are_refused() {
             Invalid::NonceKey
         );
     }
+    let tx = TxBase { nonce_key: U256::from(1), ..base_tx() };
+    let garbage = TxBaseSigned::new(tx, Bytes::from(vec![1; 65]), Bytes::new());
+    assert_eq!(refuse(submit(encode(garbage))), Invalid::NonceKey);
 }
 
 /// A nonce-free transaction is consumed by its one-time id, until the last millisecond
