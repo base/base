@@ -51,19 +51,24 @@ impl<B: BeaconClient> OnlineBlobProvider<B> {
     /// ## Panics
     /// Panics if the genesis time or slot interval cannot be loaded from the beacon client.
     pub async fn init(beacon_client: B) -> Self {
+        Self::try_init(beacon_client).await.expect("Failed to initialize beacon blob provider")
+    }
+
+    /// Initializes the provider without panicking when beacon configuration cannot be loaded.
+    pub async fn try_init(beacon_client: B) -> Result<Self, BlobProviderError> {
         let genesis_time = beacon_client
             .genesis_time()
             .await
-            .map(|r| r.data.genesis_time)
-            .map_err(|e| BlobProviderError::Backend(e.to_string()))
-            .expect("Failed to load genesis time from beacon client");
+            .map_err(|e| BlobProviderError::Backend(format!("beacon genesis time: {e}")))?
+            .data
+            .genesis_time;
         let slot_interval = beacon_client
             .slot_interval()
             .await
-            .map(|r| r.data.seconds_per_slot)
-            .map_err(|e| BlobProviderError::Backend(e.to_string()))
-            .expect("Failed to load slot interval from beacon client");
-        Self { beacon_client, genesis_time, slot_interval }
+            .map_err(|e| BlobProviderError::Backend(format!("beacon slot interval: {e}")))?
+            .data
+            .seconds_per_slot;
+        Ok(Self { beacon_client, genesis_time, slot_interval })
     }
 
     /// Computes the slot for the given timestamp.
@@ -226,11 +231,13 @@ mod tests {
     enum MockBeaconError {
         SlotNotFound,
         BlobNotFound(B256),
+        Unavailable,
     }
 
     impl std::fmt::Display for MockBeaconError {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             match self {
+                Self::Unavailable => write!(f, "beacon unavailable"),
                 Self::SlotNotFound => write!(f, "slot not found"),
                 Self::BlobNotFound(h) => write!(f, "blob not found: {h}"),
             }
@@ -246,6 +253,8 @@ mod tests {
     struct MockBeaconClient {
         blobs: HashMap<B256, Blob>,
         fail_with_slot_not_found: bool,
+        fail_slot_interval: bool,
+        fail_genesis: bool,
     }
 
     #[async_trait]
@@ -257,10 +266,16 @@ mod tests {
         }
 
         async fn slot_interval(&self) -> Result<APIConfigResponse, Self::Error> {
+            if self.fail_slot_interval {
+                return Err(MockBeaconError::Unavailable);
+            }
             Ok(APIConfigResponse::new(12))
         }
 
         async fn genesis_time(&self) -> Result<APIGenesisResponse, Self::Error> {
+            if self.fail_genesis {
+                return Err(MockBeaconError::Unavailable);
+            }
             Ok(APIGenesisResponse::new(0))
         }
 
@@ -290,6 +305,23 @@ mod tests {
         let kzg_blob = c_kzg::Blob::new(blob.0);
         let commitment = kzg_settings.get().blob_to_kzg_commitment(&kzg_blob).unwrap();
         kzg_to_versioned_hash(commitment.as_slice())
+    }
+
+    #[tokio::test]
+    async fn provider_init_returns_beacon_config_errors() {
+        for (client, expected) in [
+            (MockBeaconClient { fail_genesis: true, ..Default::default() }, "beacon genesis time:"),
+            (
+                MockBeaconClient { fail_slot_interval: true, ..Default::default() },
+                "beacon slot interval:",
+            ),
+        ] {
+            let result = OnlineBlobProvider::try_init(client).await;
+            assert!(
+                matches!(result, Err(BlobProviderError::Backend(ref message)) if message.starts_with(expected)),
+                "expected {expected}, got {result:?}"
+            );
+        }
     }
 
     #[test]
