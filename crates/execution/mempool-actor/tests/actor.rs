@@ -177,7 +177,7 @@ async fn pages_cover_the_pool_by_sender_in_admission_order() {
 
     let (mut seen, mut after, mut late) = (Vec::new(), None, 6..8);
     loop {
-        let (page, next) = mempool.page(after, 2);
+        let (page, next) = mempool.page(after, NonZeroUsize::new(2).unwrap(), usize::MAX);
         assert!(next.is_none() || page.len() >= 2, "a page fills up to its limit");
         seen.extend(page);
         if let Some(n) = late.next() {
@@ -200,6 +200,30 @@ async fn pages_cover_the_pool_by_sender_in_admission_order() {
         .map(|record| record.tx.hash())
         .collect();
     assert_eq!(first, txs[..3].iter().map(hash_of).collect::<Vec<_>>(), "admission order");
+    stop(mempool, threads);
+}
+
+/// A page also stops at its byte budget, still by whole senders: a sender alone over it goes
+/// out alone, whole.
+#[tokio::test]
+async fn a_page_stops_at_its_byte_budget() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let mut txs: Vec<Submission> =
+        (0..3).map(|nonce| transfer(&signer(0), nonce, 2 * GWEI, GWEI)).collect();
+    txs.extend((1..4).map(|n| transfer(&signer(n), 0, 2 * GWEI, GWEI)));
+    assert!(mempool.submit(txs).await.iter().all(|verdict| *verdict == Verdict::Held));
+
+    let (mut pages, mut after) = (Vec::new(), None);
+    loop {
+        let (page, next) = mempool.page(after, NonZeroUsize::new(1000).unwrap(), 1);
+        pages.push(page.iter().map(|record| record.tx.sender()).collect::<Vec<_>>());
+        let Some(next) = next else { break };
+        after = Some(next);
+    }
+    assert_eq!(pages.len(), 4, "one sender per page: {pages:?}");
+    assert!(pages.iter().all(|page| page.iter().all(|sender| *sender == page[0])));
+    assert!(pages.iter().any(|page| page.len() == 3), "a sender goes out whole");
     stop(mempool, threads);
 }
 

@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use alloy_primitives::{Address, B256, TxHash};
@@ -140,6 +140,9 @@ impl Mempool {
     /// Most transactions the actor admits between two looks at its mailbox: one check job.
     pub const ADMIT_BATCH: usize = 100;
 
+    /// Longest [`Self::submit_waiting`] waits for room in the check queue.
+    pub const MAX_WAIT: Duration = Duration::from_secs(2);
+
     /// Starts an empty pool at the node's canonical head, its actor thread and its check
     /// workers.
     pub fn start(
@@ -197,15 +200,16 @@ impl Mempool {
         self.submit_with(txs, false).await
     }
 
-    /// Checks and admits `txs` as [`Self::submit`] does, but waits for room in the check queue
-    /// instead of answering [`Later::Busy`]. For a trusted caller that keeps a bounded number of
-    /// requests in flight: the wait is its back-pressure.
+    /// Checks and admits `txs` as [`Self::submit`] does, but waits for room in the check queue,
+    /// up to [`Self::MAX_WAIT`] from the call, before answering [`Later::Busy`]. For a trusted
+    /// caller that keeps a bounded number of requests in flight: the wait is its back-pressure.
     pub async fn submit_waiting(&self, txs: Vec<Submission>) -> Vec<Verdict> {
         self.submit_with(txs, true).await
     }
 
     async fn submit_with(&self, txs: Vec<Submission>, wait: bool) -> Vec<Verdict> {
         let received = Instant::now();
+        let deadline = received + Self::MAX_WAIT;
         let total = txs.len();
         let mut answers = Vec::new();
         let mut txs = txs.into_iter().peekable();
@@ -215,7 +219,7 @@ impl Mempool {
             let (reply, answer) = oneshot::channel();
             let job = CheckJob::Submit { txs: chunk, received, reply };
             let queued = if wait {
-                self.shared.checks.submit_waiting(job).await
+                self.shared.checks.submit_waiting(job, deadline).await
             } else {
                 self.shared.checks.submit(job)
             };
@@ -302,8 +306,13 @@ impl Mempool {
     }
 
     /// A page of the pool for a peer that loads it: see [`ReadTable::page`].
-    pub fn page(&self, after: Option<Address>, limit: usize) -> (Vec<TxRecord>, Option<Address>) {
-        self.shared.table.page(after, limit)
+    pub fn page(
+        &self,
+        after: Option<Address>,
+        limit: NonZeroUsize,
+        max_bytes: usize,
+    ) -> (Vec<TxRecord>, Option<Address>) {
+        self.shared.table.page(after, limit, max_bytes)
     }
 
     /// Whether the pool is loaded: it loaded a peer's pool at start, or found none to load

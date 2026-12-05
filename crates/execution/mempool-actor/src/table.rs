@@ -1,5 +1,6 @@
 //! The read table: what the node's synchronous reads see of the pool.
 
+use core::num::NonZeroUsize;
 use std::sync::Arc;
 
 use alloy_primitives::{Address, TxHash, U256, map::HashMap};
@@ -137,11 +138,17 @@ impl ReadTable {
 
     /// A page of the pool for a peer that loads it: the transactions of the senders above
     /// `after`, by sender, each sender's in admission order, so the peer admits each lane as
-    /// this pool did. Whole senders, until the page holds at least `limit` transactions. Also
-    /// returns the page's last sender while senders above it remain, the `after` of the next
-    /// page. A sender held from the first page to the last is in exactly one page. `limit` is
-    /// positive.
-    pub fn page(&self, after: Option<Address>, limit: usize) -> (Vec<TxRecord>, Option<Address>) {
+    /// this pool did. Whole senders, until the page holds at least `limit` transactions or
+    /// `max_bytes` of encodings, so a sender alone over either goes out alone. Also returns the
+    /// page's last sender while senders above it remain, the `after` of the next page. A sender
+    /// held from the first page to the last is in exactly one page.
+    pub fn page(
+        &self,
+        after: Option<Address>,
+        limit: NonZeroUsize,
+        max_bytes: usize,
+    ) -> (Vec<TxRecord>, Option<Address>) {
+        let limit = limit.get();
         let records = self.records.read();
         let mut senders: Vec<Address> = records
             .by_sender
@@ -156,14 +163,16 @@ impl ReadTable {
             senders.truncate(limit);
         }
         senders.sort_unstable();
-        let mut txs = Vec::new();
-        let mut taken = 0;
+        let (mut txs, mut bytes, mut taken) = (Vec::new(), 0, 0);
         for sender in &senders {
-            if txs.len() >= limit {
+            if txs.len() >= limit || bytes >= max_bytes {
                 break;
             }
             let hashes = &records.by_sender[sender];
-            txs.extend(hashes.iter().filter_map(|hash| records.by_hash.get(hash).cloned()));
+            for record in hashes.iter().filter_map(|hash| records.by_hash.get(hash)) {
+                bytes += record.tx.raw().len();
+                txs.push(record.clone());
+            }
             taken += 1;
         }
         let next = (taken < remaining).then(|| senders[taken - 1]);

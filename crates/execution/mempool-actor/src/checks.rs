@@ -66,14 +66,15 @@ impl CheckQueue {
         }
     }
 
-    /// Queues a submission job once the queue has room for it, or gives it back if stopping.
-    pub async fn submit_waiting(&self, job: CheckJob) -> Result<(), CheckJob> {
-        match self.room.acquire().await {
-            Ok(place) => {
+    /// Queues a submission job once the queue has room for it, or gives it back if stopping or
+    /// still full at `deadline`.
+    pub async fn submit_waiting(&self, job: CheckJob, deadline: Instant) -> Result<(), CheckJob> {
+        match tokio::time::timeout_at(deadline.into(), self.room.acquire()).await {
+            Ok(Ok(place)) => {
                 place.forget();
                 self.push(job)
             }
-            Err(_) => Err(job),
+            Ok(Err(_)) | Err(_) => Err(job),
         }
     }
 
@@ -247,6 +248,10 @@ mod tests {
         CheckJob::Submit { txs: Vec::new(), received: Instant::now(), reply: oneshot::channel().0 }
     }
 
+    fn later() -> Instant {
+        Instant::now() + core::time::Duration::from_secs(60)
+    }
+
     /// Submissions beyond the bound are given back until a worker takes one; checks again are
     /// never refused, and go first; stopping refuses everything.
     #[test]
@@ -274,7 +279,7 @@ mod tests {
         assert!(queue.submit(submit()).is_ok());
         let waiting = tokio::spawn({
             let queue = Arc::clone(&queue);
-            async move { queue.submit_waiting(submit()).await.is_ok() }
+            async move { queue.submit_waiting(submit(), later()).await.is_ok() }
         });
         tokio::task::yield_now().await;
         assert!(!waiting.is_finished(), "full");
@@ -284,10 +289,26 @@ mod tests {
 
         let waiting = tokio::spawn({
             let queue = Arc::clone(&queue);
-            async move { queue.submit_waiting(submit()).await.is_ok() }
+            async move { queue.submit_waiting(submit(), later()).await.is_ok() }
         });
         tokio::task::yield_now().await;
         queue.stop();
         assert!(!waiting.await.unwrap(), "stopping gives it back");
+    }
+
+    /// A waiting submission is given back once its deadline passes with the queue still full.
+    #[tokio::test]
+    async fn a_waiting_submission_gives_up_at_its_deadline() {
+        let queue = CheckQueue::new(NonZeroUsize::MIN);
+        assert!(queue.submit(submit()).is_ok());
+        let deadline = Instant::now() + core::time::Duration::from_millis(50);
+        let waited = tokio::time::timeout(
+            core::time::Duration::from_secs(5),
+            queue.submit_waiting(submit(), deadline),
+        )
+        .await
+        .expect("the wait ends at its deadline");
+        assert!(waited.is_err(), "still full");
+        assert!(Instant::now() >= deadline, "it waited until the deadline");
     }
 }

@@ -31,7 +31,7 @@ base-common-consensus = { workspace = true, optional = true }
 metrics = { workspace = true, optional = true }
 thiserror.workspace = true
 parking_lot.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]

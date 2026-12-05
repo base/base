@@ -1,4 +1,4 @@
-use core::{fmt::Display, slice};
+use core::{fmt::Display, num::NonZeroUsize, slice};
 use std::{
     marker::PhantomData,
     sync::{
@@ -48,8 +48,15 @@ static BUILDER_HOST: LazyLock<String> = LazyLock::new(|| {
 /// individual calls.
 pub const MAX_VALIDATED_INSERT_BATCH: usize = 1024;
 
-/// Most transactions a `base_mempoolSnapshot` page holds, but for one sender's beyond it.
-pub const MAX_SNAPSHOT_PAGE: usize = 1000;
+/// Most transactions a `base_mempoolSnapshot` page holds, but for one sender's beyond it (a
+/// sender holds at most the pool's `max_account_txs`).
+pub const MAX_SNAPSHOT_PAGE: NonZeroUsize = NonZeroUsize::new(1000).unwrap();
+
+/// Most bytes of transaction encodings a `base_mempoolSnapshot` page holds, but for one sender's
+/// beyond it. Hex in JSON doubles them, so a page stays far below reth's default cap on an RPC
+/// response, 160 MB (`--rpc.max-response-size`), even with a full sender of the largest
+/// transactions beyond the budget.
+pub const MAX_SNAPSHOT_PAGE_BYTES: usize = 8 * 1024 * 1024;
 
 /// EIP-1474's "resource unavailable": what this node's mempool cannot serve in its state.
 const RESOURCE_UNAVAILABLE: i32 = -32002;
@@ -102,8 +109,9 @@ pub trait BuilderApi<E> {
 
     /// A page of the mempool, for a starting copy that loads it: the transactions of the
     /// senders above `after`, by sender, each sender's in admission order, whole senders until
-    /// the page holds at least `limit` transactions (at most [`MAX_SNAPSHOT_PAGE`]), and where
-    /// the next page starts. Refused while the mempool is off or not loaded yet.
+    /// the page holds at least `limit` transactions (at most [`MAX_SNAPSHOT_PAGE`]) or
+    /// [`MAX_SNAPSHOT_PAGE_BYTES`] of encodings, and where the next page starts. Refused while
+    /// the mempool is off or not loaded yet.
     ///
     /// It hands out the whole pool, like the inserts it trusts: serve this API to the other
     /// copies and their forwarders only, never to the public.
@@ -292,7 +300,8 @@ where
                 ));
             }
         };
-        let (records, next) = mempool.page(after, limit.clamp(1, MAX_SNAPSHOT_PAGE));
+        let limit = NonZeroUsize::new(limit).unwrap_or(NonZeroUsize::MIN).min(MAX_SNAPSHOT_PAGE);
+        let (records, next) = mempool.page(after, limit, MAX_SNAPSHOT_PAGE_BYTES);
         let txs = records.iter().map(|record| ValidatedTransaction::from(&*record.tx)).collect();
         Ok(MempoolSnapshot { txs, next })
     }
