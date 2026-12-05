@@ -4,7 +4,10 @@ use core::{num::NonZeroUsize, time::Duration};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use alloy_rpc_client::RpcClient;
-use base_execution_txpool::{MAX_SNAPSHOT_PAGE, MempoolSnapshot, ValidatedTransaction};
+use base_execution_txpool::{
+    MAX_SNAPSHOT_PAGE, MempoolSnapshot, TransactionValidity, ValidatedTransaction,
+    ValidatedTransactionExtensions,
+};
 use base_mempool_actor::{Mempool, MempoolConfig, MempoolMode, Verdict};
 use base_mempool_reth::{RethMempool, RethProvider, RethStartError};
 use reth_chainspec::EthChainSpec;
@@ -12,7 +15,7 @@ use reth_node_builder::BuilderContext;
 use tracing::{error, info, warn};
 use url::Url;
 
-use crate::NodeBounds;
+use crate::{BuilderApiExtensionConfig, NodeBounds};
 
 /// How the node runs the new mempool (`--mempool.mode`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -32,8 +35,8 @@ impl MempoolFlag {
     pub const DEFAULT_WORKERS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
     /// Starts the new mempool on the node of `ctx`, with `workers` check workers, as this
-    /// flag asks, and a [`MempoolLoader`] that loads the pool of the first of `peers` that
-    /// serves it. Its check applies the node's admission policy, as the node's own pool does:
+    /// flag asks, and a [`MempoolLoader`] that loads the pools of `peers` through the builder
+    /// RPC's `checks`. Its check applies the node's admission policy, as the node's own pool does:
     /// the largest transaction, the most gas one transaction may reserve, and the smallest
     /// tip. The signature policy over validity predicates is the builder RPC's alone, so the
     /// check leaves it off.
@@ -45,6 +48,7 @@ impl MempoolFlag {
         ctx: &BuilderContext<Node>,
         workers: NonZeroUsize,
         peers: Vec<Url>,
+        checks: BuilderApiExtensionConfig,
     ) -> eyre::Result<MempoolMode>
     where
         Node: NodeBounds<Provider: RethProvider>,
@@ -73,27 +77,37 @@ impl MempoolFlag {
             Self::On => MempoolMode::On(start(true)?),
         };
         if let MempoolMode::Shadow(mempool) | MempoolMode::On(mempool) = &mode {
-            ctx.task_executor().spawn_task(MempoolLoader { mempool: mempool.clone(), peers }.run());
+            let loader =
+                MempoolLoader { mempool: mempool.clone(), peers, page: MAX_SNAPSHOT_PAGE, checks };
+            ctx.task_executor().spawn_task(loader.run());
         }
         Ok(mode)
     }
 }
 
-/// Loads a peer's pool into the node's starting one, then marks it loaded, so a copy that
+/// Loads the peers' pools into the node's starting one, then marks it loaded, so a copy that
 /// restarts holds what the other copies hold: what users were told is held, and what waits on
 /// the chain.
 ///
 /// It first waits for the node to catch up with the chain, so the transactions are checked at
-/// a current head. Then it asks each peer in turn for its pool, page by page, and admits each
-/// page as it admits live traffic, waiting for room in the check queue. The first peer that
-/// serves its whole pool ends the load; one that fails, or refuses because it is not loaded
+/// a current head: a halted chain defers the load until blocks move. Then it asks every peer
+/// for its pool, page by page, holds each transaction to the builder RPC's own checks on
+/// validity predicates, as the RPC does an insert, and admits each page as it admits live
+/// traffic, waiting for room in the check queue. Admission is idempotent, so the pool ends with
+/// the union of the peers' pools. A peer that fails, or refuses because it is not loaded
 /// itself, is skipped. With no peer, or none that serves, the pool starts empty.
+///
+/// A loaded transaction starts its validity lifetime and flips afresh, as a resent one does.
 #[derive(Debug)]
 pub struct MempoolLoader {
     /// The node's pool.
     pub mempool: Mempool,
-    /// The builder RPC URLs of the other copies, asked in this order.
+    /// The builder RPC URLs of the other copies.
     pub peers: Vec<Url>,
+    /// Most transactions to ask a peer for in one page.
+    pub page: NonZeroUsize,
+    /// The builder RPC's checks on validity predicates.
+    pub checks: BuilderApiExtensionConfig,
 }
 
 impl MempoolLoader {
@@ -110,28 +124,34 @@ impl MempoolLoader {
         self.mempool.mark_loaded();
     }
 
-    /// Waits for the node to catch up with the chain, then loads the pool of the first peer
-    /// that serves it. Returns whether one did.
+    /// Waits for the node to catch up with the chain, then loads the pool of every peer that
+    /// serves it. Returns whether one did.
     async fn load(&self) -> bool {
-        loop {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-            if Duration::from_millis(self.mempool.head().timestamp_ms()) + Self::CAUGHT_UP >= now {
-                break;
+        if !self.caught_up() {
+            info!("waiting for the node to catch up with the chain before loading the mempool");
+            while !self.caught_up() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        let start = Instant::now();
+        let mut served = false;
         for peer in &self.peers {
+            let start = Instant::now();
             match self.load_from(peer).await {
                 Ok((held, refused)) => {
                     let seconds = start.elapsed().as_secs_f64();
-                    info!(peer = %peer, held, refused, seconds, "mempool loaded from a peer");
-                    return true;
+                    info!(peer = %peer, held, refused, seconds, "mempool loaded a peer's pool");
+                    served = true;
                 }
                 Err(error) => warn!(peer = %peer, error = %error, "mempool peer did not serve"),
             }
         }
-        false
+        served
+    }
+
+    /// Whether the node's head is recent enough to check transactions at.
+    fn caught_up(&self) -> bool {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        Duration::from_millis(self.mempool.head().timestamp_ms()) + Self::CAUGHT_UP >= now
     }
 
     /// Admits the pool of `peer`. Returns how many transactions the pool holds and refused.
@@ -139,10 +159,13 @@ impl MempoolLoader {
         let client = RpcClient::builder().http(peer.clone());
         let (mut after, mut held, mut refused) = (None, 0, 0);
         loop {
-            let request = client
-                .request::<_, MempoolSnapshot>("base_mempoolSnapshot", (after, MAX_SNAPSHOT_PAGE));
+            let request =
+                client.request::<_, MempoolSnapshot>("base_mempoolSnapshot", (after, self.page));
             let page = tokio::time::timeout(Self::PAGE_TIMEOUT, request).await??;
-            let txs = page.txs.iter().map(ValidatedTransaction::submission).collect();
+            let (admissible, refusing): (Vec<_>, Vec<_>) =
+                page.txs.iter().partition(|tx| self.admissible(tx));
+            refused += refusing.len();
+            let txs = admissible.into_iter().map(ValidatedTransaction::submission).collect();
             for verdict in self.mempool.submit_waiting(txs).await {
                 if verdict == Verdict::Held {
                     held += 1;
@@ -151,7 +174,20 @@ impl MempoolLoader {
                 }
             }
             let Some(next) = page.next else { return Ok((held, refused)) };
+            eyre::ensure!(after < Some(next), "the peer's next page does not start past this one");
             after = Some(next);
         }
+    }
+
+    /// Whether the builder RPC would pass `tx` on to the pool: at most as many validity
+    /// predicates as it takes, signed as its rollout policy requires.
+    fn admissible(&self, tx: &ValidatedTransaction<TransactionValidity>) -> bool {
+        let validity = &tx.extensions;
+        validity.validate(self.checks.max_validity_predicates).is_ok()
+            && self
+                .checks
+                .validity_signature_mode
+                .check(!validity.validity.is_empty(), validity.validity_signature.as_ref())
+                .is_ok()
     }
 }

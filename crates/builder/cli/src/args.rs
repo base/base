@@ -303,7 +303,8 @@ impl Args {
             eyre::ensure!(
                 !mempool_on,
                 "--mempool.mode on needs a consensus node to read leadership from: set \
-                 --builder.consensus-url"
+                 --builder.consensus-url, or, in `base sequencer`, --rpc.enable-admin so the \
+                 embedded consensus node answers"
             );
             return Ok(None);
         };
@@ -326,6 +327,7 @@ impl Args {
         self,
         metering_provider: SharedMeteringProvider,
     ) -> eyre::Result<BuilderConfig> {
+        let builder_api = self.builder_api_config();
         if self.enable_resource_metering && self.resource_metering_schedule.is_none() {
             warn!(
                 "--builder.enable-resource-metering (BUILDER_ENABLE_RESOURCE_METERING) is enabled without --payload.resource-metering-schedule (PAYLOAD_RESOURCE_METERING_SCHEDULE); native payload resource-metering schedule evaluation is inactive"
@@ -370,6 +372,7 @@ impl Args {
             mempool_flag: self.mempool_mode,
             mempool_workers: self.mempool_workers,
             mempool_peers: self.mempool_peers,
+            builder_api,
             mempool: Default::default(),
         })
     }
