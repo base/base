@@ -39,7 +39,9 @@ mod proof_submitter;
 pub use proof_submitter::{ProofSubmitter, SubmitAction};
 
 mod driver;
-pub use driver::{DriverConfig, PipelineHandle, ProposerDriverControl, RecoveredState};
+pub use driver::{
+    BlockWatermark, DriverConfig, PipelineHandle, ProposerDriverControl, RecoveredState,
+};
 
 mod pipeline;
 pub use pipeline::ProvingPipeline;

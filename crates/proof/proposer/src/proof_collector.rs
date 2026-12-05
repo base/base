@@ -1,12 +1,6 @@
 //! Polls and submits prover-service proofs for proposer TEE checkpoints.
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use alloy_primitives::Address;
 use base_proof_rpc::RollupProvider;
@@ -20,8 +14,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{
-    IntervalResolver, Metrics, ProofSubmitter, ProofTarget, ProposerError, ProposerProofAdapter,
-    RecoveredState, SubmitAction,
+    BlockWatermark, IntervalResolver, Metrics, ProofSubmitter, ProofTarget, ProposerError,
+    ProposerProofAdapter, RecoveredState, SubmitAction,
 };
 
 /// Outcome of a single proof submission attempt inside [`ProofCollector`].
@@ -82,15 +76,6 @@ impl ProofCollector {
         Self { proof_requester, rollup_client, submitter, intervals, submit_timeout }
     }
 
-    /// Updates `Metrics::last_proposed_block()` monotonically using
-    /// `highest_proposed` (encoded as `block + 1`, with `0` meaning unset).
-    pub fn record_proposed_block(highest_proposed: &AtomicU64, block: u64) {
-        let encoded = block.saturating_add(1);
-        if encoded > highest_proposed.fetch_max(encoded, Ordering::Relaxed) {
-            Metrics::last_proposed_block().set(block as f64);
-        }
-    }
-
     /// Runs one collector tick.
     ///
     /// Returns [`CollectorOutcome::Restart`] when the pipeline should drop
@@ -106,7 +91,7 @@ impl ProofCollector {
         current: &mut RecoveredState,
         finalized_head: u64,
         dispatched_through: u64,
-        highest_proposed: &AtomicU64,
+        highest_proposed: &BlockWatermark,
         cancel: &CancellationToken,
     ) -> CollectorOutcome {
         if cancel.is_cancelled() {
@@ -323,7 +308,7 @@ impl ProofCollector {
         target: ProofTarget,
         session_id: &str,
         proof: TeeProofResult,
-        highest_proposed: &AtomicU64,
+        highest_proposed: &BlockWatermark,
         cancel: &CancellationToken,
     ) -> SubmitOutcome {
         let starting_block = parent.l2_block_number;
@@ -379,7 +364,7 @@ impl ProofCollector {
             Ok(next) => {
                 drop(submit_timer);
                 info!(target_block, "Submission successful");
-                Self::record_proposed_block(highest_proposed, target_block);
+                Metrics::record_proposed_block(highest_proposed, target_block);
                 SubmitOutcome::Advanced(next)
             }
             Err(SubmitAction::RootMismatch) => {
@@ -390,7 +375,7 @@ impl ProofCollector {
             }
             Err(SubmitAction::GameAlreadyExists) => {
                 info!(target_block, "Game already exists onchain");
-                Self::record_proposed_block(highest_proposed, target_block);
+                Metrics::record_proposed_block(highest_proposed, target_block);
                 SubmitOutcome::Restart
             }
             Err(SubmitAction::Failed(error)) => {
@@ -583,7 +568,7 @@ mod tests {
                 &mut current,
                 target_block,
                 dispatched_through,
-                &AtomicU64::new(0),
+                &BlockWatermark::new(),
                 &CancellationToken::new(),
             )
             .await;
@@ -606,7 +591,7 @@ mod tests {
                 &mut current,
                 target_block,
                 target_block,
-                &AtomicU64::new(0),
+                &BlockWatermark::new(),
                 &CancellationToken::new(),
             )
             .await;
@@ -641,7 +626,7 @@ mod tests {
                 &mut current,
                 target_block,
                 target_block,
-                &AtomicU64::new(0),
+                &BlockWatermark::new(),
                 &CancellationToken::new(),
             )
             .await;
@@ -713,7 +698,7 @@ mod tests {
         let mut current = recovered(100);
 
         let outcome = collector
-            .tick(&mut current, 400, 400, &AtomicU64::new(0), &CancellationToken::new())
+            .tick(&mut current, 400, 400, &BlockWatermark::new(), &CancellationToken::new())
             .await;
 
         assert_eq!(outcome, CollectorOutcome::Restart);
@@ -762,7 +747,7 @@ mod tests {
                 &mut current,
                 target_block,
                 target_block,
-                &AtomicU64::new(0),
+                &BlockWatermark::new(),
                 &CancellationToken::new(),
             )
             .await;
@@ -806,7 +791,7 @@ mod tests {
                 &mut current,
                 target_block,
                 target_block,
-                &AtomicU64::new(0),
+                &BlockWatermark::new(),
                 &CancellationToken::new(),
             )
             .await;
@@ -858,7 +843,7 @@ mod tests {
                     tee_kind: TeeKind::AwsNitro,
                     tee_signer: Address::repeat_byte(0x11),
                 },
-                &AtomicU64::new(0),
+                &BlockWatermark::new(),
                 &CancellationToken::new(),
             )
             .await;
@@ -890,7 +875,7 @@ mod tests {
                 &mut current,
                 target_block,
                 target_block,
-                &AtomicU64::new(0),
+                &BlockWatermark::new(),
                 &CancellationToken::new(),
             )
             .await;
@@ -928,7 +913,7 @@ mod tests {
                 &mut current,
                 target_block,
                 target_block,
-                &AtomicU64::new(0),
+                &BlockWatermark::new(),
                 &CancellationToken::new(),
             )
             .await;

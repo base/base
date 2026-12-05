@@ -1,9 +1,6 @@
 //! Proof request construction and dispatch helpers for proposer TEE proofs.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256};
@@ -18,7 +15,7 @@ use tracing::{debug, info, instrument, warn};
 
 use crate::{
     Metrics,
-    driver::RecoveredState,
+    driver::{BlockWatermark, RecoveredState},
     error::ProposerError,
     proof_adapter::ProposerProofAdapter,
     proposal_intervals::{IntervalResolver, Intervals},
@@ -199,7 +196,7 @@ impl ProofDispatcher {
         &self,
         current: &mut RecoveredState,
         sync_status: &SyncStatus,
-        dispatched_through: &AtomicU64,
+        dispatched_through: &BlockWatermark,
     ) {
         let finalized_head = sync_status.finalized_l2.number;
         loop {
@@ -268,7 +265,7 @@ impl ProofDispatcher {
                     );
                     current.l2_block_number = target_block;
                     current.output_root = claimed_l2_output_root;
-                    dispatched_through.fetch_max(target_block, Ordering::Release);
+                    dispatched_through.advance(target_block);
                 }
                 Err(error) => {
                     Metrics::proof_dispatch_total(Metrics::DISPATCH_OUTCOME_FAILED).increment(1);
@@ -489,14 +486,14 @@ mod tests {
             l2_block_number: 100,
         };
 
-        let dispatched_through = AtomicU64::new(0);
+        let dispatched_through = BlockWatermark::new();
         dispatcher
             .tick(&mut current, &test_sync_status(400, B256::ZERO), &dispatched_through)
             .await;
 
         assert_eq!(requester.requests.lock().unwrap().len(), 3);
         assert_eq!(current.l2_block_number, 400);
-        assert_eq!(dispatched_through.load(Ordering::Acquire), 400);
+        assert_eq!(dispatched_through.get(), Some(400));
     }
 
     #[tokio::test]
@@ -562,7 +559,7 @@ mod tests {
         }
 
         let mut current = cursor();
-        let dispatched_through = AtomicU64::new(0);
+        let dispatched_through = BlockWatermark::new();
         dispatcher(Arc::new(requester))
             .tick(&mut current, &test_sync_status(400, B256::ZERO), &dispatched_through)
             .await;
@@ -582,7 +579,7 @@ mod tests {
             requester.expect_delete_proof_request().never();
 
             let mut current = cursor();
-            let dispatched_through = AtomicU64::new(0);
+            let dispatched_through = BlockWatermark::new();
             dispatcher(Arc::new(requester))
                 .tick(&mut current, &test_sync_status(200, B256::ZERO), &dispatched_through)
                 .await;
@@ -616,7 +613,7 @@ mod tests {
             requester.expect_delete_proof_request().never();
 
             let mut current = cursor();
-            let dispatched_through = AtomicU64::new(0);
+            let dispatched_through = BlockWatermark::new();
             dispatcher(Arc::new(requester))
                 .tick(&mut current, &test_sync_status(200, B256::ZERO), &dispatched_through)
                 .await;
@@ -649,7 +646,7 @@ mod tests {
             }
 
             let mut current = cursor();
-            let dispatched_through = AtomicU64::new(0);
+            let dispatched_through = BlockWatermark::new();
             dispatcher(Arc::new(requester))
                 .tick(&mut current, &test_sync_status(200, B256::ZERO), &dispatched_through)
                 .await;
@@ -678,7 +675,7 @@ mod tests {
         );
 
         let mut current = cursor();
-        let dispatched_through = AtomicU64::new(0);
+        let dispatched_through = BlockWatermark::new();
         dispatcher(Arc::new(requester))
             .tick(&mut current, &test_sync_status(200, B256::ZERO), &dispatched_through)
             .await;
@@ -695,7 +692,7 @@ mod tests {
         requester.expect_delete_proof_request().times(1).returning(|_| Ok(()));
 
         let mut current = cursor();
-        let dispatched_through = AtomicU64::new(0);
+        let dispatched_through = BlockWatermark::new();
         dispatcher(Arc::new(requester))
             .tick(&mut current, &test_sync_status(200, B256::ZERO), &dispatched_through)
             .await;
@@ -714,13 +711,13 @@ mod tests {
         });
 
         let mut current = cursor();
-        let dispatched_through = AtomicU64::new(0);
+        let dispatched_through = BlockWatermark::new();
         dispatcher(Arc::new(requester))
             .tick(&mut current, &test_sync_status(400, B256::ZERO), &dispatched_through)
             .await;
 
         assert_eq!(current.l2_block_number, 200);
-        assert_eq!(dispatched_through.load(Ordering::Acquire), 200);
+        assert_eq!(dispatched_through.get(), Some(200));
 
         // A pre-existing higher watermark must never be overwritten backwards.
         let mut earlier = cursor();
@@ -729,10 +726,10 @@ mod tests {
             .expect_prove_block_range()
             .times(1)
             .returning(|_| Err(ProverServiceClientError::Timeout("simulated failure".into())));
-        dispatched_through.store(500, Ordering::Release);
+        dispatched_through.advance(500);
         dispatcher(Arc::new(failing_requester))
             .tick(&mut earlier, &test_sync_status(400, B256::ZERO), &dispatched_through)
             .await;
-        assert_eq!(dispatched_through.load(Ordering::Acquire), 500);
+        assert_eq!(dispatched_through.get(), Some(500));
     }
 }

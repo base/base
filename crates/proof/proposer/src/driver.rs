@@ -1,14 +1,14 @@
 //! Proposer driver types and lifecycle management.
 //!
-//! Contains configuration types ([`DriverConfig`], [`RecoveredState`]) shared
-//! by the [`crate::ProvingPipeline`], and the [`PipelineHandle`] that wraps a
-//! pipeline with start/stop/is-running semantics exposed through the
+//! Contains configuration and coordination types ([`DriverConfig`], [`RecoveredState`],
+//! [`BlockWatermark`]) shared by the [`crate::ProvingPipeline`], and the [`PipelineHandle`]
+//! that wraps a pipeline with start/stop/is-running semantics exposed through the
 //! [`ProposerDriverControl`] trait for the admin JSON-RPC server.
 
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -76,6 +76,32 @@ pub struct RecoveredState {
     pub output_root: B256,
     /// L2 block number of the claim.
     pub l2_block_number: u64,
+}
+
+/// Monotonic atomic watermark for L2 block numbers.
+///
+/// Internally encodes `block + 1` in an [`AtomicU64`] so block `0` is distinct
+/// from the unset state (`0`).
+#[derive(Debug, Default)]
+pub struct BlockWatermark(AtomicU64);
+
+impl BlockWatermark {
+    /// Creates an unset [`BlockWatermark`].
+    pub const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    /// Advances the watermark to `block` if it is strictly higher than the
+    /// current value (or if unset). Returns `true` if the watermark advanced.
+    pub fn advance(&self, block: u64) -> bool {
+        let encoded = block.saturating_add(1);
+        encoded > self.0.fetch_max(encoded, Ordering::AcqRel)
+    }
+
+    /// Returns the highest recorded block number, or `None` if unset.
+    pub fn get(&self) -> Option<u64> {
+        self.0.load(Ordering::Acquire).checked_sub(1)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -327,5 +353,21 @@ mod tests {
 
         handle.stop_proposer().await.expect("stop should join the run that exited on its own");
         assert!(handle.stop_proposer().await.unwrap_err().contains("not running"));
+    }
+
+    #[test]
+    fn block_watermark_distinguishes_unset_from_block_zero_and_is_monotonic() {
+        let watermark = BlockWatermark::new();
+        assert_eq!(watermark.get(), None);
+
+        assert!(watermark.advance(0));
+        assert_eq!(watermark.get(), Some(0));
+        assert!(!watermark.advance(0));
+
+        assert!(watermark.advance(100));
+        assert_eq!(watermark.get(), Some(100));
+        assert!(!watermark.advance(50));
+        assert!(!watermark.advance(100));
+        assert_eq!(watermark.get(), Some(100));
     }
 }

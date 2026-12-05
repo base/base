@@ -4,7 +4,7 @@ use std::{
     panic::AssertUnwindSafe,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -16,11 +16,15 @@ use tracing::{info, warn};
 
 use crate::{
     Metrics,
-    driver::{DriverConfig, RecoveredState},
+    driver::{BlockWatermark, DriverConfig, RecoveredState},
     proof_collector::{CollectorOutcome, ProofCollector},
     proof_dispatcher::ProofDispatcher,
     proof_recovery::{ProofRecovery, ProofRecoveryCache},
 };
+
+/// Consecutive retryable collector failures tolerated in-place before restarting
+/// the pipeline session for a fresh onchain recovery walk.
+const MAX_CONSECUTIVE_BACKOFFS_BEFORE_RESTART: usize = 3;
 
 /// The proving pipeline.
 ///
@@ -66,15 +70,15 @@ impl ProvingPipeline {
             "Starting proving pipeline"
         );
 
-        let highest_finalized = Arc::new(AtomicU64::new(0));
-        let highest_proposed = Arc::new(AtomicU64::new(0));
-        let highest_recovered = Arc::new(AtomicU64::new(0));
-        let mut prev_recovered: Option<u64> = None;
+        let highest_finalized = BlockWatermark::new();
+        let highest_proposed = BlockWatermark::new();
+        let mut prev_session_tip: Option<u64> = None;
         let mut previous_restart_stalled = false;
 
         loop {
-            let dispatched_through = Arc::new(AtomicU64::new(0));
-            let session_advanced = Arc::new(AtomicBool::new(false));
+            let dispatched_through = BlockWatermark::new();
+            let session_tip = BlockWatermark::new();
+            let session_advanced = AtomicBool::new(false);
             let (recovery_tx, recovery_rx) =
                 watch::channel::<Option<(RecoveredState, SyncStatus)>>(None);
 
@@ -85,47 +89,46 @@ impl ProvingPipeline {
             let session = async {
                 tokio::select! {
                     biased;
-                    () = cancel.cancelled() => false,
+                    () = cancel.cancelled() => None,
                     () = self.recovery_loop(
                         recovery_tx,
-                        Arc::clone(&highest_finalized),
-                        Arc::clone(&highest_proposed),
-                        Arc::clone(&highest_recovered),
-                    ) => true,
+                        &highest_finalized,
+                        &highest_proposed,
+                        &session_tip,
+                    ) => Some(false),
                     () = self.dispatcher_loop(
                         recovery_rx.clone(),
-                        Arc::clone(&dispatched_through),
-                    ) => true,
-                    () = self.collector_loop(
+                        &dispatched_through,
+                    ) => Some(false),
+                    already_backed_off = self.collector_loop(
                         recovery_rx,
                         &cancel,
-                        Arc::clone(&dispatched_through),
-                        Arc::clone(&highest_proposed),
-                        Arc::clone(&session_advanced),
-                    ) => true,
+                        &dispatched_through,
+                        &highest_proposed,
+                        &session_tip,
+                        &session_advanced,
+                    ) => Some(already_backed_off),
                 }
             };
             // Unwind safety: this assertion is scoped to one pipeline session. Session progress
             // lives in the loop-local caches/cursors above and is discarded on panic; `self` only
             // carries shared clients and static config that are reused after a fresh recovery walk.
             match AssertUnwindSafe(session).catch_unwind().await {
-                Ok(false) => break,
-                Ok(true) if cancel.is_cancelled() => break,
-                Ok(true) => {
-                    let current_recovered =
-                        Self::decode_block(highest_recovered.load(Ordering::Acquire));
-                    let recovered_advanced = match (prev_recovered, current_recovered) {
+                Ok(None) => break,
+                Ok(Some(_)) if cancel.is_cancelled() => break,
+                Ok(Some(already_backed_off)) => {
+                    let current_tip = session_tip.get();
+                    let tip_advanced = match (prev_session_tip, current_tip) {
                         (Some(prev), Some(curr)) => curr > prev,
                         _ => false,
                     };
-                    prev_recovered = current_recovered;
-                    let made_progress =
-                        session_advanced.load(Ordering::Acquire) || recovered_advanced;
+                    prev_session_tip = current_tip;
+                    let made_progress = session_advanced.load(Ordering::Acquire) || tip_advanced;
 
                     if made_progress {
                         previous_restart_stalled = false;
                     } else {
-                        if previous_restart_stalled {
+                        if previous_restart_stalled && !already_backed_off {
                             warn!(
                                 backoff_secs = self.config.poll_interval.as_secs(),
                                 "Consecutive pipeline restarts without progress, backing off"
@@ -152,7 +155,7 @@ impl ProvingPipeline {
                         backoff_secs = self.config.poll_interval.as_secs(),
                         "Pipeline loop panicked, backing off before restarting session"
                     );
-                    prev_recovered = Self::decode_block(highest_recovered.load(Ordering::Acquire));
+                    prev_session_tip = session_tip.get();
                     previous_restart_stalled = true;
                     if cancel
                         .run_until_cancelled(tokio::time::sleep(self.config.poll_interval))
@@ -173,9 +176,9 @@ impl ProvingPipeline {
     async fn recovery_loop(
         &self,
         tx: watch::Sender<Option<(RecoveredState, SyncStatus)>>,
-        highest_finalized: Arc<AtomicU64>,
-        highest_proposed: Arc<AtomicU64>,
-        highest_recovered: Arc<AtomicU64>,
+        highest_finalized: &BlockWatermark,
+        highest_proposed: &BlockWatermark,
+        session_tip: &BlockWatermark,
     ) {
         let mut cache: Option<ProofRecoveryCache> = None;
 
@@ -183,10 +186,9 @@ impl ProvingPipeline {
             if let Some((recovered, sync_status)) =
                 self.proof_recovery.try_recover_and_plan(&mut cache).await
             {
-                Self::record_finalized_head(&highest_finalized, sync_status.finalized_l2.number);
-                ProofCollector::record_proposed_block(&highest_proposed, recovered.l2_block_number);
-                highest_recovered
-                    .fetch_max(recovered.l2_block_number.saturating_add(1), Ordering::Release);
+                Metrics::record_finalized_head(highest_finalized, sync_status.finalized_l2.number);
+                Metrics::record_proposed_block(highest_proposed, recovered.l2_block_number);
+                session_tip.advance(recovered.l2_block_number);
 
                 if tx.send(Some((recovered, sync_status))).is_err() {
                     break;
@@ -200,7 +202,7 @@ impl ProvingPipeline {
     async fn dispatcher_loop(
         &self,
         mut rx: watch::Receiver<Option<(RecoveredState, SyncStatus)>>,
-        dispatched_through: Arc<AtomicU64>,
+        dispatched_through: &BlockWatermark,
     ) {
         let mut cursor: Option<RecoveredState> = None;
 
@@ -216,20 +218,24 @@ impl ProvingPipeline {
             Self::advance_cursor(&mut cursor, recovered);
             let current =
                 cursor.as_mut().expect("dispatcher cursor initialized from recovered state");
-            self.proof_dispatcher.tick(current, &sync_status, &dispatched_through).await;
+            self.proof_dispatcher.tick(current, &sync_status, dispatched_through).await;
         }
     }
 
+    /// Returns `true` if the loop already waited a full `poll_interval` backoff
+    /// before breaking out to restart the session.
     async fn collector_loop(
         &self,
         mut rx: watch::Receiver<Option<(RecoveredState, SyncStatus)>>,
         cancel: &CancellationToken,
-        dispatched_through: Arc<AtomicU64>,
-        highest_proposed: Arc<AtomicU64>,
-        session_advanced: Arc<AtomicBool>,
-    ) {
+        dispatched_through: &BlockWatermark,
+        highest_proposed: &BlockWatermark,
+        session_tip: &BlockWatermark,
+        session_advanced: &AtomicBool,
+    ) -> bool {
         let mut cursor: Option<RecoveredState> = None;
         let mut backed_off = false;
+        let mut consecutive_backoffs = 0usize;
 
         loop {
             let latest = if backed_off {
@@ -242,7 +248,7 @@ impl ProvingPipeline {
                 Some(snapshot) => snapshot,
                 None => {
                     if rx.changed().await.is_err() {
-                        break;
+                        return false;
                     }
                     let Some(snapshot) = rx.borrow_and_update().clone() else {
                         continue;
@@ -267,32 +273,44 @@ impl ProvingPipeline {
                     .tick(
                         current,
                         finalized_head,
-                        dispatched_through.load(Ordering::Acquire),
-                        &highest_proposed,
+                        dispatched_through.get().unwrap_or(0),
+                        highest_proposed,
                         cancel,
                     )
                     .await;
 
                 if current.l2_block_number > before_block {
+                    session_tip.advance(current.l2_block_number);
                     session_advanced.store(true, Ordering::Release);
+                    consecutive_backoffs = 0;
                 }
 
                 outcome
             };
 
             match outcome {
-                CollectorOutcome::Restart => break,
+                CollectorOutcome::Restart => return false,
                 CollectorOutcome::Backoff => {
+                    consecutive_backoffs += 1;
                     if cancel
                         .run_until_cancelled(tokio::time::sleep(self.config.poll_interval))
                         .await
                         .is_none()
                     {
-                        break;
+                        return false;
+                    }
+                    if consecutive_backoffs >= MAX_CONSECUTIVE_BACKOFFS_BEFORE_RESTART {
+                        warn!(
+                            consecutive_backoffs,
+                            "Consecutive collector failures reached threshold, restarting session"
+                        );
+                        return true;
                     }
                     backed_off = true;
                 }
-                CollectorOutcome::Idle => {}
+                CollectorOutcome::Idle => {
+                    consecutive_backoffs = 0;
+                }
             }
         }
     }
@@ -307,18 +325,6 @@ impl ProvingPipeline {
                 *cursor = Some(recovered);
             }
         }
-    }
-
-    fn record_finalized_head(highest_finalized: &AtomicU64, finalized_head: u64) {
-        let encoded = finalized_head.saturating_add(1);
-        if encoded > highest_finalized.fetch_max(encoded, Ordering::Relaxed) {
-            Metrics::safe_head().set(finalized_head as f64);
-            Metrics::finalized_head().set(finalized_head as f64);
-        }
-    }
-
-    const fn decode_block(encoded: u64) -> Option<u64> {
-        encoded.checked_sub(1)
     }
 }
 
@@ -612,11 +618,24 @@ mod tests {
         factory_state: Arc<Mutex<DynamicFactoryState>>,
         submitted: Mutex<Vec<(u64, Address)>>,
         block_interval: u64,
+        validate_parent: bool,
     }
 
     impl RecordingOutputProposer {
         fn new(factory_state: Arc<Mutex<DynamicFactoryState>>, block_interval: u64) -> Self {
-            Self { factory_state, submitted: Mutex::new(Vec::new()), block_interval }
+            Self {
+                factory_state,
+                submitted: Mutex::new(Vec::new()),
+                block_interval,
+                validate_parent: false,
+            }
+        }
+
+        fn validating_parent(
+            factory_state: Arc<Mutex<DynamicFactoryState>>,
+            block_interval: u64,
+        ) -> Self {
+            Self { validate_parent: true, ..Self::new(factory_state, block_interval) }
         }
     }
 
@@ -628,6 +647,15 @@ mod tests {
             parent_address: Address,
             intermediate_roots: &[B256],
         ) -> Result<(), ProposerError> {
+            let mut guard = self.factory_state.lock().unwrap();
+            if self.validate_parent
+                && parent_address != Address::ZERO
+                && !guard.games.iter().any(|(_, addr)| *addr == parent_address)
+            {
+                return Err(ProposerError::Contract(format!(
+                    "parent game {parent_address} missing onchain"
+                )));
+            }
             self.submitted.lock().unwrap().push((proposal.l2_block_number, parent_address));
             let starting_block = proposal.l2_block_number - self.block_interval;
             let key = game_lookup_key(
@@ -638,7 +666,6 @@ mod tests {
                 intermediate_roots,
             )
             .expect("valid game lookup key");
-            let mut guard = self.factory_state.lock().unwrap();
             let next_byte = (guard.games.len() as u8) + 1;
             let game_addr = Address::with_last_byte(next_byte);
             guard.games.push(((0, key.root_claim, key.extra_data), game_addr));
@@ -897,6 +924,11 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(10)).await;
         assert_eq!(output_proposer.attempts.load(Ordering::SeqCst), 3);
 
+        // After MAX_CONSECUTIVE_BACKOFFS_BEFORE_RESTART failures, the session restarts
+        // and the next attempt still respects poll_interval without double-sleeping or spinning.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(output_proposer.attempts.load(Ordering::SeqCst), 4);
+
         cancel.cancel();
         handle.await.unwrap();
     }
@@ -1044,6 +1076,95 @@ mod tests {
                 (400, Address::with_last_byte(3)),
             ]
         );
+
+        cancel.cancel();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_cursor_after_l1_reorg_recovers_via_session_restart() {
+        let requester = Arc::new(GatedProofRequester::new(100));
+        let rollup: Arc<dyn RollupProvider> = Arc::new(CountingRollupClient::new(200));
+        let (factory, factory_state) = DynamicFactory::new();
+        let proposer =
+            Arc::new(RecordingOutputProposer::validating_parent(Arc::clone(&factory_state), 100));
+        let config = DriverConfig { poll_interval: Duration::from_secs(5), ..Default::default() };
+        let pipeline = build_pipeline(
+            config,
+            Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
+            rollup,
+            Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
+            Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
+            Arc::clone(&proposer) as Arc<dyn OutputProposer>,
+        );
+
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn({
+            let cancel = cancel.clone();
+            async move { pipeline.run(cancel).await }
+        });
+
+        // Tick 0: collector submits block 100 and caches parent_address = 0x01.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(*proposer.submitted.lock().unwrap(), vec![(100, Address::ZERO)]);
+
+        // Simulate an L1 reorg that drops game 100 while block 200's proof becomes ready.
+        // Submitting block 200 against stale parent 0x01 now fails with a retryable contract error.
+        factory_state.lock().unwrap().games.clear();
+        requester.ready_through.store(200, Ordering::SeqCst);
+
+        // After MAX_CONSECUTIVE_BACKOFFS_BEFORE_RESTART backoffs (3 * 5s), the collector restarts
+        // the session, recovers block 0, re-submits block 100, and chains block 200.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(
+            *proposer.submitted.lock().unwrap(),
+            vec![(100, Address::ZERO), (100, Address::ZERO), (200, Address::with_last_byte(1))]
+        );
+
+        cancel.cancel();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_restart_after_advance_does_not_double_count_previous_session() {
+        let requester = Arc::new(MockProofRequester::default());
+        let rollup: Arc<dyn RollupProvider> = Arc::new(CountingRollupClient::new(200));
+        let (_, factory_state) = DynamicFactory::new();
+        // Both recovery and submitter only see the first game (block 100), so block 200 always hits
+        // SubmitAction::GameAlreadyExists -> CollectorOutcome::Restart without advancing.
+        let visible = Arc::new(AtomicUsize::new(1));
+        let factory = DynamicFactory::lagging_view(Arc::clone(&factory_state), visible);
+        let proposer = Arc::new(RecordingOutputProposer::new(Arc::clone(&factory_state), 100));
+        let config = DriverConfig { poll_interval: Duration::from_secs(10), ..Default::default() };
+        let pipeline = build_pipeline(
+            config,
+            requester,
+            rollup,
+            Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
+            factory,
+            Arc::clone(&proposer) as Arc<dyn OutputProposer>,
+        );
+
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn({
+            let cancel = cancel.clone();
+            async move { pipeline.run(cancel).await }
+        });
+
+        // Session 1 advances 0 -> 100, stalls on 200, restarts immediately (made_progress = true).
+        // Session 2 recovers 100 (same tip as session 1), stalls on 200, restarts immediately once.
+        // Session 3 recovers 100, stalls on 200, and MUST enter poll_interval backoff immediately
+        // (must not double-count session 1's submission as fresh recovery progress).
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let attempts_for_200 =
+            proposer.submitted.lock().unwrap().iter().filter(|(block, _)| *block == 200).count();
+        assert_eq!(attempts_for_200, 3);
+
+        // Must stay backed off before poll_interval elapses.
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        let attempts_before_backoff_ends =
+            proposer.submitted.lock().unwrap().iter().filter(|(block, _)| *block == 200).count();
+        assert_eq!(attempts_before_backoff_ends, 3);
 
         cancel.cancel();
         handle.await.unwrap();

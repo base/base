@@ -1,5 +1,7 @@
 //! Proposer metrics.
 
+use crate::BlockWatermark;
+
 base_metrics::define_metrics! {
     base_proposer
     #[describe("Proposer is running")]
@@ -118,5 +120,20 @@ impl Metrics {
     /// Records that the proposer service has started by setting the `up` gauge to 1.
     pub fn record_startup() {
         Self::up().set(1.0);
+    }
+
+    /// Updates `safe_head` and `finalized_head` monotonically using `highest_finalized`.
+    pub fn record_finalized_head(highest_finalized: &BlockWatermark, finalized_head: u64) {
+        if highest_finalized.advance(finalized_head) {
+            Self::safe_head().set(finalized_head as f64);
+            Self::finalized_head().set(finalized_head as f64);
+        }
+    }
+
+    /// Updates `last_proposed_block` monotonically using `highest_proposed`.
+    pub fn record_proposed_block(highest_proposed: &BlockWatermark, block: u64) {
+        if highest_proposed.advance(block) {
+            Self::last_proposed_block().set(block as f64);
+        }
     }
 }
