@@ -72,7 +72,8 @@ it is loaded (`Mempool::is_loaded`), to a starting copy that loads it: the trans
 senders above `after`, by sender, each sender's in admission order, as
 `ValidatedTransaction<TransactionValidity>` (`TransactionValidity::from(&Validity)` is the
 inverse of `mempool_validity`), whole senders until at least `limit` transactions (at most
-`MAX_SNAPSHOT_PAGE`), and `next`, where the next page starts. Off or not loaded yet, it answers
+`MAX_SNAPSHOT_PAGE`) or `MAX_SNAPSHOT_PAGE_BYTES` of encodings (far below the cap reth
+puts on a response), and `next`, where the next page starts. Off or not loaded yet, it answers
 `-32002`, so a starting copy never loads another starting one, itself included. It hands out
 the whole pool: this API must only be reachable by the other copies and their forwarders.
 

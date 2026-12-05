@@ -99,7 +99,8 @@ pub use pool_error_label::PoolRejectionLabel;
 mod builder;
 pub use builder::{
     BuilderApiImpl, BuilderApiMetrics, BuilderApiServer, InsertMetering, MAX_SNAPSHOT_PAGE,
-    MAX_VALIDATED_INSERT_BATCH, ShadowBatch, ShadowMetrics, is_already_imported_rejection,
+    MAX_SNAPSHOT_PAGE_BYTES, MAX_VALIDATED_INSERT_BATCH, ShadowBatch, ShadowMetrics,
+    is_already_imported_rejection,
 };
 
 mod wire;

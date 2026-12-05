@@ -24,8 +24,9 @@ the change that replaced it.
   transactions), or the blocks to apply. It never waits on I/O: blocks come from the node's
   memory, state is read by the workers.
 - **Check workers.** `Mempool::submit` queues batches for the workers (a full queue answers
-  `NotNow(Busy)`; `Mempool::submit_waiting` waits for room instead, for a trusted caller whose
-  requests in flight are bounded, so the wait is its back-pressure). A worker checks a batch at the pool's head, sends the checked transactions to
+  `NotNow(Busy)`; `Mempool::submit_waiting` waits for room instead, up to `Mempool::MAX_WAIT`
+  (2 s), for a trusted caller whose requests in flight are bounded, so the wait is its
+  back-pressure). A worker checks a batch at the pool's head, sends the checked transactions to
   the actor, and checks again (at most twice) those the actor answers `Stale` because its head
   moved meanwhile. Each worker has one batch in flight, so the admission queue is bounded by
   the number of workers. The workers also check pool transactions again for the actor, and send
@@ -69,7 +70,8 @@ the change that replaced it.
 - **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a
   table only the actor writes, from the pool's effects, before it answers an admission.
   `Mempool::page` reads it for a peer that loads this pool: whole senders in address order,
-  each sender's transactions in admission order, so the peer admits each lane as this pool did.
+  each sender's transactions in admission order, so the peer admits each lane as this pool did,
+  until a page holds a count or a byte budget of transactions.
 
 A restart starts empty and not loaded. The node loads a peer's pool, then calls
 `Mempool::mark_loaded`; only a loaded pool serves pages to peers (`Mempool::is_loaded`).
