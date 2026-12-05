@@ -3,7 +3,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg, doc_auto_cfg))]
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use base_builder_cli::Args;
 use base_builder_core::{
@@ -43,19 +43,23 @@ fn main() {
 
         let metering_provider: base_builder_core::SharedMeteringProvider =
             Arc::new(builder_args.build_metering_store());
-        let transaction_events_enabled = builder_args.transaction_events.enabled;
         let transaction_event_gate = TransactionEventGate::default();
         GlobalTransactionEventWriter::init_gated(
-            transaction_events_enabled.then(|| builder_args.transaction_events.writer_config()),
+            builder_args
+                .transaction_events
+                .enabled
+                .then(|| builder_args.transaction_events.writer_config()),
             transaction_event_gate.clone(),
         )?;
-        // Journals only the active sequencer's events: the probe closes the gate while the
-        // consensus node reports this sequencer as inactive. Lives until the node stops.
+        // Journals only the active sequencer's events, and tells the mempool whether it leads:
+        // the probe closes the gate while the consensus node reports this sequencer as inactive.
+        // Lives until the node stops.
+        let leader = Arc::<AtomicBool>::default();
         let _leadership_probe = builder_args
-            .transaction_events
-            .leadership_config(None)
-            .filter(|_| transaction_events_enabled)
-            .map(|config| SequencerLeadershipProbe::spawn(config, transaction_event_gate))
+            .leadership_config(None)?
+            .map(|config| {
+                SequencerLeadershipProbe::spawn(config, transaction_event_gate, Arc::clone(&leader))
+            })
             .transpose()?;
 
         let builder_api_config = builder_args.builder_api_config();

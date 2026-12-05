@@ -67,10 +67,12 @@ pub struct TransactionEventsArgs {
     pub network: String,
 
     /// RPC URL of the consensus node whose `admin_sequencerActive` answer decides whether this
-    /// builder journals transaction events. Unset, the standalone builder journals regardless of
-    /// leadership, while `base sequencer` asks the consensus node running in its own process.
+    /// builder journals transaction events, and whether its mempool answers as the leader. Unset,
+    /// the standalone builder journals regardless of leadership and cannot run `--mempool.mode
+    /// on`, while `base sequencer` asks the consensus node running in its own process.
     #[arg(
-        long = "builder.transaction-events.consensus-url",
+        long = "builder.consensus-url",
+        alias = "builder.transaction-events.consensus-url",
         env = "BUILDER_TRANSACTION_EVENTS_CONSENSUS_URL"
     )]
     pub consensus_url: Option<Url>,
@@ -115,21 +117,6 @@ impl TransactionEventsArgs {
             producer: TransactionEventProducer::BaseBuilder,
             network: self.network.clone(),
         }
-    }
-
-    /// Returns the leadership probe config for the configured consensus node URL, or for
-    /// `default_consensus_url` when none is configured. A binary that runs the consensus node in
-    /// the same process passes that node's own RPC address so the probe needs no configuration.
-    pub fn leadership_config(
-        &self,
-        default_consensus_url: Option<Url>,
-    ) -> Option<SequencerLeadershipConfig> {
-        self.consensus_url.clone().or(default_consensus_url).map(|consensus_url| {
-            SequencerLeadershipConfig {
-                poll_interval: Duration::from_millis(self.leader_poll_interval_ms),
-                ..SequencerLeadershipConfig::new(consensus_url)
-            }
-        })
     }
 }
 
@@ -297,6 +284,35 @@ impl Default for Args {
 }
 
 impl Args {
+    /// Returns the leadership probe config, if anything needs leadership: the transaction event
+    /// journal, or a mempool that answers (`--mempool.mode on`). The probe asks the configured
+    /// consensus node URL, or `default_consensus_url` when none is configured; a binary that runs
+    /// the consensus node in the same process passes that node's own RPC address. The journal
+    /// runs ungated without a URL, but an answering mempool must know whether it leads, so it
+    /// refuses to start without one.
+    pub fn leadership_config(
+        &self,
+        default_consensus_url: Option<Url>,
+    ) -> eyre::Result<Option<SequencerLeadershipConfig>> {
+        let events = &self.transaction_events;
+        let mempool_on = self.mempool_mode == MempoolFlag::On;
+        if !events.enabled && !mempool_on {
+            return Ok(None);
+        }
+        let Some(consensus_url) = events.consensus_url.clone().or(default_consensus_url) else {
+            eyre::ensure!(
+                !mempool_on,
+                "--mempool.mode on needs a consensus node to read leadership from: set \
+                 --builder.consensus-url"
+            );
+            return Ok(None);
+        };
+        Ok(Some(SequencerLeadershipConfig {
+            poll_interval: Duration::from_millis(events.leader_poll_interval_ms),
+            ..SequencerLeadershipConfig::new(consensus_url)
+        }))
+    }
+
     /// Builds configuration for the builder transaction insertion RPC.
     pub const fn builder_api_config(&self) -> BuilderApiExtensionConfig {
         BuilderApiExtensionConfig::new(self.validity_max_predicates)
@@ -381,18 +397,23 @@ mod tests {
     }
 
     #[test]
-    fn consensus_url_enables_the_leadership_probe() {
-        let parsed = CommandParser::try_parse_from([
-            "builder",
-            "--builder.transaction-events.consensus-url",
+    fn journal_or_answering_mempool_enables_the_leadership_probe() {
+        let in_process: Url = "http://127.0.0.1:7545".parse().unwrap();
+        let parse = |flags: &[&str]| {
+            CommandParser::try_parse_from(core::iter::once("builder").chain(flags.iter().copied()))
+                .unwrap()
+                .args
+        };
+
+        let journal = parse(&[
+            "--builder.transaction-events.enabled",
+            "--builder.consensus-url",
             "http://localhost:9545",
             "--builder.transaction-events.leader-poll-interval-ms",
             "250",
-        ])
-        .unwrap();
-        let in_process: Url = "http://127.0.0.1:7545".parse().unwrap();
+        ]);
         assert_eq!(
-            parsed.args.transaction_events.leadership_config(Some(in_process.clone())),
+            journal.leadership_config(Some(in_process.clone())).unwrap(),
             Some(SequencerLeadershipConfig {
                 poll_interval: Duration::from_millis(250),
                 ..SequencerLeadershipConfig::new("http://localhost:9545".parse().unwrap())
@@ -400,12 +421,38 @@ mod tests {
             "an explicit consensus URL wins over the default"
         );
 
-        let unset = CommandParser::try_parse_from(["builder"]).unwrap();
-        assert_eq!(unset.args.transaction_events.leadership_config(None), None);
+        let journal = parse(&["--builder.transaction-events.enabled"]);
+        assert_eq!(journal.leadership_config(None).unwrap(), None, "the journal runs ungated");
         assert_eq!(
-            unset.args.transaction_events.leadership_config(Some(in_process.clone())),
-            Some(SequencerLeadershipConfig::new(in_process))
+            journal.leadership_config(Some(in_process.clone())).unwrap(),
+            Some(SequencerLeadershipConfig::new(in_process.clone()))
         );
+
+        let mempool = parse(&["--mempool.mode", "on"]);
+        assert!(mempool.leadership_config(None).is_err(), "an answering mempool needs a leader");
+        assert_eq!(
+            mempool.leadership_config(Some(in_process.clone())).unwrap(),
+            Some(SequencerLeadershipConfig::new(in_process.clone()))
+        );
+        let old_flag = parse(&[
+            "--mempool.mode",
+            "on",
+            "--builder.transaction-events.consensus-url",
+            "http://localhost:9545",
+        ]);
+        assert_eq!(
+            old_flag.leadership_config(None).unwrap(),
+            Some(SequencerLeadershipConfig::new("http://localhost:9545".parse().unwrap())),
+            "the journal's flag still names the consensus node"
+        );
+
+        let neither = parse(&[
+            "--mempool.mode",
+            "shadow",
+            "--builder.consensus-url",
+            "http://localhost:9545",
+        ]);
+        assert_eq!(neither.leadership_config(Some(in_process)).unwrap(), None);
 
         let zero = CommandParser::try_parse_from([
             "builder",

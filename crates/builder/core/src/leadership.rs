@@ -1,12 +1,18 @@
 //! Follows the consensus node's sequencer leadership so leader-only work can be gated on it.
 //!
 //! Only the active sequencer builds blocks, so its transaction events are the ones worth
-//! journaling; every other builder would journal the same forwarded transactions again. The
-//! probe here asks the local consensus node `admin_sequencerActive` and opens the transaction
-//! event gate only while the answer is `true`. Leadership is read from the consensus node rather
-//! than configured, because it moves between sequencers at runtime without a redeploy.
+//! journaling; every other builder would journal the same forwarded transactions again. And
+//! only its mempool's verdicts are the ones users should get. The probe here asks the local
+//! consensus node `admin_sequencerActive`, opens the transaction event gate only while the
+//! answer is `true`, and sets the mempool's leader bit to it. Leadership is read from the
+//! consensus node rather than configured, because it moves between sequencers at runtime
+//! without a redeploy.
 
 use core::time::Duration;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use alloy_rpc_client::RpcClient;
 use base_observability_events::TransactionEventGate;
@@ -32,8 +38,9 @@ impl SequencerLeadershipConfig {
     /// the request is answered locally, so this bounds the events leaked or lost around a
     /// transfer to a few blocks.
     pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
-    /// Default time one `admin_sequencerActive` request may take.
-    pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+    /// Default time one `admin_sequencerActive` request may take: the poll interval, so a
+    /// leader bit is never older than two intervals.
+    pub const DEFAULT_REQUEST_TIMEOUT: Duration = Self::DEFAULT_POLL_INTERVAL;
 
     /// Probes `consensus_url` at the default interval and timeout.
     pub const fn new(consensus_url: Url) -> Self {
@@ -45,13 +52,15 @@ impl SequencerLeadershipConfig {
     }
 }
 
-/// Polls `admin_sequencerActive` on the consensus node and opens the transaction event gate
-/// only while this sequencer is active.
+/// Polls `admin_sequencerActive` on the consensus node, opens the transaction event gate only
+/// while this sequencer is active, and keeps the mempool's leader bit to the last answer.
 ///
 /// The gate is left as found until the first answer arrives. A request that fails or times out
-/// keeps the last answer, so a consensus node that stops answering does not flip the gate; the
-/// failures are counted in `base_builder_sequencer_leadership_poll_errors_total` and the first
-/// one of a streak is logged. Dropping the probe stops polling and leaves the gate as it is.
+/// keeps the last answer for the gate, so a consensus node that stops answering does not flip
+/// it, but sets the leader bit to `false`: a sequencer that cannot tell it leads answers as one
+/// that does not. The failures are counted in
+/// `base_builder_sequencer_leadership_poll_errors_total` and the first one of a streak is
+/// logged. Dropping the probe stops polling and leaves the gate and the bit as they are.
 #[derive(Debug)]
 pub struct SequencerLeadershipProbe {
     task: JoinHandle<()>,
@@ -67,16 +76,22 @@ impl SequencerLeadershipProbe {
     pub fn spawn(
         config: SequencerLeadershipConfig,
         gate: TransactionEventGate,
+        leader: Arc<AtomicBool>,
     ) -> eyre::Result<Self> {
         if config.poll_interval.is_zero() {
             eyre::bail!("sequencer leadership poll interval must not be zero");
         }
         let client = RpcClient::builder().http(config.consensus_url.clone());
-        let task = tokio::spawn(Self::run(config, client, gate));
+        let task = tokio::spawn(Self::run(config, client, gate, leader));
         Ok(Self { task })
     }
 
-    async fn run(config: SequencerLeadershipConfig, client: RpcClient, gate: TransactionEventGate) {
+    async fn run(
+        config: SequencerLeadershipConfig,
+        client: RpcClient,
+        gate: TransactionEventGate,
+        leader: Arc<AtomicBool>,
+    ) {
         let mut interval = tokio::time::interval(config.poll_interval);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut last_answer: Option<bool> = None;
@@ -87,14 +102,17 @@ impl SequencerLeadershipProbe {
             let answer = match tokio::time::timeout(config.request_timeout, request).await {
                 Ok(Ok(active)) => active,
                 Ok(Err(error)) => {
+                    leader.store(false, Ordering::Relaxed);
                     Self::record_failure(&mut failing, &config.consensus_url, &error.to_string());
                     continue;
                 }
                 Err(_) => {
+                    leader.store(false, Ordering::Relaxed);
                     Self::record_failure(&mut failing, &config.consensus_url, "request timed out");
                     continue;
                 }
             };
+            leader.store(answer, Ordering::Relaxed);
             if failing {
                 failing = false;
                 info!(consensus_url = %config.consensus_url, "sequencer leadership probe recovered");
@@ -118,7 +136,7 @@ impl SequencerLeadershipProbe {
             warn!(
                 consensus_url = %consensus_url,
                 error = %error,
-                "could not read sequencer leadership; keeping the last known answer"
+                "could not read sequencer leadership; the event gate keeps the last known answer, the mempool is not leader"
             );
         }
     }
@@ -132,7 +150,7 @@ impl Drop for SequencerLeadershipProbe {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use jsonrpsee::{
         server::{Server, ServerHandle},
@@ -192,7 +210,8 @@ mod tests {
     async fn gate_follows_the_consensus_node_answer() {
         let node = FakeConsensusNode::start(Some(false)).await;
         let gate = TransactionEventGate::default();
-        let _probe = SequencerLeadershipProbe::spawn(node.config(), gate.clone()).unwrap();
+        let _probe =
+            SequencerLeadershipProbe::spawn(node.config(), gate.clone(), Arc::default()).unwrap();
 
         wait_until(&gate, false).await;
 
@@ -204,22 +223,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_requests_keep_the_last_answer() {
+    async fn failed_requests_keep_the_last_answer_for_the_gate_only() {
         let node = FakeConsensusNode::start(None).await;
         let gate = TransactionEventGate::default();
-        let _probe = SequencerLeadershipProbe::spawn(node.config(), gate.clone()).unwrap();
+        let leader = Arc::new(AtomicBool::new(true));
+        let _probe =
+            SequencerLeadershipProbe::spawn(node.config(), gate.clone(), Arc::clone(&leader))
+                .unwrap();
 
-        // Errors before any answer leave the gate as found.
+        // Errors before any answer leave the gate as found, and the mempool not leader.
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(gate.is_open());
+        assert!(!leader.load(Ordering::Relaxed));
 
-        node.answer(Some(false));
-        wait_until(&gate, false).await;
+        node.answer(Some(true));
+        wait_until(&gate, true).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(leader.load(Ordering::Relaxed));
 
-        // Errors after an answer keep that answer.
+        // Errors after an answer keep that answer for the gate, not for the mempool.
         node.answer(None);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!gate.is_open());
+        assert!(gate.is_open());
+        assert!(!leader.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
@@ -228,7 +254,8 @@ mod tests {
         let gate = TransactionEventGate::default();
         let config = SequencerLeadershipConfig { poll_interval: Duration::ZERO, ..node.config() };
 
-        let error = SequencerLeadershipProbe::spawn(config, gate.clone()).unwrap_err();
+        let error =
+            SequencerLeadershipProbe::spawn(config, gate.clone(), Arc::default()).unwrap_err();
         assert!(error.to_string().contains("poll interval"), "{error}");
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(gate.is_open(), "a rejected probe must not touch the gate");
@@ -238,7 +265,8 @@ mod tests {
     async fn dropping_the_probe_stops_polling() {
         let node = FakeConsensusNode::start(Some(false)).await;
         let gate = TransactionEventGate::default();
-        let probe = SequencerLeadershipProbe::spawn(node.config(), gate.clone()).unwrap();
+        let probe =
+            SequencerLeadershipProbe::spawn(node.config(), gate.clone(), Arc::default()).unwrap();
         wait_until(&gate, false).await;
 
         drop(probe);
