@@ -15,7 +15,6 @@ use std::{
 
 use alloy_primitives::{Address, B256};
 use async_trait::async_trait;
-use base_proof_rpc::RollupProvider;
 use eyre::Result;
 use tokio::{sync::Mutex as TokioMutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -99,21 +98,15 @@ pub trait ProposerDriverControl: Send + Sync {
 
 /// Manages the lifecycle of a [`ProvingPipeline`], allowing it to be started
 /// and stopped at runtime (e.g. via the admin RPC).
-pub struct PipelineHandle<R>
-where
-    R: RollupProvider + 'static,
-{
-    pipeline: Arc<ProvingPipeline<R>>,
+pub struct PipelineHandle {
+    pipeline: Arc<ProvingPipeline>,
     /// Last started run, kept until joined even after it exits on its own.
     session: TokioMutex<Option<(CancellationToken, JoinHandle<()>)>>,
     global_cancel: CancellationToken,
     running: Arc<AtomicBool>,
 }
 
-impl<R> std::fmt::Debug for PipelineHandle<R>
-where
-    R: RollupProvider + 'static,
-{
+impl std::fmt::Debug for PipelineHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PipelineHandle")
             .field("running", &self.running.load(Ordering::Relaxed))
@@ -121,12 +114,9 @@ where
     }
 }
 
-impl<R> PipelineHandle<R>
-where
-    R: RollupProvider + 'static,
-{
+impl PipelineHandle {
     /// Creates a new [`PipelineHandle`] wrapping the given proving pipeline.
-    pub fn new(pipeline: ProvingPipeline<R>, global_cancel: CancellationToken) -> Self {
+    pub fn new(pipeline: ProvingPipeline, global_cancel: CancellationToken) -> Self {
         Self {
             pipeline: Arc::new(pipeline),
             session: TokioMutex::new(None),
@@ -137,10 +127,7 @@ where
 }
 
 #[async_trait]
-impl<R> ProposerDriverControl for PipelineHandle<R>
-where
-    R: RollupProvider + 'static,
-{
+impl ProposerDriverControl for PipelineHandle {
     async fn start_proposer(&self) -> Result<(), String> {
         let mut session = self.session.lock().await;
 
@@ -212,7 +199,7 @@ mod tests {
         },
     };
 
-    fn test_pipeline_handle(global_cancel: CancellationToken) -> PipelineHandle<MockRollupClient> {
+    fn test_pipeline_handle(global_cancel: CancellationToken) -> PipelineHandle {
         let l1 = Arc::new(MockL1::new(1000));
         let l2 = Arc::new(MockL2);
         let rollup = Arc::new(MockRollupClient {
@@ -254,7 +241,6 @@ mod tests {
             Arc::<MockRollupClient>::clone(&rollup),
             Arc::clone(&factory),
             verifier,
-            Arc::clone(&intervals),
             &config,
         );
         let proof_recovery = Arc::new(ProofRecovery::new(
@@ -270,7 +256,7 @@ mod tests {
         ));
         let proof_collector = ProofCollector::new(
             Arc::clone(&proof_requester),
-            Arc::clone(&rollup),
+            rollup,
             proof_submitter,
             intervals,
             config.submit_timeout,

@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     Metrics, RecoveredState, driver::DriverConfig, error::ProposerError,
-    output_proposer::OutputProposer, proposal_intervals::IntervalResolver,
+    output_proposer::OutputProposer, proposal_intervals::Intervals,
 };
 
 const RECENT_GAME_LOOKUP_MAX_ATTEMPTS: usize = 3;
@@ -47,7 +47,6 @@ pub struct ProofSubmitter {
     rollup_client: Arc<dyn RollupProvider>,
     factory_client: Arc<dyn DisputeGameFactoryClient>,
     verifier_client: Arc<dyn AggregateVerifierClient>,
-    intervals: Arc<IntervalResolver>,
     game_type: u32,
     output_fetch_concurrency: usize,
 }
@@ -68,7 +67,6 @@ impl ProofSubmitter {
         rollup_client: Arc<dyn RollupProvider>,
         factory_client: Arc<dyn DisputeGameFactoryClient>,
         verifier_client: Arc<dyn AggregateVerifierClient>,
-        intervals: Arc<IntervalResolver>,
         config: &DriverConfig,
     ) -> Self {
         Self {
@@ -76,7 +74,6 @@ impl ProofSubmitter {
             rollup_client,
             factory_client,
             verifier_client,
-            intervals,
             game_type: config.game_type,
             output_fetch_concurrency: config.recovery_scan_concurrency,
         }
@@ -95,6 +92,7 @@ impl ProofSubmitter {
         intermediate_roots: &[B256],
         starting_block_number: u64,
         target_block: u64,
+        intervals: Intervals,
         parent_address: Address,
     ) -> Result<RecoveredState, SubmitAction> {
         // JIT validation: check that the proved output root still matches canonical.
@@ -114,13 +112,7 @@ impl ProofSubmitter {
             return Err(SubmitAction::RootMismatch);
         }
 
-        // The intervals are a function of the starting block, not of process
-        // config: the verifier switches cadence at the Denim activation block.
-        let intervals = self
-            .intervals
-            .for_starting_block(starting_block_number)
-            .await
-            .map_err(SubmitAction::Failed)?;
+        // Sanity-check that the caller's target block agrees with the resolved interval.
         if starting_block_number.checked_add(intervals.block_interval.get()) != Some(target_block) {
             return Err(SubmitAction::Failed(ProposerError::Internal(format!(
                 "target_block {target_block} is not {} blocks after starting block \
@@ -399,7 +391,7 @@ impl ProofSubmitter {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{num::NonZeroU64, sync::Arc};
 
     #[cfg(feature = "metrics")]
     use metrics_util::{
@@ -410,11 +402,18 @@ mod tests {
     use super::*;
     use crate::test_utils::{
         MockAggregateVerifier, MockDisputeGameFactory, MockOutputProposer, MockRollupClient,
-        test_fixed_interval_resolver, test_proposal, test_sync_status,
+        test_proposal, test_sync_status,
     };
 
     const TEST_GAME_TYPE: u32 = 42;
     const TEST_BLOCK_INTERVAL: u64 = 100;
+
+    fn test_intervals(block_interval: u64, intermediate_block_interval: u64) -> Intervals {
+        Intervals {
+            block_interval: NonZeroU64::new(block_interval).unwrap(),
+            intermediate_block_interval: NonZeroU64::new(intermediate_block_interval).unwrap(),
+        }
+    }
 
     /// A proof for a game whose only intermediate checkpoint is its target block.
     fn proof_result(target_block: u64) -> (Proposal, Vec<B256>) {
@@ -438,7 +437,6 @@ mod tests {
             }),
             Arc::new(factory),
             Arc::new(verifier),
-            test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
             &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
         )
     }
@@ -455,7 +453,14 @@ mod tests {
 
         let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
         let result = submitter
-            .submit(&aggregate_proposal, &intermediate_roots, 0, TEST_BLOCK_INTERVAL, Address::ZERO)
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                test_intervals(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
+                Address::ZERO,
+            )
             .await;
 
         assert!(result.is_ok());
@@ -489,6 +494,7 @@ mod tests {
                         &intermediate_roots,
                         0,
                         TEST_BLOCK_INTERVAL,
+                        test_intervals(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
                         Address::ZERO,
                     )
                     .await
@@ -517,7 +523,6 @@ mod tests {
             }),
             Arc::new(MockDisputeGameFactory::with_uuid_game_responses([game_address])),
             Arc::new(MockAggregateVerifier::default()),
-            test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, 25),
             &DriverConfig {
                 game_type: TEST_GAME_TYPE,
                 recovery_scan_concurrency: 2,
@@ -529,7 +534,14 @@ mod tests {
         let intermediate_roots: Vec<B256> =
             [25, 50, 75, 100].map(|block| test_proposal(block).output_root).to_vec();
         let result = submitter
-            .submit(&aggregate_proposal, &intermediate_roots, 0, TEST_BLOCK_INTERVAL, Address::ZERO)
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                test_intervals(TEST_BLOCK_INTERVAL, 25),
+                Address::ZERO,
+            )
             .await;
 
         assert!(result.is_ok());
@@ -549,7 +561,14 @@ mod tests {
 
         let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
         let result = submitter
-            .submit(&aggregate_proposal, &intermediate_roots, 0, TEST_BLOCK_INTERVAL, Address::ZERO)
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                test_intervals(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
+                Address::ZERO,
+            )
             .await;
 
         assert!(result.is_ok());
@@ -573,7 +592,14 @@ mod tests {
 
         let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
         let result = submitter
-            .submit(&aggregate_proposal, &intermediate_roots, 0, TEST_BLOCK_INTERVAL, Address::ZERO)
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                test_intervals(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
+                Address::ZERO,
+            )
             .await;
 
         let recovered = result.unwrap();
@@ -602,6 +628,7 @@ mod tests {
                 &intermediate_roots,
                 25,
                 TEST_BLOCK_INTERVAL,
+                test_intervals(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
                 Address::ZERO,
             )
             .await;
@@ -624,8 +651,16 @@ mod tests {
         );
 
         let (aggregate_proposal, _) = proof_result(TEST_BLOCK_INTERVAL);
-        let result =
-            submitter.submit(&aggregate_proposal, &[], 0, TEST_BLOCK_INTERVAL, Address::ZERO).await;
+        let result = submitter
+            .submit(
+                &aggregate_proposal,
+                &[],
+                0,
+                TEST_BLOCK_INTERVAL,
+                test_intervals(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
+                Address::ZERO,
+            )
+            .await;
 
         assert!(matches!(
             result,
@@ -648,7 +683,14 @@ mod tests {
 
         let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
         let result = submitter
-            .submit(&aggregate_proposal, &intermediate_roots, 0, TEST_BLOCK_INTERVAL, Address::ZERO)
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                test_intervals(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
+                Address::ZERO,
+            )
             .await;
 
         assert!(matches!(
@@ -674,7 +716,14 @@ mod tests {
 
         let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
         let result = submitter
-            .submit(&aggregate_proposal, &intermediate_roots, 0, TEST_BLOCK_INTERVAL, Address::ZERO)
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                test_intervals(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
+                Address::ZERO,
+            )
             .await;
 
         assert!(matches!(result, Err(SubmitAction::GameAlreadyExists)));
@@ -715,6 +764,7 @@ mod tests {
                     &intermediate_roots,
                     0,
                     TEST_BLOCK_INTERVAL,
+                    test_intervals(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
                     Address::ZERO,
                 )
                 .await;
@@ -741,7 +791,14 @@ mod tests {
 
         let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
         let result = submitter
-            .submit(&aggregate_proposal, &intermediate_roots, 0, TEST_BLOCK_INTERVAL, Address::ZERO)
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                test_intervals(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
+                Address::ZERO,
+            )
             .await;
 
         assert!(matches!(result, Err(SubmitAction::GameAlreadyExists)));
