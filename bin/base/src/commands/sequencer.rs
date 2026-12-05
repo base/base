@@ -1,6 +1,6 @@
 //! Integrated execution, builder, and consensus sequencer command.
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use base_builder_cli::Args as BuilderArgs;
 use base_builder_core::{
@@ -70,9 +70,8 @@ impl SequencerCommand {
         // The consensus node runs in this process, so its own admin API answers whether this
         // sequencer is active unless a consensus URL is configured explicitly.
         let transaction_events = builder.transaction_events.clone();
-        let leadership_config = transaction_events
-            .leadership_config(consensus_config.rpc_flags.local_admin_url())
-            .filter(|_| transaction_events.enabled);
+        let leadership_config =
+            builder.leadership_config(consensus_config.rpc_flags.local_admin_url())?;
         if transaction_events.enabled && leadership_config.is_none() {
             // Journaling must not keep a sequencer from starting, but an ungated journal on a
             // standby repeats the leader's rows, so say so where the operator will see it.
@@ -99,6 +98,7 @@ impl SequencerCommand {
         // can answer, and a sequencer cannot be active before that, so an open gate would only
         // let every standby journal during startup.
         let transaction_event_gate = TransactionEventGate::new(leadership_config.is_none());
+        let leader = Arc::<AtomicBool>::default();
         GlobalTransactionEventWriter::init_gated(
             transaction_events.enabled.then(|| transaction_events.writer_config()),
             transaction_event_gate.clone(),
@@ -116,7 +116,13 @@ impl SequencerCommand {
         CliRunner::try_default_runtime()?.run_command_until_exit(|ctx| async move {
             // Lives until the node stops; dropping it stops the leadership polling.
             let _leadership_probe = leadership_config
-                .map(|config| SequencerLeadershipProbe::spawn(config, transaction_event_gate))
+                .map(|config| {
+                    SequencerLeadershipProbe::spawn(
+                        config,
+                        transaction_event_gate,
+                        Arc::clone(&leader),
+                    )
+                })
                 .transpose()?;
             rollup_args
                 .upgrade_signal

@@ -99,7 +99,7 @@ Useful sequencer-specific flags include:
 - `--conductor.binary-commit` uses the conductor binary commit endpoint.
 - `--builder.transaction-events.enabled` journals the builder's transaction events. Because the
   consensus node runs in the same process, the journal is gated on its own `admin_sequencerActive`
-  (requires `--rpc.enable-admin`) without setting `--builder.transaction-events.consensus-url`.
+  (requires `--rpc.enable-admin`) without setting `--builder.consensus-url`.
   The gate starts closed and opens on the first `true` answer, so a restarted standby journals
   nothing while its consensus node comes up.
   With the admin API or RPC server disabled, an ephemeral `--rpc.port 0`, and no explicit URL,
