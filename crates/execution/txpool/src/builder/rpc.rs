@@ -1,7 +1,10 @@
 use core::{fmt::Display, slice};
 use std::{
     marker::PhantomData,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -25,9 +28,9 @@ use tracing::debug;
 
 use super::metrics::Metrics as BuilderApiMetrics;
 use crate::{
-    BasePooledTransaction, MempoolSnapshot, NoExtensions, PoolRejectionLabel, ShadowBatch,
-    ValidatedTransaction, ValidatedTransactionExtensions, ValiditySignatureMetrics,
-    ValiditySignatureMode,
+    BasePooledTransaction, InsertResponse, MempoolSnapshot, NoExtensions, PoolRejectionLabel,
+    ShadowBatch, ValidatedTransaction, ValidatedTransactionExtensions, ValiditySignatureMetrics,
+    ValiditySignatureMode, WireVerdict,
 };
 
 /// Host name of this builder, part of the validated-insert event ID.
@@ -84,6 +87,19 @@ pub trait BuilderApi<E> {
         txs: Vec<ValidatedTransaction<E>>,
     ) -> RpcResult<Vec<Option<ErrorObjectOwned>>>;
 
+    /// Answers up to [`MAX_VALIDATED_INSERT_BATCH`] pre-validated transactions from the mempool:
+    /// one verdict per transaction, in order, and whether this copy's sequencer leads. Waits for
+    /// room in the mempool's checks rather than answering busy, so a caller keeps few batches in
+    /// flight. An empty batch answers only whether it leads.
+    ///
+    /// Only in `--mempool.mode on`. Fails as a whole otherwise, for an oversized batch, or when
+    /// any entry does not deserialize as a `ValidatedTransaction`.
+    #[method(name = "insertValidatedTransactionsV2")]
+    async fn insert_validated_transactions_v2(
+        &self,
+        txs: Vec<ValidatedTransaction<E>>,
+    ) -> RpcResult<InsertResponse>;
+
     /// A page of the mempool, for a starting copy that loads it: the transactions of the
     /// senders above `after`, by sender, each sender's in admission order, whole senders until
     /// the page holds at least `limit` transactions (at most [`MAX_SNAPSHOT_PAGE`]), and where
@@ -116,6 +132,7 @@ pub struct BuilderApiImpl<P, E = NoExtensions> {
     validity_signature_mode: ValiditySignatureMode,
     metering_cache: Option<Arc<dyn InsertMetering>>,
     mempool: MempoolMode,
+    leader: Arc<AtomicBool>,
     _extensions: PhantomData<E>,
 }
 
@@ -127,7 +144,7 @@ impl<P> BuilderApiImpl<P, NoExtensions> {
     /// constructor on the generic impl would leave `E` unconstrained at every
     /// call site (`E0282`), because type-parameter defaults do not participate
     /// in inference for associated-function calls.
-    pub const fn new(pool: P) -> Self {
+    pub fn new(pool: P) -> Self {
         Self {
             pool,
             accept_extensions: false,
@@ -135,6 +152,7 @@ impl<P> BuilderApiImpl<P, NoExtensions> {
             validity_signature_mode: ValiditySignatureMode::Off,
             metering_cache: None,
             mempool: MempoolMode::Off,
+            leader: Arc::default(),
             _extensions: PhantomData,
         }
     }
@@ -146,11 +164,7 @@ impl<P, E> BuilderApiImpl<P, E> {
     /// Non-empty extension payloads are rejected unless `accept_extensions` is
     /// explicitly enabled. Extension payloads validate `max_extension_items`
     /// according to their own item semantics.
-    pub const fn with_extensions(
-        pool: P,
-        accept_extensions: bool,
-        max_extension_items: usize,
-    ) -> Self {
+    pub fn with_extensions(pool: P, accept_extensions: bool, max_extension_items: usize) -> Self {
         Self {
             pool,
             accept_extensions,
@@ -158,6 +172,7 @@ impl<P, E> BuilderApiImpl<P, E> {
             validity_signature_mode: ValiditySignatureMode::Off,
             metering_cache: None,
             mempool: MempoolMode::Off,
+            leader: Arc::default(),
             _extensions: PhantomData,
         }
     }
@@ -182,6 +197,14 @@ impl<P, E> BuilderApiImpl<P, E> {
         self.mempool = mempool;
         self
     }
+
+    /// Reads whether this copy's sequencer leads from `leader`, the leadership probe's bit
+    /// (default: never leads).
+    #[must_use]
+    pub fn with_leader(mut self, leader: Arc<AtomicBool>) -> Self {
+        self.leader = leader;
+        self
+    }
 }
 
 #[async_trait::async_trait]
@@ -196,7 +219,8 @@ where
             MempoolMode::Off => None,
             MempoolMode::Shadow(mempool) => Some(ShadowBatch::new(mempool, slice::from_ref(&tx))),
             MempoolMode::On(mempool) => {
-                return self.submit(mempool, vec![tx]).await.pop().flatten().map_or(Ok(()), Err);
+                let answer = self.submit(mempool, vec![tx], false).await.pop();
+                return answer.and_then(Self::v1_answer).map_or(Ok(()), Err);
             }
         };
         let result = self.insert_one(tx).await;
@@ -215,13 +239,40 @@ where
         let shadow = match &self.mempool {
             MempoolMode::Off => None,
             MempoolMode::Shadow(mempool) => Some(ShadowBatch::new(mempool, &txs)),
-            MempoolMode::On(mempool) => return Ok(self.submit(mempool, txs).await),
+            MempoolMode::On(mempool) => {
+                let answers = self.submit(mempool, txs, false).await;
+                return Ok(answers.into_iter().map(Self::v1_answer).collect());
+            }
         };
         let results = self.insert_many(txs).await;
         if let Some(shadow) = shadow {
             shadow.compare(results.clone());
         }
         Ok(results)
+    }
+
+    async fn insert_validated_transactions_v2(
+        &self,
+        txs: Vec<ValidatedTransaction<E>>,
+    ) -> RpcResult<InsertResponse> {
+        debug!(txs = txs.len(), "rpc::insert_validated_transactions_v2");
+        Self::check_batch_size(txs.len())?;
+        let MempoolMode::On(mempool) = &self.mempool else {
+            return Err(ErrorObjectOwned::owned(
+                RESOURCE_UNAVAILABLE,
+                "the mempool does not answer on this node",
+                None::<()>,
+            ));
+        };
+        let answers = self.submit(mempool, txs, true).await;
+        let verdicts = answers
+            .into_iter()
+            .map(|answer| match answer {
+                Ok(verdict) => verdict.into(),
+                Err(error) => WireVerdict::Final(error.message().to_owned()),
+            })
+            .collect();
+        Ok(InsertResponse { leader: self.leader.load(Ordering::Relaxed), verdicts })
     }
 
     async fn mempool_snapshot(
@@ -300,14 +351,16 @@ where
         results
     }
 
-    /// Answers `txs` from the mempool, in order: `None` for a transaction it holds, a new one
-    /// or one it already held, otherwise the error that gives its reason.
+    /// Answers `txs` from the mempool, in order, and records each answer: the mempool's verdict,
+    /// or the error of a transaction this RPC refuses before the mempool sees it. With `wait`, it
+    /// waits for room in the mempool's checks instead of answering busy.
     async fn submit(
         &self,
         mempool: &Mempool,
         txs: Vec<ValidatedTransaction<E>>,
-    ) -> Vec<Option<ErrorObjectOwned>> {
-        let mut results = vec![None; txs.len()];
+        wait: bool,
+    ) -> Vec<Result<Verdict, ErrorObjectOwned>> {
+        let mut results = vec![Ok(Verdict::Held); txs.len()];
         let mut admitted = Vec::with_capacity(txs.len());
         let mut submissions = Vec::with_capacity(txs.len());
         for (index, tx) in txs.into_iter().enumerate() {
@@ -321,29 +374,42 @@ where
                     admitted.push((index, keccak256(&tx.raw), tx.raw.len(), tx.metering));
                     submissions.push(submission);
                 }
-                Err(error) => results[index] = Some(error),
+                Err(error) => results[index] = Err(error),
             }
         }
         let start = Instant::now();
-        let verdicts = mempool.submit(submissions).await;
+        let verdicts = if wait {
+            mempool.submit_waiting(submissions).await
+        } else {
+            mempool.submit(submissions).await
+        };
         let elapsed = start.elapsed().as_secs_f64();
         for ((index, tx_hash, encoded_len, metering), verdict) in admitted.into_iter().zip(verdicts)
         {
             BuilderApiMetrics::insert_duration().record(elapsed);
-            results[index] = match verdict {
-                Verdict::Held => {
-                    self.accepted(tx_hash, encoded_len, metering);
-                    None
-                }
+            match &verdict {
+                Verdict::Held => self.accepted(tx_hash, encoded_len, metering),
                 Verdict::NotNow(why) => {
-                    Some(self.rejected(tx_hash, encoded_len, "mempool_not_now", &why, true))
+                    self.record_rejection(tx_hash, encoded_len, "mempool_not_now", why, true);
                 }
                 Verdict::Final(why) => {
-                    Some(self.rejected(tx_hash, encoded_len, "mempool_final", &why, true))
+                    self.record_rejection(tx_hash, encoded_len, "mempool_final", why, true);
                 }
-            };
+            }
+            results[index] = Ok(verdict);
         }
         results
+    }
+
+    /// v1's answer to one transaction: `None` where the mempool holds it, a new one or one it
+    /// already held, otherwise the error that gives its reason.
+    fn v1_answer(answer: Result<Verdict, ErrorObjectOwned>) -> Option<ErrorObjectOwned> {
+        match answer {
+            Ok(Verdict::Held) => None,
+            Ok(Verdict::NotNow(why)) => Some(Self::pool_rejection(&why)),
+            Ok(Verdict::Final(why)) => Some(Self::pool_rejection(&why)),
+            Err(error) => Some(error),
+        }
     }
 }
 
@@ -509,8 +575,8 @@ where
         BuilderApiMetrics::txs_inserted().increment(1);
     }
 
-    /// Records a rejected transaction, its count under `label` and, when `journal`, its event,
-    /// and returns the error that answers it.
+    /// Records a rejected transaction, as [`Self::record_rejection`] does, and returns the error
+    /// that answers it.
     fn rejected(
         &self,
         tx_hash: TxHash,
@@ -519,6 +585,19 @@ where
         error: &dyn Display,
         journal: bool,
     ) -> ErrorObjectOwned {
+        self.record_rejection(tx_hash, encoded_len, label, error, journal);
+        Self::pool_rejection(error)
+    }
+
+    /// Records a rejected transaction: its count under `label` and, when `journal`, its event.
+    fn record_rejection(
+        &self,
+        tx_hash: TxHash,
+        encoded_len: usize,
+        label: &'static str,
+        error: &dyn Display,
+        journal: bool,
+    ) {
         if journal {
             self.emit_validated_insert_event(
                 TransactionEventType::TxpoolValidatedInsertRejected,
@@ -534,6 +613,10 @@ where
         }
         debug!(tx_hash = %tx_hash, error = %error, "pool rejected transaction");
         BuilderApiMetrics::txs_rejected(label).increment(1);
+    }
+
+    /// The error that answers a transaction the pool rejected for `error`.
+    fn pool_rejection(error: &dyn Display) -> ErrorObjectOwned {
         ErrorObjectOwned::owned(
             ErrorCode::InternalError.code(),
             format!("pool rejected transaction: {error}"),
@@ -639,6 +722,11 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), ErrorCode::InvalidParams.code());
+        let error = handler
+            .insert_validated_transactions_v2(vec![tx.clone(); MAX_VALIDATED_INSERT_BATCH + 1])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidParams.code());
 
         let results =
             handler.insert_validated_transactions(vec![tx; MAX_VALIDATED_INSERT_BATCH]).await;
@@ -646,8 +734,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_snapshot_is_refused_while_the_mempool_is_off() {
+    async fn the_snapshot_and_v2_are_refused_while_the_mempool_is_off() {
         let error = handler().mempool_snapshot(None, 10).await.unwrap_err();
+        assert_eq!(error.code(), RESOURCE_UNAVAILABLE);
+        let error = handler().insert_validated_transactions_v2(vec![]).await.unwrap_err();
         assert_eq!(error.code(), RESOURCE_UNAVAILABLE);
     }
 

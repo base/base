@@ -2,6 +2,7 @@ use core::fmt::Debug;
 
 use alloy_primitives::{Address, Bytes};
 use base_bundles::MeterBundleResponse;
+use base_mempool_actor::Verdict;
 use base_mempool_check::{PooledTx, Submission, Validity};
 use reth_transaction_pool::{PoolTransaction, ValidPoolTransaction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -145,6 +146,38 @@ pub struct MempoolSnapshot {
     pub txs: Vec<ValidatedTransaction<TransactionValidity>>,
     /// Where the next page starts, or `None` on the last page.
     pub next: Option<Address>,
+}
+
+/// What `base_insertValidatedTransactionsV2` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsertResponse {
+    /// Whether this copy's sequencer was the active one when the batch was answered: only a
+    /// leader's verdicts are the ones to give users.
+    pub leader: bool,
+    /// One verdict per transaction, in order.
+    pub verdicts: Vec<WireVerdict>,
+}
+
+/// The mempool's verdict on one transaction, with the reason of a refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", content = "reason", rename_all = "camelCase")]
+pub enum WireVerdict {
+    /// The mempool holds it.
+    Held,
+    /// Refused for now; the same bytes may be accepted later.
+    NotNow(String),
+    /// Refused for good.
+    Final(String),
+}
+
+impl From<Verdict> for WireVerdict {
+    fn from(verdict: Verdict) -> Self {
+        match verdict {
+            Verdict::Held => Self::Held,
+            Verdict::NotNow(why) => Self::NotNow(why.to_string()),
+            Verdict::Final(why) => Self::Final(why.to_string()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -340,5 +373,27 @@ mod tests {
 
         let decoded: ValidatedTransaction<TestExtensions> = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.extensions.extra, Some(u64::MAX));
+    }
+
+    #[test]
+    fn an_insert_response_names_each_verdict_and_its_reason() {
+        let response = InsertResponse {
+            leader: true,
+            verdicts: vec![
+                WireVerdict::Held,
+                WireVerdict::NotNow("the mempool is busy".to_owned()),
+                WireVerdict::Final("nonce too low".to_owned()),
+            ],
+        };
+        let json = serde_json::json!({
+            "leader": true,
+            "verdicts": [
+                { "status": "held" },
+                { "status": "notNow", "reason": "the mempool is busy" },
+                { "status": "final", "reason": "nonce too low" },
+            ],
+        });
+        assert_eq!(serde_json::to_value(&response).unwrap(), json);
+        assert_eq!(serde_json::from_value::<InsertResponse>(json).unwrap(), response);
     }
 }

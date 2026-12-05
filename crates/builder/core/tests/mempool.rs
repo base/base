@@ -1,10 +1,14 @@
 //! The new mempool on a running node. In shadow mode its head follows the node, each block it
 //! converts agrees with the node's state, the node keeps building once it stopped, and it gets
-//! the builder's inserts next to the node's own pool. Once on, it answers the inserts, the
-//! node's own pool refuses every transaction, and the blocks are built from it.
+//! the builder's inserts next to the node's own pool. Once on, it answers the inserts, v2 with
+//! typed verdicts and the leader bit, the node's own pool refuses every transaction, and the
+//! blocks are built from it.
 
 use core::time::Duration;
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::{BlockNumHash, eip2718::Encodable2718};
@@ -23,8 +27,8 @@ use base_common_consensus::{BaseTxEnvelope, BaseTypedTransaction, TxDeposit};
 use base_common_rpc_types::Transaction;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_txpool::{
-    MAX_VALIDATED_INSERT_BATCH, TransactionValidity, ValidatedTransaction, ValidityOperator,
-    ValidityPredicate, ValiditySignatureMode,
+    InsertResponse, MAX_VALIDATED_INSERT_BATCH, TransactionValidity, ValidatedTransaction,
+    ValidityOperator, ValidityPredicate, ValiditySignatureMode, WireVerdict,
 };
 use base_mempool::Status;
 use base_mempool_actor::{ChainSource, Mempool, MempoolMode};
@@ -275,6 +279,64 @@ async fn once_on_the_mempool_answers_inserts() -> eyre::Result<()> {
     let local = driver.provider().send_raw_transaction(&tx.raw).await;
     let error = local.expect_err("the node's own pool is closed").to_string();
     assert!(error.contains("transaction pool is closed"), "{error}");
+    Ok(())
+}
+
+/// v2 answers each transaction with its verdict class, as v1 answers it with an error, and
+/// carries the leader bit the probe keeps; an empty batch answers only the bit.
+#[tokio::test]
+async fn once_on_v2_answers_each_verdict_and_the_leader_bit() -> eyre::Result<()> {
+    let leader = Arc::new(AtomicBool::new(false));
+    let config = BuilderConfig::for_tests().with_mempool_flag(MempoolFlag::On);
+    let rpc = BuilderApiExtensionConfig::default()
+        .with_validity_signature_mode(ValiditySignatureMode::Required)
+        .with_noop_metering()
+        .with_mempool(Arc::clone(&config.mempool))
+        .with_leader(Arc::clone(&leader));
+    let instance =
+        LocalInstanceBuilder::new(config).install_ext::<BuilderApiExtension>(rpc).build().await?;
+    let driver = instance.driver().await?;
+    let accounts = driver.fund_accounts(2, ONE_ETH).await?;
+    let chain_id = driver.provider().get_chain_id().await?;
+    let (_, held) = validated(&driver, &accounts[0], chain_id).await;
+    let (_, foreign) = validated(&driver, &accounts[0], chain_id + 1).await;
+    let broke = transfer(&driver, &PrivateKeySigner::random(), 1, Address::random(), 1).await;
+    let unsigned = transfer(&driver, &accounts[1], 1, Address::random(), 1).await;
+    let waits = ValidityPredicate::Balance {
+        address: accounts[1].address(),
+        op: ValidityOperator::GreaterThanOrEqual,
+        value: U256::ZERO,
+    };
+    let batch = vec![held, foreign, wire(&broke, Vec::new()).1, wire(&unsigned, vec![waits]).1];
+    let v2 = |txs: Vec<ValidatedTransaction<TransactionValidity>>| async {
+        driver
+            .provider()
+            .raw_request::<_, InsertResponse>("base_insertValidatedTransactionsV2".into(), (txs,))
+            .await
+    };
+
+    let response = v2(batch.clone()).await?;
+    assert!(!response.leader);
+    let [held, foreign, broke, unsigned] = &response.verdicts[..] else {
+        panic!("one verdict per transaction: {response:?}");
+    };
+    assert_eq!(held, &WireVerdict::Held);
+    assert!(matches!(foreign, WireVerdict::Final(why) if why.contains("chain")), "{foreign:?}");
+    assert!(matches!(broke, WireVerdict::NotNow(why) if why.contains("pay")), "{broke:?}");
+    assert!(
+        matches!(unsigned, WireVerdict::Final(why) if why.contains("signature")),
+        "{unsigned:?}"
+    );
+
+    let answers = insert(&driver, batch).await?;
+    assert_eq!(answers[0], Value::Null, "v1 holds what v2 holds");
+    for (answer, verdict) in answers[1..].iter().zip(&response.verdicts[1..]) {
+        let (WireVerdict::NotNow(why) | WireVerdict::Final(why)) = verdict else { unreachable!() };
+        assert!(message(answer).ends_with(why.as_str()), "v1 {answer} and v2 {verdict:?} agree");
+    }
+
+    leader.store(true, Ordering::Relaxed);
+    assert_eq!(v2(Vec::new()).await?, InsertResponse { leader: true, verdicts: Vec::new() });
     Ok(())
 }
 

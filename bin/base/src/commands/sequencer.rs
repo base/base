@@ -150,7 +150,10 @@ impl SequencerCommand {
             runner.install_ext::<MeteringStoreExtension>(Arc::clone(&metering_provider));
             runner.install_ext::<TxPoolRpcExtension>(TxPoolRpcConfig { sequencer_rpc });
             runner.install_ext::<BuilderApiExtension>(
-                builder_api_config.with_metering_provider(metering_provider).with_mempool(mempool),
+                builder_api_config
+                    .with_metering_provider(metering_provider)
+                    .with_mempool(mempool)
+                    .with_leader(leader),
             );
             runner.install_ext::<SendRawTransactionValidityExtension>(
                 SendRawTransactionValidityConfig {

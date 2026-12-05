@@ -1,6 +1,6 @@
 //! Builder API RPC extension for registering the `base_insertValidatedTransaction` endpoint.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, atomic::AtomicBool};
 
 use alloy_primitives::TxHash;
 use base_bundles::MeterBundleResponse;
@@ -43,6 +43,7 @@ impl BuilderApiExtensionConfig {
             config: self,
             metering_provider,
             mempool: Arc::new(OnceLock::from(MempoolMode::Off)),
+            leader: Arc::default(),
         }
     }
 
@@ -68,6 +69,9 @@ pub struct BuilderApiExtensionArgs {
     /// The new mempool, set by the payload service before the RPC modules are built. Off
     /// unless [`Self::with_mempool`] shares the payload service's slot.
     pub mempool: SharedMempool,
+    /// Whether this copy's sequencer leads, as the leadership probe last read it. Never leads
+    /// unless [`Self::with_leader`] shares the probe's bit.
+    pub leader: Arc<AtomicBool>,
 }
 
 impl BuilderApiExtensionArgs {
@@ -75,6 +79,13 @@ impl BuilderApiExtensionArgs {
     #[must_use]
     pub fn with_mempool(mut self, mempool: SharedMempool) -> Self {
         self.mempool = mempool;
+        self
+    }
+
+    /// Takes whether this copy's sequencer leads from `leader`, the leadership probe's bit.
+    #[must_use]
+    pub fn with_leader(mut self, leader: Arc<AtomicBool>) -> Self {
+        self.leader = leader;
         self
     }
 }
@@ -89,6 +100,7 @@ pub struct BuilderApiExtension {
     config: BuilderApiExtensionConfig,
     metering_provider: SharedMeteringProvider,
     mempool: SharedMempool,
+    leader: Arc<AtomicBool>,
 }
 
 impl BaseNodeExtension for BuilderApiExtension {
@@ -96,6 +108,7 @@ impl BaseNodeExtension for BuilderApiExtension {
         let config = self.config;
         let metering_provider = self.metering_provider;
         let mempool = self.mempool;
+        let leader = self.leader;
         builder.add_rpc_module(move |ctx: &mut BaseRpcContext<'_>| {
             let mempool = mempool
                 .get()
@@ -108,7 +121,8 @@ impl BaseNodeExtension for BuilderApiExtension {
             )
             .with_validity_signature_mode(config.validity_signature_mode)
             .with_metering_cache(Arc::new(InsertMeteringAdapter(Arc::clone(&metering_provider))))
-            .with_mempool(mempool);
+            .with_mempool(mempool)
+            .with_leader(Arc::clone(&leader));
             ctx.modules.merge_configured(api.into_rpc())?;
             Ok(())
         })
@@ -123,6 +137,7 @@ impl FromExtensionConfig for BuilderApiExtension {
             config: args.config,
             metering_provider: args.metering_provider,
             mempool: args.mempool,
+            leader: args.leader,
         }
     }
 }
