@@ -48,6 +48,9 @@ pub struct DriverConfig {
     /// Address of the `AnchorStateRegistry` contract on L1.
     /// Used as the "no parent" sentinel when creating the first game from anchor state.
     pub anchor_state_registry_address: Address,
+    /// Whether the proposer is running in dry-run mode (proofs use an isolated
+    /// session namespace and L1 transactions are skipped).
+    pub dry_run: bool,
 }
 
 impl Default for DriverConfig {
@@ -59,6 +62,7 @@ impl Default for DriverConfig {
             game_type: 0,
             proposer_address: Address::ZERO,
             anchor_state_registry_address: Address::ZERO,
+            dry_run: false,
         }
     }
 }
@@ -235,6 +239,7 @@ mod tests {
             Arc::<MockRollupClient>::clone(&rollup),
             Arc::clone(&intervals),
             config.proposer_address,
+            config.dry_run,
         );
         let proof_submitter = ProofSubmitter::new(
             output_proposer,
@@ -260,6 +265,8 @@ mod tests {
             proof_submitter,
             intervals,
             config.submit_timeout,
+            config.proposer_address,
+            config.dry_run,
         );
         let pipeline =
             ProvingPipeline::new(config, proof_dispatcher, proof_recovery, proof_collector);

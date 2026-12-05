@@ -11,8 +11,11 @@ use futures::{StreamExt, stream};
 use tracing::{debug, info, warn};
 
 use crate::{
-    Metrics, RecoveredState, driver::DriverConfig, error::ProposerError,
-    output_proposer::OutputProposer, proposal_intervals::Intervals,
+    Metrics, RecoveredState,
+    driver::DriverConfig,
+    error::ProposerError,
+    output_proposer::{OutputProposer, ProposalOutcome},
+    proposal_intervals::Intervals,
 };
 
 const RECENT_GAME_LOOKUP_MAX_ATTEMPTS: usize = 3;
@@ -213,7 +216,7 @@ impl ProofSubmitter {
             .await;
 
         match propose_result {
-            Ok(()) => {
+            Ok(ProposalOutcome::Submitted) => {
                 drop(propose_timer);
                 info!(target_block, "Dispute game created successfully");
                 Metrics::l2_output_proposals_total().increment(1);
@@ -222,6 +225,14 @@ impl ProofSubmitter {
                     .await?;
                 Ok(RecoveredState {
                     parent_address: game_address,
+                    output_root: aggregate_proposal.output_root,
+                    l2_block_number: target_block,
+                })
+            }
+            Ok(ProposalOutcome::DryRun) => {
+                propose_timer.disarm();
+                Ok(RecoveredState {
+                    parent_address,
                     output_root: aggregate_proposal.output_root,
                     l2_block_number: target_block,
                 })
@@ -332,10 +343,13 @@ impl ProofSubmitter {
 
         let mut attach_timer = base_metrics::timed!(Metrics::proposal_l1_tx_duration_seconds());
         match self.output_proposer.verify_proposal_proof(game_address, aggregate_proposal).await {
-            Ok(()) => {
+            Ok(ProposalOutcome::Submitted) => {
                 drop(attach_timer);
                 info!(target_block, game_address = %game_address, "TEE proof attached successfully");
                 Metrics::l2_output_proposals_total().increment(1);
+            }
+            Ok(ProposalOutcome::DryRun) => {
+                attach_timer.disarm();
             }
             Err(ProposerError::Submission(ProofSubmissionError::ProofAlreadyVerified)) => {
                 drop(attach_timer);
@@ -367,6 +381,7 @@ impl ProofSubmitter {
             error,
             ProposerError::Submission(
                 ProofSubmissionError::InvalidSigner
+                    | ProofSubmissionError::InvalidProof
                     | ProofSubmissionError::L1OriginTooOld
                     | ProofSubmissionError::InvalidParentGame
             )
@@ -391,7 +406,10 @@ impl ProofSubmitter {
 
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroU64, sync::Arc};
+    use std::{
+        num::NonZeroU64,
+        sync::{Arc, atomic::Ordering},
+    };
 
     #[cfg(feature = "metrics")]
     use metrics_util::{
@@ -400,9 +418,12 @@ mod tests {
     };
 
     use super::*;
-    use crate::test_utils::{
-        MockAggregateVerifier, MockDisputeGameFactory, MockOutputProposer, MockRollupClient,
-        test_proposal, test_sync_status,
+    use crate::{
+        DryRunProposer,
+        test_utils::{
+            MockAggregateVerifier, MockDisputeGameFactory, MockOutputProposer, MockRollupClient,
+            test_proposal, test_sync_status,
+        },
     };
 
     const TEST_GAME_TYPE: u32 = 42;
@@ -747,6 +768,7 @@ mod tests {
                 ProposerError::Submission(ProofSubmissionError::InvalidSigner),
                 Some("invalid_signer"),
             ),
+            (ProposerError::Submission(ProofSubmissionError::InvalidProof), Some("invalid_proof")),
         ] {
             let game_address = Address::repeat_byte(0xAA);
             let output = Arc::new(MockOutputProposer::default());
@@ -804,5 +826,155 @@ mod tests {
         assert!(matches!(result, Err(SubmitAction::GameAlreadyExists)));
         assert_eq!(*output.created.lock().unwrap(), 1);
         assert!(output.verified.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn submit_discards_invalid_proof_create_error() {
+        let output = Arc::new(MockOutputProposer::with_create_error(ProposerError::Submission(
+            ProofSubmissionError::InvalidProof,
+        )));
+        let submitter = submitter(
+            Arc::clone(&output),
+            MockDisputeGameFactory::default(),
+            MockAggregateVerifier::default(),
+        );
+
+        let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
+        let result = submitter
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                test_intervals(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
+                Address::ZERO,
+            )
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(SubmitAction::Discard(ref error)) if error.metric_label() == "invalid_proof"
+        ));
+        assert_eq!(*output.created.lock().unwrap(), 1);
+        assert!(output.verified.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn submit_dry_run_advances_cursor_and_skips_post_submit_lookup() {
+        let parent_address = Address::repeat_byte(0x11);
+        let factory = Arc::new(MockDisputeGameFactory::default());
+        let submitter = ProofSubmitter::new(
+            Arc::new(DryRunProposer),
+            Arc::new(MockRollupClient {
+                sync_status: test_sync_status(TEST_BLOCK_INTERVAL, B256::ZERO),
+                output_roots: Default::default(),
+                max_safe_block: None,
+            }),
+            Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
+            Arc::new(MockAggregateVerifier::default()),
+            &DriverConfig { game_type: TEST_GAME_TYPE, dry_run: true, ..Default::default() },
+        );
+
+        let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
+        let recovered = submitter
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                test_intervals(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
+                parent_address,
+            )
+            .await
+            .expect("dry-run submit should advance cursor cleanly");
+
+        assert_eq!(recovered.parent_address, parent_address);
+        assert_eq!(recovered.output_root, aggregate_proposal.output_root);
+        assert_eq!(recovered.l2_block_number, TEST_BLOCK_INTERVAL);
+        assert_eq!(factory.games_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn submit_dry_run_attaches_existing_game_and_advances_cursor() {
+        let game_address = Address::repeat_byte(0xAA);
+        let factory = Arc::new(MockDisputeGameFactory::with_uuid_game_responses([game_address]));
+        let submitter = ProofSubmitter::new(
+            Arc::new(DryRunProposer),
+            Arc::new(MockRollupClient {
+                sync_status: test_sync_status(TEST_BLOCK_INTERVAL, B256::ZERO),
+                output_roots: Default::default(),
+                max_safe_block: None,
+            }),
+            Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
+            Arc::new(MockAggregateVerifier::default()),
+            &DriverConfig { game_type: TEST_GAME_TYPE, dry_run: true, ..Default::default() },
+        );
+
+        let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
+        let recovered = submitter
+            .submit(
+                &aggregate_proposal,
+                &intermediate_roots,
+                0,
+                TEST_BLOCK_INTERVAL,
+                test_intervals(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
+                Address::ZERO,
+            )
+            .await
+            .expect("dry-run attach should advance cursor cleanly");
+
+        assert_eq!(recovered.parent_address, game_address);
+        assert_eq!(recovered.output_root, aggregate_proposal.output_root);
+        assert_eq!(recovered.l2_block_number, TEST_BLOCK_INTERVAL);
+        assert_eq!(factory.games_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn submit_dry_run_does_not_increment_proposals_metric() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+
+        ::metrics::with_local_recorder(&recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
+                for existing in [Address::ZERO, Address::repeat_byte(0xAA)] {
+                    let submitter = ProofSubmitter::new(
+                        Arc::new(DryRunProposer),
+                        Arc::new(MockRollupClient {
+                            sync_status: test_sync_status(TEST_BLOCK_INTERVAL, B256::ZERO),
+                            output_roots: Default::default(),
+                            max_safe_block: None,
+                        }),
+                        Arc::new(MockDisputeGameFactory::with_uuid_game_responses([existing])),
+                        Arc::new(MockAggregateVerifier::default()),
+                        &DriverConfig {
+                            game_type: TEST_GAME_TYPE,
+                            dry_run: true,
+                            ..Default::default()
+                        },
+                    );
+                    submitter
+                        .submit(
+                            &aggregate_proposal,
+                            &intermediate_roots,
+                            0,
+                            TEST_BLOCK_INTERVAL,
+                            test_intervals(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
+                            Address::ZERO,
+                        )
+                        .await
+                        .unwrap();
+                }
+            });
+        });
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert!(snapshot.iter().all(|(ck, _, _, value)| {
+            ck.kind() != MetricKind::Counter
+                || ck.key().name() != "base_proposer.l2_output_proposals_total"
+                || !matches!(value, DebugValue::Counter(value) if *value > 0)
+        }));
     }
 }

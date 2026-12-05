@@ -20,7 +20,7 @@ use crate::{
     Metrics,
     driver::RecoveredState,
     error::ProposerError,
-    proof_adapter::ProposerProofAdapter,
+    proof_adapter::{ProposerProofAdapter, TeeSessionKey},
     proposal_intervals::{IntervalResolver, Intervals},
 };
 
@@ -32,12 +32,14 @@ pub struct ProofDispatcher {
     rollup_client: Arc<dyn RollupProvider>,
     intervals: Arc<IntervalResolver>,
     proposer_address: Address,
+    dry_run: bool,
 }
 
 impl std::fmt::Debug for ProofDispatcher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProofDispatcher")
             .field("proposer_address", &self.proposer_address)
+            .field("dry_run", &self.dry_run)
             .finish_non_exhaustive()
     }
 }
@@ -51,8 +53,17 @@ impl ProofDispatcher {
         rollup_client: Arc<dyn RollupProvider>,
         intervals: Arc<IntervalResolver>,
         proposer_address: Address,
+        dry_run: bool,
     ) -> Self {
-        Self { proof_requester, l1_client, l2_client, rollup_client, intervals, proposer_address }
+        Self {
+            proof_requester,
+            l1_client,
+            l2_client,
+            rollup_client,
+            intervals,
+            proposer_address,
+            dry_run,
+        }
     }
 
     /// Builds a proof request for `target_block` using `recovered` as the agreed parent, for
@@ -127,8 +138,10 @@ impl ProofDispatcher {
 
     #[instrument(name = "proposer.dispatch_request", skip_all, fields(session_id), err(Display))]
     async fn dispatch_request(&self, request: ProofRequest) -> Result<String, ProposerError> {
-        let session_id =
-            ProposerProofAdapter::tee_session_id_for_root(request.claimed_l2_output_root);
+        let session_id = ProposerProofAdapter::tee_session_id(&TeeSessionKey::from_proof_request(
+            &request,
+            self.dry_run,
+        ));
         tracing::Span::current().record("session_id", session_id.as_str());
         let mut reset_attempted = false;
 
@@ -366,6 +379,7 @@ mod tests {
             }),
             test_fixed_interval_resolver(100, 100),
             Address::ZERO,
+            false,
         )
     }
 
@@ -424,6 +438,7 @@ mod tests {
             }),
             test_fixed_interval_resolver(100, 100),
             Address::repeat_byte(0x04),
+            false,
         );
         let recovered = RecoveredState {
             parent_address: Address::ZERO,
@@ -507,7 +522,13 @@ mod tests {
 
         for target in [200, 300, 400] {
             let root = B256::repeat_byte(target as u8);
-            let session_id = ProposerProofAdapter::tee_session_id_for_root(root);
+            let session_id = ProposerProofAdapter::tee_session_id(&TeeSessionKey {
+                agreed_l2_output_root: expected_parent,
+                claimed_l2_output_root: root,
+                proposer: Address::ZERO,
+                intermediate_block_interval: NonZeroU64::new(100).unwrap(),
+                dry_run: false,
+            });
             for attempt in 0..2 {
                 let expected_session_id = session_id.clone();
                 requester
