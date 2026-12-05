@@ -235,7 +235,6 @@ impl ProposerService {
             Arc::<RollupClient>::clone(&rollup_client),
             Arc::clone(&factory_client),
             Arc::clone(&verifier_client),
-            Arc::clone(&intervals),
             &driver_config,
         );
         let proof_recovery = Arc::new(ProofRecovery::new(
@@ -251,7 +250,7 @@ impl ProposerService {
         ));
         let proof_collector = ProofCollector::new(
             Arc::clone(&proof_requester),
-            Arc::clone(&rollup_client),
+            rollup_client,
             proof_submitter,
             Arc::clone(&intervals),
             driver_config.submit_timeout,

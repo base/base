@@ -30,7 +30,7 @@ mod proof_recovery;
 pub use proof_recovery::{ProofRecovery, ProofRecoveryCache, ProofRecoveryConfig};
 
 mod proof_collector;
-pub use proof_collector::ProofCollector;
+pub use proof_collector::{CollectorOutcome, ProofCollector, SubmitOutcome};
 
 mod proof_dispatcher;
 pub use proof_dispatcher::ProofDispatcher;
@@ -39,7 +39,9 @@ mod proof_submitter;
 pub use proof_submitter::{ProofSubmitter, SubmitAction};
 
 mod driver;
-pub use driver::{DriverConfig, PipelineHandle, ProposerDriverControl, RecoveredState};
+pub use driver::{
+    BlockWatermark, DriverConfig, PipelineHandle, ProposerDriverControl, RecoveredState,
+};
 
 mod pipeline;
 pub use pipeline::ProvingPipeline;

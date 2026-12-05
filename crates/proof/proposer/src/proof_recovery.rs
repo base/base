@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use alloy_primitives::Address;
+use base_optimism_rpc::SyncStatus;
 use base_proof_contracts::{AnchorStateRegistryClient, DisputeGameFactoryClient, game_lookup_key};
 use base_proof_rpc::{RollupProvider, RpcError};
 use futures::{StreamExt, TryStreamExt, stream};
@@ -57,14 +58,14 @@ impl ProofRecovery {
         Self { config, rollup_client, anchor_registry, factory_client, intervals }
     }
 
-    /// Attempts to recover onchain state and fetch the finalized head.
+    /// Attempts to recover onchain state and fetch the latest rollup sync status.
     ///
-    /// Returns `None` if either step fails (logged as warnings), allowing the
+    /// Returns `None` if any step fails (logged as warnings), allowing the
     /// caller to fall through to the poll-tick sleep.
     pub async fn try_recover_and_plan(
         &self,
         cache: &mut Option<ProofRecoveryCache>,
-    ) -> Option<(RecoveredState, u64)> {
+    ) -> Option<(RecoveredState, SyncStatus)> {
         let sync_status = match self.rollup_client.sync_status().await {
             Ok(status) => status,
             Err(e) => {
@@ -83,7 +84,7 @@ impl ProofRecovery {
                         cached_block = cached.state.l2_block_number,
                         "Finalized head below next proposal target, skipping recovery"
                     );
-                    return Some((cached.state, finalized_head));
+                    return Some((cached.state, sync_status));
                 }
                 Err(e) => {
                     warn!(error = %e, "Failed to resolve proposal intervals, retrying next tick");
@@ -100,7 +101,7 @@ impl ProofRecovery {
             }
         };
 
-        Some((state, finalized_head))
+        Some((state, sync_status))
     }
 
     /// Recovers the latest onchain state using a deterministic forward walk
