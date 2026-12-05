@@ -24,8 +24,6 @@ pub struct ProofRecoveryConfig {
 /// Cached result from the last successful recovery walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofRecoveryCache {
-    /// Factory `game_count` at the time of the walk.
-    game_count: u64,
     /// Verified path from the anchor (`chain[0]`) to the recovered tip (`chain.last()`).
     chain: Vec<RecoveredState>,
     /// Packed `extraData` for the tip game when the tip is above the anchor.
@@ -94,12 +92,6 @@ impl ProofRecovery {
         cache: &mut Option<ProofRecoveryCache>,
         finalized_head: u64,
     ) -> Result<RecoveredState, ProposerError> {
-        let count = self
-            .factory_client
-            .game_count()
-            .await
-            .map_err(|e| ProposerError::Contract(format!("recovery game_count failed: {e}")))?;
-
         // Read the anchor root and anchor game from one L1 snapshot so
         // recovery cannot combine an old root with a newer anchor game.
         let anchor_snapshot = self
@@ -119,53 +111,95 @@ impl ProofRecovery {
             l2_block_number: anchor.l2_block_number,
         };
 
-        let mut start_chain = vec![anchor_state];
-        let mut start_tip_extra_data = None;
+        let mut resume_anchor_index = None;
+        let mut start = anchor_state;
 
-        if let Some(cached) = cache.as_ref()
-            && count >= cached.game_count
-            && let Some(anchor_index) = cached.chain.iter().position(|state| *state == anchor_state)
-            && anchor_index + 1 < cached.chain.len()
-            && let Some(extra_data) = cached.tip_extra_data.as_ref()
-        {
-            let tip = *cached.chain.last().expect("recovery cache chain is non-empty");
-            // Verify the cached tip game still exists at the same address so L1
-            // reorgs (including same-depth parent swaps) cannot poison the cache.
-            let onchain_tip = self
-                .factory_client
-                .games(self.config.game_type, tip.output_root, extra_data.clone())
-                .await
-                .map_err(|e| {
-                    ProposerError::Contract(format!(
-                        "cached tip game lookup failed at block {}: {e}",
-                        tip.l2_block_number
-                    ))
-                })?;
+        if let Some(cached) = cache.as_ref() {
+            match cached.chain.iter().position(|state| *state == anchor_state) {
+                Some(anchor_index) if anchor_index + 1 < cached.chain.len() => {
+                    if let Some((&tip, extra_data)) =
+                        cached.chain.last().zip(cached.tip_extra_data.as_ref())
+                    {
+                        // Verify the cached tip game still exists at the same address so L1
+                        // reorgs (including same-depth parent swaps) cannot poison the cache.
+                        let onchain_tip = self
+                            .factory_client
+                            .games(self.config.game_type, tip.output_root, extra_data.clone())
+                            .await
+                            .map_err(|e| {
+                                ProposerError::Contract(format!(
+                                    "cached tip game lookup failed at block {}: {e}",
+                                    tip.l2_block_number
+                                ))
+                            })?;
 
-            if onchain_tip == tip.parent_address {
-                debug!(
-                    cached_block = tip.l2_block_number,
-                    old_count = cached.game_count,
-                    new_count = count,
-                    "Resuming forward walk from cached tip"
-                );
-                start_chain = cached.chain[anchor_index..].to_vec();
-                start_tip_extra_data = Some(extra_data.clone());
-            } else {
-                info!(
-                    cached_block = tip.l2_block_number,
-                    cached_parent = %tip.parent_address,
-                    onchain_parent = %onchain_tip,
-                    "Cached tip game changed or missing onchain, restarting recovery from anchor"
-                );
+                        if onchain_tip == tip.parent_address {
+                            debug!(
+                                cached_block = tip.l2_block_number,
+                                pruned_games = anchor_index,
+                                "Resuming forward walk from cached tip"
+                            );
+                            resume_anchor_index = Some(anchor_index);
+                            start = tip;
+                        } else {
+                            info!(
+                                cached_block = tip.l2_block_number,
+                                cached_parent = %tip.parent_address,
+                                onchain_parent = %onchain_tip,
+                                "Cached tip game changed or missing onchain, restarting recovery from anchor"
+                            );
+                        }
+                    }
+                }
+                Some(anchor_index) => {
+                    if anchor_index > 0 {
+                        debug!(
+                            anchor_block = anchor_state.l2_block_number,
+                            anchor_parent = %anchor_state.parent_address,
+                            pruned_games = anchor_index,
+                            "Anchor caught up to cached tip"
+                        );
+                    }
+                    resume_anchor_index = Some(anchor_index);
+                }
+                None => {
+                    if let Some(cached_anchor) = cached.chain.first() {
+                        info!(
+                            cached_anchor_block = cached_anchor.l2_block_number,
+                            cached_anchor_parent = %cached_anchor.parent_address,
+                            anchor_block = anchor_state.l2_block_number,
+                            anchor_parent = %anchor_state.parent_address,
+                            "Anchor state left cached chain, restarting recovery from anchor"
+                        );
+                    }
+                }
             }
         }
 
-        let (chain, tip_extra_data) =
-            self.forward_walk(start_chain, start_tip_extra_data, finalized_head).await?;
-        let state = *chain.last().expect("recovery walk chain is non-empty");
+        let (walked, new_tip_extra_data) = self.forward_walk(start, finalized_head).await?;
+        let state = walked.last().copied().unwrap_or(start);
 
-        *cache = Some(ProofRecoveryCache { game_count: count, chain, tip_extra_data });
+        match (resume_anchor_index, cache.as_mut()) {
+            (Some(anchor_index), Some(cached)) => {
+                if anchor_index > 0 {
+                    cached.chain.drain(..anchor_index);
+                    if cached.chain.len() == 1 {
+                        cached.tip_extra_data = None;
+                    }
+                }
+                if !walked.is_empty() {
+                    cached.chain.extend(walked);
+                    cached.tip_extra_data = new_tip_extra_data;
+                }
+            }
+            _ => {
+                let mut chain = Vec::with_capacity(1 + walked.len());
+                chain.push(anchor_state);
+                chain.extend(walked);
+                *cache = Some(ProofRecoveryCache { chain, tip_extra_data: new_tip_extra_data });
+            }
+        }
+
         Ok(state)
     }
 
@@ -174,12 +208,12 @@ impl ProofRecovery {
     /// recovered cursor never anchors on a non-finalized game.
     async fn forward_walk(
         &self,
-        mut chain: Vec<RecoveredState>,
-        mut tip_extra_data: Option<Bytes>,
+        start: RecoveredState,
         finalized_head: u64,
     ) -> Result<(Vec<RecoveredState>, Option<Bytes>), ProposerError> {
-        let mut state = *chain.last().expect("recovery walk chain is non-empty");
-        let start_block = state.l2_block_number;
+        let mut state = start;
+        let mut walked = Vec::new();
+        let mut tip_extra_data = None;
 
         loop {
             // Resolved per step so the walk keeps reconstructing games across the
@@ -267,11 +301,11 @@ impl ProofRecovery {
                 output_root: key.root_claim,
                 l2_block_number: key.target_block,
             };
-            chain.push(state);
+            walked.push(state);
             tip_extra_data = Some(key.extra_data);
         }
 
-        if state.l2_block_number != start_block {
+        if state.l2_block_number != start.l2_block_number {
             info!(
                 latest_block = state.l2_block_number,
                 parent_address = %state.parent_address,
@@ -279,7 +313,7 @@ impl ProofRecovery {
             );
         }
 
-        Ok((chain, tip_extra_data))
+        Ok((walked, tip_extra_data))
     }
 }
 
@@ -657,7 +691,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_recovery_cache_hit_equal_game_count() {
+    async fn test_recovery_cache_hit_verifies_only_tip() {
         let (factory, output_roots) = game_chain(3);
         let factory = Arc::new(factory);
         let recovery = recovery_with_factory(
@@ -674,7 +708,6 @@ mod tests {
         assert!(cache.is_some(), "cache should be populated after first call");
         assert_eq!(state1.parent_address, proxy_addr(2));
         assert_eq!(state1.l2_block_number, TEST_BLOCK_INTERVAL * 3);
-        assert_eq!(cache.as_ref().unwrap().game_count, 3);
         // 3 games found + 1 missing game at block 4 * TEST_BLOCK_INTERVAL.
         assert_eq!(factory.games_calls.swap(0, Ordering::Relaxed), 4);
 
@@ -710,45 +743,46 @@ mod tests {
 
         assert_eq!(state.parent_address, proxy_addr(4), "should reach game 4 from cached tip");
         assert_eq!(state.l2_block_number, TEST_BLOCK_INTERVAL * 5);
-        assert_eq!(cache.as_ref().unwrap().game_count, 5);
         // 1 tip verification (game 2) + game 3 + game 4 + 1 missing game 5 (not a full 6-call walk).
         assert_eq!(factory.games_calls.load(Ordering::Relaxed), 4);
     }
 
     #[tokio::test]
-    async fn test_recovery_cache_incremental_unrelated_games() {
+    async fn test_recovery_cache_kept_when_unrelated_game_count_changes() {
         let (factory, output_roots) = game_chain(2);
         let (_, mut cache) = recover_uncached(&recovery(factory, output_roots)).await;
 
-        let (mut factory_with_extra_count, output_roots) = game_chain(2);
-        factory_with_extra_count.game_count = 3;
-        let factory_with_extra_count = Arc::new(factory_with_extra_count);
-        let recovery = recovery_with_factory(
-            Arc::clone(&factory_with_extra_count),
-            output_roots,
-            test_anchor_root(TEST_ANCHOR_BLOCK),
-            Address::ZERO,
-            test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
-            None,
-            0,
-        );
+        // Unrelated game added (game_count increases) and unrelated game reorged out
+        // (game_count decreases) both keep the cache as long as our tip still resolves.
+        for game_count in [3, 1] {
+            let (mut factory_after, output_roots) = game_chain(2);
+            factory_after.game_count = game_count;
+            let factory_after = Arc::new(factory_after);
+            let recovery = recovery_with_factory(
+                Arc::clone(&factory_after),
+                output_roots,
+                test_anchor_root(TEST_ANCHOR_BLOCK),
+                Address::ZERO,
+                test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
+                None,
+                0,
+            );
 
-        let state = recovery.recover_latest_state(&mut cache, u64::MAX).await.unwrap();
+            let state = recovery.recover_latest_state(&mut cache, u64::MAX).await.unwrap();
 
-        assert_eq!(state.parent_address, proxy_addr(1), "should remain at game 1");
-        assert_eq!(state.l2_block_number, TEST_BLOCK_INTERVAL * 2);
-        assert_eq!(cache.as_ref().unwrap().game_count, 3, "cache updated to new count");
-        // 1 tip verification (game 1) + 1 probe for game 2 (missing); did not re-walk game 0.
-        assert_eq!(factory_with_extra_count.games_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(state.parent_address, proxy_addr(1), "should remain at game 1");
+            assert_eq!(state.l2_block_number, TEST_BLOCK_INTERVAL * 2);
+            // 1 tip verification (game 1) + 1 probe for game 2 (missing); did not re-walk game 0.
+            assert_eq!(factory_after.games_calls.load(Ordering::Relaxed), 2);
+        }
     }
 
     #[tokio::test]
-    async fn test_recovery_cache_invalidated_by_count_decrease() {
+    async fn test_recovery_cache_invalidated_when_tip_dropped() {
         let (factory_before, output_roots_before) = game_chain(2);
         let (_, mut cache) = recover_uncached(&recovery(factory_before, output_roots_before)).await;
-        assert_eq!(cache.as_ref().unwrap().game_count, 2);
 
-        // Reorg drops game 1 and reduces game_count from 2 to 1.
+        // Reorg drops game 1 while game 0 remains onchain.
         let (factory_after, output_roots_after) = game_chain(1);
         let factory_after = Arc::new(factory_after);
         let recovery = recovery_with_factory(
@@ -764,9 +798,8 @@ mod tests {
 
         assert_eq!(state.parent_address, proxy_addr(0), "reorg: should find the 1 remaining game");
         assert_eq!(state.l2_block_number, TEST_BLOCK_INTERVAL);
-        assert_eq!(cache.as_ref().unwrap().game_count, 1, "reorg: cache should reflect new count");
-        // Invalidated immediately on count decrease (no tip verify call): game 0 + missing game 1.
-        assert_eq!(factory_after.games_calls.load(Ordering::Relaxed), 2);
+        // 1 tip verification (game 1 missing) + restart from anchor: game 0 + missing game 1.
+        assert_eq!(factory_after.games_calls.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]
