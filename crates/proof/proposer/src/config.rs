@@ -60,25 +60,43 @@ impl ProposerConfig {
     pub fn from_cli(cli: Cli) -> Result<Self> {
         let Cli { proposer, logging, metrics, health, admin } = cli;
 
-        for (url, message) in [
-            (&proposer.prover_rpc, "invalid prover-rpc URL: missing host"),
-            (&proposer.l1_eth_rpc, "invalid l1-eth-rpc URL: missing host"),
-            (&proposer.l2_eth_rpc, "invalid l2-eth-rpc URL: missing host"),
-            (&proposer.rollup_rpc, "invalid rollup-rpc URL: missing host"),
+        for (url, flag) in [
+            (&proposer.prover_rpc, "prover-rpc"),
+            (&proposer.l1_eth_rpc, "l1-eth-rpc"),
+            (&proposer.l2_eth_rpc, "l2-eth-rpc"),
+            (&proposer.rollup_rpc, "rollup-rpc"),
         ] {
             if url.host().is_none() {
-                eyre::bail!(message);
+                eyre::bail!("invalid {flag} URL: missing host");
+            }
+            if !matches!(url.scheme(), "http" | "https") {
+                eyre::bail!("invalid {flag} URL: scheme must be http or https");
             }
         }
 
-        // A zero address would be indistinguishable from an unconfigured value,
-        // and is used as the "no parent" sentinel for the first game from anchor state.
+        // `anchor_state_registry_addr` must point to the deployed `AnchorStateRegistry`
+        // contract and is also passed as the parent-address sentinel for the first game
+        // when no anchor game exists yet, so a zero address is invalid.
         if proposer.anchor_state_registry_addr == Address::ZERO {
             eyre::bail!("anchor-state-registry-addr must be non-zero address");
         }
 
+        if proposer.dispute_game_factory_addr == Address::ZERO {
+            eyre::bail!("dispute-game-factory-addr must be non-zero address");
+        }
+
         if proposer.poll_interval.is_zero() {
             eyre::bail!("poll-interval must be greater than 0");
+        }
+
+        if proposer.rpc_timeout.is_zero() {
+            eyre::bail!("rpc-timeout must be greater than 0");
+        }
+
+        if proposer.rpc_retry_initial_delay > proposer.rpc_retry_max_delay {
+            eyre::bail!(
+                "rpc-retry-initial-delay must be less than or equal to rpc-retry-max-delay"
+            );
         }
 
         if metrics.enabled && metrics.port == 0 {
@@ -196,10 +214,18 @@ mod tests {
 
     #[test]
     fn test_invalid_values() {
-        let cases: [InvalidCase; 5] = [
+        let cases: [InvalidCase; 12] = [
             (
                 |cli| cli.proposer.poll_interval = Duration::ZERO,
                 "poll-interval must be greater than 0",
+            ),
+            (|cli| cli.proposer.rpc_timeout = Duration::ZERO, "rpc-timeout must be greater than 0"),
+            (
+                |cli| {
+                    cli.proposer.rpc_retry_initial_delay = Duration::from_secs(5);
+                    cli.proposer.rpc_retry_max_delay = Duration::from_secs(1);
+                },
+                "rpc-retry-initial-delay must be less than or equal to rpc-retry-max-delay",
             ),
             (
                 |cli| {
@@ -219,6 +245,26 @@ mod tests {
             (
                 |cli| cli.proposer.anchor_state_registry_addr = Address::ZERO,
                 "anchor-state-registry-addr must be non-zero address",
+            ),
+            (
+                |cli| cli.proposer.dispute_game_factory_addr = Address::ZERO,
+                "dispute-game-factory-addr must be non-zero address",
+            ),
+            (
+                |cli| cli.proposer.prover_rpc = Url::parse("ws://localhost:8080").unwrap(),
+                "invalid prover-rpc URL: scheme must be http or https",
+            ),
+            (
+                |cli| cli.proposer.l1_eth_rpc = Url::parse("wss://localhost:8545").unwrap(),
+                "invalid l1-eth-rpc URL: scheme must be http or https",
+            ),
+            (
+                |cli| cli.proposer.l2_eth_rpc = Url::parse("ftp://localhost:9545").unwrap(),
+                "invalid l2-eth-rpc URL: scheme must be http or https",
+            ),
+            (
+                |cli| cli.proposer.rollup_rpc = Url::parse("tcp://localhost:7545").unwrap(),
+                "invalid rollup-rpc URL: scheme must be http or https",
             ),
         ];
 
@@ -243,6 +289,18 @@ mod tests {
             |cli| cli.proposer.prover_rpc = Url::parse("file:///some/path").unwrap(),
             "invalid prover-rpc URL: missing host",
         );
+    }
+
+    #[test]
+    fn test_https_urls_and_equal_retry_delays_are_allowed() {
+        let mut cli = minimal_cli();
+        cli.proposer.prover_rpc = Url::parse("https://prover.example.com").unwrap();
+        cli.proposer.l1_eth_rpc = Url::parse("https://l1.example.com").unwrap();
+        cli.proposer.l2_eth_rpc = Url::parse("https://l2.example.com").unwrap();
+        cli.proposer.rollup_rpc = Url::parse("https://rollup.example.com").unwrap();
+        cli.proposer.rpc_retry_initial_delay = Duration::from_secs(2);
+        cli.proposer.rpc_retry_max_delay = Duration::from_secs(2);
+        assert!(ProposerConfig::from_cli(cli).is_ok());
     }
 
     #[test]

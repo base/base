@@ -82,6 +82,26 @@ impl L1ClientConfig {
         self.metrics_prefix = Some(prefix.into());
         self
     }
+
+    /// Builds an [`HttpProvider`] configured with this config's endpoint, timeout, and TLS
+    /// settings.
+    pub fn build_provider(&self) -> RpcResult<HttpProvider> {
+        let mut builder = Client::builder().timeout(self.timeout);
+
+        if self.skip_tls_verify {
+            tracing::warn!("TLS certificate verification is disabled for L1 RPC connection");
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+
+        let client = builder
+            .build()
+            .map_err(|e| RpcError::Connection(format!("Failed to build HTTP client: {e}")))?;
+
+        let http = Http::with_client(client, self.endpoint.clone());
+        let rpc_client = RpcClient::new(http, false);
+
+        Ok(RootProvider::new(rpc_client))
+    }
 }
 
 /// L1 RPC client implementation using Alloy.
@@ -108,24 +128,7 @@ impl std::fmt::Debug for L1Client {
 impl L1Client {
     /// Creates a new L1 client from the given configuration.
     pub fn new(config: L1ClientConfig) -> RpcResult<Self> {
-        // Create reqwest Client with timeout
-        let mut builder = Client::builder().timeout(config.timeout);
-
-        if config.skip_tls_verify {
-            tracing::warn!("TLS certificate verification is disabled for L1 RPC connection");
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-
-        let client = builder
-            .build()
-            .map_err(|e| RpcError::Connection(format!("Failed to build HTTP client: {e}")))?;
-
-        // Create HTTP transport with custom client
-        let http = Http::with_client(client, config.endpoint);
-        let rpc_client = RpcClient::new(http, false);
-
-        // Create provider directly without fillers (read-only operations)
-        let provider = RootProvider::new(rpc_client);
+        let provider = config.build_provider()?;
 
         let mut headers_cache = MeteredCache::with_capacity("l1_headers", config.cache_size);
         let mut receipts_cache = MeteredCache::with_capacity("l1_receipts", config.cache_size);
@@ -135,6 +138,11 @@ impl L1Client {
         }
 
         Ok(Self { provider, headers_cache, receipts_cache, retry_config: config.retry_config })
+    }
+
+    /// Returns the underlying [`HttpProvider`].
+    pub const fn provider(&self) -> &HttpProvider {
+        &self.provider
     }
 
     /// Returns the headers cache.
@@ -292,5 +300,47 @@ impl L1Provider for L1Client {
                 tracing::debug!(error = %err, delay = ?dur, "Retrying L1Client::get_balance");
             })
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use alloy_transport_http::reqwest;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn build_provider_enforces_configured_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let addr = listener.local_addr().expect("local addr");
+        let endpoint = Url::parse(&format!("http://{addr}")).expect("valid url");
+
+        let config = L1ClientConfig::new(endpoint).with_timeout(Duration::from_millis(50));
+        let provider = config.build_provider().expect("build provider");
+        let l1_client = L1Client::new(config).expect("build l1 client");
+
+        let is_timeout = |err: &(dyn std::error::Error + 'static)| {
+            let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+            while let Some(source) = current {
+                if source.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout) {
+                    return true;
+                }
+                current = source.source();
+            }
+            false
+        };
+
+        let err = provider.get_chain_id().await.expect_err("stalled endpoint should time out");
+        assert!(is_timeout(&err), "expected timeout error, got: {err:?}");
+
+        let shared_err = l1_client
+            .provider()
+            .get_chain_id()
+            .await
+            .expect_err("shared provider should also enforce timeout");
+        assert!(is_timeout(&shared_err), "expected timeout error, got: {shared_err:?}");
+        drop(listener);
     }
 }

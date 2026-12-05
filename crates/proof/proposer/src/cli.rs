@@ -97,7 +97,7 @@ pub struct ProposerArgs {
     #[arg(long = "rollup-rpc", env = cli_env!("ROLLUP_RPC"))]
     pub rollup_rpc: Url,
 
-    /// Skip TLS certificate verification.
+    /// Skip TLS certificate verification for L1, L2, and rollup RPC connections.
     #[arg(long = "skip-tls-verify", env = cli_env!("SKIP_TLS_VERIFY"))]
     pub skip_tls_verify: bool,
 

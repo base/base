@@ -32,6 +32,11 @@ use base_prover_service_protocol::{
     TeeKind, TeeProofResult,
 };
 use jsonrpsee::{core::client::Error as JsonRpcClientError, types::ErrorObjectOwned};
+#[cfg(feature = "metrics")]
+use metrics_util::{
+    MetricKind,
+    debugging::{DebugValue, DebuggingRecorder},
+};
 
 use crate::{
     error::ProposerError,
@@ -669,4 +674,26 @@ impl OutputProposer for MockOutputProposer {
         }
         Ok(ProposalOutcome::Submitted)
     }
+}
+
+/// Returns recorded `base_proposer.errors_total` counter values keyed by `error_type`.
+#[cfg(feature = "metrics")]
+pub fn recorded_error_counts(recorder: &DebuggingRecorder) -> HashMap<String, u64> {
+    recorder
+        .snapshotter()
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter_map(|(ck, _, _, value)| {
+            if ck.kind() != MetricKind::Counter || ck.key().name() != "base_proposer.errors_total" {
+                return None;
+            }
+            let DebugValue::Counter(count) = value else {
+                return None;
+            };
+            let error_type =
+                ck.key().labels().find(|l| l.key() == "error_type")?.value().to_owned();
+            Some((error_type, count))
+        })
+        .collect()
 }
