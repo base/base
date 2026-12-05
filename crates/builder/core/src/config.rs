@@ -8,6 +8,7 @@ use base_execution_payload_builder::{
     config::{BaseBuilderConfig, BaseDAConfig, GasLimitConfig},
 };
 use base_mempool_actor::SharedMempool;
+use url::Url;
 
 use crate::{
     BuilderMetrics, MempoolFlag, NoopMeteringProvider, RejectionCache, ResourceMeteringConfig,
@@ -64,6 +65,9 @@ pub struct BuilderConfig {
     /// Check workers of the new mempool.
     pub mempool_workers: NonZeroUsize,
 
+    /// Builder RPC URLs of the other copies, whose pool the new mempool loads at start.
+    pub mempool_peers: Vec<Url>,
+
     /// The new mempool, set once by the payload service when it starts, before the RPC
     /// modules are built. Shared by reference with the builder RPC.
     pub mempool: SharedMempool,
@@ -112,6 +116,7 @@ impl core::fmt::Debug for BuilderConfig {
             .field("state_provider_metrics", &self.state_provider_metrics)
             .field("mempool_flag", &self.mempool_flag)
             .field("mempool_workers", &self.mempool_workers)
+            .field("mempool_peers", &self.mempool_peers)
             .field("mempool", &self.mempool)
             .finish()
     }
@@ -136,6 +141,7 @@ impl Default for BuilderConfig {
             state_provider_metrics: false,
             mempool_flag: MempoolFlag::Off,
             mempool_workers: MempoolFlag::DEFAULT_WORKERS,
+            mempool_peers: Vec::new(),
             mempool: SharedMempool::default(),
         }
     }
@@ -159,6 +165,13 @@ impl BuilderConfig {
     #[must_use]
     pub const fn with_mempool_flag(mut self, flag: MempoolFlag) -> Self {
         self.mempool_flag = flag;
+        self
+    }
+
+    /// Loads the new mempool from `peers` at start.
+    #[must_use]
+    pub fn with_mempool_peers(mut self, peers: Vec<Url>) -> Self {
+        self.mempool_peers = peers;
         self
     }
 

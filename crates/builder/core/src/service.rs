@@ -64,7 +64,11 @@ where
         let mut builder_config = self.builder_config;
         builder_config.state_provider_metrics = ctx.config().engine.state_provider_metrics;
 
-        let mempool = builder_config.mempool_flag.start(ctx, builder_config.mempool_workers)?;
+        let mempool = builder_config.mempool_flag.start(
+            ctx,
+            builder_config.mempool_workers,
+            builder_config.mempool_peers.clone(),
+        )?;
         builder_config
             .mempool
             .set(mempool.clone())
