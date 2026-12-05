@@ -73,11 +73,9 @@ impl IntervalResolver {
     /// Returns the intervals the verifier applies to a game whose range starts
     /// at `starting_block`.
     ///
-    /// ponytail: one `gameImpls` call plus one `intervalsForStartingBlock` call
-    /// per lookup, no cache. At a 12s poll with at most a handful of targets per
-    /// tick this is noise next to the rollup output fetches on the same path;
-    /// add a short-TTL cache keyed on `(impl_address, starting_block)` if the L1
-    /// read budget ever becomes the constraint.
+    /// Each lookup performs one `gameImpls` call and one `intervalsForStartingBlock`
+    /// call without caching, which is negligible next to the rollup output fetches on
+    /// the same path.
     pub async fn for_starting_block(
         &self,
         starting_block: u64,

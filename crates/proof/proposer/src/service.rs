@@ -9,7 +9,7 @@ use std::{
 };
 
 use alloy_primitives::Address;
-use alloy_provider::{Provider, ProviderBuilder, RootProvider};
+use alloy_provider::{Provider, ProviderBuilder};
 use base_balance_monitor::BalanceMonitorLayer;
 use base_cli_utils::RuntimeManager;
 use base_health::HealthServer;
@@ -72,6 +72,7 @@ impl ProposerService {
         );
 
         let cancel = CancellationToken::new();
+        let _cancel_guard = cancel.clone().drop_guard();
         let signal_handle = RuntimeManager::install_signal_handler(cancel.clone());
 
         let l1_config = L1ClientConfig::new(config.l1_eth_rpc.clone())
@@ -97,13 +98,15 @@ impl ProposerService {
         let rollup_client = Arc::new(RollupClient::new(rollup_config)?);
         info!(endpoint = %config.rollup_rpc, "Rollup client initialized");
 
-        let prover_service_config = ProverServiceClientConfig::new(config.prover_rpc.to_string());
+        let prover_service_config = ProverServiceClientConfig::new(config.prover_rpc.to_string())
+            .with_request_timeout(config.rpc_timeout)
+            .with_retry_config(config.retry);
         let proof_requester = ProofRequesterClient::connect(&prover_service_config)
             .wrap_err("failed to create prover-service requester client")?;
         let proof_requester: Arc<dyn ProofRequesterProvider> = Arc::new(proof_requester);
         info!(endpoint = %config.prover_rpc, "Prover-service requester client initialized");
 
-        let read_provider = RootProvider::new_http(config.l1_eth_rpc.clone());
+        let read_provider = l1_client.provider().clone();
         let anchor_registry: Arc<dyn AnchorStateRegistryClient> =
             Arc::new(AnchorStateRegistryContractClient::new(
                 config.anchor_state_registry_addr,
@@ -157,61 +160,65 @@ impl ProposerService {
                     .then(|| tx.tx_send_timeout.saturating_add(SUBMIT_TIMEOUT_SLACK))
             });
 
-        let (output_proposer, proposer_address): (Arc<dyn OutputProposer>, Option<Address>) =
-            if config.dry_run {
-                info!("Dry-run mode enabled - proofs will be sourced but NOT submitted onchain");
-                (Arc::new(crate::DryRunProposer), None)
-            } else {
-                let signing = config.signing.ok_or_else(|| {
-                    eyre::eyre!("signing config required when not in dry-run mode")
-                })?;
-                let tx_config = config.tx_manager.ok_or_else(|| {
-                    eyre::eyre!("tx manager config required when not in dry-run mode")
-                })?;
+        let (output_proposer, proposer_address, balance_monitor_handle): (
+            Arc<dyn OutputProposer>,
+            Option<Address>,
+            Option<JoinHandle<()>>,
+        ) = if config.dry_run {
+            info!("Dry-run mode enabled - proofs will be sourced but NOT submitted onchain");
+            (Arc::new(crate::DryRunProposer), None, None)
+        } else {
+            let signing = config
+                .signing
+                .ok_or_else(|| eyre::eyre!("signing config required when not in dry-run mode"))?;
+            let tx_config = config.tx_manager.ok_or_else(|| {
+                eyre::eyre!("tx manager config required when not in dry-run mode")
+            })?;
 
-                let sender_addr = signing.address();
+            let sender_addr = signing.address();
 
-                let l1_tx_provider = if config.metrics.enabled {
-                    let (layer, balance_rx) = BalanceMonitorLayer::new(
-                        sender_addr,
-                        cancel.clone(),
-                        BalanceMonitorLayer::DEFAULT_POLL_INTERVAL,
-                    );
-                    let provider =
-                        ProviderBuilder::new().layer(layer).connect_http(config.l1_eth_rpc.clone());
-                    tokio::spawn(async move {
-                        let mut rx = balance_rx;
-                        while rx.changed().await.is_ok() {
-                            Metrics::account_balance_wei().set(f64::from(*rx.borrow_and_update()));
-                        }
-                    });
-                    info!(addr = %sender_addr, "Balance monitor started");
-                    provider
-                } else {
-                    ProviderBuilder::new().connect_http(config.l1_eth_rpc.clone())
-                };
-
-                let l1_chain_id =
-                    l1_tx_provider.get_chain_id().await.wrap_err("failed to fetch L1 chain ID")?;
-                let tx_manager = SimpleTxManager::new(
-                    l1_tx_provider,
-                    signing,
-                    tx_config,
-                    l1_chain_id,
-                    Arc::new(BaseTxMetrics::new("proposer")),
-                )
-                .await
-                .wrap_err("failed to construct tx manager")?;
-                info!(addr = %sender_addr, "Transaction manager initialized");
-
-                let submitter = ProposalSubmitter::new(
-                    tx_manager,
-                    Arc::clone(&factory_client),
-                    config.dispute_game_factory_addr,
-                    config.game_type,
+            let (l1_tx_provider, balance_monitor_handle) = if config.metrics.enabled {
+                let (layer, balance_rx) = BalanceMonitorLayer::new(
+                    sender_addr,
+                    cancel.clone(),
+                    BalanceMonitorLayer::DEFAULT_POLL_INTERVAL,
                 );
-                (Arc::new(submitter), Some(sender_addr))
+                let provider = ProviderBuilder::new()
+                    .layer(layer)
+                    .connect_provider(l1_client.provider().clone());
+                let handle = tokio::spawn(async move {
+                    let mut rx = balance_rx;
+                    while rx.changed().await.is_ok() {
+                        Metrics::account_balance_wei().set(f64::from(*rx.borrow_and_update()));
+                    }
+                });
+                info!(addr = %sender_addr, "Balance monitor started");
+                (provider, Some(handle))
+            } else {
+                (ProviderBuilder::new().connect_provider(l1_client.provider().clone()), None)
             };
+
+            let l1_chain_id =
+                l1_tx_provider.get_chain_id().await.wrap_err("failed to fetch L1 chain ID")?;
+            let tx_manager = SimpleTxManager::new(
+                l1_tx_provider,
+                signing,
+                tx_config,
+                l1_chain_id,
+                Arc::new(BaseTxMetrics::new("proposer")),
+            )
+            .await
+            .wrap_err("failed to construct tx manager")?;
+            info!(addr = %sender_addr, "Transaction manager initialized");
+
+            let submitter = ProposalSubmitter::new(
+                tx_manager,
+                Arc::clone(&factory_client),
+                config.dispute_game_factory_addr,
+                config.game_type,
+            );
+            (Arc::new(submitter), Some(sender_addr), balance_monitor_handle)
+        };
         info!("Output proposer initialized");
 
         let driver_config = DriverConfig {
@@ -266,11 +273,15 @@ impl ProposerService {
             Arc::new(PipelineHandle::new(pipeline, cancel.clone()));
 
         let ready = Arc::new(AtomicBool::new(false));
-        let health_handle: JoinHandle<Result<()>> = {
+        let health_listener = HealthServer::bind(config.health_addr)
+            .await
+            .wrap_err_with(|| format!("failed to bind health server on {}", config.health_addr))?;
+        let mut health_handle: JoinHandle<Result<()>> = {
             let ready = Arc::clone(&ready);
-            let addr = config.health_addr;
             let health_cancel = cancel.clone();
-            tokio::spawn(async move { HealthServer::serve(addr, ready, health_cancel).await })
+            tokio::spawn(async move {
+                HealthServer::serve_listener(health_listener, ready, health_cancel).await
+            })
         };
 
         let admin_server = if let Some(admin_addr) = config.admin_addr {
@@ -294,8 +305,22 @@ impl ProposerService {
             "Service is ready"
         );
 
-        cancel.cancelled().await;
-        info!("Shutdown signal received, stopping service...");
+        let health_exit = tokio::select! {
+            () = cancel.cancelled() => {
+                info!("Shutdown signal received, stopping service...");
+                None
+            }
+            result = &mut health_handle => {
+                cancel.cancel();
+                let err = match result {
+                    Ok(Ok(())) => eyre::eyre!("health server exited unexpectedly"),
+                    Ok(Err(e)) => e.wrap_err("health server exited with error"),
+                    Err(e) => eyre::eyre!("health server task panicked: {e}"),
+                };
+                warn!(error = %err, "Health server exited unexpectedly, stopping service...");
+                Some(err)
+            }
+        };
 
         ready.store(false, Ordering::SeqCst);
 
@@ -309,10 +334,19 @@ impl ProposerService {
             admin_server.stopped().await;
         }
 
-        match health_handle.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => warn!(error = %e, "Health server error during shutdown"),
-            Err(e) => warn!(error = %e, "Health server task panicked"),
+        if health_exit.is_none() {
+            match health_handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn!(error = %e, "Health server error during shutdown"),
+                Err(e) => warn!(error = %e, "Health server task panicked"),
+            }
+        }
+
+        if let Some(handle) = balance_monitor_handle {
+            match handle.await {
+                Ok(()) => {}
+                Err(e) => warn!(error = %e, "Balance monitor task panicked"),
+            }
         }
 
         signal_handle.abort();
@@ -323,6 +357,9 @@ impl ProposerService {
         }
 
         info!("Service stopped");
+        if let Some(err) = health_exit {
+            return Err(err);
+        }
         Ok(())
     }
 }

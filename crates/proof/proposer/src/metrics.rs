@@ -56,8 +56,10 @@ base_metrics::define_metrics! {
             "config",
             "internal",
             "tx_manager",
-            "game_already_exists",
-            "proof_already_verified"
+            "l1_origin_too_old",
+            "invalid_parent_game",
+            "invalid_signer",
+            "invalid_proof"
         ]
     )]
     errors_total: counter,
@@ -67,9 +69,6 @@ base_metrics::define_metrics! {
 
     #[describe("Total inline submit attempts that exceeded the submit timeout")]
     submit_timeouts_total: counter,
-
-    #[describe("Time to generate a single proof (seconds)")]
-    proof_duration_seconds: histogram,
 
     #[describe("Time for one pipeline tick (seconds)")]
     tick_duration_seconds: histogram,
