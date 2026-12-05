@@ -13,8 +13,8 @@ verifies the output root locally, then submits through
 `recover_latest_state()` walks forward from the anchor root read from
 `AnchorStateRegistry`. The parent starts as the anchor game, or the registry
 address as a sentinel when no anchor game exists. Recovery resumes from a cached
-tip when its block is at least the anchor block and factory `game_count` has not
-decreased.
+tip when the anchor snapshot is unchanged, factory `game_count` has not
+decreased, and the cached tip game still resolves to the same address onchain.
 
 For each next expected proposal block, it builds the deterministic game key
 from canonical roots fetched from the rollup node, then calls
@@ -22,9 +22,9 @@ from canonical roots fetched from the rollup node, then calls
 games regardless of proposer, stopping at the first missing game, a block the
 rollup node does not have yet, or before exceeding `finalized_head`.
 
-The pipeline caches `{game_count, state}` across ticks. Recovery can return the
-usable cached state without walking when the count is unchanged and the next
-proposal block exceeds `finalized_head`. Tick planning also skips recovery
-before rereading the factory or anchor while the finalized head is below the
-cached state's next proposal block. If recovery fails, the tick is skipped and
-retried on the next one.
+The pipeline caches `{game_count, anchor, state, tip_lookup}` across ticks. On
+each tick, recovery verifies `game_count`, the anchor snapshot, and that the
+cached tip game still resolves to the same address onchain before resuming from
+the cached tip, restarting from the anchor if an L1 reorg or anchor update
+invalidated it. If recovery fails, the tick is skipped and retried on the next
+one.
