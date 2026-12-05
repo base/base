@@ -272,6 +272,7 @@ where
                     &mut unconfirmed_snapshots,
                     snapshot.recovered,
                     new_snapshots,
+                    self.config.dry_run,
                 ) {
                     return;
                 }
@@ -334,14 +335,17 @@ where
 
     /// Reconciles the collector's in-memory cursor against the latest recovery snapshot.
     ///
-    /// Returns `false` once onchain recovery has disagreed with the cursor across
-    /// [`MAX_UNCONFIRMED_SNAPSHOTS`] polls, signaling the session to restart so
-    /// recovery, dispatcher, and collector reset together without split-brain state.
+    /// In live mode, returns `false` once onchain recovery has disagreed with the cursor across
+    /// [`MAX_UNCONFIRMED_SNAPSHOTS`] polls, signaling the session to restart so recovery,
+    /// dispatcher, and collector reset together without split-brain state. In dry-run mode, no
+    /// L1 games are submitted, so unconfirmed snapshots never trigger a restart and onchain
+    /// catch-up at the same block refreshes `parent_address`.
     fn reconcile_collector_cursor(
         cursor: &mut Option<RecoveredState>,
         unconfirmed_snapshots: &mut u64,
         recovered: RecoveredState,
         new_snapshots: u64,
+        dry_run: bool,
     ) -> bool {
         match cursor.as_mut() {
             None => {
@@ -357,6 +361,14 @@ where
                 true
             }
             Some(current) if *current == recovered => {
+                *unconfirmed_snapshots = 0;
+                true
+            }
+            Some(current) if dry_run => {
+                if recovered.l2_block_number == current.l2_block_number {
+                    *current = recovered;
+                    Metrics::last_proposed_block().set(recovered.l2_block_number as f64);
+                }
                 *unconfirmed_snapshots = 0;
                 true
             }
@@ -420,7 +432,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        OutputProposer, ProofRecoveryConfig, ProofSubmitter, ProposerError,
+        OutputProposer, ProofRecoveryConfig, ProofSubmitter, ProposalOutcome, ProposerError,
         test_utils::{
             MockAggregateVerifier, MockAnchorStateRegistry, MockDisputeGameFactory, MockL1, MockL2,
             MockOutputProposer, MockProofRequester, MockRollupClient, TEST_IMPL_ADDRESS,
@@ -710,7 +722,7 @@ mod tests {
             proposal: &Proposal,
             parent_address: Address,
             intermediate_roots: &[B256],
-        ) -> Result<(), ProposerError> {
+        ) -> Result<ProposalOutcome, ProposerError> {
             self.attempts.fetch_add(1, Ordering::SeqCst);
             self.attempted_blocks.lock().unwrap().push(proposal.l2_block_number);
             match self.fault {
@@ -755,15 +767,15 @@ mod tests {
             .expect("valid game lookup key");
             let game_addr = Address::with_last_byte((guard.games.len() as u8) + 1);
             guard.games.push(((0, key.root_claim, key.extra_data), game_addr));
-            Ok(())
+            Ok(ProposalOutcome::Submitted)
         }
 
         async fn verify_proposal_proof(
             &self,
             _game_address: Address,
             _proposal: &Proposal,
-        ) -> Result<(), ProposerError> {
-            Ok(())
+        ) -> Result<ProposalOutcome, ProposerError> {
+            Ok(ProposalOutcome::Submitted)
         }
     }
 
@@ -817,6 +829,7 @@ mod tests {
             proof_submitter,
             intervals,
             config.submit_timeout,
+            config.proposer_address,
         );
         ProvingPipeline::new(config, proof_dispatcher, proof_recovery, proof_collector)
     }
@@ -1309,5 +1322,50 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(21)).await;
         assert_eq!(*h.proposer.attempted_blocks.lock().unwrap(), vec![200, 100]);
         h.stop().await;
+    }
+
+    #[test]
+    fn reconcile_collector_cursor_dry_run_skips_restarts_and_refreshes_parent() {
+        let anchor = RecoveredState {
+            parent_address: Address::ZERO,
+            output_root: B256::repeat_byte(0x01),
+            l2_block_number: 100,
+        };
+        let dry_run_tip = RecoveredState {
+            parent_address: Address::ZERO,
+            output_root: B256::repeat_byte(0x02),
+            l2_block_number: 200,
+        };
+        let mut cursor = Some(dry_run_tip);
+        let mut unconfirmed = 0;
+
+        // Lagging onchain recovery across more than MAX_UNCONFIRMED_SNAPSHOTS polls must not restart.
+        for _ in 0..=MAX_UNCONFIRMED_SNAPSHOTS {
+            assert!(ProvingPipeline::<MockRollupClient>::reconcile_collector_cursor(
+                &mut cursor,
+                &mut unconfirmed,
+                anchor,
+                1,
+                true,
+            ));
+            assert_eq!(cursor, Some(dry_run_tip));
+            assert_eq!(unconfirmed, 0);
+        }
+
+        // When a live proposer catches up onchain at the same block, refresh parent_address.
+        let onchain_same_block = RecoveredState {
+            parent_address: Address::repeat_byte(0xaa),
+            output_root: B256::repeat_byte(0x02),
+            l2_block_number: 200,
+        };
+        assert!(ProvingPipeline::<MockRollupClient>::reconcile_collector_cursor(
+            &mut cursor,
+            &mut unconfirmed,
+            onchain_same_block,
+            1,
+            true,
+        ));
+        assert_eq!(cursor, Some(onchain_same_block));
+        assert_eq!(unconfirmed, 0);
     }
 }

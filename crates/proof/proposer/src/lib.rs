@@ -15,10 +15,10 @@ mod config;
 pub use config::ProposerConfig;
 
 mod output_proposer;
-pub use output_proposer::{DryRunProposer, OutputProposer, ProposalSubmitter};
+pub use output_proposer::{DryRunProposer, OutputProposer, ProposalOutcome, ProposalSubmitter};
 
 mod proof_adapter;
-pub use proof_adapter::ProposerProofAdapter;
+pub use proof_adapter::{ProposerProofAdapter, TeeSessionKey};
 
 mod proposal_intervals;
 pub use proposal_intervals::{IntervalResolver, Intervals};

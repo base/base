@@ -206,9 +206,9 @@ impl ProposerService {
 
                 let submitter = ProposalSubmitter::new(
                     tx_manager,
+                    Arc::clone(&factory_client),
                     config.dispute_game_factory_addr,
                     config.game_type,
-                    init_bond,
                 );
                 (Arc::new(submitter), Some(sender_addr))
             };
@@ -221,6 +221,7 @@ impl ProposerService {
             game_type: config.game_type,
             proposer_address: proposer_address.unwrap_or_default(),
             anchor_state_registry_address: config.anchor_state_registry_addr,
+            dry_run: config.dry_run,
         };
         let proof_dispatcher = ProofDispatcher::new(
             Arc::clone(&proof_requester),
@@ -255,6 +256,7 @@ impl ProposerService {
             proof_submitter,
             Arc::clone(&intervals),
             driver_config.submit_timeout,
+            driver_config.proposer_address,
         );
         let pipeline =
             ProvingPipeline::new(driver_config, proof_dispatcher, proof_recovery, proof_collector);
