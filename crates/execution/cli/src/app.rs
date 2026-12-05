@@ -14,7 +14,7 @@ use reth_tracing::{Layers, TracingGuards};
 use tracing::{info, warn};
 
 use crate::{
-    Cli,
+    Cli, Commands,
     commands::{MaintenanceCommand, RethMaintenanceSubcommand},
 };
 
