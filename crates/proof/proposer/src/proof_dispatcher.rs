@@ -1,6 +1,9 @@
 //! Proof request construction and dispatch helpers for proposer TEE proofs.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256};
@@ -60,15 +63,14 @@ impl ProofDispatcher {
         recovered: &RecoveredState,
         claimed_l2_output_root: B256,
         intervals: Intervals,
+        sync_status: &SyncStatus,
     ) -> Result<ProofRequest, ProposerError> {
-        let (sync_status, agreed_l2_head) = tokio::try_join!(
-            self.rollup_client.sync_status(),
+        let l1_head = Self::select_l1_head_for_target(target_block, sync_status)?;
+        let (l1_header, agreed_l2_head) = tokio::try_join!(
+            self.l1_client.header_by_hash(l1_head.hash),
             self.l2_client.header_by_number(BlockNumberOrTag::Number(recovered.l2_block_number)),
         )
         .map_err(ProposerError::Rpc)?;
-        let l1_head = Self::select_l1_head_for_target(target_block, &sync_status)?;
-        let l1_header =
-            self.l1_client.header_by_hash(l1_head.hash).await.map_err(ProposerError::Rpc)?;
         if l1_header.hash != l1_head.hash || l1_header.number != l1_head.number {
             return Err(ProposerError::Internal(format!(
                 "selected finalized L1 head {}:{} does not match L1 RPC header {}:{}",
@@ -190,8 +192,16 @@ impl ProofDispatcher {
         }
     }
 
-    /// Dispatches every target from the current dispatcher cursor up to `finalized_head`.
-    pub async fn tick(&self, current: &mut RecoveredState, finalized_head: u64) {
+    /// Dispatches every target from the current dispatcher cursor up to the
+    /// finalized head in `sync_status`, advancing `dispatched_through`
+    /// monotonically as each target is accepted.
+    pub async fn tick(
+        &self,
+        current: &mut RecoveredState,
+        sync_status: &SyncStatus,
+        dispatched_through: &AtomicU64,
+    ) {
+        let finalized_head = sync_status.finalized_l2.number;
         loop {
             // Resolved per target: the interval changes at the Denim activation
             // block, so the cursor's own starting block picks the cadence.
@@ -225,7 +235,13 @@ impl ProofDispatcher {
             };
 
             let request = match self
-                .build_request(target_block, current, claimed_l2_output_root, target.intervals)
+                .build_request(
+                    target_block,
+                    current,
+                    claimed_l2_output_root,
+                    target.intervals,
+                    sync_status,
+                )
                 .await
             {
                 Ok(request) => request,
@@ -252,6 +268,7 @@ impl ProofDispatcher {
                     );
                     current.l2_block_number = target_block;
                     current.output_root = claimed_l2_output_root;
+                    dispatched_through.fetch_max(target_block, Ordering::Release);
                 }
                 Err(error) => {
                     Metrics::proof_dispatch_total(Metrics::DISPATCH_OUTCOME_FAILED).increment(1);
@@ -401,7 +418,7 @@ mod tests {
             }),
             Arc::new(MockL2),
             Arc::new(MockRollupClient {
-                sync_status,
+                sync_status: sync_status.clone(),
                 output_roots: Default::default(),
                 max_safe_block: None,
             }),
@@ -423,6 +440,7 @@ mod tests {
                     block_interval: NonZeroU64::new(100).unwrap(),
                     intermediate_block_interval: NonZeroU64::new(100).unwrap(),
                 },
+                &sync_status,
             )
             .await
             .expect_err("L1 RPC header must match rollup-selected L1 head");
@@ -471,10 +489,14 @@ mod tests {
             l2_block_number: 100,
         };
 
-        dispatcher.tick(&mut current, 400).await;
+        let dispatched_through = AtomicU64::new(0);
+        dispatcher
+            .tick(&mut current, &test_sync_status(400, B256::ZERO), &dispatched_through)
+            .await;
 
         assert_eq!(requester.requests.lock().unwrap().len(), 3);
         assert_eq!(current.l2_block_number, 400);
+        assert_eq!(dispatched_through.load(Ordering::Acquire), 400);
     }
 
     #[tokio::test]
@@ -540,7 +562,10 @@ mod tests {
         }
 
         let mut current = cursor();
-        dispatcher(Arc::new(requester)).tick(&mut current, 400).await;
+        let dispatched_through = AtomicU64::new(0);
+        dispatcher(Arc::new(requester))
+            .tick(&mut current, &test_sync_status(400, B256::ZERO), &dispatched_through)
+            .await;
 
         assert_eq!(current.l2_block_number, 400);
         assert_eq!(current.output_root, expected_parent);
@@ -557,7 +582,10 @@ mod tests {
             requester.expect_delete_proof_request().never();
 
             let mut current = cursor();
-            dispatcher(Arc::new(requester)).tick(&mut current, 200).await;
+            let dispatched_through = AtomicU64::new(0);
+            dispatcher(Arc::new(requester))
+                .tick(&mut current, &test_sync_status(200, B256::ZERO), &dispatched_through)
+                .await;
             assert_eq!(current.l2_block_number, 200);
         }
     }
@@ -588,7 +616,10 @@ mod tests {
             requester.expect_delete_proof_request().never();
 
             let mut current = cursor();
-            dispatcher(Arc::new(requester)).tick(&mut current, 200).await;
+            let dispatched_through = AtomicU64::new(0);
+            dispatcher(Arc::new(requester))
+                .tick(&mut current, &test_sync_status(200, B256::ZERO), &dispatched_through)
+                .await;
             assert_eq!(current.l2_block_number, 100);
         }
     }
@@ -618,7 +649,10 @@ mod tests {
             }
 
             let mut current = cursor();
-            dispatcher(Arc::new(requester)).tick(&mut current, 200).await;
+            let dispatched_through = AtomicU64::new(0);
+            dispatcher(Arc::new(requester))
+                .tick(&mut current, &test_sync_status(200, B256::ZERO), &dispatched_through)
+                .await;
             assert_eq!(current.l2_block_number, 100);
         }
     }
@@ -644,7 +678,10 @@ mod tests {
         );
 
         let mut current = cursor();
-        dispatcher(Arc::new(requester)).tick(&mut current, 200).await;
+        let dispatched_through = AtomicU64::new(0);
+        dispatcher(Arc::new(requester))
+            .tick(&mut current, &test_sync_status(200, B256::ZERO), &dispatched_through)
+            .await;
         assert_eq!(current.l2_block_number, 200);
     }
 
@@ -658,7 +695,44 @@ mod tests {
         requester.expect_delete_proof_request().times(1).returning(|_| Ok(()));
 
         let mut current = cursor();
-        dispatcher(Arc::new(requester)).tick(&mut current, 200).await;
+        let dispatched_through = AtomicU64::new(0);
+        dispatcher(Arc::new(requester))
+            .tick(&mut current, &test_sync_status(200, B256::ZERO), &dispatched_through)
+            .await;
         assert_eq!(current.l2_block_number, 100);
+    }
+
+    #[tokio::test]
+    async fn tick_advances_dispatched_through_monotonically_on_mid_tick_failure() {
+        let mut requester = MockRequester::new();
+        let mut sequence = Sequence::new();
+        requester.expect_prove_block_range().times(1).in_sequence(&mut sequence).returning(
+            |request| Ok(ProveBlockRangeResponse { session_id: request.proof.session_id }),
+        );
+        requester.expect_prove_block_range().times(1).in_sequence(&mut sequence).returning(|_| {
+            Err(ProverServiceClientError::Timeout("simulated mid-tick failure".into()))
+        });
+
+        let mut current = cursor();
+        let dispatched_through = AtomicU64::new(0);
+        dispatcher(Arc::new(requester))
+            .tick(&mut current, &test_sync_status(400, B256::ZERO), &dispatched_through)
+            .await;
+
+        assert_eq!(current.l2_block_number, 200);
+        assert_eq!(dispatched_through.load(Ordering::Acquire), 200);
+
+        // A pre-existing higher watermark must never be overwritten backwards.
+        let mut earlier = cursor();
+        let mut failing_requester = MockRequester::new();
+        failing_requester
+            .expect_prove_block_range()
+            .times(1)
+            .returning(|_| Err(ProverServiceClientError::Timeout("simulated failure".into())));
+        dispatched_through.store(500, Ordering::Release);
+        dispatcher(Arc::new(failing_requester))
+            .tick(&mut earlier, &test_sync_status(400, B256::ZERO), &dispatched_through)
+            .await;
+        assert_eq!(dispatched_through.load(Ordering::Acquire), 500);
     }
 }
