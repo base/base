@@ -239,6 +239,12 @@ pub struct Args {
     #[arg(long = "mempool.workers", default_value_t = MempoolFlag::DEFAULT_WORKERS)]
     pub mempool_workers: NonZeroUsize,
 
+    /// Builder RPC URLs of the other sequencers and shadow builders, separated by commas. Once
+    /// the node has caught up with the chain, a starting `base-mempool` loads the pool of the
+    /// first that serves it; unset, it starts empty.
+    #[arg(long = "mempool.peers", value_delimiter = ',')]
+    pub mempool_peers: Vec<Url>,
+
     /// Transaction event journal configuration
     #[command(flatten)]
     pub transaction_events: TransactionEventsArgs,
@@ -283,6 +289,7 @@ impl Default for Args {
             manifest_precheck_enabled: true,
             mempool_mode: MempoolFlag::Off,
             mempool_workers: MempoolFlag::DEFAULT_WORKERS,
+            mempool_peers: Vec::new(),
             transaction_events: TransactionEventsArgs::default(),
             shadow_indexer: ShadowIndexerArgs::default(),
         }
@@ -346,6 +353,7 @@ impl Args {
             manifest_precheck_enabled: self.manifest_precheck_enabled,
             mempool_flag: self.mempool_mode,
             mempool_workers: self.mempool_workers,
+            mempool_peers: self.mempool_peers,
             mempool: Default::default(),
         })
     }
