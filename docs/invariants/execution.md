@@ -40,6 +40,6 @@ Core security, fee conservation, and consensus invariants for the Base execution
 25. **Exact channel nonces.** A sequenced native Base transaction must match its nonce channel's live value exactly without saturation, and inclusion advances only that channel by one even if calls revert.
 26. **Bounded replay protection for nonce-free transactions.** A nonce-free transaction must have sequence zero, an expiry within the permitted future window, and no live record for its intent ID; inclusion records that ID until expiry, independently of fees, gas limit, nonces, or signatures.
 27. **Narrow sender-bound code delegation.** A native Base transaction carries at most one code delegation on the protocol nonce channel for the authenticated sender alone, replacing only empty code or an existing delegation prefix and never ordinary contract bytecode.
-28. **Atomic pre-call rejection.** A native Base transaction failing any pre-call check invalidates the block and commits no writes.
+28. **Atomic pre-call rejection.** In consensus execution, a block containing a native Base transaction that fails any pre-call check is invalid and commits no writes from that transaction.
 29. **Phased call rollback.** In an included native Base transaction, the first reverting or halting phase rolls back only itself and skips later phases while earlier committed phases, delegation, nonce consumption, and applicable fees stand.
 30. **Execution and builder parity.** Block building and block validation apply identical active execution rules.
