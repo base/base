@@ -4,15 +4,26 @@
 //! Delegates all transaction lifecycle management (nonce, fees, signing, resubmission)
 //! to the shared [`TxManager`].
 
-use alloy_primitives::{Address, B256, U256};
+use std::sync::Arc;
+
+use alloy_primitives::{Address, B256};
 use async_trait::async_trait;
-use base_proof_contracts::{encode_create_calldata, encode_extra_data};
+use base_proof_contracts::{DisputeGameFactoryClient, encode_create_calldata, encode_extra_data};
 use base_proof_primitives::{ProofEncoder, Proposal};
 use base_proof_submission::{AggregateProofSubmitter, ProofSubmissionError};
 use base_tx_manager::{TxCandidate, TxManager};
 use tracing::info;
 
 use crate::error::ProposerError;
+
+/// Outcome of an [`OutputProposer`] submission call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposalOutcome {
+    /// A transaction was submitted and confirmed on L1.
+    Submitted,
+    /// Dry-run mode skipped transaction submission.
+    DryRun,
+}
 
 /// Trait for submitting output proposals to L1 via dispute game creation.
 #[async_trait]
@@ -23,14 +34,14 @@ pub trait OutputProposer: Send + Sync {
         proposal: &Proposal,
         parent_address: Address,
         intermediate_roots: &[B256],
-    ) -> Result<(), ProposerError>;
+    ) -> Result<ProposalOutcome, ProposerError>;
 
     /// Attaches a proof to an already-existing matching dispute game.
     async fn verify_proposal_proof(
         &self,
         game_address: Address,
         proposal: &Proposal,
-    ) -> Result<(), ProposerError>;
+    ) -> Result<ProposalOutcome, ProposerError>;
 }
 
 /// No-op output proposer that logs proposals without submitting transactions.
@@ -44,7 +55,7 @@ impl OutputProposer for DryRunProposer {
         proposal: &Proposal,
         parent_address: Address,
         intermediate_roots: &[B256],
-    ) -> Result<(), ProposerError> {
+    ) -> Result<ProposalOutcome, ProposerError> {
         info!(
             l2_block_number = proposal.l2_block_number,
             parent_address = %parent_address,
@@ -52,42 +63,50 @@ impl OutputProposer for DryRunProposer {
             intermediate_roots_count = intermediate_roots.len(),
             "DRY RUN: would create dispute game (skipping submission)"
         );
-        Ok(())
+        Ok(ProposalOutcome::DryRun)
     }
 
     async fn verify_proposal_proof(
         &self,
         game_address: Address,
         proposal: &Proposal,
-    ) -> Result<(), ProposerError> {
+    ) -> Result<ProposalOutcome, ProposerError> {
         info!(
             game_address = %game_address,
             l2_block_number = proposal.l2_block_number,
             output_root = ?proposal.output_root,
             "DRY RUN: would attach proof to existing dispute game (skipping submission)"
         );
-        Ok(())
+        Ok(ProposalOutcome::DryRun)
     }
 }
 
 /// Submits output proposals to L1 via the [`TxManager`].
-#[derive(Debug)]
 pub struct ProposalSubmitter<T> {
     tx_manager: T,
+    factory_client: Arc<dyn DisputeGameFactoryClient>,
     factory_address: Address,
     game_type: u32,
-    init_bond: U256,
+}
+
+impl<T> std::fmt::Debug for ProposalSubmitter<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProposalSubmitter")
+            .field("factory_address", &self.factory_address)
+            .field("game_type", &self.game_type)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T> ProposalSubmitter<T> {
     /// Creates a new [`ProposalSubmitter`] backed by the given transaction manager.
     pub const fn new(
         tx_manager: T,
+        factory_client: Arc<dyn DisputeGameFactoryClient>,
         factory_address: Address,
         game_type: u32,
-        init_bond: U256,
     ) -> Self {
-        Self { tx_manager, factory_address, game_type, init_bond }
+        Self { tx_manager, factory_client, factory_address, game_type }
     }
 }
 
@@ -98,18 +117,23 @@ impl<T: TxManager + 'static> OutputProposer for ProposalSubmitter<T> {
         proposal: &Proposal,
         parent_address: Address,
         intermediate_roots: &[B256],
-    ) -> Result<(), ProposerError> {
+    ) -> Result<ProposalOutcome, ProposerError> {
         let l2_block_number = proposal.l2_block_number;
         let proof_data =
             proposal.build_proof_data().map_err(|e| ProposerError::Internal(e.to_string()))?;
         let extra_data = encode_extra_data(l2_block_number, parent_address, intermediate_roots);
         let calldata =
             encode_create_calldata(self.game_type, proposal.output_root, extra_data, proof_data);
+        let init_bond = self
+            .factory_client
+            .init_bonds(self.game_type)
+            .await
+            .map_err(|e| ProposerError::Contract(format!("initBonds lookup failed: {e}")))?;
 
         let candidate = TxCandidate {
             tx_data: calldata,
             to: Some(self.factory_address),
-            value: self.init_bond,
+            value: init_bond,
             ..Default::default()
         };
 
@@ -117,6 +141,7 @@ impl<T: TxManager + 'static> OutputProposer for ProposalSubmitter<T> {
             l2_block_number,
             factory = %self.factory_address,
             game_type = self.game_type,
+            init_bond = %init_bond,
             parent_address = %parent_address,
             tx_data_len = candidate.tx_data.len(),
             "Creating dispute game"
@@ -134,14 +159,14 @@ impl<T: TxManager + 'static> OutputProposer for ProposalSubmitter<T> {
             block_number = receipt.block_number,
             "Proposal transaction confirmed"
         );
-        Ok(())
+        Ok(ProposalOutcome::Submitted)
     }
 
     async fn verify_proposal_proof(
         &self,
         game_address: Address,
         proposal: &Proposal,
-    ) -> Result<(), ProposerError> {
+    ) -> Result<ProposalOutcome, ProposerError> {
         let l2_block_number = proposal.l2_block_number;
         let proof_bytes = ProofEncoder::encode_dispute_proof_bytes(&proposal.signature)
             .map_err(|e| ProposerError::Internal(e.to_string()))?;
@@ -164,19 +189,21 @@ impl<T: TxManager + 'static> OutputProposer for ProposalSubmitter<T> {
             block_number = receipt.block_number,
             "Proposal proof attachment transaction confirmed"
         );
-        Ok(())
+        Ok(ProposalOutcome::Submitted)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use alloy_consensus::{Eip658Value, Receipt, ReceiptEnvelope, ReceiptWithBloom};
-    use alloy_primitives::{Address, Bloom};
+    use alloy_primitives::{Address, Bloom, U256};
     use alloy_rpc_types_eth::TransactionReceipt;
     use base_tx_manager::{SendHandle, SendResponse, TxManagerError};
 
     use super::*;
-    use crate::test_utils::test_proposal;
+    use crate::test_utils::{MockDisputeGameFactory, test_proposal};
 
     fn receipt_with_status(success: bool) -> TransactionReceipt {
         let inner = ReceiptEnvelope::Legacy(ReceiptWithBloom {
@@ -204,21 +231,25 @@ mod tests {
     }
 
     fn test_submitter(response: SendResponse) -> ProposalSubmitter<MockTxManager> {
+        let factory = Arc::new(MockDisputeGameFactory::default());
+        *factory.init_bond.lock().unwrap() = U256::from(100_u64);
         ProposalSubmitter::new(
-            MockTxManager { response },
+            MockTxManager { response, sent_values: Arc::new(Mutex::new(Vec::new())) },
+            factory,
             Address::repeat_byte(0x01),
             1,
-            U256::from(100_u64),
         )
     }
 
     #[derive(Debug)]
     struct MockTxManager {
         response: SendResponse,
+        sent_values: Arc<Mutex<Vec<U256>>>,
     }
 
     impl TxManager for MockTxManager {
-        async fn send(&self, _candidate: TxCandidate) -> SendResponse {
+        async fn send(&self, candidate: TxCandidate) -> SendResponse {
+            self.sent_values.lock().unwrap().push(candidate.value);
             self.response.clone()
         }
 
@@ -253,5 +284,37 @@ mod tests {
             ),
             "expected TxManager(NonceTooLow), got {err:?}",
         );
+    }
+
+    #[tokio::test]
+    async fn propose_output_reads_init_bond_dynamically() {
+        let factory = Arc::new(MockDisputeGameFactory::default());
+        *factory.init_bond.lock().unwrap() = U256::from(100_u64);
+        let sent_values = Arc::new(Mutex::new(Vec::new()));
+        let submitter = ProposalSubmitter::new(
+            MockTxManager {
+                response: Ok(receipt_with_status(true)),
+                sent_values: Arc::clone(&sent_values),
+            },
+            Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
+            Address::repeat_byte(0x01),
+            1,
+        );
+
+        let first = submitter
+            .propose_output(&test_proposal(200), Address::ZERO, &[])
+            .await
+            .expect("first proposal should succeed");
+        assert_eq!(first, ProposalOutcome::Submitted);
+
+        *factory.init_bond.lock().unwrap() = U256::from(250_u64);
+
+        let second = submitter
+            .propose_output(&test_proposal(300), Address::ZERO, &[])
+            .await
+            .expect("second proposal should succeed");
+        assert_eq!(second, ProposalOutcome::Submitted);
+
+        assert_eq!(*sent_values.lock().unwrap(), vec![U256::from(100_u64), U256::from(250_u64)]);
     }
 }

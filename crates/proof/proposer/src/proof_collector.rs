@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     IntervalResolver, Metrics, ProofSubmitter, ProofTarget, ProposerError, ProposerProofAdapter,
-    RecoveredState, SubmitAction,
+    RecoveredState, SubmitAction, TeeSessionKey,
 };
 
 /// Outcome of a single proof submission attempt inside [`ProofCollector`].
@@ -60,12 +60,16 @@ pub struct ProofCollector {
     submitter: ProofSubmitter,
     intervals: Arc<IntervalResolver>,
     submit_timeout: Option<Duration>,
+    proposer_address: Address,
+    dry_run: bool,
 }
 
 impl std::fmt::Debug for ProofCollector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProofCollector")
             .field("submit_timeout", &self.submit_timeout)
+            .field("proposer_address", &self.proposer_address)
+            .field("dry_run", &self.dry_run)
             .finish_non_exhaustive()
     }
 }
@@ -78,8 +82,18 @@ impl ProofCollector {
         submitter: ProofSubmitter,
         intervals: Arc<IntervalResolver>,
         submit_timeout: Option<Duration>,
+        proposer_address: Address,
+        dry_run: bool,
     ) -> Self {
-        Self { proof_requester, rollup_client, submitter, intervals, submit_timeout }
+        Self {
+            proof_requester,
+            rollup_client,
+            submitter,
+            intervals,
+            submit_timeout,
+            proposer_address,
+            dry_run,
+        }
     }
 
     /// Updates `Metrics::last_proposed_block()` monotonically using
@@ -149,7 +163,13 @@ impl ProofCollector {
                 return CollectorOutcome::Idle;
             };
 
-            let session_id = ProposerProofAdapter::tee_session_id_for_root(claimed_l2_output_root);
+            let session_id = ProposerProofAdapter::tee_session_id(&TeeSessionKey {
+                agreed_l2_output_root: current.output_root,
+                claimed_l2_output_root,
+                proposer: self.proposer_address,
+                intermediate_block_interval: target.intervals.intermediate_block_interval,
+                dry_run: self.dry_run,
+            });
             let proof = match Self::poll_proof(
                 self.proof_requester.as_ref(),
                 target_block,
@@ -329,7 +349,11 @@ impl ProofCollector {
         let starting_block = parent.l2_block_number;
         let parent_address = parent.parent_address;
         let target_block = target.block;
-        info!(target_block, parent_address = %parent_address, "Submitting proof");
+        if self.dry_run {
+            info!(target_block, parent_address = %parent_address, "Validating proof for dry-run");
+        } else {
+            info!(target_block, parent_address = %parent_address, "Submitting proof");
+        }
 
         // Bind up front (the field is `Copy`) so the later discard-path match does
         // not read `proof` after it has been borrowed for submission below.
@@ -377,9 +401,14 @@ impl ProofCollector {
 
         match result {
             Ok(next) => {
-                drop(submit_timer);
-                info!(target_block, "Submission successful");
-                Self::record_proposed_block(highest_proposed, target_block);
+                if self.dry_run {
+                    submit_timer.disarm();
+                    info!(target_block, "Dry-run proof validated; skipping submission");
+                } else {
+                    drop(submit_timer);
+                    info!(target_block, "Submission successful");
+                    Self::record_proposed_block(highest_proposed, target_block);
+                }
                 SubmitOutcome::Advanced(next)
             }
             Err(SubmitAction::RootMismatch) => {
@@ -503,7 +532,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        DriverConfig, OutputProposer,
+        DriverConfig, DryRunProposer, OutputProposer,
         test_utils::{
             MockAggregateVerifier, MockDisputeGameFactory, MockOutputProposer, MockProofRequester,
             MockRollupClient, test_fixed_interval_resolver, test_proof_request, test_proposal,
@@ -564,6 +593,8 @@ mod tests {
             submitter,
             intervals,
             Some(std::time::Duration::from_secs(60)),
+            Address::ZERO,
+            false,
         )
     }
 
@@ -626,7 +657,10 @@ mod tests {
             ..test_proof_request()
         };
         requester
-            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(proof_request))
+            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(
+                proof_request,
+                false,
+            ))
             .await
             .expect("test setup should dispatch root session");
         let collector = make_collector(
@@ -659,10 +693,11 @@ mod tests {
         let first_game = Address::repeat_byte(0x20);
         let second_game = Address::repeat_byte(0x30);
 
-        for (target_block, claimed_root) in
-            [(first_target, first_root), (second_target, second_root)]
+        for (agreed_root, target_block, claimed_root) in
+            [(B256::ZERO, first_target, first_root), (first_root, second_target, second_root)]
         {
             let proof_request = ProofRequest {
+                agreed_l2_output_root: agreed_root,
                 claimed_l2_output_root: claimed_root,
                 claimed_l2_block_number: target_block,
                 l1_head_number: 1000,
@@ -671,6 +706,7 @@ mod tests {
             requester
                 .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(
                     proof_request,
+                    false,
                 ))
                 .await
                 .expect("test setup should dispatch root session");
@@ -726,26 +762,38 @@ mod tests {
         let requester = Arc::new(MockProofRequester::default());
         let target_block = 200;
         let claimed_root = B256::repeat_byte(target_block as u8);
-        let session_id = ProposerProofAdapter::tee_session_id_for_root(claimed_root);
         let proof_request = ProofRequest {
             claimed_l2_output_root: claimed_root,
             claimed_l2_block_number: target_block,
             l1_head_number: 1000,
             ..test_proof_request()
         };
+        let session_id = ProposerProofAdapter::tee_session_id(&TeeSessionKey::from_proof_request(
+            &proof_request,
+            false,
+        ));
         requester
-            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(proof_request))
+            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(
+                proof_request,
+                false,
+            ))
             .await
             .expect("test setup should dispatch root session");
         let later_root = B256::repeat_byte(0xcc);
-        let later_session_id = ProposerProofAdapter::tee_session_id_for_root(later_root);
+        let later_request = ProofRequest {
+            claimed_l2_output_root: later_root,
+            claimed_l2_block_number: target_block + BLOCK_INTERVAL,
+            l1_head_number: 1000,
+            ..test_proof_request()
+        };
+        let later_session_id = ProposerProofAdapter::tee_session_id(
+            &TeeSessionKey::from_proof_request(&later_request, false),
+        );
         requester
-            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(ProofRequest {
-                claimed_l2_output_root: later_root,
-                claimed_l2_block_number: target_block + BLOCK_INTERVAL,
-                l1_head_number: 1000,
-                ..test_proof_request()
-            }))
+            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(
+                later_request,
+                false,
+            ))
             .await
             .expect("test setup should dispatch later root session");
         let collector = make_collector(
@@ -781,15 +829,21 @@ mod tests {
         let requester = Arc::new(MockProofRequester { reject_delete: true, ..Default::default() });
         let target_block = 200;
         let claimed_root = B256::repeat_byte(target_block as u8);
-        let session_id = ProposerProofAdapter::tee_session_id_for_root(claimed_root);
         let proof_request = ProofRequest {
             claimed_l2_output_root: claimed_root,
             claimed_l2_block_number: target_block,
             l1_head_number: 1000,
             ..test_proof_request()
         };
+        let session_id = ProposerProofAdapter::tee_session_id(&TeeSessionKey::from_proof_request(
+            &proof_request,
+            false,
+        ));
         requester
-            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(proof_request))
+            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(
+                proof_request,
+                false,
+            ))
             .await
             .expect("test setup should dispatch root session");
         let collector = make_collector(
@@ -821,15 +875,21 @@ mod tests {
         let target_block = 200;
         let stale_root = B256::repeat_byte(0xaa);
         let fresh_root = B256::repeat_byte(0xbb);
-        let session_id = ProposerProofAdapter::tee_session_id_for_root(stale_root);
         let proof_request = ProofRequest {
             claimed_l2_output_root: stale_root,
             claimed_l2_block_number: target_block,
             l1_head_number: 1000,
             ..test_proof_request()
         };
+        let session_id = ProposerProofAdapter::tee_session_id(&TeeSessionKey::from_proof_request(
+            &proof_request,
+            false,
+        ));
         requester
-            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(proof_request))
+            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(
+                proof_request,
+                false,
+            ))
             .await
             .expect("test setup should dispatch stale root session");
         let collector = make_collector(
@@ -872,7 +932,13 @@ mod tests {
         let requester = Arc::new(MockProofRequester::default());
         let target_block = 200;
         let claimed_root = B256::repeat_byte(0xaa);
-        let session_id = ProposerProofAdapter::tee_session_id_for_root(claimed_root);
+        let session_id = ProposerProofAdapter::tee_session_id(&TeeSessionKey {
+            agreed_l2_output_root: B256::ZERO,
+            claimed_l2_output_root: claimed_root,
+            proposer: Address::ZERO,
+            intermediate_block_interval: NonZeroU64::new(BLOCK_INTERVAL).unwrap(),
+            dry_run: false,
+        });
         requester
             .failed_sessions
             .lock()
@@ -911,7 +977,10 @@ mod tests {
             ..test_proof_request()
         };
         requester
-            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(proof_request))
+            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(
+                proof_request,
+                false,
+            ))
             .await
             .expect("test setup should dispatch root session");
         let collector = make_collector(
@@ -935,5 +1004,59 @@ mod tests {
 
         assert_eq!(outcome, CollectorOutcome::Backoff);
         assert_eq!(current.l2_block_number, 100);
+    }
+
+    #[tokio::test]
+    async fn tick_dry_run_advances_cursor_without_recording_proposed_block() {
+        let requester = Arc::new(MockProofRequester::default());
+        let target_block = 200;
+        let claimed_root = B256::repeat_byte(target_block as u8);
+        let proof_request = ProofRequest {
+            claimed_l2_output_root: claimed_root,
+            claimed_l2_block_number: target_block,
+            l1_head_number: 1000,
+            ..test_proof_request()
+        };
+        requester
+            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(
+                proof_request,
+                true,
+            ))
+            .await
+            .expect("test setup should dispatch dry-run session");
+        let rollup = rollup_client(target_block, Some(claimed_root));
+        let intervals = test_fixed_interval_resolver(BLOCK_INTERVAL, BLOCK_INTERVAL);
+        let submitter = ProofSubmitter::new(
+            Arc::new(DryRunProposer),
+            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::new(MockDisputeGameFactory::default()),
+            Arc::new(MockAggregateVerifier::default()),
+            &DriverConfig { recovery_scan_concurrency: 1, dry_run: true, ..Default::default() },
+        );
+        let collector = ProofCollector::new(
+            Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
+            rollup,
+            submitter,
+            intervals,
+            Some(std::time::Duration::from_secs(60)),
+            Address::ZERO,
+            true,
+        );
+
+        let mut current = recovered(100);
+        let highest_proposed = AtomicU64::new(0);
+        let outcome = collector
+            .tick(
+                &mut current,
+                target_block,
+                target_block,
+                &highest_proposed,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(outcome, CollectorOutcome::Idle);
+        assert_eq!(current.l2_block_number, target_block);
+        assert_eq!(highest_proposed.load(Ordering::Relaxed), 0);
     }
 }

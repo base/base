@@ -353,7 +353,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        OutputProposer, ProofRecoveryConfig, ProofSubmitter, ProposerError,
+        OutputProposer, ProofRecoveryConfig, ProofSubmitter, ProposalOutcome, ProposerError,
         test_utils::{
             MockAggregateVerifier, MockAnchorStateRegistry, MockDisputeGameFactory, MockL1, MockL2,
             MockOutputProposer, MockProofRequester, MockRollupClient, TEST_IMPL_ADDRESS,
@@ -627,7 +627,7 @@ mod tests {
             proposal: &Proposal,
             parent_address: Address,
             intermediate_roots: &[B256],
-        ) -> Result<(), ProposerError> {
+        ) -> Result<ProposalOutcome, ProposerError> {
             self.submitted.lock().unwrap().push((proposal.l2_block_number, parent_address));
             let starting_block = proposal.l2_block_number - self.block_interval;
             let key = game_lookup_key(
@@ -642,15 +642,15 @@ mod tests {
             let next_byte = (guard.games.len() as u8) + 1;
             let game_addr = Address::with_last_byte(next_byte);
             guard.games.push(((0, key.root_claim, key.extra_data), game_addr));
-            Ok(())
+            Ok(ProposalOutcome::Submitted)
         }
 
         async fn verify_proposal_proof(
             &self,
             _game_address: Address,
             _proposal: &Proposal,
-        ) -> Result<(), ProposerError> {
-            Ok(())
+        ) -> Result<ProposalOutcome, ProposerError> {
+            Ok(ProposalOutcome::Submitted)
         }
     }
 
@@ -678,6 +678,7 @@ mod tests {
             Arc::clone(&rollup),
             Arc::clone(&intervals),
             config.proposer_address,
+            config.dry_run,
         );
         let proof_recovery = Arc::new(ProofRecovery::new(
             ProofRecoveryConfig {
@@ -703,6 +704,8 @@ mod tests {
             proof_submitter,
             intervals,
             config.submit_timeout,
+            config.proposer_address,
+            config.dry_run,
         );
         ProvingPipeline::new(config, proof_dispatcher, proof_recovery, proof_collector)
     }
@@ -842,7 +845,7 @@ mod tests {
             _proposal: &Proposal,
             _parent_address: Address,
             _intermediate_roots: &[B256],
-        ) -> Result<(), ProposerError> {
+        ) -> Result<ProposalOutcome, ProposerError> {
             self.attempts.fetch_add(1, Ordering::SeqCst);
             Err(ProposerError::Contract("insufficient funds".into()))
         }
@@ -851,8 +854,8 @@ mod tests {
             &self,
             _game_address: Address,
             _proposal: &Proposal,
-        ) -> Result<(), ProposerError> {
-            Ok(())
+        ) -> Result<ProposalOutcome, ProposerError> {
+            Ok(ProposalOutcome::Submitted)
         }
     }
 
