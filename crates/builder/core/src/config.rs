@@ -11,8 +11,8 @@ use base_mempool_actor::SharedMempool;
 use url::Url;
 
 use crate::{
-    BuilderMetrics, MempoolFlag, NoopMeteringProvider, RejectionCache, ResourceMeteringConfig,
-    SharedMeteringProvider,
+    BuilderApiExtensionConfig, BuilderMetrics, MempoolFlag, NoopMeteringProvider, RejectionCache,
+    ResourceMeteringConfig, SharedMeteringProvider,
 };
 
 /// Configuration values for the Base block builder.
@@ -68,6 +68,10 @@ pub struct BuilderConfig {
     /// Builder RPC URLs of the other copies, whose pool the new mempool loads at start.
     pub mempool_peers: Vec<Url>,
 
+    /// The builder RPC's checks on validity predicates, which the new mempool also holds what
+    /// it loads from its peers to.
+    pub builder_api: BuilderApiExtensionConfig,
+
     /// The new mempool, set once by the payload service when it starts, before the RPC
     /// modules are built. Shared by reference with the builder RPC.
     pub mempool: SharedMempool,
@@ -117,6 +121,7 @@ impl core::fmt::Debug for BuilderConfig {
             .field("mempool_flag", &self.mempool_flag)
             .field("mempool_workers", &self.mempool_workers)
             .field("mempool_peers", &self.mempool_peers)
+            .field("builder_api", &self.builder_api)
             .field("mempool", &self.mempool)
             .finish()
     }
@@ -142,6 +147,7 @@ impl Default for BuilderConfig {
             mempool_flag: MempoolFlag::Off,
             mempool_workers: MempoolFlag::DEFAULT_WORKERS,
             mempool_peers: Vec::new(),
+            builder_api: BuilderApiExtensionConfig::default(),
             mempool: SharedMempool::default(),
         }
     }
