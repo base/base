@@ -178,7 +178,8 @@ pub enum ConductorError {
 }
 
 impl ConductorError {
-    /// Returns whether the conductor refused this commit attempt.
+    /// Returns whether the conductor refused this commit attempt. Other errors leave its outcome
+    /// unknown. A refusal does not resolve the outcome of an earlier attempt.
     pub fn is_rejection(&self) -> bool {
         self.rejection_reason().is_some()
     }

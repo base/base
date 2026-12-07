@@ -488,10 +488,12 @@ where
         build_ticker: &mut ScheduledTicker,
         result: Result<SealStepOutcome, SealStepError>,
     ) -> Result<(), SequencerActorError> {
-        // A definitive refusal lets a stopped sequencer discard this seal instead of retrying.
+        // A refusal applies only to this attempt. If an earlier attempt may have committed
+        // the payload, keep retrying rather than reporting a successful stop at the old head.
         if !self.is_active
             && let Err(SealStepError::Conductor(err)) = &result
             && let Some(reason) = err.rejection_reason()
+            && self.sealer.as_ref().is_some_and(|sealer| !sealer.commit_outcome_unknown)
         {
             if let Some(sealer) = self.sealer.take() {
                 let payload = &sealer.envelope.execution_payload;

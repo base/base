@@ -2,7 +2,7 @@ use std::{
     num::NonZeroU64,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -10,6 +10,7 @@ use std::{
 use alloy_primitives::{Address, B256, utils::parse_ether};
 use alloy_rpc_types_engine::ExecutionPayloadV1;
 use alloy_transport::TransportErrorKind;
+use async_trait::async_trait;
 use base_common_consensus::BaseTxEnvelope;
 use base_common_genesis::{BaseUpgradeConfig, ChainGenesis, RollupConfig, UpgradeConfig};
 use base_common_rpc_types_engine::{
@@ -24,10 +25,11 @@ use rstest::rstest;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
-    ConductorError, EngineActorRequest, L1OriginSelectorError, NodeActor, NodeOperatingMode,
-    QueuedSequencerEngineClient, QueuedUnsafePayloadGossipClient, ResetReason, ScheduledTicker,
-    SealState, SealStepError, SealStepOutcome, SequencerActor, SequencerActorError,
-    SequencerAdminQuery, SequencerConfig, ShadowFunding, UnsealedPayloadHandle,
+    Conductor, ConductorError, EngineActorRequest, L1OriginSelectorError, NodeActor,
+    NodeOperatingMode, QueuedSequencerEngineClient, QueuedUnsafePayloadGossipClient, ResetReason,
+    ScheduledTicker, SealState, SealStepError, SealStepOutcome, SequencerActor,
+    SequencerActorError, SequencerAdminQuery, SequencerConfig, ShadowFunding,
+    UnsealedPayloadHandle,
     actors::{
         MockConductor, MockOriginSelector, MockSequencerEngineClient,
         MockUnsafePayloadGossipClient,
@@ -1432,6 +1434,96 @@ async fn test_stop_during_commit_backoff_waits_for_fresh_refusal() {
     );
     tokio::time::sleep(SEAL_RETRY_WINDOW).await;
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    cancellation.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// A commit future that can be dropped while pending. `MockConductor` only scripts ready results.
+#[derive(Debug)]
+struct PendingCommitConductor;
+
+#[async_trait]
+impl Conductor for PendingCommitConductor {
+    async fn leader(&self) -> Result<bool, ConductorError> {
+        unreachable!()
+    }
+
+    async fn active(&self) -> Result<bool, ConductorError> {
+        unreachable!()
+    }
+
+    async fn commit_unsafe_payload(
+        &self,
+        _: &BaseExecutionPayloadEnvelope,
+    ) -> Result<(), ConductorError> {
+        std::future::pending().await
+    }
+
+    async fn override_leader(&self) -> Result<(), ConductorError> {
+        unreachable!()
+    }
+}
+
+#[rstest]
+#[case::timeout(false)]
+#[case::interrupted(true)]
+#[tokio::test(start_paused = true)]
+async fn test_stop_waits_for_commit_ack_after_an_uncertain_attempt(#[case] interrupted: bool) {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let inserted_head = head_at_with_hash(1, B256::with_last_byte(2));
+    let mut engine = MockSequencerEngineClient::new();
+    engine.expect_reset_engine_forkchoice().times(1).return_once(|_| Ok(()));
+    let resolved = Arc::new(AtomicBool::new(false));
+    let inserted = Arc::clone(&resolved);
+    engine.expect_insert_unsafe_payload().times(1).return_once(move |_| {
+        inserted.store(true, Ordering::Relaxed);
+        Ok(inserted_head)
+    });
+    let head_resolved = Arc::clone(&resolved);
+    engine.expect_get_unsafe_head().returning(move || {
+        Ok(if head_resolved.load(Ordering::Relaxed) { inserted_head } else { head_at(0) })
+    });
+    let mut gossip = MockUnsafePayloadGossipClient::new();
+    gossip.expect_schedule_execution_payload_gossip().times(1).return_once(|_| Ok(()));
+    let mut actor = test_actor_with_clients(
+        engine,
+        gossip,
+        RollupConfig { block_time: 2, ..Default::default() },
+    );
+    actor.sealer = Some(PayloadSealer::new(dummy_envelope()));
+    if interrupted {
+        let conductor = Some(PendingCommitConductor);
+        let step = actor.sealer.as_mut().unwrap().step(&conductor, actor.engine_client.as_ref());
+        tokio::pin!(step);
+        assert!(futures::poll!(step).is_pending());
+    }
+    let (allow_commit_tx, allow_commit_rx) = watch::channel(false);
+    let mut conductor = MockConductor::new();
+    let conductor_attempts = Arc::clone(&attempts);
+    conductor.expect_commit_unsafe_payload().returning(move |_| {
+        match conductor_attempts.fetch_add(1, Ordering::Relaxed) {
+            0 if !interrupted => Err(ConductorError::Rpc(ClientError::RequestTimeout)),
+            _ if *allow_commit_rx.borrow() => Ok(()),
+            _ => Err(ConductorError::NotLeader),
+        }
+    });
+    actor.conductor = Some(conductor);
+    let (admin_tx, admin_rx) = mpsc::channel(1);
+    actor.admin_api_rx = admin_rx;
+    let (stop_tx, mut stop_rx) = oneshot::channel();
+    admin_tx.try_send(SequencerAdminQuery::StopSequencer(stop_tx)).unwrap();
+    let cancellation = actor.cancellation_token.clone();
+    let task = tokio::spawn(actor.start(()));
+
+    tokio::time::sleep(SEAL_RETRY_WINDOW).await;
+    assert!(attempts.load(Ordering::Relaxed) >= if interrupted { 1 } else { 2 });
+    assert!(matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+
+    allow_commit_tx.send(true).unwrap();
+    assert_eq!(
+        tokio::time::timeout(SEAL_RETRY_WINDOW, stop_rx).await.unwrap().unwrap().unwrap(),
+        inserted_head.hash()
+    );
     cancellation.cancel();
     task.await.unwrap().unwrap();
 }

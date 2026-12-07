@@ -79,6 +79,8 @@ pub struct PayloadSealer {
     pub envelope: BaseExecutionPayloadEnvelope,
     /// Current pipeline stage.
     pub state: SealState,
+    /// Whether any attempt to commit this payload may have succeeded without acknowledgment.
+    pub commit_outcome_unknown: bool,
     /// Span for the end-to-end seal pipeline lifecycle.
     pub seal_span: tracing::Span,
     /// Wall-clock instant the sealer was constructed (start of the seal pipeline).
@@ -111,6 +113,7 @@ impl PayloadSealer {
         Self {
             envelope,
             state: SealState::Sealed,
+            commit_outcome_unknown: false,
             seal_span,
             started_at: Instant::now(),
             retry_delay: Duration::ZERO,
@@ -136,6 +139,7 @@ impl PayloadSealer {
         Self {
             envelope,
             state: SealState::Private,
+            commit_outcome_unknown: false,
             seal_span,
             started_at: Instant::now(),
             retry_delay: Duration::ZERO,
@@ -155,7 +159,8 @@ impl PayloadSealer {
     /// Returns [`SealStepOutcome::Committed`] when insertion can start.
     /// Returns `Err` when the step failed — state is unchanged for retry after backoff.
     ///
-    /// Cancel-safe: dropping the future while it waits out the backoff keeps the retry deadline.
+    /// Dropping the future during backoff keeps the retry deadline. Dropping it during a
+    /// conductor commit leaves the commit outcome unknown.
     pub async fn step<C, E>(
         &mut self,
         conductor: &Option<C>,
@@ -177,11 +182,21 @@ impl PayloadSealer {
                     || debug!(target: "sequencer", step = "commit", "seal pipeline step"),
                 );
                 let committed = match conductor {
-                    Some(conductor) => conductor
-                        .commit_unsafe_payload(&self.envelope)
-                        .instrument(self.seal_span.clone())
-                        .await
-                        .map_err(SealStepError::Conductor),
+                    Some(conductor) => {
+                        let previously_unknown = self.commit_outcome_unknown;
+                        // Record uncertainty before awaiting: select! can drop the commit future
+                        // after the request was sent, without observing its result.
+                        self.commit_outcome_unknown = true;
+                        let result = conductor
+                            .commit_unsafe_payload(&self.envelope)
+                            .instrument(self.seal_span.clone())
+                            .await;
+                        self.commit_outcome_unknown = match &result {
+                            Ok(()) => false,
+                            Err(error) => previously_unknown || !error.is_rejection(),
+                        };
+                        result.map_err(SealStepError::Conductor)
+                    }
                     None => Ok(()),
                 };
                 committed.map(|()| {

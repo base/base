@@ -172,8 +172,8 @@ where
     }
 
     /// Stops the sequencer. A seal in flight defers the response until local insertion is
-    /// acknowledged or a rejected conductor commit drops the uncommitted payload. The returned
-    /// hash is the local unsafe head; it does not acknowledge gossip.
+    /// acknowledged or the conductor refuses the commit with no earlier attempt that may have
+    /// succeeded. The returned hash is the local unsafe head; it does not acknowledge gossip.
     ///
     /// Any pre-built payload is discarded so that a subsequent restart always builds on a fresh,
     /// accurate head.
