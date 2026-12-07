@@ -15,3 +15,10 @@ pub use transcript::{DomainTag, LegacyDomain, Transcript};
 
 mod signature;
 pub use signature::{BatchVerifier, RecoverableScheme, SchemeId, Signer, SigningScheme, Verifier};
+
+mod commitment;
+pub use commitment::{
+    BYTES_PER_BLOB, BYTES_PER_COMMITMENT, BYTES_PER_FIELD_ELEMENT, BYTES_PER_PROOF, BlobCommitment,
+    BlobProof, KzgBackendId, KzgEvaluation, KzgPoint, KzgProver, KzgVerifier,
+    VERSIONED_HASH_VERSION_KZG, VersionedHash,
+};
