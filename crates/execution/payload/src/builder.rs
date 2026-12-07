@@ -20,10 +20,10 @@ use base_common_rpc_types_engine::PayloadReady;
 use base_execution_base_tx::IntrinsicGas;
 use base_execution_txpool::{
     BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PredicateContext,
-    UnixMillis, estimated_da_size::DataAvailabilitySized,
+    UnixMillis, ValidityAuthorization, estimated_da_size::DataAvailabilitySized,
 };
 use base_observability_events::{
-    TransactionEventProducer, TransactionEventType, transaction_event,
+    GlobalTransactionEventWriter, TransactionEventProducer, TransactionEventType, transaction_event,
 };
 use reth_basic_payload_builder::{
     BuildArguments, BuildOutcome, BuildOutcomeKind, MissingPayloadBehaviour, PayloadBuilder,
@@ -678,6 +678,22 @@ impl<Txs> Builder<'_, Txs> {
             .in_scope(|| builder.finish(state_provider, state_root))?;
 
         let sealed_block = Arc::new(block.sealed_block().clone());
+        for &(tx_hash, order_digest) in &info.validity_inclusions {
+            if let Err(error) = transaction_event!(
+                producer: TransactionEventProducer::BaseBuilder,
+                event_type: TransactionEventType::BuilderIncluded,
+                tx_hash: tx_hash,
+                block_hash: sealed_block.hash(),
+                block_number: block_num,
+                payload_id: ctx.payload_id().to_string(),
+                data: {
+                    "inclusion_signal" => "builder_finalized_payload",
+                    "validity_order_digest" => order_digest,
+                },
+            ) {
+                warn!(%error, %tx_hash, "failed to journal sealed validity inclusion");
+            }
+        }
         debug!(target: "payload_builder", id=%ctx.payload_id(), sealed_block_header = ?sealed_block.header(), "sealed built block");
         if let (Some(resting), Some(store)) = (resting, resting_predicates) {
             store.put(resting, sealed_block.hash());
@@ -804,6 +820,8 @@ pub struct ExecutionInfo {
     pub cumulative_da_bytes_used: u64,
     /// Uncompressed (EIP-2718 encoded) bytes of the transactions included so far.
     pub cumulative_uncompressed_bytes: u64,
+    /// Validity order digests committed to this candidate; emitted only after sealing.
+    pub validity_inclusions: Vec<(TxHash, B256)>,
     /// Tracks fees from executed mempool transactions
     pub total_fees: U256,
     /// Inclusion and fee revenue from executed mempool transactions.
@@ -824,6 +842,7 @@ impl ExecutionInfo {
             cumulative_uncompressed_bytes: 0,
             total_fees: U256::ZERO,
             inclusion: InclusionTracker::default(),
+            validity_inclusions: Vec::new(),
             resource_metering_usage: Vec::new(),
             permanently_rejected_txs: Vec::new(),
         }
@@ -1744,6 +1763,17 @@ where
                 miner_fee as f64,
             );
             if has_validity_predicates {
+                if GlobalTransactionEventWriter::get().is_some()
+                    && let Some(chain_id) = tx.chain_id()
+                {
+                    let conditions = pooled.transaction.validity_conditions();
+                    let digest = ValidityAuthorization::signing_hash(
+                        chain_id,
+                        tx_hash,
+                        &conditions.submitted().cloned().collect::<Vec<_>>(),
+                    );
+                    info.validity_inclusions.push((tx_hash, digest));
+                }
                 if metered_gas.is_none() {
                     warn!(
                         target: "payload_builder",
@@ -1837,7 +1867,7 @@ mod tests {
     use base_execution_evm::BaseEvmConfig;
     use base_execution_txpool::{
         BasePooledTransaction, BasePooledTx, BestTransactionsHold, DormancyBuild, UnixMillis,
-        ValidityOperator, ValidityPredicate, WatchManifest,
+        ValidityAuthorization, ValidityOperator, ValidityPredicate, WatchManifest,
     };
     use base_observability_events::{TransactionEventCapture, TransactionEventType};
     use reth_basic_payload_builder::{BuildOutcomeKind, PayloadConfig};
@@ -2400,6 +2430,11 @@ mod tests {
                 op: ValidityOperator::Equal,
                 value: U256::ONE,
             }]);
+        let submitted_digest = ValidityAuthorization::signing_hash(
+            8_453,
+            *transaction.hash(),
+            &[ValidityPredicate::BlockNumber { op: ValidityOperator::Equal, value: U256::ONE }],
+        );
         let sender = transaction.sender();
         let transaction_hash = *transaction.hash();
 
@@ -2421,8 +2456,35 @@ mod tests {
             .collect::<Vec<_>>();
         let event_types =
             transaction_events.iter().map(|event| event.event_type).collect::<Vec<_>>();
-        assert_eq!(event_types, [TransactionEventType::BuilderAccepted]);
+        assert_eq!(
+            event_types,
+            [TransactionEventType::BuilderAccepted, TransactionEventType::BuilderIncluded]
+        );
+        assert_eq!(
+            transaction_events[1].data["validity_order_digest"],
+            submitted_digest.to_string()
+        );
+        assert_eq!(transaction_events[1].block_hash, Some(payload.block().hash()));
+        assert_eq!(transaction_events[1].data["inclusion_signal"], "builder_finalized_payload");
         assert_eq!(transaction_events[0].data["builder_mode"], "native");
+    }
+
+    #[test]
+    fn ordinary_inclusion_does_not_emit_sealed_validity_evidence() {
+        let capture = TransactionEventCapture::install();
+        let transaction = pool_transaction_to(0, Address::repeat_byte(0x5e), U256::ZERO);
+        let hash = *transaction.hash();
+        let sender = transaction.sender();
+        let BuildOutcomeKind::Freeze(payload) = build_parkable_pool_payload(
+            pool_payload_context(DENIM_TIMESTAMP),
+            TestParkableTransactions::new(vec![transaction]),
+            &[sender],
+        ) else {
+            panic!("Denim payload must freeze")
+        };
+        assert_eq!(*payload.block().body().transactions[0].tx_hash(), hash);
+        assert!(!capture.events().iter().any(|event| event.tx_hash == Some(hash)
+            && event.event_type == TransactionEventType::BuilderIncluded));
     }
 
     #[test]

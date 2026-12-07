@@ -364,7 +364,10 @@ both metered fields are `null` rather than guessed. No receipt, header, state
 root, or RPC response changes.
 `BUILDER_INCLUDED` is emitted when the builder finalizes the payload it can
 serve via `engine_getPayload` and includes
-`data.inclusion_signal = "builder_finalized_payload"`. The payload loop emits
+`data.inclusion_signal = "builder_finalized_payload"`. For chain-protected native validity
+transactions, `data.validity_order_digest` is the EIP-712 `ValidityAuthorization` digest of the
+transaction and the conditions used in this build. Match the event’s block hash to the finalized
+receipt; an accepted build attempt or a receipt alone does not establish validity-path inclusion. The payload loop emits
 nonce and validation skips as `BUILDER_REJECTED` rather than inventing
 replacement relationships. `BUILDER_PAYLOAD_FINALIZED` is emitted once for each
 built payload and links `payload_id` to the builder's block hash and number even
