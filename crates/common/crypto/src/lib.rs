@@ -22,3 +22,6 @@ pub use commitment::{
     BlobProof, KzgBackendId, KzgEvaluation, KzgPoint, KzgProver, KzgVerifier,
     VERSIONED_HASH_VERSION_KZG, VersionedHash,
 };
+
+mod registry;
+pub use registry::{CryptoProvider, ForkScope, RolloutMode, SchemeProvider, SchemeRolloutPolicy};
