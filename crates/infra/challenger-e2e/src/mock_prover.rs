@@ -38,10 +38,11 @@ use std::{
 use alloy_primitives::{Address, Bytes, hex};
 use base_proof_submission::test_utils::SnarkReceiptFixture;
 use base_prover_service_protocol::{
-    CancelProofRequest, DeleteProofRequest, DeleteProofsByTeeSignerRequest, GetProofRequest,
-    GetProofResponse, ListProofsRequest, ListProofsResponse, ProofRequestKind, ProofResult,
-    ProofStatus, ProveBlockRangeRequest, ProveBlockRangeResponse, ProverRequesterApiServer,
-    SnarkPlonkProofRequest, SnarkPlonkProofResult, ZkProofResult, ZkVm,
+    CancelProofRequest, DeleteProofRequest, DeleteProofsByTeeSignerRequest,
+    DeleteStaleTeeProofsRequest, GetProofRequest, GetProofResponse, ListProofsRequest,
+    ListProofsResponse, ProofRequestKind, ProofResult, ProofStatus, ProveBlockRangeRequest,
+    ProveBlockRangeResponse, ProverRequesterApiServer, SnarkPlonkProofRequest,
+    SnarkPlonkProofResult, ZkProofResult, ZkVm,
 };
 use eyre::{Context, Result};
 use jsonrpsee::{
@@ -289,6 +290,14 @@ impl ProverRequesterApiServer for MockProverRpc {
     async fn delete_proofs_by_tee_signer(
         &self,
         _request: DeleteProofsByTeeSignerRequest,
+    ) -> RpcResult<u64> {
+        // No TEE proof is ever stored, so there is never anything to delete.
+        Ok(0)
+    }
+
+    async fn delete_stale_tee_proofs(
+        &self,
+        _request: DeleteStaleTeeProofsRequest,
     ) -> RpcResult<u64> {
         // No TEE proof is ever stored, so there is never anything to delete.
         Ok(0)

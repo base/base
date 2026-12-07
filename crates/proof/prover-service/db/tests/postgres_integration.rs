@@ -1574,6 +1574,118 @@ async fn test_delete_proof_requests_by_tee_signer() {
 
 #[tokio::test]
 #[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_delete_stale_tee_proof_requests() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+    let proposer: Address = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01".parse().unwrap();
+    let other_proposer: Address = "0x2222222222222222222222222222222222222222".parse().unwrap();
+    let tee_signer: Address = "0x3333333333333333333333333333333333333333".parse().unwrap();
+
+    drain_claimable_tee_jobs(&repo).await;
+    let make_tee = |target_block: u64, l1_head_number: u64, req_proposer: Address| {
+        let mut proof = PrimitiveProofRequest::for_tests(target_block, 30);
+        proof.l1_head_number = l1_head_number;
+        proof.proposer = req_proposer;
+        CreateProofRequest::new(ProtocolProofRequest {
+            session_id: Uuid::new_v4().to_string(),
+            request: ProtocolProofRequestKind::Tee(TeeProofRequest {
+                proof,
+                tee_kind: ProtocolTeeKind::AwsNitro,
+            }),
+        })
+        .expect("TEE request should validate")
+    };
+    let complete_tee = |repo: ProofRequestRepo, target_block: u64, l1_origin_number: u64| async move {
+        let claimed = repo
+            .claim_next_proof_job(tee_claim("stale-delete-worker", 3))
+            .await
+            .unwrap()
+            .expect("TEE job should be claimed");
+        let outcome = repo
+            .complete_claimed_proof_job(CompleteClaimedProofJob {
+                session_id: claimed.session_id,
+                lock_id: claimed.lock_id.expect("claimed job has lock"),
+                worker_id: "stale-delete-worker".to_owned(),
+                result: ProtocolProofResult::Tee(TeeProofResult {
+                    aggregate_proposal: Proposal {
+                        output_root: Default::default(),
+                        signature: Default::default(),
+                        l1_origin_hash: Default::default(),
+                        l1_origin_number,
+                        l2_block_number: target_block,
+                        prev_output_root: Default::default(),
+                        config_hash: Default::default(),
+                        schedule_id: Default::default(),
+                    },
+                    intermediate_roots: vec![],
+                    tee_kind: ProtocolTeeKind::AwsNitro,
+                    tee_signer,
+                }),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(outcome, SubmitProofOutcome::Completed(_)));
+    };
+
+    // 1. Historical succeeded proof below min_l2_block_number -> must stay.
+    let historical_id = repo.create(make_tee(500, 19_000, proposer)).await.unwrap();
+    complete_tee(repo.clone(), 500, 19_000).await;
+    // 2. Stale succeeded proof at min_l2_block_number -> must be deleted.
+    let stale_succeeded_id = repo.create(make_tee(600, 19_900, proposer)).await.unwrap();
+    complete_tee(repo.clone(), 600, 19_900).await;
+    // 3. Fresh succeeded proof above max_l1_origin_number -> must stay.
+    let fresh_succeeded_id = repo.create(make_tee(700, 21_000, proposer)).await.unwrap();
+    complete_tee(repo.clone(), 700, 21_000).await;
+    // 4. Another proposer's stale succeeded proof -> must stay.
+    let other_proposer_id = repo.create(make_tee(800, 19_900, other_proposer)).await.unwrap();
+    complete_tee(repo.clone(), 800, 19_900).await;
+    // 4b. Succeeded proof whose signed proposal origin is stale even though the request had a
+    //     fresher l1_head_number -> result_payload takes precedence, so it must be deleted.
+    let stale_result_override_id = repo.create(make_tee(850, 25_000, proposer)).await.unwrap();
+    complete_tee(repo.clone(), 850, 19_950).await;
+    // 4c. Succeeded proof whose signed proposal origin is fresh even though the request had a
+    //     stale l1_head_number -> result_payload takes precedence, so it must stay.
+    let fresh_result_override_id = repo.create(make_tee(875, 19_900, proposer)).await.unwrap();
+    complete_tee(repo.clone(), 875, 21_500).await;
+    // 5. Claimed (in-flight) stale TEE job -> must stay.
+    let claimed_id = repo.create(make_tee(900, 19_900, proposer)).await.unwrap();
+    let claimed = repo
+        .claim_next_proof_job(tee_claim("stale-delete-worker", 3))
+        .await
+        .unwrap()
+        .expect("in-flight job should be claimed");
+    assert_eq!(claimed.id, claimed_id);
+    // 5b. Expired-lock claimed stale TEE job -> reclaimable, so must be deleted.
+    let expired_claimed_id = repo.create(make_tee(950, 19_900, proposer)).await.unwrap();
+    let expired_claimed = repo
+        .claim_next_proof_job(tee_claim("stale-delete-worker", 3))
+        .await
+        .unwrap()
+        .expect("expired-lock job should be claimed");
+    assert_eq!(expired_claimed.id, expired_claimed_id);
+    expire_lock(&pool, expired_claimed_id).await;
+    // 6. Unclaimed queued stale TEE job -> must be deleted.
+    let stale_queued_id = repo.create(make_tee(1_000, 20_000, proposer)).await.unwrap();
+    // 7. Unrelated compressed ZK job -> must stay.
+    let zk_id = repo.create(compressed_request_at(1_100)).await.unwrap();
+
+    let deleted =
+        repo.delete_stale_tee_proof_requests(&format!("{proposer}"), 600, 20_000).await.unwrap();
+    assert_eq!(deleted, 4);
+    assert!(repo.get(stale_succeeded_id).await.unwrap().is_none());
+    assert!(repo.get(stale_queued_id).await.unwrap().is_none());
+    assert!(repo.get(stale_result_override_id).await.unwrap().is_none());
+    assert!(repo.get(expired_claimed_id).await.unwrap().is_none());
+    assert!(repo.get(historical_id).await.unwrap().is_some());
+    assert!(repo.get(fresh_succeeded_id).await.unwrap().is_some());
+    assert!(repo.get(fresh_result_override_id).await.unwrap().is_some());
+    assert!(repo.get(other_proposer_id).await.unwrap().is_some());
+    assert!(repo.get(claimed_id).await.unwrap().is_some());
+    assert!(repo.get(zk_id).await.unwrap().is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
 async fn test_complete_claimed_proof_job_rejects_mismatched_result() {
     let pool = test_pool().await;
     let repo = test_repo(pool);

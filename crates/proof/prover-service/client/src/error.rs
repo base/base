@@ -138,6 +138,16 @@ impl ProverServiceClientError {
             && call.message() == ProofRequestIdCollisionMessage::for_field(session_id, "l1_head")
     }
 
+    /// Returns `true` when the prover service does not implement the requested RPC method.
+    #[must_use]
+    pub fn is_method_not_found(&self) -> bool {
+        matches!(
+            self,
+            Self::RpcTransport(JsonRpcClientError::Call(call))
+                if call.code() == ErrorCode::MethodNotFound.code()
+        )
+    }
+
     /// Returns `true` when the requester cancelled the proof job.
     #[must_use]
     pub const fn is_proof_cancelled(&self) -> bool {
@@ -247,6 +257,18 @@ mod tests {
         #[case] expected_retryable: bool,
     ) {
         assert_eq!(error.is_retryable(), expected_retryable);
+    }
+
+    #[test]
+    fn method_not_found_classification() {
+        let method_not_found = rpc_call_error(ErrorCode::MethodNotFound.code(), "Method not found");
+        assert!(method_not_found.is_method_not_found());
+        assert!(!method_not_found.is_retryable());
+        assert!(
+            !rpc_call_error(ProverServiceClientError::ERROR_NOT_FOUND, "not found")
+                .is_method_not_found()
+        );
+        assert!(!ProverServiceClientError::Timeout("timed out".to_owned()).is_method_not_found());
     }
 
     #[test]

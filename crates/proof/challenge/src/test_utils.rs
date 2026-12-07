@@ -901,6 +901,13 @@ impl ProofRequesterProvider for MockZkProofProvider {
         unimplemented!("tests do not delete proofs by tee signer")
     }
 
+    async fn delete_stale_tee_proofs(
+        &self,
+        _request: base_prover_service_protocol::DeleteStaleTeeProofsRequest,
+    ) -> Result<u64, ProverServiceClientError> {
+        unimplemented!("tests do not delete stale tee proofs")
+    }
+
     async fn list_proofs(
         &self,
         _request: base_prover_service_protocol::ListProofsRequest,

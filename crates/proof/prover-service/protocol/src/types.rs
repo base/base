@@ -172,6 +172,19 @@ pub struct DeleteProofsByTeeSignerRequest {
     pub tee_signer: Address,
 }
 
+/// Request to delete stale TEE proof requests for one proposer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteStaleTeeProofsRequest {
+    /// Proposer address whose stale TEE proof requests should be deleted.
+    pub proposer: Address,
+    /// Inclusive lower bound on `claimed_l2_block_number`, preserving historical
+    /// already-submitted proofs below the failing target.
+    pub min_l2_block_number: u64,
+    /// Inclusive upper bound on `l1_origin_number`; stale TEE requests at or below
+    /// this L1 block are deleted.
+    pub max_l1_origin_number: u64,
+}
+
 /// Submitted proof request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProofRequest {

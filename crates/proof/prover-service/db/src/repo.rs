@@ -15,6 +15,14 @@ use crate::{
     SubmitProofOutcome, TeeKind, WorkerSessionUpsert, ZkVmKind, canonical_session_id,
 };
 
+/// JSONB path to the proposer address inside a TEE `request_payload`.
+const TEE_REQUEST_PROPOSER_PATH: &[&str] = &["request", "payload", "proof", "proposer"];
+/// JSONB path to the L1 head block number inside a TEE `request_payload`.
+const TEE_REQUEST_L1_HEAD_NUMBER_PATH: &[&str] = &["request", "payload", "proof", "l1_head_number"];
+/// JSONB path to the signed L1 origin block number inside a TEE `result_payload`.
+const TEE_RESULT_L1_ORIGIN_NUMBER_PATH: &[&str] =
+    &["payload", "aggregate_proposal", "l1_origin_number"];
+
 /// Repository for proof request database operations
 #[derive(Clone, Debug)]
 pub struct ProofRequestRepo {
@@ -376,13 +384,81 @@ impl ProofRequestRepo {
         let mut tx = self.pool.begin().await?;
         let ids = sqlx::query_scalar::<_, Uuid>(
             "SELECT id FROM proof_requests \
-             WHERE tee_signer = $1 AND status = 'SUCCEEDED' FOR UPDATE",
+             WHERE tee_signer = $1 AND status = 'SUCCEEDED' ORDER BY id FOR UPDATE",
         )
         .bind(&tee_signer)
         .fetch_all(&mut *tx)
         .await?;
 
         if ids.is_empty() {
+            return Ok(0);
+        }
+
+        sqlx::query("DELETE FROM proof_request_outbox WHERE proof_request_id = ANY($1)")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?;
+        let deleted = sqlx::query("DELETE FROM proof_requests WHERE id = ANY($1)")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
+    /// Delete completed, unclaimed queued, and expired-lock TEE proof requests for one proposer at
+    /// or above `min_l2_block_number` whose `l1_origin_number` is at or below `max_l1_origin_number`.
+    ///
+    /// Actively claimed jobs (`job_status = 'CLAIMED'` with an unexpired lock) are left untouched
+    /// so active workers never lose their backing row. Historical submitted proofs below
+    /// `min_l2_block_number` and proofs belonging to other proposers are preserved.
+    pub async fn delete_stale_tee_proof_requests(
+        &self,
+        proposer: &str,
+        min_l2_block_number: u64,
+        max_l1_origin_number: u64,
+    ) -> Result<u64> {
+        let min_l2_block_number = i64::try_from(min_l2_block_number).map_err(|_| {
+            sqlx::Error::InvalidArgument("min_l2_block_number exceeds i64::MAX".into())
+        })?;
+        let max_l1_origin_number = i64::try_from(max_l1_origin_number).map_err(|_| {
+            sqlx::Error::InvalidArgument("max_l1_origin_number exceeds i64::MAX".into())
+        })?;
+        let proposer = proposer.to_lowercase();
+        let mut tx = self.pool.begin().await?;
+        let ids = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            SELECT id FROM proof_requests
+            WHERE job_status IN ('SUCCEEDED', 'PENDING', 'CLAIMED')
+              AND api_proof_type = 'tee'
+              AND start_block_number >= $1
+              AND (
+                  (job_status = 'SUCCEEDED' AND status = 'SUCCEEDED')
+                  OR (job_status = 'PENDING' AND status IN ('CREATED', 'PENDING'))
+                  OR (job_status = 'CLAIMED' AND lock_expires_at < NOW())
+              )
+              AND LOWER(request_payload #>> $4) = $3
+              AND COALESCE(
+                  (result_payload #>> $5)::NUMERIC,
+                  (request_payload #>> $6)::NUMERIC
+              ) <= ($2::BIGINT)
+            ORDER BY id
+            FOR UPDATE
+            "#,
+        )
+        .bind(min_l2_block_number)
+        .bind(max_l1_origin_number)
+        .bind(&proposer)
+        .bind(TEE_REQUEST_PROPOSER_PATH)
+        .bind(TEE_RESULT_L1_ORIGIN_NUMBER_PATH)
+        .bind(TEE_REQUEST_L1_HEAD_NUMBER_PATH)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if ids.is_empty() {
+            tx.rollback().await?;
             return Ok(0);
         }
 
@@ -1805,10 +1881,10 @@ fn remove_l1_head_fields(value: &mut serde_json::Value) {
 mod tests {
     use std::num::NonZeroU64;
 
-    use base_proof_primitives::ProofRequest as PrimitiveProofRequest;
+    use base_proof_primitives::{ProofRequest as PrimitiveProofRequest, Proposal};
     use base_prover_service_protocol::{
         ProofRequest as ProtocolProofRequest, ProofRequestKind, TeeKind as ProtocolTeeKind,
-        TeeProofRequest, ZkBackend, ZkProofRequest, ZkVm,
+        TeeProofRequest, TeeProofResult, ZkBackend, ZkProofRequest, ZkVm,
     };
 
     use super::*;
@@ -1957,6 +2033,70 @@ mod tests {
             &new_unrelated_l1_head,
             RequestMismatchMode::AllowL1HeadReplacement,
         ));
+    }
+
+    #[test]
+    fn stale_tee_delete_jsonb_paths_match_serialized_protocol_payloads() {
+        let proposer: alloy_primitives::Address =
+            "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01".parse().unwrap();
+        let mut request = tee_protocol_request("tee-stale-path-check");
+        let ProofRequestKind::Tee(tee) = &mut request.request else {
+            panic!("expected TEE request");
+        };
+        tee.proof.proposer = proposer;
+        tee.proof.l1_head_number = 19_936;
+
+        let create = CreateProofRequest::new(request).expect("TEE request should validate");
+        let prepared = PreparedProofRequest::try_from(create).expect("TEE request should prepare");
+        assert_eq!(prepared.api_proof_type, ApiProofType::Tee);
+        assert_eq!(prepared.start_block_number, 600);
+
+        fn json_at_path<'a>(
+            root: &'a serde_json::Value,
+            path: &[&str],
+        ) -> Option<&'a serde_json::Value> {
+            path.iter().try_fold(root, |cur, key| cur.get(*key))
+        }
+        let serialized_proposer =
+            json_at_path(&prepared.request_payload, TEE_REQUEST_PROPOSER_PATH)
+                .and_then(serde_json::Value::as_str)
+                .expect("TEE request_payload must contain proposer at TEE_REQUEST_PROPOSER_PATH");
+        assert_eq!(serialized_proposer.to_lowercase(), format!("{proposer:#x}"));
+        let serialized_l1_head_number = json_at_path(
+            &prepared.request_payload,
+            TEE_REQUEST_L1_HEAD_NUMBER_PATH,
+        )
+        .and_then(serde_json::Value::as_u64)
+        .expect(
+            "TEE request_payload must contain l1_head_number at TEE_REQUEST_L1_HEAD_NUMBER_PATH",
+        );
+        assert_eq!(serialized_l1_head_number, 19_936);
+
+        let result_payload = serde_json::to_value(ProtocolProofResult::Tee(TeeProofResult {
+            aggregate_proposal: Proposal {
+                output_root: Default::default(),
+                signature: Default::default(),
+                l1_origin_hash: Default::default(),
+                l1_origin_number: 19_900,
+                l2_block_number: 600,
+                prev_output_root: Default::default(),
+                config_hash: Default::default(),
+                schedule_id: Default::default(),
+            },
+            intermediate_roots: vec![],
+            tee_kind: ProtocolTeeKind::AwsNitro,
+            tee_signer: Default::default(),
+        }))
+        .expect("TEE result should serialize");
+        let serialized_l1_origin_number = json_at_path(
+            &result_payload,
+            TEE_RESULT_L1_ORIGIN_NUMBER_PATH,
+        )
+        .and_then(serde_json::Value::as_u64)
+        .expect(
+            "TEE result_payload must contain l1_origin_number at TEE_RESULT_L1_ORIGIN_NUMBER_PATH",
+        );
+        assert_eq!(serialized_l1_origin_number, 19_900);
     }
 
     #[test]

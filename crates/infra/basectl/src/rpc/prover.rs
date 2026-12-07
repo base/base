@@ -443,9 +443,10 @@ mod tests {
 
     use alloy_primitives::{Address, B256};
     use base_prover_service_protocol::{
-        CancelProofRequest, DeleteProofRequest, DeleteProofsByTeeSignerRequest, GetProofRequest,
-        GetProofResponse, ListProofsRequest, ListProofsResponse, ProofRequestKind, ProofStatus,
-        ProveBlockRangeRequest, ProveBlockRangeResponse, ProverRequesterApiServer, ZkBackend, ZkVm,
+        CancelProofRequest, DeleteProofRequest, DeleteProofsByTeeSignerRequest,
+        DeleteStaleTeeProofsRequest, GetProofRequest, GetProofResponse, ListProofsRequest,
+        ListProofsResponse, ProofRequestKind, ProofStatus, ProveBlockRangeRequest,
+        ProveBlockRangeResponse, ProverRequesterApiServer, ZkBackend, ZkVm,
     };
     use jsonrpsee::{
         core::{RpcResult, async_trait, client::Error as JsonRpcClientError},
@@ -776,6 +777,17 @@ mod tests {
         async fn delete_proofs_by_tee_signer(
             &self,
             _request: DeleteProofsByTeeSignerRequest,
+        ) -> RpcResult<u64> {
+            Err(ErrorObjectOwned::owned(
+                ErrorCode::MethodNotFound.code(),
+                "not used by tests",
+                None::<()>,
+            ))
+        }
+
+        async fn delete_stale_tee_proofs(
+            &self,
+            _request: DeleteStaleTeeProofsRequest,
         ) -> RpcResult<u64> {
             Err(ErrorObjectOwned::owned(
                 ErrorCode::MethodNotFound.code(),

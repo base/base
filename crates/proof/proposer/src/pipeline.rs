@@ -198,29 +198,35 @@ mod tests {
     use std::{
         collections::HashMap,
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
         },
         time::Duration,
     };
 
-    use alloy_primitives::{Address, B256};
+    use alloy_primitives::{Address, B256, Bytes, U256};
     use async_trait::async_trait;
-    use base_proof_contracts::{AnchorStateRegistryClient, DisputeGameFactoryClient};
+    use base_proof_contracts::{
+        AnchorStateRegistryClient, ContractError, DisputeGameFactoryClient, GameAtIndex,
+        game_lookup_key,
+    };
+    use base_proof_primitives::Proposal;
+    use base_proof_submission::ProofSubmissionError;
     use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
     use base_prover_service_protocol::{
-        DeleteProofRequest, DeleteProofsByTeeSignerRequest, GetProofRequest, GetProofResponse,
-        ListProofsRequest, ListProofsResponse, ProveBlockRangeRequest, ProveBlockRangeResponse,
+        DeleteProofRequest, DeleteProofsByTeeSignerRequest, DeleteStaleTeeProofsRequest,
+        GetProofRequest, GetProofResponse, ListProofsRequest, ListProofsResponse,
+        ProveBlockRangeRequest, ProveBlockRangeResponse,
     };
     use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::{
-        OutputProposer, ProofRecoveryConfig, ProofSubmitter,
+        OutputProposer, ProofRecoveryConfig, ProofSubmitter, ProposerError,
         test_utils::{
             MockAggregateVerifier, MockAnchorStateRegistry, MockDisputeGameFactory, MockL1, MockL2,
-            MockOutputProposer, MockRollupClient, test_anchor_root, test_fixed_interval_resolver,
-            test_sync_status,
+            MockOutputProposer, MockProofRequester, MockRollupClient, test_anchor_root,
+            test_fixed_interval_resolver, test_l1_block_ref, test_sync_status,
         },
     };
 
@@ -262,6 +268,13 @@ mod tests {
             _request: DeleteProofsByTeeSignerRequest,
         ) -> Result<u64, ProverServiceClientError> {
             unimplemented!("pipeline tests do not delete proofs")
+        }
+
+        async fn delete_stale_tee_proofs(
+            &self,
+            _request: DeleteStaleTeeProofsRequest,
+        ) -> Result<u64, ProverServiceClientError> {
+            unimplemented!("pipeline tests do not delete stale proofs")
         }
 
         async fn list_proofs(
@@ -374,5 +387,185 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(100), &mut run)
             .await
             .expect("pipeline should stop after cancellation");
+    }
+
+    /// Shared in-memory L1 state linking game creation (`OutputProposer`) with game lookups
+    /// (`DisputeGameFactoryClient`) while enforcing EIP-2935's 8,191-block L1 origin window.
+    #[derive(Debug)]
+    struct SimL1Chain {
+        head_l1: u64,
+        game_type: u32,
+        games: Mutex<HashMap<(u32, B256, Bytes), Address>>,
+        landed_blocks: Mutex<Vec<u64>>,
+        l1_origin_reverts: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl DisputeGameFactoryClient for SimL1Chain {
+        async fn game_count(&self) -> Result<u64, ContractError> {
+            Ok(self.games.lock().unwrap().len() as u64)
+        }
+        async fn game_at_index(&self, _: u64) -> Result<GameAtIndex, ContractError> {
+            unimplemented!("unused in pipeline test")
+        }
+        async fn init_bonds(&self, _: u32) -> Result<U256, ContractError> {
+            Ok(U256::ZERO)
+        }
+        async fn game_impls(&self, _: u32) -> Result<Address, ContractError> {
+            Ok(Address::repeat_byte(0xA1))
+        }
+        async fn games(
+            &self,
+            game_type: u32,
+            root_claim: B256,
+            extra_data: Bytes,
+        ) -> Result<Address, ContractError> {
+            Ok(self
+                .games
+                .lock()
+                .unwrap()
+                .get(&(game_type, root_claim, extra_data))
+                .copied()
+                .unwrap_or(Address::ZERO))
+        }
+    }
+
+    #[async_trait]
+    impl OutputProposer for SimL1Chain {
+        async fn propose_output(
+            &self,
+            proposal: &Proposal,
+            parent_address: Address,
+            intermediate_roots: &[B256],
+        ) -> Result<(), ProposerError> {
+            if self.head_l1.saturating_sub(proposal.l1_origin_number) > 8_191 {
+                self.l1_origin_reverts.fetch_add(1, Ordering::SeqCst);
+                return Err(ProposerError::Submission(ProofSubmissionError::L1OriginTooOld));
+            }
+            let start = proposal.l2_block_number - 100;
+            let key = game_lookup_key(start, parent_address, 100, 100, intermediate_roots)
+                .expect("valid game lookup key");
+            let game_addr = Address::repeat_byte(proposal.l2_block_number as u8);
+            self.games
+                .lock()
+                .unwrap()
+                .insert((self.game_type, key.root_claim, key.extra_data), game_addr);
+            self.landed_blocks.lock().unwrap().push(proposal.l2_block_number);
+            Ok(())
+        }
+        async fn verify_proposal_proof(
+            &self,
+            _game_address: Address,
+            _proposal: &Proposal,
+        ) -> Result<(), ProposerError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_recovers_stale_backlog_in_one_wave_after_l1_origin_too_old() {
+        let proposer = Address::repeat_byte(0x17);
+        let head_l1 = 28_500;
+        let finalized_l1 = 28_436;
+        let prover =
+            Arc::new(MockProofRequester { enforce_l1_head_conflict: true, ..Default::default() });
+        // Three aged run-ahead proofs (100, 200, 300) and one fresh proof (400).
+        prover.seed_tee_request(100, 19_936, proposer);
+        prover.seed_tee_request(200, 20_036, proposer);
+        prover.seed_tee_request(300, 20_136, proposer);
+        prover.seed_tee_request(400, 27_500, proposer);
+
+        let mut sync_status = test_sync_status(400, B256::ZERO);
+        sync_status.head_l1 = test_l1_block_ref(head_l1);
+        sync_status.finalized_l1 = test_l1_block_ref(finalized_l1);
+        let rollup = Arc::new(MockRollupClient {
+            sync_status,
+            output_roots: HashMap::new(),
+            max_safe_block: None,
+        });
+        let chain = Arc::new(SimL1Chain {
+            head_l1,
+            game_type: 0,
+            games: Mutex::new(HashMap::new()),
+            landed_blocks: Mutex::new(Vec::new()),
+            l1_origin_reverts: AtomicUsize::new(0),
+        });
+        let config = DriverConfig {
+            poll_interval: Duration::from_millis(10),
+            proposer_address: proposer,
+            ..Default::default()
+        };
+        let intervals = test_fixed_interval_resolver(100, 100);
+        let proof_requester: Arc<dyn ProofRequesterProvider> =
+            Arc::<MockProofRequester>::clone(&prover);
+        let proof_dispatcher = ProofDispatcher::new(
+            Arc::clone(&proof_requester),
+            Arc::new(MockL1::new(finalized_l1)),
+            Arc::new(MockL2),
+            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::clone(&intervals),
+            proposer,
+        );
+        let proof_recovery = Arc::new(ProofRecovery::new(
+            ProofRecoveryConfig {
+                game_type: config.game_type,
+                anchor_state_registry_address: config.anchor_state_registry_address,
+                scan_concurrency: config.recovery_scan_concurrency,
+            },
+            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::new(MockAnchorStateRegistry {
+                anchor_root: test_anchor_root(0),
+                anchor_game: Address::ZERO,
+            }),
+            Arc::<SimL1Chain>::clone(&chain) as Arc<dyn DisputeGameFactoryClient>,
+            Arc::clone(&intervals),
+        ));
+        let proof_submitter = ProofSubmitter::new(
+            Arc::<SimL1Chain>::clone(&chain) as Arc<dyn OutputProposer>,
+            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::<SimL1Chain>::clone(&chain) as Arc<dyn DisputeGameFactoryClient>,
+            Arc::new(MockAggregateVerifier::default()),
+            Arc::clone(&intervals),
+            &config,
+        );
+        let proof_collector = ProofCollector::new(
+            proof_requester,
+            Arc::clone(&rollup),
+            proof_submitter,
+            intervals,
+            config.submit_timeout,
+            proposer,
+        );
+        let pipeline =
+            ProvingPipeline::new(config, proof_dispatcher, proof_recovery, proof_collector);
+        let cancel = CancellationToken::new();
+        let run = pipeline.run(cancel.clone());
+        tokio::pin!(run);
+
+        tokio::select! {
+            () = &mut run => panic!("pipeline should stay running until cancelled"),
+            result = tokio::time::timeout(Duration::from_secs(2), async {
+                while chain.landed_blocks.lock().unwrap().len() < 4 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => result.expect("all four backlog targets should land onchain"),
+        }
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_millis(200), &mut run)
+            .await
+            .expect("pipeline should stop after cancellation");
+
+        assert_eq!(*chain.landed_blocks.lock().unwrap(), vec![100, 200, 300, 400]);
+        assert_eq!(
+            chain.l1_origin_reverts.load(Ordering::SeqCst),
+            1,
+            "only the head aged proof should revert; the stale cohort is purged together"
+        );
+        assert_eq!(
+            *prover.dispatched_l1_heads.lock().unwrap(),
+            vec![(100, finalized_l1), (200, finalized_l1), (300, finalized_l1)],
+            "aged targets are re-dispatched once with fresh finalized_l1 while fresh target 400 is reused"
+        );
     }
 }

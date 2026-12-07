@@ -7,8 +7,8 @@ use base_proof_rpc::RollupProvider;
 use base_proof_submission::ProofSubmissionError;
 use base_prover_service_client::ProofRequesterProvider;
 use base_prover_service_protocol::{
-    DeleteProofRequest, DeleteProofsByTeeSignerRequest, GetProofRequest, ProofStatus,
-    TeeProofResult,
+    DeleteProofRequest, DeleteProofsByTeeSignerRequest, DeleteStaleTeeProofsRequest,
+    GetProofRequest, ProofStatus, TeeProofResult,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -17,6 +17,43 @@ use crate::{
     IntervalResolver, Metrics, ProofSubmitter, ProposerError, ProposerProofAdapter, RecoveredState,
     SubmitAction,
 };
+
+/// EIP-2935 blockhash history window enforced onchain by `AggregateVerifier` (in L1 blocks).
+const EIP2935_L1_ORIGIN_WINDOW_BLOCKS: u64 = 8_191;
+
+/// Safety margin subtracted from [`EIP2935_L1_ORIGIN_WINDOW_BLOCKS`] when purging stale run-ahead
+/// TEE proofs after an `L1OriginTooOld` revert. Covers proving time for the replacement wave plus
+/// submission drain so proofs nearing expiry are refreshed together instead of reverting serially.
+const L1_ORIGIN_REFRESH_MARGIN_BLOCKS: u64 = 512;
+
+/// Maximum L1 origin age (in L1 blocks) kept when purging stale run-ahead TEE proofs.
+const MAX_REUSABLE_L1_ORIGIN_AGE_BLOCKS: u64 =
+    EIP2935_L1_ORIGIN_WINDOW_BLOCKS - L1_ORIGIN_REFRESH_MARGIN_BLOCKS;
+
+/// Computes the inclusive L1 origin cutoff for batch-deleting stale TEE proofs.
+///
+/// Returns `None` when `finalized_l1` has not advanced past `l1_origin_number` or is itself
+/// outside the EIP-2935 history window relative to `head_l1`, since re-proving with that
+/// finalized L1 head would produce proofs that immediately revert with `L1OriginTooOld`.
+fn stale_l1_origin_cutoff(head_l1: u64, finalized_l1: u64, l1_origin_number: u64) -> Option<u64> {
+    let l1_head = head_l1.max(finalized_l1);
+    if finalized_l1 <= l1_origin_number
+        || l1_head.saturating_sub(finalized_l1) >= EIP2935_L1_ORIGIN_WINDOW_BLOCKS
+    {
+        return None;
+    }
+
+    // AggregateVerifier checks EIP-2935 against the current L1 block number, not finalized_l1.
+    // Because `finalized_l1 > l1_origin_number`, clamping below `finalized_l1` guarantees
+    // `l1_origin_number <= max_l1_origin_number < finalized_l1`, so we always cover the
+    // failing proof without purging proofs already stamped with the current finalized L1 head.
+    Some(
+        l1_head
+            .saturating_sub(MAX_REUSABLE_L1_ORIGIN_AGE_BLOCKS)
+            .min(finalized_l1 - 1)
+            .max(l1_origin_number),
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SubmitOutcome {
@@ -307,9 +344,10 @@ where
     ) -> SubmitOutcome {
         info!(target_block, parent_address = %parent_address, "Submitting proof");
 
-        // Bind up front (the field is `Copy`) so the later discard-path match does
+        // Bind up front (`Copy` fields) so the later discard-path match does
         // not read `proof` after it has been borrowed for submission below.
         let tee_signer = proof.tee_signer;
+        let l1_origin_number = proof.aggregate_proposal.l1_origin_number;
 
         let mut submit_timer = base_metrics::timed!(Metrics::proposal_total_duration_seconds());
         let result = match cancel
@@ -384,13 +422,19 @@ where
                 );
                 let deleted = cancel
                     .run_until_cancelled(async {
-                        if matches!(
-                            error,
-                            ProposerError::Submission(ProofSubmissionError::InvalidSigner)
-                        ) {
-                            self.delete_proofs_by_tee_signer(tee_signer, target_block).await
-                        } else {
-                            self.delete_proof_request(session_id, target_block).await
+                        match error {
+                            ProposerError::Submission(ProofSubmissionError::InvalidSigner) => {
+                                self.delete_proofs_by_tee_signer(tee_signer, target_block).await
+                            }
+                            ProposerError::Submission(ProofSubmissionError::L1OriginTooOld) => {
+                                self.delete_stale_tee_proofs(
+                                    session_id,
+                                    target_block,
+                                    l1_origin_number,
+                                )
+                                .await
+                            }
+                            _ => self.delete_proof_request(session_id, target_block).await,
                         }
                     })
                     .await;
@@ -460,6 +504,102 @@ where
             }
         }
     }
+
+    async fn delete_stale_tee_proofs(
+        &self,
+        session_id: &str,
+        target_block: u64,
+        l1_origin_number: u64,
+    ) -> bool {
+        let sync_status = match self.rollup_client.sync_status().await {
+            Ok(sync_status) => sync_status,
+            Err(error) => {
+                warn!(
+                    target_block,
+                    session_id = %session_id,
+                    l1_origin_number,
+                    error = %error,
+                    "Failed to fetch sync status for stale proof cutoff, retrying next tick"
+                );
+                return false;
+            }
+        };
+
+        let finalized_l1 = sync_status.finalized_l1.number;
+        let Some(max_l1_origin_number) =
+            stale_l1_origin_cutoff(sync_status.head_l1.number, finalized_l1, l1_origin_number)
+        else {
+            warn!(
+                target_block,
+                session_id = %session_id,
+                l1_origin_number,
+                finalized_l1,
+                head_l1 = sync_status.head_l1.number,
+                "Finalized L1 head is not fresh enough to re-prove, waiting before deleting stale proofs"
+            );
+            return false;
+        };
+
+        match self
+            .proof_requester
+            .delete_stale_tee_proofs(DeleteStaleTeeProofsRequest {
+                proposer: self.proposer_address,
+                min_l2_block_number: target_block,
+                max_l1_origin_number,
+            })
+            .await
+        {
+            Ok(deleted_count) if deleted_count > 0 => {
+                Metrics::stale_tee_proofs_deleted_total().increment(deleted_count);
+                info!(
+                    target_block,
+                    l1_origin_number,
+                    max_l1_origin_number,
+                    deleted_count,
+                    "Deleted stale TEE proof requests"
+                );
+                true
+            }
+            Ok(_) => {
+                warn!(
+                    target_block,
+                    session_id = %session_id,
+                    l1_origin_number,
+                    max_l1_origin_number,
+                    "Batch stale TEE proof delete matched zero rows, falling back to single-session delete"
+                );
+                self.delete_stale_proof_fallback(session_id, target_block).await
+            }
+            Err(error) if error.is_method_not_found() => {
+                warn!(
+                    target_block,
+                    session_id = %session_id,
+                    l1_origin_number,
+                    max_l1_origin_number,
+                    "prover_deleteStaleTeeProofs is unavailable, falling back to single-session delete"
+                );
+                self.delete_stale_proof_fallback(session_id, target_block).await
+            }
+            Err(error) => {
+                warn!(
+                    target_block,
+                    l1_origin_number,
+                    max_l1_origin_number,
+                    error = %error,
+                    "Failed to delete stale TEE proof requests"
+                );
+                false
+            }
+        }
+    }
+
+    async fn delete_stale_proof_fallback(&self, session_id: &str, target_block: u64) -> bool {
+        let deleted = self.delete_proof_request(session_id, target_block).await;
+        if deleted {
+            Metrics::stale_tee_proofs_deleted_total().increment(1);
+        }
+        deleted
+    }
 }
 
 #[cfg(test)]
@@ -467,10 +607,14 @@ mod tests {
     use std::sync::Arc;
 
     use alloy_primitives::{Address, B256};
+    use async_trait::async_trait;
+    use base_common_genesis::RollupConfig;
+    use base_optimism_rpc::{OutputAtBlock, SyncStatus};
     use base_proof_contracts::{
         AggregateVerifierClient, DisputeGameFactoryClient, game_lookup_key,
     };
     use base_proof_primitives::ProofRequest;
+    use base_proof_rpc::{RpcError, RpcResult};
     use base_proof_submission::ProofSubmissionError;
     use base_prover_service_protocol::TeeKind;
     use tokio_util::sync::CancellationToken;
@@ -480,8 +624,8 @@ mod tests {
         DriverConfig, OutputProposer,
         test_utils::{
             MockAggregateVerifier, MockDisputeGameFactory, MockOutputProposer, MockProofRequester,
-            MockRollupClient, test_fixed_interval_resolver, test_proof_request, test_proposal,
-            test_sync_status,
+            MockRollupClient, test_fixed_interval_resolver, test_l1_block_ref, test_proof_request,
+            test_proposal, test_sync_status,
         },
     };
 
@@ -835,5 +979,344 @@ mod tests {
 
         assert!(restart);
         assert!(!requester.failed_sessions.lock().unwrap().contains_key(&session_id));
+    }
+
+    /// Hand-rolled fake because `RollupProvider` lives in another crate and this test must fail
+    /// `sync_status()` while still serving canonical `output_at_block()` roots.
+    #[derive(Debug)]
+    struct FailingSyncStatusRollup {
+        inner: MockRollupClient,
+    }
+
+    #[async_trait]
+    impl RollupProvider for FailingSyncStatusRollup {
+        async fn rollup_config(&self) -> RpcResult<RollupConfig> {
+            self.inner.rollup_config().await
+        }
+        async fn sync_status(&self) -> RpcResult<SyncStatus> {
+            Err(RpcError::Transport("simulated sync_status failure".into()))
+        }
+        async fn output_at_block(&self, block_number: u64) -> RpcResult<OutputAtBlock> {
+            self.inner.output_at_block(block_number).await
+        }
+        async fn fresh_output_at_block(&self, block_number: u64) -> RpcResult<OutputAtBlock> {
+            self.inner.fresh_output_at_block(block_number).await
+        }
+    }
+
+    fn seed_tee(
+        requester: &MockProofRequester,
+        block: u64,
+        root: B256,
+        l1_head_number: u64,
+        proposer: Address,
+    ) -> String {
+        let req = ProposerProofAdapter::tee_prove_block_range_request(ProofRequest {
+            claimed_l2_output_root: root,
+            claimed_l2_block_number: block,
+            l1_head_number,
+            proposer,
+            ..test_proof_request()
+        });
+        let session_id = req.proof.session_id.clone();
+        requester.requests.lock().unwrap().insert(session_id.clone(), req);
+        session_id
+    }
+
+    fn rollup_client_at_l1(
+        block: u64,
+        root: Option<B256>,
+        head_l1: u64,
+        finalized_l1: u64,
+    ) -> Arc<MockRollupClient> {
+        let mut sync_status = test_sync_status(block, B256::ZERO);
+        sync_status.head_l1 = test_l1_block_ref(head_l1);
+        sync_status.finalized_l1 = test_l1_block_ref(finalized_l1);
+        Arc::new(MockRollupClient {
+            sync_status,
+            output_roots: root.into_iter().map(|root| (block, root)).collect(),
+            max_safe_block: None,
+        })
+    }
+
+    fn make_l1_origin_too_old_collector<R: RollupProvider + 'static>(
+        requester: Arc<MockProofRequester>,
+        rollup: Arc<R>,
+    ) -> ProofCollector<R> {
+        let intervals = test_fixed_interval_resolver(BLOCK_INTERVAL, BLOCK_INTERVAL);
+        let submitter = ProofSubmitter::new(
+            Arc::new(MockOutputProposer::with_create_error(ProposerError::Submission(
+                ProofSubmissionError::L1OriginTooOld,
+            ))),
+            Arc::clone(&rollup) as Arc<dyn RollupProvider>,
+            Arc::new(MockDisputeGameFactory::default()),
+            Arc::new(MockAggregateVerifier::default()),
+            Arc::clone(&intervals),
+            &DriverConfig { recovery_scan_concurrency: 1, ..Default::default() },
+        );
+        ProofCollector::new(
+            requester as Arc<dyn ProofRequesterProvider>,
+            rollup,
+            submitter,
+            intervals,
+            Some(std::time::Duration::from_secs(60)),
+            PROPOSER,
+        )
+    }
+
+    #[test]
+    fn stale_l1_origin_cutoff_guards_finality_stall_and_window_lag() {
+        // Finalized L1 has not advanced past the failing proof origin.
+        assert_eq!(stale_l1_origin_cutoff(28_500, 20_000, 20_000), None);
+        assert_eq!(stale_l1_origin_cutoff(28_500, 19_999, 20_000), None);
+        // Finalized L1 advanced slightly, but is still outside or at the edge of EIP-2935.
+        assert_eq!(stale_l1_origin_cutoff(28_800, 20_500, 20_000), None);
+        assert_eq!(
+            stale_l1_origin_cutoff(20_500 + EIP2935_L1_ORIGIN_WINDOW_BLOCKS, 20_500, 20_000),
+            None,
+        );
+        // Just inside EIP-2935: proactive cutoff is clamped below finalized_l1.
+        assert_eq!(
+            stale_l1_origin_cutoff(20_500 + EIP2935_L1_ORIGIN_WINDOW_BLOCKS - 1, 20_500, 20_000),
+            Some(20_499),
+        );
+        // Healthy finality: proactive margin applies.
+        assert_eq!(
+            stale_l1_origin_cutoff(28_500, 28_436, 19_936),
+            Some(28_500 - MAX_REUSABLE_L1_ORIGIN_AGE_BLOCKS),
+        );
+        // Lagging head_l1 view still covers at least the failing origin.
+        assert_eq!(stale_l1_origin_cutoff(20_500, 20_436, 20_000), Some(20_000));
+    }
+
+    #[tokio::test]
+    async fn tick_batch_deletes_stale_proofs_on_l1_origin_too_old() {
+        let requester = Arc::new(MockProofRequester::default());
+        let target_block = 200;
+        let (head_l1, finalized_l1) = (28_500, 28_436);
+        let expected_cutoff = head_l1 - MAX_REUSABLE_L1_ORIGIN_AGE_BLOCKS;
+        let other_proposer = Address::repeat_byte(0x28);
+        let head_root = B256::repeat_byte(200);
+
+        let sessions: Vec<_> = [
+            // Historical submitted proof below target_block must stay.
+            (100, B256::repeat_byte(0x01), expected_cutoff - 500, PROPOSER, true),
+            // Failing head proof (already past EIP-2935 window) must be deleted.
+            (200, head_root, 19_936, PROPOSER, false),
+            // Near-expiry run-ahead proof within safety margin must be deleted.
+            (300, B256::repeat_byte(0x03), expected_cutoff, PROPOSER, false),
+            // Fresh run-ahead proof beyond safety margin must stay.
+            (400, B256::repeat_byte(0x04), expected_cutoff + 1, PROPOSER, true),
+            // Another proposer's stale proof must stay.
+            (300, B256::repeat_byte(0x05), 19_936, other_proposer, true),
+        ]
+        .into_iter()
+        .map(|(block, root, l1_head, proposer, keep)| {
+            (seed_tee(&requester, block, root, l1_head, proposer), keep)
+        })
+        .collect();
+
+        let collector = make_l1_origin_too_old_collector(
+            Arc::clone(&requester),
+            rollup_client_at_l1(target_block, Some(head_root), head_l1, finalized_l1),
+        );
+        let mut current = recovered(100);
+        assert!(
+            collector
+                .tick(&mut current, target_block, target_block, &CancellationToken::new())
+                .await
+        );
+        assert_eq!(
+            *requester.deleted_stale_tee_proofs.lock().unwrap(),
+            vec![DeleteStaleTeeProofsRequest {
+                proposer: PROPOSER,
+                min_l2_block_number: target_block,
+                max_l1_origin_number: expected_cutoff,
+            }],
+        );
+        let stored = requester.requests.lock().unwrap();
+        for (session_id, should_keep) in sessions {
+            assert_eq!(stored.contains_key(&session_id), should_keep, "session {session_id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tick_caps_proactive_stale_cutoff_below_finalized_l1() {
+        let requester = Arc::new(MockProofRequester::default());
+        let target_block = 200;
+        // Extreme finality lag still inside EIP-2935: head_l1 - MAX_REUSABLE > finalized_l1.
+        let (head_l1, finalized_l1, failing_origin) = (28_500, 20_500, 20_000);
+        let head_root = B256::repeat_byte(200);
+        seed_tee(&requester, target_block, head_root, failing_origin, PROPOSER);
+        let at_finalized_session = seed_tee(
+            &requester,
+            target_block + BLOCK_INTERVAL,
+            B256::repeat_byte(0xcc),
+            finalized_l1,
+            PROPOSER,
+        );
+
+        let collector = make_l1_origin_too_old_collector(
+            Arc::clone(&requester),
+            rollup_client_at_l1(target_block, Some(head_root), head_l1, finalized_l1),
+        );
+        let mut current = recovered(100);
+        assert!(
+            collector
+                .tick(&mut current, target_block, target_block, &CancellationToken::new())
+                .await
+        );
+        assert_eq!(
+            *requester.deleted_stale_tee_proofs.lock().unwrap(),
+            vec![DeleteStaleTeeProofsRequest {
+                proposer: PROPOSER,
+                min_l2_block_number: target_block,
+                max_l1_origin_number: finalized_l1 - 1,
+            }],
+        );
+        assert!(requester.requests.lock().unwrap().contains_key(&at_finalized_session));
+    }
+
+    #[tokio::test]
+    async fn tick_idles_without_deleting_when_finalized_l1_cannot_refresh() {
+        let target_block = 200;
+        let head_root = B256::repeat_byte(200);
+        let ahead_root = B256::repeat_byte(0xaa);
+        // Case 1: finality stalled at the failing origin.
+        // Case 2: finality advanced slightly, but remains outside EIP-2935 relative to head_l1.
+        for (head_l1, finalized_l1, failing_origin) in
+            [(28_500, 20_000, 20_000), (28_800, 20_500, 20_000)]
+        {
+            let requester = Arc::new(MockProofRequester::default());
+            let head_session =
+                seed_tee(&requester, target_block, head_root, failing_origin, PROPOSER);
+            let ahead_session = seed_tee(
+                &requester,
+                target_block + BLOCK_INTERVAL,
+                ahead_root,
+                finalized_l1,
+                PROPOSER,
+            );
+            let collector = make_l1_origin_too_old_collector(
+                Arc::clone(&requester),
+                rollup_client_at_l1(target_block, Some(head_root), head_l1, finalized_l1),
+            );
+            let mut current = recovered(100);
+            assert!(
+                !collector
+                    .tick(&mut current, target_block, target_block, &CancellationToken::new())
+                    .await
+            );
+            assert!(requester.deleted_stale_tee_proofs.lock().unwrap().is_empty());
+            let stored = requester.requests.lock().unwrap();
+            assert!(stored.contains_key(&head_session));
+            assert!(stored.contains_key(&ahead_session));
+        }
+    }
+
+    #[tokio::test]
+    async fn tick_idles_without_deleting_when_sync_status_fails() {
+        let requester = Arc::new(MockProofRequester::default());
+        let target_block = 200;
+        let head_root = B256::repeat_byte(200);
+        let head_session = seed_tee(&requester, target_block, head_root, 19_936, PROPOSER);
+        let ahead_session = seed_tee(
+            &requester,
+            target_block + BLOCK_INTERVAL,
+            B256::repeat_byte(0xbb),
+            19_936,
+            PROPOSER,
+        );
+        let rollup = Arc::new(FailingSyncStatusRollup {
+            inner: MockRollupClient {
+                sync_status: test_sync_status(target_block, B256::ZERO),
+                output_roots: [(target_block, head_root)].into_iter().collect(),
+                max_safe_block: None,
+            },
+        });
+        let collector = make_l1_origin_too_old_collector(Arc::clone(&requester), rollup);
+        let mut current = recovered(100);
+        assert!(
+            !collector
+                .tick(&mut current, target_block, target_block, &CancellationToken::new())
+                .await
+        );
+        assert!(requester.deleted_stale_tee_proofs.lock().unwrap().is_empty());
+        let stored = requester.requests.lock().unwrap();
+        assert!(stored.contains_key(&head_session));
+        assert!(stored.contains_key(&ahead_session));
+    }
+
+    #[tokio::test]
+    async fn tick_falls_back_to_single_delete_on_method_not_found_or_zero_rows() {
+        let target_block = 200;
+        let head_root = B256::repeat_byte(target_block as u8);
+
+        // MethodNotFound case: older prover-service without prover_deleteStaleTeeProofs.
+        let older_server = Arc::new(MockProofRequester {
+            reject_stale_delete_method_not_found: true,
+            ..Default::default()
+        });
+        let session_id = seed_tee(&older_server, target_block, head_root, 19_936, PROPOSER);
+        let collector = make_l1_origin_too_old_collector(
+            Arc::clone(&older_server),
+            rollup_client_at_l1(target_block, Some(head_root), 28_500, 28_436),
+        );
+        let mut current = recovered(100);
+        assert!(
+            collector
+                .tick(&mut current, target_block, target_block, &CancellationToken::new())
+                .await
+        );
+        assert!(!older_server.requests.lock().unwrap().contains_key(&session_id));
+
+        // Zero-row case: batch delete did not match the failing session, so single-session
+        // fallback removes it instead of stalling forever.
+        let mismatched_requester = Arc::new(MockProofRequester::default());
+        seed_tee(&mismatched_requester, target_block, head_root, 28_000, PROPOSER);
+        let collector = make_l1_origin_too_old_collector(
+            Arc::clone(&mismatched_requester),
+            rollup_client_at_l1(target_block, Some(head_root), 28_500, 28_436),
+        );
+        let mut aggregate_proposal = test_proposal(target_block);
+        aggregate_proposal.output_root = head_root;
+        aggregate_proposal.l1_origin_number = 19_936;
+        let outcome = collector
+            .submit_proof(
+                target_block - BLOCK_INTERVAL,
+                target_block,
+                &session_id,
+                TeeProofResult {
+                    aggregate_proposal,
+                    intermediate_roots: vec![head_root],
+                    tee_kind: TeeKind::AwsNitro,
+                    tee_signer: Address::repeat_byte(0x11),
+                },
+                Address::ZERO,
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(outcome, SubmitOutcome::Restart);
+        assert!(!mismatched_requester.requests.lock().unwrap().contains_key(&session_id));
+    }
+
+    #[tokio::test]
+    async fn tick_waits_when_stale_proof_delete_fails() {
+        let target_block = 200;
+        let claimed_root = B256::repeat_byte(target_block as u8);
+        let failing_requester =
+            Arc::new(MockProofRequester { reject_delete: true, ..Default::default() });
+        let session_id = seed_tee(&failing_requester, target_block, claimed_root, 19_936, PROPOSER);
+        let collector = make_l1_origin_too_old_collector(
+            Arc::clone(&failing_requester),
+            rollup_client_at_l1(target_block, Some(claimed_root), 28_500, 28_436),
+        );
+        let mut current = recovered(100);
+        assert!(
+            !collector
+                .tick(&mut current, target_block, target_block, &CancellationToken::new())
+                .await
+        );
+        assert!(failing_requester.requests.lock().unwrap().contains_key(&session_id));
     }
 }

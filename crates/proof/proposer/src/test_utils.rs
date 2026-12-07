@@ -22,16 +22,20 @@ use base_proof_rpc::{
 };
 use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
 use base_prover_service_protocol::{
-    DeleteProofRequest, DeleteProofsByTeeSignerRequest, GetProofRequest, GetProofResponse,
-    ListProofsRequest, ListProofsResponse, PROOF_REQUEST_NOT_FOUND_MESSAGE,
-    ProofRequestIdCollisionMessage, ProofRequestKind as ApiProofRequestKind,
-    ProofResult as ApiProofResult, ProofStatus, ProveBlockRangeRequest, ProveBlockRangeResponse,
-    TeeKind, TeeProofResult,
+    DeleteProofRequest, DeleteProofsByTeeSignerRequest, DeleteStaleTeeProofsRequest,
+    GetProofRequest, GetProofResponse, ListProofsRequest, ListProofsResponse,
+    PROOF_REQUEST_NOT_FOUND_MESSAGE, ProofRequestIdCollisionMessage,
+    ProofRequestKind as ApiProofRequestKind, ProofResult as ApiProofResult, ProofStatus,
+    ProveBlockRangeRequest, ProveBlockRangeResponse, TeeKind, TeeProofResult,
 };
-use jsonrpsee::{core::client::Error as JsonRpcClientError, types::ErrorObjectOwned};
+use jsonrpsee::{
+    core::client::Error as JsonRpcClientError,
+    types::{ErrorCode, ErrorObjectOwned},
+};
 
 use crate::{
-    error::ProposerError, output_proposer::OutputProposer, proposal_intervals::IntervalResolver,
+    error::ProposerError, output_proposer::OutputProposer, proof_adapter::ProposerProofAdapter,
+    proposal_intervals::IntervalResolver,
 };
 
 const TEST_SIGNATURE: [u8; 65] = {
@@ -488,12 +492,36 @@ pub struct MockProofRequester {
     pub failed_sessions: Mutex<HashMap<String, String>>,
     /// TEE signers passed to batch deletion.
     pub deleted_tee_signers: Mutex<Vec<Address>>,
+    /// Stale TEE proof deletion requests recorded by `delete_stale_tee_proofs`.
+    pub deleted_stale_tee_proofs: Mutex<Vec<DeleteStaleTeeProofsRequest>>,
+    /// `(claimed_l2_block_number, l1_head_number)` pairs recorded when new TEE requests are inserted.
+    pub dispatched_l1_heads: Mutex<Vec<(u64, u64)>>,
     /// Reject every `prove_block_range` call with an L1 head conflict.
     pub reject_l1_head_conflict: bool,
+    /// Reject `prove_block_range` with an L1 head conflict when an existing session has a different `l1_head`.
+    pub enforce_l1_head_conflict: bool,
     /// Return a mismatched session id from `prove_block_range`.
     pub return_wrong_session_id: bool,
     /// Reject every `delete_proof_request` call with a timeout.
     pub reject_delete: bool,
+    /// Reject `delete_stale_tee_proofs` with JSON-RPC `MethodNotFound` to simulate an older server.
+    pub reject_stale_delete_method_not_found: bool,
+}
+
+impl MockProofRequester {
+    /// Inserts a pre-existing TEE request without recording it in `dispatched_l1_heads`.
+    pub fn seed_tee_request(&self, block: u64, l1_head_number: u64, proposer: Address) {
+        let root = B256::repeat_byte(block as u8);
+        let req = ProposerProofAdapter::tee_prove_block_range_request(ProofRequest {
+            claimed_l2_output_root: root,
+            claimed_l2_block_number: block,
+            l1_head: B256::repeat_byte((l1_head_number & 0xff) as u8),
+            l1_head_number,
+            proposer,
+            ..test_proof_request()
+        });
+        self.requests.lock().unwrap().insert(req.proof.session_id.clone(), req);
+    }
 }
 
 #[async_trait]
@@ -513,7 +541,30 @@ impl ProofRequesterProvider for MockProofRequester {
             )));
         }
 
-        self.requests.lock().unwrap().insert(session_id.clone(), request);
+        let mut requests = self.requests.lock().unwrap();
+        if self.enforce_l1_head_conflict
+            && let Some(existing) = requests.get(&session_id)
+            && let (ApiProofRequestKind::Tee(stored), ApiProofRequestKind::Tee(incoming)) =
+                (&existing.proof.request, &request.proof.request)
+        {
+            if stored.proof.l1_head != incoming.proof.l1_head {
+                return Err(ProverServiceClientError::from(JsonRpcClientError::Call(
+                    ErrorObjectOwned::owned(
+                        ProverServiceClientError::ERROR_FAILED_PRECONDITION,
+                        ProofRequestIdCollisionMessage::for_field(&session_id, "l1_head"),
+                        None::<()>,
+                    ),
+                )));
+            }
+            return Ok(ProveBlockRangeResponse { session_id });
+        }
+        if let ApiProofRequestKind::Tee(incoming) = &request.proof.request {
+            self.dispatched_l1_heads
+                .lock()
+                .unwrap()
+                .push((incoming.proof.claimed_l2_block_number, incoming.proof.l1_head_number));
+        }
+        requests.insert(session_id.clone(), request);
         if self.return_wrong_session_id {
             return Ok(ProveBlockRangeResponse { session_id: "wrong-session".to_owned() });
         }
@@ -612,6 +663,38 @@ impl ProofRequesterProvider for MockProofRequester {
         self.deleted_tee_signers.lock().unwrap().push(request.tee_signer);
         let deleted_count = self.requests.lock().unwrap().drain().count() as u64;
         Ok(deleted_count)
+    }
+
+    async fn delete_stale_tee_proofs(
+        &self,
+        request: DeleteStaleTeeProofsRequest,
+    ) -> Result<u64, ProverServiceClientError> {
+        if self.reject_stale_delete_method_not_found {
+            return Err(ProverServiceClientError::from(JsonRpcClientError::Call(
+                ErrorObjectOwned::owned(
+                    ErrorCode::MethodNotFound.code(),
+                    "Method not found",
+                    None::<()>,
+                ),
+            )));
+        }
+        if self.reject_delete {
+            return Err(ProverServiceClientError::Timeout("simulated delete failure".into()));
+        }
+
+        self.deleted_stale_tee_proofs.lock().unwrap().push(request);
+        let mut requests = self.requests.lock().unwrap();
+        let before = requests.len();
+        requests.retain(|_, stored| {
+            let ApiProofRequestKind::Tee(tee) = &stored.proof.request else {
+                return true;
+            };
+            let matches = tee.proof.proposer == request.proposer
+                && tee.proof.claimed_l2_block_number >= request.min_l2_block_number
+                && tee.proof.l1_head_number <= request.max_l1_origin_number;
+            !matches
+        });
+        Ok((before - requests.len()) as u64)
     }
 
     async fn list_proofs(

@@ -3,9 +3,9 @@
 use async_trait::async_trait;
 use backon::Retryable;
 use base_prover_service_protocol::{
-    CancelProofRequest, DeleteProofRequest, DeleteProofsByTeeSignerRequest, GetProofRequest,
-    GetProofResponse, ListProofsRequest, ListProofsResponse, ProveBlockRangeRequest,
-    ProveBlockRangeResponse, ProverRequesterApiClient,
+    CancelProofRequest, DeleteProofRequest, DeleteProofsByTeeSignerRequest,
+    DeleteStaleTeeProofsRequest, GetProofRequest, GetProofResponse, ListProofsRequest,
+    ListProofsResponse, ProveBlockRangeRequest, ProveBlockRangeResponse, ProverRequesterApiClient,
 };
 use base_retry::RetryConfig;
 use jsonrpsee::http_client::HttpClient;
@@ -43,6 +43,12 @@ pub trait ProofRequesterProvider: Send + Sync {
     async fn delete_proofs_by_tee_signer(
         &self,
         request: DeleteProofsByTeeSignerRequest,
+    ) -> Result<u64, ProverServiceClientError>;
+
+    /// Delete completed, unclaimed queued, and expired-lock TEE proof requests whose L1 origin is stale.
+    async fn delete_stale_tee_proofs(
+        &self,
+        request: DeleteStaleTeeProofsRequest,
     ) -> Result<u64, ProverServiceClientError>;
 
     /// List submitted proof requests.
@@ -221,6 +227,35 @@ impl ProofRequesterClient {
             .await
     }
 
+    /// Delete completed, unclaimed queued, and expired-lock TEE proof requests whose L1 origin is stale.
+    pub async fn delete_stale_tee_proofs(
+        &self,
+        request: DeleteStaleTeeProofsRequest,
+    ) -> Result<u64, ProverServiceClientError> {
+        debug!(
+            proposer = %request.proposer,
+            min_l2_block_number = request.min_l2_block_number,
+            max_l1_origin_number = request.max_l1_origin_number,
+            "deleting stale TEE proofs"
+        );
+        // `request` is `Copy`, so each retry attempt gets its own copy via `async move`
+        // while the outer binding stays available for the `notify` closure below.
+        (|| async move { Ok(self.inner.delete_stale_tee_proofs(request).await?) })
+            .retry(self.retry.to_backoff_builder())
+            .when(ProverServiceClientError::is_retryable)
+            .notify(|error, delay| {
+                warn!(
+                    proposer = %request.proposer,
+                    min_l2_block_number = request.min_l2_block_number,
+                    max_l1_origin_number = request.max_l1_origin_number,
+                    backoff_ms = delay.as_millis(),
+                    error_kind = error.kind(),
+                    "delete stale TEE proofs failed; retrying"
+                );
+            })
+            .await
+    }
+
     /// List submitted proof requests.
     pub async fn list_proofs(
         &self,
@@ -279,6 +314,13 @@ impl ProofRequesterProvider for ProofRequesterClient {
         Self::delete_proofs_by_tee_signer(self, request).await
     }
 
+    async fn delete_stale_tee_proofs(
+        &self,
+        request: DeleteStaleTeeProofsRequest,
+    ) -> Result<u64, ProverServiceClientError> {
+        Self::delete_stale_tee_proofs(self, request).await
+    }
+
     async fn list_proofs(
         &self,
         request: ListProofsRequest,
@@ -302,11 +344,11 @@ mod tests {
 
     use async_trait::async_trait;
     use base_prover_service_protocol::{
-        CancelProofRequest, DeleteProofRequest, DeleteProofsByTeeSignerRequest, GetProofRequest,
-        GetProofResponse, ListProofsRequest, ListProofsResponse, ProofRequest, ProofRequestKind,
-        ProofResult, ProofStatus, ProofSummary, ProofType, ProveBlockRangeRequest,
-        ProveBlockRangeResponse, ProverRequesterApiServer, ZkBackend, ZkProofRequest,
-        ZkProofResult, ZkVm,
+        CancelProofRequest, DeleteProofRequest, DeleteProofsByTeeSignerRequest,
+        DeleteStaleTeeProofsRequest, GetProofRequest, GetProofResponse, ListProofsRequest,
+        ListProofsResponse, ProofRequest, ProofRequestKind, ProofResult, ProofStatus, ProofSummary,
+        ProofType, ProveBlockRangeRequest, ProveBlockRangeResponse, ProverRequesterApiServer,
+        ZkBackend, ZkProofRequest, ZkProofResult, ZkVm,
     };
     use base_retry::RetryConfig;
     use chrono::Utc;
@@ -348,6 +390,7 @@ mod tests {
         cancel_request: Option<CancelProofRequest>,
         delete_request: Option<DeleteProofRequest>,
         batch_delete_request: Option<DeleteProofsByTeeSignerRequest>,
+        stale_delete_request: Option<DeleteStaleTeeProofsRequest>,
         list_request: Option<ListProofsRequest>,
     }
 
@@ -527,6 +570,15 @@ mod tests {
             Ok(2)
         }
 
+        async fn delete_stale_tee_proofs(
+            &self,
+            request: DeleteStaleTeeProofsRequest,
+        ) -> RpcResult<u64> {
+            self.state.lock().expect("state lock should not be poisoned").stale_delete_request =
+                Some(request);
+            Ok(3)
+        }
+
         async fn list_proofs(&self, request: ListProofsRequest) -> RpcResult<ListProofsResponse> {
             self.state.lock().expect("state lock should not be poisoned").list_request =
                 Some(request);
@@ -612,6 +664,17 @@ mod tests {
             .expect("delete_proofs_by_tee_signer should succeed");
         assert_eq!(batch_delete_response, 2);
 
+        let stale_delete_request = DeleteStaleTeeProofsRequest {
+            proposer: "0x2222222222222222222222222222222222222222".parse().unwrap(),
+            min_l2_block_number: 6_000,
+            max_l1_origin_number: 20_000,
+        };
+        let stale_delete_response = provider
+            .delete_stale_tee_proofs(stale_delete_request)
+            .await
+            .expect("delete_stale_tee_proofs should succeed");
+        assert_eq!(stale_delete_response, 3);
+
         let list_request =
             ListProofsRequest { offset: 7, limit: 25, status_filter: Some(ProofStatus::Succeeded) };
         let list_response =
@@ -627,6 +690,7 @@ mod tests {
             assert_eq!(state.cancel_request.as_ref(), Some(&cancel_request));
             assert_eq!(state.delete_request.as_ref(), Some(&delete_request));
             assert_eq!(state.batch_delete_request, Some(batch_delete_request));
+            assert_eq!(state.stale_delete_request, Some(stale_delete_request));
             assert_eq!(state.list_request, Some(list_request));
         }
 
