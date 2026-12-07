@@ -171,9 +171,9 @@ where
         Ok(())
     }
 
-    /// Stops the sequencer. If a seal pipeline is in-flight, the response is deferred
-    /// until the pipeline completes so the returned hash reflects the fully inserted head,
-    /// or until a failed conductor commit drops the uncommitted payload.
+    /// Stops the sequencer. A seal in flight defers the response until local insertion is
+    /// acknowledged or a rejected conductor commit drops the uncommitted payload. The returned
+    /// hash is the local unsafe head; it does not acknowledge gossip.
     ///
     /// Any pre-built payload is discarded so that a subsequent restart always builds on a fresh,
     /// accurate head.

@@ -535,7 +535,7 @@ impl RollupNode {
                     rollup_config: Arc::clone(&self.config),
                     seal_offset: self.sequencer_config.seal_offset,
                     schedule_delay: Duration::ZERO,
-                    unsafe_payload_gossip_client: queued_gossip_client,
+                    unsafe_payload_gossip_client: Arc::new(queued_gossip_client),
                     sealer: None,
                     pending_stop: None,
                     payload_ready: self

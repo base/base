@@ -16,22 +16,26 @@ use base_common_rpc_types_engine::{
     BaseExecutionPayload, BaseExecutionPayloadEnvelope, BasePayloadAttributes,
 };
 use base_consensus_derive::{BuilderError, PipelineErrorKind, test_utils::TestAttributesBuilder};
-use base_consensus_engine::SealTaskError;
+use base_consensus_engine::{EngineState, SealTaskError};
 use base_protocol::{AttributesWithParent, BlockInfo, L2BlockInfo};
 use jsonrpsee::{core::ClientError, types::ErrorObject};
+use mockall::Sequence;
 use rstest::rstest;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
-    ConductorError, L1OriginSelectorError, NodeActor, NodeOperatingMode, ResetReason,
-    ScheduledTicker, SealState, SealStepError, SealStepOutcome, SequencerActor,
-    SequencerActorError, SequencerAdminQuery, SequencerConfig, ShadowFunding,
-    UnsafePayloadGossipClientError, UnsealedPayloadHandle,
+    ConductorError, EngineActorRequest, L1OriginSelectorError, NodeActor, NodeOperatingMode,
+    QueuedSequencerEngineClient, QueuedUnsafePayloadGossipClient, ResetReason, ScheduledTicker,
+    SealState, SealStepError, SealStepOutcome, SequencerActor, SequencerActorError,
+    SequencerAdminQuery, SequencerConfig, ShadowFunding, UnsealedPayloadHandle,
     actors::{
         MockConductor, MockOriginSelector, MockSequencerEngineClient,
         MockUnsafePayloadGossipClient,
         engine::EngineClientError,
-        sequencer::{PayloadSealer, tests::test_util::test_actor},
+        sequencer::{
+            PayloadSealer,
+            tests::test_util::{test_actor, test_actor_with_clients},
+        },
     },
 };
 
@@ -165,14 +169,23 @@ async fn test_on_time_or_late_insert_starts_child_build_immediately(#[case] seco
         Ok(Default::default())
     });
     client.expect_get_sealed_payload().times(1).return_once(|_, _| Ok(dummy_envelope()));
-    client.expect_insert_unsafe_payload().times(1).return_once(move |_| Ok(inserted_head));
 
     let mut origin_selector = MockOriginSelector::new();
     origin_selector.expect_next_l1_origin().times(2).returning(|_| Ok(BlockInfo::default()));
 
     let mut gossip = MockUnsafePayloadGossipClient::new();
 
-    gossip.expect_schedule_execution_payload_gossip().times(1).return_once(|_| Ok(()));
+    let mut sequence = Sequence::new();
+    gossip
+        .expect_schedule_execution_payload_gossip()
+        .times(1)
+        .in_sequence(&mut sequence)
+        .return_once(|_| Ok(()));
+    client
+        .expect_insert_unsafe_payload()
+        .times(1)
+        .in_sequence(&mut sequence)
+        .return_once(move |_| Ok(inserted_head));
 
     let rollup_config = Arc::new(base_common_genesis::RollupConfig {
         block_time,
@@ -200,7 +213,7 @@ async fn test_on_time_or_late_insert_starts_child_build_immediately(#[case] seco
     actor.builder.rollup_config = Arc::clone(&rollup_config);
     actor.engine_client = engine_client;
     actor.rollup_config = rollup_config;
-    actor.unsafe_payload_gossip_client = gossip;
+    actor.unsafe_payload_gossip_client = Arc::new(gossip);
 
     let cancellation_token = actor.cancellation_token.clone();
     let actor_task = tokio::spawn(actor.start(()));
@@ -343,7 +356,7 @@ async fn test_early_insert_defers_child_build_until_parent_timestamp() {
     actor.builder.rollup_config = Arc::clone(&rollup_config);
     actor.engine_client = engine_client;
     actor.rollup_config = rollup_config;
-    actor.unsafe_payload_gossip_client = gossip;
+    actor.unsafe_payload_gossip_client = Arc::new(gossip);
 
     let cancellation_token = actor.cancellation_token.clone();
     let actor_task = tokio::spawn(actor.start(()));
@@ -431,7 +444,7 @@ async fn schedule_delay_only_paces_isolated_seal_and_child_build(#[case] mode: N
     actor.builder.origin_selector = origin_selector;
     actor.builder.rollup_config = Arc::clone(&rollup_config);
     actor.engine_client = engine_client;
-    actor.unsafe_payload_gossip_client = gossip;
+    actor.unsafe_payload_gossip_client = Arc::new(gossip);
     // Tokio time is paused but SystemTime is not; leave slack for a busy test runner.
     actor.schedule_delay = SystemTime::now()
         .duration_since(
@@ -545,7 +558,7 @@ async fn test_stop_discards_queued_parent_and_restart_builds_immediately_on_fres
     actor.builder.rollup_config = Arc::clone(&rollup_config);
     actor.engine_client = engine_client;
     actor.rollup_config = rollup_config;
-    actor.unsafe_payload_gossip_client = gossip;
+    actor.unsafe_payload_gossip_client = Arc::new(gossip);
 
     let cancellation_token = actor.cancellation_token.clone();
     let actor_task = tokio::spawn(actor.start(()));
@@ -1036,14 +1049,11 @@ async fn test_private_sealer_only_inserts() {
     let mut conductor = MockConductor::new();
     conductor.expect_commit_unsafe_payload().times(0);
 
-    let mut gossip = MockUnsafePayloadGossipClient::new();
-    gossip.expect_schedule_execution_payload_gossip().times(0);
-
     let mut engine = MockSequencerEngineClient::new();
     engine.expect_insert_unsafe_payload().times(1).return_once(|_| Ok(L2BlockInfo::default()));
 
     let mut sealer = PayloadSealer::new_private(envelope, "shadow");
-    let result = sealer.step(&Some(conductor), &gossip, &engine).await;
+    let result = sealer.step(&Some(conductor), &engine).await;
 
     assert_eq!(result.unwrap(), SealStepOutcome::Inserted(L2BlockInfo::default()));
     assert_eq!(sealer.state, SealState::Private);
@@ -1056,9 +1066,6 @@ async fn test_private_sealer_insert_failure_stays_private() {
     let mut conductor = MockConductor::new();
     conductor.expect_commit_unsafe_payload().times(0);
 
-    let mut gossip = MockUnsafePayloadGossipClient::new();
-    gossip.expect_schedule_execution_payload_gossip().times(0);
-
     let mut engine = MockSequencerEngineClient::new();
     engine
         .expect_insert_unsafe_payload()
@@ -1066,7 +1073,7 @@ async fn test_private_sealer_insert_failure_stays_private() {
         .return_once(|_| Err(EngineClientError::RequestError("channel closed".to_string())));
 
     let mut sealer = PayloadSealer::new_private(envelope, "shadow");
-    let result = sealer.step(&Some(conductor), &gossip, &engine).await;
+    let result = sealer.step(&Some(conductor), &engine).await;
 
     assert!(matches!(result.unwrap_err(), SealStepError::Insert(_)));
     assert_eq!(sealer.state, SealState::Private);
@@ -1076,9 +1083,6 @@ async fn test_private_sealer_insert_failure_stays_private() {
 async fn test_sealer_full_pipeline_no_conductor() {
     let envelope = dummy_envelope();
 
-    let mut gossip = MockUnsafePayloadGossipClient::new();
-    gossip.expect_schedule_execution_payload_gossip().times(1).return_once(|_| Ok(()));
-
     let mut engine = MockSequencerEngineClient::new();
     engine.expect_insert_unsafe_payload().times(1).return_once(|_| Ok(L2BlockInfo::default()));
 
@@ -1087,15 +1091,11 @@ async fn test_sealer_full_pipeline_no_conductor() {
 
     assert_eq!(sealer.state, SealState::Sealed);
 
-    let result = sealer.step(&conductor, &gossip, &engine).await;
-    assert_eq!(result.unwrap(), SealStepOutcome::Pending);
+    let result = sealer.step(&conductor, &engine).await;
+    assert_eq!(result.unwrap(), SealStepOutcome::Committed);
     assert_eq!(sealer.state, SealState::Committed);
 
-    let result = sealer.step(&conductor, &gossip, &engine).await;
-    assert_eq!(result.unwrap(), SealStepOutcome::Pending);
-    assert_eq!(sealer.state, SealState::Gossiped);
-
-    let result = sealer.step(&conductor, &gossip, &engine).await;
+    let result = sealer.step(&conductor, &engine).await;
     assert_eq!(result.unwrap(), SealStepOutcome::Inserted(L2BlockInfo::default()));
 }
 
@@ -1106,24 +1106,17 @@ async fn test_sealer_full_pipeline_with_conductor() {
     let mut conductor = MockConductor::new();
     conductor.expect_commit_unsafe_payload().times(1).return_once(|_| Ok(()));
 
-    let mut gossip = MockUnsafePayloadGossipClient::new();
-    gossip.expect_schedule_execution_payload_gossip().times(1).return_once(|_| Ok(()));
-
     let mut engine = MockSequencerEngineClient::new();
     engine.expect_insert_unsafe_payload().times(1).return_once(|_| Ok(L2BlockInfo::default()));
 
     let conductor = Some(conductor);
     let mut sealer = PayloadSealer::new(envelope);
 
-    let result = sealer.step(&conductor, &gossip, &engine).await;
-    assert_eq!(result.unwrap(), SealStepOutcome::Pending);
+    let result = sealer.step(&conductor, &engine).await;
+    assert_eq!(result.unwrap(), SealStepOutcome::Committed);
     assert_eq!(sealer.state, SealState::Committed);
 
-    let result = sealer.step(&conductor, &gossip, &engine).await;
-    assert_eq!(result.unwrap(), SealStepOutcome::Pending);
-    assert_eq!(sealer.state, SealState::Gossiped);
-
-    let result = sealer.step(&conductor, &gossip, &engine).await;
+    let result = sealer.step(&conductor, &engine).await;
     assert_eq!(result.unwrap(), SealStepOutcome::Inserted(L2BlockInfo::default()));
 }
 
@@ -1134,46 +1127,20 @@ async fn test_sealer_conductor_failure_stays_sealed() {
     let mut conductor = MockConductor::new();
     conductor.expect_commit_unsafe_payload().times(1).return_once(|_| Err(conductor_rpc_error()));
 
-    let gossip = MockUnsafePayloadGossipClient::new();
     let engine = MockSequencerEngineClient::new();
 
     let conductor = Some(conductor);
     let mut sealer = PayloadSealer::new(envelope);
 
-    let result = sealer.step(&conductor, &gossip, &engine).await;
+    let result = sealer.step(&conductor, &engine).await;
     assert!(result.is_err());
     assert!(matches!(result.unwrap_err(), SealStepError::Conductor(_)));
     assert_eq!(sealer.state, SealState::Sealed);
 }
 
 #[tokio::test]
-async fn test_sealer_gossip_failure_stays_committed() {
+async fn test_sealer_insert_failure_stays_committed() {
     let envelope = dummy_envelope();
-
-    let mut gossip = MockUnsafePayloadGossipClient::new();
-    gossip.expect_schedule_execution_payload_gossip().times(1).return_once(|_| {
-        Err(UnsafePayloadGossipClientError::RequestError("channel closed".to_string()))
-    });
-
-    let engine = MockSequencerEngineClient::new();
-    let conductor: Option<MockConductor> = None;
-    let mut sealer = PayloadSealer::new(envelope);
-
-    let _ = sealer.step(&conductor, &gossip, &engine).await.unwrap();
-    assert_eq!(sealer.state, SealState::Committed);
-
-    let result = sealer.step(&conductor, &gossip, &engine).await;
-    assert!(result.is_err());
-    assert!(matches!(result.unwrap_err(), SealStepError::Gossip(_)));
-    assert_eq!(sealer.state, SealState::Committed);
-}
-
-#[tokio::test]
-async fn test_sealer_insert_failure_stays_gossiped() {
-    let envelope = dummy_envelope();
-
-    let mut gossip = MockUnsafePayloadGossipClient::new();
-    gossip.expect_schedule_execution_payload_gossip().times(1).return_once(|_| Ok(()));
 
     let mut engine = MockSequencerEngineClient::new();
     engine
@@ -1184,14 +1151,107 @@ async fn test_sealer_insert_failure_stays_gossiped() {
     let conductor: Option<MockConductor> = None;
     let mut sealer = PayloadSealer::new(envelope);
 
-    let _ = sealer.step(&conductor, &gossip, &engine).await.unwrap();
-    let _ = sealer.step(&conductor, &gossip, &engine).await.unwrap();
-    assert_eq!(sealer.state, SealState::Gossiped);
+    let _ = sealer.step(&conductor, &engine).await.unwrap();
+    assert_eq!(sealer.state, SealState::Committed);
 
-    let result = sealer.step(&conductor, &gossip, &engine).await;
+    let result = sealer.step(&conductor, &engine).await;
     assert!(result.is_err());
     assert!(matches!(result.unwrap_err(), SealStepError::Insert(_)));
-    assert_eq!(sealer.state, SealState::Gossiped);
+    assert_eq!(sealer.state, SealState::Committed);
+}
+
+#[rstest]
+#[case::drain_after_insert(false, false)]
+#[case::drain_while_inserting(true, false)]
+#[case::shutdown(false, true)]
+#[tokio::test(start_paused = true)]
+async fn test_full_gossip_queue_does_not_block_insert_or_stop(
+    #[case] drain_before_ack: bool,
+    #[case] shut_down: bool,
+) {
+    let (gossip_tx, mut gossip_rx) = mpsc::channel(1);
+    let mut previous = dummy_envelope();
+    let BaseExecutionPayload::V1(payload) = &mut previous.execution_payload else {
+        unreachable!("fixture is V1");
+    };
+    payload.block_number = 0;
+    gossip_tx.try_send(previous).unwrap();
+
+    let (admin_tx, admin_rx) = mpsc::channel(1);
+    let (stop_tx, stop_rx) = oneshot::channel();
+    admin_tx.try_send(SequencerAdminQuery::StopSequencer(stop_tx)).unwrap();
+    let (engine_tx, mut engine_rx) = mpsc::channel(1);
+    let (head_tx, head_rx) = watch::channel(head_at(0));
+    let (_state_tx, state_rx) = watch::channel(EngineState::default());
+    let engine = QueuedSequencerEngineClient::new(engine_tx, head_rx, state_rx);
+
+    let mut actor = test_actor_with_clients(
+        engine,
+        QueuedUnsafePayloadGossipClient::new(gossip_tx),
+        RollupConfig { block_time: 2, ..Default::default() },
+    );
+    actor.admin_api_rx = admin_rx;
+    actor.sealer = Some(PayloadSealer::new(dummy_envelope()));
+    let cancellation = actor.cancellation_token.clone();
+    let task = tokio::spawn(actor.start(()));
+
+    let Some(EngineActorRequest::ResetRequest(reset)) = engine_rx.recv().await else {
+        panic!("expected initial reset request");
+    };
+    reset.result_tx.send(Ok(())).await.unwrap();
+    let Some(EngineActorRequest::ProcessLocalUnsafeL2BlockRequest(insert)) =
+        tokio::time::timeout(Duration::from_secs(1), engine_rx.recv()).await.unwrap()
+    else {
+        panic!("expected local insertion before draining the gossip queue");
+    };
+    assert_eq!(insert.envelope.execution_payload.block_number(), 1);
+    let drain = async |gossip_rx: &mut mpsc::Receiver<BaseExecutionPayloadEnvelope>| {
+        assert_eq!(gossip_rx.recv().await.unwrap().execution_payload.block_number(), 0);
+        let handed_off =
+            tokio::time::timeout(Duration::from_secs(1), gossip_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(handed_off.execution_payload.block_number(), 1);
+    };
+    if drain_before_ack {
+        drain(&mut gossip_rx).await;
+    }
+
+    let inserted_head = head_at_with_hash(1, B256::with_last_byte(1));
+    head_tx.send(inserted_head).unwrap();
+    insert.result_tx.unwrap().send(Ok(inserted_head)).await.expect("original insert still pending");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), stop_rx).await.unwrap().unwrap().unwrap(),
+        inserted_head.hash()
+    );
+    assert!(matches!(engine_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+    if !shut_down && !drain_before_ack {
+        drain(&mut gossip_rx).await;
+    }
+    cancellation.cancel();
+    task.await.unwrap().unwrap();
+    if shut_down {
+        assert_eq!(gossip_rx.recv().await.unwrap().execution_payload.block_number(), 0);
+    }
+    assert!(gossip_rx.recv().await.is_none(), "unexpected send after shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_closed_gossip_queue_reports_failure_after_insert() {
+    let (gossip_tx, gossip_rx) = mpsc::channel(1);
+    drop(gossip_rx);
+    let mut engine = MockSequencerEngineClient::new();
+    engine.expect_reset_engine_forkchoice().times(1).return_once(|_| Ok(()));
+    engine.expect_insert_unsafe_payload().times(1).return_once(|_| Ok(head_at(1)));
+
+    let mut actor = test_actor_with_clients(
+        engine,
+        QueuedUnsafePayloadGossipClient::new(gossip_tx),
+        RollupConfig { block_time: 2, ..Default::default() },
+    );
+    actor.sealer = Some(PayloadSealer::new(dummy_envelope()));
+
+    let result = tokio::time::timeout(Duration::from_secs(1), actor.start(())).await.unwrap();
+    assert!(matches!(result, Err(SequencerActorError::PayloadGossip(_))));
 }
 
 const SEAL_RETRY_WINDOW: Duration = Duration::from_secs(1);
@@ -1201,7 +1261,6 @@ const SPINNING_SEAL_ATTEMPTS: usize = 1_000;
 #[derive(Debug, Clone, Copy)]
 enum FailingSealStep {
     Commit(fn() -> ConductorError),
-    Gossip,
     Insert,
 }
 
@@ -1227,12 +1286,6 @@ fn failing_seal_actor(step: FailingSealStep, attempts: Arc<AtomicUsize>) -> Test
             });
             actor.conductor = Some(conductor);
         }
-        FailingSealStep::Gossip => {
-            gossip.expect_schedule_execution_payload_gossip().returning(move |_| {
-                record_attempt();
-                Err(UnsafePayloadGossipClientError::RequestError("channel closed".to_string()))
-            });
-        }
         FailingSealStep::Insert => {
             gossip.expect_schedule_execution_payload_gossip().times(1).return_once(|_| Ok(()));
             engine.expect_insert_unsafe_payload().returning(move |_| {
@@ -1248,14 +1301,13 @@ fn failing_seal_actor(step: FailingSealStep, attempts: Arc<AtomicUsize>) -> Test
     actor.builder.rollup_config = Arc::clone(&rollup_config);
     actor.engine_client = engine;
     actor.rollup_config = rollup_config;
-    actor.unsafe_payload_gossip_client = gossip;
+    actor.unsafe_payload_gossip_client = Arc::new(gossip);
     actor.sealer = Some(PayloadSealer::new(dummy_envelope()));
     actor
 }
 
 #[rstest]
 #[case::commit(FailingSealStep::Commit(conductor_rpc_error))]
-#[case::gossip(FailingSealStep::Gossip)]
 #[case::insert(FailingSealStep::Insert)]
 #[tokio::test(start_paused = true)]
 async fn test_failed_seal_step_retries_are_paced(#[case] step: FailingSealStep) {
@@ -1320,7 +1372,6 @@ async fn test_failed_seal_step_retries_are_paced(#[case] step: FailingSealStep) 
     false
 )]
 #[case::commit_timed_out(FailingSealStep::Commit(|| ConductorError::Rpc(ClientError::RequestTimeout)), false)]
-#[case::committed_not_gossiped(FailingSealStep::Gossip, false)]
 #[case::committed_not_inserted(FailingSealStep::Insert, false)]
 #[tokio::test(start_paused = true)]
 async fn test_stop_drops_only_uncommitted_failing_seal(
