@@ -686,6 +686,7 @@ impl<Txs> Builder<'_, Txs> {
                 block_hash: sealed_block.hash(),
                 block_number: block_num,
                 payload_id: ctx.payload_id().to_string(),
+                id: { "validity_order_digest" => order_digest },
                 data: {
                     "inclusion_signal" => "builder_finalized_payload",
                     "validity_order_digest" => order_digest,
@@ -2467,6 +2468,43 @@ mod tests {
         assert_eq!(transaction_events[1].block_hash, Some(payload.block().hash()));
         assert_eq!(transaction_events[1].data["inclusion_signal"], "builder_finalized_payload");
         assert_eq!(transaction_events[0].data["builder_mode"], "native");
+    }
+
+    #[test]
+    fn sealed_inclusion_ids_distinguish_orders_but_deduplicate_replays() {
+        let capture = TransactionEventCapture::install();
+        let transaction = pool_transaction_to(0, Address::repeat_byte(0x7d), U256::ZERO);
+        let hash = *transaction.hash();
+        let sender = transaction.sender();
+        for op in
+            [ValidityOperator::Equal, ValidityOperator::LessThanOrEqual, ValidityOperator::Equal]
+        {
+            let order = transaction.clone().with_validity_predicates(vec![
+                ValidityPredicate::BlockNumber { op, value: U256::ONE },
+            ]);
+            let BuildOutcomeKind::Freeze(payload) = build_parkable_pool_payload(
+                pool_payload_context(DENIM_TIMESTAMP),
+                TestParkableTransactions::new(vec![order]),
+                &[sender],
+            ) else {
+                panic!("Denim payload must freeze")
+            };
+            assert_eq!(*payload.block().body().transactions[0].tx_hash(), hash);
+        }
+        let events: Vec<_> = capture
+            .events()
+            .into_iter()
+            .filter(|e| {
+                e.tx_hash == Some(hash) && e.event_type == TransactionEventType::BuilderIncluded
+            })
+            .collect();
+        assert_eq!(events.len(), 3);
+        for event in &events[1..] {
+            assert_eq!(event.block_hash, events[0].block_hash);
+            assert_eq!(event.payload_id, events[0].payload_id);
+        }
+        assert_ne!(events[0].event_id, events[1].event_id);
+        assert_eq!(events[0].event_id, events[2].event_id);
     }
 
     #[test]
