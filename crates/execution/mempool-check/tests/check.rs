@@ -62,6 +62,18 @@ fn alice() -> PrivateKeySigner {
     signer(0xa1)
 }
 
+/// What each sender and payer of these tests holds: more than any of their transactions costs.
+const FUNDS: U256 = U256::from_limbs([0, 0, 1, 0]);
+
+/// A state in which the senders and payers of these tests can pay for their transactions.
+fn funded() -> MemoryState {
+    let mut state = MemoryState::default();
+    for account in [alice().address(), carol().address()] {
+        state.fund(account, FUNDS);
+    }
+    state
+}
+
 const fn check() -> Check {
     Check::new(CheckConfig::new(CHAIN_ID))
 }
@@ -80,20 +92,40 @@ fn submit(raw: Bytes) -> Submission {
     Submission { raw, sender: None, validity: Validity::default() }
 }
 
+/// Checks `submission` with `check`, and holds [`Check::shape`] to the same answer on every
+/// fixture of these tests: it accepts what the check accepts, with the same sender, and refuses
+/// with the check's own reason the rules it covers.
+fn check_with(
+    check: &Check,
+    head: &Head,
+    state: &MemoryState,
+    submission: Submission,
+) -> Result<Checked<PooledTx>, CheckError> {
+    let shaped = check.shape(&submission);
+    let result = check.check(head, state, submission);
+    match (&shaped, &result) {
+        (Ok(shaped), Ok(checked)) => assert_eq!(shaped.sender, checked.facts().sender()),
+        (Err(shaped), Err(CheckError::Invalid(invalid))) => assert_eq!(shaped, invalid),
+        (Ok(_), Err(_)) => {}
+        (Err(shaped), _) => panic!("shape refuses ({shaped}) what the check does not"),
+    }
+    result
+}
+
 fn run(
     head: &Head,
     state: &MemoryState,
     submission: Submission,
 ) -> Result<Checked<PooledTx>, CheckError> {
-    check().check(head, state, submission)
+    check_with(&check(), head, state, submission)
 }
 
 fn accept(submission: Submission) -> Checked<PooledTx> {
-    run(&head(), &MemoryState::default(), submission).expect("accepted")
+    run(&head(), &funded(), submission).expect("accepted")
 }
 
 fn refuse_with(check: &Check, head: &Head, state: &MemoryState, submission: Submission) -> Invalid {
-    match check.check(head, state, submission) {
+    match check_with(check, head, state, submission) {
         Err(CheckError::Invalid(invalid)) => invalid,
         Err(error) => panic!("not final: {error}"),
         Ok(checked) => panic!("accepted {:?}", checked.facts()),
@@ -102,7 +134,7 @@ fn refuse_with(check: &Check, head: &Head, state: &MemoryState, submission: Subm
 
 /// The refusal of a transaction a later head may accept.
 fn retry_with(head: &Head, state: &MemoryState, submission: Submission) -> Retryable {
-    match check().check(head, state, submission) {
+    match run(head, state, submission) {
         Err(CheckError::Retryable(retryable)) => retryable,
         Err(error) => panic!("not retryable: {error}"),
         Ok(checked) => panic!("accepted {:?}", checked.facts()),
@@ -110,7 +142,7 @@ fn retry_with(head: &Head, state: &MemoryState, submission: Submission) -> Retry
 }
 
 fn refuse(submission: Submission) -> Invalid {
-    refuse_with(&check(), &head(), &MemoryState::default(), submission)
+    refuse_with(&check(), &head(), &funded(), submission)
 }
 
 fn eip1559() -> TxEip1559 {
@@ -144,8 +176,7 @@ fn execution_fees(head: &Head, raw: &[u8], gas: u64, fee_cap: u128) -> U256 {
 
 #[test]
 fn eip1559_reduces_to_its_facts_and_reads() {
-    let mut state = MemoryState::default();
-    state.fund(alice().address(), U256::from(5));
+    let mut state = funded();
     state.set_nonce(alice().address(), 2);
     let raw = sign(&alice(), eip1559());
     let checked = run(&head(), &state, submit(raw.clone())).unwrap();
@@ -168,7 +199,7 @@ fn eip1559_reduces_to_its_facts_and_reads() {
     assert_eq!(fees.l1_units, head().l1_units(&raw));
     let reads = checked.reads();
     assert_eq!(reads.account(alice().address()).map(|state| state.nonce), Some(2));
-    assert_eq!(reads.account(alice().address()).map(|state| state.balance), Some(U256::from(5)));
+    assert_eq!(reads.account(alice().address()).map(|state| state.balance), Some(FUNDS));
     assert_eq!(checked.tx().sender(), alice().address());
     assert_eq!(checked.tx().raw(), &raw);
 }
@@ -182,7 +213,7 @@ fn classic_cost_is_what_execution_charges() {
     {
         let head = head_at(upgrade);
         let raw = sign(&alice(), eip1559());
-        let checked = run(&head, &MemoryState::default(), submit(raw.clone())).unwrap();
+        let checked = run(&head, &funded(), submit(raw.clone())).unwrap();
         let expected = execution_fees(&head, &raw, 50_000, 10 * GWEI) + U256::from(1_000);
         assert_eq!(checked.facts().cost(0, &head.prices()), expected, "{upgrade:?}");
     }
@@ -274,7 +305,7 @@ fn eip7702_names_its_authorities() {
 #[test]
 fn eip7702_names_only_authorities_it_can_apply() {
     let (carol, dave, erin, frank) = (signer(0xc0), signer(0xd0), signer(0xe0), signer(0xf0));
-    let mut state = MemoryState::default();
+    let mut state = funded();
     state.set_nonce(carol.address(), 1);
     state.set_nonce(dave.address(), 1);
     state.set_code(erin.address(), Bytes::from_static(&[0x60, 0x00]));
@@ -298,16 +329,10 @@ fn eip7702_names_only_authorities_it_can_apply() {
 fn eip7702_rules() {
     let one = vec![authorization(&signer(0xc0), CHAIN_ID)];
     let isthmus = head_at(BaseUpgrade::Isthmus);
-    assert!(
-        run(&isthmus, &MemoryState::default(), submit(sign(&alice(), eip7702(one.clone()))))
-            .is_ok()
-    );
+    assert!(run(&isthmus, &funded(), submit(sign(&alice(), eip7702(one.clone())))).is_ok());
     let jovian_raw = sign(&alice(), eip7702(one));
     let holocene = head_at(BaseUpgrade::Holocene);
-    assert_eq!(
-        retry_with(&holocene, &MemoryState::default(), submit(jovian_raw)),
-        Retryable::TypeNotActive
-    );
+    assert_eq!(retry_with(&holocene, &funded(), submit(jovian_raw)), Retryable::TypeNotActive);
     assert_eq!(
         refuse(submit(sign(&alice(), eip7702(Vec::new())))),
         Invalid::EmptyAuthorizationList
@@ -323,7 +348,7 @@ fn eip7702_rules() {
 
 #[test]
 fn senders_hold_no_code_but_a_delegation() {
-    let mut state = MemoryState::default();
+    let mut state = funded();
     let raw = sign(&alice(), eip1559());
     // A node reporting the hash of empty code for an account without code.
     state.accounts.entry(alice().address()).or_default().code_hash = CodeHash::new(KECCAK256_EMPTY);
@@ -383,7 +408,7 @@ fn classic_stateless_rules() {
     assert!(
         run(
             &head(),
-            &MemoryState::default(),
+            &funded(),
             submit(sign(&alice(), TxEip1559 { input: vec![1; 49_152].into(), ..create }))
         )
         .is_ok()
@@ -401,17 +426,13 @@ fn classic_stateless_rules() {
         TxEip1559 { input: vec![1; 1_000].into(), gas_limit: 21_000 + 16_000, ..eip1559() };
     assert_eq!(refuse_tx(calldata.clone()), Invalid::IntrinsicGasTooLow);
     assert!(
-        run(
-            &head_at(BaseUpgrade::Holocene),
-            &MemoryState::default(),
-            submit(sign(&alice(), calldata.clone()))
-        )
-        .is_ok()
+        run(&head_at(BaseUpgrade::Holocene), &funded(), submit(sign(&alice(), calldata.clone())))
+            .is_ok()
     );
     assert!(
         run(
             &head(),
-            &MemoryState::default(),
+            &funded(),
             submit(sign(&alice(), TxEip1559 { gas_limit: 21_000 + 40_000, ..calldata }))
         )
         .is_ok()
@@ -425,16 +446,16 @@ fn gas_caps() {
     let at = |gas_limit| sign(&alice(), TxEip1559 { gas_limit, ..eip1559() });
     let cap = 16_777_216;
     assert_eq!(refuse(submit(at(cap + 1))), Invalid::GasAboveTxCap { gas: cap + 1, cap });
-    assert!(run(&head(), &MemoryState::default(), submit(at(cap))).is_ok());
+    assert!(run(&head(), &funded(), submit(at(cap))).is_ok());
     let jovian = head_at(BaseUpgrade::Jovian);
-    assert!(run(&jovian, &MemoryState::default(), submit(at(cap + 1))).is_ok());
+    assert!(run(&jovian, &funded(), submit(at(cap + 1))).is_ok());
     assert_eq!(
-        retry_with(&jovian, &MemoryState::default(), submit(at(BLOCK_GAS + 1))),
+        retry_with(&jovian, &funded(), submit(at(BLOCK_GAS + 1))),
         Retryable::GasAboveBlockLimit { gas: BLOCK_GAS + 1, limit: BLOCK_GAS }
     );
     let node = Check::new(CheckConfig { max_tx_gas: Some(40_000), ..CheckConfig::new(CHAIN_ID) });
     assert_eq!(
-        refuse_with(&node, &head(), &MemoryState::default(), submit(at(50_000))),
+        refuse_with(&node, &head(), &funded(), submit(at(50_000))),
         Invalid::GasAboveTxCap { gas: 50_000, cap: 40_000 }
     );
 }
@@ -442,12 +463,12 @@ fn gas_caps() {
 #[test]
 fn minimum_priority_fee() {
     let node = Check::new(CheckConfig { min_priority_fee: 2 * GWEI, ..CheckConfig::new(CHAIN_ID) });
-    let state = MemoryState::default();
+    let state = funded();
     let tip = |max_priority_fee_per_gas| {
         submit(sign(&alice(), TxEip1559 { max_priority_fee_per_gas, ..eip1559() }))
     };
     assert_eq!(refuse_with(&node, &head(), &state, tip(GWEI)), Invalid::PriorityFeeBelowMinimum);
-    assert!(node.check(&head(), &state, tip(2 * GWEI)).is_ok());
+    assert!(check_with(&node, &head(), &state, tip(2 * GWEI)).is_ok());
 }
 
 #[test]
@@ -459,11 +480,11 @@ fn da_footprint_fits_the_block() {
     let footprint = small.da_footprint(&raw);
     assert!(footprint > 200_000);
     assert_eq!(
-        retry_with(&small, &MemoryState::default(), submit(raw.clone())),
+        retry_with(&small, &funded(), submit(raw.clone())),
         Retryable::DaFootprint { footprint, limit: 200_000 }
     );
     let isthmus = Head::new(HEAD, NOW_MS, 200_000, BaseUpgrade::Isthmus, l1_fees()).unwrap();
-    assert!(run(&isthmus, &MemoryState::default(), submit(raw)).is_ok());
+    assert!(run(&isthmus, &funded(), submit(raw)).is_ok());
 }
 
 /// A malleable (high-`s`) signature does not recover a sender.
@@ -485,7 +506,9 @@ fn malleable_signatures_are_refused() {
 fn trusted_senders_are_not_recovered_again() {
     let raw = sign(&alice(), eip1559());
     let forwarded = Submission { sender: Some(BOB), ..submit(raw) };
-    let checked = accept(forwarded);
+    let mut state = funded();
+    state.fund(BOB, FUNDS);
+    let checked = run(&head(), &state, forwarded).unwrap();
     assert_eq!(checked.facts().sender(), BOB);
     assert!(checked.reads().account(BOB).is_some());
 }
@@ -546,7 +569,7 @@ fn carol() -> PrivateKeySigner {
 
 #[test]
 fn base_transaction_reduces_to_its_facts_and_reads() {
-    let mut state = MemoryState::default();
+    let mut state = funded();
     state.set_nonce(alice().address(), 4);
     let tx = TxBase {
         nonce_sequence: 4,
@@ -590,7 +613,7 @@ fn sponsored_cost_is_what_execution_charges_each_account() {
     let payer_auth_cost = IntrinsicGas::compute(&signed, alice().address()).payer_auth_cost;
     assert!(payer_auth_cost > 0);
     let raw = encode(signed);
-    let checked = run(&head(), &MemoryState::default(), submit(raw.clone())).unwrap();
+    let checked = run(&head(), &funded(), submit(raw.clone())).unwrap();
     let facts = checked.facts();
     let prices = head().prices();
     let gas = 200_000 + payer_auth_cost;
@@ -656,12 +679,9 @@ fn nonce_free_transactions_use_their_one_time_id() {
     assert_eq!(checked.facts().window(), Window { first_ms: 0, last_ms: NOW_MS + window - 1 });
 
     let too_far = submit(encode(eoa(nonce_free(NOW_MS + window + 1))));
-    assert_eq!(
-        retry_with(&head(), &MemoryState::default(), too_far.clone()),
-        Retryable::NonceFreeExpiryTooFar
-    );
+    assert_eq!(retry_with(&head(), &funded(), too_far.clone()), Retryable::NonceFreeExpiryTooFar);
     let later = Head::new(HEAD, NOW_MS + 1, BLOCK_GAS, BaseUpgrade::Everest, l1_fees()).unwrap();
-    assert!(run(&later, &MemoryState::default(), too_far).is_ok(), "a later head accepts it");
+    assert!(run(&later, &funded(), too_far).is_ok(), "a later head accepts it");
     let malformed = Invalid::Window(TxBaseTimestampError::NonceFreeMalformed);
     assert_eq!(refuse(submit(encode(eoa(nonce_free(0))))), malformed);
     let sequenced = TxBase { nonce_sequence: 1, ..nonce_free(NOW_MS + 1_000) };
@@ -677,7 +697,7 @@ fn recorded_one_time_ids_are_refused_until_they_expire() {
     };
     let seen = NonceManagerSlots::expiring_nonce_seen_slot(tx.replay_id(alice().address()));
     let raw = encode(eoa(tx));
-    let mut state = MemoryState::default();
+    let mut state = funded();
     state.set_storage(NonceManagerSlots::ADDRESS, seen, U256::from(NOW_MS + 1));
     assert_eq!(refuse_with(&check(), &head(), &state, submit(raw.clone())), Invalid::Replayed);
     state.set_storage(NonceManagerSlots::ADDRESS, seen, U256::from(NOW_MS));
@@ -689,7 +709,7 @@ fn delegations() {
     let delegation = vec![AccountChange::Delegation(Delegation { target: BOB })];
     let tx = TxBase { account_changes: delegation, ..base_tx() };
     let raw = encode(eoa(tx.clone()));
-    let mut state = MemoryState::default();
+    let mut state = funded();
     let mut designator = vec![0xef, 0x01, 0x00];
     designator.extend_from_slice(Address::repeat_byte(0xdd).as_slice());
     state.set_code(alice().address(), designator.into());
@@ -712,7 +732,7 @@ fn base_transaction_rules() {
     let refuse_tx = |tx: TxBase| refuse(submit(encode(eoa(tx))));
     let jovian = head_at(BaseUpgrade::Jovian);
     assert_eq!(
-        retry_with(&jovian, &MemoryState::default(), submit(encode(eoa(base_tx())))),
+        retry_with(&jovian, &funded(), submit(encode(eoa(base_tx())))),
         Retryable::TypeNotActive
     );
     assert_eq!(
@@ -763,12 +783,8 @@ fn the_gas_cap_includes_payer_authentication() {
         Invalid::GasAboveTxCap { gas: cap + payer_auth_cost, cap }
     );
     assert!(
-        run(
-            &head(),
-            &MemoryState::default(),
-            submit(encode(eoa(TxBase { gas_limit: cap, ..base_tx() })))
-        )
-        .is_ok()
+        run(&head(), &funded(), submit(encode(eoa(TxBase { gas_limit: cap, ..base_tx() }))))
+            .is_ok()
     );
 }
 
@@ -806,7 +822,7 @@ fn predicates() -> Vec<Predicate> {
 /// name at its head.
 #[test]
 fn predicates_become_conditions_with_their_reads() {
-    let mut state = MemoryState::default();
+    let mut state = funded();
     state.fund(Address::repeat_byte(0x22), U256::from(11));
     state.set_storage(Address::repeat_byte(0x33), U256::from(7), U256::from(0x101));
     for raw in [sign(&alice(), eip1559()), encode(eoa(base_tx()))] {
@@ -847,7 +863,7 @@ fn signed_predicates() {
         signature_mode: SignatureMode::Required,
         ..CheckConfig::new(CHAIN_ID)
     });
-    let state = MemoryState::default();
+    let state = funded();
     for (signed_by, raw) in
         [(alice(), sign(&alice(), eip1559())), (alice(), encode(eoa(base_tx())))]
     {
@@ -858,7 +874,7 @@ fn signed_predicates() {
             validity: Validity { predicates: predicates(), signature },
             ..submit(raw.clone())
         };
-        assert!(node.check(&head(), &state, with(Some(signature))).is_ok());
+        assert!(check_with(&node, &head(), &state, with(Some(signature))).is_ok());
         assert_eq!(
             refuse_with(&node, &head(), &state, with(None)),
             Invalid::Validity(ValidityError::MissingSignature)
@@ -870,7 +886,7 @@ fn signed_predicates() {
         );
         let forwarded = Submission { sender: Some(alice().address()), ..with(Some(forged)) };
         assert!(
-            node.check(&head(), &state, forwarded).is_ok(),
+            check_with(&node, &head(), &state, forwarded).is_ok(),
             "trusted forwards are not re-verified"
         );
     }
@@ -913,4 +929,77 @@ fn predicate_signatures_are_verified_before_state() {
             Err(CheckError::Invalid(Invalid::Validity(ValidityError::InvalidSignature)))
         ));
     }
+}
+
+// The stateless part, and funds.
+
+/// The rules that need neither head nor state come first, so a transaction that breaks one of
+/// them and a rule of the head is refused for good: an unauthorized Base transaction or an
+/// empty EIP-7702 authorization list before their fork, and a forged predicate signature on a
+/// transaction above the block gas limit.
+#[test]
+fn stateless_rules_come_before_the_head() {
+    let tx = TxBase { sender: Some(alice().address()), ..base_tx() };
+    let forged =
+        TxBaseSigned::new(tx.clone(), named_k1(&carol(), tx.sender_signature_hash()), Bytes::new());
+    let jovian = head_at(BaseUpgrade::Jovian);
+    assert_eq!(
+        refuse_with(&check(), &jovian, &funded(), submit(encode(forged))),
+        Invalid::Auth(TxAuthError::SignerMismatch)
+    );
+    let holocene = head_at(BaseUpgrade::Holocene);
+    assert_eq!(
+        refuse_with(&check(), &holocene, &funded(), submit(sign(&alice(), eip7702(Vec::new())))),
+        Invalid::EmptyAuthorizationList
+    );
+    let node = Check::new(CheckConfig {
+        signature_mode: SignatureMode::Required,
+        ..CheckConfig::new(CHAIN_ID)
+    });
+    let raw = sign(&alice(), TxEip1559 { gas_limit: BLOCK_GAS + 1, ..eip1559() });
+    let hash = *BasePooledTransaction::decode_2718_exact(&raw).unwrap().hash();
+    let digest = Validity::signing_hash(CHAIN_ID, hash, &predicates());
+    let validity = Validity {
+        predicates: predicates(),
+        signature: Some(carol().sign_hash_sync(&digest).unwrap()),
+    };
+    assert_eq!(
+        refuse_with(&node, &head(), &funded(), Submission { validity, ..submit(raw) }),
+        Invalid::Validity(ValidityError::InvalidSignature)
+    );
+}
+
+/// An account that cannot pay for the transaction alone at the head is refused for now, with
+/// what it holds and what the transaction can take; the sponsor of a Base transaction is held
+/// to its fees, and a balance of exactly the cost is enough.
+#[test]
+fn accounts_that_cannot_pay_are_refused_for_now() {
+    let raw = sign(&alice(), eip1559());
+    let needed = execution_fees(&head(), &raw, 50_000, 10 * GWEI) + U256::from(1_000);
+    let mut state = MemoryState::default();
+    state.fund(alice().address(), needed - U256::from(1));
+    assert_eq!(
+        retry_with(&head(), &state, submit(raw.clone())),
+        Retryable::InsufficientFunds {
+            account: alice().address(),
+            needed,
+            available: needed - U256::from(1),
+        }
+    );
+    state.fund(alice().address(), needed);
+    assert!(run(&head(), &state, submit(raw)).is_ok());
+
+    let signed = sponsored(base_tx(), &carol());
+    let gas = 200_000 + IntrinsicGas::compute(&signed, alice().address()).payer_auth_cost;
+    let raw = encode(signed);
+    let mut state = MemoryState::default();
+    assert!(
+        matches!(
+            retry_with(&head(), &state, submit(raw.clone())),
+            Retryable::InsufficientFunds { account, .. } if account == carol().address()
+        ),
+        "the sender owes no tip, the sponsor its fees"
+    );
+    state.fund(carol().address(), execution_fees(&head(), &raw, gas, 10 * GWEI));
+    assert!(run(&head(), &state, submit(raw)).is_ok());
 }

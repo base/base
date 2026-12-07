@@ -4,7 +4,8 @@ The check of the Base mempool: transaction validation that turns a submitted tra
 the facts the pool admits (`Checked`), or refuses it, by reading state at one head. A refusal
 is final (`Invalid`) when no later head accepts the same bytes, and retryable (`Retryable`)
 when only this head refuses them: a fork not active yet, gas or a DA footprint above the head's
-block gas limit, or a nonce-free window that ends too far after the head.
+block gas limit, a nonce-free window that ends too far after the head, or an account that
+cannot pay.
 
 ## Overview
 
@@ -14,11 +15,16 @@ pure function of these inputs, holds no pool state and takes no lock, so any num
 run in parallel. It does not depend on reth: a node provides the three reads of `State`
 (account, code, storage).
 
-The work is ordered from cheap to expensive: the encoded size is bounded before decoding, the
-predicate count before converting them, every stateless rule runs before a signature is
-recovered, and state is read last, after the sender and the predicates' signature are verified. The result carries the head it read at and every value it
-read, so the pool decides readiness, funding, base fee and expiry on its own current values;
-the check refuses only what no later block can include.
+The work is ordered from cheap to expensive. `Check::shape` is the part that needs neither a
+head nor state: the encoded size is bounded before decoding, the predicate count before
+converting them, then the chain id and the other stateless rules of the type, and last the
+signatures of the sender, the payer and the predicates. `check` runs it first, then the rules
+of the head (forks, gas, DA footprint), then reads state. A node in front of the pool calls
+`shape` alone to refuse what every pool would refuse, without a head. An account the
+transaction charges that cannot pay for it alone at the head is refused for now
+(`Retryable::InsufficientFunds`), before the transaction reaches the pool. The result carries
+the head it read at and every value it read, so the pool decides readiness, funding, base fee
+and expiry on its own current values; the check refuses only what no later block can include.
 
 Each transaction type reduces to the pool's five properties:
 
