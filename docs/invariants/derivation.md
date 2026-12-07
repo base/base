@@ -15,7 +15,7 @@ Core security and soundness invariants for Base's L1-to-L2 derivation pipeline, 
 6. **Complete, ordered frame assembly.** Only a complete, unambiguous frame sequence for one channel may contribute batch data; duplicate, mismatched, or malformed frames are rejected, and under strict ordering a channel cannot be completed by resuming a superseded sequence.
 7. **Bounded channel lifetime.** Frames for a channel are accepted only within the active channel timeout window from the channel's opening L1 block; expired or invalid channels are dropped and never contribute batches.
 8. **Deterministic channel-bank eviction.** Channel data discarded by the active protocol size and ordering rules cannot later contribute to a derived block.
-9. **Bounded decompression.** Compressed batch payloads are decompressed only up to the active protocol output-size ceiling, rejecting unrecognized compression formats or oversized streams before allocation.
+9. **Bounded decompression.** Compressed batch payloads are decompressed only up to the active protocol output-size ceiling; output past the ceiling is truncated rather than allocated, and unrecognized or inactive compression formats are rejected.
 
 ## Batch validity and sequencing rules
 
