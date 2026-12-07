@@ -19,7 +19,7 @@ Core security and soundness invariants for Base's L1-to-L2 derivation pipeline, 
 
 ## Batch validity and sequencing rules
 
-10. **Exact next-block timestamp.** A batch may supply the next safe L2 block only if its timestamp equals the exact next scheduled block timestamp after the current safe head; past batches are dropped and future batches wait until their turn.
+10. **Exact next-block timestamp.** A batch may supply the next safe L2 block only if its timestamp equals the exact next scheduled block timestamp after the current safe head; past batches are dropped, and future batches are dropped under strict derivation ordering or otherwise wait until their turn.
 11. **Parent-hash binding.** A batch can extend the safe chain only when its declared parent hash matches the current safe L2 head hash.
 12. **Span-batch overlap consistency.** A batch that overlaps already-derived blocks may extend the safe chain only if its overlapping sequencer transactions and L1 origins agree with those blocks.
 13. **Monotonic, parent-linked L1 origins.** A derived block retains its parent's exact L1 origin or adopts that origin's canonical direct child; subsecond blocks within the same whole second must retain their parent's L1 origin.
@@ -28,7 +28,7 @@ Core security and soundness invariants for Base's L1-to-L2 derivation pipeline, 
 16. **Sequencing window enforcement.** Every batch must be included on L1 within the active sequencing window of its epoch; batches arriving past the window are dropped.
 17. **Deterministic competing-batch selection.** When competing batches can supply the same next block, their protocol-defined L1 inclusion order determines which one contributes; local arrival order cannot choose the safe chain.
 18. **Sequencer-free liveness fallback.** Once the sequencing window and available canonical L1 data determine that no valid batch supplies the next block, derivation must advance with sequencer-empty blocks as needed to cover each epoch.
-19. **Batch transaction admissibility.** A batch is ineligible if it injects a deposit, contains an empty transaction entry, uses a transaction type before its admission, or supplies sequencer transactions where its active batch rules require none.
+19. **Batch transaction admissibility.** A batch is ineligible if its batch type is inactive for the target block, or if it injects a deposit, contains an empty transaction entry, uses a transaction type before its admission, or supplies sequencer transactions where its active batch rules require none.
 
 ## Deposit derivation and payload construction
 
