@@ -1704,4 +1704,60 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn send_timeout_rechecks_chain_and_drops_already_resolved_game() {
+        let now = Instant::now();
+        let next_tick = now + Duration::from_secs(1);
+
+        let mut zk_attempt = zk(now);
+        assert!(matches!(
+            zk_attempt.apply(success(false), now),
+            Action::Wait(AttemptUpdate::Ready(AttemptProofSource::Zk))
+        ));
+        assert!(matches!(
+            zk_attempt.apply(
+                Event::Submitted(Err(ChallengeSubmitError::TxManager(TxManagerError::SendTimeout))),
+                now,
+            ),
+            Action::Wait(AttemptUpdate::ZkSubmitRetry(_))
+        ));
+        assert!(matches!(zk_attempt.need(next_tick), Need::CheckChain { timeout: None }));
+        assert!(matches!(
+            zk_attempt.apply(
+                Event::ChainState {
+                    status: GameStatus::InProgress,
+                    tee_prover: Address::repeat_byte(0x11),
+                    zk_prover: Address::repeat_byte(0x22),
+                },
+                next_tick,
+            ),
+            Action::Drop(DropReason::AlreadyResolved { intent: DisputeIntent::Challenge, .. })
+        ));
+
+        let mut tee_attempt = tee(now, true);
+        assert!(matches!(
+            tee_attempt.apply(success(true), now),
+            Action::Wait(AttemptUpdate::Ready(AttemptProofSource::Tee))
+        ));
+        assert!(matches!(
+            tee_attempt.apply(
+                Event::Submitted(Err(ChallengeSubmitError::TxManager(TxManagerError::SendTimeout))),
+                now,
+            ),
+            Action::Wait(AttemptUpdate::TeeSubmitRetry { count: 1, .. })
+        ));
+        assert!(matches!(tee_attempt.need(next_tick), Need::CheckChain { timeout: None }));
+        assert!(matches!(
+            tee_attempt.apply(
+                Event::ChainState {
+                    status: GameStatus::InProgress,
+                    tee_prover: Address::ZERO,
+                    zk_prover: Address::ZERO,
+                },
+                next_tick,
+            ),
+            Action::Drop(DropReason::AlreadyResolved { intent: DisputeIntent::Nullify, .. })
+        ));
+    }
 }

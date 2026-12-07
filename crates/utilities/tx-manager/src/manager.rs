@@ -3290,12 +3290,22 @@ mod tests {
     impl LosingPublishAnswers {
         /// A provider over `asserter` that loses the answers to the publishes in `lost`.
         fn provider(asserter: &Asserter, lost: &'static [usize]) -> RootProvider {
+            Self::provider_with_publishes(asserter, lost).0
+        }
+
+        /// Like [`Self::provider`], also returning the shared count of `eth_sendRawTransaction`
+        /// attempts observed by the transport.
+        fn provider_with_publishes(
+            asserter: &Asserter,
+            lost: &'static [usize],
+        ) -> (RootProvider, Arc<AtomicUsize>) {
+            let publishes = Arc::default();
             let transport = Self {
                 inner: MockTransport::new(asserter.clone()),
                 lost,
-                publishes: Arc::default(),
+                publishes: Arc::clone(&publishes),
             };
-            RootProvider::new(RpcClient::new(transport, true))
+            (RootProvider::new(RpcClient::new(transport, true)), publishes)
         }
     }
 
@@ -3583,6 +3593,68 @@ mod tests {
                 })
             );
             assert_eq!(ctx.now(), Duration::ZERO);
+            assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+        });
+    }
+
+    /// A lost tx whose fee-bump gas estimation reverts does not broadcast a doomed reverting
+    /// transaction on L1; instead it ends cleanly when `tx_send_timeout` expires.
+    #[test]
+    fn a_lost_tx_whose_replacement_reverts_does_not_resend_and_stops_at_send_timeout() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let mut latest_block: Block = Block::default();
+            latest_block.header.base_fee_per_gas = Some(1_000_000_000);
+            let asserter = Asserter::new();
+            // Manager init: chain_id.
+            asserter.push_success(&1u64);
+            // Initial prepare: tip cap, latest block, estimate_gas, nonce.
+            asserter.push_success(&1_000_000_000u128);
+            asserter.push_success(&Some(&latest_block));
+            asserter.push_success(&21_000u64);
+            asserter.push_success(&0u64);
+            // First publish gets NoAnswer (intercepted by LosingPublishAnswers), then initial
+            // receipt poll sees nothing mined yet.
+            asserter.push_success(&1u64);
+            asserter.push_success(&Option::<TransactionReceipt>::None);
+            // Fee bump at 10 s: tip cap, latest block, reverting estimate_gas. No resend follows.
+            asserter.push_success(&1_000_000_000u128);
+            asserter.push_success(&Some(&latest_block));
+            asserter.push_failure_msg("execution reverted");
+            let resubmission_timeout = Duration::from_secs(10);
+            let receipt_query_interval = Duration::from_secs(60);
+            let tx_send_timeout = Duration::from_secs(15);
+            let (provider, publishes) =
+                LosingPublishAnswers::provider_with_publishes(&asserter, &[0]);
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx.clone(),
+                provider,
+                EthereumWallet::from(PrivateKeySigner::random()),
+                TxManagerConfig {
+                    num_confirmations: 1,
+                    resubmission_timeout,
+                    receipt_query_interval,
+                    safe_abort_nonce_too_low_count: 10,
+                    tx_send_timeout,
+                    ..TxManagerConfig::default()
+                },
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager");
+
+            let err = manager
+                .send(TxCandidate { to: Some(Address::with_last_byte(0x42)), ..Default::default() })
+                .await
+                .expect_err("send should stop at tx_send_timeout without resending reverting tx");
+
+            assert_eq!(err, TxManagerError::SendTimeout);
+            assert_eq!(ctx.now(), tx_send_timeout);
+            assert_eq!(
+                publishes.load(Ordering::SeqCst),
+                1,
+                "reverting replacement must not resend the transaction",
+            );
             assert!(asserter.read_q().is_empty(), "every mocked response should be used");
         });
     }
