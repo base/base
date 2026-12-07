@@ -9,7 +9,7 @@ use std::{
 };
 
 use alloy_primitives::Address;
-use alloy_provider::{Provider, ProviderBuilder, RootProvider};
+use alloy_provider::{Provider, ProviderBuilder};
 use base_balance_monitor::BalanceMonitorLayer;
 use base_cli_utils::RuntimeManager;
 use base_health::HealthServer;
@@ -18,7 +18,8 @@ use base_proof_contracts::{
     AnchorStateRegistryContractClient, DisputeGameFactoryClient, DisputeGameFactoryContractClient,
 };
 use base_proof_rpc::{
-    L1Client, L1ClientConfig, L2Client, L2ClientConfig, RollupClient, RollupClientConfig,
+    HttpProvider, L1Client, L1ClientConfig, L2Client, L2ClientConfig, RollupClient,
+    RollupClientConfig,
 };
 use base_prover_service_client::{
     ProofRequesterClient, ProofRequesterProvider, ProverServiceClientConfig,
@@ -54,6 +55,24 @@ pub struct ProposerService;
 impl ProposerService {
     /// Runs the full proposer service lifecycle.
     pub async fn run(config: ProposerConfig) -> Result<()> {
+        let cancel = CancellationToken::new();
+        let signal_handle = RuntimeManager::install_signal_handler(cancel.clone());
+        let result = Self::run_until_cancelled(config, cancel.clone()).await;
+
+        cancel.cancel();
+        signal_handle.abort();
+        match signal_handle.await {
+            Ok(()) => {}
+            Err(e) if e.is_cancelled() => {}
+            Err(e) => warn!(error = %e, "Signal handler task panicked"),
+        }
+
+        result
+    }
+
+    async fn run_until_cancelled(config: ProposerConfig, cancel: CancellationToken) -> Result<()> {
+        let _cancel_guard = cancel.clone().drop_guard();
+
         // Install the default rustls CryptoProvider before any TLS connections are created.
         // Required by rustls 0.23+ when custom TLS configs are used (e.g. skip_tls_verify).
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -70,9 +89,6 @@ impl ProposerService {
             admin_addr = ?config.admin_addr,
             "Resolved configuration"
         );
-
-        let cancel = CancellationToken::new();
-        let signal_handle = RuntimeManager::install_signal_handler(cancel.clone());
 
         let l1_config = L1ClientConfig::new(config.l1_eth_rpc.clone())
             .with_timeout(config.rpc_timeout)
@@ -103,7 +119,7 @@ impl ProposerService {
         let proof_requester: Arc<dyn ProofRequesterProvider> = Arc::new(proof_requester);
         info!(endpoint = %config.prover_rpc, "Prover-service requester client initialized");
 
-        let read_provider = RootProvider::new_http(config.l1_eth_rpc.clone());
+        let read_provider = l1_client.provider().clone();
         let anchor_registry: Arc<dyn AnchorStateRegistryClient> =
             Arc::new(AnchorStateRegistryContractClient::new(
                 config.anchor_state_registry_addr,
@@ -169,25 +185,12 @@ impl ProposerService {
 
                 let sender_addr = signing.address();
 
-                let l1_tx_provider = if config.metrics.enabled {
-                    let (layer, balance_rx) = BalanceMonitorLayer::new(
-                        sender_addr,
-                        cancel.clone(),
-                        BalanceMonitorLayer::DEFAULT_POLL_INTERVAL,
-                    );
-                    let provider =
-                        ProviderBuilder::new().layer(layer).connect_http(config.l1_eth_rpc.clone());
-                    tokio::spawn(async move {
-                        let mut rx = balance_rx;
-                        while rx.changed().await.is_ok() {
-                            Metrics::account_balance_wei().set(f64::from(*rx.borrow_and_update()));
-                        }
-                    });
-                    info!(addr = %sender_addr, "Balance monitor started");
-                    provider
-                } else {
-                    ProviderBuilder::new().connect_http(config.l1_eth_rpc.clone())
-                };
+                let l1_tx_provider = Self::build_l1_tx_provider(
+                    &l1_client,
+                    sender_addr,
+                    config.metrics.enabled,
+                    &cancel,
+                );
 
                 let l1_chain_id =
                     l1_tx_provider.get_chain_id().await.wrap_err("failed to fetch L1 chain ID")?;
@@ -311,14 +314,313 @@ impl ProposerService {
             Err(e) => warn!(error = %e, "Health server task panicked"),
         }
 
-        signal_handle.abort();
-        match signal_handle.await {
-            Ok(()) => {}
-            Err(e) if e.is_cancelled() => {}
-            Err(e) => warn!(error = %e, "Signal handler task panicked"),
-        }
-
         info!("Service stopped");
         Ok(())
+    }
+
+    fn build_l1_tx_provider(
+        l1_client: &L1Client,
+        sender_addr: Address,
+        metrics_enabled: bool,
+        cancel: &CancellationToken,
+    ) -> HttpProvider {
+        if metrics_enabled {
+            let (layer, balance_rx) = BalanceMonitorLayer::new(
+                sender_addr,
+                cancel.clone(),
+                BalanceMonitorLayer::DEFAULT_POLL_INTERVAL,
+            );
+            let provider = ProviderBuilder::default()
+                .layer(layer)
+                .connect_provider(l1_client.provider().clone());
+            tokio::spawn(async move {
+                let mut rx = balance_rx;
+                while rx.changed().await.is_ok() {
+                    Metrics::account_balance_wei().set(f64::from(*rx.borrow_and_update()));
+                }
+            });
+            info!(addr = %sender_addr, "Balance monitor started");
+            provider
+        } else {
+            l1_client.provider().clone()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{error::Error as StdError, time::Duration};
+
+    use alloy_primitives::Address;
+    use alloy_provider::Provider;
+    use base_cli_utils::{LogConfig, MetricsConfig};
+    use base_proof_contracts::ContractError;
+    use base_proof_rpc::{L1Client, L1ClientConfig};
+    use base_retry::RetryConfig;
+    use serde_json::Value;
+    use tokio::{
+        io::AsyncReadExt,
+        net::{TcpListener, TcpStream},
+        sync::watch,
+    };
+    use tokio_util::sync::CancellationToken;
+    use url::Url;
+
+    use super::ProposerService;
+    use crate::config::ProposerConfig;
+
+    const TEST_RPC_TIMEOUT: Duration = Duration::from_millis(150);
+    const TEST_OUTER_TIMEOUT: Duration = Duration::from_secs(5);
+    const TEST_SENDER_ADDR: Address = Address::repeat_byte(0x44);
+
+    #[derive(Default)]
+    struct RpcEvents {
+        received: Vec<String>,
+        closed: Vec<String>,
+    }
+
+    struct StallingRpcServer {
+        url: Url,
+        events: watch::Receiver<RpcEvents>,
+        shutdown: CancellationToken,
+    }
+
+    impl StallingRpcServer {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (events_tx, events_rx) = watch::channel(RpcEvents::default());
+            let shutdown = CancellationToken::new();
+
+            let accept_shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        () = accept_shutdown.cancelled() => break,
+                        accepted = listener.accept() => {
+                            let Ok((socket, _)) = accepted else { break };
+                            let conn_events = events_tx.clone();
+                            let conn_shutdown = accept_shutdown.clone();
+                            tokio::spawn(async move {
+                                tokio::select! {
+                                    () = conn_shutdown.cancelled() => {}
+                                    () = handle_stalling_connection(socket, conn_events) => {}
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+
+            Self {
+                url: Url::parse(&format!("http://{addr}")).unwrap(),
+                events: events_rx,
+                shutdown,
+            }
+        }
+
+        async fn wait_received(&self, method: &str) {
+            let mut rx = self.events.clone();
+            tokio::time::timeout(
+                TEST_OUTER_TIMEOUT,
+                rx.wait_for(|events| events.received.iter().any(|m| m == method)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {method} request"))
+            .expect("stalling RPC server event channel closed");
+        }
+
+        async fn wait_closed(&self, method: &str) {
+            let mut rx = self.events.clone();
+            tokio::time::timeout(
+                TEST_OUTER_TIMEOUT,
+                rx.wait_for(|events| events.closed.iter().any(|m| m == method)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {method} connection to close"))
+            .expect("stalling RPC server event channel closed");
+        }
+
+        fn received(&self, method: &str) -> bool {
+            self.events.borrow().received.iter().any(|m| m == method)
+        }
+    }
+
+    impl Drop for StallingRpcServer {
+        fn drop(&mut self) {
+            self.shutdown.cancel();
+        }
+    }
+
+    async fn read_http_body(socket: &mut TcpStream) -> Option<Vec<u8>> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+
+        let header_end = loop {
+            let n = socket.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+
+        let headers = std::str::from_utf8(&buf[..header_end]).ok()?;
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+
+        while buf.len() < header_end + content_length {
+            let n = socket.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+
+        Some(buf[header_end..header_end + content_length].to_vec())
+    }
+
+    async fn handle_stalling_connection(mut socket: TcpStream, events: watch::Sender<RpcEvents>) {
+        let Some(body) = read_http_body(&mut socket).await else { return };
+        let Ok(req) = serde_json::from_slice::<Value>(&body) else { return };
+        let Some(method) = req.get("method").and_then(Value::as_str).map(str::to_owned) else {
+            return;
+        };
+
+        events.send_modify(|e| e.received.push(method.clone()));
+
+        let mut drain = [0u8; 64];
+        loop {
+            match socket.read(&mut drain).await {
+                Ok(0) | Err(_) => {
+                    events.send_modify(|e| e.closed.push(method));
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+    }
+
+    fn test_config(l1_eth_rpc: Url) -> ProposerConfig {
+        ProposerConfig {
+            dry_run: true,
+            prover_rpc: Url::parse("http://127.0.0.1:9").unwrap(),
+            l1_eth_rpc,
+            l2_eth_rpc: Url::parse("http://127.0.0.1:9").unwrap(),
+            anchor_state_registry_addr: Address::repeat_byte(0x11),
+            dispute_game_factory_addr: Address::repeat_byte(0x22),
+            game_type: 1,
+            poll_interval: Duration::from_secs(12),
+            rpc_timeout: TEST_RPC_TIMEOUT,
+            rollup_rpc: Url::parse("http://127.0.0.1:9").unwrap(),
+            skip_tls_verify: false,
+            log: LogConfig::default(),
+            metrics: MetricsConfig::default(),
+            health_addr: "127.0.0.1:0".parse().unwrap(),
+            admin_addr: None,
+            retry: RetryConfig::default(),
+            signing: None,
+            tx_manager: None,
+            recovery_scan_concurrency: 1,
+        }
+    }
+
+    fn has_reqwest_timeout(err: &(dyn StdError + 'static)) -> bool {
+        std::iter::successors(Some(err), |cause| (*cause).source()).any(|cause| {
+            cause.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout)
+        })
+    }
+
+    #[tokio::test]
+    async fn test_l1_read_provider_respects_rpc_timeout() {
+        let server = StallingRpcServer::start().await;
+        let config = test_config(server.url.clone());
+
+        let result = tokio::time::timeout(
+            TEST_OUTER_TIMEOUT,
+            ProposerService::run_until_cancelled(config, CancellationToken::new()),
+        )
+        .await
+        .expect("ProposerService should fail within rpc_timeout instead of hanging");
+        let err = result.expect_err("expected L1 read timeout error, got Ok");
+
+        server.wait_received("eth_call").await;
+        let contract_err = err
+            .downcast_ref::<ContractError>()
+            .unwrap_or_else(|| panic!("expected ContractError, got: {err:#}"));
+        assert!(
+            matches!(contract_err, ContractError::Call { context, .. } if context == "gameImpls failed"),
+            "expected gameImpls ContractError::Call, got: {contract_err:?}"
+        );
+        assert!(
+            contract_err.is_transient(),
+            "expected transient transport error, got: {contract_err:?}"
+        );
+        assert!(
+            has_reqwest_timeout(contract_err),
+            "expected reqwest timeout cause in contract error chain, got: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_l1_tx_provider_respects_rpc_timeout_without_metrics() {
+        let server = StallingRpcServer::start().await;
+        let l1_client =
+            L1Client::new(L1ClientConfig::new(server.url.clone()).with_timeout(TEST_RPC_TIMEOUT))
+                .unwrap();
+        let cancel = CancellationToken::new();
+        let provider =
+            ProposerService::build_l1_tx_provider(&l1_client, TEST_SENDER_ADDR, false, &cancel);
+
+        let err = tokio::time::timeout(TEST_OUTER_TIMEOUT, provider.get_chain_id())
+            .await
+            .expect("tx provider should fail within rpc_timeout instead of hanging")
+            .expect_err("expected L1 tx provider timeout error, got Ok");
+
+        server.wait_received("eth_chainId").await;
+        assert!(
+            !server.received("eth_getBalance"),
+            "balance monitor should not poll when metrics are disabled"
+        );
+        assert!(
+            has_reqwest_timeout(&err),
+            "expected reqwest timeout cause in transport error chain, got: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_l1_tx_provider_respects_rpc_timeout_with_balance_monitor() {
+        let server = StallingRpcServer::start().await;
+        let l1_client =
+            L1Client::new(L1ClientConfig::new(server.url.clone()).with_timeout(TEST_RPC_TIMEOUT))
+                .unwrap();
+        let cancel = CancellationToken::new();
+        let _cancel_guard = cancel.clone().drop_guard();
+        let provider =
+            ProposerService::build_l1_tx_provider(&l1_client, TEST_SENDER_ADDR, true, &cancel);
+
+        server.wait_received("eth_getBalance").await;
+        server.wait_closed("eth_getBalance").await;
+
+        let err = tokio::time::timeout(TEST_OUTER_TIMEOUT, provider.get_chain_id())
+            .await
+            .expect("tx provider should fail within rpc_timeout instead of hanging")
+            .expect_err("expected L1 tx provider timeout error, got Ok");
+
+        server.wait_received("eth_chainId").await;
+        assert!(
+            has_reqwest_timeout(&err),
+            "expected reqwest timeout cause in transport error chain, got: {err:#}"
+        );
+
+        cancel.cancel();
     }
 }

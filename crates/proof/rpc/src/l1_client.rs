@@ -146,6 +146,11 @@ impl L1Client {
     pub const fn receipts_cache(&self) -> &MeteredCache<B256, Vec<TransactionReceipt>> {
         &self.receipts_cache
     }
+
+    /// Returns the underlying HTTP provider configured with the client's timeout and TLS settings.
+    pub const fn provider(&self) -> &HttpProvider {
+        &self.provider
+    }
 }
 
 #[async_trait]
@@ -292,5 +297,60 @@ impl L1Provider for L1Client {
                 tracing::debug!(error = %err, delay = ?dur, "Retrying L1Client::get_balance");
             })
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{error::Error as StdError, time::Duration};
+
+    use alloy_provider::Provider;
+    use alloy_transport_http::reqwest;
+    use tokio::{io::AsyncReadExt, net::TcpListener, sync::oneshot};
+    use url::Url;
+
+    use super::{L1Client, L1ClientConfig};
+
+    const TEST_RPC_TIMEOUT: Duration = Duration::from_millis(150);
+    const TEST_OUTER_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn provider_enforces_configured_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (received_tx, received_rx) = oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+            let n = socket.read(&mut buf).await.unwrap();
+            let _ = received_tx.send(n > 0);
+            std::future::pending::<()>().await;
+        });
+
+        let url = Url::parse(&format!("http://{addr}")).unwrap();
+        let client =
+            L1Client::new(L1ClientConfig::new(url).with_timeout(TEST_RPC_TIMEOUT)).unwrap();
+
+        let err = tokio::time::timeout(TEST_OUTER_TIMEOUT, client.provider().get_chain_id())
+            .await
+            .expect("L1Client::provider should time out within configured timeout")
+            .expect_err("expected timeout error from stalling server");
+
+        let received = tokio::time::timeout(TEST_OUTER_TIMEOUT, received_rx)
+            .await
+            .expect("server should have observed request")
+            .expect("server task should not drop channel before receiving bytes");
+        assert!(received, "stalling server should have received HTTP request bytes");
+
+        let is_timeout = std::iter::successors(Some(&err as &(dyn StdError + 'static)), |cause| {
+            (*cause).source()
+        })
+        .any(|cause| {
+            cause.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout)
+        });
+        assert!(is_timeout, "expected reqwest timeout cause in error chain, got: {err:#}");
+
+        server.abort();
     }
 }

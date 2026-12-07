@@ -5748,6 +5748,7 @@ dependencies = [
  "metrics",
  "metrics-util",
  "mockall",
+ "reqwest 0.13.4",
  "rustls 0.23.43",
  "serde",
  "serde_json",
