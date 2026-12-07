@@ -209,6 +209,8 @@ test-utils = [
 	"base-common-chains/test-utils",
 	"base-execution-base-tx/test-utils",
 	"base-execution-rpc/client",
+	"base-mempool-actor/test-utils",
+	"base-mempool-reth/test-utils",
 	"base-node-core/test-utils",
 	"base-node-runner/test-utils",
 	"base-observability-events/test-utils",
