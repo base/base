@@ -809,7 +809,7 @@ mod tests {
         metrics_enabled: bool,
         factory: Arc<MockDisputeGameFactory>,
     ) -> BondManager<FixedClock> {
-        let mut l2_provider = MockL2Provider::default();
+        let l2_provider = MockL2Provider::default();
         let (header, account) = build_test_header_and_account(100, B256::ZERO);
         l2_provider.insert_block(100, header, account);
         BondManager::new(

@@ -218,7 +218,8 @@ fn finalized_game_mocks(
     let root_20 =
         OutputRoot::from_parts(header_20.state_root, STORAGE_HASH, header_20.hash_slow()).hash();
 
-    let mut l2 = MockL2Provider { finalized_block_number, ..Default::default() };
+    let l2 = MockL2Provider::default();
+    l2.set_finalized_block(finalized_block_number);
     l2.insert_block(15, header_15, account_15);
     l2.insert_block(20, header_20, account_20);
     let l2 = Arc::new(l2);

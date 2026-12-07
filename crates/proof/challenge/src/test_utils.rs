@@ -85,6 +85,8 @@ pub struct MockGameState {
     pub resolve_status: GameStatus,
     /// Whether reading `status` fails with an RPC error.
     pub status_read_fails: bool,
+    /// Whether reading `status` fails with a transient transport error (HTTP 502).
+    pub status_transient_error: bool,
 }
 
 impl Default for MockGameState {
@@ -114,6 +116,7 @@ impl Default for MockGameState {
             resolve_revert: None,
             resolve_status: GameStatus::ChallengerWins,
             status_read_fails: false,
+            status_transient_error: false,
         }
     }
 }
@@ -134,6 +137,10 @@ pub struct MockDisputeGameFactory {
     pub index_yields: Mutex<HashMap<u64, usize>>,
     /// Number of `game_at_index` calls, used by tests that bound factory reads.
     pub game_at_index_reads: Mutex<usize>,
+    /// Number of `games` UUID lookups, used by tests that assert factory lookups.
+    pub games_reads: Mutex<usize>,
+    /// Whether `games` should return a transient transport error (HTTP 502).
+    pub fail_games_transient: Mutex<bool>,
 }
 
 impl MockDisputeGameFactory {
@@ -144,12 +151,24 @@ impl MockDisputeGameFactory {
             uuid_games: Mutex::new(HashMap::new()),
             index_yields: Mutex::new(HashMap::new()),
             game_at_index_reads: Mutex::new(0),
+            games_reads: Mutex::new(0),
+            fail_games_transient: Mutex::new(false),
         }
     }
 
     /// Returns how many times `game_at_index` was called.
     pub fn game_at_index_read_count(&self) -> usize {
         *self.game_at_index_reads.lock().unwrap()
+    }
+
+    /// Returns how many times `games` was called.
+    pub fn games_read_count(&self) -> usize {
+        *self.games_reads.lock().unwrap()
+    }
+
+    /// Sets whether `games` should return a transient transport error.
+    pub fn set_fail_games_transient(&self, fail: bool) {
+        *self.fail_games_transient.lock().unwrap() = fail;
     }
 
     /// Appends a single game to the factory.
@@ -203,6 +222,15 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
         root_claim: B256,
         extra_data: Bytes,
     ) -> Result<Address, ContractError> {
+        *self.games_reads.lock().unwrap() += 1;
+        if *self.fail_games_transient.lock().unwrap() {
+            return Err(ContractError::call(
+                "games lookup failed",
+                alloy_contract::Error::TransportError(
+                    alloy_transport::TransportErrorKind::http_error(502, "Bad Gateway".into()),
+                ),
+            ));
+        }
         Ok(self
             .uuid_games
             .lock()
@@ -366,6 +394,11 @@ impl MockAggregateVerifier {
             .count()
     }
 
+    /// Returns how many times interval resolution was read on the verifier.
+    pub fn interval_read_count(&self) -> usize {
+        self.intermediate_block_interval_reads.lock().unwrap().len()
+    }
+
     fn get<T>(
         &self,
         game_address: Address,
@@ -398,6 +431,14 @@ impl AggregateVerifierClient for MockAggregateVerifier {
 
     async fn status(&self, game_address: Address) -> Result<GameStatus, ContractError> {
         self.status_reads.lock().unwrap().push(game_address);
+        if self.get(game_address, |s| s.status_transient_error)? {
+            return Err(ContractError::call(
+                "status read failed",
+                alloy_contract::Error::TransportError(
+                    alloy_transport::TransportErrorKind::http_error(502, "Bad Gateway".into()),
+                ),
+            ));
+        }
         if self.get(game_address, |s| s.status_read_fails)? {
             return Err(ContractError::Validation(format!(
                 "status read failed for {game_address}"
@@ -636,17 +677,19 @@ pub fn mock_state_with_tee(
 #[derive(Debug, Default)]
 pub struct MockL2Provider {
     /// Headers keyed by block number.
-    pub headers: HashMap<u64, RpcHeader>,
+    pub headers: Mutex<HashMap<u64, RpcHeader>>,
     /// Account proofs keyed by block hash.
-    pub proofs: HashMap<B256, EIP1186AccountProofResponse>,
+    pub proofs: Mutex<HashMap<B256, EIP1186AccountProofResponse>>,
     /// Block numbers that should return an error (simulating missing blocks).
     pub error_blocks: Vec<u64>,
     /// Delay applied before returning a header.
     pub header_delay: Option<Duration>,
     /// Block number served for [`BlockNumberOrTag::Finalized`] header requests.
-    pub finalized_block_number: Option<u64>,
+    pub finalized_block_number: Mutex<Option<u64>>,
     /// Blocks passed to `header_by_number`, in call order.
     pub header_requests: Mutex<Vec<BlockNumberOrTag>>,
+    /// Block hashes passed to `get_proof`, in call order.
+    pub proof_requests: Mutex<Vec<B256>>,
 }
 
 impl MockL2Provider {
@@ -655,7 +698,7 @@ impl MockL2Provider {
     /// The consensus header is wrapped in an RPC header with the hash computed
     /// from [`ConsensusHeader::hash_slow`].
     pub fn insert_block(
-        &mut self,
+        &self,
         block_number: u64,
         consensus_header: ConsensusHeader,
         account_result: EIP1186AccountProofResponse,
@@ -663,8 +706,23 @@ impl MockL2Provider {
         let block_hash = consensus_header.hash_slow();
         let rpc_header =
             RpcHeader { hash: block_hash, inner: consensus_header, ..Default::default() };
-        self.headers.insert(block_number, rpc_header);
-        self.proofs.insert(block_hash, account_result);
+        self.headers.lock().unwrap().insert(block_number, rpc_header);
+        self.proofs.lock().unwrap().insert(block_hash, account_result);
+    }
+
+    /// Updates the block number served for [`BlockNumberOrTag::Finalized`] requests.
+    pub fn set_finalized_block(&self, block_number: Option<u64>) {
+        *self.finalized_block_number.lock().unwrap() = block_number;
+    }
+
+    /// Returns how many times `header_by_number` was called.
+    pub fn header_request_count(&self) -> usize {
+        self.header_requests.lock().unwrap().len()
+    }
+
+    /// Returns how many times `get_proof` was called.
+    pub fn proof_request_count(&self) -> usize {
+        self.proof_requests.lock().unwrap().len()
     }
 }
 
@@ -679,7 +737,10 @@ impl L2Provider for MockL2Provider {
         _address: Address,
         block_hash: B256,
     ) -> RpcResult<EIP1186AccountProofResponse> {
+        self.proof_requests.lock().unwrap().push(block_hash);
         self.proofs
+            .lock()
+            .unwrap()
             .get(&block_hash)
             .cloned()
             .ok_or_else(|| RpcError::ProofNotFound(format!("no proof for hash {block_hash}")))
@@ -689,9 +750,11 @@ impl L2Provider for MockL2Provider {
         self.header_requests.lock().unwrap().push(block);
         let block_number = match block {
             BlockNumberOrTag::Number(number) => number,
-            BlockNumberOrTag::Finalized => self
-                .finalized_block_number
-                .ok_or_else(|| RpcError::HeaderNotFound("no finalized block configured".into()))?,
+            BlockNumberOrTag::Finalized => {
+                self.finalized_block_number.lock().unwrap().ok_or_else(|| {
+                    RpcError::HeaderNotFound("no finalized block configured".into())
+                })?
+            }
             other => panic!("MockL2Provider::header_by_number does not support tag {other:?}"),
         };
         if let Some(delay) = self.header_delay {
@@ -701,6 +764,8 @@ impl L2Provider for MockL2Provider {
             return Err(RpcError::BlockNotFound(format!("block {block_number} not available")));
         }
         self.headers
+            .lock()
+            .unwrap()
             .get(&block_number)
             .cloned()
             .map(Into::into)
