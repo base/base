@@ -678,23 +678,6 @@ impl<Txs> Builder<'_, Txs> {
             .in_scope(|| builder.finish(state_provider, state_root))?;
 
         let sealed_block = Arc::new(block.sealed_block().clone());
-        for &(tx_hash, order_digest) in &info.validity_inclusions {
-            if let Err(error) = transaction_event!(
-                producer: TransactionEventProducer::BaseBuilder,
-                event_type: TransactionEventType::BuilderIncluded,
-                tx_hash: tx_hash,
-                block_hash: sealed_block.hash(),
-                block_number: block_num,
-                payload_id: ctx.payload_id().to_string(),
-                id: { "validity_order_digest" => order_digest },
-                data: {
-                    "inclusion_signal" => "builder_finalized_payload",
-                    "validity_order_digest" => order_digest,
-                },
-            ) {
-                warn!(%error, %tx_hash, "failed to journal sealed validity inclusion");
-            }
-        }
         debug!(target: "payload_builder", id=%ctx.payload_id(), sealed_block_header = ?sealed_block.header(), "sealed built block");
         if let (Some(resting), Some(store)) = (resting, resting_predicates) {
             store.put(resting, sealed_block.hash());
@@ -736,6 +719,23 @@ impl<Txs> Builder<'_, Txs> {
             // in the payload. In other words, the payload is deterministic and we can
             // freeze it once we've successfully built it.
             // Denim-active sequencer builds are one-shot, so this payload is also final.
+            for &(tx_hash, order_digest) in &info.validity_inclusions {
+                if let Err(error) = transaction_event!(
+                    producer: TransactionEventProducer::BaseBuilder,
+                    event_type: TransactionEventType::BuilderIncluded,
+                    tx_hash: tx_hash,
+                    block_hash: payload.block().hash(),
+                    block_number: block_num,
+                    payload_id: ctx.payload_id().to_string(),
+                    id: { "validity_order_digest" => order_digest },
+                    data: {
+                        "inclusion_signal" => "builder_finalized_payload",
+                        "validity_order_digest" => order_digest,
+                    },
+                ) {
+                    warn!(%error, %tx_hash, "failed to journal sealed validity inclusion");
+                }
+            }
             Ok(BuildOutcomeKind::Freeze(payload))
         } else {
             Ok(BuildOutcomeKind::Better { payload })
@@ -1764,7 +1764,8 @@ where
                 miner_fee as f64,
             );
             if has_validity_predicates {
-                if GlobalTransactionEventWriter::get().is_some()
+                if can_finalize_early
+                    && GlobalTransactionEventWriter::get().is_some()
                     && let Some(chain_id) = tx.chain_id()
                 {
                     let conditions = pooled.transaction.validity_conditions();
@@ -2468,6 +2469,43 @@ mod tests {
         assert_eq!(transaction_events[1].block_hash, Some(payload.block().hash()));
         assert_eq!(transaction_events[1].data["inclusion_signal"], "builder_finalized_payload");
         assert_eq!(transaction_events[0].data["builder_mode"], "native");
+    }
+
+    #[test]
+    fn pre_one_shot_improved_rebuild_does_not_journal_finalized_inclusion() {
+        let capture = TransactionEventCapture::install();
+        let order = pool_transaction_to(0, Address::repeat_byte(0x8d), U256::ZERO)
+            .with_validity_predicates(vec![ValidityPredicate::BlockNumber {
+                op: ValidityOperator::Equal,
+                value: U256::ONE,
+            }]);
+        let extra = pool_transaction_to(0, Address::repeat_byte(0x8e), U256::ZERO);
+        let hash = *order.hash();
+        let senders = [order.sender(), extra.sender()];
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP - 1);
+        let BuildOutcomeKind::Better { payload: first } = build_parkable_pool_payload(
+            pool_payload_context(DENIM_TIMESTAMP - 1),
+            TestParkableTransactions::new(vec![order.clone()]),
+            &senders,
+        ) else {
+            panic!("expected first candidate")
+        };
+        assert_eq!(*first.block().body().transactions[0].tx_hash(), hash);
+        let first_hash = first.block().hash();
+        ctx.best_payload = Some(first);
+        let BuildOutcomeKind::Better { payload: second } = build_parkable_pool_payload(
+            ctx,
+            TestParkableTransactions::new(vec![order, extra]),
+            &senders,
+        ) else {
+            panic!("extra fee-paying transaction should improve the candidate")
+        };
+        assert_ne!(first_hash, second.block().hash());
+        assert!(second.block().body().transactions.iter().any(|tx| *tx.tx_hash() == hash));
+        assert!(
+            !capture.events().iter().any(|e| e.tx_hash == Some(hash)
+                && e.event_type == TransactionEventType::BuilderIncluded)
+        );
     }
 
     #[test]

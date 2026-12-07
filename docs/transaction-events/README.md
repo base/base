@@ -366,8 +366,11 @@ root, or RPC response changes.
 serve via `engine_getPayload` and includes
 `data.inclusion_signal = "builder_finalized_payload"`. For chain-protected native validity
 transactions, `data.validity_order_digest` is the EIP-712 `ValidityAuthorization` digest of the
-transaction and the conditions used in this build. Match the event’s block hash to the finalized
-receipt; an accepted build attempt or a receipt alone does not establish validity-path inclusion. The payload loop emits
+transaction and the conditions used in this build. Native builders emit this signal only when
+returning a frozen payload, not for replaceable candidates before one-shot building activates.
+A frozen payload is not necessarily served or canonical: match its block hash to the finalized
+receipt. Neither a build attempt nor a receipt alone establishes validity-path inclusion.
+The payload loop emits
 nonce and validation skips as `BUILDER_REJECTED` rather than inventing
 replacement relationships. `BUILDER_PAYLOAD_FINALIZED` is emitted once for each
 built payload and links `payload_id` to the builder's block hash and number even
