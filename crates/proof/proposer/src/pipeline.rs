@@ -24,8 +24,9 @@ use crate::{
 /// The proving pipeline.
 ///
 /// Runs concurrent dispatcher and collector tasks per [`Self::run`] session.
-/// The collector chains ready proofs internally and restarts both tasks only
-/// when it needs fresh onchain state.
+/// On each tick the collector recovers canonical onchain state and chains ready
+/// proofs from it, restarting both tasks only when a submission outcome requires
+/// dropping caches and reloading immediately.
 pub struct ProvingPipeline<R>
 where
     R: RollupProvider + 'static,
@@ -63,9 +64,9 @@ where
     ///
     /// Each session starts a dispatcher task and a collector task. The
     /// dispatcher can run ahead up to the finalized head, while the collector
-    /// submits ready proofs in order from an internal cursor. Outcomes that
-    /// cannot safely advance that cursor restart both tasks from a fresh
-    /// recovery walk.
+    /// recovers canonical onchain state on every tick and chains ready proofs
+    /// from it. Outcomes that require dropping caches and reloading immediately
+    /// restart both tasks from a fresh recovery walk.
     pub async fn run(&self, cancel: CancellationToken) {
         info!(
             poll_interval_secs = self.config.poll_interval.as_secs(),
@@ -150,27 +151,18 @@ where
 
     async fn collector_loop(&self, cancel: &CancellationToken, dispatched_through: Arc<AtomicU64>) {
         let mut cache: Option<ProofRecoveryCache> = None;
-        let mut cursor_source: Option<RecoveredState> = None;
-        let mut cursor: Option<RecoveredState> = None;
 
         loop {
             let restart = {
                 let _tick_timer = base_metrics::timed!(Metrics::collector_tick_duration_seconds());
 
-                if let Some((recovered, finalized_head)) =
+                if let Some((current, finalized_head)) =
                     self.proof_recovery.try_recover_and_plan(&mut cache).await
                 {
                     Metrics::safe_head().set(finalized_head as f64);
                     Metrics::finalized_head().set(finalized_head as f64);
-                    Metrics::last_proposed_block().set(recovered.l2_block_number as f64);
+                    Metrics::last_proposed_block().set(current.l2_block_number as f64);
 
-                    if cursor_source != Some(recovered) || cursor.is_none() {
-                        cursor_source = Some(recovered);
-                        cursor = Some(recovered);
-                    }
-
-                    let current =
-                        cursor.as_mut().expect("collector cursor initialized from recovered state");
                     self.proof_collector
                         .tick(
                             current,
@@ -196,7 +188,9 @@ where
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::HashMap,
+        collections::{HashMap, VecDeque},
+        future::Future,
+        pin::Pin,
         sync::{
             Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
@@ -210,7 +204,7 @@ mod tests {
         AnchorStateRegistryClient, ContractError, DisputeGameFactoryClient, GameAtIndex,
         game_lookup_key,
     };
-    use base_proof_primitives::Proposal;
+    use base_proof_primitives::{ProofRequest, Proposal};
     use base_proof_submission::ProofSubmissionError;
     use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
     use base_prover_service_protocol::{
@@ -222,11 +216,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        OutputProposer, ProofRecoveryConfig, ProofSubmitter, ProposerError,
+        OutputProposer, ProofRecoveryConfig, ProofSubmitter, ProposerError, ProposerProofAdapter,
         test_utils::{
             MockAggregateVerifier, MockAnchorStateRegistry, MockDisputeGameFactory, MockL1, MockL2,
-            MockOutputProposer, MockProofRequester, MockRollupClient, test_anchor_root,
-            test_fixed_interval_resolver, test_l1_block_ref, test_sync_status,
+            MockOutputProposer, MockProofRequester, MockRollupClient, StatefulDisputeGameFactory,
+            test_anchor_root, test_fixed_interval_resolver, test_l1_block_ref, test_proof_request,
+            test_sync_status,
         },
     };
 
@@ -387,6 +382,277 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(100), &mut run)
             .await
             .expect("pipeline should stop after cancellation");
+    }
+
+    /// Stateful [`OutputProposer`] backed by a shared [`StatefulDisputeGameFactory`].
+    ///
+    /// Models L1 `DisputeGameFactory.createWithInitData` by recording created games in the
+    /// shared factory so recovery, pre-submit checks, and post-submit lookups observe the
+    /// same canonical L1 state across ticks and simulated reorgs.
+    #[derive(Debug)]
+    struct StatefulFactoryProposer {
+        factory: Arc<StatefulDisputeGameFactory>,
+        game_type: u32,
+        block_interval: u64,
+        intermediate_block_interval: u64,
+        next_proxies: Mutex<VecDeque<Address>>,
+        submissions: Mutex<Vec<(u64, Address, Address)>>,
+    }
+
+    impl StatefulFactoryProposer {
+        fn new(
+            factory: Arc<StatefulDisputeGameFactory>,
+            game_type: u32,
+            block_interval: u64,
+            intermediate_block_interval: u64,
+            proxies: impl IntoIterator<Item = Address>,
+        ) -> Self {
+            Self {
+                factory,
+                game_type,
+                block_interval,
+                intermediate_block_interval,
+                next_proxies: Mutex::new(proxies.into_iter().collect()),
+                submissions: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn submissions(&self) -> Vec<(u64, Address, Address)> {
+            self.submissions.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl OutputProposer for StatefulFactoryProposer {
+        async fn propose_output(
+            &self,
+            proposal: &Proposal,
+            parent_address: Address,
+            intermediate_roots: &[B256],
+        ) -> Result<(), ProposerError> {
+            let starting_block = proposal.l2_block_number - self.block_interval;
+            let key = game_lookup_key(
+                starting_block,
+                parent_address,
+                self.block_interval,
+                self.intermediate_block_interval,
+                intermediate_roots,
+            )
+            .expect("test proposal should build a valid game lookup key");
+            let map_key = (self.game_type, key.root_claim, key.extra_data.clone());
+            if self.factory.uuid_games.lock().unwrap().contains_key(&map_key) {
+                return Err(ProposerError::Submission(ProofSubmissionError::GameAlreadyExists));
+            }
+            let proxy = self
+                .next_proxies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("test should provide enough proxy addresses");
+            self.factory.insert_game(self.game_type, &key, proxy);
+            self.submissions.lock().unwrap().push((
+                proposal.l2_block_number,
+                parent_address,
+                proxy,
+            ));
+            Ok(())
+        }
+
+        async fn verify_proposal_proof(
+            &self,
+            _game_address: Address,
+            _proposal: &Proposal,
+        ) -> Result<(), ProposerError> {
+            Ok(())
+        }
+    }
+
+    async fn build_quiet_head_reorg_fixture(
+        target_block: u64,
+        proxies: impl IntoIterator<Item = Address>,
+    ) -> (
+        ProvingPipeline<MockRollupClient>,
+        Arc<StatefulDisputeGameFactory>,
+        Arc<StatefulFactoryProposer>,
+    ) {
+        let claimed_root = B256::repeat_byte(target_block as u8);
+        let config = DriverConfig { poll_interval: Duration::from_secs(12), ..Default::default() };
+        let requester = Arc::new(MockProofRequester::default());
+        let proof_request = ProofRequest {
+            claimed_l2_output_root: claimed_root,
+            claimed_l2_block_number: target_block,
+            l1_head_number: 1000,
+            proposer: config.proposer_address,
+            ..test_proof_request()
+        };
+        requester
+            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(proof_request))
+            .await
+            .expect("test setup should seed proof session");
+
+        let factory = Arc::new(StatefulDisputeGameFactory::default());
+        let factory_client: Arc<dyn DisputeGameFactoryClient> =
+            Arc::<StatefulDisputeGameFactory>::clone(&factory);
+        let output_proposer = Arc::new(StatefulFactoryProposer::new(
+            Arc::clone(&factory),
+            config.game_type,
+            target_block,
+            target_block,
+            proxies,
+        ));
+        let l1 = Arc::new(MockL1::new(1000));
+        let l2 = Arc::new(MockL2);
+        let rollup = Arc::new(MockRollupClient {
+            sync_status: test_sync_status(target_block, B256::ZERO),
+            output_roots: HashMap::from([(target_block, claimed_root)]),
+            max_safe_block: None,
+        });
+        let anchor_registry: Arc<dyn AnchorStateRegistryClient> =
+            Arc::new(MockAnchorStateRegistry {
+                anchor_root: test_anchor_root(0),
+                anchor_game: Address::ZERO,
+            });
+        let verifier = Arc::new(MockAggregateVerifier::default());
+        let intervals = test_fixed_interval_resolver(target_block, target_block);
+        let proof_requester: Arc<dyn ProofRequesterProvider> = requester;
+        let proof_dispatcher = ProofDispatcher::new(
+            Arc::clone(&proof_requester),
+            l1,
+            l2,
+            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::clone(&intervals),
+            config.proposer_address,
+        );
+        let proof_recovery = Arc::new(ProofRecovery::new(
+            ProofRecoveryConfig {
+                game_type: config.game_type,
+                anchor_state_registry_address: config.anchor_state_registry_address,
+                scan_concurrency: config.recovery_scan_concurrency,
+            },
+            Arc::<MockRollupClient>::clone(&rollup),
+            anchor_registry,
+            Arc::clone(&factory_client),
+            Arc::clone(&intervals),
+        ));
+        let proof_submitter = ProofSubmitter::new(
+            Arc::<StatefulFactoryProposer>::clone(&output_proposer),
+            Arc::<MockRollupClient>::clone(&rollup),
+            factory_client,
+            verifier,
+            Arc::clone(&intervals),
+            &config,
+        );
+        let proof_collector = ProofCollector::new(
+            proof_requester,
+            rollup,
+            proof_submitter,
+            intervals,
+            config.submit_timeout,
+            config.proposer_address,
+        );
+        let pipeline =
+            ProvingPipeline::new(config, proof_dispatcher, proof_recovery, proof_collector);
+        (pipeline, factory, output_proposer)
+    }
+
+    async fn advance_collector(collector: &mut Pin<&mut impl Future<Output = ()>>, by: Duration) {
+        tokio::select! {
+            () = collector => panic!("collector loop should not restart during reorg recovery"),
+            () = tokio::time::sleep(by) => {}
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn collector_resubmits_orphaned_proposal_after_immediate_l1_reorg_and_stabilizes() {
+        let target_block = 100;
+        let orphaned_game = Address::repeat_byte(0xAA);
+        let canonical_game = Address::repeat_byte(0xBB);
+        let (pipeline, factory, output_proposer) =
+            build_quiet_head_reorg_fixture(target_block, [orphaned_game, canonical_game]).await;
+
+        let cancel = CancellationToken::new();
+        let collector = pipeline.collector_loop(&cancel, Arc::new(AtomicU64::new(target_block)));
+        tokio::pin!(collector);
+
+        // Tick 1 (t = 0s): submits orphaned_game.
+        advance_collector(&mut collector, Duration::from_secs(1)).await;
+        assert_eq!(
+            output_proposer.submissions(),
+            vec![(target_block, Address::ZERO, orphaned_game)]
+        );
+
+        // Immediate L1 reorg before Tick 2 orphans the proposal.
+        factory.reorg_clear(0);
+
+        // Tick 2 (t = 12s): observes missing game on L1 and resubmits canonical_game.
+        advance_collector(&mut collector, Duration::from_secs(12)).await;
+        assert_eq!(
+            output_proposer.submissions(),
+            vec![
+                (target_block, Address::ZERO, orphaned_game),
+                (target_block, Address::ZERO, canonical_game),
+            ],
+        );
+
+        // Ticks 3-5 (t = 24s, 36s, 48s): canonical_game stays onchain, no duplicate submissions.
+        advance_collector(&mut collector, Duration::from_secs(36)).await;
+        assert_eq!(output_proposer.submissions().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn collector_resubmits_orphaned_proposal_after_cached_tip_l1_reorg_at_quiet_head() {
+        let target_block = 100;
+        let orphaned_game = Address::repeat_byte(0xAA);
+        let canonical_game = Address::repeat_byte(0xBB);
+
+        // Cover L1 reorgs where game_count decreases (0), stays equal (1), or increases (5).
+        for reorg_game_count in [0, 1, 5] {
+            let (pipeline, factory, output_proposer) =
+                build_quiet_head_reorg_fixture(target_block, [orphaned_game, canonical_game]).await;
+
+            let cancel = CancellationToken::new();
+            let collector =
+                pipeline.collector_loop(&cancel, Arc::new(AtomicU64::new(target_block)));
+            tokio::pin!(collector);
+
+            // Tick 1 (t = 0s): submits orphaned_game.
+            advance_collector(&mut collector, Duration::from_secs(1)).await;
+            assert_eq!(
+                output_proposer.submissions(),
+                vec![(target_block, Address::ZERO, orphaned_game)],
+                "reorg_game_count={reorg_game_count}: tick 1 should submit orphaned_game",
+            );
+
+            // Tick 2 (t = 12s): recovery observes orphaned_game and caches it; collector idles.
+            advance_collector(&mut collector, Duration::from_secs(12)).await;
+            assert_eq!(
+                output_proposer.submissions().len(),
+                1,
+                "reorg_game_count={reorg_game_count}: tick 2 should cache orphaned_game without resubmitting",
+            );
+
+            // Pre-finality L1 reorg after Tick 2 orphans the cached game at a quiet head.
+            factory.reorg_clear(reorg_game_count);
+
+            // Tick 3 (t = 24s): recovery must detect missing cached tip and collector must resubmit.
+            advance_collector(&mut collector, Duration::from_secs(12)).await;
+            assert_eq!(
+                output_proposer.submissions(),
+                vec![
+                    (target_block, Address::ZERO, orphaned_game),
+                    (target_block, Address::ZERO, canonical_game),
+                ],
+                "reorg_game_count={reorg_game_count}: tick 3 should resubmit canonical_game after cached-tip reorg",
+            );
+
+            // Ticks 4-6 (t = 36s, 48s, 60s): canonical_game stays onchain, no duplicate submissions.
+            advance_collector(&mut collector, Duration::from_secs(36)).await;
+            assert_eq!(
+                output_proposer.submissions().len(),
+                2,
+                "reorg_game_count={reorg_game_count}: subsequent ticks must stabilize without duplicate submissions",
+            );
+        }
     }
 
     /// Shared in-memory L1 state linking game creation (`OutputProposer`) with game lookups

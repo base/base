@@ -2,7 +2,10 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use alloy_eips::BlockNumberOrTag;
@@ -14,7 +17,7 @@ use base_optimism_rpc::{L1BlockId, L1BlockRef, L2BlockRef, OutputAtBlock, SyncSt
 use base_proof_contracts::{
     AggregateVerifierClient, AnchorPreflight, AnchorRoot, AnchorSnapshot,
     AnchorStateRegistryClient, ContractError, DisputeGameFactoryClient, GameAtIndex, GameInfo,
-    GameStatus,
+    GameLookupKey, GameStatus,
 };
 use base_proof_primitives::{ProofRequest, Proposal};
 use base_proof_rpc::{
@@ -248,6 +251,144 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
         }
         Ok(self
             .uuid_games
+            .get(&(game_type, root_claim, extra_data))
+            .copied()
+            .unwrap_or(Address::ZERO))
+    }
+}
+
+/// Mutable `AnchorStateRegistry` client for simulating anchor updates and L1 reorgs across ticks.
+///
+/// Hand-rolled rather than `mockall::automock` because tests mutate L1 state
+/// between recovery calls while `ProofRecovery` holds `Arc<dyn AnchorStateRegistryClient>`.
+#[derive(Debug)]
+pub struct StatefulAnchorStateRegistry {
+    /// Current anchor snapshot returned by `anchor_snapshot()`.
+    pub snapshot: Mutex<AnchorSnapshot>,
+}
+
+impl StatefulAnchorStateRegistry {
+    /// Creates a stateful anchor registry initialized with `snapshot`.
+    pub const fn new(snapshot: AnchorSnapshot) -> Self {
+        Self { snapshot: Mutex::new(snapshot) }
+    }
+
+    /// Replaces the current anchor snapshot.
+    pub fn set_snapshot(&self, snapshot: AnchorSnapshot) {
+        *self.snapshot.lock().unwrap() = snapshot;
+    }
+}
+
+#[async_trait]
+impl AnchorStateRegistryClient for StatefulAnchorStateRegistry {
+    async fn anchor_snapshot(&self) -> Result<AnchorSnapshot, ContractError> {
+        Ok(*self.snapshot.lock().unwrap())
+    }
+}
+
+/// Mutable `DisputeGameFactory` client for simulating game creations and L1 reorgs across ticks.
+///
+/// Hand-rolled rather than `mockall::automock` because tests mutate L1 state
+/// between concurrent pipeline ticks and share it across the factory and
+/// `OutputProposer` test doubles.
+#[derive(Debug, Default)]
+pub struct StatefulDisputeGameFactory {
+    /// Current `game_count()` value.
+    pub game_count: Mutex<u64>,
+    /// Current canonical games keyed by `(game_type, root_claim, extra_data)`.
+    pub uuid_games: Mutex<HashMap<(u32, B256, Bytes), Address>>,
+    /// When true, all `games()` calls return a contract error.
+    pub games_should_fail: AtomicBool,
+    /// Number of `games()` calls observed.
+    pub games_calls: AtomicUsize,
+    /// When set to `Some(n)`, fails `games()` once `games_calls >= n`.
+    pub fail_games_after: Mutex<Option<usize>>,
+}
+
+impl StatefulDisputeGameFactory {
+    /// Inserts a game into the factory and increments `game_count`.
+    pub fn insert_game(&self, game_type: u32, key: &GameLookupKey, proxy: Address) {
+        self.uuid_games
+            .lock()
+            .unwrap()
+            .insert((game_type, key.root_claim, key.extra_data.clone()), proxy);
+        *self.game_count.lock().unwrap() += 1;
+    }
+
+    /// Simulates an L1 reorg by clearing all games and setting `game_count`.
+    pub fn reorg_clear(&self, new_game_count: u64) {
+        self.uuid_games.lock().unwrap().clear();
+        *self.game_count.lock().unwrap() = new_game_count;
+    }
+
+    /// Simulates an L1 reorg replacing `key` with `replacement` (or removing it when `None`)
+    /// and setting `game_count`.
+    pub fn reorg_replace(
+        &self,
+        game_type: u32,
+        key: &GameLookupKey,
+        replacement: Option<Address>,
+        new_game_count: u64,
+    ) {
+        let mut games = self.uuid_games.lock().unwrap();
+        let map_key = (game_type, key.root_claim, key.extra_data.clone());
+        match replacement {
+            Some(addr) => {
+                games.insert(map_key, addr);
+            }
+            None => {
+                games.remove(&map_key);
+            }
+        }
+        *self.game_count.lock().unwrap() = new_game_count;
+    }
+
+    /// Returns the number of `games()` calls made so far.
+    pub fn games_calls(&self) -> usize {
+        self.games_calls.load(Ordering::SeqCst)
+    }
+
+    /// Resets the observed `games()` call counter to zero.
+    pub fn reset_games_calls(&self) {
+        self.games_calls.store(0, Ordering::SeqCst);
+    }
+
+    /// Configures `games()` to fail once the observed call count reaches `call_limit`.
+    pub fn set_fail_games_after(&self, call_limit: Option<usize>) {
+        *self.fail_games_after.lock().unwrap() = call_limit;
+    }
+}
+
+#[async_trait]
+impl DisputeGameFactoryClient for StatefulDisputeGameFactory {
+    async fn game_count(&self) -> Result<u64, ContractError> {
+        Ok(*self.game_count.lock().unwrap())
+    }
+    async fn game_at_index(&self, _: u64) -> Result<GameAtIndex, ContractError> {
+        unimplemented!("unused in proposer tests")
+    }
+    async fn init_bonds(&self, _: u32) -> Result<U256, ContractError> {
+        Ok(U256::ZERO)
+    }
+    async fn game_impls(&self, _: u32) -> Result<Address, ContractError> {
+        Ok(TEST_IMPL_ADDRESS)
+    }
+    async fn games(
+        &self,
+        game_type: u32,
+        root_claim: B256,
+        extra_data: Bytes,
+    ) -> Result<Address, ContractError> {
+        let call_index = self.games_calls.fetch_add(1, Ordering::SeqCst);
+        let exceeded_limit =
+            self.fail_games_after.lock().unwrap().is_some_and(|limit| call_index >= limit);
+        if self.games_should_fail.load(Ordering::SeqCst) || exceeded_limit {
+            return Err(ContractError::Validation("mock: simulated games() RPC failure".into()));
+        }
+        Ok(self
+            .uuid_games
+            .lock()
+            .unwrap()
             .get(&(game_type, root_claim, extra_data))
             .copied()
             .unwrap_or(Address::ZERO))

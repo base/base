@@ -13,8 +13,9 @@ verifies the output root locally, then submits through
 `recover_latest_state()` walks forward from the anchor root read from
 `AnchorStateRegistry`. The parent starts as the anchor game, or the registry
 address as a sentinel when no anchor game exists. Recovery resumes from a cached
-tip when its block is at least the anchor block and factory `game_count` has not
-decreased.
+tip only after confirming the anchor snapshot still anchors the cached chain
+(either unchanged or advanced along the verified chain) and the cached tip game
+still resolves to the same proxy address in `DisputeGameFactory`.
 
 For each next expected proposal block, it builds the deterministic game key
 from canonical roots fetched from the rollup node, then calls
@@ -22,9 +23,16 @@ from canonical roots fetched from the rollup node, then calls
 games regardless of proposer, stopping at the first missing game, a block the
 rollup node does not have yet, or before exceeding `finalized_head`.
 
-The pipeline caches `{game_count, state}` across ticks. Recovery can return the
-usable cached state without walking when the count is unchanged and the next
-proposal block exceeds `finalized_head`. Tick planning also skips recovery
-before rereading the factory or anchor while the finalized head is below the
-cached state's next proposal block. If recovery fails, the tick is skipped and
-retried on the next one.
+The pipeline caches the anchor, the verified post-anchor game chain, and the
+tip's lookup key in `ProofRecoveryCache` across ticks. Every tick reads the
+current anchor snapshot and verifies any cached tip game directly via
+`DisputeGameFactory.games()`. When `AnchorStateRegistry` advances along the
+cached chain, recovery trims the prefix (or resets directly to the anchor if it
+reached the cached tip) and resumes from the verified tip in O(1) RPCs. If the
+anchor diverges from the cached chain or a pre-finality L1 reorg orphans or
+replaces the cached tip, the cache is invalidated and recovery restarts from the
+anchor. If a transient RPC error interrupts a multi-game walk mid-way, verified
+progress is retained in the cache while returning an error so the next tick
+resumes from the last verified game without acting on partial state. When the
+verified tip has no further targets within `finalized_head`, the walk ends
+without refetching intermediate output roots.

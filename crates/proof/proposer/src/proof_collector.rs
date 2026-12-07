@@ -118,7 +118,7 @@ where
     /// dispatcher in the current pipeline session.
     pub async fn tick(
         &self,
-        current: &mut RecoveredState,
+        mut current: RecoveredState,
         finalized_head: u64,
         dispatched_through: u64,
         cancel: &CancellationToken,
@@ -197,7 +197,7 @@ where
                 )
                 .await
             {
-                SubmitOutcome::Advanced(next) => *current = next,
+                SubmitOutcome::Advanced(next) => current = next,
                 SubmitOutcome::Restart => return true,
                 SubmitOutcome::Idle => return false,
             }
@@ -697,10 +697,10 @@ mod tests {
             Arc::new(MockOutputProposer::default()),
         );
 
-        let mut current = recovered(100);
+        let current = recovered(100);
         let dispatched_through = current.l2_block_number;
         let restart = collector
-            .tick(&mut current, target_block, dispatched_through, &CancellationToken::new())
+            .tick(current, target_block, dispatched_through, &CancellationToken::new())
             .await;
 
         assert!(!restart);
@@ -715,9 +715,8 @@ mod tests {
             Arc::new(MockOutputProposer::default()),
         );
 
-        let mut current = recovered(100);
         let restart = collector
-            .tick(&mut current, target_block, target_block, &CancellationToken::new())
+            .tick(recovered(100), target_block, target_block, &CancellationToken::new())
             .await;
 
         assert!(restart);
@@ -745,9 +744,8 @@ mod tests {
             Arc::new(MockOutputProposer::default()),
         );
 
-        let mut current = recovered(100);
         let restart = collector
-            .tick(&mut current, target_block, target_block, &CancellationToken::new())
+            .tick(recovered(100), target_block, target_block, &CancellationToken::new())
             .await;
 
         assert!(restart);
@@ -808,20 +806,19 @@ mod tests {
                 .collect(),
             max_safe_block: None,
         });
+        let output_proposer = Arc::new(MockOutputProposer::default());
         let collector = make_collector_with_contracts(
             Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
             rollup_client,
-            Arc::new(MockOutputProposer::default()),
+            Arc::<MockOutputProposer>::clone(&output_proposer),
             Arc::new(factory),
             Arc::new(MockAggregateVerifier::default()),
         );
-        let mut current = recovered(100);
 
-        let restart = collector.tick(&mut current, 400, 400, &CancellationToken::new()).await;
+        let restart = collector.tick(recovered(100), 400, 400, &CancellationToken::new()).await;
 
         assert!(restart);
-        assert_eq!(current.l2_block_number, second_target);
-        assert_eq!(current.parent_address, second_game);
+        assert_eq!(*output_proposer.verified.lock().unwrap(), vec![first_game, second_game]);
     }
 
     #[tokio::test]
@@ -861,9 +858,8 @@ mod tests {
             ))),
         );
 
-        let mut current = recovered(100);
         let restart = collector
-            .tick(&mut current, target_block, target_block, &CancellationToken::new())
+            .tick(recovered(100), target_block, target_block, &CancellationToken::new())
             .await;
 
         assert!(restart);
@@ -900,9 +896,8 @@ mod tests {
             ))),
         );
 
-        let mut current = recovered(100);
         let restart = collector
-            .tick(&mut current, target_block, target_block, &CancellationToken::new())
+            .tick(recovered(100), target_block, target_block, &CancellationToken::new())
             .await;
 
         assert!(!restart);
@@ -972,9 +967,8 @@ mod tests {
             Arc::new(MockOutputProposer::default()),
         );
 
-        let mut current = recovered(100);
         let restart = collector
-            .tick(&mut current, target_block, target_block, &CancellationToken::new())
+            .tick(recovered(100), target_block, target_block, &CancellationToken::new())
             .await;
 
         assert!(restart);
@@ -1120,10 +1114,9 @@ mod tests {
             Arc::clone(&requester),
             rollup_client_at_l1(target_block, Some(head_root), head_l1, finalized_l1),
         );
-        let mut current = recovered(100);
         assert!(
             collector
-                .tick(&mut current, target_block, target_block, &CancellationToken::new())
+                .tick(recovered(100), target_block, target_block, &CancellationToken::new())
                 .await
         );
         assert_eq!(
@@ -1160,10 +1153,9 @@ mod tests {
             Arc::clone(&requester),
             rollup_client_at_l1(target_block, Some(head_root), head_l1, finalized_l1),
         );
-        let mut current = recovered(100);
         assert!(
             collector
-                .tick(&mut current, target_block, target_block, &CancellationToken::new())
+                .tick(recovered(100), target_block, target_block, &CancellationToken::new())
                 .await
         );
         assert_eq!(
@@ -1201,10 +1193,9 @@ mod tests {
                 Arc::clone(&requester),
                 rollup_client_at_l1(target_block, Some(head_root), head_l1, finalized_l1),
             );
-            let mut current = recovered(100);
             assert!(
                 !collector
-                    .tick(&mut current, target_block, target_block, &CancellationToken::new())
+                    .tick(recovered(100), target_block, target_block, &CancellationToken::new())
                     .await
             );
             assert!(requester.deleted_stale_tee_proofs.lock().unwrap().is_empty());
@@ -1235,10 +1226,9 @@ mod tests {
             },
         });
         let collector = make_l1_origin_too_old_collector(Arc::clone(&requester), rollup);
-        let mut current = recovered(100);
         assert!(
             !collector
-                .tick(&mut current, target_block, target_block, &CancellationToken::new())
+                .tick(recovered(100), target_block, target_block, &CancellationToken::new())
                 .await
         );
         assert!(requester.deleted_stale_tee_proofs.lock().unwrap().is_empty());
@@ -1262,10 +1252,9 @@ mod tests {
             Arc::clone(&older_server),
             rollup_client_at_l1(target_block, Some(head_root), 28_500, 28_436),
         );
-        let mut current = recovered(100);
         assert!(
             collector
-                .tick(&mut current, target_block, target_block, &CancellationToken::new())
+                .tick(recovered(100), target_block, target_block, &CancellationToken::new())
                 .await
         );
         assert!(!older_server.requests.lock().unwrap().contains_key(&session_id));
@@ -1311,10 +1300,9 @@ mod tests {
             Arc::clone(&failing_requester),
             rollup_client_at_l1(target_block, Some(claimed_root), 28_500, 28_436),
         );
-        let mut current = recovered(100);
         assert!(
             !collector
-                .tick(&mut current, target_block, target_block, &CancellationToken::new())
+                .tick(recovered(100), target_block, target_block, &CancellationToken::new())
                 .await
         );
         assert!(failing_requester.requests.lock().unwrap().contains_key(&session_id));
