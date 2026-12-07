@@ -19,3 +19,4 @@ thiserror.workspace = true
 [features]
 default = [ "std" ]
 std = [ "thiserror/std", "zeroize/std" ]
+test-utils = []

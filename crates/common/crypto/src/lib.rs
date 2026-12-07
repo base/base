@@ -34,3 +34,6 @@ pub use auth::{
 
 mod rng;
 pub use rng::{CryptoRngSource, EntropyBytes};
+
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_utils;
