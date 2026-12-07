@@ -163,15 +163,14 @@ impl ProofRecovery {
                     resume_anchor_index = Some(anchor_index);
                 }
                 None => {
-                    if let Some(cached_anchor) = cached.chain.first() {
-                        info!(
-                            cached_anchor_block = cached_anchor.l2_block_number,
-                            cached_anchor_parent = %cached_anchor.parent_address,
-                            anchor_block = anchor_state.l2_block_number,
-                            anchor_parent = %anchor_state.parent_address,
-                            "Anchor state left cached chain, restarting recovery from anchor"
-                        );
-                    }
+                    let cached_anchor = cached.chain[0];
+                    info!(
+                        cached_anchor_block = cached_anchor.l2_block_number,
+                        cached_anchor_parent = %cached_anchor.parent_address,
+                        anchor_block = anchor_state.l2_block_number,
+                        anchor_parent = %anchor_state.parent_address,
+                        "Anchor state left cached chain, restarting recovery from anchor"
+                    );
                 }
             }
         }
