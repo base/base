@@ -947,6 +947,7 @@ impl ClusterZkProver {
         &self,
         session: &ClusterSessionId,
     ) -> Result<SP1ProofWithPublicValues, ZkProverError> {
+        let backend_session_id = session.to_backend_session_id()?;
         let proof_output_id = Artifact::from(session.proof_output_id.clone());
         let proof: ProofFromNetwork = match &self.config.cluster.artifact_store {
             ClusterArtifactStore::Redis(client) => {
@@ -956,7 +957,10 @@ impl ClusterZkProver {
                 client.download_with_type(&proof_output_id, ArtifactType::Proof).await
             }
         }
-        .map_err(|e| backend_error!("failed to download cluster proof artifact: {e}"))?;
+        .map_err(|e| ZkProverError::BackendDownloadFailed {
+            backend_session_id,
+            source: format!("failed to download cluster proof artifact: {e:#}").into(),
+        })?;
 
         Ok(proof.into())
     }
@@ -1086,14 +1090,52 @@ impl ZkProver for ClusterZkProver {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU64;
+    //! Unit tests for [`ClusterZkProver`].
+    //!
+    //! Download error-classification tests use a hand-rolled [`ClusterService`] gRPC fake and a
+    //! minimal missing-key Redis RESP stub instead of `mockall::automock` because
+    //! [`ClusterZkProver`] owns concrete third-party clients ([`ClusterServiceClient`] and
+    //! [`RedisArtifactClient`]) rather than internal traits, so exercising `download` and
+    //! `submit_aggregation_proof` requires real gRPC and RESP responses over localhost.
+
+    use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
     use alloy_primitives::{Address, B256};
-    use base_proof_zk_host::ProofJobAttempt;
-    use base_prover_service_protocol::{SnarkPlonkProofRequest, ZkBackend, ZkProofRequest, ZkVm};
+    use alloy_provider::ProviderBuilder;
+    use async_trait::async_trait;
+    use base_proof_zk_host::{ProofJobAttempt, ZkProver, ZkProverError};
+    use base_proof_zk_witness::fetcher::{OPSuccinctDataFetcher, RPCConfig};
+    use base_prover_service_protocol::{
+        SessionType, SnarkPlonkProofRequest, ZkBackend, ZkProofRequest, ZkVm,
+    };
     use chrono::DateTime;
+    use sp1_cluster_artifact::redis::RedisArtifactClient;
+    use sp1_cluster_common::{
+        client::ClusterServiceClient,
+        proto::{
+            ClusterComponentManifest, ProofRequest as ClusterProtoProofRequest,
+            ProofRequestCancelRequest, ProofRequestCreateRequest, ProofRequestGetRequest,
+            ProofRequestGetResponse, ProofRequestListRequest, ProofRequestListResponse,
+            ProofRequestStatus, ProofRequestUpdateRequest, SetClusterComponentInfoRequest,
+            cluster_service_server::{ClusterService, ClusterServiceServer},
+        },
+    };
+    use sp1_cluster_utils::ArtifactStoreConfig;
+    use sp1_sdk::SP1VerifyingKey;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+    use tonic::{
+        Request, Response, Status, codegen::tokio_stream::wrappers::TcpListenerStream,
+        transport::Server,
+    };
 
-    use super::{ClusterSessionId, ClusterZkProver};
+    use super::{
+        ClusterArtifactStore, ClusterProofConfig, ClusterSessionId, ClusterZkProver,
+        ClusterZkProverConfig,
+    };
+    use crate::succinct::OpSuccinctWitnessProvider;
 
     /// Job attempt of a proof request row created at a fixed time and never requeued.
     const FIRST_JOB_ATTEMPT: ProofJobAttempt = ProofJobAttempt {
@@ -1386,6 +1428,301 @@ mod tests {
             &Binding::BASE.range_ids(&range_request()),
             &Binding::BASE.aggregation_ids(&aggregation_request(), &range_session()),
             "stage",
+        );
+    }
+
+    #[derive(Clone)]
+    enum FakeClusterGet {
+        Status(ProofRequestStatus),
+        RpcError(tonic::Code, &'static str),
+    }
+
+    #[derive(Clone)]
+    struct FakeClusterService {
+        get_response: FakeClusterGet,
+    }
+
+    #[async_trait]
+    impl ClusterService for FakeClusterService {
+        async fn proof_request_create(
+            &self,
+            _request: Request<ProofRequestCreateRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("unused in download tests"))
+        }
+
+        async fn proof_request_cancel(
+            &self,
+            _request: Request<ProofRequestCancelRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("unused in download tests"))
+        }
+
+        async fn proof_request_update(
+            &self,
+            _request: Request<ProofRequestUpdateRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("unused in download tests"))
+        }
+
+        async fn proof_request_get(
+            &self,
+            request: Request<ProofRequestGetRequest>,
+        ) -> Result<Response<ProofRequestGetResponse>, Status> {
+            match self.get_response {
+                FakeClusterGet::Status(status) => Ok(Response::new(ProofRequestGetResponse {
+                    proof_request: Some(ClusterProtoProofRequest {
+                        id: request.into_inner().proof_id,
+                        proof_status: status as i32,
+                        proof_artifact_id: Some("artifact-range-1".to_owned()),
+                        ..Default::default()
+                    }),
+                })),
+                FakeClusterGet::RpcError(code, msg) => Err(Status::new(code, msg)),
+            }
+        }
+
+        async fn proof_request_list(
+            &self,
+            _request: Request<ProofRequestListRequest>,
+        ) -> Result<Response<ProofRequestListResponse>, Status> {
+            Err(Status::unimplemented("unused in download tests"))
+        }
+
+        async fn set_cluster_component_info(
+            &self,
+            _request: Request<SetClusterComponentInfoRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("unused in download tests"))
+        }
+
+        async fn get_cluster_component_info(
+            &self,
+            _request: Request<()>,
+        ) -> Result<Response<ClusterComponentManifest>, Status> {
+            Err(Status::unimplemented("unused in download tests"))
+        }
+
+        async fn healthcheck(&self, _request: Request<()>) -> Result<Response<()>, Status> {
+            Ok(Response::new(()))
+        }
+    }
+
+    /// Minimal RESP server that answers every key/hash lookup as missing so
+    /// [`RedisArtifactClient::download_with_type`] fails immediately with a permanent
+    /// "artifact not found" error instead of waiting for connection retries.
+    async fn spawn_missing_redis_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind redis stub");
+        let addr = listener.local_addr().expect("redis stub addr");
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else { break };
+                        if n == 0 {
+                            break;
+                        }
+                        if !line.starts_with('*') {
+                            continue;
+                        }
+                        let count: usize = line[1..].trim().parse().unwrap_or(0);
+                        let mut args = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            let mut len_line = String::new();
+                            if reader.read_line(&mut len_line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let mut val_line = String::new();
+                            if reader.read_line(&mut val_line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            args.push(val_line.trim().to_ascii_uppercase());
+                        }
+                        let reply: &[u8] = match args.first().map(String::as_str) {
+                            Some("HLEN") => b":0\r\n",
+                            Some("PING") => b"+PONG\r\n",
+                            _ => b"$-1\r\n",
+                        };
+                        if write_half.write_all(reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("redis://{addr}"), handle)
+    }
+
+    async fn spawn_fake_cluster_prover(
+        get_response: FakeClusterGet,
+    ) -> (ClusterZkProver, Vec<tokio::task::JoinHandle<()>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind cluster stub");
+        let addr = listener.local_addr().expect("cluster stub addr");
+        let grpc_handle = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(ClusterServiceServer::new(FakeClusterService { get_response }))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let (redis_url, redis_handle) = spawn_missing_redis_server().await;
+
+        let endpoint = format!("http://{addr}");
+        let mut service_client =
+            ClusterServiceClient::new(endpoint.clone(), None).await.expect("connect cluster stub");
+        service_client.backoff.max_elapsed_time = Some(Duration::ZERO);
+
+        let url: url::Url = "http://127.0.0.1:1".parse().unwrap();
+        let fetcher = OPSuccinctDataFetcher {
+            rpc_config: RPCConfig {
+                l1_rpc: url.clone(),
+                l1_beacon_rpc: None,
+                l2_rpc: url.clone(),
+                l2_node_rpc: url.clone(),
+                l1_config_dir: None,
+                l2_config_dir: None,
+            },
+            l1_provider: Arc::new(ProviderBuilder::default().connect_http(url.clone())),
+            l2_provider: Arc::new(ProviderBuilder::default().connect_http(url.clone())),
+            rollup_config: None,
+            rollup_config_path: None,
+            l1_config_path: None,
+        };
+        let provider =
+            OpSuccinctWitnessProvider::new(Arc::new(fetcher), 50, url.to_string(), url.to_string());
+
+        let (range_vk, _): (SP1VerifyingKey, usize) =
+            bincode::serde::decode_from_slice(&[0u8; 512], bincode::config::legacy())
+                .expect("zero bytes should decode dummy SP1VerifyingKey");
+
+        let config = ClusterZkProverConfig {
+            cluster: Arc::new(ClusterProofConfig {
+                cluster_rpc: endpoint,
+                artifact_store: ClusterArtifactStore::Redis(RedisArtifactClient::new(
+                    vec![redis_url],
+                    1,
+                )),
+                artifact_store_config: ArtifactStoreConfig::Redis { nodes: Vec::new() },
+                service_client,
+            }),
+            range_vk: Arc::new(range_vk),
+            aggregation_vk: [0; 32],
+            rollup_config_hash: B256::ZERO,
+            timeout: Duration::from_secs(60),
+            range_cycle_limit: 1,
+            range_gas_limit: 1,
+            aggregation_cycle_limit: 1,
+            aggregation_gas_limit: 1,
+        };
+
+        (ClusterZkProver::new(provider, config), vec![grpc_handle, redis_handle])
+    }
+
+    #[tokio::test]
+    async fn download_emits_backend_download_failed_when_artifact_is_missing() {
+        let (prover, tasks) =
+            spawn_fake_cluster_prover(FakeClusterGet::Status(ProofRequestStatus::Completed)).await;
+        let session_id = range_session().to_backend_session_id().unwrap();
+
+        let error = prover
+            .download(SessionType::Stark, &session_id)
+            .await
+            .expect_err("missing artifact should fail download");
+
+        for task in tasks {
+            task.abort();
+        }
+
+        assert!(matches!(
+            error,
+            ZkProverError::BackendDownloadFailed { ref backend_session_id, .. }
+                if backend_session_id == &session_id
+        ));
+        assert!(
+            error.to_string().contains("artifact not found"),
+            "error display should keep underlying download cause: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_aggregation_proof_emits_backend_download_failed_when_range_artifact_is_missing()
+    {
+        let (prover, tasks) =
+            spawn_fake_cluster_prover(FakeClusterGet::RpcError(tonic::Code::NotFound, "missing"))
+                .await;
+        let range_session_id = range_session().to_backend_session_id().unwrap();
+
+        let error = prover
+            .submit_aggregation_proof(
+                &aggregation_request(),
+                "session-1",
+                &FIRST_JOB_ATTEMPT,
+                &range_session_id,
+            )
+            .await
+            .expect_err("missing range artifact should fail aggregation submission");
+
+        for task in tasks {
+            task.abort();
+        }
+
+        assert!(matches!(
+            error,
+            ZkProverError::BackendDownloadFailed { ref backend_session_id, .. }
+                if backend_session_id == &range_session_id
+        ));
+        assert!(
+            error.to_string().contains("artifact not found"),
+            "error display should keep underlying download cause: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_keeps_backend_error_when_request_is_not_completed() {
+        let (prover, tasks) =
+            spawn_fake_cluster_prover(FakeClusterGet::Status(ProofRequestStatus::Pending)).await;
+        let session_id = range_session().to_backend_session_id().unwrap();
+
+        let error = prover
+            .download(SessionType::Stark, &session_id)
+            .await
+            .expect_err("non-completed cluster request should fail download");
+
+        for task in tasks {
+            task.abort();
+        }
+
+        assert!(
+            matches!(error, ZkProverError::Backend(_)),
+            "non-completed status should stay generic Backend error, got: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_keeps_backend_error_on_cluster_rpc_failure() {
+        let (prover, tasks) = spawn_fake_cluster_prover(FakeClusterGet::RpcError(
+            tonic::Code::Unavailable,
+            "cluster unavailable",
+        ))
+        .await;
+        let session_id = range_session().to_backend_session_id().unwrap();
+
+        let error = prover
+            .download(SessionType::Stark, &session_id)
+            .await
+            .expect_err("cluster RPC failure should fail download");
+
+        for task in tasks {
+            task.abort();
+        }
+
+        assert!(
+            matches!(error, ZkProverError::Backend(_)),
+            "cluster RPC failure should stay generic Backend error, got: {error:?}"
         );
     }
 }

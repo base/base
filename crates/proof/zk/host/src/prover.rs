@@ -95,6 +95,19 @@ pub enum ZkProverError {
         /// Backend proving session identifier.
         backend_session_id: String,
     },
+    /// The proof of a completed backend session could not be downloaded, for example because
+    /// the backend purged its artifact.
+    ///
+    /// Reclaims of the same job attempt reuse the completed session, so only a new job attempt
+    /// produces fresh proving work.
+    #[error("backend session {backend_session_id} proof download failed: {source}")]
+    BackendDownloadFailed {
+        /// Backend proving session identifier.
+        backend_session_id: String,
+        /// Underlying download error.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// The proving backend selected by the request is not configured on this host.
     #[error("zk backend {backend} is not configured on this host")]
     UnsupportedBackend {
@@ -110,6 +123,7 @@ pub enum ZkProverError {
 }
 
 /// Drives a single ZK proving job on a backend.
+#[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait ZkProver: Send + Sync + std::fmt::Debug {
     /// Submit the range (STARK) proof to the backend and return its backend session id.
@@ -130,6 +144,8 @@ pub trait ZkProver: Send + Sync + std::fmt::Debug {
     /// Implementations should be idempotent for a given `(request_session_id, job_attempt,
     /// completed_backend_session_id)` where the backend supports it; backends whose provider
     /// assigns the session id (e.g. the SP1 Network) cannot, and document the deviation.
+    /// Implementations that download the completed stage's proof should report a failed download
+    /// as [`ZkProverError::BackendDownloadFailed`].
     async fn submit_next(
         &self,
         _request: &SnarkPlonkProofRequest,
@@ -149,6 +165,9 @@ pub trait ZkProver: Send + Sync + std::fmt::Debug {
     }
 
     /// Download the completed proof for a backend session.
+    ///
+    /// Implementations should report a failed artifact fetch as
+    /// [`ZkProverError::BackendDownloadFailed`].
     async fn download(
         &self,
         session_type: SessionType,
