@@ -3527,6 +3527,10 @@ dependencies = [
 [[package]]
 name = "base-common-crypto"
 version = "0.0.0"
+dependencies = [
+ "thiserror 2.0.21",
+ "zeroize",
+]
 
 [[package]]
 name = "base-common-evm"

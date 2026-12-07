@@ -13,7 +13,9 @@ exclude.workspace = true
 workspace = true
 
 [dependencies]
+zeroize.workspace = true
+thiserror.workspace = true
 
 [features]
 default = [ "std" ]
-std = []
+std = [ "thiserror/std", "zeroize/std" ]
