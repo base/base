@@ -1,44 +1,47 @@
 # Precompiles Invariants
 
-Core security, conservation, isolation, and access-control invariants for Base's enshrined stateful precompiles (B20 token factory and tokens, policy registry, activation registry, nonce manager, and transaction context) and bounded cryptographic precompiles.
+Core security and soundness invariants for Base's stateful native precompiles, native token lifecycle, compliance policies, activation governance, and cryptographic precompile limits.
 
-## Execution isolation and bounded cryptography
+## Execution safety and activation
 
-1. **Direct-call execution only.** Every stateful precompile rejects calls running in another account's storage context before accessing storage, preventing precompile logic from acting on a borrowed caller identity or foreign storage.
-2. **Static-call write isolation.** In a static call context, every persistent storage write, transient storage write, bytecode write, and log emission inside a stateful precompile fails, even under factory initialization privileges.
-3. **Per-account storage isolation.** A stateful precompile modifies only its own account, except that the token factory may initialize the token account it creates.
-4. **Atomic failure without gas refunds.** A failed precompile call commits no state changes or logs and earns no gas refund.
-5. **Preserved failure categories.** Nested precompile operations preserve failure categories: out-of-gas halts the call, and database failures remain fatal rather than becoming application reverts.
-6. **Bounded cryptographic precompile inputs.** Where active, variable-input elliptic-curve pairing and multi-scalar multiplication precompiles halt before curve arithmetic whenever calldata exceeds the active byte-length cap, regardless of gas forwarded.
+1. **No delegated execution context.** A stateful precompile cannot be invoked through a call that borrows another account's execution context.
+2. **Static call immutability.** A static invocation of a stateful precompile cannot change persistent or transaction-scoped state, install code, or emit logs, even during token initialization.
+3. **Activation-gated surface.** No stateful precompile mutator or token variant is callable before its protocol fork and runtime activation gate are both active, and inactive selectors are rejected.
+4. **Atomic precompile reverts.** A failed precompile call commits no state changes or logs.
+5. **No masking of gas exhaustion or state failures.** A precompile cannot turn exhaustion of its gas budget into an application revert or an inability to determine state into a valid execution result.
+6. **Bounded cryptographic inputs.** A capped pairing or multi-scalar multiplication precompile must reject inputs above its active size limit regardless of the gas supplied.
 
-## Feature activation and token creation
+## Native token factory and lifecycle
 
-7. **Exclusive non-zero activation admin.** Only the effective non-zero activation administrator can change feature activation or, when rotation is enabled, appoint a non-zero successor.
-8. **Deterministic token creation without overwrite.** Only the token factory deploys B20 tokens, for an active variant at a code-empty address determined by variant, creator, and salt.
-9. **No public dispatch on undeployed tokens.** A token address with no code cannot serve public token operations.
-10. **Narrow factory initialization privileges.** Bootstrap privileges apply only during factory creation with the factory as caller and never bypass pause state, balances, allowances, supply caps, mint-receiver policy, or seizure restrictions.
+7. **Reserved factory namespace.** Deterministic native token deployment is permitted only inside the protocol-reserved token address namespace.
+8. **Factory-exclusive token creation.** Only successful factory creation of an active token variant establishes a usable token at the address determined by its creator, variant, and salt, without replacing existing code.
+9. **Bounded factory privilege.** Factory-only privileges apply solely to initialization of the token being created and cannot bypass its balance, allowance, supply, pause, mint-receiver, or seizure restrictions.
 
-## Token conservation, authorization, and controls
+## Native token accounting and approvals
 
-11. **Exact token supply conservation.** Total supply changes only through checked mint and burn by the exact amount credited or debited. Transfers and seizures conserve supply, and no transfer, seizure, or burn can debit more than the source balance, even on a self-transfer.
-12. **Bounded token supply caps.** No mint can raise total supply above the token's supply cap, and cap updates can never set the cap below current supply or above the protocol maximum.
-13. **Delegated spending allowances.** Delegated transfers require the owner's allowance for the caller to cover the transfer amount, decrementing finite allowances by the exact moved amount while leaving unlimited allowances unchanged.
-14. **Single-use, domain-bound permits.** A token permit grants only the spender and amount authorized by a non-zero owner's signature over the token's current typed-data domain, current nonce, and unexpired deadline; an expired permit or a nonce that cannot advance is invalid.
-15. **Role-gated token operations.** Outside factory initialization, privileged token operations require their assigned role, and supply-cap and policy updates require the default administrator.
-16. **Protected last admin and irreversible adminless freeze.** Ordinary revocation and renunciation can never remove a token's last recorded default admin; only explicit sole-admin renunciation can remove it. Once no default admins remain, all external role grants, administrative revocations, and role-admin changes are permanently disabled.
-17. **Policy-gated transfers and mints.** Outside factory initialization, transfers enforce sender and receiver policies (and executor policy where applicable). Every mint enforces the mint-receiver policy, including during initialization.
-18. **Policy-gated blocked-account burns.** A blocked-account burn requires the source to be denied by the transfer-sender policy.
-19. **Default-closed seizure.** Seizure requires a non-exempt source and a distinct permitted destination; without a configured exemption policy, no source is seizable.
-20. **Single-use, non-reentrant asset announcements.** Outside factory initialization, asset announcements require the operator role, cannot nest, grant no privilege to internal calls, and commit or revert atomically with per-token ID consumption.
+10. **Supply and balance conservation.** Token supply equals the sum of balances: only mint and burn change both by the same amount, and every debit requires the source account to cover the amount debited.
+11. **Zero-address exclusion.** Native tokens never mint to, burn from, transfer from or to, approve for, or debit the zero address.
+12. **Allowance-bounded delegated spends.** Delegated transfers and delegated burns cannot exceed the spender's current allowance from the owner, and non-infinite allowances decrement by the exact amount spent.
+13. **Single-use, domain-bound permits.** A permit may set only the allowance authorized by the non-zero owner's canonical, non-malleable signature for that token and chain, before or at its deadline, and must consume the signed nonce exactly once without wrapping.
 
-## Policy registry integrity
+## Native token roles, compliance, and asset announcements
 
-21. **Admin-controlled policy edits and two-step handoff.** Policy edits, pending-admin nomination, and renunciation require the caller to match the policy's recorded admin, and an admin transfer completes only when the staged non-zero nominee accepts.
-22. **Bounded acyclic policy composition.** A composite policy combines a bounded number of existing custom leaf policies or their supported inversions, never built-ins or other composites, so policy graphs stay acyclic.
-23. **Fail-closed, read-only policy inversion.** An inverted policy is read-only and cannot be targeted by mutations; it denies when its base policy does not exist and otherwise negates the base decision.
+14. **Role-gated token privileges.** Minting, burning, pausing, unpausing, clawback, role changes, policy updates, and announcements are permitted only for callers holding the required active role on that token.
+15. **Effective pause enforcement.** A paused token operation cannot take effect through any entry point, including batches, announcements, or factory initialization.
+16. **Protected last default administrator.** A token's last default administrator can be removed only by explicit renunciation by that sole remaining administrator.
+17. **Irreversible adminless role freeze.** Once a token has no default administrator, external role grants, administrative revocations, and changes of role administration remain permanently disabled.
+18. **Mandatory policy enforcement.** Token actions that are subject to transfer, mint, or burn compliance policies succeed only when every participating account satisfies the token's attached policy.
+19. **Non-seizable exempt holders.** A compliance seizure cannot debit a zero-address, non-restricted, or seizure-exempt account.
+20. **Authorized seizure destination.** Funds seized by a compliance clawback can move only to a non-zero account authorized by the token's mint policy, and never back to the seized source account.
+21. **Single-use, atomic asset announcements.** An asset announcement can consume its token-scoped identifier only once, atomically with its non-nested operations, without granting those operations any additional authority.
 
-## Protocol nonces and transaction context
+## Policy registry and activation governance
 
-24. **Protocol-only write boundary.** The nonce manager and transaction context expose only read-only getters to EVM callers; all nonce increments, replay-set updates, and transaction-context writes are reserved exclusively for protocol transaction execution.
-25. **Isolated, non-wrapping keyed nonce channels.** Keyed nonce consumption advances exactly one account-and-key sequence without wrapping; transactions using the protocol nonce or nonce-free mode do not consume a keyed sequence.
-26. **Live-entry-preserving replay protection.** Replay protection never admits a duplicate of, or evicts, an unexpired replay record.
+22. **Admin-gated policy mutations and two-step handoff.** Policy edits, pending-admin nomination, and renunciation require a non-zero caller matching the policy's recorded admin, and an admin transfer completes only when the staged non-zero nominee accepts.
+23. **Bounded, acyclic policy composition.** Policy composition must have a protocol-bounded, acyclic evaluation over existing authorized leaf-policy forms.
+24. **Policy enforcement survives registry disable.** Disabling the policy registry prevents policy mutations but never disables enforcement of policies already attached to tokens.
+25. **Fail-closed activation administration.** Feature activation and deactivation require an initialized non-zero activation admin and a matching caller, and only known features can be toggled.
+
+## Protocol execution-context boundary
+
+26. **Protected transaction context and replay state.** EVM callers cannot forge a transaction's authenticated identities or alter protocol nonce and replay state except by executing an authorized protocol transaction.
