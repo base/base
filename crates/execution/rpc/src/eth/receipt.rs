@@ -213,13 +213,18 @@ impl ReceiptFieldsBuilder {
                 .saturating_to(),
         );
 
-        self.l1_data_gas = Some(
-            l1_block_info
-                .l1_data_gas(chain_spec, timestamp, &raw_tx)
-                .map_err(|_| BaseEthApiError::L1BlockGasError)?
-                .saturating_add(l1_block_info.l1_fee_overhead.unwrap_or_default())
-                .saturating_to(),
-        );
+        // Deposit transactions are never posted to L1, so they consume no L1 data gas.
+        self.l1_data_gas = if tx.is_deposit() {
+            Some(0)
+        } else {
+            Some(
+                l1_block_info
+                    .l1_data_gas(chain_spec, timestamp, &raw_tx)
+                    .map_err(|_| BaseEthApiError::L1BlockGasError)?
+                    .saturating_add(l1_block_info.l1_fee_overhead.unwrap_or_default())
+                    .saturating_to(),
+            )
+        };
 
         self.l1_fee_scalar = (!chain_spec
             .is_feature_active_at_timestamp(BaseFeature::BlobAwareL1Fees, timestamp))
@@ -607,6 +612,28 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn deposit_receipt_reports_zero_l1_gas_used() {
+        let deposit_tx =
+            BaseTransactionSigned::decode_2718(&mut TX_SET_L1_BLOCK_BASE_MAINNET.as_slice())
+                .unwrap();
+
+        let block: alloy_consensus::Block<BaseTransactionSigned> = Block {
+            body: BlockBody { transactions: vec![deposit_tx.clone()], ..Default::default() },
+            ..Default::default()
+        };
+        let mut l1_block_info =
+            base_execution_evm::extract_l1_info(&block.body).expect("should extract l1 info");
+
+        let receipt_meta = ReceiptFieldsBuilder::new(1730216981)
+            .l1_block_info(&BaseChainSpec::mainnet(), &deposit_tx, &mut l1_block_info)
+            .expect("should parse revm l1 info")
+            .build();
+
+        assert_eq!(receipt_meta.l1_block_info.l1_gas_used, Some(0));
+        assert_eq!(receipt_meta.l1_block_info.l1_fee, Some(0));
     }
 
     #[test]
