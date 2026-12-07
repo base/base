@@ -56,14 +56,16 @@ harness = false
 required-features = ["test-utils"]
 
 [features]
-default = ["metrics"]
-metrics = ["base-metrics/metrics", "dep:metrics"]
+default = [ "metrics" ]
+metrics = [ "base-metrics/metrics", "dep:metrics" ]
 test-utils = [
-  "base-mempool-check/test-utils",
-  "dep:alloy-signer",
-  "dep:alloy-signer-local",
-  "dep:alloy-consensus",
-  "dep:base-common-l1-fees",
-  "dep:base-common-genesis",
-  "dep:base-common-consensus",
+	"base-common-genesis?/test-utils",
+	"base-mempool-check/test-utils",
+	"base-mempool/test-utils",
+	"dep:alloy-consensus",
+	"dep:alloy-signer",
+	"dep:alloy-signer-local",
+	"dep:base-common-consensus",
+	"dep:base-common-genesis",
+	"dep:base-common-l1-fees",
 ]
