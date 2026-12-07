@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use alloy_primitives::bytes;
 use base_execution_chainspec::BaseChainSpec;
 use base_node_runner::test_utils::TestHarness;
 use base_test_utils::{Account, build_test_genesis};
@@ -95,6 +96,35 @@ async fn simulation_preserves_same_second_denim_timestamps_and_overrides() -> ey
             blocks[index]["calls"][0]["returnData"],
             json!(format!("0x{timestamp:064x}{base_fee:064x}"))
         );
+    }
+    Ok(())
+}
+
+/// Calls run on the state of the block the response names as its parent, whether the caller
+/// names that block by a tag or by hash.
+#[tokio::test]
+async fn simulation_runs_on_the_state_of_the_reported_parent() -> eyre::Result<()> {
+    let harness = TestHarness::new().await?;
+    let client = harness.rpc_client()?;
+    let genesis: Value = client.request("eth_getBlockByNumber", json!(["latest", false])).await?;
+    // Initcode deploying runtime `PUSH1 0x2a, PUSH1 0, MSTORE, PUSH1 0x20, PUSH1 0, RETURN`.
+    let initcode = bytes!("600a600c600039600a6000f3602a60005260206000f3");
+    let (deployment_tx, contract, _) = Account::Deployer.create_deployment_tx(initcode, 0)?;
+    harness.build_block_from_transactions(vec![deployment_tx]).await?;
+    let deployed: Value = client.request("eth_getBlockByNumber", json!(["latest", false])).await?;
+
+    let call = json!({ "from": Account::Alice.address(), "to": contract, "gas": "0x186a0" });
+    for (block, parent_hash, return_data) in [
+        (genesis["hash"].clone(), &genesis["hash"], "0x".to_owned()),
+        (json!("latest"), &deployed["hash"], format!("0x{:064x}", 0x2a)),
+    ] {
+        let response: Value = client
+            .request("eth_simulateV1", json!([{ "blockStateCalls": [{ "calls": [call] }] }, block]))
+            .await?;
+        let simulated = &response[0];
+        assert_eq!(&simulated["parentHash"], parent_hash);
+        assert_eq!(simulated["calls"][0]["status"], "0x1");
+        assert_eq!(simulated["calls"][0]["returnData"], json!(return_data));
     }
     Ok(())
 }
