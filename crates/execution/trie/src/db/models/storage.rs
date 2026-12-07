@@ -105,6 +105,13 @@ impl Decode for HashedStorageKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, From, Into, Constructor)]
 pub struct StorageValue(pub U256);
 
+impl StorageValue {
+    /// Returns whether a history row is a tombstone or its legacy zero encoding.
+    pub fn is_deleted(value: &Option<Self>) -> bool {
+        value.is_none_or(|value| value.0.is_zero())
+    }
+}
+
 impl Compress for StorageValue {
     type Compressed = Vec<u8>;
 

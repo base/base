@@ -188,6 +188,58 @@ fn test_prune_earliest_state_returns_correct_counts<
 #[rstest]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
+fn test_prune_cleared_storage<S: BaseProofsStore + BaseProofsInitialStateStore>(
+    #[case] storage: S,
+) -> Result<(), BaseProofsStorageError> {
+    storage.set_earliest_block_number(0, B256::ZERO)?;
+    let address = B256::repeat_byte(4);
+    let cleared = B256::repeat_byte(6);
+    let live = B256::repeat_byte(7);
+    let block_1 = test_block(B256::ZERO, 1, 1);
+    let block_2 = test_block(block_1.block.hash, 2, 2);
+    let block_3 = test_block(block_2.block.hash, 3, 3);
+
+    for (block, cleared_value, live_value) in [
+        (block_1, U256::from(10), U256::from(20)),
+        (block_2, U256::ZERO, U256::from(21)),
+        (block_3, U256::from(11), U256::from(22)),
+    ] {
+        let mut post_state = HashedPostState::default();
+        post_state.storages.insert(
+            address,
+            HashedStorage::from_iter([(cleared, cleared_value), (live, live_value)]),
+        );
+        storage.store_trie_updates(
+            block,
+            BlockStateDiff { sorted_post_state: post_state.into_sorted(), ..Default::default() },
+        )?;
+    }
+
+    // The history diff must still represent the clear while the block is retained.
+    let diff = storage.fetch_trie_updates(2)?;
+    assert_eq!(
+        diff.sorted_post_state.storages[&address].storage_slots_ref(),
+        &[(cleared, U256::ZERO), (live, U256::from(21))],
+    );
+    assert_storage_at(&storage, address, 1, cleared, U256::from(10))?;
+
+    let counts = storage.prune_earliest_state(block_2)?;
+    // Both versions of the cleared slot and only the older version of the live slot.
+    assert_eq!(counts.hashed_storages_written_total, 3);
+    assert_eq!(storage.get_earliest_block_number()?, Some((2, block_2.block.hash)));
+    assert!(storage.fetch_trie_updates(1).is_err());
+    assert_eq!(storage.prune_earliest_state(block_2)?, WriteCounts::default());
+    assert_eq!(
+        storage.storage_hashed_cursor(address, 2)?.seek(cleared)?,
+        Some((live, U256::from(21)))
+    );
+    assert_storage_at(&storage, address, 3, cleared, U256::from(11))?;
+    Ok(())
+}
+
+#[rstest]
+#[case::rocksdb(create_rocksdb_proofs_storage())]
+#[serial]
 fn test_prune_earliest_state_no_entries_to_prune<
     S: BaseProofsStore + BaseProofsInitialStateStore,
 >(

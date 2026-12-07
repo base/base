@@ -696,11 +696,13 @@ impl RocksdbProofsStorage {
         Ok(())
     }
 
-    /// Collects raw history keys older than each survivor version to prune.
+    /// Collects raw history keys older than each survivor version, plus survivors
+    /// that represent absence.
     pub fn collect_history_preceding_deletes<T, V>(
         &self,
         snapshot: &SnapshotWithThreadMode<'_, RocksDb>,
         cutoff_items: Vec<(T::Key, u64)>,
+        is_deleted: impl Fn(&Option<V>) -> bool,
     ) -> BaseProofsStorageResult<Vec<Vec<u8>>>
     where
         T: Table<Value = VersionedValue<V>> + DupSort<SubKey = u64>,
@@ -759,7 +761,7 @@ impl RocksdbProofsStorage {
                 }
                 if block_number == survivor_block {
                     let value = T::Value::decompress(&raw_value)?;
-                    if value.value.0.is_none() {
+                    if is_deleted(&value.value.0) {
                         deletes.push(raw_key.to_vec());
                     }
                     continue;
@@ -842,10 +844,9 @@ impl RocksdbProofsStorage {
             let keys = self.persist_history_batch::<HashedStorageHistory, _, _>(
                 batch,
                 block_number,
-                storage
-                    .storage_slots_ref()
-                    .iter()
-                    .map(|(key, value)| (hashed_address, *key, Some(StorageValue(*value)))),
+                storage.storage_slots_ref().iter().map(|(key, value)| {
+                    (hashed_address, *key, (!value.is_zero()).then_some(StorageValue(*value)))
+                }),
                 append_mode,
             )?;
             hashed_storage_keys.extend(keys);
@@ -1258,18 +1259,22 @@ impl RocksdbProofsStorage {
         let account_trie = self.collect_history_preceding_deletes::<AccountTrieHistory, _>(
             &snapshot,
             plan.acc_survivors,
+            Option::is_none,
         )?;
         let storage_trie = self.collect_history_preceding_deletes::<StorageTrieHistory, _>(
             &snapshot,
             plan.storage_survivors,
+            Option::is_none,
         )?;
         let hashed_account = self.collect_history_preceding_deletes::<HashedAccountHistory, _>(
             &snapshot,
             plan.hashed_acc_survivors,
+            Option::is_none,
         )?;
         let hashed_storage = self.collect_history_preceding_deletes::<HashedStorageHistory, _>(
             &snapshot,
             plan.hashed_storage_survivors,
+            StorageValue::is_deleted,
         )?;
 
         let counts = WriteCounts {
@@ -3213,6 +3218,38 @@ mod tests {
 
         // The tombstoned key must never be surfaced, and the walk terminates.
         assert!(cursor.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn prune_accepts_legacy_zero_storage_rows() {
+        let (storage, _dir) = temp_storage();
+        storage.set_earliest_block_number_hash(0, B256::ZERO).unwrap();
+        let cutoff = block(1, B256::ZERO);
+        storage.store_trie_updates(cutoff, BlockStateDiff::default()).unwrap();
+
+        // Seed the old on-disk representation directly to exercise upgrade compatibility.
+        let address = B256::repeat_byte(1);
+        let slot = B256::repeat_byte(2);
+        let mut batch = WriteBatch::default();
+        let hashed_storage_keys = storage
+            .persist_history_batch::<HashedStorageHistory, _, _>(
+                &mut batch,
+                cutoff.block.number,
+                [(address, slot, Some(StorageValue(U256::ZERO)))],
+                true,
+            )
+            .unwrap();
+        storage
+            .put_table::<BlockChangeSet>(
+                &mut batch,
+                cutoff.block.number,
+                &ChangeSet { hashed_storage_keys, ..Default::default() },
+            )
+            .unwrap();
+        storage.db.write_opt(batch, &storage.write_options).unwrap();
+
+        let counts = storage.prune_earliest_state(cutoff).unwrap();
+        assert_eq!(counts.hashed_storages_written_total, 1);
     }
 
     fn block(number: u64, parent: B256) -> BlockWithParent {
