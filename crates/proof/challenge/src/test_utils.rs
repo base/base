@@ -2,8 +2,9 @@
 //! tests.
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -25,11 +26,18 @@ use base_proof_contracts::{
 use base_proof_rpc::{BaseHeader, L1Provider, L2Provider, RpcError, RpcResult};
 use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
 use base_prover_service_protocol::{
-    DeleteProofRequest, GetProofRequest, GetProofResponse, ProofResult as ApiProofResult,
-    ProofStatus, ProveBlockRangeRequest, ProveBlockRangeResponse, SnarkPlonkProofResult,
-    ZkProofResult, ZkVm,
+    DeleteProofRequest, GetProofRequest, GetProofResponse, PROOF_REQUEST_NOT_FOUND_MESSAGE,
+    ProofRequestIdCollisionMessage, ProofRequestKind, ProofResult as ApiProofResult, ProofStatus,
+    ProveBlockRangeRequest, ProveBlockRangeResponse, SnarkPlonkProofResult, ZkProofResult, ZkVm,
 };
 use base_tx_manager::{SendHandle, SendResponse, TxCandidate, TxManager};
+use jsonrpsee::{core::client::Error as JsonRpcClientError, types::ErrorObjectOwned};
+use tracing::{
+    Event as TracingEvent, Level,
+    field::Field,
+    span::{Attributes, Id},
+};
+use tracing_subscriber::{Layer, Registry, layer::Context, prelude::*};
 
 /// Discovery interval used in tests (5 minutes).
 pub const TEST_DISCOVERY_INTERVAL: Duration = Duration::from_secs(300);
@@ -735,6 +743,71 @@ pub struct MockZkProofState {
     pub error_message: Option<String>,
     /// Every [`ProveBlockRangeRequest`] received by `prove_block_range`, in call order.
     pub prove_block_range_log: Vec<ProveBlockRangeRequest>,
+    /// JSON-RPC error codes returned by successive `prove_block_range` calls, in order.
+    /// Calls succeed once the queue is empty.
+    pub prove_error_codes: VecDeque<i32>,
+    /// Session id of every `delete_proof_request` call, in call order.
+    pub delete_log: Vec<String>,
+    /// JSON-RPC error codes returned by successive `delete_proof_request` calls, in order.
+    /// Calls succeed once the queue is empty.
+    pub delete_error_codes: VecDeque<i32>,
+    /// Scripted `get_proof` outcomes per session id, consumed in order. `Ok` overrides
+    /// [`proof_status`](Self::proof_status) for one call, and `Err` returns that JSON-RPC
+    /// error code. Calls fall back to `proof_status` once a session's queue is empty.
+    pub get_proof_results: HashMap<String, VecDeque<Result<ProofStatus, i32>>>,
+    /// Requester identity stored with each session id by its first accepted
+    /// `prove_block_range` call: the SNARK `prover_address` or the TEE `proposer`.
+    ///
+    /// Like the prover service, a later request that reuses a session id with a
+    /// different identity is refused with
+    /// [`ProverServiceClientError::ERROR_FAILED_PRECONDITION`].
+    pub session_requesters: HashMap<String, Address>,
+}
+
+impl MockZkProofState {
+    /// Builds the JSON-RPC call error the prover-service client reports for `code`.
+    ///
+    /// [`ProverServiceClientError::ERROR_NOT_FOUND`] carries the prover service's
+    /// missing-session message, so the client classifies it as not found.
+    pub fn rpc_error(code: i32) -> ProverServiceClientError {
+        let message = if code == ProverServiceClientError::ERROR_NOT_FOUND {
+            PROOF_REQUEST_NOT_FOUND_MESSAGE
+        } else {
+            "mock prover error"
+        };
+        JsonRpcClientError::Call(ErrorObjectOwned::owned(code, message, None::<()>)).into()
+    }
+
+    /// Records the requester identity of `request` under its session id, or returns the
+    /// prover service's id-collision error if the session id is stored with another one.
+    ///
+    /// Compressed requests carry no requester identity and are not checked.
+    pub fn check_session_requester(
+        &mut self,
+        request: &ProveBlockRangeRequest,
+    ) -> Result<(), ProverServiceClientError> {
+        let (requester, field) = match &request.proof.request {
+            ProofRequestKind::SnarkPlonk(request) => (request.prover_address, "prover_address"),
+            ProofRequestKind::Tee(request) => (request.proof.proposer, "request_payload"),
+            ProofRequestKind::Compressed(_) => return Ok(()),
+        };
+        let session_id = &request.proof.session_id;
+        match self.session_requesters.get(session_id) {
+            Some(stored) if *stored != requester => {
+                Err(JsonRpcClientError::Call(ErrorObjectOwned::owned(
+                    ProverServiceClientError::ERROR_FAILED_PRECONDITION,
+                    ProofRequestIdCollisionMessage::for_field(session_id, field),
+                    None::<()>,
+                ))
+                .into())
+            }
+            Some(_) => Ok(()),
+            None => {
+                self.session_requesters.insert(session_id.clone(), requester);
+                Ok(())
+            }
+        }
+    }
 }
 
 impl Default for MockZkProofState {
@@ -746,6 +819,11 @@ impl Default for MockZkProofState {
             omit_result_on_success: false,
             error_message: None,
             prove_block_range_log: Vec::new(),
+            prove_error_codes: VecDeque::new(),
+            delete_log: Vec::new(),
+            delete_error_codes: VecDeque::new(),
+            get_proof_results: HashMap::new(),
+            session_requesters: HashMap::new(),
         }
     }
 }
@@ -757,15 +835,29 @@ impl ProofRequesterProvider for MockZkProofProvider {
         request: ProveBlockRangeRequest,
     ) -> Result<ProveBlockRangeResponse, ProverServiceClientError> {
         let session_id = request.proof.session_id.clone();
-        self.state.lock().unwrap().prove_block_range_log.push(request);
+        let mut state = self.state.lock().unwrap();
+        let requester_check = state.check_session_requester(&request);
+        state.prove_block_range_log.push(request);
+        requester_check?;
+        if let Some(code) = state.prove_error_codes.pop_front() {
+            return Err(MockZkProofState::rpc_error(code));
+        }
         Ok(ProveBlockRangeResponse { session_id })
     }
 
     async fn get_proof(
         &self,
-        _request: GetProofRequest,
+        request: GetProofRequest,
     ) -> Result<GetProofResponse, ProverServiceClientError> {
-        let state = self.state.lock().unwrap().clone();
+        let mut state = self.state.lock().unwrap();
+        let scripted =
+            state.get_proof_results.get_mut(&request.session_id).and_then(VecDeque::pop_front);
+        let mut state = state.clone();
+        match scripted {
+            Some(Ok(status)) => state.proof_status = status,
+            Some(Err(code)) => return Err(MockZkProofState::rpc_error(code)),
+            None => {}
+        }
         let result = if state.proof_status == ProofStatus::Succeeded {
             if state.omit_result_on_success {
                 None
@@ -795,7 +887,10 @@ impl ProofRequesterProvider for MockZkProofProvider {
         request: DeleteProofRequest,
     ) -> Result<(), ProverServiceClientError> {
         let mut state = self.state.lock().unwrap();
-        state.prove_block_range_log.retain(|entry| entry.proof.session_id != request.session_id);
+        state.delete_log.push(request.session_id);
+        if let Some(code) = state.delete_error_codes.pop_front() {
+            return Err(MockZkProofState::rpc_error(code));
+        }
         Ok(())
     }
 
@@ -897,6 +992,8 @@ pub struct MockTxManager {
     pub responses: Arc<Mutex<VecDeque<SendResponse>>>,
     /// Transaction candidates submitted through [`send`](TxManager::send).
     pub calls: Arc<Mutex<Vec<TxCandidate>>>,
+    /// Address reported by [`sender_address`](TxManager::sender_address).
+    pub sender_address: Address,
     /// Verifier whose games resolve when a successful transaction is sent to them, as a
     /// `resolve()` transaction does onchain. Unset, sent transactions change no game state.
     pub resolving: Option<Arc<MockAggregateVerifier>>,
@@ -913,6 +1010,7 @@ impl MockTxManager {
         Self {
             responses: Arc::new(Mutex::new(VecDeque::from(responses))),
             calls: Arc::new(Mutex::new(Vec::new())),
+            sender_address: Address::ZERO,
             resolving: None,
         }
     }
@@ -954,7 +1052,7 @@ impl TxManager for MockTxManager {
     }
 
     fn sender_address(&self) -> Address {
-        Address::ZERO
+        self.sender_address
     }
 }
 
@@ -1034,6 +1132,108 @@ pub fn build_test_header_and_account_for_address(
         storage_proof: vec![],
     };
     (header, account_result)
+}
+
+/// One tracing event recorded by [`CaptureEvents`].
+#[derive(Debug)]
+pub struct CapturedEvent {
+    /// Level the event was emitted at.
+    pub level: Level,
+    /// Fields of the event and its enclosing spans keyed by name, formatted with `Debug`.
+    /// Event fields win over span fields of the same name. The message is under `message`.
+    pub fields: HashMap<String, String>,
+}
+
+thread_local! {
+    /// Events sink of the capture installed on this thread, if any.
+    static CAPTURE_SINK: RefCell<Option<Arc<Mutex<Vec<CapturedEvent>>>>> =
+        const { RefCell::new(None) };
+}
+
+/// Tracing layer that records events into the capture installed on the emitting
+/// thread, for log assertions in tests.
+///
+/// It runs inside the process-wide default subscriber rather than a thread-local
+/// one. Tracing caches each callsite's interest globally on first use, and while a
+/// single thread-local subscriber is live it computes that interest from the
+/// registering thread's own default. A test thread without a capture could then
+/// hit a callsite first and disable it for every thread, so a concurrently
+/// capturing test would lose its events or span fields. A global subscriber
+/// enables every callsite on every thread.
+#[derive(Debug)]
+pub struct CaptureEvents;
+
+impl CaptureEvents {
+    /// Starts capturing the events emitted on the current thread until the guard
+    /// drops, and returns the events it records.
+    ///
+    /// Events emitted on other threads are not captured, so async tests must run on
+    /// a current-thread runtime, the `#[tokio::test]` default.
+    ///
+    /// Tries to install the global subscriber on first use. Captures work only when
+    /// that subscriber is the process-wide default, so this panics if another
+    /// global subscriber was set first, rather than returning a capture that would
+    /// stay empty. Processes that set their own global subscriber and never call
+    /// `install` are unaffected.
+    pub fn install() -> (Arc<Mutex<Vec<CapturedEvent>>>, CaptureGuard) {
+        static OWNS_GLOBAL_SUBSCRIBER: OnceLock<bool> = OnceLock::new();
+        let owns_global_subscriber = *OWNS_GLOBAL_SUBSCRIBER.get_or_init(|| {
+            tracing::subscriber::set_global_default(Registry::default().with(Self)).is_ok()
+        });
+        assert!(
+            owns_global_subscriber,
+            "CaptureEvents cannot capture events: another global tracing subscriber \
+             was set before its own"
+        );
+        // A callsite registered by another thread while the global subscriber was
+        // being set may have stored its interest after that rebuild; recompute it.
+        tracing::callsite::rebuild_interest_cache();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let previous = CAPTURE_SINK.with(|sink| sink.replace(Some(Arc::clone(&events))));
+        (events, CaptureGuard { previous })
+    }
+}
+
+/// Stops the capture started by [`CaptureEvents::install`] when dropped, restoring
+/// any capture it replaced on the same thread.
+#[derive(Debug)]
+pub struct CaptureGuard {
+    previous: Option<Arc<Mutex<Vec<CapturedEvent>>>>,
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        CAPTURE_SINK.with(|sink| *sink.borrow_mut() = previous);
+    }
+}
+
+impl Layer<Registry> for CaptureEvents {
+    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, context: Context<'_, Registry>) {
+        let mut fields = HashMap::<String, String>::new();
+        attrs.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
+            fields.insert(field.name().to_owned(), format!("{value:?}"));
+        });
+        if let Some(span) = context.span(id) {
+            span.extensions_mut().insert(fields);
+        }
+    }
+
+    fn on_event(&self, event: &TracingEvent<'_>, context: Context<'_, Registry>) {
+        let Some(events) = CAPTURE_SINK.with(|sink| sink.borrow().clone()) else {
+            return;
+        };
+        let mut fields = HashMap::new();
+        for span in context.event_scope(event).into_iter().flat_map(|scope| scope.from_root()) {
+            if let Some(span_fields) = span.extensions().get::<HashMap<String, String>>() {
+                fields.extend(span_fields.clone());
+            }
+        }
+        event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
+            fields.insert(field.name().to_owned(), format!("{value:?}"));
+        });
+        events.lock().unwrap().push(CapturedEvent { level: *event.metadata().level(), fields });
+    }
 }
 
 #[cfg(test)]

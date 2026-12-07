@@ -117,6 +117,18 @@ impl ProverServiceClientError {
         )
     }
 
+    /// Returns `true` when the service refused a call because the session is in the wrong
+    /// state for it. `deleteProofRequest` reports this for a session that is still queued
+    /// or running, for example after another requester requeued it.
+    #[must_use]
+    pub fn is_failed_precondition(&self) -> bool {
+        matches!(
+            self,
+            Self::RpcTransport(JsonRpcClientError::Call(call))
+                if call.code() == Self::ERROR_FAILED_PRECONDITION
+        )
+    }
+
     /// Returns `true` when prover-service rejected a replay because the same
     /// session id is already bound to a request with a different L1 head.
     #[must_use]
@@ -278,6 +290,24 @@ mod tests {
 
         let timeout = ProverServiceClientError::Timeout("not ready".into());
         assert!(!timeout.is_not_found());
+    }
+
+    #[test]
+    fn is_failed_precondition_matches_only_failed_precondition_rpc_calls() {
+        let not_completed = rpc_call_error(
+            ProverServiceClientError::ERROR_FAILED_PRECONDITION,
+            "proof request status is RUNNING, expected SUCCEEDED or FAILED",
+        );
+        assert!(not_completed.is_failed_precondition());
+
+        for error in [
+            rpc_call_error(ProverServiceClientError::ERROR_RESOURCE_EXHAUSTED, "exhausted"),
+            rpc_call_error(ProverServiceClientError::ERROR_UNAVAILABLE, "down"),
+            ProverServiceClientError::from(JsonRpcClientError::RequestTimeout),
+            ProverServiceClientError::ProofCancelled,
+        ] {
+            assert!(!error.is_failed_precondition());
+        }
     }
 
     #[test]
