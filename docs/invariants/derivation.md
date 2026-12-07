@@ -1,38 +1,38 @@
 # Derivation Invariants
 
-Core security, authenticity, determinism, and censorship-resistance invariants for Base's L1-to-L2 derivation pipeline, covering L1 ancestry, batcher and blob authenticity, channel bounds, batch timing and liveness, deposit authority, and deterministic payload construction.
+Core security and soundness invariants for Base's L1-to-L2 derivation pipeline, batch authentication, channel assembly, and deposit derivation.
 
-## L1 ancestry and input authenticity
+## L1 traversal and batch source authentication
 
-1. **Contiguous L1 traversal.** Forward derivation accepts the next L1 block only if its parent hash matches the current L1 origin.
-2. **Epoch linkage on payload construction.** Staying in the same L1 epoch requires exact L1 origin hash equality, while advancing to a new epoch requires the new L1 header's parent hash to match the L2 parent's L1 origin hash.
-3. **Authorized batcher transactions.** Batch data comes only from supported calls to the configured batch inbox matching the effective batcher address filter (an operator sender override never alters derived system configuration); calldata requires successful signer recovery, while blob transport treats an unrecoverable sender as zero.
-4. **In-block system configuration precedence.** Without a local sender override, batch filtering uses the batcher address after valid system-configuration updates from the same L1 block have been applied.
-5. **Contract-authenticated system configuration updates.** Outside protocol-scheduled upgrade adjustments, receipt-driven system configuration updates come only from matching events emitted by the configured L1 system-config contract in non-reverted receipts, applied in log order.
-6. **Activation-gated blob sourcing.** Before blob activation, derivation uses calldata; from activation onward, eligible blob transactions contribute only their referenced blobs in L1 order and never their calldata, while eligible non-blob transactions still contribute calldata.
-7. **Exact blob availability and integrity.** Derivation requires one hash-verified blob per reference in order; a missing or mismatched blob is never silently skipped or treated as an undecodable blob.
+1. **Canonical L1 chain progression.** Derivation advances through L1 blocks only in strict parent-hash and consecutive-height order; any L1 reorg or parent mismatch resets derivation rather than bridging non-canonical blocks.
+2. **Authorized batcher transactions.** Batch data is eligible only from a supported transaction to the configured batch inbox whose authenticated sender is the batcher address in effect after applying the valid system-configuration updates in that L1 block; transactions with an unrecoverable sender are rejected.
+3. **Canonical system configuration updates.** System configuration changes derive strictly from valid update logs emitted by the configured L1 system-config contract in successful receipts, in log order, rejecting unknown versions or malformed parameters.
+4. **Deterministic version-matched blob decoding.** Blob data is decoded strictly by versioned encoding rules; malformed framing or out-of-range field elements cause that blob to be rejected rather than partially interpreted.
+5. **Strict blob order and failure handling.** Each eligible blob reference must resolve in order to its authenticated blob; derivation cannot advance past missing or unauthenticated blob data as though that reference carried no batch.
 
-## Channel integrity and resource bounds
+## Channel assembly and resource bounds
 
-8. **Unambiguous, complete channels.** A channel contributes only the complete, frame-number-ordered sequence for one channel ID from its first frame through its unique closing frame; duplicate or out-of-range frames cannot contribute extra data.
-9. **Timeout-bounded channels.** Every channel expires once the L1 origin advances more than the active channel timeout past the L1 block where the channel opened; later frames never extend that deadline.
-10. **Strict single-channel ordering.** Once strict channel ordering is active, at most one channel is assembled at a time from strictly consecutive frames.
-11. **Bounded retained channel buffer.** Retained channel data must fit within the active channel-buffer limit.
-12. **Active codecs and bounded decompression.** Only enabled compression codecs may supply batch data, and decompressed output is capped at the active per-channel limit.
+6. **Complete, ordered frame assembly.** Only a complete, unambiguous frame sequence for one channel may contribute batch data; duplicate, mismatched, or malformed frames are rejected, and under strict ordering a channel cannot be completed by resuming a superseded sequence.
+7. **Bounded channel lifetime.** Frames for a channel are accepted only within the active channel timeout window from the channel's opening L1 block; expired or invalid channels are dropped and never contribute batches.
+8. **Deterministic channel-bank eviction.** Channel data discarded by the active protocol size and ordering rules cannot later contribute to a derived block.
+9. **Bounded decompression.** Compressed batch payloads are decompressed only up to the active protocol output-size ceiling, rejecting unrecognized compression formats or oversized streams before allocation.
 
-## Batch validity, timing, and censorship resistance
+## Batch validity and sequencing rules
 
-13. **Deterministic L2 timestamp schedule.** Every derived L2 block's timestamp is fixed by its block number and the rollup schedule rather than sequencer choice.
-14. **Strict safe-head linkage.** Every derived block builds directly on the verified current L2 safe head.
-15. **Monotonic canonical L1 origins.** Each derived block's L1 origin equals the safe head's origin or advances by exactly one canonical L1 block, retaining its parent's exact L1 origin across subsecond blocks in the same whole second.
-16. **L1-to-L2 time monotonicity.** No derived L2 block timestamp may precede its L1 origin's timestamp.
-17. **Bounded sequencer drift.** Past the active maximum sequencer drift from its L1 origin, no newly derived block may contain sequencer transactions.
-18. **Sequencing-window enforcement.** No batch included on L1 after its starting epoch's sequencing window expires can be accepted.
-19. **Censorship-resistant liveness.** Once a sequencing window closes with no eligible or undecided batch and the next origin is known, derivation progresses without sequencer cooperation by producing blocks without sequencer transactions as needed to cover each epoch and respect L1 time.
-20. **Batch transaction admissibility.** Batch validation rejects empty entries, deposits, and premature use of authorization-list or native Base transactions; singular batches also omit user transactions on the designated empty transition block.
+10. **Exact next-block timestamp.** A batch may supply the next safe L2 block only if its timestamp equals the exact next scheduled block timestamp after the current safe head; past batches are dropped and future batches wait until their turn.
+11. **Parent-hash binding.** A batch can extend the safe chain only when its declared parent hash matches the current safe L2 head hash.
+12. **Span-batch overlap consistency.** A batch that overlaps already-derived blocks may extend the safe chain only if its overlapping sequencer transactions and L1 origins agree with those blocks.
+13. **Monotonic, parent-linked L1 origins.** A derived block retains its parent's exact L1 origin or adopts that origin's canonical direct child; subsecond blocks within the same whole second must retain their parent's L1 origin.
+14. **Non-decreasing L1 origin timestamp.** A derived L2 block's timestamp can never precede its L1 origin's timestamp.
+15. **Sequencer drift enforcement.** Beyond the active maximum sequencer drift, a block contains no sequencer transactions, and an empty block cannot retain an overdue origin when the next canonical L1 origin can already be adopted under the timing rules.
+16. **Sequencing window enforcement.** Every batch must be included on L1 within the active sequencing window of its epoch; batches arriving past the window are dropped.
+17. **Deterministic competing-batch selection.** When competing batches can supply the same next block, their protocol-defined L1 inclusion order determines which one contributes; local arrival order cannot choose the safe chain.
+18. **Sequencer-free liveness fallback.** Once the sequencing window and available canonical L1 data determine that no valid batch supplies the next block, derivation must advance with sequencer-empty blocks as needed to cover each epoch.
+19. **Batch transaction admissibility.** A batch is ineligible if it injects a deposit, contains an empty transaction entry, uses a transaction type before its admission, or supplies sequencer transactions where its active batch rules require none.
 
-## Deposit authority and deterministic payloads
+## Deposit derivation and payload construction
 
-21. **Contract-authenticated user deposits.** User deposits come only from matching events emitted by the configured L1 deposit contract in non-reverted receipts, included in L1 log order only in the first L2 block of their epoch; an undecodable deposit log halts derivation rather than being silently dropped.
-22. **Canonical payload ordering and mempool exclusion.** Derived payloads never include mempool transactions and order L1 attributes, subsecond block-time deposit when active, epoch user deposits, protocol upgrade deposits on activation blocks, and then sequencer batch transactions.
-23. **Deterministic payload attributes from L1 and system configuration.** Randomness, fee recipient, gas limit, base-fee parameters, activation-gated beacon root, and empty withdrawals (once active) come solely from protocol rules, the L1 origin header, and the L1-derived system configuration, never from batcher data.
+20. **Complete, ordered user deposit derivation.** Each matching user-deposit event in a successful receipt from the configured L1 deposit contract must be derived exactly once, in log order, in the first L2 block of its epoch; derivation cannot advance by omitting an undecodable matching event.
+21. **Strict derived transaction ordering.** The derived transaction list consists strictly of the L1 attributes deposit, the scheduled time deposit when required, epoch user deposits, scheduled upgrade deposits, and the selected batch transactions, in that order.
+22. **Deterministic payload attributes.** All non-transaction payload attributes are determined strictly by the parent block, canonical L1 inputs, and active chain rules, never by batcher choice or local execution defaults.
+23. **Narrow deposit-only replacement.** Where deposit-only recovery is active, a derived block that is invalid under execution may be replaced only by a valid block on the same parent retaining exactly its ordered deposits; missing inputs or incomplete validation never permit replacement.
