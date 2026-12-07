@@ -21,8 +21,7 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use super::{
-    CanonicalUnsafeCatchup, Conductor, SequencerEngineState, SequencerKind,
-    ShadowReconciliationGate,
+    CanonicalUnsafeCatchup, SequencerEngineState, SequencerKind, ShadowReconciliationGate,
 };
 use crate::{
     BuildRequest, EngineActorRequest, EngineClientError, EngineDerivationClient, EngineError,
@@ -99,7 +98,8 @@ where
     processor: EngineProcessor<EngineClient_, DerivationClient>,
     /// Canonical catch-up or active shadow reconciliation state.
     sequencer_state: SequencerEngineState,
-    conductor: Option<Arc<dyn Conductor>>,
+    /// Whether a conductor manages this sequencer.
+    conductor_enabled: bool,
     sequencer_stopped: bool,
     sequencer_kind: SequencerKind,
     unsafe_head_tx: watch::Sender<base_protocol::L2BlockInfo>,
@@ -118,7 +118,7 @@ where
     pub fn new(
         processor: EngineProcessor<EngineClient_, DerivationClient>,
         mode: NodeOperatingMode,
-        conductor: Option<Arc<dyn Conductor>>,
+        conductor_enabled: bool,
         sequencer_stopped: bool,
         unsafe_head_tx: watch::Sender<base_protocol::L2BlockInfo>,
     ) -> Self {
@@ -132,7 +132,7 @@ where
             } else {
                 SequencerEngineState::Regular
             },
-            conductor,
+            conductor_enabled,
             sequencer_stopped,
             sequencer_kind: mode.into(),
             unsafe_head_tx,
@@ -244,20 +244,17 @@ where
         matches!(self.sequencer_state, SequencerEngineState::ShadowActive(_))
     }
 
-    async fn resolve_bootstrap_role(&self) -> BootstrapRole {
-        if self.sequencer_stopped || self.sequencer_kind != SequencerKind::Regular {
-            return BootstrapRole::ConductorFollower;
-        }
-        match &self.conductor {
-            None => BootstrapRole::ActiveSequencer,
-            Some(conductor) => match conductor.leader().await {
-                Ok(true) => BootstrapRole::ActiveSequencer,
-                Ok(false) => BootstrapRole::ConductorFollower,
-                Err(err) => {
-                    warn!(target: "engine", error = %err, "Bootstrap: conductor leadership check failed, assuming follower");
-                    BootstrapRole::ConductorFollower
-                }
-            },
+    /// A conductor-managed sequencer always bootstraps as a follower, even as the current leader:
+    /// the sequencer actor starts it stopped, and only the conductor's admin start may activate
+    /// it after validating the committed head against this engine's unsafe head.
+    fn bootstrap_role(&self) -> BootstrapRole {
+        if self.sequencer_stopped
+            || self.conductor_enabled
+            || self.sequencer_kind != SequencerKind::Regular
+        {
+            BootstrapRole::ConductorFollower
+        } else {
+            BootstrapRole::ActiveSequencer
         }
     }
 
@@ -530,7 +527,7 @@ where
             let at_genesis = opt_head
                 .is_none_or(|head| head.block_info.hash == self.processor.rollup().genesis.l2.hash);
 
-            let bootstrap_role = self.resolve_bootstrap_role().await;
+            let bootstrap_role = self.bootstrap_role();
             if matches!(self.sequencer_state, SequencerEngineState::Regular) {
                 self.sequencer_state = match (self.sequencer_kind, bootstrap_role, at_genesis) {
                     (SequencerKind::Shadow, _, _)
@@ -635,8 +632,8 @@ where
                             if self.sequencer_kind == SequencerKind::Isolated {
                                 self.probe_isolated_el_sync().await;
                             } else {
-                                let active_sequencer = self.resolve_bootstrap_role().await
-                                    == BootstrapRole::ActiveSequencer;
+                                let active_sequencer =
+                                    self.bootstrap_role() == BootstrapRole::ActiveSequencer;
                                 self.processor
                                     .probe_sequencer_el_sync(active_sequencer)
                                     .await;
@@ -912,21 +909,20 @@ mod tests {
         },
     };
     use base_protocol::{BlockInfo, L1BlockInfoBedrock, L2BlockInfo};
-    use jsonrpsee::core::ClientError;
     use rstest::rstest;
     use tokio::sync::{mpsc, watch};
 
     use super::{BootstrapRole, SequencerEngineRequestCoordinator, SequencerEngineState};
     use crate::{
-        CanonicalUnsafeCatchup, Conductor, ConductorError, EngineActorRequest, EngineClientError,
-        EngineProcessor, EngineRequestReceiver, MockConductor, MockEngineDerivationClient,
-        NodeOperatingMode, ResetOrigin, ResetReason, ResetRequest, ShadowReconciliationGate,
+        CanonicalUnsafeCatchup, EngineActorRequest, EngineClientError, EngineProcessor,
+        EngineRequestReceiver, MockEngineDerivationClient, NodeOperatingMode, ResetOrigin,
+        ResetReason, ResetRequest, ShadowReconciliationGate,
     };
 
     fn coordinator(
         shadow: bool,
         stopped: bool,
-        conductor: Option<Arc<dyn Conductor>>,
+        conductor_enabled: bool,
     ) -> SequencerEngineRequestCoordinator<MockEngineClient, MockEngineDerivationClient> {
         let mode = if shadow {
             NodeOperatingMode::ShadowSequencer { blocks_per_cycle: std::num::NonZeroU64::MIN }
@@ -943,7 +939,13 @@ mod tests {
             engine,
         );
         let (unsafe_head_tx, _) = watch::channel(L2BlockInfo::default());
-        SequencerEngineRequestCoordinator::new(processor, mode, conductor, stopped, unsafe_head_tx)
+        SequencerEngineRequestCoordinator::new(
+            processor,
+            mode,
+            conductor_enabled,
+            stopped,
+            unsafe_head_tx,
+        )
     }
 
     fn payload(number: u64, hash: u8) -> BaseExecutionPayloadEnvelope {
@@ -1001,7 +1003,7 @@ mod tests {
         SequencerEngineRequestCoordinator::new(
             processor,
             NodeOperatingMode::IsolatedSequencer,
-            None,
+            false,
             true,
             head_tx,
         )
@@ -1031,7 +1033,7 @@ mod tests {
     #[case::beyond_catchup_window(3_001, false)]
     #[tokio::test]
     async fn regular_gossip_gap_spans_the_catchup_window(#[case] gap: u64, #[case] admitted: bool) {
-        let coordinator = coordinator(false, false, None);
+        let coordinator = coordinator(false, false, false);
         let client = Arc::clone(coordinator.processor.client());
         let (request_tx, request_rx) = mpsc::channel(8);
         let handle = coordinator.start(request_rx);
@@ -1321,55 +1323,24 @@ mod tests {
         assert_eq!(client.storage().read().await.fork_choice_updated_v3_requests.len(), fcu_count);
     }
 
-    #[tokio::test]
-    async fn active_sequencer_without_conductor_starts_regular() {
-        let coordinator = coordinator(false, false, None);
+    /// A configured conductor forces the follower bootstrap even without `--sequencer.stopped`,
+    /// so a restarted leader cannot treat its possibly stale local head as committed.
+    #[rstest]
+    #[case::active_without_conductor(false, false, false, BootstrapRole::ActiveSequencer)]
+    #[case::stopped(false, true, false, BootstrapRole::ConductorFollower)]
+    #[case::shadow(true, false, false, BootstrapRole::ConductorFollower)]
+    #[case::conductor(false, false, true, BootstrapRole::ConductorFollower)]
+    #[case::stopped_with_conductor(false, true, true, BootstrapRole::ConductorFollower)]
+    #[case::shadow_with_conductor(true, false, true, BootstrapRole::ConductorFollower)]
+    fn bootstrap_role_follows_stopped_flag_conductor_and_kind(
+        #[case] shadow: bool,
+        #[case] stopped: bool,
+        #[case] conductor_enabled: bool,
+        #[case] expected: BootstrapRole,
+    ) {
+        let coordinator = coordinator(shadow, stopped, conductor_enabled);
         assert!(matches!(coordinator.sequencer_state(), SequencerEngineState::Regular));
-        assert_eq!(coordinator.resolve_bootstrap_role().await, BootstrapRole::ActiveSequencer);
-    }
-
-    #[tokio::test]
-    async fn stopped_sequencer_skips_conductor_check() {
-        let mut conductor = MockConductor::new();
-        conductor.expect_leader().never();
-        let coordinator = coordinator(false, true, Some(Arc::new(conductor)));
-        assert_eq!(coordinator.resolve_bootstrap_role().await, BootstrapRole::ConductorFollower);
-    }
-
-    #[tokio::test]
-    async fn shadow_sequencer_skips_conductor_check() {
-        let mut conductor = MockConductor::new();
-        conductor.expect_leader().never();
-        let coordinator = coordinator(true, false, Some(Arc::new(conductor)));
-        assert!(matches!(coordinator.sequencer_state(), SequencerEngineState::Regular));
-        assert_eq!(coordinator.resolve_bootstrap_role().await, BootstrapRole::ConductorFollower);
-    }
-
-    #[tokio::test]
-    async fn conductor_leader_is_active() {
-        let mut conductor = MockConductor::new();
-        conductor.expect_leader().once().returning(|| Ok(true));
-        let coordinator = coordinator(false, false, Some(Arc::new(conductor)));
-        assert_eq!(coordinator.resolve_bootstrap_role().await, BootstrapRole::ActiveSequencer);
-    }
-
-    #[tokio::test]
-    async fn conductor_follower_is_follower() {
-        let mut conductor = MockConductor::new();
-        conductor.expect_leader().once().returning(|| Ok(false));
-        let coordinator = coordinator(false, false, Some(Arc::new(conductor)));
-        assert_eq!(coordinator.resolve_bootstrap_role().await, BootstrapRole::ConductorFollower);
-    }
-
-    #[tokio::test]
-    async fn conductor_error_falls_back_to_follower() {
-        let mut conductor = MockConductor::new();
-        conductor
-            .expect_leader()
-            .once()
-            .returning(|| Err(ConductorError::Rpc(ClientError::Custom("timeout".into()))));
-        let coordinator = coordinator(false, false, Some(Arc::new(conductor)));
-        assert_eq!(coordinator.resolve_bootstrap_role().await, BootstrapRole::ConductorFollower);
+        assert_eq!(coordinator.bootstrap_role(), expected);
     }
 
     #[rstest]
@@ -1425,7 +1396,7 @@ mod tests {
             NodeOperatingMode::Sequencer
         };
         let mut coordinator =
-            SequencerEngineRequestCoordinator::new(processor, mode, None, true, head_tx);
+            SequencerEngineRequestCoordinator::new(processor, mode, false, true, head_tx);
         let mut catchup = CanonicalUnsafeCatchup::default();
         for &(number, hash) in observations {
             catchup.buffer_payload(payload(number, hash));
@@ -1503,7 +1474,7 @@ mod tests {
         let mut coordinator = SequencerEngineRequestCoordinator::new(
             processor,
             NodeOperatingMode::IsolatedSequencer,
-            None,
+            false,
             true,
             head_tx,
         );
@@ -1559,7 +1530,7 @@ mod tests {
         #[case] requested_hash: B256,
         #[values(false, true)] shadow: bool,
     ) {
-        let mut coordinator = coordinator(shadow, true, None);
+        let mut coordinator = coordinator(shadow, true, false);
         assert!(matches!(
             coordinator.prepare_sequencer_start(requested_hash),
             Err(crate::EngineClientError::RequestError(message)) if message.contains("no prestate")

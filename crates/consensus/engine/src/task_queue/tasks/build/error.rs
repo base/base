@@ -52,6 +52,33 @@ pub enum BuildTaskError {
     EngineBuildError(EngineBuildError),
 }
 
+impl BuildTaskError {
+    /// Whether this error is fatal from the sequencer's perspective.
+    ///
+    /// The execution layer answering the forkchoice update with an error response or an
+    /// `INVALID` status rejects the attributes deterministically, so rebuilding them would fail
+    /// the same way. Like [`crate::SealTaskError::is_fatal`], this is intentionally separate from
+    /// [`EngineTaskError::severity`], and the exhaustive match forces new variants to be
+    /// classified here.
+    pub const fn is_fatal(&self) -> bool {
+        match self {
+            Self::EngineBuildError(
+                EngineBuildError::FinalizedAheadOfUnsafe(_, _)
+                | EngineBuildError::InvalidPayload(_),
+            ) => true,
+            Self::EngineBuildError(EngineBuildError::AttributesInsertionFailed(error)) => {
+                matches!(error, RpcError::ErrorResp(_))
+            }
+            Self::EngineBuildError(
+                EngineBuildError::ForkchoiceStateInvalid
+                | EngineBuildError::UnexpectedPayloadStatus(_)
+                | EngineBuildError::MissingPayloadId
+                | EngineBuildError::EngineSyncing,
+            ) => false,
+        }
+    }
+}
+
 impl EngineTaskError for BuildTaskError {
     fn severity(&self) -> EngineTaskErrorSeverity {
         match self {
@@ -85,7 +112,39 @@ impl EngineTaskError for BuildTaskError {
 
 #[cfg(test)]
 mod tests {
+    use alloy_json_rpc::ErrorPayload;
+    use alloy_rpc_types_engine::{
+        INVALID_PAYLOAD_ATTRIBUTES_ERROR, INVALID_PAYLOAD_ATTRIBUTES_ERROR_MSG,
+    };
+    use rstest::rstest;
+
     use super::*;
+
+    #[rstest]
+    #[case::finalized_ahead(EngineBuildError::FinalizedAheadOfUnsafe(2, 1), true)]
+    #[case::invalid_payload(EngineBuildError::InvalidPayload(String::new()), true)]
+    #[case::rejected_attributes(
+        EngineBuildError::AttributesInsertionFailed(RpcError::err_resp(ErrorPayload {
+            code: INVALID_PAYLOAD_ATTRIBUTES_ERROR.into(),
+            message: INVALID_PAYLOAD_ATTRIBUTES_ERROR_MSG.into(),
+            data: None,
+        })),
+        true
+    )]
+    #[case::transport(
+        EngineBuildError::AttributesInsertionFailed(TransportErrorKind::custom_str("reset")),
+        false
+    )]
+    #[case::invalid_forkchoice(EngineBuildError::ForkchoiceStateInvalid, false)]
+    #[case::accepted(EngineBuildError::UnexpectedPayloadStatus(PayloadStatusEnum::Accepted), false)]
+    #[case::missing_payload_id(EngineBuildError::MissingPayloadId, false)]
+    #[case::syncing(EngineBuildError::EngineSyncing, false)]
+    fn is_fatal_only_for_deterministic_rejections(
+        #[case] error: EngineBuildError,
+        #[case] fatal: bool,
+    ) {
+        assert_eq!(BuildTaskError::EngineBuildError(error).is_fatal(), fatal);
+    }
 
     /// `InvalidPayload` must surface `Flush` (so the engine processor flushes
     /// the derivation channel and the poisoned task is popped from the head

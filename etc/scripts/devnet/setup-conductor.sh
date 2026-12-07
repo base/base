@@ -6,6 +6,12 @@ CONDUCTOR1_URL="${CONDUCTOR1_URL:-http://op-conductor-1:6546}"
 CONDUCTOR2_URL="${CONDUCTOR2_URL:-http://op-conductor-2:6547}"
 CONDUCTOR1_RAFT_ADDR="${CONDUCTOR1_RAFT_ADDR:-op-conductor-1:5051}"
 CONDUCTOR2_RAFT_ADDR="${CONDUCTOR2_RAFT_ADDR:-op-conductor-2:5052}"
+NODE0_CL_RPC_URL="${NODE0_CL_RPC_URL:-http://base-builder:7549}"
+NODE0_EL_RPC_URL="${NODE0_EL_RPC_URL:-http://base-builder:7545}"
+NODE1_CL_RPC_URL="${NODE1_CL_RPC_URL:-http://base-sequencer-1:10549}"
+NODE1_EL_RPC_URL="${NODE1_EL_RPC_URL:-http://base-sequencer-1:10545}"
+NODE2_CL_RPC_URL="${NODE2_CL_RPC_URL:-http://base-sequencer-2:11549}"
+NODE2_EL_RPC_URL="${NODE2_EL_RPC_URL:-http://base-sequencer-2:11545}"
 
 echo "=== Conductor Cluster Setup ==="
 
@@ -237,6 +243,49 @@ verify_membership
 echo ""
 echo "=== Ensuring op-conductor-0 is resumed ==="
 ensure_resumed
+
+echo ""
+echo "=== Starting the leader's sequencer ==="
+# Every conductor-managed sequencer boots stopped. op-conductor starts the leader's sequencer only
+# from the latest block committed to Raft, and a fresh cluster has none, so start the leader once
+# at genesis, as op-e2e does. Its first sealed block is committed to Raft, and op-conductor
+# manages the sequencer from then on. Past genesis, Raft holds the committed head, so the start
+# is left to op-conductor: starting from a local head here could re-seal committed blocks.
+start_leader_sequencer() {
+  local conductors=("$CONDUCTOR0_URL" "$CONDUCTOR1_URL" "$CONDUCTOR2_URL")
+  local cl_urls=("$NODE0_CL_RPC_URL" "$NODE1_CL_RPC_URL" "$NODE2_CL_RPC_URL")
+  local el_urls=("$NODE0_EL_RPC_URL" "$NODE1_EL_RPC_URL" "$NODE2_EL_RPC_URL")
+  local max_retries=120
+  local count i leader_resp head number hash response
+  for ((count = 0; count < max_retries; count++)); do
+    for i in 0 1 2; do
+      leader_resp=$(rpc_call "${conductors[$i]}" conductor_leader '[]' 2) || continue
+      [ "$(echo "$leader_resp" | jq -r '.result // false')" = "true" ] || continue
+      head=$(rpc_call "${el_urls[$i]}" eth_getBlockByNumber '["latest",false]' 2) || break
+      number=$(echo "$head" | jq -r '.result.number // empty' 2>/dev/null || true)
+      hash=$(echo "$head" | jq -r '.result.hash // empty' 2>/dev/null || true)
+      if [ -z "$hash" ]; then
+        break
+      fi
+      if [ "$number" != "0x0" ]; then
+        echo "Leader ${cl_urls[$i]} is at block $number; op-conductor starts it from Raft"
+        return 0
+      fi
+      response=$(rpc_call "${cl_urls[$i]}" admin_startSequencer "[\"$hash\"]" 2) || response=""
+      if [ -n "$response" ] && [ "$(echo "$response" | jq 'has("error")' 2>/dev/null)" = "false" ]; then
+        echo "Started sequencer on ${cl_urls[$i]} at genesis $hash"
+        return 0
+      fi
+      echo "admin_startSequencer on ${cl_urls[$i]} not accepted yet: $response"
+      break
+    done
+    sleep 0.5
+  done
+  echo "ERROR: could not start the leader's sequencer after $max_retries retries"
+  exit 1
+}
+
+start_leader_sequencer
 
 echo ""
 echo "=== Conductor cluster setup complete ==="
