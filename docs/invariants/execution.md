@@ -4,7 +4,7 @@ Core security and soundness invariants for Base's L2 block validation, fee accou
 
 ## Block, header, and receipt validity
 
-1. **Canonical parent linkage.** Every non-genesis block must link to its immediate parent by hash, consecutive height, and non-decreasing timestamp.
+1. **Canonical parent linkage.** Every non-genesis block must link to its immediate parent by hash, consecutive height, and strictly increasing timestamp, except that consecutive subsecond blocks may share the same whole-second timestamp.
 2. **Deterministic state commitment.** A block's header state root must equal the post-execution state root after applying all block transactions in order.
 3. **Canonical block identity.** A block is identified by the hash of its canonical header; a supplied block hash cannot override that identity.
 4. **Canonical transaction encoding.** A transaction encoded non-canonically under its transaction type's active rules is invalid.
@@ -21,7 +21,7 @@ Core security and soundness invariants for Base's L2 block validation, fee accou
 12. **Deterministic base fee.** A child block's base fee is determined by the active fee rules and its validated parent header, including any minimum fee and the greater of execution gas and data footprint where applicable.
 13. **Effective gas price and fee caps.** In consensus execution, a non-deposit transaction's maximum fee per gas must be at least the block base fee, its priority fee cap cannot exceed its maximum fee per gas, and its effective gas price cannot fall below the base fee.
 14. **Upfront fee reservation.** Before calls execute, the fee payer must be able to cover the required execution and L1 data fees, and the funds reserved for those fees must remain unavailable to the calls.
-15. **ETH supply conservation.** Total ETH supply across accounts, fee vaults, and execution outputs changes only by deposit mints; non-deposit fees are split strictly among the designated fee recipients without creating or destroying ETH.
+15. **ETH supply conservation.** Total ETH supply across accounts, fee vaults, and execution outputs changes only by deposit mints and protocol-permitted EVM self-destruct burns; non-deposit fees are split strictly among the designated fee recipients without creating or destroying ETH.
 16. **Gas-limit billing.** When gas-limit billing is active, a non-deposit transaction is billed at its effective gas price for its full chargeable gas reservation, whether its calls succeed or revert.
 
 ## Deposits
