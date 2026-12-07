@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    NodeOperatingMode, SequencerActor, SequencerEngineClient, UnsafePayloadGossipClient,
+    Conductor, NodeOperatingMode, SequencerActor, SequencerEngineClient, UnsafePayloadGossipClient,
     actors::{
         MockConductor, MockOriginSelector, MockSequencerEngineClient,
         MockUnsafePayloadGossipClient,
@@ -37,6 +37,19 @@ pub(in crate::actors::sequencer) fn test_actor_with_clients<
     gossip: G,
     rollup_config: RollupConfig,
 ) -> SequencerActor<TestAttributesBuilder, MockConductor, MockOriginSelector, E, G> {
+    test_actor_with_conductor(engine, gossip, rollup_config, None)
+}
+
+pub(in crate::actors::sequencer) fn test_actor_with_conductor<
+    C: Conductor,
+    E: SequencerEngineClient,
+    G: UnsafePayloadGossipClient,
+>(
+    engine: E,
+    gossip: G,
+    rollup_config: RollupConfig,
+    conductor: Option<C>,
+) -> SequencerActor<TestAttributesBuilder, C, MockOriginSelector, E, G> {
     // The sender is intentionally dropped, so the channel starts closed.
     // If future tests need to send messages, keep the sender instead of dropping it.
     let (_admin_api_tx, admin_api_rx) = mpsc::channel(20);
@@ -53,7 +66,7 @@ pub(in crate::actors::sequencer) fn test_actor_with_clients<
             rollup_config: Arc::clone(&rollup_config),
         },
         cancellation_token: CancellationToken::new(),
-        conductor: None,
+        conductor,
         engine_client,
         is_active: true,
         mode: NodeOperatingMode::Sequencer,

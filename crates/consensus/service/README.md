@@ -91,7 +91,7 @@ The `L2Finalizer` struct tracks finalization by maintaining a `BTreeMap<u64, u64
 
 ## Sequencer Actor
 
-The sequencer actor owns the block production loop. It polls cancellation and admin queries before gossip handoff and seal steps. It does not start another seal until local insertion and gossip handoff have both completed.
+The sequencer actor builds and seals L2 blocks. It polls cancellation first. While a seal step is pending, read-only admin queries are answered without replacing its future. A ready step takes priority over those reads. Mutating admin commands still use the normal command path. It does not start another seal until local insertion and gossip handoff have both completed.
 
 The ticker fires every `rollup_config.block_time` seconds (default two seconds) and is wall-clock synchronized. After each successful seal the next seal target is provisionally scheduled for `UNIX_EPOCH + (sealed_block_timestamp + block_time) * 1s - last_seal_duration`. Here `last_seal_duration` measures only the Engine `getPayload` wait; conductor commit, gossip, and insertion happen afterward in the separate seal pipeline. Once insertion is acknowledged, that provisional target is replaced with the inserted parent's timestamp so an early next build is deferred until then. On-time and late builds remain immediately runnable; after the child build starts, its seal target is scheduled using the existing `last_seal_duration` adjustment.
 

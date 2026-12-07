@@ -36,7 +36,7 @@ use crate::{
         engine::EngineClientError,
         sequencer::{
             PayloadSealer,
-            tests::test_util::{test_actor, test_actor_with_clients},
+            tests::test_util::{test_actor, test_actor_with_clients, test_actor_with_conductor},
         },
     },
 };
@@ -1207,6 +1207,15 @@ async fn test_full_gossip_queue_does_not_block_insert_or_stop(
         panic!("expected local insertion before draining the gossip queue");
     };
     assert_eq!(insert.envelope.execution_payload.block_number(), 1);
+    let (active_tx, active_rx) = oneshot::channel();
+    admin_tx.send(SequencerAdminQuery::SequencerActive(active_tx)).await.unwrap();
+    assert!(!active_rx.await.unwrap().unwrap());
+    let (conductor_tx, conductor_rx) = oneshot::channel();
+    admin_tx.send(SequencerAdminQuery::ConductorEnabled(conductor_tx)).await.unwrap();
+    assert!(!conductor_rx.await.unwrap().unwrap());
+    let (recovery_tx, recovery_rx) = oneshot::channel();
+    admin_tx.send(SequencerAdminQuery::RecoveryMode(recovery_tx)).await.unwrap();
+    assert!(!recovery_rx.await.unwrap().unwrap());
     let drain = async |gossip_rx: &mut mpsc::Receiver<BaseExecutionPayloadEnvelope>| {
         assert_eq!(gossip_rx.recv().await.unwrap().execution_payload.block_number(), 0);
         let handed_off =
@@ -1440,7 +1449,7 @@ async fn test_stop_during_commit_backoff_waits_for_fresh_refusal() {
 
 /// A commit future that can be dropped while pending. `MockConductor` only scripts ready results.
 #[derive(Debug)]
-struct PendingCommitConductor;
+struct PendingCommitConductor(Option<mpsc::Sender<oneshot::Sender<()>>>);
 
 #[async_trait]
 impl Conductor for PendingCommitConductor {
@@ -1456,12 +1465,56 @@ impl Conductor for PendingCommitConductor {
         &self,
         _: &BaseExecutionPayloadEnvelope,
     ) -> Result<(), ConductorError> {
-        std::future::pending().await
+        let Some(started) = &self.0 else {
+            return std::future::pending().await;
+        };
+        let (ack_tx, ack_rx) = oneshot::channel();
+        started.send(ack_tx).await.expect("test is waiting for a commit");
+        ack_rx.await.expect("original commit should be acknowledged");
+        Ok(())
     }
 
     async fn override_leader(&self) -> Result<(), ConductorError> {
         unreachable!()
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_status_read_preserves_commit_ack_for_pending_stop() {
+    let inserted_head = head_at_with_hash(1, B256::with_last_byte(1));
+    let mut engine = MockSequencerEngineClient::new();
+    engine.expect_reset_engine_forkchoice().times(1).return_once(|_| Ok(()));
+    engine.expect_insert_unsafe_payload().times(1).return_once(move |_| Ok(inserted_head));
+    engine.expect_get_unsafe_head().times(1).return_once(move || Ok(inserted_head));
+    let mut gossip = MockUnsafePayloadGossipClient::new();
+    gossip.expect_schedule_execution_payload_gossip().times(1).return_once(|_| Ok(()));
+    let (commit_tx, mut commit_rx) = mpsc::channel(1);
+    let (admin_tx, admin_rx) = mpsc::channel(1);
+    let (stop_tx, mut stop_rx) = oneshot::channel();
+    admin_tx.try_send(SequencerAdminQuery::StopSequencer(stop_tx)).unwrap();
+    let mut actor = test_actor_with_conductor(
+        engine,
+        gossip,
+        RollupConfig { block_time: 2, ..Default::default() },
+        Some(PendingCommitConductor(Some(commit_tx))),
+    );
+    actor.admin_api_rx = admin_rx;
+    actor.sealer = Some(PayloadSealer::new(dummy_envelope()));
+    let cancellation = actor.cancellation_token.clone();
+    let task = tokio::spawn(actor.start(()));
+    let ack = tokio::time::timeout(SEAL_RETRY_WINDOW, commit_rx.recv()).await.unwrap().unwrap();
+    let (enabled_tx, enabled_rx) = oneshot::channel();
+    admin_tx.send(SequencerAdminQuery::ConductorEnabled(enabled_tx)).await.unwrap();
+    assert!(enabled_rx.await.unwrap().unwrap());
+    assert!(matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+    ack.send(()).expect("status read must leave the original commit pending");
+    assert_eq!(
+        tokio::time::timeout(SEAL_RETRY_WINDOW, stop_rx).await.unwrap().unwrap().unwrap(),
+        inserted_head.hash()
+    );
+    assert!(matches!(commit_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    cancellation.cancel();
+    task.await.unwrap().unwrap();
 }
 
 #[rstest]
@@ -1492,7 +1545,7 @@ async fn test_stop_waits_for_commit_ack_after_an_uncertain_attempt(#[case] inter
     );
     actor.sealer = Some(PayloadSealer::new(dummy_envelope()));
     if interrupted {
-        let conductor = Some(PendingCommitConductor);
+        let conductor = Some(PendingCommitConductor(None));
         let step = actor.sealer.as_mut().unwrap().step(&conductor, actor.engine_client.as_ref());
         tokio::pin!(step);
         assert!(futures::poll!(step).is_pending());

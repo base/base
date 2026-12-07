@@ -850,9 +850,6 @@ where
                     info!(target: "sequencer", "Received shutdown signal. Exiting sequencer task.");
                     return Ok(());
                 }
-                Some(query) = self.admin_api_rx.recv() => {
-                    self.handle_admin_query_tick(&mut pipeline, &mut shadow, &mut build_ticker, query).await?;
-                }
                 _ = reconciliation_ticker.tick(), if shadow.as_ref().is_some_and(|s| s.is_awaiting_reconciliation() && s.reconciliation_task.is_none()) && self.sealer.is_none() => {
                     let shadow_state = shadow.as_mut().expect("reconciliation target checked");
                     shadow_state.reconciliation_task =
@@ -883,13 +880,44 @@ where
                         std::future::pending::<()>().await;
                     }
                 }, if gossip_in_flight => {}
-                // Drive commit and insertion with their original retry pacing.
-                Some(result) = async {
-                    match self.sealer.as_mut() {
-                        Some(s) => Some(s.step(&self.conductor, &self.engine_client).await),
-                        None => std::future::pending().await,
+                // Keep one commit or insertion future alive across read-only queries. Poll
+                // the step first so status reads cannot delay an already-ready completion.
+                event = async {
+                    let Some(sealer) = self.sealer.as_mut() else {
+                        return match self.admin_api_rx.recv().await {
+                            Some(query) => Err(query),
+                            None => std::future::pending().await,
+                        };
+                    };
+                    let step = sealer.step(&self.conductor, &self.engine_client);
+                    tokio::pin!(step);
+                    loop {
+                        select! {
+                            biased;
+                            result = &mut step => break Ok(result),
+                            Some(query) = self.admin_api_rx.recv() => {
+                                let response = match query {
+                                    SequencerAdminQuery::SequencerActive(tx) => tx.send(Ok(self.is_active)),
+                                    SequencerAdminQuery::ConductorEnabled(tx) => tx.send(Ok(self.conductor.is_some())),
+                                    SequencerAdminQuery::RecoveryMode(tx) => tx.send(Ok(self.recovery_mode.get())),
+                                    query => break Err(query),
+                                };
+                                if response.is_err() {
+                                    warn!(target: "sequencer", "Failed to send response for read-only admin query");
+                                }
+                            }
+                        }
+                        // Keep the nested loop cooperative even when the admin queue stays ready.
+                        tokio::task::consume_budget().await;
                     }
                 } => {
+                    let result = match event {
+                        Ok(result) => result,
+                        Err(query) => {
+                            self.handle_admin_query_tick(&mut pipeline, &mut shadow, &mut build_ticker, query).await?;
+                            continue;
+                        }
+                    };
                     if matches!(result, Ok(SealStepOutcome::Committed)) {
                         debug_assert!(pending_gossip.is_none());
                         let sealer = self.sealer.as_ref().expect("commit requires an active sealer");
