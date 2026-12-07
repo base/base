@@ -24,7 +24,7 @@ mod reader;
 pub use reader::Reader;
 
 mod check;
-pub use check::{Check, Reduced};
+pub use check::{Check, Reduced, Shaped};
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;

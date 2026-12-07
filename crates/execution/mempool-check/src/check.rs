@@ -12,9 +12,12 @@ use base_common_consensus::{
 };
 use base_common_genesis::BaseFeature;
 use base_execution_base_tx::{
-    DelegationEffect, FeeCheck, NonceValidator, ResolvedSender, TransactionAuthorizer,
+    AuthorizedTransaction, DelegationEffect, FeeCheck, NonceValidator, ResolvedSender,
+    TransactionAuthorizer,
 };
-use base_mempool::{Accounts, Charge, Checked, Facts, Fees, MAX_ACCOUNTS, Slot, Subject, Window};
+use base_mempool::{
+    Accounts, Charge, Checked, Cond, Facts, Fees, MAX_ACCOUNTS, Slot, Subject, Window,
+};
 use revm::{
     context_interface::cfg::gas::calculate_initial_tx_gas,
     primitives::{eip3860, eip7825, hardfork::SpecId},
@@ -35,6 +38,21 @@ pub struct Reduced {
     pub accounts: Accounts,
     /// Its protocol window.
     pub window: Window,
+}
+
+/// A submission that passed the rules needing neither a head nor state ([`Check::shape`]).
+#[derive(Debug, Clone)]
+pub struct Shaped {
+    /// The decoded transaction.
+    pub tx: BasePooledTransaction,
+    /// Its authorized sender.
+    pub sender: Address,
+    /// The account that pays its fees: a Base transaction's payer, or else its sender.
+    pub payer: Address,
+    /// The delegation a Base transaction's own entry installs.
+    pub delegation: Option<DelegationEffect>,
+    /// The conditions of its validity predicates.
+    pub conds: Vec<Cond>,
 }
 
 /// Checks submitted transactions against the protocol rules and the node's policy. It holds no
@@ -60,11 +78,48 @@ impl Check {
         &self.config
     }
 
+    /// The rules of the check that need neither a head nor state: the size bound, the
+    /// predicates' shape, the decoding, the chain id, and the signatures of the sender, the
+    /// payer and the predicates. A trusted submission skips recovering a classic sender and
+    /// verifying the predicates' signature; a Base transaction is still authorized.
+    ///
+    /// Every refusal is [`Invalid`], the one [`Self::check`] gives for the same submission.
+    pub fn shape(&self, submission: &Submission) -> Result<Shaped, Invalid> {
+        let size = submission.raw.len();
+        if size > self.config.max_tx_bytes {
+            return Err(Invalid::Oversized { size, limit: self.config.max_tx_bytes });
+        }
+        let conds = submission.validity.conds()?;
+        let tx = BasePooledTransaction::decode_2718_exact(&submission.raw)
+            .map_err(|_| Invalid::Undecodable)?;
+        let (sender, payer, delegation) = match &tx {
+            BasePooledTransaction::Base(signed) => {
+                let authorized = self.shape_base(signed, submission)?;
+                (authorized.sender, authorized.payer, authorized.delegation)
+            }
+            BasePooledTransaction::Legacy(signed) => {
+                self.shape_classic(signed, *tx.hash(), submission)?
+            }
+            BasePooledTransaction::Eip2930(signed) => {
+                self.shape_classic(signed, *tx.hash(), submission)?
+            }
+            BasePooledTransaction::Eip1559(signed) => {
+                self.shape_classic(signed, *tx.hash(), submission)?
+            }
+            BasePooledTransaction::Eip7702(signed) => {
+                self.shape_classic(signed, *tx.hash(), submission)?
+            }
+        };
+        Ok(Shaped { tx, sender, payer, delegation, conds })
+    }
+
     /// Checks `submission` at `head`, reading `state`, the state at `head`.
     ///
-    /// Sizes are bounded before any decoding, the signatures recovered after every cheaper rule
-    /// passed, and state read last. The result carries every value read, so the pool decides
-    /// readiness, funding and expiry on its own current values.
+    /// [`Self::shape`] runs first, so sizes are bounded before any decoding and the signatures
+    /// verified before any rule of the head; state is read last. An account that cannot pay
+    /// for the transaction alone is refused here, before the transaction takes the pool's
+    /// time. The result carries every value read, so the pool decides readiness, funding and
+    /// expiry on its own current values.
     ///
     /// A refusal is [`CheckError::Invalid`] when no later head accepts the same bytes, and
     /// [`CheckError::Retryable`] when only this head refuses them.
@@ -74,35 +129,27 @@ impl Check {
         state: &(impl State + ?Sized),
         submission: Submission,
     ) -> Result<Checked<PooledTx>, CheckError> {
-        let size = submission.raw.len();
-        if size > self.config.max_tx_bytes {
-            return Err(Invalid::Oversized { size, limit: self.config.max_tx_bytes }.into());
-        }
-        let conds = submission.validity.conds().map_err(Invalid::from)?;
-        let tx = BasePooledTransaction::decode_2718_exact(&submission.raw)
-            .map_err(|_| Invalid::Undecodable)?;
-
+        let shaped = self.shape(&submission)?;
+        let raw = &submission.raw;
         let mut reader = Reader::new(state);
-        let reduced = match &tx {
+        let reduced = match &shaped.tx {
             BasePooledTransaction::Base(signed) => {
-                self.reduce_base(head, &mut reader, signed, &submission)?
+                self.reduce_base(head, &mut reader, signed, &shaped, raw)?
             }
             BasePooledTransaction::Legacy(signed) => {
-                self.reduce_classic(head, &mut reader, signed, *tx.hash(), &submission)?
+                self.reduce_classic(head, &mut reader, signed, shaped.sender, raw)?
             }
             BasePooledTransaction::Eip2930(signed) => {
-                self.reduce_classic(head, &mut reader, signed, *tx.hash(), &submission)?
+                self.reduce_classic(head, &mut reader, signed, shaped.sender, raw)?
             }
             BasePooledTransaction::Eip1559(signed) => {
-                self.reduce_classic(head, &mut reader, signed, *tx.hash(), &submission)?
+                self.reduce_classic(head, &mut reader, signed, shaped.sender, raw)?
             }
             BasePooledTransaction::Eip7702(signed) => {
-                self.reduce_classic(head, &mut reader, signed, *tx.hash(), &submission)?
+                self.reduce_classic(head, &mut reader, signed, shaped.sender, raw)?
             }
         };
-        let sender = reduced.sender();
-        let payer = reduced.accounts.sponsor.as_ref().map_or(sender, |sponsor| sponsor.account);
-        for cond in &conds {
+        for cond in &shaped.conds {
             match cond.subject {
                 Subject::Balance(address) | Subject::Nonce(address) => {
                     reader.account(address)?;
@@ -114,22 +161,107 @@ impl Check {
             }
         }
 
+        let size = raw.len();
         let size = u32::try_from(size)
             .map_err(|_| Invalid::Oversized { size, limit: self.config.max_tx_bytes })?;
         let facts = Facts::new(
-            *tx.hash(),
+            *shaped.tx.hash(),
             size,
             reduced.slot,
             reduced.fees,
             reduced.accounts,
             reduced.window,
-            &conds,
+            &shaped.conds,
         )
         .map_err(Invalid::from)?;
-        let pooled = PooledTx::new(tx, sender, payer, submission.raw, submission.validity);
+        // The pool's own rule on the same values: what an account cannot pay for alone, no
+        // ordering of the pool funds.
+        let prices = head.prices();
+        for (index, charge) in facts.charges().iter().enumerate() {
+            let needed = facts.cost(index, &prices);
+            let available = reader.account(charge.account)?.balance;
+            if needed > available {
+                let account = charge.account;
+                return Err(Retryable::InsufficientFunds { account, needed, available }.into());
+            }
+        }
+        let pooled = PooledTx::new(
+            shaped.tx,
+            shaped.sender,
+            shaped.payer,
+            submission.raw,
+            submission.validity,
+        );
         let checked = Checked::new(Arc::new(pooled), head.id(), facts, reader.into_reads())
             .expect("the check reads every key its facts name");
         Ok(checked)
+    }
+
+    /// The stateless rules of a legacy, EIP-2930, EIP-1559 or EIP-7702 transaction, then its
+    /// signature, unless a trusted node forwarded its sender, and its predicates'. Returns its
+    /// sender, its payer (the sender) and the delegation it installs (none of its own).
+    fn shape_classic<T: Transaction>(
+        &self,
+        signed: &Signed<T>,
+        tx_hash: B256,
+        submission: &Submission,
+    ) -> Result<(Address, Address, Option<DelegationEffect>), Invalid>
+    where
+        Signed<T>: SignerRecoverable,
+    {
+        let tx = signed.tx();
+        if tx.chain_id().is_some_and(|chain_id| chain_id != self.config.chain_id) {
+            return Err(Invalid::ChainId);
+        }
+        if tx.nonce() == u64::MAX {
+            return Err(Invalid::NonceSaturated);
+        }
+        if let Some(authorizations) = tx.authorization_list() {
+            if authorizations.is_empty() {
+                return Err(Invalid::EmptyAuthorizationList);
+            }
+            if authorizations.len() > Self::MAX_AUTHORIZATIONS {
+                return Err(Invalid::TooManyAuthorizations);
+            }
+        }
+        let sender = match submission.sender {
+            Some(sender) => sender,
+            None => signed.recover_signer().map_err(|_| Invalid::Signature)?,
+        };
+        self.authorize_predicates(submission, tx.chain_id(), tx_hash, sender)?;
+        Ok((sender, sender, None))
+    }
+
+    /// The stateless rules of a Base transaction (type `0x79`), its authorization, and its
+    /// predicates' signature.
+    fn shape_base(
+        &self,
+        signed: &TxBaseSigned,
+        submission: &Submission,
+    ) -> Result<AuthorizedTransaction, Invalid> {
+        let tx = signed.tx();
+        TxBaseStructure::validate(signed)?;
+        signed.validate_admission_static(self.config.chain_id)?;
+        match tx.nonce_key {
+            TxBaseConstants::NONCE_KEY_MAX => signed.validate_nonce_free_shape()?,
+            U256::ZERO if tx.nonce_sequence == u64::MAX => return Err(Invalid::NonceSaturated),
+            U256::ZERO => {}
+            _ => return Err(Invalid::NonceKey),
+        }
+        NonceValidator::validate_delegation(tx)?;
+
+        let resolved = ResolvedSender::resolve(signed)?;
+        let authorized = TransactionAuthorizer::authorize(signed, resolved)?;
+        if submission.sender.is_some_and(|forwarded| forwarded != authorized.sender) {
+            return Err(Invalid::SenderMismatch);
+        }
+        self.authorize_predicates(
+            submission,
+            Some(tx.chain_id),
+            *signed.hash(),
+            authorized.sender,
+        )?;
+        Ok(authorized)
     }
 
     /// Reduces a legacy, EIP-2930, EIP-1559 or EIP-7702 transaction.
@@ -143,29 +275,12 @@ impl Check {
         head: &Head,
         reader: &mut Reader<'_, S>,
         signed: &Signed<T>,
-        tx_hash: B256,
-        submission: &Submission,
-    ) -> Result<Reduced, CheckError>
-    where
-        Signed<T>: SignerRecoverable,
-    {
+        sender: Address,
+        raw: &Bytes,
+    ) -> Result<Reduced, CheckError> {
         let tx = signed.tx();
-        if let Some(authorizations) = tx.authorization_list() {
-            if !head.has(BaseFeature::Eip7702) {
-                return Err(Retryable::TypeNotActive.into());
-            }
-            if authorizations.is_empty() {
-                return Err(Invalid::EmptyAuthorizationList.into());
-            }
-            if authorizations.len() > Self::MAX_AUTHORIZATIONS {
-                return Err(Invalid::TooManyAuthorizations.into());
-            }
-        }
-        if tx.chain_id().is_some_and(|chain_id| chain_id != self.config.chain_id) {
-            return Err(Invalid::ChainId.into());
-        }
-        if tx.nonce() == u64::MAX {
-            return Err(Invalid::NonceSaturated.into());
+        if tx.authorization_list().is_some() && !head.has(BaseFeature::Eip7702) {
+            return Err(Retryable::TypeNotActive.into());
         }
         let spec = head.upgrade().into_eth_spec();
         if tx.is_create()
@@ -190,13 +305,8 @@ impl Check {
         if gas_limit < intrinsic.initial_total_gas() || gas_limit < intrinsic.floor_gas {
             return Err(Invalid::IntrinsicGasTooLow.into());
         }
-        Self::check_da_footprint(head, &submission.raw)?;
+        Self::check_da_footprint(head, raw)?;
 
-        let sender = match submission.sender {
-            Some(sender) => sender,
-            None => signed.recover_signer().map_err(|_| Invalid::Signature)?,
-        };
-        self.authorize_predicates(submission, tx.chain_id(), tx_hash, sender)?;
         // The authorities of the authorizations execution would not skip whatever the state:
         // on this chain or any, with a valid signature. The sender is already named.
         let mut authorizations: Vec<(Address, u64)> = Vec::new();
@@ -245,7 +355,7 @@ impl Check {
                 max_fee_per_gas,
                 max_priority_fee_per_gas: tx.max_priority_fee_per_gas().unwrap_or(max_fee_per_gas),
                 coinbase_tip: U256::ZERO,
-                l1_units: head.l1_units(&submission.raw),
+                l1_units: head.l1_units(raw),
             },
             accounts: Accounts {
                 sender: Charge { account: sender, value: tx.value() },
@@ -269,38 +379,19 @@ impl Check {
         head: &Head,
         reader: &mut Reader<'_, S>,
         signed: &TxBaseSigned,
-        submission: &Submission,
+        shaped: &Shaped,
+        raw: &Bytes,
     ) -> Result<Reduced, CheckError> {
         let tx = signed.tx();
         if !head.has(BaseFeature::TxBase) {
             return Err(Retryable::TypeNotActive.into());
         }
-        TxBaseStructure::validate(signed).map_err(Invalid::from)?;
-        signed.validate_admission_static(self.config.chain_id).map_err(Invalid::from)?;
-        let nonce_free = match tx.nonce_key {
-            TxBaseConstants::NONCE_KEY_MAX => true,
-            U256::ZERO => false,
-            _ => return Err(Invalid::NonceKey.into()),
-        };
-        if nonce_free {
-            signed.validate_nonce_free_shape().map_err(Invalid::from)?;
-            // The including block is never earlier than the head.
-            signed
-                .validate_nonce_free_horizon(head.timestamp_ms())
-                .map_err(|_| Retryable::NonceFreeExpiryTooFar)?;
-        } else if tx.nonce_sequence == u64::MAX {
-            return Err(Invalid::NonceSaturated.into());
+        let nonce_free = tx.nonce_key == TxBaseConstants::NONCE_KEY_MAX;
+        // The including block is never earlier than the head.
+        if nonce_free && signed.validate_nonce_free_horizon(head.timestamp_ms()).is_err() {
+            return Err(Retryable::NonceFreeExpiryTooFar.into());
         }
-        NonceValidator::validate_delegation(tx).map_err(Invalid::from)?;
-
-        let resolved = ResolvedSender::resolve(signed).map_err(Invalid::from)?;
-        let authorized =
-            TransactionAuthorizer::authorize(signed, resolved).map_err(Invalid::from)?;
-        let sender = authorized.sender;
-        if submission.sender.is_some_and(|forwarded| forwarded != sender) {
-            return Err(Invalid::SenderMismatch.into());
-        }
-        self.authorize_predicates(submission, Some(tx.chain_id), *signed.hash(), sender)?;
+        let sender = shaped.sender;
         let intrinsic = IntrinsicGas::compute(signed, sender);
         if tx.gas_limit < intrinsic.sender_floor()
             || intrinsic.execution_gas_available(tx.gas_limit).is_none()
@@ -309,20 +400,20 @@ impl Check {
         }
         let gas = FeeCheck::max_chargeable_gas(tx.gas_limit, intrinsic.payer_auth_cost);
         self.check_gas(head, gas, tx.max_priority_fee_per_gas)?;
-        Self::check_da_footprint(head, &submission.raw)?;
+        Self::check_da_footprint(head, raw)?;
 
         let account = reader.account(sender)?;
-        if authorized.delegation.is_some() && account.code_hash.has_code() {
+        if shaped.delegation.is_some() && account.code_hash.has_code() {
             let code = reader.code(sender)?;
             if !DelegationEffect::can_replace_code(&code) {
                 return Err(Invalid::DelegationOverCode.into());
             }
         }
-        let sponsor = if authorized.payer == sender {
+        let sponsor = if shaped.payer == sender {
             None
         } else {
-            reader.account(authorized.payer)?;
-            Some(Charge { account: authorized.payer, value: U256::ZERO })
+            reader.account(shaped.payer)?;
+            Some(Charge { account: shaped.payer, value: U256::ZERO })
         };
         let slot = if nonce_free {
             let id = tx.replay_id(sender);
@@ -342,7 +433,7 @@ impl Check {
                 max_fee_per_gas: tx.max_fee_per_gas,
                 max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
                 coinbase_tip,
-                l1_units: head.l1_units(&submission.raw),
+                l1_units: head.l1_units(raw),
             },
             accounts: Accounts {
                 sender: Charge { account: sender, value: U256::ZERO },
@@ -407,12 +498,5 @@ impl Check {
     fn is_delegation(code: &[u8]) -> bool {
         code.len() == TxBaseConstants::DELEGATION_INDICATOR_SIZE
             && code.starts_with(&TxBaseConstants::DELEGATION_INDICATOR_PREFIX)
-    }
-}
-
-impl Reduced {
-    /// Its sender.
-    pub const fn sender(&self) -> Address {
-        self.accounts.sender.account
     }
 }

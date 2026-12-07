@@ -1,5 +1,6 @@
 //! Why a check refuses a transaction.
 
+use alloy_primitives::{Address, U256};
 use base_common_consensus::{TxBaseStaticError, TxBaseStructuralError, TxBaseTimestampError};
 use base_execution_base_tx::{NonceError, TxAuthError};
 use base_mempool::FactsError;
@@ -95,7 +96,8 @@ pub enum Invalid {
 }
 
 /// Why the head a transaction was checked at refuses it, when a later head may accept the same
-/// bytes: one with a later timestamp, another block gas limit or DA scalar, or a later fork.
+/// bytes: one with a later timestamp, another block gas limit or DA scalar, a later fork, or
+/// more funds.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Retryable {
     /// The transaction type is not active in the next block.
@@ -121,6 +123,16 @@ pub enum Retryable {
     /// manager records one-time ids for.
     #[error("nonce-free transaction window ends too far ahead")]
     NonceFreeExpiryTooFar,
+    /// An account the transaction charges cannot pay for it alone at the head.
+    #[error("insufficient funds: account {account} cannot pay {needed}, it holds {available}")]
+    InsufficientFunds {
+        /// The account charged.
+        account: Address,
+        /// The most the transaction can take from it.
+        needed: U256,
+        /// Its balance.
+        available: U256,
+    },
 }
 
 /// Why a check produced no verdict or refused the transaction.
