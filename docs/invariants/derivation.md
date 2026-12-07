@@ -20,7 +20,7 @@ Core security and soundness invariants for Base's L1-to-L2 derivation pipeline, 
 ## Batch validity and sequencing rules
 
 10. **Exact next-block timestamp.** A batch may supply the next safe L2 block only if its timestamp equals the exact next scheduled block timestamp after the current safe head; past batches are dropped, and future batches are dropped under strict derivation ordering or otherwise wait until their turn.
-11. **Parent-hash binding.** A batch can extend the safe chain only when its declared parent hash matches the current safe L2 head hash.
+11. **Parent-hash binding.** A batch can extend the safe chain only when its declared parent commitment matches the canonical L2 block immediately preceding the batch's first block.
 12. **Span-batch overlap consistency.** A batch that overlaps already-derived blocks may extend the safe chain only if its overlapping sequencer transactions and L1 origins agree with those blocks.
 13. **Monotonic, parent-linked L1 origins.** A derived block retains its parent's exact L1 origin or adopts that origin's canonical direct child; subsecond blocks within the same whole second must retain their parent's L1 origin.
 14. **Non-decreasing L1 origin timestamp.** A derived L2 block's timestamp can never precede its L1 origin's timestamp.
