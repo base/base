@@ -181,11 +181,9 @@ impl ProofRecovery {
 
         match (resume_anchor_index, cache.as_mut()) {
             (Some(anchor_index), Some(cached)) => {
-                if anchor_index > 0 {
-                    cached.chain.drain(..anchor_index);
-                    if cached.chain.len() == 1 {
-                        cached.tip_extra_data = None;
-                    }
+                cached.chain.drain(..anchor_index);
+                if cached.chain.len() == 1 {
+                    cached.tip_extra_data = None;
                 }
                 if !walked.is_empty() {
                     cached.chain.extend(walked);
