@@ -2,7 +2,7 @@
 use std::{
     marker::PhantomData,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use alloy_consensus::{BlockHeader, Transaction, Typed2718, transaction::TxHashRef};
@@ -20,10 +20,12 @@ use base_common_rpc_types_engine::PayloadReady;
 use base_execution_base_tx::IntrinsicGas;
 use base_execution_txpool::{
     BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PredicateContext,
-    UnixMillis, ValidityAuthorization, estimated_da_size::DataAvailabilitySized,
+    UnixMillis, ValidityAuthorization, ValidityConditions,
+    estimated_da_size::DataAvailabilitySized,
 };
 use base_observability_events::{
-    GlobalTransactionEventWriter, TransactionEventProducer, TransactionEventType, transaction_event,
+    GlobalTransactionEventWriter, TransactionEventBuilder, TransactionEventProducer,
+    TransactionEventType, transaction_event,
 };
 use reth_basic_payload_builder::{
     BuildArguments, BuildOutcome, BuildOutcomeKind, MissingPayloadBehaviour, PayloadBuilder,
@@ -719,23 +721,11 @@ impl<Txs> Builder<'_, Txs> {
             // in the payload. In other words, the payload is deterministic and we can
             // freeze it once we've successfully built it.
             // Denim-active sequencer builds are one-shot, so this payload is also final.
-            for &(tx_hash, order_digest) in &info.validity_inclusions {
-                if let Err(error) = transaction_event!(
-                    producer: TransactionEventProducer::BaseBuilder,
-                    event_type: TransactionEventType::BuilderIncluded,
-                    tx_hash: tx_hash,
-                    block_hash: payload.block().hash(),
-                    block_number: block_num,
-                    payload_id: ctx.payload_id().to_string(),
-                    id: { "validity_order_digest" => order_digest },
-                    data: {
-                        "inclusion_signal" => "builder_finalized_payload",
-                        "validity_order_digest" => order_digest,
-                    },
-                ) {
-                    warn!(%error, %tx_hash, "failed to journal sealed validity inclusion");
-                }
-            }
+            info.journal_frozen_validity_inclusions(
+                payload.block().hash(),
+                block_num,
+                ctx.payload_id(),
+            );
             Ok(BuildOutcomeKind::Freeze(payload))
         } else {
             Ok(BuildOutcomeKind::Better { payload })
@@ -821,8 +811,9 @@ pub struct ExecutionInfo {
     pub cumulative_da_bytes_used: u64,
     /// Uncompressed (EIP-2718 encoded) bytes of the transactions included so far.
     pub cumulative_uncompressed_bytes: u64,
-    /// Validity order digests committed to this candidate; emitted only after sealing.
-    pub validity_inclusions: Vec<(TxHash, B256)>,
+    /// Transaction hash, chain ID, and shared sidecar for committed validity orders.
+    /// The journal worker computes the order digest only after this payload freezes.
+    pub validity_inclusions: Vec<(TxHash, u64, Arc<ValidityConditions>)>,
     /// Tracks fees from executed mempool transactions
     pub total_fees: U256,
     /// Inclusion and fee revenue from executed mempool transactions.
@@ -846,6 +837,47 @@ impl ExecutionInfo {
             validity_inclusions: Vec::new(),
             resource_metering_usage: Vec::new(),
             permanently_rejected_txs: Vec::new(),
+        }
+    }
+
+    /// Sends frozen inclusion evidence to the journal without retaining transaction bodies.
+    /// The file writer computes the digest and formats event fields on its worker thread.
+    pub fn journal_frozen_validity_inclusions(
+        self,
+        block_hash: B256,
+        block_num: u64,
+        payload_id: PayloadId,
+    ) {
+        if self.validity_inclusions.is_empty() {
+            return;
+        }
+        let Some(writer) = GlobalTransactionEventWriter::get() else {
+            return;
+        };
+        let sealed_at = SystemTime::now();
+        for (tx_hash, chain_id, conditions) in self.validity_inclusions {
+            if let Err(error) = writer.try_write_with(move |network| {
+                let digest = ValidityAuthorization::signing_hash(
+                    chain_id,
+                    tx_hash,
+                    &conditions.submitted().cloned().collect::<Vec<_>>(),
+                );
+                TransactionEventBuilder::new(
+                    TransactionEventProducer::BaseBuilder,
+                    TransactionEventType::BuilderIncluded,
+                )
+                .event_time(sealed_at.into())
+                .tx_hash(tx_hash)
+                .block_hash(block_hash)
+                .block_number(block_num)
+                .payload_id(payload_id.to_string())
+                .id_part("validity_order_digest", digest)
+                .data_field("inclusion_signal", "builder_finalized_payload".into())
+                .data_field("validity_order_digest", serde_json::json!(digest))
+                .build_with_network(network)
+            }) {
+                warn!(%error, %tx_hash, "failed to journal sealed validity inclusion");
+            }
         }
     }
 
@@ -1768,13 +1800,11 @@ where
                     && GlobalTransactionEventWriter::get().is_some()
                     && let Some(chain_id) = tx.chain_id()
                 {
-                    let conditions = pooled.transaction.validity_conditions();
-                    let digest = ValidityAuthorization::signing_hash(
-                        chain_id,
+                    info.validity_inclusions.push((
                         tx_hash,
-                        &conditions.submitted().cloned().collect::<Vec<_>>(),
-                    );
-                    info.validity_inclusions.push((tx_hash, digest));
+                        chain_id,
+                        pooled.transaction.share_validity_conditions(),
+                    ));
                 }
                 if metered_gas.is_none() {
                     warn!(

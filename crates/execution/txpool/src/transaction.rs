@@ -541,6 +541,12 @@ pub trait BasePooledTx: PoolTransaction + DataAvailabilitySized {
     /// predicates that are not enforced.
     fn validity_conditions(&self) -> &crate::ValidityConditions;
 
+    /// Retains an immutable snapshot of the submitted conditions for asynchronous consumers.
+    /// Implementations storing shared conditions should clone the handle, not the predicates.
+    fn share_validity_conditions(&self) -> Arc<crate::ValidityConditions> {
+        Arc::new(self.validity_conditions().clone())
+    }
+
     /// Returns the signed Base transaction payload when this transaction carries one.
     ///
     /// Required for the mempool validator's structural admission checks; the
@@ -648,6 +654,10 @@ where
 
     fn validity_conditions(&self) -> &crate::ValidityConditions {
         self.validity_conditions.as_deref().unwrap_or_else(|| crate::ValidityConditions::empty())
+    }
+
+    fn share_validity_conditions(&self) -> Arc<crate::ValidityConditions> {
+        self.validity_conditions.clone().unwrap_or_default()
     }
 
     fn as_base_tx(&self) -> Option<&TxBaseSigned> {
