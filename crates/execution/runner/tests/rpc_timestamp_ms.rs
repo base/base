@@ -64,9 +64,9 @@ fn base_time_guard_code() -> String {
     )
 }
 
-/// Asserts that a pending estimate passes `guard` only with `expected` calldata, and that the
-/// estimated gas suffices in the same context.
-async fn assert_pending_estimate(
+/// Asserts that pending `eth_call`, `eth_estimateGas` and `eth_createAccessList` pass `guard` only
+/// with `expected` calldata, and that the estimated gas suffices in the same context.
+async fn assert_pending_guard(
     client: &RpcClient,
     guard: &str,
     expected: u64,
@@ -76,19 +76,24 @@ async fn assert_pending_estimate(
     let overrides = json!({ (probe.to_string()): { "code": guard } });
     let call = |word: u64| json!({ "to": probe, "data": format!("0x{word:064x}") });
 
-    let gas =
-        request(client, "eth_estimateGas", json!([call(expected), "pending", overrides])).await?;
-    let mut exact = call(expected);
-    exact["gas"] = gas;
-    request(client, "eth_call", json!([exact, "pending", overrides])).await?;
+    for word in [expected, stale] {
+        for method in ["eth_call", "eth_estimateGas", "eth_createAccessList"] {
+            let reverted = match client
+                .request::<_, Value>(method, json!([call(word), "pending", overrides]))
+                .await
+            {
+                Ok(response) => response.get("error").is_some(),
+                Err(error) if error.as_error_resp().is_some_and(|error| error.code == 3) => true,
+                Err(error) => return Err(error.into()),
+            };
+            assert_eq!(reverted, word != expected, "pending {method} must observe {expected}");
+        }
+    }
 
-    let stale: Result<Value, _> =
-        client.request("eth_estimateGas", json!([call(stale), "pending", overrides])).await;
-    assert_eq!(
-        stale.unwrap_err().as_error_resp().map(|error| error.code),
-        Some(3),
-        "pending estimate must observe {expected}"
-    );
+    let mut exact = call(expected);
+    exact["gas"] =
+        request(client, "eth_estimateGas", json!([call(expected), "pending", overrides])).await?;
+    request(client, "eth_call", json!([exact, "pending", overrides])).await?;
     Ok(())
 }
 
@@ -314,11 +319,11 @@ async fn pending_forecast_follows_the_block_schedule() -> eyre::Result<()> {
             call_code(&client, ENVIRONMENT_CODE, "pending", Value::Null).await?,
             [seconds, latest + 1]
         );
-        assert_pending_estimate(&client, TIMESTAMP_GUARD_CODE, seconds, seconds - 1).await?;
+        assert_pending_guard(&client, TIMESTAMP_GUARD_CODE, seconds, seconds - 1).await?;
         assert_eq!(base_time_ms(&client, "pending", Value::Null).await.ok(), timestamp_ms);
         if let Some(timestamp_ms) = timestamp_ms {
             let guard = base_time_guard_code();
-            assert_pending_estimate(&client, &guard, timestamp_ms, timestamp_ms - 200).await?;
+            assert_pending_guard(&client, &guard, timestamp_ms, timestamp_ms - 200).await?;
         }
 
         // Forecasts never persist; latest keeps its own context.
