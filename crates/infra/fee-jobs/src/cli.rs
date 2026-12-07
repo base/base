@@ -1,4 +1,4 @@
-use std::{env, ffi::OsString, fmt, sync::Arc, time::Duration};
+use std::{env, ffi::OsString, fmt, num::NonZeroUsize, sync::Arc, time::Duration};
 
 use alloy_primitives::Address;
 use alloy_provider::{Provider, ProviderBuilder};
@@ -199,12 +199,20 @@ pub struct ConfirmArgs {
     /// that needs its own 5-day `SLOW_FINALIZATION_DELAY`, plus the cron interval and slack.
     #[arg(long, env = "FEE_JOBS_CONFIRM_LOOKBACK", default_value = "21d", value_parser = humantime::parse_duration)]
     pub lookback: Duration,
-    /// L2 block time used to convert the lookback to a block count, rounded up.
-    #[arg(long, env = "FEE_JOBS_CONFIRM_L2_BLOCK_TIME", default_value = "2s", value_parser = humantime::parse_duration)]
-    pub l2_block_time: Duration,
+    /// Deprecated no-op kept for CLI backwards compatibility; lookback is resolved from L2 block
+    /// timestamps.
+    #[arg(long, env = "FEE_JOBS_CONFIRM_L2_BLOCK_TIME", hide = true, value_parser = humantime::parse_duration)]
+    pub l2_block_time: Option<Duration>,
     /// Maximum inclusive block count per log query; sepolia.base.org allows about 200.
     #[arg(long, env = "FEE_JOBS_CONFIRM_NUM_BLOCKS_PER_QUERY", default_value_t = 3000, value_parser = clap::value_parser!(u64).range(1..))]
     pub num_blocks_per_query: u64,
+    /// Maximum number of concurrent L2 log queries.
+    #[arg(
+        long,
+        env = "FEE_JOBS_CONFIRM_LOG_QUERY_CONCURRENCY",
+        default_value_t = ConfirmJob::DEFAULT_LOG_QUERY_CONCURRENCY,
+    )]
+    pub log_query_concurrency: NonZeroUsize,
     /// Prepare transactions without signing or broadcasting them.
     #[arg(long)]
     pub dry_run: bool,
@@ -224,6 +232,7 @@ impl fmt::Debug for ConfirmArgs {
             .field("lookback", &self.lookback)
             .field("l2_block_time", &self.l2_block_time)
             .field("num_blocks_per_query", &self.num_blocks_per_query)
+            .field("log_query_concurrency", &self.log_query_concurrency)
             .field("dry_run", &self.dry_run)
             .field("withdrawal_timeout", &self.withdrawal_timeout)
             .finish()
@@ -276,7 +285,7 @@ impl Cli {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, process::Command, time::Duration};
+    use std::{env, num::NonZeroUsize, process::Command, time::Duration};
 
     use alloy_primitives::Address;
     use clap::{Parser, error::ErrorKind};
@@ -319,17 +328,21 @@ mod tests {
             assert_eq!(args.l2_fee_disburser_address, Address::repeat_byte(0x44));
             assert!(args.job_runner_key.0 == "01".repeat(32));
             assert_eq!(args.lookback, Duration::from_secs(3 * 24 * 60 * 60));
-            assert_eq!(args.l2_block_time, Duration::from_secs(1));
+            assert_eq!(args.l2_block_time, Some(Duration::from_millis(200)));
             assert_eq!(args.num_blocks_per_query, 25);
+            assert_eq!(args.log_query_concurrency, NonZeroUsize::new(4).unwrap());
             assert_eq!(args.withdrawal_timeout, Duration::from_secs(120));
             assert_eq!(ConfirmJob { args }.config().unwrap().tx_manager.num_confirmations, 37);
             return;
         }
         let args = confirm(&[]).unwrap();
         assert_eq!(args.lookback, Duration::from_secs(21 * 24 * 60 * 60));
-        assert_eq!(args.l2_block_time, Duration::from_secs(2));
+        assert_eq!(args.l2_block_time, None);
         assert_eq!(args.num_blocks_per_query, 3000);
+        assert_eq!(args.log_query_concurrency, ConfirmJob::DEFAULT_LOG_QUERY_CONCURRENCY);
         assert_eq!(args.withdrawal_timeout, Duration::from_secs(600));
+        let deprecated = confirm(&["--l2-block-time", "0s"]).unwrap();
+        assert_eq!(deprecated.l2_block_time, Some(Duration::ZERO));
         let output = Command::new(env::current_exe().unwrap())
             .args(["--exact", "cli::tests::confirm_reads_deployment_environment_and_defaults"])
             .env_clear()
@@ -341,8 +354,9 @@ mod tests {
             .env("L2_FEE_DISBURSER_ADDRESS", Address::repeat_byte(0x44).to_string())
             .env("JOB_RUNNER_KEY", "01".repeat(32))
             .env("FEE_JOBS_CONFIRM_LOOKBACK", "3d")
-            .env("FEE_JOBS_CONFIRM_L2_BLOCK_TIME", "1s")
+            .env("FEE_JOBS_CONFIRM_L2_BLOCK_TIME", "200ms")
             .env("FEE_JOBS_CONFIRM_NUM_BLOCKS_PER_QUERY", "25")
+            .env("FEE_JOBS_CONFIRM_LOG_QUERY_CONCURRENCY", "4")
             .env("FEE_JOBS_CONFIRM_WITHDRAWAL_TIMEOUT", "2m")
             .output()
             .unwrap();
@@ -360,6 +374,7 @@ mod tests {
                     "--num-blocks-per-query",
                     "--lookback",
                     "--l2-block-time",
+                    "--log-query-concurrency",
                     "--withdrawal-timeout",
                     "--l1-optimism-portal-address",
                     "--l1-rpc-url",
@@ -416,6 +431,7 @@ mod tests {
             let job = ConfirmJob { args };
             let diagnostic = format!("{help} {:?} {job:?}", job.args);
             assert!(diagnostic.contains("L1_RPC_URL") && diagnostic.contains("L2_RPC_URL"));
+            assert!(!help.to_string().contains("--l2-block-time"));
             for secret in ["rpc-user", "rpc-password", "rpc.example", "path-secret", "query-secret"]
             {
                 assert!(!diagnostic.contains(secret), "credentials leaked: {diagnostic}");
@@ -478,7 +494,8 @@ mod tests {
             assert!(!format!("{error:?}").contains("secret"));
         }
         assert!(confirm(&["--num-blocks-per-query", "0"]).is_err());
-        for flag in ["--lookback", "--l2-block-time", "--withdrawal-timeout"] {
+        assert!(confirm(&["--log-query-concurrency", "0"]).is_err());
+        for flag in ["--lookback", "--withdrawal-timeout"] {
             let args = confirm(&[flag, "0s"]).unwrap();
             assert!(ConfirmJob { args }.config().unwrap_err().to_string().contains("positive"));
         }

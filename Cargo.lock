@@ -4747,6 +4747,7 @@ dependencies = [
  "base-withdrawer",
  "clap",
  "eyre",
+ "futures",
  "humantime",
  "mockall",
  "rstest",
