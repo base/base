@@ -44,6 +44,8 @@ async fn craft_tx_produces_valid_signed_eip1559_transaction() {
     let candidate = value_transfer(1_000_000_000);
 
     let prepared = manager.craft_tx(&candidate, None).await.expect("should craft tx");
+    let envelope = prepared.to_envelope().expect("should decode TxEnvelope");
+    assert_eq!(prepared.tx_hash, *envelope.tx_hash(), "PreparedTx tx_hash should match envelope");
     let tx = decode_eip1559(&prepared);
 
     assert_eq!(tx.to, TxKind::Call(TEST_RECIPIENT));
@@ -129,6 +131,7 @@ async fn craft_tx_produces_valid_signed_blob_transaction() {
 
     let prepared = manager.craft_tx(&candidate, None).await.expect("should craft blob tx");
     let envelope = prepared.to_envelope().expect("should decode TxEnvelope");
+    assert_eq!(prepared.tx_hash, *envelope.tx_hash(), "PreparedTx tx_hash should match envelope");
     assert!(envelope.is_eip4844(), "expected EIP-4844 transaction, got {envelope:?}");
 
     let signed = envelope.as_eip4844().expect("should be EIP-4844");

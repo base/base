@@ -150,7 +150,7 @@ impl BlobFeePolicy {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::Bytes;
+    use alloy_primitives::{B256, Bytes};
     use rstest::rstest;
 
     use super::*;
@@ -169,6 +169,7 @@ mod tests {
         max_fee_per_blob_gas: u128,
     ) -> PreparedTx {
         PreparedTx {
+            tx_hash: B256::ZERO,
             raw_tx: Bytes::new(),
             gas_tip_cap: max_priority_fee_per_gas,
             gas_fee_cap: max_fee_per_gas,

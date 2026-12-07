@@ -175,7 +175,8 @@ pub enum TxManagerError {
     MaxFeePerGasTooLow,
 
     // ── Infrastructure / transient errors (retryable) ────────────────────
-    /// Transaction already present in the mempool (benign on resubmission).
+    /// Transaction already present in the mempool (treated as published by
+    /// [`SimpleTxManager::publish_tx`](crate::SimpleTxManager::publish_tx)).
     #[error("transaction already known")]
     AlreadyKnown,
 
@@ -242,8 +243,8 @@ impl TxManagerError {
 
     /// Returns `true` only for [`TxManagerError::AlreadyKnown`].
     ///
-    /// The send loop uses this to distinguish "already in mempool" (a
-    /// success on resubmission) from actual errors.
+    /// Used to distinguish "already in mempool" (treated as published by
+    /// [`SimpleTxManager::publish_tx`](crate::SimpleTxManager::publish_tx)) from actual errors.
     #[must_use]
     pub const fn is_already_known(&self) -> bool {
         matches!(self, Self::AlreadyKnown)

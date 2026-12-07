@@ -18,8 +18,8 @@ confirmation.
   nonce management, signing, submission with fee bumps, and receipt polling.
 - **`TxCandidate`** — input to the send pipeline (calldata, recipient, gas limit, value,
   optional blobs).
-- **`PreparedTx`** — signed transaction bytes and the fees, gas limit, nonce, and sidecar
-  that were applied.
+- **`PreparedTx`** — signed transaction bytes, canonical hash, and the fees, gas limit,
+  nonce, and sidecar that were applied.
 - **`ConfirmedTx`** — receipt confirmed to the required depth, with the timestamp of the
   block that includes it.
 
@@ -139,7 +139,7 @@ use base_tx_manager::{RpcErrorClassifier, TxManagerError};
 fn handle_rpc_error(transport_err: &alloy_transport::TransportError) {
     let err = RpcErrorClassifier::classify_rpc_error(transport_err);
     if err.is_already_known() {
-        // Transaction is already in the mempool — treat as success on resubmission.
+        // Transaction is already in the mempool — treat as published.
     } else if err.is_retryable() {
         // Fee/replacement errors and transient infrastructure errors — retry with backoff.
     } else {

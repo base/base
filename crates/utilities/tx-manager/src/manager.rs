@@ -83,6 +83,8 @@ const WEI_PER_GWEI: f64 = 1_000_000_000.0;
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct PreparedTx {
+    /// Canonical EIP-2718 transaction hash (excluding any EIP-4844 blob sidecar).
+    pub tx_hash: B256,
     /// RLP-encoded signed transaction bytes.
     pub raw_tx: Bytes,
     /// Maximum priority fee per gas (tip) used in the signed transaction.
@@ -132,8 +134,6 @@ pub struct ConfirmedTx {
 struct BumpState {
     /// Most recently published transaction, whose fees the next bump starts from.
     prepared: PreparedTx,
-    /// Hash of the most recently published transaction.
-    tx_hash: B256,
     /// Hash and `max_priority_fee_per_gas` of every published version, any of
     /// which may land.
     published: Vec<(B256, u128)>,
@@ -141,15 +141,14 @@ struct BumpState {
 
 impl BumpState {
     /// Constructs a [`BumpState`] from the first published version.
-    fn new(prepared: PreparedTx, tx_hash: B256) -> Self {
-        Self { published: vec![(tx_hash, prepared.gas_tip_cap)], prepared, tx_hash }
+    fn new(prepared: PreparedTx) -> Self {
+        Self { published: vec![(prepared.tx_hash, prepared.gas_tip_cap)], prepared }
     }
 
     /// Records a published replacement.
-    fn replace(&mut self, prepared: PreparedTx, tx_hash: B256) {
-        self.published.push((tx_hash, prepared.gas_tip_cap));
+    fn replace(&mut self, prepared: PreparedTx) {
+        self.published.push((prepared.tx_hash, prepared.gas_tip_cap));
         self.prepared = prepared;
-        self.tx_hash = tx_hash;
     }
 }
 
@@ -857,6 +856,7 @@ where
                 self.metrics.record_tx_max_fee(fee_gwei);
 
                 Ok(PreparedTx {
+                    tx_hash: *envelope.tx_hash(),
                     raw_tx: Bytes::from(Encodable2718::encoded_2718(&envelope)),
                     gas_tip_cap: tip_cap,
                     gas_fee_cap: fee_cap,
@@ -1065,16 +1065,15 @@ where
                 }
             })?;
         send_state.record_assigned_nonce(prepared.nonce);
-        let (prepared, tx_hash) =
-            self.publish_version(candidate, send_state, prepared, None).await?;
-        let mut bump = BumpState::new(prepared, tx_hash);
+        let prepared = self.publish_version(candidate, send_state, prepared, false).await?;
+        let mut bump = BumpState::new(prepared);
 
         // Receipt delivery channel — mpsc because fee bumps may spawn
         // new wait tasks with different tx hashes.
         let (receipt_tx, mut receipt_rx) = mpsc::channel::<ConfirmedTx>(1);
 
         // Spawn background receipt polling for the initial tx hash.
-        self.spawn_wait_for_tx(Arc::clone(send_state), bump.tx_hash, receipt_tx.clone());
+        self.spawn_wait_for_tx(Arc::clone(send_state), bump.prepared.tx_hash, receipt_tx.clone());
 
         // Resubmission timer for fee bumping.
         let mut bump_ticker = self.runtime.interval(self.config.resubmission_timeout);
@@ -1168,12 +1167,13 @@ where
         }
 
         match self.handle_fee_bump(candidate, send_state, receipt_tx, state).await {
-            Ok((prepared, tx_hash)) => state.replace(prepared, tx_hash),
+            Ok(prepared) => state.replace(prepared),
             Err(error @ TxManagerError::FeeLimitExceeded { .. }) => {
-                warn!(error = %error, tx_hash = %state.tx_hash, "fee limit reached, resending the last version");
-                // `publish_tx` logs and records the outcome; a failure is retried next tick.
-                let _ =
-                    self.publish_tx(send_state, &state.prepared.raw_tx, Some(state.tx_hash)).await;
+                warn!(error = %error, tx_hash = %state.prepared.tx_hash, "fee limit reached, resending the last version");
+                // `publish_raw_tx` logs and records the outcome; a failure is retried next tick.
+                let _ = self
+                    .publish_raw_tx(send_state, &state.prepared.raw_tx, state.prepared.tx_hash)
+                    .await;
             }
             Err(error) => warn!(error = %error, "fee bump failed, will retry next tick"),
         }
@@ -1195,7 +1195,7 @@ where
     /// calculated. A blob transaction is replaced by
     /// [`replace_blob_tx`](Self::replace_blob_tx).
     ///
-    /// Returns the published replacement and its hash. Its fee values are the
+    /// Returns the published replacement. Its fee values are the
     /// *actual* on-wire fees (which are guaranteed >= the bumped values), so
     /// that subsequent bump iterations use an accurate baseline.
     async fn handle_fee_bump(
@@ -1204,7 +1204,7 @@ where
         send_state: &Arc<SendState>,
         receipt_tx: &mpsc::Sender<ConfirmedTx>,
         old: &BumpState,
-    ) -> TxManagerResult<(PreparedTx, B256)> {
+    ) -> TxManagerResult<PreparedTx> {
         let old_tx = &old.prepared;
         let prepared = if candidate.is_blob() {
             self.replace_blob_tx(candidate, old_tx).await?
@@ -1227,8 +1227,7 @@ where
             .await?
         };
 
-        let (prepared, new_hash) =
-            self.publish_version(candidate, send_state, prepared, Some(old.tx_hash)).await?;
+        let prepared = self.publish_version(candidate, send_state, prepared, true).await?;
 
         // Record the bump and log only after the transaction has been
         // successfully published to avoid inflating the count on failure.
@@ -1248,17 +1247,19 @@ where
         );
 
         // Spawn a new receipt polling task for the bumped tx.
-        self.spawn_wait_for_tx(Arc::clone(send_state), new_hash, receipt_tx.clone());
+        self.spawn_wait_for_tx(Arc::clone(send_state), prepared.tx_hash, receipt_tx.clone());
 
-        Ok((prepared, new_hash))
+        Ok(prepared)
     }
 
     /// Publishes `prepared`, a version of `candidate`, and returns the version that
-    /// was published with its hash.
+    /// was published.
     ///
-    /// The first version of a send (`last_tx_hash` is `None`) is published with
+    /// The first version of a send (`!is_replacement`) is published with
     /// [`publish_tx_with_nonce_retry`](Self::publish_tx_with_nonce_retry), a
-    /// replacement with [`publish_tx`](Self::publish_tx).
+    /// replacement with [`publish_raw_tx`](Self::publish_raw_tx). Any version the node
+    /// already knows is treated as published under its own hash by
+    /// [`publish_raw_tx`](Self::publish_raw_tx).
     ///
     /// A version whose publish got no answer ([`TxManagerError::NoAnswer`]) may have
     /// reached the node, so it is returned as published: the send polls its receipt,
@@ -1267,8 +1268,7 @@ where
     /// A blob transaction that the node refuses for its fees is replaced right
     /// away by [`replace_blob_tx`](Self::replace_blob_tx), from the refused fees,
     /// until a version is accepted or no replacement exists within the upper bound
-    /// of [`BlobFeePolicy`]. A blob version the node already knows is published
-    /// under its own hash. After an RPC error or no answer, such as a network
+    /// of [`BlobFeePolicy`]. After an RPC error or no answer, such as a network
     /// error, the same signed blob version is sent again every
     /// `publish_retry_delay`, up to `publish_max_retries` times, without raising any
     /// fee. Once a publish of a blob version got no answer, that version may be in a
@@ -1283,9 +1283,9 @@ where
         candidate: &TxCandidate,
         send_state: &SendState,
         mut prepared: PreparedTx,
-        last_tx_hash: Option<B256>,
-    ) -> TxManagerResult<(PreparedTx, B256)> {
-        let mut is_replacement = last_tx_hash.is_some();
+        is_replacement: bool,
+    ) -> TxManagerResult<PreparedTx> {
+        let mut record_blob_replacement = is_replacement;
         let mut remaining_retries = self.config.publish_max_retries;
         let mut is_retry = false;
         // Whether a publish of this blob version got no answer. It may then be in a mempool,
@@ -1301,34 +1301,24 @@ where
                 }
             }
             is_retry = true;
-            let result = match last_tx_hash {
-                Some(_) => self.publish_tx(send_state, &prepared.raw_tx, last_tx_hash).await,
-                None => self.publish_tx_with_nonce_retry(send_state, &prepared.raw_tx).await,
+            let result = if is_replacement {
+                self.publish_raw_tx(send_state, &prepared.raw_tx, prepared.tx_hash).await
+            } else {
+                self.publish_tx_with_nonce_retry(send_state, &prepared.raw_tx, prepared.tx_hash)
+                    .await
             };
-            // The hash of this version, also when the node already knows it: `publish_tx`
-            // then returns the hash of the previous version.
-            let tx_hash = *prepared
-                .to_envelope()
-                .map_err(|error| TxManagerError::Sign(error.to_string()))?
-                .tx_hash();
             if !candidate.is_blob() {
                 return match result {
-                    Err(TxManagerError::NoAnswer) => Ok((prepared, tx_hash)),
-                    result => result.map(|tx_hash| (prepared, tx_hash)),
+                    Ok(_) | Err(TxManagerError::NoAnswer) => Ok(prepared),
+                    Err(error) => Err(error),
                 };
             }
             match result {
                 Ok(_) => {}
-                // `publish_tx` already accepts it once a version was published. A first
-                // version the node knows is the same signed transaction, in its mempool.
-                Err(TxManagerError::AlreadyKnown) => {
-                    send_state.record_publish();
-                    info!(tx_hash = %tx_hash, "blob transaction already known in mempool");
-                }
                 Err(error) if !unanswered && error.is_fee_rejection() => {
                     info!(error = %error, "blob transaction refused for its fees, replacing it");
                     prepared = self.replace_blob_tx(candidate, &prepared).await?;
-                    is_replacement = true;
+                    record_blob_replacement = true;
                     continue;
                 }
                 Err(error @ (TxManagerError::Rpc(_) | TxManagerError::NoAnswer))
@@ -1347,17 +1337,17 @@ where
                 Err(error) if unanswered || error == TxManagerError::NoAnswer => {
                     warn!(
                         error = %error,
-                        tx_hash = %tx_hash,
+                        tx_hash = %prepared.tx_hash,
                         "following a blob transaction whose publication got no answer",
                     );
                 }
                 Err(error) => return Err(error),
             }
-            if is_replacement {
+            if record_blob_replacement {
                 self.blob_fee_policy
                     .record_replacement(prepared.gas_tip_cap, candidate.blobs.len() as u128);
             }
-            return Ok((prepared, tx_hash));
+            return Ok(prepared);
         }
     }
 
@@ -1396,6 +1386,7 @@ where
         &self,
         send_state: &SendState,
         raw_tx: &Bytes,
+        local_tx_hash: B256,
     ) -> TxManagerResult<B256> {
         let mut remaining_retries = self.config.publish_max_retries;
         let mut is_retry = false;
@@ -1407,7 +1398,7 @@ where
                 return Err(err);
             }
 
-            match self.publish_tx(send_state, raw_tx, None).await {
+            match self.publish_raw_tx(send_state, raw_tx, local_tx_hash).await {
                 Ok(tx_hash) => return Ok(tx_hash),
                 Err(TxManagerError::NonceTooHigh) if remaining_retries > 0 => {
                     remaining_retries -= 1;
@@ -1429,20 +1420,14 @@ where
 
     /// Broadcasts a raw transaction to the network.
     ///
-    /// On success, records a publish on the [`SendState`] and returns the locally
-    /// computed transaction hash. On [`TxManagerError::AlreadyKnown`] after a prior
-    /// publish with a known hash, treats it as success — records another publish and
-    /// returns `Ok(last_tx_hash)` so callers do not need to special-case this variant.
-    /// Other JSON-RPC error answers are forwarded to [`SendState::process_send_error`]
-    /// for state tracking.
+    /// On success or [`TxManagerError::AlreadyKnown`], records a publish on the
+    /// [`SendState`] and returns the locally computed transaction hash so callers do
+    /// not need to special-case an already-known mempool entry. Other JSON-RPC error
+    /// answers are forwarded to [`SendState::process_send_error`] for state tracking.
     ///
     /// A publish that gets no JSON-RPC answer (see [`TxManagerError::NoAnswer`]) may
     /// still have reached the node, so it is recorded as a publish too, which keeps the
     /// nonce of the send from being reused.
-    ///
-    /// The `last_tx_hash` parameter is the hash from the most recent
-    /// publish. When the network returns `AlreadyKnown` on
-    /// resubmission, this hash is returned as the successful result.
     ///
     /// The returned hash never comes from the RPC. It is the decoded envelope's
     /// [`TxEnvelope::tx_hash`], which excludes any EIP-4844 blob sidecar. If `raw_tx`
@@ -1463,7 +1448,6 @@ where
         &self,
         send_state: &SendState,
         raw_tx: &Bytes,
-        last_tx_hash: Option<B256>,
     ) -> TxManagerResult<B256> {
         let local_tx_hash = match TxEnvelope::decode_2718_exact(raw_tx) {
             Ok(envelope) => *envelope.tx_hash(),
@@ -1473,6 +1457,20 @@ where
                 keccak256(raw_tx)
             }
         };
+        self.publish_raw_tx(send_state, raw_tx, local_tx_hash).await
+    }
+
+    /// Broadcasts `raw_tx` using its precomputed `local_tx_hash`.
+    ///
+    /// Shared implementation of [`publish_tx`](Self::publish_tx) and internal callers
+    /// that already hold [`PreparedTx::tx_hash`], avoiding redundant EIP-2718 decoding
+    /// of multi-megabyte blob sidecars on publish and retry paths.
+    async fn publish_raw_tx(
+        &self,
+        send_state: &SendState,
+        raw_tx: &Bytes,
+        local_tx_hash: B256,
+    ) -> TxManagerResult<B256> {
         // Decode the result separately so invalid response envelopes remain publication errors.
         let result = RuntimeTimeout::run(
             &self.runtime,
@@ -1510,17 +1508,13 @@ where
             }
             Ok(Err(e)) => {
                 let classified = self.classify_and_record_rpc(&e);
-                // AlreadyKnown on resubmission is a success — the tx is in
-                // the mempool from a prior publish. Return the previous hash.
-                // A first version resent after a publish that got no answer has
-                // no previous hash: its caller handles the error.
-                if classified.is_already_known()
-                    && send_state.has_published()
-                    && let Some(hash) = last_tx_hash
-                {
+                // AlreadyKnown means this exact signed transaction is already in the
+                // mempool (on an initial send or a resubmission). Treat it as published
+                // under its own hash so the send tracks it and never recycles its nonce.
+                if classified.is_already_known() {
                     send_state.record_publish();
-                    info!(tx_hash = %hash, "transaction already known in mempool, treating as success");
-                    return Ok(hash);
+                    info!(tx_hash = %local_tx_hash, "transaction already known in mempool, treating as success");
+                    return Ok(local_tx_hash);
                 }
 
                 send_state.process_send_error(&classified);
@@ -2060,7 +2054,7 @@ mod tests {
         let send_state = SendState::new(3).expect("should construct send state");
 
         let tx_hash = manager
-            .publish_tx(&send_state, &raw_tx, None)
+            .publish_tx(&send_state, &raw_tx)
             .await
             .expect("an unexpected RPC hash must not fail publication");
         let confirmed = tokio::time::timeout(
@@ -2103,7 +2097,7 @@ mod tests {
         let send_state = SendState::new(3).expect("should construct send state");
 
         let tx_hash = manager
-            .publish_tx(&send_state, &raw_tx, None)
+            .publish_tx(&send_state, &raw_tx)
             .await
             .expect("an undecodable RPC hash must not fail publication");
 
@@ -2150,7 +2144,7 @@ mod tests {
         .unwrap();
         let send_state = SendState::new(3).unwrap();
 
-        let tracked_hash = manager.publish_tx(&send_state, &raw_tx, None).await.unwrap();
+        let tracked_hash = manager.publish_tx(&send_state, &raw_tx).await.unwrap();
 
         assert_eq!(tracked_hash, canonical_hash);
         assert!(send_state.has_published());
@@ -2174,7 +2168,41 @@ mod tests {
         .unwrap();
         let send_state = SendState::new(3).unwrap();
 
-        assert_eq!(manager.publish_tx(&send_state, &raw_tx, None).await.unwrap(), expected_hash);
+        assert_eq!(manager.publish_tx(&send_state, &raw_tx).await.unwrap(), expected_hash);
+        assert!(send_state.has_published());
+    }
+
+    #[rstest]
+    #[case::initial_publish(false)]
+    #[case::after_prior_publish(true)]
+    #[tokio::test]
+    async fn publish_tx_already_known_returns_local_tx_hash(#[case] already_published: bool) {
+        let envelope = signed_eip1559();
+        let raw_tx = envelope.encoded_2718().into();
+        let local_tx_hash = *envelope.tx_hash();
+        let asserter = Asserter::new();
+        asserter.push_success(&1u64);
+        asserter.push_failure_msg("already known");
+        let manager = SimpleTxManager::from_wallet(
+            ProviderBuilder::new().connect_mocked_client(asserter),
+            EthereumWallet::from(PrivateKeySigner::random()),
+            TxManagerConfig::default(),
+            1,
+            Arc::new(NoopTxMetrics),
+        )
+        .await
+        .expect("should construct manager");
+        let send_state = SendState::new(3).expect("should construct send state");
+        if already_published {
+            send_state.record_publish();
+        }
+
+        let tx_hash = manager
+            .publish_tx(&send_state, &raw_tx)
+            .await
+            .expect("already known must be treated as published");
+
+        assert_eq!(tx_hash, local_tx_hash);
         assert!(send_state.has_published());
     }
 
@@ -2234,8 +2262,7 @@ mod tests {
         let send_state = SendState::new(3).unwrap();
         send_state.set_runtime_mempool_deadline(Duration::from_secs(1));
 
-        let result =
-            manager.publish_tx(&send_state, &signed_eip1559().encoded_2718().into(), None).await;
+        let result = manager.publish_tx(&send_state, &signed_eip1559().encoded_2718().into()).await;
 
         assert_eq!(result, Err(TxManagerError::Rpc("transport request failed".into())));
         assert!(!send_state.has_published());
@@ -2304,8 +2331,7 @@ mod tests {
         let send_state = SendState::new(3).unwrap();
         send_state.set_runtime_mempool_deadline(Duration::from_secs(1));
 
-        let result =
-            manager.publish_tx(&send_state, &signed_eip1559().encoded_2718().into(), None).await;
+        let result = manager.publish_tx(&send_state, &signed_eip1559().encoded_2718().into()).await;
 
         server.abort();
         if may_have_reached_the_node {
@@ -2346,7 +2372,7 @@ mod tests {
         let send_state = SendState::new(3).expect("should construct send state");
 
         let hash = manager
-            .publish_tx_with_nonce_retry(&send_state, &raw_tx)
+            .publish_tx_with_nonce_retry(&send_state, &raw_tx, expected_hash)
             .await
             .expect("nonce-too-high publication should be retried");
 
@@ -2381,8 +2407,13 @@ mod tests {
             closing.close();
         });
 
+        let envelope = signed_eip1559();
         let err = manager
-            .publish_tx_with_nonce_retry(&send_state, &signed_eip1559().encoded_2718().into())
+            .publish_tx_with_nonce_retry(
+                &send_state,
+                &envelope.encoded_2718().into(),
+                *envelope.tx_hash(),
+            )
             .await
             .expect_err("closed manager must not retry publication");
         assert_eq!(err, TxManagerError::ChannelClosed);
@@ -2420,7 +2451,7 @@ mod tests {
             let send_state = SendState::new(3).expect("should construct send state");
 
             let hash = manager
-                .publish_tx_with_nonce_retry(&send_state, &raw_tx)
+                .publish_tx_with_nonce_retry(&send_state, &raw_tx, expected_hash)
                 .await
                 .expect("injected runtime should drive the nonce-too-high retry");
 
@@ -2458,8 +2489,13 @@ mod tests {
             let send_state = SendState::new(3).expect("should construct send state");
             send_state.set_runtime_mempool_deadline(ctx.now() + Duration::from_secs(1));
 
+            let envelope = signed_eip1559();
             let err = manager
-                .publish_tx_with_nonce_retry(&send_state, &signed_eip1559().encoded_2718().into())
+                .publish_tx_with_nonce_retry(
+                    &send_state,
+                    &envelope.encoded_2718().into(),
+                    *envelope.tx_hash(),
+                )
                 .await
                 .expect_err("retry must not publish after the mempool deadline");
 
@@ -3274,6 +3310,175 @@ mod tests {
             assert_eq!(polled.len(), 2, "the replacement is polled under its own hash");
             assert_eq!(confirmed.transaction_hash, polled[1]);
             assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+        });
+    }
+
+    /// A non-blob tx replacement that the node already knows when resent after a failed bump
+    /// is tracked under its own hash, so it is found when it lands.
+    #[test]
+    fn a_non_blob_replacement_already_known_on_resend_is_tracked_under_its_own_hash() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let resubmission_timeout = Duration::from_secs(10);
+            let (_, block) = mined_receipt(B256::ZERO, 10);
+            let mut latest: Block = Block::default();
+            latest.header.base_fee_per_gas = Some(1_000_000_000);
+            let asserter = Asserter::new();
+            asserter.push_success(&1u64);
+            // Initial transaction preparation and publish.
+            asserter.push_success(&1_000_000_000u128);
+            asserter.push_success(&Some(&latest));
+            asserter.push_success(&21_000u64);
+            asserter.push_success(&0u64);
+            asserter.push_success(&B256::ZERO);
+            asserter.push_success(&1u64);
+            // First fee bump fails with an RPC error even though the node accepted it.
+            asserter.push_success(&1_000_000_000u128);
+            asserter.push_success(&Some(&latest));
+            asserter.push_success(&21_000u64);
+            asserter.push_failure_msg("internal error");
+            // Next fee bump re-signs the same replacement and receives "already known".
+            asserter.push_success(&1_000_000_000u128);
+            asserter.push_success(&Some(&latest));
+            asserter.push_success(&21_000u64);
+            asserter.push_failure_msg("already known");
+            // Receipt poll for the replacement finds it mined.
+            asserter.push_success(&10u64);
+            asserter.push_success(&Some(&block));
+            let polled = Arc::new(Mutex::new(Vec::new()));
+            let provider = LandingProvider {
+                inner: mocked(&asserter),
+                landing: 1,
+                polled: Arc::clone(&polled),
+            };
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx.clone(),
+                provider,
+                EthereumWallet::from(PrivateKeySigner::random()),
+                TxManagerConfig {
+                    num_confirmations: 1,
+                    resubmission_timeout,
+                    receipt_query_interval: Duration::from_secs(60),
+                    safe_abort_nonce_too_low_count: 10,
+                    ..TxManagerConfig::default()
+                },
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager");
+
+            let candidate =
+                TxCandidate { to: Some(Address::with_last_byte(0x42)), ..Default::default() };
+            // Polled under the hash of the first version only, the send would never confirm.
+            let confirmed = tokio::select! {
+                result = manager.send(candidate) => result.expect("the send should confirm"),
+                () = ctx.sleep(3 * resubmission_timeout) => panic!("the replacement should land"),
+            };
+
+            let polled = polled.lock().unwrap().clone();
+            assert_eq!(polled.len(), 2, "the replacement is polled under its own hash");
+            assert_eq!(confirmed.transaction_hash, polled[1]);
+            assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+        });
+    }
+
+    /// A first non-blob tx version the node already knows is treated as published: it is polled
+    /// under its own hash until confirmed, and its nonce is not recycled.
+    #[test]
+    fn a_first_non_blob_tx_already_known_confirms_without_recycling_nonce() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let tx_hash = B256::with_last_byte(1);
+            let (receipt, block) = mined_receipt(tx_hash, 10);
+            let mut latest: Block = Block::default();
+            latest.header.base_fee_per_gas = Some(1_000_000_000);
+            let asserter = Asserter::new();
+            asserter.push_success(&1u64);
+            asserter.push_success(&1_000_000_000u128);
+            asserter.push_success(&Some(&latest));
+            asserter.push_success(&21_000u64);
+            asserter.push_success(&0u64);
+            asserter.push_failure_msg("already known");
+            asserter.push_success(&10u64);
+            asserter.push_success(&Some(&receipt));
+            asserter.push_success(&Some(&block));
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx.clone(),
+                mocked(&asserter),
+                EthereumWallet::from(PrivateKeySigner::random()),
+                TxManagerConfig {
+                    num_confirmations: 1,
+                    receipt_query_interval: Duration::from_secs(60),
+                    ..TxManagerConfig::default()
+                },
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager");
+
+            let candidate =
+                TxCandidate { to: Some(Address::with_last_byte(0x42)), ..Default::default() };
+            let confirmed = manager.send(candidate).await.expect("the send should confirm");
+
+            assert_eq!(confirmed.transaction_hash, tx_hash);
+            assert_eq!(
+                manager.nonce_manager().next_nonce().await.unwrap().nonce(),
+                1,
+                "an already-known in-mempool nonce must not be recycled",
+            );
+            assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+        });
+    }
+
+    /// Even if a send ends before mining after an initial non-blob `AlreadyKnown`, the in-mempool
+    /// nonce is marked published and is not returned to the reuse pool.
+    #[test]
+    fn a_first_non_blob_tx_already_known_does_not_recycle_nonce_when_aborted() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let mut latest: Block = Block::default();
+            latest.header.base_fee_per_gas = Some(1_000_000_000);
+            let asserter = Asserter::new();
+            asserter.push_success(&1u64);
+            asserter.push_success(&1_000_000_000u128);
+            asserter.push_success(&Some(&latest));
+            asserter.push_success(&21_000u64);
+            asserter.push_success(&0u64);
+            asserter.push_failure_msg("already known");
+            asserter.push_success(&1u64);
+            asserter.push_success(&Option::<TransactionReceipt>::None);
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx.clone(),
+                mocked(&asserter),
+                EthereumWallet::from(PrivateKeySigner::random()),
+                TxManagerConfig {
+                    num_confirmations: 1,
+                    resubmission_timeout: Duration::from_secs(48),
+                    receipt_query_interval: Duration::from_secs(60),
+                    ..TxManagerConfig::default()
+                },
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager");
+            let candidate =
+                TxCandidate { to: Some(Address::with_last_byte(0x42)), ..Default::default() };
+            let mut send = Box::pin(manager.send(candidate));
+            assert!(futures::poll!(&mut send).is_pending());
+            ctx.sleep(Duration::from_secs(1)).await;
+            assert!(futures::poll!(&mut send).is_pending());
+
+            manager.close();
+
+            assert_eq!(
+                send.await.expect_err("send should abort on close"),
+                TxManagerError::ChannelClosed
+            );
+            assert_eq!(
+                manager.nonce_manager().next_nonce().await.unwrap().nonce(),
+                1,
+                "an already-known in-mempool nonce must not be recycled on abort",
+            );
         });
     }
 

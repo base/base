@@ -402,7 +402,7 @@ mod tests {
         let raw = Bytes::from_static(&[2, 3]);
         let send_state = SendState::new(config.tx_manager.safe_abort_nonce_too_low_count).unwrap();
         let started = tokio::time::Instant::now();
-        let result = manager.publish_tx(&send_state, &raw, None).await;
+        let result = manager.publish_tx(&send_state, &raw).await;
         server.abort();
         assert_eq!(result.unwrap(), keccak256(&raw));
         assert!(started.elapsed() < config.tx_manager.network_timeout);
