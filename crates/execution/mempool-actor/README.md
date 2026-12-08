@@ -102,7 +102,8 @@ one: `TXPOOL_PENDING` or `TXPOOL_QUEUED` for a new transaction as it is filed,
 `TXPOOL_REPLACED`, and `TXPOOL_DROPPED` with a reason when it leaves for any cause but
 inclusion, which the builder journals. A sequencer's journal is open only while it leads, so
 of the copies only the leader's pool writes them; the journal's bounded queue drops what it
-cannot take, and counts it, so the pool never waits.
+cannot take, and counts it, so the pool never waits. A shadow pool journals nothing
+(`MempoolConfig::journal`): its node's own pool does.
 
 ## API
 
@@ -121,7 +122,8 @@ re-admission, the walk bound, deep gaps, forgotten blocks, fork activation (also
 reorg), blocks during checks, failed state reads, builds (also on a parent the node dropped),
 reports and the wake index. A stress test races them all and audits the read table against the
 pool after every chain move. `tests/journal.rs`, its own binary since the journal is
-process-global, checks the events while the journal is open and their absence while it is closed.
+process-global, checks the events while the journal is open and their absence while it is closed or the pool
+is a shadow.
 
 `cargo bench -p base-mempool-actor --features test-utils` measures admission throughput through
 the workers and the actor, the latency of a build on a full pool with and without 40k

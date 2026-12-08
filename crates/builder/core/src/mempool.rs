@@ -54,8 +54,12 @@ impl MempoolFlag {
         Node: NodeBounds<Provider: RethProvider>,
     {
         let txpool = &ctx.config().txpool;
-        let mut config =
-            MempoolConfig { workers, ..MempoolConfig::new(ctx.chain_spec().chain_id()) };
+        // A shadow pool journals nothing: the node's own pool does.
+        let mut config = MempoolConfig {
+            workers,
+            journal: self == Self::On,
+            ..MempoolConfig::new(ctx.chain_spec().chain_id())
+        };
         config.check.max_tx_bytes = txpool.max_tx_input_bytes;
         config.check.max_tx_gas = txpool.max_tx_gas_limit;
         config.check.min_priority_fee = txpool.minimum_priority_fee.unwrap_or_default();
@@ -146,7 +150,8 @@ impl MempoolLoader {
     }
 
     /// Waits for the node to catch up with the chain, then loads the pool of every peer that
-    /// serves it. Returns whether one did.
+    /// serves it, once. Returns whether one did. [`Self::run`] is the loop; this is public so a
+    /// test can run one load.
     pub async fn load(&self) -> bool {
         if !self.caught_up() {
             info!("waiting for the node to catch up with the chain before loading the mempool");

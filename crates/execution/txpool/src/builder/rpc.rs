@@ -285,7 +285,9 @@ where
             .any(|answer| matches!(answer, Ok(Verdict::NotNow(why)) if why.is_local()));
         if gap {
             mempool.ask_reload(ReloadCause::Gap);
-        } else if shed {
+        } else if shed && !self.leader.load(Ordering::Relaxed) {
+            // A follower's verdicts reach nobody, so what it sheds is lost unless it reloads.
+            // The leader's reach users, who retry; a reload would only load it more.
             mempool.ask_reload(ReloadCause::Shed);
         }
         let verdicts = answers
@@ -775,10 +777,12 @@ mod tests {
         assert_eq!(error.code(), RESOURCE_UNAVAILABLE);
     }
 
-    /// v2 asks the mempool to reload its peers' pools on a reported gap, or when it sheds a
-    /// transaction for a reason of its own; not for a refusal every copy gives alike.
+    /// v2 asks the mempool to reload its peers' pools on a reported gap, or when a follower
+    /// sheds a transaction for a reason of its own; not for a refusal every copy gives alike,
+    /// nor for what the leader sheds.
     #[tokio::test]
-    async fn v2_asks_for_a_reload_on_a_gap_or_what_it_sheds() {
+    async fn v2_asks_for_a_reload_on_a_gap_or_what_a_follower_sheds() {
+        let leader = Arc::new(AtomicBool::new(false));
         let chain = Arc::new(MemoryChain::new(MemoryState::default(), BaseUpgrade::Jovian, &[]));
         let (mempool, threads) = Mempool::start(MempoolConfig::new(CHAIN_ID), chain).unwrap();
         let handler = BuilderApiImpl::<_, TransactionValidity>::with_extensions(
@@ -786,7 +790,8 @@ mod tests {
             true,
             DEFAULT_MAX_VALIDITY_PREDICATES,
         )
-        .with_mempool(MempoolMode::On(mempool.clone()));
+        .with_mempool(MempoolMode::On(mempool.clone()))
+        .with_leader(Arc::clone(&leader));
         let asked = || tokio::time::timeout(Duration::from_millis(100), mempool.reload_asked());
         let alice = signer(0);
         let unfunded = ValidatedTransaction {
@@ -810,9 +815,13 @@ mod tests {
 
         mempool.stop();
         threads.join().unwrap();
-        let response = handler.insert_validated_transactions_v2(vec![unfunded], false);
+        let response = handler.insert_validated_transactions_v2(vec![unfunded.clone()], false);
         assert!(not_now(response.await.unwrap()).contains("busy"));
         assert!(asked().await.is_ok(), "a stopped mempool sheds what it gets");
+        leader.store(true, Ordering::Relaxed);
+        let response = handler.insert_validated_transactions_v2(vec![unfunded], false);
+        assert!(not_now(response.await.unwrap()).contains("busy"));
+        assert!(asked().await.is_err(), "the leader's users retry what it sheds");
     }
 
     #[tokio::test]
