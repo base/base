@@ -15,8 +15,9 @@ use crate::commands::reth::RethCommand;
 use crate::{
     commands::{
         bootnode::BootnodeCommand, consensus::ConsensusCommand, dev::DevCommand,
-        execution::ExecutionCommand, follow::FollowCommand, rpc::RpcCommand,
-        sequencer::SequencerCommand, snapshot::SnapshotCommand, update::UpdateCommand,
+        execution::ExecutionCommand, follow::FollowCommand, ingress::IngressCommand,
+        rpc::RpcCommand, sequencer::SequencerCommand, snapshot::SnapshotCommand,
+        update::UpdateCommand,
     },
     config::ChainResolver,
 };
@@ -32,6 +33,9 @@ pub(crate) enum BaseCommand {
     /// Run consensus and execution discovery-only bootnodes.
     #[command(name = "bootnode")]
     Bootnode(Box<BootnodeCommand>),
+    /// Run the stateless ingress: take user transactions and send them to every builder.
+    #[command(name = "ingress")]
+    Ingress(Box<IngressCommand>),
     /// Run the integrated node in RPC mode.
     #[command(name = "rpc")]
     Rpc(Box<RpcCommand>),
@@ -79,6 +83,7 @@ impl BaseCommand {
                     .run_until_shutdown(|cancel| (*batcher).exec(metrics_enabled, cancel))
             }
             Self::Bootnode(bootnode) => (*bootnode).run(chain_resolver.resolve()?, metrics_enabled),
+            Self::Ingress(ingress) => (*ingress).run(chain_resolver.resolve()?),
             Self::Rpc(rpc) => (*rpc).run(chain_resolver.resolve()?),
             Self::Follow(follow) => (*follow).run(chain_resolver.resolve()?),
             Self::Sequencer(sequencer) => (*sequencer).run(chain_resolver.resolve()?),
