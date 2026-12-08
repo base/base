@@ -3,9 +3,6 @@
 use std::time::Duration;
 
 use alloy_eips::BlockNumberOrTag;
-use alloy_provider::RootProvider;
-use alloy_rpc_client::RpcClient;
-use alloy_transport_http::{Http, reqwest::Client};
 use async_trait::async_trait;
 use backon::Retryable;
 use base_common_genesis::RollupConfig;
@@ -14,7 +11,7 @@ use base_retry::RetryConfig;
 use url::Url;
 
 use super::{
-    HttpProvider,
+    HttpProvider, HttpProviderBuilder,
     cache::MeteredCache,
     config::DEFAULT_CACHE_SIZE,
     error::{RpcError, RpcResult},
@@ -94,24 +91,10 @@ impl std::fmt::Debug for RollupClient {
 impl RollupClient {
     /// Creates a new rollup client from the given configuration.
     pub fn new(config: RollupClientConfig) -> RpcResult<Self> {
-        // Create reqwest Client with timeout
-        let mut builder = Client::builder().timeout(config.timeout);
-
-        if config.skip_tls_verify {
-            tracing::warn!("TLS certificate verification is disabled for rollup RPC connection");
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-
-        let client = builder
-            .build()
-            .map_err(|e| RpcError::Connection(format!("Failed to build HTTP client: {e}")))?;
-
-        // Create HTTP transport with custom client
-        let http = Http::with_client(client, config.endpoint);
-        let rpc_client = RpcClient::new(http, false);
-
-        // Create provider directly without fillers (read-only operations)
-        let provider = RootProvider::new(rpc_client);
+        let provider = HttpProviderBuilder::new(config.endpoint)
+            .with_timeout(config.timeout)
+            .with_skip_tls_verify(config.skip_tls_verify)
+            .build()?;
 
         let output_cache = MeteredCache::with_capacity("rollup_output_at_block", config.cache_size);
 

@@ -18,9 +18,11 @@ use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_types_eth::TransactionRequest;
 use base_tx_manager::{SendState, SimpleTxManager, TxManager, TxManagerConfig, TxManagerError};
 use common::{
-    LostAnswer, SAFE_ABORT_DEPTH, TEST_RECIPIENT, mine_block, pending_transaction,
-    publish_simple_tx, setup_losing_first_publish_answer, setup_with_config,
-    setup_with_failing_signer, setup_without_automine, simple_tx_candidate, wait_for_publication,
+    LostAnswer, PublishIntercept, SAFE_ABORT_DEPTH, TEST_RECIPIENT, mine_block,
+    pending_transaction, publish_simple_tx, setup_losing_first_publish_answer, setup_with_config,
+    setup_with_failing_signer, setup_with_intercepted_publish,
+    setup_with_intercepted_publish_and_sleep_notify, setup_without_automine, simple_tx_candidate,
+    wait_for_publication,
 };
 use rstest::rstest;
 use tokio::sync::mpsc;
@@ -526,4 +528,121 @@ async fn send_async_failure_returns_nonce_for_reuse() {
 
     let guard = manager.nonce_manager().next_nonce().await.expect("should get nonce");
     assert_eq!(guard.nonce(), 0, "returned nonce should be reused after send_async failure");
+}
+
+/// Dropping `send()` while `publish_tx_with_nonce_retry` is sleeping after an
+/// explicit `NonceTooHigh` rejection synchronously queues the unpublished nonce
+/// for reuse so the next send does not skip ahead and open a nonce gap.
+#[tokio::test]
+async fn send_returns_unpublished_nonce_when_dropped_during_nonce_too_high_retry() {
+    let retry_delay = Duration::from_secs(60);
+    let config = TxManagerConfig {
+        publish_max_retries: 3,
+        publish_retry_delay: retry_delay,
+        ..fast_send_config()
+    };
+    let (manager, _anvil, retry_sleep_entered) = setup_with_intercepted_publish_and_sleep_notify(
+        config,
+        PublishIntercept::NonceTooHigh,
+        retry_delay,
+    )
+    .await;
+
+    let mut send_fut = Box::pin(manager.send(simple_tx_candidate()));
+
+    tokio::select! {
+        res = &mut send_fut => panic!("send should still be sleeping on retry, got {res:?}"),
+        () = retry_sleep_entered.notified() => {}
+    }
+
+    // Drop `send()` while sleeping between `NonceTooHigh` retries.
+    drop(send_fut);
+
+    let guard = manager.nonce_manager().next_nonce().await.expect("should reserve nonce");
+    assert_eq!(
+        guard.nonce(),
+        0,
+        "nonce explicitly rejected with NonceTooHigh must be recycled when send() is dropped"
+    );
+}
+
+/// Dropping `send()` while `eth_sendRawTransaction` is still in flight on the
+/// wire must NOT blindly recycle the nonce, because the transaction may have
+/// already reached the node's mempool.
+#[tokio::test]
+async fn send_does_not_reuse_nonce_when_dropped_while_publish_is_in_flight() {
+    let (manager, _anvil, publish_started) =
+        setup_with_intercepted_publish(fast_send_config(), PublishIntercept::HangInFlight).await;
+
+    let mut send_fut = Box::pin(manager.send(simple_tx_candidate()));
+
+    tokio::select! {
+        res = &mut send_fut => panic!("send should be hanging in publish_tx, got {res:?}"),
+        () = publish_started.notified() => {}
+    }
+
+    drop(send_fut);
+
+    let guard = manager.nonce_manager().next_nonce().await.expect("should reserve nonce");
+    assert_eq!(
+        guard.nonce(),
+        1,
+        "nonce from an in-flight publish must not be recycled because it may be in the mempool"
+    );
+}
+
+/// When `tx_send_timeout` expires while `send_async`'s `eth_sendRawTransaction`
+/// is still in flight on the wire, the pre-reserved nonce must NOT be returned
+/// to the reuse pool because the transaction may have reached the node.
+#[tokio::test]
+async fn send_async_timeout_during_in_flight_publish_does_not_recycle_nonce() {
+    let config = TxManagerConfig {
+        tx_send_timeout: Duration::from_millis(300),
+        network_timeout: Duration::from_secs(10),
+        ..fast_send_config()
+    };
+    let (manager, _anvil, _publish_started) =
+        setup_with_intercepted_publish(config, PublishIntercept::HangInFlight).await;
+
+    let handle = manager.send_async(simple_tx_candidate()).await;
+    let err = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("send_async should time out")
+        .expect_err("send_async should return SendTimeout");
+    assert_eq!(err, TxManagerError::SendTimeout);
+
+    let guard = manager.nonce_manager().next_nonce().await.expect("should reserve nonce");
+    assert_eq!(
+        guard.nonce(),
+        1,
+        "nonce from an in-flight publish interrupted by SendTimeout must not be recycled"
+    );
+}
+
+/// When `eth_sendRawTransaction` returns `already known` on an initial non-blob
+/// publish, the transaction is already in the mempool and its nonce must NOT be
+/// recycled for reuse by the next send.
+#[tokio::test]
+async fn send_initial_non_blob_already_known_does_not_recycle_nonce() {
+    let (manager, _anvil, publish_seen) =
+        setup_with_intercepted_publish(fast_send_config(), PublishIntercept::AlreadyKnown).await;
+
+    let send_manager = manager.clone();
+    let send_handle = tokio::spawn(async move { send_manager.send(simple_tx_candidate()).await });
+
+    tokio::time::timeout(Duration::from_secs(5), publish_seen.notified())
+        .await
+        .expect("send should reach eth_sendRawTransaction and observe AlreadyKnown");
+    // Allow publish_raw_tx to process the AlreadyKnown reply and enter receipt polling.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    manager.close();
+
+    let err = send_handle
+        .await
+        .expect("send task should not panic")
+        .expect_err("closing manager should abort receipt polling for already-known tx");
+    assert_eq!(err, TxManagerError::ChannelClosed);
+
+    let guard = manager.nonce_manager().next_nonce().await.expect("should reserve nonce");
+    assert_eq!(guard.nonce(), 1, "nonce confirmed AlreadyKnown in mempool must not be recycled");
 }

@@ -53,9 +53,25 @@ impl Future for SendHandle {
 /// directly on [`SimpleTxManager`](crate::SimpleTxManager).
 pub trait TxManager: Send + Sync + Debug {
     /// Sends a transaction and waits for its receipt.
+    ///
+    /// # Cancellation safety
+    ///
+    /// Dropping the returned future mid-flight rolls back any nonce held during
+    /// signing and synchronously queues an unpublished signed nonce for reuse
+    /// (for example while sleeping between `NonceTooHigh` retries). Dropping the
+    /// future while `eth_sendRawTransaction` is in flight on the wire
+    /// conservatively leaves the nonce un-returned because the transaction may
+    /// have already reached the mempool. Prefer `tx_send_timeout` or
+    /// [`SimpleTxManager::close`](crate::SimpleTxManager::close) over dropping
+    /// an in-flight send.
     fn send(&self, candidate: TxCandidate) -> impl Future<Output = SendResponse> + Send;
 
     /// Sends a transaction asynchronously, returning a [`SendHandle`] for the result.
+    ///
+    /// Dropping the returned [`SendHandle`] stops waiting for the result without
+    /// cancelling the spawned background send task; call
+    /// [`SimpleTxManager::close`](crate::SimpleTxManager::close) to shut down
+    /// background sends.
     fn send_async(&self, candidate: TxCandidate) -> impl Future<Output = SendHandle> + Send;
 
     /// Returns the address transactions are sent from.

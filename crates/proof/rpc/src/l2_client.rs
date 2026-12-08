@@ -4,10 +4,8 @@ use std::time::Duration;
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256};
-use alloy_provider::{Provider, RootProvider};
-use alloy_rpc_client::RpcClient;
+use alloy_provider::Provider;
 use alloy_rpc_types_eth::{BlockId, EIP1186AccountProofResponse};
-use alloy_transport_http::{Http, reqwest::Client};
 use async_trait::async_trait;
 use backon::Retryable;
 use base_optimism_rpc::DebugProviderExt;
@@ -15,7 +13,7 @@ use base_retry::RetryConfig;
 use url::Url;
 
 use super::{
-    L2HttpProvider,
+    HttpProviderBuilder, L2HttpProvider,
     cache::MeteredCache,
     config::DEFAULT_CACHE_SIZE,
     error::{RpcError, RpcResult},
@@ -127,24 +125,10 @@ impl std::fmt::Debug for L2Client {
 impl L2Client {
     /// Creates a new L2 client from the given configuration.
     pub fn new(config: L2ClientConfig) -> RpcResult<Self> {
-        // Create reqwest Client with timeout
-        let mut builder = Client::builder().timeout(config.timeout);
-
-        if config.skip_tls_verify {
-            tracing::warn!("TLS certificate verification is disabled for L2 RPC connection");
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-
-        let client = builder
-            .build()
-            .map_err(|e| RpcError::Connection(format!("Failed to build HTTP client: {e}")))?;
-
-        // Create HTTP transport with custom client
-        let http = Http::with_client(client, config.endpoint);
-        let rpc_client = RpcClient::new(http, false);
-
-        // Create provider directly without fillers (read-only operations)
-        let provider = RootProvider::new(rpc_client);
+        let provider = HttpProviderBuilder::new(config.endpoint)
+            .with_timeout(config.timeout)
+            .with_skip_tls_verify(config.skip_tls_verify)
+            .build()?;
 
         let mut blocks_cache = MeteredCache::with_capacity("l2_blocks", config.cache_size);
         let mut headers_cache = MeteredCache::with_capacity("l2_headers", config.cache_size);

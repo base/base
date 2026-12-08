@@ -5,6 +5,8 @@
 #![allow(dead_code, unreachable_pub)]
 
 use std::{
+    future::Future,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -24,7 +26,10 @@ use alloy_rpc_client::RpcClient;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_transport::{BoxTransport, TransportError, TransportErrorKind, TransportFut};
 use async_trait::async_trait;
+use base_runtime::{Cancellation, Clock, Spawner, TaskHandle, TokioRuntime};
 use base_tx_manager::{NoopTxMetrics, SendState, SimpleTxManager, TxCandidate, TxManagerConfig};
+use futures::stream::BoxStream;
+use tokio::sync::Notify;
 
 pub const TEST_RECIPIENT: Address = Address::with_last_byte(0x42);
 pub const SAFE_ABORT_DEPTH: u64 = 3;
@@ -148,6 +153,183 @@ impl tower::Service<RequestPacket> for LoseFirstPublishAnswer {
             }
         })
     }
+}
+
+/// Action taken by [`InterceptPublish`] when `eth_sendRawTransaction` is called.
+#[derive(Debug, Clone, Copy)]
+pub enum PublishIntercept {
+    /// Return a JSON-RPC `nonce too high` error before any mempool acceptance.
+    NonceTooHigh,
+    /// Hold the request open indefinitely to simulate an in-flight publish on the wire.
+    HangInFlight,
+    /// Return a JSON-RPC `already known` error (tx already in mempool).
+    AlreadyKnown,
+}
+
+/// Transport that forwards non-publish RPCs to Anvil while intercepting
+/// `eth_sendRawTransaction` and notifying the test when the call is reached.
+///
+/// Hand-rolled because the test must sign against real Anvil fee/gas/nonce RPCs
+/// and then pause or fail `eth_sendRawTransaction` at a deterministic point.
+#[derive(Debug, Clone)]
+pub struct InterceptPublish {
+    inner: BoxTransport,
+    mode: PublishIntercept,
+    notified: Arc<Notify>,
+}
+
+impl tower::Service<RequestPacket> for InterceptPublish {
+    type Response = ResponsePacket;
+    type Error = TransportError;
+    type Future = TransportFut<'static>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: RequestPacket) -> Self::Future {
+        let is_publish = request.method_names().any(|method| method == "eth_sendRawTransaction");
+        if !is_publish {
+            return self.inner.call(request);
+        }
+        let mode = self.mode;
+        let notified = Arc::clone(&self.notified);
+        Box::pin(async move {
+            notified.notify_one();
+            match mode {
+                PublishIntercept::NonceTooHigh => {
+                    Err(TransportError::ErrorResp(alloy_json_rpc::ErrorPayload {
+                        code: -32000,
+                        message: "nonce too high".into(),
+                        data: None,
+                    }))
+                }
+                PublishIntercept::HangInFlight => std::future::pending().await,
+                PublishIntercept::AlreadyKnown => {
+                    Err(TransportError::ErrorResp(alloy_json_rpc::ErrorPayload {
+                        code: -32000,
+                        message: "already known".into(),
+                        data: None,
+                    }))
+                }
+            }
+        })
+    }
+}
+
+/// Creates a [`SimpleTxManager`] backed by Anvil with `eth_sendRawTransaction`
+/// intercepted according to `mode`.
+pub async fn setup_with_intercepted_publish(
+    config: TxManagerConfig,
+    mode: PublishIntercept,
+) -> (SimpleTxManager<RootProvider>, alloy_node_bindings::AnvilInstance, Arc<Notify>) {
+    let (provider, wallet, anvil) = setup_anvil();
+    let notified = Arc::new(Notify::new());
+    let transport = InterceptPublish {
+        inner: provider.client().transport().clone(),
+        mode,
+        notified: Arc::clone(&notified),
+    };
+    let provider = RootProvider::new(RpcClient::new(transport, true));
+    let (manager, anvil) = setup_manager(provider, wallet, anvil, config).await;
+    (manager, anvil, notified)
+}
+
+/// Runtime wrapper around [`TokioRuntime`] that notifies a waiter when `sleep()`
+/// is entered for `watched_duration`.
+#[derive(Debug, Clone)]
+pub struct NotifySleepRuntime {
+    inner: TokioRuntime,
+    watched_duration: Duration,
+    sleep_entered: Arc<Notify>,
+}
+
+impl Clock for NotifySleepRuntime {
+    fn now(&self) -> Duration {
+        self.inner.now()
+    }
+
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        if duration == self.watched_duration {
+            self.sleep_entered.notify_one();
+        }
+        self.inner.sleep(duration)
+    }
+
+    fn interval(&self, period: Duration) -> BoxStream<'static, ()> {
+        self.inner.interval(period)
+    }
+}
+
+impl Spawner for NotifySleepRuntime {
+    fn spawn<F>(&self, future: F) -> TaskHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.inner.spawn(future)
+    }
+}
+
+impl Cancellation for NotifySleepRuntime {
+    fn cancelled(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.inner.cancelled()
+    }
+
+    fn cancel(&self) {
+        self.inner.cancel();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+
+    fn child(&self) -> Self {
+        Self {
+            inner: self.inner.child(),
+            watched_duration: self.watched_duration,
+            sleep_entered: Arc::clone(&self.sleep_entered),
+        }
+    }
+}
+
+/// Creates a [`SimpleTxManager`] backed by Anvil with `eth_sendRawTransaction`
+/// intercepted according to `mode`, plus a [`Notify`] that fires when the runtime
+/// enters `sleep(watched_sleep_duration)`.
+pub async fn setup_with_intercepted_publish_and_sleep_notify(
+    config: TxManagerConfig,
+    mode: PublishIntercept,
+    watched_sleep_duration: Duration,
+) -> (
+    SimpleTxManager<RootProvider, NotifySleepRuntime>,
+    alloy_node_bindings::AnvilInstance,
+    Arc<Notify>,
+) {
+    let (provider, wallet, anvil) = setup_anvil();
+    let publish_notified = Arc::new(Notify::new());
+    let transport = InterceptPublish {
+        inner: provider.client().transport().clone(),
+        mode,
+        notified: publish_notified,
+    };
+    let provider = RootProvider::new(RpcClient::new(transport, true));
+    let sleep_entered = Arc::new(Notify::new());
+    let runtime = NotifySleepRuntime {
+        inner: TokioRuntime::new(),
+        watched_duration: watched_sleep_duration,
+        sleep_entered: Arc::clone(&sleep_entered),
+    };
+    let manager = SimpleTxManager::from_wallet_with_runtime(
+        runtime,
+        provider,
+        wallet,
+        config,
+        anvil.chain_id(),
+        Arc::new(NoopTxMetrics),
+    )
+    .await
+    .expect("should create manager");
+    (manager, anvil, sleep_entered)
 }
 
 /// Waits until the first transaction of `sender` is in the mempool, since `send_async`

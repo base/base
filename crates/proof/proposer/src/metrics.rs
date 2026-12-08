@@ -68,7 +68,7 @@ base_metrics::define_metrics! {
     #[describe("Total output root mismatches detected at submit time")]
     root_mismatch_total: counter,
 
-    #[describe("Total inline submit attempts that exceeded the submit timeout")]
+    #[describe("Total submit attempts whose pre-send validation exceeded the validation timeout")]
     submit_timeouts_total: counter,
 
     #[describe("Time to generate a single proof (seconds)")]

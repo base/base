@@ -4,19 +4,17 @@ use std::time::Duration;
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, Bytes, U256};
-use alloy_provider::{Provider, RootProvider};
-use alloy_rpc_client::RpcClient;
+use alloy_provider::Provider;
 use alloy_rpc_types_eth::{
     BlockId, Header, TransactionInput, TransactionReceipt, TransactionRequest,
 };
-use alloy_transport_http::{Http, reqwest::Client};
 use async_trait::async_trait;
 use backon::Retryable;
 use base_retry::RetryConfig;
 use url::Url;
 
 use super::{
-    HttpProvider,
+    HttpProvider, HttpProviderBuilder,
     cache::MeteredCache,
     config::DEFAULT_CACHE_SIZE,
     error::{RpcError, RpcResult},
@@ -108,24 +106,10 @@ impl std::fmt::Debug for L1Client {
 impl L1Client {
     /// Creates a new L1 client from the given configuration.
     pub fn new(config: L1ClientConfig) -> RpcResult<Self> {
-        // Create reqwest Client with timeout
-        let mut builder = Client::builder().timeout(config.timeout);
-
-        if config.skip_tls_verify {
-            tracing::warn!("TLS certificate verification is disabled for L1 RPC connection");
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-
-        let client = builder
-            .build()
-            .map_err(|e| RpcError::Connection(format!("Failed to build HTTP client: {e}")))?;
-
-        // Create HTTP transport with custom client
-        let http = Http::with_client(client, config.endpoint);
-        let rpc_client = RpcClient::new(http, false);
-
-        // Create provider directly without fillers (read-only operations)
-        let provider = RootProvider::new(rpc_client);
+        let provider = HttpProviderBuilder::new(config.endpoint)
+            .with_timeout(config.timeout)
+            .with_skip_tls_verify(config.skip_tls_verify)
+            .build()?;
 
         let mut headers_cache = MeteredCache::with_capacity("l1_headers", config.cache_size);
         let mut receipts_cache = MeteredCache::with_capacity("l1_receipts", config.cache_size);
@@ -147,7 +131,11 @@ impl L1Client {
         &self.receipts_cache
     }
 
-    /// Returns the underlying HTTP provider configured with the client's timeout and TLS settings.
+    /// Returns the underlying HTTP provider configured with this client's
+    /// request timeout and TLS settings.
+    ///
+    /// Reuse this provider for read-only L1 contract clients so contract reads
+    /// share the same connection pool and bounded request timeout.
     pub const fn provider(&self) -> &HttpProvider {
         &self.provider
     }

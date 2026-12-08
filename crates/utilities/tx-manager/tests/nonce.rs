@@ -71,6 +71,24 @@ async fn rollback_restores_nonce() {
 }
 
 #[tokio::test]
+async fn rollback_on_drop_restores_nonce_unless_committed() {
+    let (manager, _anvil) = setup();
+
+    // Dropping a NonceRollbackGuard without commit() restores nonce 0.
+    let g0 = manager.next_nonce().await.unwrap().rollback_on_drop();
+    assert_eq!(g0.nonce(), 0);
+    drop(g0);
+
+    let g0_again = manager.next_nonce().await.unwrap().rollback_on_drop();
+    assert_eq!(g0_again.nonce(), 0, "dropping NonceRollbackGuard must restore the nonce");
+    g0_again.commit();
+
+    // After commit(), the next call advances to nonce 1.
+    let g1 = manager.next_nonce().await.unwrap();
+    assert_eq!(g1.nonce(), 1, "committed NonceRollbackGuard must advance the nonce");
+}
+
+#[tokio::test]
 async fn reset_forces_fresh_chain_fetch() {
     let (manager, _anvil) = setup();
 

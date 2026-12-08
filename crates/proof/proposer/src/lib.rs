@@ -36,7 +36,7 @@ mod proof_dispatcher;
 pub use proof_dispatcher::ProofDispatcher;
 
 mod proof_submitter;
-pub use proof_submitter::{ProofSubmitter, SubmitAction};
+pub use proof_submitter::{ProofSubmitter, SubmitAction, ValidatedSubmission};
 
 mod driver;
 pub use driver::{DriverConfig, PipelineHandle, ProposerDriverControl, RecoveredState};

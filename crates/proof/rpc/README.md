@@ -13,10 +13,11 @@ Provides async client traits and concrete Alloy-backed implementations for:
 - **`L2Client`**: Querying Base L2 blocks, headers, proofs, and chain config.
 - **`RollupClient`**: Querying rollup configuration and sync status from op-node.
 
-Also provides a `MeteredCache` with hit/miss tracking, `RetryConfig` for exponential
-backoff, tag-aware latest/finalized block access, a shared `BaseBlock` alias, and an
-`RpcError` type for error handling. Rollup response types such as `L1BlockRef`,
-`L2BlockRef`, and `SyncStatus` are provided by `base-optimism-rpc`.
+Also provides `HttpProviderBuilder` for building timeout- and TLS-configured Alloy
+`RootProvider` instances without fillers, a `MeteredCache` with hit/miss tracking,
+`RetryConfig` for exponential backoff, tag-aware latest/finalized block access, a shared
+`BaseBlock` alias, and an `RpcError` type for error handling. Rollup response types such
+as `L1BlockRef`, `L2BlockRef`, and `SyncStatus` are provided by `base-optimism-rpc`.
 
 These abstractions are used by both [`base-proposer`](../proposer/) and the challenger.
 

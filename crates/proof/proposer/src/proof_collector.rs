@@ -1,6 +1,6 @@
 //! Polls and submits prover-service proofs for proposer TEE checkpoints.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use alloy_primitives::Address;
 use base_proof_rpc::RollupProvider;
@@ -94,7 +94,6 @@ where
     rollup_client: Arc<R>,
     submitter: ProofSubmitter,
     intervals: Arc<IntervalResolver>,
-    submit_timeout: Option<Duration>,
     proposer_address: Address,
 }
 
@@ -104,7 +103,7 @@ where
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProofCollector")
-            .field("submit_timeout", &self.submit_timeout)
+            .field("validation_timeout", &self.submitter.validation_timeout())
             .finish_non_exhaustive()
     }
 }
@@ -119,17 +118,9 @@ where
         rollup_client: Arc<R>,
         submitter: ProofSubmitter,
         intervals: Arc<IntervalResolver>,
-        submit_timeout: Option<Duration>,
         proposer_address: Address,
     ) -> Self {
-        Self {
-            proof_requester,
-            rollup_client,
-            submitter,
-            intervals,
-            submit_timeout,
-            proposer_address,
-        }
+        Self { proof_requester, rollup_client, submitter, intervals, proposer_address }
     }
 
     /// Runs one collector tick.
@@ -158,7 +149,13 @@ where
             // Resolved per target: the interval changes at the Denim activation
             // block, so the cursor's own starting block picks the cadence.
             let starting_block = current.l2_block_number;
-            let target = match self.intervals.next_target(starting_block, finalized_head).await {
+            let Some(target_result) = cancel
+                .run_until_cancelled(self.intervals.next_target(starting_block, finalized_head))
+                .await
+            else {
+                return false;
+            };
+            let target = match target_result {
                 Ok(Some(target)) => target,
                 Ok(None) => {
                     debug!(
@@ -180,22 +177,27 @@ where
             };
             let target_block = target.block;
 
-            let Some(claimed_l2_output_root) =
-                target.canonical_output_root(self.rollup_client.as_ref()).await
+            let Some(Some(claimed_l2_output_root)) = cancel
+                .run_until_cancelled(target.canonical_output_root(self.rollup_client.as_ref()))
+                .await
             else {
                 return false;
             };
 
             let session_id =
                 ProposerProofAdapter::tee_session_id(claimed_l2_output_root, self.proposer_address);
-            let (proof, generation) = match Self::poll_proof(
-                self.proof_requester.as_ref(),
-                target_block,
-                &session_id,
-                target_block <= dispatched_through,
-            )
-            .await
-            {
+            let Some(poll_outcome) = cancel
+                .run_until_cancelled(Self::poll_proof(
+                    self.proof_requester.as_ref(),
+                    target_block,
+                    &session_id,
+                    target_block <= dispatched_through,
+                ))
+                .await
+            else {
+                return false;
+            };
+            let (proof, generation) = match poll_outcome {
                 PollOutcome::Ready { proof, generation } => (*proof, generation),
                 PollOutcome::Pending => return false,
                 PollOutcome::Missing => return true,
@@ -206,19 +208,20 @@ where
                         expected_status = ?expected_status,
                         "Deleting proof request after proof collection failure"
                     );
-                    return self
-                        .delete_proof_request(
+                    return cancel
+                        .run_until_cancelled(self.delete_proof_request(
                             &session_id,
                             target_block,
                             expected_status,
                             generation,
-                        )
-                        .await;
+                        ))
+                        .await
+                        .unwrap_or(false);
                 }
             };
 
             match self
-                .submit_proof(current, target_block, &session_id, proof, generation, cancel)
+                .submit_proof(&current, target_block, &session_id, proof, generation, cancel)
                 .await
             {
                 SubmitOutcome::Advanced(next) => current = next,
@@ -378,39 +381,17 @@ where
         let l1_origin_number = proof.aggregate_proposal.l1_origin_number;
 
         let mut submit_timer = base_metrics::timed!(Metrics::proposal_total_duration_seconds());
-        let result = match cancel
-            .run_until_cancelled(async {
-                let submit = self.submitter.submit(
-                    &proof.aggregate_proposal,
-                    &proof.intermediate_roots,
-                    current.l2_block_number,
-                    target_block,
-                    current.parent_address,
-                );
-                match self.submit_timeout {
-                    Some(timeout) => tokio::time::timeout(timeout, submit).await,
-                    None => Ok(submit.await),
-                }
-            })
-            .await
-        {
-            Some(Ok(result)) => result,
-            Some(Err(_)) => {
-                submit_timer.disarm();
-                Metrics::submit_timeouts_total().increment(1);
-                warn!(
-                    target_block,
-                    timeout_secs = ?self.submit_timeout.map(|timeout| timeout.as_secs()),
-                    "Submit timed out"
-                );
-                return SubmitOutcome::Restart;
-            }
-            None => {
-                submit_timer.disarm();
-                warn!(target_block, "Submit cancelled");
-                return SubmitOutcome::Idle;
-            }
-        };
+        let result = self
+            .submitter
+            .submit(
+                &proof.aggregate_proposal,
+                &proof.intermediate_roots,
+                current.l2_block_number,
+                target_block,
+                current.parent_address,
+                cancel,
+            )
+            .await;
 
         if result.is_err() {
             submit_timer.disarm();
@@ -423,16 +404,30 @@ where
                 Metrics::last_proposed_block().set(target_block as f64);
                 return SubmitOutcome::Advanced(next);
             }
+            Err(SubmitAction::ValidationTimedOut) => {
+                Metrics::submit_timeouts_total().increment(1);
+                warn!(
+                    target_block,
+                    timeout_secs = ?self.submitter.validation_timeout().map(|timeout| timeout.as_secs()),
+                    "Submit validation timed out"
+                );
+                return SubmitOutcome::Restart;
+            }
+            Err(SubmitAction::Cancelled) => {
+                warn!(target_block, "Submit cancelled");
+                return SubmitOutcome::Idle;
+            }
             Err(SubmitAction::RootMismatch) => {
                 Metrics::root_mismatch_total().increment(1);
                 warn!(target_block, "Output root mismatch at submit time");
-                self.delete_proof_request(
-                    session_id,
-                    target_block,
-                    ProofStatus::Succeeded,
-                    generation,
-                )
-                .await;
+                let _ = cancel
+                    .run_until_cancelled(self.delete_proof_request(
+                        session_id,
+                        target_block,
+                        ProofStatus::Succeeded,
+                        generation,
+                    ))
+                    .await;
                 return SubmitOutcome::Restart;
             }
             Err(SubmitAction::GameAlreadyExists) => {
@@ -683,7 +678,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use alloy_primitives::{Address, B256};
     use async_trait::async_trait;
@@ -760,17 +755,14 @@ mod tests {
             factory_client,
             verifier_client,
             Arc::clone(&intervals),
-            &DriverConfig { recovery_scan_concurrency: 1, ..Default::default() },
+            &DriverConfig {
+                recovery_scan_concurrency: 1,
+                submit_timeout: Some(Duration::from_secs(60)),
+                ..Default::default()
+            },
         );
 
-        ProofCollector::new(
-            proof_requester,
-            rollup_client,
-            submitter,
-            intervals,
-            Some(std::time::Duration::from_secs(60)),
-            PROPOSER,
-        )
+        ProofCollector::new(proof_requester, rollup_client, submitter, intervals, PROPOSER)
     }
 
     #[tokio::test]
@@ -1060,6 +1052,279 @@ mod tests {
         assert!(!requester.failed_sessions.lock().unwrap().contains_key(&session_id));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn submit_timeout_bounds_validation_without_cancelling_l1_send() {
+        let target_block = 200;
+        let claimed_root = B256::repeat_byte(target_block as u8);
+        let game_address = Address::repeat_byte(0x42);
+        let session_id = ProposerProofAdapter::tee_session_id(claimed_root, PROPOSER);
+        let mut aggregate_proposal = test_proposal(target_block);
+        aggregate_proposal.output_root = claimed_root;
+
+        let factory = Arc::new(MockDisputeGameFactory {
+            games_delays: std::sync::Mutex::new([Duration::from_secs(119)].into()),
+            ..MockDisputeGameFactory::with_uuid_game_responses([Address::ZERO, game_address])
+        });
+        let proposer = Arc::new(MockOutputProposer {
+            propose_delay: Some(Duration::from_secs(30)),
+            ..Default::default()
+        });
+        let intervals = test_fixed_interval_resolver(BLOCK_INTERVAL, BLOCK_INTERVAL);
+        let rollup = rollup_client(target_block, Some(claimed_root));
+        let validation_timeout = Some(Duration::from_mins(2));
+        let submitter = ProofSubmitter::new(
+            Arc::clone(&proposer) as Arc<dyn OutputProposer>,
+            Arc::<MockRollupClient>::clone(&rollup),
+            factory,
+            Arc::new(MockAggregateVerifier::default()),
+            Arc::clone(&intervals),
+            &DriverConfig {
+                recovery_scan_concurrency: 1,
+                submit_timeout: validation_timeout,
+                ..Default::default()
+            },
+        );
+        let collector = ProofCollector::new(
+            Arc::new(MockProofRequester::default()),
+            rollup,
+            submitter,
+            intervals,
+            PROPOSER,
+        );
+
+        let outcome = collector
+            .submit_proof(
+                &RecoveredState {
+                    parent_address: Address::ZERO,
+                    output_root: B256::ZERO,
+                    l2_block_number: target_block - BLOCK_INTERVAL,
+                },
+                target_block,
+                &session_id,
+                TeeProofResult {
+                    aggregate_proposal,
+                    intermediate_roots: vec![claimed_root],
+                    tee_kind: TeeKind::AwsNitro,
+                    tee_signer: Address::repeat_byte(0x11),
+                },
+                None,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(*proposer.created.lock().unwrap(), 1);
+        assert_eq!(
+            outcome,
+            SubmitOutcome::Advanced(RecoveredState {
+                parent_address: game_address,
+                output_root: claimed_root,
+                l2_block_number: target_block,
+            })
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_timeout_cancels_slow_validation_without_calling_proposer() {
+        let target_block = 200;
+        let claimed_root = B256::repeat_byte(target_block as u8);
+        let session_id = ProposerProofAdapter::tee_session_id(claimed_root, PROPOSER);
+        let mut aggregate_proposal = test_proposal(target_block);
+        aggregate_proposal.output_root = claimed_root;
+
+        let factory = Arc::new(MockDisputeGameFactory {
+            games_delays: std::sync::Mutex::new([Duration::from_secs(130)].into()),
+            ..Default::default()
+        });
+        let proposer = Arc::new(MockOutputProposer {
+            propose_delay: Some(Duration::from_secs(1)),
+            ..Default::default()
+        });
+        let intervals = test_fixed_interval_resolver(BLOCK_INTERVAL, BLOCK_INTERVAL);
+        let rollup = rollup_client(target_block, Some(claimed_root));
+        let validation_timeout = Some(Duration::from_mins(2));
+        let submitter = ProofSubmitter::new(
+            Arc::clone(&proposer) as Arc<dyn OutputProposer>,
+            Arc::<MockRollupClient>::clone(&rollup),
+            factory,
+            Arc::new(MockAggregateVerifier::default()),
+            Arc::clone(&intervals),
+            &DriverConfig {
+                recovery_scan_concurrency: 1,
+                submit_timeout: validation_timeout,
+                ..Default::default()
+            },
+        );
+        let collector = ProofCollector::new(
+            Arc::new(MockProofRequester::default()),
+            rollup,
+            submitter,
+            intervals,
+            PROPOSER,
+        );
+
+        let outcome = collector
+            .submit_proof(
+                &RecoveredState {
+                    parent_address: Address::ZERO,
+                    output_root: B256::ZERO,
+                    l2_block_number: target_block - BLOCK_INTERVAL,
+                },
+                target_block,
+                &session_id,
+                TeeProofResult {
+                    aggregate_proposal,
+                    intermediate_roots: vec![claimed_root],
+                    tee_kind: TeeKind::AwsNitro,
+                    tee_signer: Address::repeat_byte(0x11),
+                },
+                None,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(outcome, SubmitOutcome::Restart);
+        assert_eq!(*proposer.created.lock().unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_timeout_bounds_attach_existing_validation_without_cancelling_l1_send() {
+        let target_block = 200;
+        let claimed_root = B256::repeat_byte(target_block as u8);
+        let game_address = Address::repeat_byte(0x55);
+        let session_id = ProposerProofAdapter::tee_session_id(claimed_root, PROPOSER);
+        let mut aggregate_proposal = test_proposal(target_block);
+        aggregate_proposal.output_root = claimed_root;
+        aggregate_proposal.l1_origin_hash = B256::ZERO;
+
+        let factory = Arc::new(MockDisputeGameFactory::with_uuid_game_responses([game_address]));
+        let verifier = Arc::new(MockAggregateVerifier {
+            l1_head_delay: Some(Duration::from_secs(119)),
+            ..Default::default()
+        });
+        let proposer = Arc::new(MockOutputProposer {
+            verify_delay: Some(Duration::from_secs(30)),
+            ..Default::default()
+        });
+        let intervals = test_fixed_interval_resolver(BLOCK_INTERVAL, BLOCK_INTERVAL);
+        let rollup = rollup_client(target_block, Some(claimed_root));
+        let validation_timeout = Some(Duration::from_mins(2));
+        let submitter = ProofSubmitter::new(
+            Arc::clone(&proposer) as Arc<dyn OutputProposer>,
+            Arc::<MockRollupClient>::clone(&rollup),
+            factory,
+            verifier,
+            Arc::clone(&intervals),
+            &DriverConfig {
+                recovery_scan_concurrency: 1,
+                submit_timeout: validation_timeout,
+                ..Default::default()
+            },
+        );
+        let collector = ProofCollector::new(
+            Arc::new(MockProofRequester::default()),
+            rollup,
+            submitter,
+            intervals,
+            PROPOSER,
+        );
+
+        let outcome = collector
+            .submit_proof(
+                &RecoveredState {
+                    parent_address: Address::ZERO,
+                    output_root: B256::ZERO,
+                    l2_block_number: target_block - BLOCK_INTERVAL,
+                },
+                target_block,
+                &session_id,
+                TeeProofResult {
+                    aggregate_proposal,
+                    intermediate_roots: vec![claimed_root],
+                    tee_kind: TeeKind::AwsNitro,
+                    tee_signer: Address::repeat_byte(0x11),
+                },
+                None,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(proposer.verified.lock().unwrap().len(), 1);
+        assert_eq!(
+            outcome,
+            SubmitOutcome::Advanced(RecoveredState {
+                parent_address: game_address,
+                output_root: claimed_root,
+                l2_block_number: target_block,
+            })
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_timeout_cancels_slow_attach_existing_l1_head_validation() {
+        let target_block = 200;
+        let claimed_root = B256::repeat_byte(target_block as u8);
+        let game_address = Address::repeat_byte(0x55);
+        let session_id = ProposerProofAdapter::tee_session_id(claimed_root, PROPOSER);
+        let mut aggregate_proposal = test_proposal(target_block);
+        aggregate_proposal.output_root = claimed_root;
+        aggregate_proposal.l1_origin_hash = B256::ZERO;
+
+        let factory = Arc::new(MockDisputeGameFactory::with_uuid_game_responses([game_address]));
+        let verifier = Arc::new(MockAggregateVerifier {
+            l1_head_delay: Some(Duration::from_secs(130)),
+            ..Default::default()
+        });
+        let proposer = Arc::new(MockOutputProposer {
+            verify_delay: Some(Duration::from_secs(1)),
+            ..Default::default()
+        });
+        let intervals = test_fixed_interval_resolver(BLOCK_INTERVAL, BLOCK_INTERVAL);
+        let rollup = rollup_client(target_block, Some(claimed_root));
+        let validation_timeout = Some(Duration::from_mins(2));
+        let submitter = ProofSubmitter::new(
+            Arc::clone(&proposer) as Arc<dyn OutputProposer>,
+            Arc::<MockRollupClient>::clone(&rollup),
+            factory,
+            verifier,
+            Arc::clone(&intervals),
+            &DriverConfig {
+                recovery_scan_concurrency: 1,
+                submit_timeout: validation_timeout,
+                ..Default::default()
+            },
+        );
+        let collector = ProofCollector::new(
+            Arc::new(MockProofRequester::default()),
+            rollup,
+            submitter,
+            intervals,
+            PROPOSER,
+        );
+
+        let outcome = collector
+            .submit_proof(
+                &RecoveredState {
+                    parent_address: Address::ZERO,
+                    output_root: B256::ZERO,
+                    l2_block_number: target_block - BLOCK_INTERVAL,
+                },
+                target_block,
+                &session_id,
+                TeeProofResult {
+                    aggregate_proposal,
+                    intermediate_roots: vec![claimed_root],
+                    tee_kind: TeeKind::AwsNitro,
+                    tee_signer: Address::repeat_byte(0x11),
+                },
+                None,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(outcome, SubmitOutcome::Restart);
+        assert!(proposer.verified.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn tick_does_not_delete_requeued_succeeded_proof_on_stale_failure_cleanup() {
         let target_block = 200;
@@ -1122,23 +1387,19 @@ mod tests {
             Arc::new(MockAggregateVerifier::default()),
         );
 
-        let mut current = recovered(100);
         // Tick 1: observes Failed (gen 10), attempts guarded delete, server rejects with FAILED_PRECONDITION.
         let restart = collector
-            .tick(&mut current, target_block, target_block, &CancellationToken::new())
+            .tick(recovered(100), target_block, target_block, &CancellationToken::new())
             .await;
         assert!(!restart);
-        assert_eq!(current.l2_block_number, 100);
+        assert_eq!(*output_proposer.created.lock().unwrap(), 0);
 
         // Tick 2: polls the preserved Succeeded proof (gen 11) and submits it without deleting.
         let restart = collector
-            .tick(&mut current, target_block, target_block, &CancellationToken::new())
+            .tick(recovered(100), target_block, target_block, &CancellationToken::new())
             .await;
         assert!(!restart);
         assert_eq!(*output_proposer.created.lock().unwrap(), 1);
-        assert_eq!(current.l2_block_number, target_block);
-        assert_eq!(current.output_root, claimed_root);
-        assert_eq!(current.parent_address, created_game);
     }
 
     mockall::mock! {
@@ -1239,9 +1500,8 @@ mod tests {
                 rollup_client(target_block, Some(claimed_root)),
                 Arc::new(MockOutputProposer::default()),
             );
-            let mut current = recovered(100);
             let restart = collector
-                .tick(&mut current, target_block, target_block, &CancellationToken::new())
+                .tick(recovered(100), target_block, target_block, &CancellationToken::new())
                 .await;
             assert!(restart);
         }
@@ -1266,9 +1526,8 @@ mod tests {
             rollup_client(target_block, Some(claimed_root)),
             Arc::new(MockOutputProposer::default()),
         );
-        let mut current = recovered(100);
         let restart = collector
-            .tick(&mut current, target_block, target_block, &CancellationToken::new())
+            .tick(recovered(100), target_block, target_block, &CancellationToken::new())
             .await;
         assert!(restart);
     }
@@ -1344,14 +1603,17 @@ mod tests {
             Arc::new(MockDisputeGameFactory::default()),
             Arc::new(MockAggregateVerifier::default()),
             Arc::clone(&intervals),
-            &DriverConfig { recovery_scan_concurrency: 1, ..Default::default() },
+            &DriverConfig {
+                recovery_scan_concurrency: 1,
+                submit_timeout: Some(Duration::from_secs(60)),
+                ..Default::default()
+            },
         );
         ProofCollector::new(
             requester as Arc<dyn ProofRequesterProvider>,
             rollup,
             submitter,
             intervals,
-            Some(std::time::Duration::from_secs(60)),
             PROPOSER,
         )
     }
@@ -1464,9 +1726,8 @@ mod tests {
             rollup_client(target_block, Some(canonical_root)),
             Arc::new(MockOutputProposer::default()),
         );
-        let mut current = recovered(100);
         let restart = collector
-            .tick(&mut current, target_block, target_block, &CancellationToken::new())
+            .tick(recovered(100), target_block, target_block, &CancellationToken::new())
             .await;
         assert!(restart);
     }
@@ -1511,9 +1772,8 @@ mod tests {
                     ProofSubmissionError::InvalidParentGame,
                 ))),
             );
-            let mut current = recovered(100);
             let restart = collector
-                .tick(&mut current, target_block, target_block, &CancellationToken::new())
+                .tick(recovered(100), target_block, target_block, &CancellationToken::new())
                 .await;
             assert_eq!(restart, expected_restart);
         }
@@ -1556,9 +1816,8 @@ mod tests {
                 ProofSubmissionError::L1OriginTooOld,
             ))),
         );
-        let mut current = recovered(100);
         let restart = collector
-            .tick(&mut current, target_block, target_block, &CancellationToken::new())
+            .tick(recovered(100), target_block, target_block, &CancellationToken::new())
             .await;
         assert!(restart);
     }

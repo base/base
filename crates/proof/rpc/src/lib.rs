@@ -18,6 +18,9 @@ pub use error::{RpcError, RpcResult};
 mod traits;
 pub use traits::{L1Provider, L2Provider, RollupProvider};
 
+mod http_provider;
+pub use http_provider::HttpProviderBuilder;
+
 mod l1_client;
 pub use l1_client::{L1Client, L1ClientConfig};
 

@@ -1,6 +1,10 @@
 //! Nonce allocation and tracking.
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex as StdMutex, PoisonError},
+    time::Duration,
+};
 
 use alloy_primitives::Address;
 use alloy_provider::Provider;
@@ -8,7 +12,7 @@ use base_runtime::{Runtime, RuntimeTimeout, TokioRuntime};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{debug, trace, warn};
 
-use crate::TxManagerError;
+use crate::{SendState, TxManagerError};
 
 /// Internal state tracked by [`NonceManager`].
 ///
@@ -57,6 +61,10 @@ pub struct NonceState {
 #[derive(Debug, Clone)]
 pub struct NonceManager<P, R = TokioRuntime> {
     inner: Arc<Mutex<NonceState>>,
+    /// Unpublished nonces synchronously queued from drop paths where awaiting
+    /// the async `inner` mutex is not possible. Drained into
+    /// [`NonceState::returned_nonces`] on every [`NonceManager`] operation.
+    pending_returned: Arc<StdMutex<BTreeSet<u64>>>,
     runtime: R,
     provider: P,
     address: Address,
@@ -89,6 +97,7 @@ where
     pub fn with_runtime(runtime: R, provider: P, address: Address, rpc_timeout: Duration) -> Self {
         Self {
             inner: Arc::new(Mutex::new(NonceState::default())),
+            pending_returned: Arc::new(StdMutex::new(BTreeSet::new())),
             runtime,
             provider,
             address,
@@ -136,7 +145,8 @@ where
     pub async fn next_nonce(&self) -> Result<NonceGuard, TxManagerError> {
         for attempt in 0..Self::MAX_RETRY_ATTEMPTS {
             // Acquire the owned lock once upfront.
-            let guard = Arc::clone(&self.inner).lock_owned().await;
+            let mut guard = Arc::clone(&self.inner).lock_owned().await;
+            self.drain_pending_returns(&mut guard);
 
             // Fast path: cache is populated — read-and-increment in a
             // single lock round-trip.
@@ -180,6 +190,7 @@ where
             // was called mid-flight the generation will have been
             // bumped — discard the stale fetch and retry.
             let mut guard = Arc::clone(&self.inner).lock_owned().await;
+            self.drain_pending_returns(&mut guard);
 
             if guard.generation != generation {
                 drop(guard);
@@ -307,6 +318,7 @@ where
     /// may conflict with pending transactions in the mempool.
     pub async fn reset(&self) {
         let mut guard = self.inner.lock().await;
+        self.drain_pending_returns(&mut guard);
         guard.nonce = None;
         // Wrapping add is intentional: a full u64 wrap-around (2^64 resets)
         // is infeasible, and wrapping avoids a panic on overflow.
@@ -328,8 +340,34 @@ where
     /// published to the network.
     pub async fn return_reserved_nonce(&self, nonce: u64) {
         let mut guard = self.inner.lock().await;
+        self.drain_pending_returns(&mut guard);
         guard.returned_nonces.insert(nonce);
         debug!(nonce, "reserved nonce returned for reuse");
+    }
+
+    /// Creates an [`UnpublishedNonceGuard`] that synchronously queues an
+    /// unpublished nonce for reuse if dropped before
+    /// [`UnpublishedNonceGuard::disarm`] is called.
+    pub fn guard_unpublished_nonce(
+        &self,
+        send_state: Arc<SendState>,
+        nonce_override: Option<u64>,
+    ) -> UnpublishedNonceGuard {
+        UnpublishedNonceGuard {
+            pending_returned: Arc::clone(&self.pending_returned),
+            send_state,
+            nonce_override,
+            armed: true,
+        }
+    }
+
+    /// Moves any nonces synchronously queued from drop paths into
+    /// [`NonceState::returned_nonces`].
+    fn drain_pending_returns(&self, state: &mut NonceState) {
+        let mut pending = self.pending_returned.lock().unwrap_or_else(PoisonError::into_inner);
+        if !pending.is_empty() {
+            state.returned_nonces.append(&mut pending);
+        }
     }
 }
 
@@ -396,6 +434,13 @@ impl NonceGuard {
             }
         }
     }
+
+    /// Converts this guard into a [`NonceRollbackGuard`] that rolls back the
+    /// reserved nonce if dropped before [`NonceRollbackGuard::commit`] is
+    /// called.
+    pub const fn rollback_on_drop(self) -> NonceRollbackGuard {
+        NonceRollbackGuard { guard: Some(self) }
+    }
 }
 
 impl Drop for NonceGuard {
@@ -403,6 +448,83 @@ impl Drop for NonceGuard {
         if self.guard.is_some() {
             debug!(nonce = self.nonce, "nonce consumed");
         }
+    }
+}
+
+/// RAII wrapper around [`NonceGuard`] that rolls back the reserved nonce on
+/// drop unless explicitly committed via [`commit`](Self::commit).
+///
+/// Use [`NonceGuard::rollback_on_drop`] when holding a reserved nonce across an
+/// `.await` point (such as asynchronous signing) so dropping the future
+/// mid-flight restores the nonce synchronously without leaking a gap.
+#[derive(Debug)]
+pub struct NonceRollbackGuard {
+    guard: Option<NonceGuard>,
+}
+
+impl NonceRollbackGuard {
+    /// Returns the reserved nonce value.
+    pub const fn nonce(&self) -> u64 {
+        self.guard.as_ref().expect("NonceRollbackGuard is active until commit or drop").nonce()
+    }
+
+    /// Commits the reserved nonce, releasing the lock without rolling back.
+    pub fn commit(mut self) {
+        drop(self.guard.take());
+    }
+
+    /// Explicitly rolls back the reserved nonce, releasing the lock.
+    pub fn rollback(mut self) {
+        if let Some(guard) = self.guard.take() {
+            guard.rollback();
+        }
+    }
+}
+
+impl Drop for NonceRollbackGuard {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            guard.rollback();
+        }
+    }
+}
+
+/// Synchronous drop guard that returns an unpublished transaction nonce to a
+/// [`NonceManager`]'s reuse pool if a send future is dropped mid-flight.
+///
+/// Normal completion disarms the guard via [`disarm`](Self::disarm) after async
+/// cleanup runs. On drop while armed, the guard inspects [`SendState`] and
+/// queues the nonce for synchronous recycling only when the transaction is
+/// known never to have reached the network
+/// (`send_state.can_return_nonce()`).
+#[derive(Debug)]
+pub struct UnpublishedNonceGuard {
+    pending_returned: Arc<StdMutex<BTreeSet<u64>>>,
+    send_state: Arc<SendState>,
+    nonce_override: Option<u64>,
+    armed: bool,
+}
+
+impl UnpublishedNonceGuard {
+    /// Disarms the guard so dropping it performs no nonce cleanup.
+    pub const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UnpublishedNonceGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(nonce) = self.nonce_override.or_else(|| self.send_state.assigned_nonce()) else {
+            return;
+        };
+        if !self.send_state.can_return_nonce() {
+            return;
+        }
+        self.pending_returned.lock().unwrap_or_else(PoisonError::into_inner).insert(nonce);
+        debug!(nonce, "unpublished nonce queued for reuse on drop");
     }
 }
 
@@ -429,6 +551,7 @@ mod tests {
                     nonce: Some(nonce),
                     ..Default::default()
                 })),
+                pending_returned: Arc::new(StdMutex::new(BTreeSet::new())),
                 runtime: TokioRuntime::new(),
                 provider,
                 address,
@@ -482,5 +605,43 @@ mod tests {
 
         let guard = manager.next_nonce().await.expect("should re-fetch after reset");
         assert_eq!(guard.nonce(), 0);
+    }
+
+    #[tokio::test]
+    async fn unpublished_nonce_guard_does_not_recycle_after_nonce_too_low() {
+        let provider = RootProvider::new_http("http://127.0.0.1:1".parse().expect("valid url"));
+        let manager = NonceManager::new_with_nonce(provider, Address::ZERO, 0);
+
+        // Reserve nonce 0 (advancing cached cursor to 1).
+        let guard = manager.next_nonce().await.expect("should reserve nonce 0");
+        assert_eq!(guard.nonce(), 0);
+        drop(guard);
+
+        // Control: dropping an armed guard without publish or NonceTooLow recycles nonce 0.
+        let send_state = Arc::new(SendState::new(3).unwrap());
+        send_state.record_assigned_nonce(0);
+        let unpublished_guard = manager.guard_unpublished_nonce(Arc::clone(&send_state), None);
+        drop(unpublished_guard);
+
+        let recycled = manager.next_nonce().await.expect("should recycle nonce 0");
+        assert_eq!(recycled.nonce(), 0);
+        drop(recycled);
+
+        // After a NonceTooLow rejection, dropping an armed guard must not recycle nonce 0.
+        send_state.process_send_error(&TxManagerError::NonceTooLow);
+        assert!(!send_state.can_return_nonce());
+        let guarded_after_low = manager.guard_unpublished_nonce(Arc::clone(&send_state), None);
+        drop(guarded_after_low);
+
+        // Same check when the guard carries an explicit pre-reserved nonce override.
+        let guarded_override = manager.guard_unpublished_nonce(Arc::clone(&send_state), Some(0));
+        drop(guarded_override);
+
+        let next = manager.next_nonce().await.expect("should allocate next fresh nonce");
+        assert_eq!(
+            next.nonce(),
+            1,
+            "NonceTooLow must prevent UnpublishedNonceGuard from recycling"
+        );
     }
 }

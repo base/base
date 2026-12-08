@@ -9,7 +9,7 @@ use std::{
 };
 
 use alloy_primitives::Address;
-use alloy_provider::{Provider, ProviderBuilder};
+use alloy_provider::{Provider, ProviderLayer};
 use base_balance_monitor::BalanceMonitorLayer;
 use base_cli_utils::RuntimeManager;
 use base_health::HealthServer;
@@ -18,13 +18,13 @@ use base_proof_contracts::{
     AnchorStateRegistryContractClient, DisputeGameFactoryClient, DisputeGameFactoryContractClient,
 };
 use base_proof_rpc::{
-    HttpProvider, L1Client, L1ClientConfig, L2Client, L2ClientConfig, RollupClient,
-    RollupClientConfig,
+    HttpProvider, HttpProviderBuilder, L1Client, L1ClientConfig, L2Client, L2ClientConfig,
+    RollupClient, RollupClientConfig,
 };
 use base_prover_service_client::{
     ProofRequesterClient, ProofRequesterProvider, ProverServiceClientConfig,
 };
-use base_tx_manager::{BaseTxMetrics, SimpleTxManager};
+use base_tx_manager::{BaseTxMetrics, SimpleTxManager, TxManagerConfig};
 use eyre::{Result, WrapErr};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -43,16 +43,49 @@ use crate::{
     proposal_intervals::IntervalResolver,
 };
 
-const SUBMIT_TIMEOUT_SLACK: Duration = Duration::from_mins(2);
-const DEFAULT_TX_SEND_TIMEOUT: Duration = Duration::from_mins(10);
-const DEFAULT_SUBMIT_TIMEOUT: Duration =
-    Duration::from_secs(DEFAULT_TX_SEND_TIMEOUT.as_secs() + SUBMIT_TIMEOUT_SLACK.as_secs());
-
 /// Top-level proposer service.
 #[derive(Debug)]
 pub struct ProposerService;
 
 impl ProposerService {
+    /// Default timeout for read-only pre-send validation before L1 transaction submission.
+    ///
+    /// Decoupled from `tx_send_timeout` so validation stays bounded even when
+    /// `tx_send_timeout` is disabled (`0s`) or raised for L1 congestion.
+    pub const DEFAULT_VALIDATION_TIMEOUT: Duration = Duration::from_mins(2);
+
+    /// Builds the [`DriverConfig`] for a proposer run from [`ProposerConfig`].
+    pub const fn driver_config(
+        config: &ProposerConfig,
+        proposer_address: Option<Address>,
+    ) -> DriverConfig {
+        DriverConfig {
+            poll_interval: config.poll_interval,
+            recovery_scan_concurrency: config.recovery_scan_concurrency,
+            submit_timeout: Some(Self::DEFAULT_VALIDATION_TIMEOUT),
+            game_type: config.game_type,
+            proposer_address: match proposer_address {
+                Some(addr) => addr,
+                None => Address::ZERO,
+            },
+            anchor_state_registry_address: config.anchor_state_registry_addr,
+        }
+    }
+
+    /// Builds the [`HttpProviderBuilder`] for the L1 transaction provider.
+    ///
+    /// Uses `config.rpc_timeout.max(tx_config.network_timeout)` so HTTP transport
+    /// requests stay bounded without prematurely cutting off longer tx-manager RPC
+    /// waits, and forwards `config.skip_tls_verify`.
+    pub fn l1_tx_provider_builder(
+        config: &ProposerConfig,
+        tx_config: &TxManagerConfig,
+    ) -> HttpProviderBuilder {
+        HttpProviderBuilder::new(config.l1_eth_rpc.clone())
+            .with_timeout(config.rpc_timeout.max(tx_config.network_timeout))
+            .with_skip_tls_verify(config.skip_tls_verify)
+    }
+
     /// Runs the full proposer service lifecycle.
     pub async fn run(config: ProposerConfig) -> Result<()> {
         let cancel = CancellationToken::new();
@@ -70,9 +103,11 @@ impl ProposerService {
         result
     }
 
-    async fn run_until_cancelled(config: ProposerConfig, cancel: CancellationToken) -> Result<()> {
+    async fn run_until_cancelled(
+        mut config: ProposerConfig,
+        cancel: CancellationToken,
+    ) -> Result<()> {
         let _cancel_guard = cancel.clone().drop_guard();
-
         // Install the default rustls CryptoProvider before any TLS connections are created.
         // Required by rustls 0.23+ when custom TLS configs are used (e.g. skip_tls_verify).
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -165,32 +200,23 @@ impl ProposerService {
             intermediate_block_interval = startup_intervals.intermediate_block_interval,
             "Validated proposal interval resolver"
         );
-        let submit_timeout =
-            config.tx_manager.as_ref().map_or(Some(DEFAULT_SUBMIT_TIMEOUT), |tx| {
-                (!tx.tx_send_timeout.is_zero())
-                    .then(|| tx.tx_send_timeout.saturating_add(SUBMIT_TIMEOUT_SLACK))
-            });
-
+        let mut tx_manager_shutdown: Option<SimpleTxManager<HttpProvider>> = None;
         let (output_proposer, proposer_address): (Arc<dyn OutputProposer>, Option<Address>) =
             if config.dry_run {
                 info!("Dry-run mode enabled - proofs will be sourced but NOT submitted onchain");
                 (Arc::new(crate::DryRunProposer), None)
             } else {
-                let signing = config.signing.ok_or_else(|| {
+                let signing = config.signing.take().ok_or_else(|| {
                     eyre::eyre!("signing config required when not in dry-run mode")
                 })?;
-                let tx_config = config.tx_manager.ok_or_else(|| {
+                let tx_config = config.tx_manager.take().ok_or_else(|| {
                     eyre::eyre!("tx manager config required when not in dry-run mode")
                 })?;
 
                 let sender_addr = signing.address();
 
-                let l1_tx_provider = Self::build_l1_tx_provider(
-                    &l1_client,
-                    sender_addr,
-                    config.metrics.enabled,
-                    &cancel,
-                );
+                let l1_tx_provider =
+                    Self::build_l1_tx_provider(&config, &tx_config, sender_addr, &cancel)?;
 
                 let l1_chain_id =
                     l1_tx_provider.get_chain_id().await.wrap_err("failed to fetch L1 chain ID")?;
@@ -205,9 +231,9 @@ impl ProposerService {
                 .wrap_err("failed to construct tx manager")?;
                 info!(addr = %sender_addr, "Transaction manager initialized");
 
+                tx_manager_shutdown = Some(tx_manager.clone());
                 let submitter = ProposalSubmitter::new(
                     tx_manager,
-                    Arc::clone(&factory_client),
                     config.dispute_game_factory_addr,
                     config.game_type,
                 );
@@ -215,14 +241,7 @@ impl ProposerService {
             };
         info!("Output proposer initialized");
 
-        let driver_config = DriverConfig {
-            poll_interval: config.poll_interval,
-            recovery_scan_concurrency: config.recovery_scan_concurrency,
-            submit_timeout,
-            game_type: config.game_type,
-            proposer_address: proposer_address.unwrap_or_default(),
-            anchor_state_registry_address: config.anchor_state_registry_addr,
-        };
+        let driver_config = Self::driver_config(&config, proposer_address);
         let proof_dispatcher = ProofDispatcher::new(
             Arc::clone(&proof_requester),
             Arc::<L1Client>::clone(&l1_client),
@@ -255,7 +274,6 @@ impl ProposerService {
             Arc::clone(&rollup_client),
             proof_submitter,
             Arc::clone(&intervals),
-            driver_config.submit_timeout,
             driver_config.proposer_address,
         );
         let pipeline =
@@ -298,6 +316,12 @@ impl ProposerService {
 
         ready.store(false, Ordering::SeqCst);
 
+        // Wake any in-flight transaction send so SimpleTxManager exits through
+        // its normal shutdown path instead of blocking process exit.
+        if let Some(tx_manager) = tx_manager_shutdown {
+            tx_manager.close();
+        }
+
         // Unconditional: a run that exited on the shutdown signal still needs joining.
         if let Err(e) = driver_handle.stop_proposer().await {
             info!(reason = %e, "Proposer driver was already stopped");
@@ -319,20 +343,22 @@ impl ProposerService {
     }
 
     fn build_l1_tx_provider(
-        l1_client: &L1Client,
+        config: &ProposerConfig,
+        tx_config: &TxManagerConfig,
         sender_addr: Address,
-        metrics_enabled: bool,
         cancel: &CancellationToken,
-    ) -> HttpProvider {
-        if metrics_enabled {
+    ) -> Result<HttpProvider> {
+        let base_provider = Self::l1_tx_provider_builder(config, tx_config)
+            .build()
+            .wrap_err("failed to build L1 transaction provider")?;
+
+        if config.metrics.enabled {
             let (layer, balance_rx) = BalanceMonitorLayer::new(
                 sender_addr,
                 cancel.clone(),
                 BalanceMonitorLayer::DEFAULT_POLL_INTERVAL,
             );
-            let provider = ProviderBuilder::default()
-                .layer(layer)
-                .connect_provider(l1_client.provider().clone());
+            let provider = layer.layer(base_provider);
             tokio::spawn(async move {
                 let mut rx = balance_rx;
                 while rx.changed().await.is_ok() {
@@ -340,9 +366,9 @@ impl ProposerService {
                 }
             });
             info!(addr = %sender_addr, "Balance monitor started");
-            provider
+            Ok(provider)
         } else {
-            l1_client.provider().clone()
+            Ok(base_provider)
         }
     }
 }
@@ -355,8 +381,9 @@ mod tests {
     use alloy_provider::Provider;
     use base_cli_utils::{LogConfig, MetricsConfig};
     use base_proof_contracts::ContractError;
-    use base_proof_rpc::{L1Client, L1ClientConfig};
     use base_retry::RetryConfig;
+    use base_tx_manager::TxManagerConfig;
+    use clap::Parser;
     use serde_json::Value;
     use tokio::{
         io::AsyncReadExt,
@@ -367,7 +394,7 @@ mod tests {
     use url::Url;
 
     use super::ProposerService;
-    use crate::config::ProposerConfig;
+    use crate::{cli::Cli, config::ProposerConfig};
 
     const TEST_RPC_TIMEOUT: Duration = Duration::from_millis(150);
     const TEST_OUTER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -573,12 +600,13 @@ mod tests {
     #[tokio::test]
     async fn test_l1_tx_provider_respects_rpc_timeout_without_metrics() {
         let server = StallingRpcServer::start().await;
-        let l1_client =
-            L1Client::new(L1ClientConfig::new(server.url.clone()).with_timeout(TEST_RPC_TIMEOUT))
-                .unwrap();
+        let config = test_config(server.url.clone());
+        let tx_config =
+            TxManagerConfig { network_timeout: TEST_RPC_TIMEOUT, ..TxManagerConfig::default() };
         let cancel = CancellationToken::new();
         let provider =
-            ProposerService::build_l1_tx_provider(&l1_client, TEST_SENDER_ADDR, false, &cancel);
+            ProposerService::build_l1_tx_provider(&config, &tx_config, TEST_SENDER_ADDR, &cancel)
+                .unwrap();
 
         let err = tokio::time::timeout(TEST_OUTER_TIMEOUT, provider.get_chain_id())
             .await
@@ -599,13 +627,15 @@ mod tests {
     #[tokio::test]
     async fn test_l1_tx_provider_respects_rpc_timeout_with_balance_monitor() {
         let server = StallingRpcServer::start().await;
-        let l1_client =
-            L1Client::new(L1ClientConfig::new(server.url.clone()).with_timeout(TEST_RPC_TIMEOUT))
-                .unwrap();
+        let mut config = test_config(server.url.clone());
+        config.metrics.enabled = true;
+        let tx_config =
+            TxManagerConfig { network_timeout: TEST_RPC_TIMEOUT, ..TxManagerConfig::default() };
         let cancel = CancellationToken::new();
         let _cancel_guard = cancel.clone().drop_guard();
         let provider =
-            ProposerService::build_l1_tx_provider(&l1_client, TEST_SENDER_ADDR, true, &cancel);
+            ProposerService::build_l1_tx_provider(&config, &tx_config, TEST_SENDER_ADDR, &cancel)
+                .unwrap();
 
         server.wait_received("eth_getBalance").await;
         server.wait_closed("eth_getBalance").await;
@@ -622,5 +652,84 @@ mod tests {
         );
 
         cancel.cancel();
+    }
+    fn test_proposer_config() -> ProposerConfig {
+        let cli = Cli::try_parse_from([
+            "proposer",
+            "--prover-rpc",
+            "http://localhost:8080",
+            "--l1-eth-rpc",
+            "http://localhost:8545",
+            "--l2-eth-rpc",
+            "http://localhost:9545",
+            "--anchor-state-registry-addr",
+            "0x1234567890123456789012345678901234567890",
+            "--dispute-game-factory-addr",
+            "0x2234567890123456789012345678901234567890",
+            "--game-type",
+            "1",
+            "--rollup-rpc",
+            "http://localhost:7545",
+            "--dry-run",
+        ])
+        .expect("minimal cli should parse");
+        ProposerConfig::from_cli(cli).expect("minimal config should validate")
+    }
+
+    #[test]
+    fn driver_config_decouples_validation_timeout_from_tx_send_timeout() {
+        let mut config = test_proposer_config();
+        let proposer = Address::repeat_byte(0x11);
+
+        // Dry-run mode (no tx_manager) uses the dedicated validation timeout.
+        assert_eq!(
+            ProposerService::driver_config(&config, None).submit_timeout,
+            Some(ProposerService::DEFAULT_VALIDATION_TIMEOUT),
+        );
+
+        // Disabling tx_send_timeout (0s) must NOT disable pre-send validation timeout.
+        config.dry_run = false;
+        config.tx_manager =
+            Some(TxManagerConfig { tx_send_timeout: Duration::ZERO, ..TxManagerConfig::default() });
+        assert_eq!(
+            ProposerService::driver_config(&config, Some(proposer)).submit_timeout,
+            Some(ProposerService::DEFAULT_VALIDATION_TIMEOUT),
+        );
+
+        // Raising tx_send_timeout for L1 congestion must NOT inflate validation timeout.
+        config.tx_manager = Some(TxManagerConfig {
+            tx_send_timeout: Duration::from_mins(30),
+            ..TxManagerConfig::default()
+        });
+        assert_eq!(
+            ProposerService::driver_config(&config, Some(proposer)).submit_timeout,
+            Some(ProposerService::DEFAULT_VALIDATION_TIMEOUT),
+        );
+    }
+
+    #[test]
+    fn l1_tx_provider_builder_uses_max_timeout_and_honors_skip_tls_verify() {
+        let mut config = test_proposer_config();
+        config.rpc_timeout = Duration::from_secs(45);
+        config.skip_tls_verify = true;
+        let tx_config = TxManagerConfig {
+            network_timeout: Duration::from_secs(10),
+            ..TxManagerConfig::default()
+        };
+
+        let builder = ProposerService::l1_tx_provider_builder(&config, &tx_config);
+        assert_eq!(builder.timeout, Duration::from_secs(45));
+        assert!(builder.skip_tls_verify);
+
+        // When tx_config.network_timeout exceeds config.rpc_timeout, take the larger bound.
+        config.rpc_timeout = Duration::from_secs(10);
+        config.skip_tls_verify = false;
+        let tx_config = TxManagerConfig {
+            network_timeout: Duration::from_secs(60),
+            ..TxManagerConfig::default()
+        };
+        let builder = ProposerService::l1_tx_provider_builder(&config, &tx_config);
+        assert_eq!(builder.timeout, Duration::from_secs(60));
+        assert!(!builder.skip_tls_verify);
     }
 }

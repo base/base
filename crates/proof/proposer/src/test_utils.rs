@@ -6,6 +6,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use alloy_eips::BlockNumberOrTag;
@@ -209,6 +210,16 @@ pub struct MockDisputeGameFactory {
     pub init_bond: Mutex<U256>,
     /// When true, all `init_bonds()` calls return an error.
     pub init_bonds_should_fail: bool,
+    /// Optional fallback delay applied to `games()` calls when `games_delays` is empty.
+    pub games_delay: Option<Duration>,
+    /// Optional per-call ordered delays popped by `games()` calls.
+    pub games_delays: Mutex<VecDeque<Duration>>,
+    /// Total number of `games()` calls observed.
+    pub games_calls: AtomicUsize,
+    /// Optional delay applied to `init_bonds()` calls.
+    pub init_bonds_delay: Option<Duration>,
+    /// Total number of `init_bonds()` calls observed.
+    pub init_bonds_calls: AtomicUsize,
 }
 
 impl MockDisputeGameFactory {
@@ -227,6 +238,10 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
         unimplemented!("unused in proposer tests")
     }
     async fn init_bonds(&self, _: u32) -> Result<U256, ContractError> {
+        self.init_bonds_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(delay) = self.init_bonds_delay {
+            tokio::time::sleep(delay).await;
+        }
         if self.init_bonds_should_fail {
             return Err(ContractError::Validation(
                 "mock: simulated initBonds() RPC failure".into(),
@@ -243,6 +258,11 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
         root_claim: B256,
         extra_data: Bytes,
     ) -> Result<Address, ContractError> {
+        self.games_calls.fetch_add(1, Ordering::SeqCst);
+        let delay = self.games_delays.lock().unwrap().pop_front().or(self.games_delay);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         if self.games_should_fail {
             return Err(ContractError::Validation("mock: simulated games() RPC failure".into()));
         }
@@ -408,6 +428,8 @@ pub const TEST_IMPL_ADDRESS: Address = Address::repeat_byte(0xA1);
 pub struct MockAggregateVerifier {
     /// L1 head returned by `l1_head()`.
     pub l1_head: B256,
+    /// Optional delay applied before `l1_head()` returns.
+    pub l1_head_delay: Option<Duration>,
     /// Slow-cadence `BLOCK_INTERVAL`.
     pub block_interval: u64,
     /// Slow-cadence `INTERMEDIATE_BLOCK_INTERVAL`.
@@ -424,6 +446,7 @@ impl Default for MockAggregateVerifier {
     fn default() -> Self {
         Self {
             l1_head: B256::ZERO,
+            l1_head_delay: None,
             block_interval: 100,
             intermediate_block_interval: 100,
             fast_activation_block: u64::MAX,
@@ -480,6 +503,9 @@ impl AggregateVerifierClient for MockAggregateVerifier {
         unimplemented!("unused in proposer tests")
     }
     async fn l1_head(&self, _: Address) -> Result<B256, ContractError> {
+        if let Some(delay) = self.l1_head_delay {
+            tokio::time::sleep(delay).await;
+        }
         Ok(self.l1_head)
     }
     async fn read_block_interval(&self, _: Address) -> Result<u64, ContractError> {
@@ -859,6 +885,12 @@ pub struct MockOutputProposer {
     pub create_error: Mutex<Option<ProposerError>>,
     /// Error returned by the next `verify_proposal_proof` call.
     pub verify_error: Mutex<Option<ProposerError>>,
+    /// Optional delay applied inside `propose_output()`.
+    pub propose_delay: Option<Duration>,
+    /// Optional delay applied inside `verify_proposal_proof()`.
+    pub verify_delay: Option<Duration>,
+    /// Init bonds passed to `propose_output()`.
+    pub init_bonds: Mutex<Vec<U256>>,
 }
 
 impl MockOutputProposer {
@@ -875,8 +907,13 @@ impl OutputProposer for MockOutputProposer {
         _proposal: &Proposal,
         _parent_address: Address,
         _intermediate_roots: &[B256],
+        init_bond: U256,
     ) -> Result<(), ProposerError> {
         *self.created.lock().unwrap() += 1;
+        self.init_bonds.lock().unwrap().push(init_bond);
+        if let Some(delay) = self.propose_delay {
+            tokio::time::sleep(delay).await;
+        }
         if let Some(error) = self.create_error.lock().unwrap().take() {
             return Err(error);
         }
@@ -889,6 +926,9 @@ impl OutputProposer for MockOutputProposer {
         _proposal: &Proposal,
     ) -> Result<(), ProposerError> {
         self.verified.lock().unwrap().push(game_address);
+        if let Some(delay) = self.verify_delay {
+            tokio::time::sleep(delay).await;
+        }
         if let Some(error) = self.verify_error.lock().unwrap().take() {
             return Err(error);
         }

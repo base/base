@@ -51,6 +51,10 @@ confirmation.
 - **`NonceManager`** — lazy-initialized nonce cache with mutex-guarded allocation.
 - **`NonceGuard`** — RAII guard holding a reserved nonce; drop consumes it, or
   call `rollback()` on failure to return it for reuse.
+- **`NonceRollbackGuard`** — RAII wrapper via `NonceGuard::rollback_on_drop()` that rolls back
+  the reserved nonce on drop unless explicitly committed with `commit()`.
+- **`UnpublishedNonceGuard`** — synchronous drop guard used by `send_tx` to queue an unpublished
+  nonce for reuse if a send future is dropped mid-flight.
 - **`NonceState`** — snapshot of the current nonce state.
 
 ### Send state
