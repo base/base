@@ -219,10 +219,8 @@ where
             .block_info(BlockNumberOrTag::Latest)
             .await?
             .ok_or(FollowError::LocalBlockUnavailable(BlockNumberOrTag::Latest))?;
-        let Some(local_safe) = local.block_info(BlockNumberOrTag::Safe).await? else {
-            debug!(target: "follow", "Skipping safe/finalized update because local safe label is unavailable");
-            return Ok(());
-        };
+        let local_safe = local.block_info(BlockNumberOrTag::Safe).await?;
+        let local_safe_number = local_safe.map(|block| block.block_info.number).unwrap_or_default();
         let local_finalized = local.block_info(BlockNumberOrTag::Finalized).await?;
 
         // Read number and hash from the same response, matching op-node's `L2BlockRefByLabel`.
@@ -230,7 +228,7 @@ where
         let safe = Self::verified_local_block(
             &local,
             &source_safe,
-            local_safe.block_info.number,
+            local_safe_number,
             latest.block_info.number,
         )
         .await?;
@@ -238,7 +236,15 @@ where
             Self::log_l2_origin_validation(local.as_ref(), safe_block).await;
         }
 
-        let safe_limit = safe.as_ref().unwrap_or(&local_safe).block_info.number;
+        let Some(safe_limit) =
+            safe.as_ref().or(local_safe.as_ref()).map(|block| block.block_info.number)
+        else {
+            debug!(
+                target: "follow",
+                "Skipping finalized update because no local or verified safe label is available"
+            );
+            return Ok(());
+        };
 
         // Finalized floor at the local finalized head (never unwind), ceiling at the safe head.
         let source_finalized = source.get_block_info(BlockNumberOrTag::Finalized).await?;
@@ -1487,15 +1493,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn safe_and_finalized_update_skips_without_local_safe_label() {
+    async fn safe_and_finalized_update_bootstraps_without_local_safe_label() {
         let mut local = MockFollowLocalClient::new();
         local.expect_block_info().returning(|tag| {
             Ok(match tag {
                 BlockNumberOrTag::Latest => Some(block_info(10)),
-                BlockNumberOrTag::Safe => None,
+                BlockNumberOrTag::Safe | BlockNumberOrTag::Finalized => None,
+                BlockNumberOrTag::Number(number) => Some(block_info(number)),
                 _ => panic!("unexpected local block lookup: {tag:?}"),
             })
         });
+        local.expect_l1_block_hash().returning(|_| Ok(Some(B256::ZERO)));
+        let mut source = MockRemoteClient::new();
+        source
+            .expect_get_block_info()
+            .with(eq(BlockNumberOrTag::Safe))
+            .returning(|_| Ok(source_block_info(8)));
+        source
+            .expect_get_block_info()
+            .with(eq(BlockNumberOrTag::Finalized))
+            .returning(|_| Ok(source_block_info(5)));
         let engine = Arc::new(RecordingEngine {
             inserted: Mutex::new(Vec::new()),
             labels: Mutex::new(Vec::new()),
@@ -1504,7 +1521,39 @@ mod tests {
         let engine_for_update: Arc<dyn FollowEngine> = Arc::<RecordingEngine>::clone(&engine);
         FollowRuntime::<MockFollowLocalClient, MockRemoteClient, NoopProofGate>::update_safe_and_finalized(
             Arc::new(local),
-            Arc::new(MockRemoteClient::new()),
+            Arc::new(source),
+            engine_for_update,
+        )
+        .await
+        .expect("bootstrap labels");
+
+        assert_eq!(*engine.labels.lock().await, vec![(Some(8), Some(5))]);
+    }
+
+    #[tokio::test]
+    async fn safe_and_finalized_update_skips_finalized_when_safe_unverified() {
+        let mut local = MockFollowLocalClient::new();
+        local.expect_block_info().returning(|tag| {
+            Ok(match tag {
+                BlockNumberOrTag::Latest => Some(block_info(10)),
+                BlockNumberOrTag::Safe | BlockNumberOrTag::Finalized => None,
+                _ => panic!("unexpected local block lookup: {tag:?}"),
+            })
+        });
+        let mut source = MockRemoteClient::new();
+        source
+            .expect_get_block_info()
+            .with(eq(BlockNumberOrTag::Safe))
+            .returning(|_| Ok(source_block_info(12)));
+        let engine = Arc::new(RecordingEngine {
+            inserted: Mutex::new(Vec::new()),
+            labels: Mutex::new(Vec::new()),
+            delay: Duration::ZERO,
+        });
+        let engine_for_update: Arc<dyn FollowEngine> = Arc::<RecordingEngine>::clone(&engine);
+        FollowRuntime::<MockFollowLocalClient, MockRemoteClient, NoopProofGate>::update_safe_and_finalized(
+            Arc::new(local),
+            Arc::new(source),
             engine_for_update,
             &CancellationToken::new(),
         )
