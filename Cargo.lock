@@ -4938,6 +4938,7 @@ dependencies = [
  "base-mempool-actor",
  "base-mempool-check",
  "base-metrics",
+ "base-observability-events",
  "criterion",
  "metrics",
  "metrics-util",

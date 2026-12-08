@@ -23,6 +23,7 @@ alloy-signer-local = { workspace = true, optional = true }
 base-metrics.workspace = true
 base-mempool.workspace = true
 base-mempool-check.workspace = true
+base-observability-events.workspace = true
 base-common-l1-fees = { workspace = true, optional = true }
 base-common-genesis = { workspace = true, optional = true }
 base-common-consensus = { workspace = true, optional = true }
@@ -40,10 +41,15 @@ metrics.workspace = true
 metrics-util = { workspace = true, features = ["debugging"] }
 base-mempool-actor = { path = ".", features = ["test-utils"] }
 base-mempool-check = { workspace = true, features = ["test-utils"] }
+base-observability-events = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 
 [[test]]
 name = "actor"
+required-features = ["test-utils"]
+
+[[test]]
+name = "journal"
 required-features = ["test-utils"]
 
 [[test]]
@@ -57,11 +63,16 @@ required-features = ["test-utils"]
 
 [features]
 default = [ "metrics" ]
-metrics = [ "base-metrics/metrics", "dep:metrics" ]
+metrics = [
+	"base-metrics/metrics",
+	"base-observability-events/metrics",
+	"dep:metrics",
+]
 test-utils = [
 	"base-common-genesis?/test-utils",
 	"base-mempool-check/test-utils",
 	"base-mempool/test-utils",
+	"base-observability-events/test-utils",
 	"dep:alloy-consensus",
 	"dep:alloy-signer",
 	"dep:alloy-signer-local",
