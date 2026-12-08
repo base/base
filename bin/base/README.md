@@ -109,6 +109,34 @@ Useful sequencer-specific flags include:
   event the process journals, including `TXPOOL_SEND_RAW_TRANSACTION*` for transactions submitted
   to the sequencer directly.
 
+## `base ingress`
+
+`base ingress` runs the stateless transaction ingress: a JSON-RPC server that takes user
+transactions, refuses what it can refuse without chain state, and sends the rest to the builder
+RPC of every sequencer, answering with the leader's verdict. It holds no chain state, so any
+number of them can run side by side. The [ingress crate](../../crates/execution/mempool-ingress/README.md)
+describes what it serves and how it delivers.
+
+```sh
+base --chain sepolia ingress --ingress.sequencers <url>,<url>,<url>
+```
+
+- `--ingress.listen` is the server address (default `0.0.0.0:8545`); `GET /` answers 200 while
+  it listens.
+- `--ingress.sequencers` lists the builder RPCs of the copies that may lead; the first one that
+  leads answers the user.
+- `--ingress.observers` lists builder RPCs that get every transaction but never answer, such as
+  shadow builders.
+- `--validity-signature-mode` checks the signature over validity predicates (default
+  `verify-if-present`). The builders trust what the ingress sends, so this is the only place the
+  signature is verified: never set it weaker than the builders' own mode, and tighten it here
+  first. `off` must be given explicitly.
+- `--builder.transaction-events.*` journals what the ingress receives and what it fails to
+  deliver; only the journal flags apply, as the ingress journals whatever the leadership.
+
+The chain ID comes from the root `--chain`. On SIGINT or SIGTERM the ingress stops accepting,
+lets in-flight requests finish, and delivers what each copy's outbox still holds.
+
 ## `base dev`
 
 From a checkout, download a snapshot once (optional if you already have a disposable copy), then
