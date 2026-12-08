@@ -20,7 +20,7 @@ Core security, soundness, and consensus-consistency invariants for Base's protoc
 
 9. **Semantic version ordering and fail-closed layouts.** A node cannot satisfy a minimum protocol version in a layout it does not understand. For a recognized layout, compatibility follows major, minor, patch, and prerelease precedence, with a final release strictly above its prereleases and build metadata or reserved fields ignored.
 10. **Fail-closed halt before unsupported activations.** A node adopting on-chain upgrade schedules must refuse to start on an unsupported activation. A node adopting live schedule updates must stop before processing any block governed by an observed activation it cannot support, re-evaluating compatibility whenever the required protocol version changes even if timestamps do not. Once an impending unsupported activation is observed, a subsequent failed or empty L1 reread never withdraws it.
-11. **Malformed governance signals do not halt healthy nodes.** A schedule announcing a scheduled activation without a non-zero global minimum protocol version is malformed and rejected without halting an otherwise healthy live node. Explicit cancellations carry no version requirement so older nodes can still adopt them.
+11. **Malformed governance signals do not halt healthy nodes.** A schedule announcing a scheduled activation without a non-zero global minimum protocol version is malformed and rejected without halting an otherwise healthy live node. Explicit cancellations impose no protocol-version requirement of their own.
 
 ## Cross-layer consistency and activation transitions
 
