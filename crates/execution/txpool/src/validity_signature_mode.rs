@@ -3,6 +3,7 @@
 use std::{fmt, str::FromStr};
 
 use alloy_primitives::Signature;
+use base_mempool_check::SignatureMode;
 
 use crate::ValidityAuthorizationError;
 
@@ -59,6 +60,16 @@ impl FromStr for ValiditySignatureMode {
             "verify-if-present" => Ok(Self::VerifyIfPresent),
             "required" => Ok(Self::Required),
             _ => Err("expected off, verify-if-present, or required"),
+        }
+    }
+}
+
+impl From<ValiditySignatureMode> for SignatureMode {
+    fn from(mode: ValiditySignatureMode) -> Self {
+        match mode {
+            ValiditySignatureMode::Off => Self::Off,
+            ValiditySignatureMode::VerifyIfPresent => Self::VerifyIfPresent,
+            ValiditySignatureMode::Required => Self::Required,
         }
     }
 }

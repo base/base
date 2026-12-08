@@ -105,8 +105,9 @@ pub use builder::{
 
 mod wire;
 pub use wire::{
-    ExtensionError, InsertResponse, MempoolSnapshot, NoExtensions, ValidatedTransaction,
-    ValidatedTransactionExtensions, WireVerdict,
+    ExtensionError, InsertResponse, MempoolSnapshot, NoExtensions,
+    SendRawTransactionValidityOptions, ValidatedTransaction, ValidatedTransactionExtensions,
+    WireVerdict,
 };
 
 mod two_d_nonce_pool;

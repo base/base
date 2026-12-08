@@ -15,6 +15,8 @@ Also includes a `BuilderApiImpl` for builder-specific pool management.
 nodes use to forward transactions to a builder. `E` carries additional wire fields and defaults to
 `NoExtensions`, which encodes to exactly the same bytes as a struct without the field at all — so
 the default is wire-compatible in both directions with peers that predate the parameter.
+`SendRawTransactionValidityOptions` is the user-facing form of the predicates, the second
+parameter of `base_sendRawTransactionValidity`, shared by every server of that method.
 
 Downstream node builds substitute their own payload by implementing
 `ValidatedTransactionExtensions<T>`, then registering the generic monomorphizations:

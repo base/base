@@ -35,6 +35,9 @@ pub enum TransactionEventProducer {
     /// base-routing proxyd.
     #[serde(rename = "base-routing/proxyd")]
     BaseRoutingProxyd,
+    /// The stateless transaction ingress, `base ingress`.
+    #[serde(rename = "base-ingress")]
+    BaseIngress,
 }
 
 impl fmt::Display for TransactionEventProducer {
@@ -44,6 +47,7 @@ impl fmt::Display for TransactionEventProducer {
             Self::BaseBuilder => "base-builder",
             Self::IngressRpc => "ingress-rpc",
             Self::BaseRoutingProxyd => "base-routing/proxyd",
+            Self::BaseIngress => "base-ingress",
         };
         f.write_str(value)
     }

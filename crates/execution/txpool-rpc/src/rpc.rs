@@ -1,15 +1,16 @@
 //! RPC implementation for transaction submission, status queries, and pool management.
 
 use alloy_consensus::{BlockHeader, Typed2718};
-use alloy_primitives::{Address, Bytes, Signature, TxHash};
+use alloy_primitives::{Address, Bytes, TxHash};
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::BASE_TX_TYPE_ID;
 use base_common_genesis::RollupConfig;
 use base_execution_rpc::SequencerClient;
+pub use base_execution_txpool::SendRawTransactionValidityOptions;
 use base_execution_txpool::{
     BasePooledTransaction, DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES,
     TransactionValidity, ValidityAuthorization, ValidityPredicate, ValiditySignatureMetrics,
-    ValiditySignatureMode, deserialize_bounded_predicates,
+    ValiditySignatureMode,
 };
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -57,24 +58,6 @@ pub enum Status {
 pub struct TransactionStatusResponse {
     /// The status of the queried transaction.
     pub status: Status,
-}
-
-/// Options for `base_sendRawTransactionValidity` accompanying the raw transaction.
-///
-/// Unknown fields are rejected so a caller cannot pad the request body with
-/// irrelevant data, and `validity` is deserialized with a bounded visitor that
-/// aborts once the batch exceeds [`DEFAULT_MAX_VALIDITY_PREDICATES`], capping the
-/// allocation before the count is enforced by
-/// [`ValidityPredicate::validate_batch`].
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct SendRawTransactionValidityOptions {
-    /// Experimental predicates transported to builders alongside the transaction.
-    #[serde(deserialize_with = "deserialize_bounded_predicates")]
-    pub validity: Vec<ValidityPredicate>,
-    /// EIP-712 signature authorizing these predicates for the signed transaction hash.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub validity_signature: Option<Signature>,
 }
 
 /// RPC API for transaction status

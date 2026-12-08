@@ -1,13 +1,15 @@
 use core::fmt::Debug;
 
-use alloy_primitives::{Address, Bytes};
+use alloy_primitives::{Address, Bytes, Signature};
 use base_bundles::MeterBundleResponse;
 use base_mempool_actor::Verdict;
 use base_mempool_check::{PooledTx, Submission, Validity};
 use reth_transaction_pool::{PoolTransaction, ValidPoolTransaction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::{BasePooledTransaction, TransactionValidity};
+use crate::{
+    BasePooledTransaction, TransactionValidity, ValidityPredicate, deserialize_bounded_predicates,
+};
 
 /// Default extension payload for [`ValidatedTransaction`], contributing no
 /// additional wire fields.
@@ -136,6 +138,29 @@ impl From<&PooledTx> for ValidatedTransaction<TransactionValidity> {
             metering: None,
             extensions: TransactionValidity::from(tx.validity()),
         }
+    }
+}
+
+/// Options for `base_sendRawTransactionValidity` accompanying the raw transaction.
+///
+/// Unknown fields are rejected so a caller cannot pad the request body with
+/// irrelevant data, and `validity` is deserialized with a bounded visitor that
+/// aborts once the batch exceeds [`crate::DEFAULT_MAX_VALIDITY_PREDICATES`], capping the
+/// allocation before the count is enforced by [`ValidityPredicate::validate_batch`].
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct SendRawTransactionValidityOptions {
+    /// Experimental predicates transported to builders alongside the transaction.
+    #[serde(deserialize_with = "deserialize_bounded_predicates")]
+    pub validity: Vec<ValidityPredicate>,
+    /// EIP-712 signature authorizing these predicates for the signed transaction hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validity_signature: Option<Signature>,
+}
+
+impl From<SendRawTransactionValidityOptions> for TransactionValidity {
+    fn from(options: SendRawTransactionValidityOptions) -> Self {
+        Self { validity: options.validity, validity_signature: options.validity_signature }
     }
 }
 
