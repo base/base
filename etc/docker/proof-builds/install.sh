@@ -17,11 +17,11 @@ case "$component" in
         exit 0 ;;
     eif-tool) packages="ca-certificates git build-essential pkg-config libssl-dev" ;;
     nitro-cli) packages="ca-certificates git build-essential curl pkg-config libssl-dev" ;;
-    proposer) packages="git libclang-dev pkg-config curl build-essential mold protobuf-compiler" ;;
-    challenger|challenger-e2e) packages="git libclang-dev pkg-config curl build-essential mold protobuf-compiler libprotobuf-dev" ;;
-    registrar|nitro-host) packages="git libclang-dev pkg-config curl build-essential mold protobuf-compiler libssl-dev" ;;
-    prover-service) packages="git libclang-dev libssl-dev pkg-config curl build-essential mold protobuf-compiler" ;;
-    zk-host|snark-e2e) packages="git libclang-dev libssl-dev pkg-config curl build-essential cmake zlib1g-dev mold unzip wget" ;;
+    proposer) packages="git libclang-dev pkg-config curl build-essential protobuf-compiler" ;;
+    challenger|challenger-e2e) packages="git libclang-dev pkg-config curl build-essential protobuf-compiler libprotobuf-dev" ;;
+    registrar|nitro-host) packages="git libclang-dev pkg-config curl build-essential protobuf-compiler libssl-dev" ;;
+    prover-service) packages="git libclang-dev libssl-dev pkg-config curl build-essential protobuf-compiler" ;;
+    zk-host|snark-e2e) packages="git libclang-dev libssl-dev pkg-config curl build-essential cmake zlib1g-dev unzip wget" ;;
     *) echo "unknown install component: $component" >&2; exit 1 ;;
 esac
 apt-get update
