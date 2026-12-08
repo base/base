@@ -491,6 +491,7 @@ impl RollupNode {
         let (sequencer_actor, sequencer_admin_client) = if node_mode.is_sequencer() {
             let delayed_l1_provider = DelayedL1OriginSelectorProvider::new(
                 self.sequencer_l1_provider.clone(),
+                self.l1_config.engine_provider.clone(),
                 l1_head_updates_rx,
                 self.sequencer_config.l1_conf_delay,
             );
