@@ -42,6 +42,14 @@ use revm_inspectors::transfer::TransferInspector;
 
 use crate::{BaseEthApi, BaseEthApiError, eth::RpcNodeCore};
 
+/// Rejects base fees that the execution environment cannot represent.
+fn ensure_base_fee_fits(overrides: Option<&BlockOverrides>) -> Result<(), EthApiError> {
+    if overrides.and_then(|block| block.base_fee).is_some_and(|fee| fee > U256::from(u64::MAX)) {
+        return Err(EthApiError::InvalidParams("baseFeePerGas exceeds u64::MAX".into()));
+    }
+    Ok(())
+}
+
 impl<N, Rpc> EthCall for BaseEthApi<N, Rpc>
 where
     N: RpcNodeCore,
@@ -281,6 +289,7 @@ where
         at: BlockId,
         overrides: EvmOverrides,
     ) -> Result<U256, Self::Error> {
+        ensure_base_fee_fits(overrides.block.as_deref())?;
         let (evm_env, at, forecast) = BasePendingForecast::evm_env_at(self, at).await?;
         self.spawn_blocking_io_fut(async move |this| {
             let state = this.state_at_block_id(at).await?;
@@ -324,6 +333,7 @@ where
         at: BlockId,
         overrides: EvmOverrides,
     ) -> Result<ResultAndState<HaltReasonFor<Self::Evm>>, Self::Error> {
+        ensure_base_fee_fits(overrides.block.as_deref())?;
         let permit =
             self.acquire_owned_blocking_io().await.map_err(|_| EthApiError::InternalEthError)?;
         let guard = CancelOnDrop::default();
@@ -428,6 +438,7 @@ where
 
     for mut block in blocks {
         let overrides = block.block_overrides.get_or_insert_with(BlockOverrides::default);
+        ensure_base_fee_fits(Some(overrides))?;
         let target_number = if let Some(number) = overrides.number {
             u64::try_from(number).unwrap_or(u64::MAX)
         } else {
@@ -501,12 +512,155 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use alloy_consensus::Header;
     use base_common_chains::BaseUpgrade;
+    use base_common_consensus::BasePrimitives;
+    use base_common_rpc_types::BaseRpcTypes;
     use base_execution_chainspec::BaseChainSpecBuilder;
+    use base_execution_evm::BaseEvmConfig;
+    use base_execution_txpool::BasePooledTransaction;
     use reth_chainspec::ForkCondition;
+    use reth_network_api::noop::NoopNetwork;
+    use reth_provider::test_utils::MockEthProvider;
+    use reth_rpc::EthApi;
+    use reth_rpc_convert::RpcConverter;
+    use reth_rpc_eth_api::node::RpcNodeCoreAdapter;
+    use reth_transaction_pool::noop::NoopTransactionPool;
 
     use super::*;
+    use crate::{
+        BaseTimeCache,
+        eth::{receipt::BaseReceiptConverter, transaction::BaseTxInfoMapper},
+    };
+
+    type TestProvider = MockEthProvider<BasePrimitives, BaseChainSpec>;
+    type TestEvmConfig = BaseEvmConfig<BaseChainSpec>;
+    type TestNode = RpcNodeCoreAdapter<
+        TestProvider,
+        NoopTransactionPool<BasePooledTransaction>,
+        NoopNetwork,
+        TestEvmConfig,
+    >;
+    type TestRpcConvert = RpcConverter<
+        BaseRpcTypes,
+        TestEvmConfig,
+        BaseReceiptConverter<TestProvider>,
+        (),
+        BaseTxInfoMapper<TestProvider>,
+    >;
+
+    /// Builds an API with no stored headers to distinguish validation from state loading.
+    fn test_api() -> BaseEthApi<TestNode, TestRpcConvert> {
+        let provider =
+            MockEthProvider::<BasePrimitives>::new().with_chain_spec(BaseChainSpec::mainnet());
+        let base_time = BaseTimeCache::default();
+        let converter =
+            RpcConverter::new(BaseReceiptConverter::new(provider.clone(), base_time.clone()))
+                .with_mapper(BaseTxInfoMapper::new(provider.clone(), base_time.clone()));
+        let inner = EthApi::builder(
+            provider,
+            NoopTransactionPool::new(),
+            NoopNetwork::default(),
+            BaseEvmConfig::base(Arc::new(BaseChainSpec::mainnet())),
+        )
+        .with_rpc_converter(converter)
+        .build_inner();
+        BaseEthApi::new(inner, None, U256::ZERO, base_time)
+    }
+
+    /// Checks call validation before state loading at both literal boundary values.
+    #[tokio::test]
+    async fn call_entry_point_base_fee() {
+        let api = test_api();
+        for (fee, rejected) in
+            [(18_446_744_073_709_551_616_u128, true), (18_446_744_073_709_551_615_u128, false)]
+        {
+            let overrides = EvmOverrides::new(
+                None,
+                Some(Box::new(BlockOverrides {
+                    base_fee: Some(U256::from(fee)),
+                    ..Default::default()
+                })),
+            );
+            let result =
+                api.transact_call_at(Default::default(), BlockId::latest(), overrides).await;
+            assert_eq!(
+                matches!(result, Err(BaseEthApiError::Eth(EthApiError::InvalidParams(ref message))) if message == "baseFeePerGas exceeds u64::MAX"),
+                rejected,
+                "eth_call must reject only the oversized base fee {fee}: {result:?}"
+            );
+        }
+    }
+
+    /// Checks estimation validation before state loading at both literal boundary values.
+    #[tokio::test]
+    async fn estimate_entry_point_base_fee() {
+        let api = test_api();
+        for (fee, rejected) in
+            [(18_446_744_073_709_551_616_u128, true), (18_446_744_073_709_551_615_u128, false)]
+        {
+            let overrides = EvmOverrides::new(
+                None,
+                Some(Box::new(BlockOverrides {
+                    base_fee: Some(U256::from(fee)),
+                    ..Default::default()
+                })),
+            );
+            let result = EstimateCall::estimate_gas_at(
+                &api,
+                Default::default(),
+                BlockId::latest(),
+                overrides,
+            )
+            .await;
+            assert_eq!(
+                matches!(result, Err(BaseEthApiError::Eth(EthApiError::InvalidParams(ref message))) if message == "baseFeePerGas exceeds u64::MAX"),
+                rejected,
+                "eth_estimateGas must reject only the oversized base fee {fee}: {result:?}"
+            );
+        }
+    }
+
+    /// Rejects base fees that cannot be represented by the execution environment.
+    #[test]
+    fn simulate_rejects_oversized_base_fee() {
+        let parent = SealedHeader::seal_slow(Header::default());
+        let blocks = vec![SimBlock::<()> {
+            block_overrides: Some(BlockOverrides {
+                base_fee: Some(U256::from(18_446_744_073_709_551_616_u128)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        let result = sanitize_base_chain(blocks, &parent, 0, 0, None, 256);
+        assert!(
+            matches!(result, Err(EthApiError::InvalidParams(ref message)) if message == "baseFeePerGas exceeds u64::MAX"),
+            "oversized baseFeePerGas must return the exact invalid-parameters error: {result:?}"
+        );
+    }
+
+    /// Keeps the largest representable base fee unchanged.
+    #[test]
+    fn simulate_accepts_maximum_base_fee() {
+        let parent = SealedHeader::seal_slow(Header::default());
+        let blocks = vec![SimBlock::<()> {
+            block_overrides: Some(BlockOverrides {
+                base_fee: Some(U256::from(18_446_744_073_709_551_615_u128)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        let result = sanitize_base_chain(blocks, &parent, 0, 0, None, 256)
+            .expect("maximum u64 base fee must remain valid");
+        assert_eq!(result.len(), 1, "exactly one block must remain");
+        assert_eq!(
+            result[0].block_overrides.as_ref().unwrap().base_fee,
+            Some(U256::from(18_446_744_073_709_551_615_u128)),
+            "maximum base fee must remain unchanged"
+        );
+    }
 
     fn denim_spec() -> BaseChainSpec {
         BaseChainSpecBuilder::base_mainnet()
