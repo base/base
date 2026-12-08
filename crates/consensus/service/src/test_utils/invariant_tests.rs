@@ -57,13 +57,14 @@ async fn v2_bootstrap_consistency() {
         .spawn_node(
             NodeMode::Validator,
             HarnessBuilder::new()
+                .with_reset_recovery_support()
                 .with_initial_safedb([SafeHeadResponse {
                     l1_block: initial_safe.id(),
                     safe_head: initial_safe.id(),
                 }])
                 .with_scripted_el_responses([
                     syncing_fcu(),
-                    syncing_fcu(),
+                    valid_fcu(),
                     valid_fcu(),
                     valid_fcu(),
                     valid_fcu(),
@@ -93,6 +94,8 @@ async fn v2_bootstrap_consistency() {
     }
 
     fake_l1.extend(block(4, hash_for(3), hash_for(4), 4)).await;
+    driver.tick(20).await;
+    fake_l1.extend(block(5, hash_for(4), hash_for(5), 5)).await;
 
     let mut saw_transition_to_derived_progress = false;
     let mut transition_count = 0_u64;
