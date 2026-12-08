@@ -722,6 +722,7 @@ impl ProofRequesterProvider for MockProofRequester {
                 status: ProofStatus::Failed,
                 error_message: Some(message.clone()),
                 result: None,
+                generation: None,
             });
         }
 
@@ -777,6 +778,7 @@ impl ProofRequesterProvider for MockProofRequester {
                 tee_kind: TeeKind::AwsNitro,
                 tee_signer: Address::repeat_byte(0x11),
             })),
+            generation: None,
         })
     }
 

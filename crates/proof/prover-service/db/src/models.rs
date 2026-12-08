@@ -190,6 +190,8 @@ pub enum DeleteProofRequestOutcome {
     NotFound,
     /// The proof request exists but is not terminal.
     NotCompleted(ProofStatus),
+    /// The proof request is terminal, but its status or generation no longer matches the guard.
+    Stale(ProofStatus),
 }
 
 /// Errors returned while creating proof requests.
@@ -435,6 +437,8 @@ pub struct ProofRequest {
     pub completed_at: Option<DateTime<Utc>>,
     /// Number of times this request has been retried after getting stuck.
     pub retry_count: i32,
+    /// Monotonic sequence-backed generation token, incremented on creation and in-place requeues.
+    pub generation: i64,
 }
 
 /// Receipt-free proof request row used by list endpoints.

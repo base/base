@@ -283,8 +283,9 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
     /// still available, this spends it, inspects the session with `get_proof`, and
     /// resubmits the request once:
     ///
-    /// - A failed session is deleted first. A delete refused because the session is
-    ///   no longer terminal means another replica requeued it, so the resubmission
+    /// - A failed session is deleted first with `expected_status: Failed` and the observed
+    ///   `expected_generation`. A delete refused with `FAILED_PRECONDITION` means another
+    ///   replica already requeued, recreated, or completed the session, so the resubmission
     ///   replays that session.
     /// - A failed session whose error is the cancellation message was cancelled by
     ///   a requester. It is neither deleted nor resubmitted, which preserves the
@@ -294,11 +295,6 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
     /// - A missing session was already deleted; the resubmission creates it again.
     ///
     /// An inspection or delete failure also returns the original refusal.
-    ///
-    /// The delete has no failed-only precondition on the server, so a narrow race
-    /// remains: if another replica deletes, resubmits, and finishes the session
-    /// between this `get_proof` and this delete, the delete removes its succeeded
-    /// result and the resubmission proves the session again.
     async fn prove_block_range(
         proof_requester: &P,
         request: ProveBlockRangeRequest,
@@ -320,7 +316,11 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                     return Err(error);
                 }
                 match proof_requester
-                    .delete_proof_request(DeleteProofRequest { session_id: session_id.clone() })
+                    .delete_proof_request(DeleteProofRequest {
+                        session_id: session_id.clone(),
+                        expected_status: Some(ProofStatus::Failed),
+                        expected_generation: response.generation,
+                    })
                     .await
                 {
                     Ok(()) => info!(

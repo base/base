@@ -340,6 +340,7 @@ mod tests {
             updated_at: now,
             completed_at: Some(now),
             retry_count: 0,
+            generation: 1,
         }
     }
 

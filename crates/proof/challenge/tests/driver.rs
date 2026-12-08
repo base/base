@@ -29,8 +29,9 @@ use base_proof_submission::test_utils::SnarkReceiptFixture;
 use base_protocol::OutputRoot;
 use base_prover_service_client::ProverServiceClientError;
 use base_prover_service_protocol::{
-    PROOF_REQUEST_CANCELLED_MESSAGE, ProofRequestKind, ProofResult as ApiProofResult, ProofStatus,
-    TeeKind, TeeProofResult, ZkBackend, ZkProofRequest, ZkVm,
+    DeleteProofRequest, PROOF_REQUEST_CANCELLED_MESSAGE, ProofRequestKind,
+    ProofResult as ApiProofResult, ProofStatus, TeeKind, TeeProofResult, ZkBackend, ZkProofRequest,
+    ZkVm,
 };
 use base_tx_manager::TxManagerError;
 use rstest::rstest;
@@ -679,12 +680,21 @@ fn zk_driver(
 #[tokio::test]
 async fn test_step_retry_exhausted_zk_session_is_reset_and_resubmitted() {
     let zk = scripted_zk_prover(&[EXHAUSTED], &[Ok(ProofStatus::Failed)]);
+    zk.state.lock().unwrap().generation = Some(42);
     let factory = single_game_factory();
     let tx = default_tx_manager();
     let mut driver = zk_driver(&zk, &factory, &tx);
 
     driver.step().await.unwrap();
     assert_eq!(zk.state.lock().unwrap().delete_log, vec![zk_session()]);
+    assert_eq!(
+        zk.state.lock().unwrap().delete_requests,
+        vec![DeleteProofRequest {
+            session_id: zk_session(),
+            expected_status: Some(ProofStatus::Failed),
+            expected_generation: Some(42),
+        }],
+    );
     assert_zk_requests(&zk, 2);
     assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
 
@@ -698,12 +708,21 @@ async fn test_step_retry_exhausted_zk_session_is_reset_and_resubmitted() {
 #[tokio::test]
 async fn test_step_retry_exhausted_tee_session_is_reset_and_resubmitted() {
     let prover = exhausted_tee_prover(&[Ok(ProofStatus::Failed)]);
+    prover.state.lock().unwrap().generation = Some(99);
     let factory = single_game_factory();
     let tx = default_tx_manager();
     let mut driver = tee_driver(&prover, &factory, &tx);
 
     driver.step().await.unwrap();
     assert_eq!(prover.state.lock().unwrap().delete_log, vec![tee_session()]);
+    assert_eq!(
+        prover.state.lock().unwrap().delete_requests,
+        vec![DeleteProofRequest {
+            session_id: tee_session(),
+            expected_status: Some(ProofStatus::Failed),
+            expected_generation: Some(99),
+        }],
+    );
     assert_tee_requests(&prover, 2);
     assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
 

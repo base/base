@@ -163,6 +163,18 @@ pub struct CancelProofRequest {
 pub struct DeleteProofRequest {
     /// Proof session identifier.
     pub session_id: String,
+    /// Optional terminal status the caller observed before requesting deletion.
+    ///
+    /// Optional for rolling-upgrade compatibility with older callers and manual
+    /// administrative deletes (such as `basectl`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_status: Option<ProofStatus>,
+    /// Optional opaque monotonic generation token the caller observed before requesting deletion.
+    ///
+    /// Optional for rolling-upgrade compatibility with older callers and manual
+    /// administrative deletes (such as `basectl`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
 }
 
 /// Request to delete completed TEE proofs produced by one signer.
@@ -383,6 +395,13 @@ pub struct GetProofResponse {
     /// Proof result, present only after the proof succeeds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<ProofResult>,
+    /// Opaque monotonic generation token for the proof request, used to guard subsequent cleanup
+    /// requests.
+    ///
+    /// Optional for rolling-upgrade compatibility with older servers that do not populate this
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
 }
 
 /// Request to list submitted proofs.
@@ -1161,6 +1180,77 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn delete_proof_request_serde_round_trip_and_optional_guards() {
+        let unguarded = DeleteProofRequest {
+            session_id: "session-1".to_owned(),
+            expected_status: None,
+            expected_generation: None,
+        };
+        let unguarded_json = serde_json::to_value(&unguarded).expect("should serialize");
+        assert_eq!(unguarded_json, json!({ "session_id": "session-1" }));
+        let decoded_legacy: DeleteProofRequest = serde_json::from_value(json!({
+            "session_id": "session-1"
+        }))
+        .expect("legacy JSON without guard fields should deserialize");
+        assert_eq!(decoded_legacy, unguarded);
+
+        let guarded = DeleteProofRequest {
+            session_id: "session-2".to_owned(),
+            expected_status: Some(ProofStatus::Failed),
+            expected_generation: Some(42),
+        };
+        let guarded_json = serde_json::to_value(&guarded).expect("should serialize");
+        assert_eq!(
+            guarded_json,
+            json!({
+                "session_id": "session-2",
+                "expected_status": "failed",
+                "expected_generation": 42,
+            })
+        );
+        let decoded_guarded: DeleteProofRequest =
+            serde_json::from_value(guarded_json).expect("guarded JSON should deserialize");
+        assert_eq!(decoded_guarded, guarded);
+    }
+
+    #[test]
+    fn get_proof_response_serde_round_trip_and_optional_generation() {
+        let legacy = GetProofResponse {
+            status: ProofStatus::Queued,
+            error_message: None,
+            result: None,
+            generation: None,
+        };
+        let legacy_json = serde_json::to_value(&legacy).expect("should serialize");
+        assert_eq!(legacy_json, json!({ "status": "queued" }));
+        let decoded_legacy: GetProofResponse = serde_json::from_value(json!({
+            "status": "queued"
+        }))
+        .expect("legacy JSON without generation should deserialize");
+        assert_eq!(decoded_legacy, legacy);
+
+        let with_generation = GetProofResponse {
+            status: ProofStatus::Failed,
+            error_message: Some("worker lease expired".to_owned()),
+            result: None,
+            generation: Some(99),
+        };
+        let with_generation_json =
+            serde_json::to_value(&with_generation).expect("should serialize");
+        assert_eq!(
+            with_generation_json,
+            json!({
+                "status": "failed",
+                "error_message": "worker lease expired",
+                "generation": 99,
+            })
+        );
+        let decoded: GetProofResponse = serde_json::from_value(with_generation_json)
+            .expect("response with generation should deserialize");
+        assert_eq!(decoded, with_generation);
     }
 
     fn tee_proposal(byte: u8, l2_block_number: u64) -> Proposal {

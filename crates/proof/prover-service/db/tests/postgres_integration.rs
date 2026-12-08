@@ -936,8 +936,10 @@ async fn test_delete_proof_request_by_session_id_deletes_terminal_rows() {
         .await
         .unwrap();
 
-        let outcome =
-            repo.delete_proof_request_by_session_id(&explicit_id.to_string()).await.unwrap();
+        let outcome = repo
+            .delete_proof_request_by_session_id(&explicit_id.to_string(), None, None)
+            .await
+            .unwrap();
         assert_eq!(outcome, DeleteProofRequestOutcome::Deleted);
         assert!(repo.get(explicit_id).await.unwrap().is_none());
 
@@ -950,6 +952,12 @@ async fn test_delete_proof_request_by_session_id_deletes_terminal_rows() {
         .unwrap();
         assert_eq!(outbox_count, 0);
     }
+
+    let missing = repo
+        .delete_proof_request_by_session_id(&Uuid::new_v4().to_string(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(missing, DeleteProofRequestOutcome::NotFound);
 }
 
 #[tokio::test]
@@ -964,8 +972,140 @@ async fn test_delete_proof_request_by_session_id_rejects_non_terminal_row() {
     let first = repo.create_for_worker_queue(req, TEST_MAX_PROOF_RETRIES, true).await.unwrap();
     assert!(matches!(first, CreateProofRequestOutcome::Created(id) if id == explicit_id));
 
-    let outcome = repo.delete_proof_request_by_session_id(&explicit_id.to_string()).await.unwrap();
+    let outcome = repo
+        .delete_proof_request_by_session_id(&explicit_id.to_string(), None, None)
+        .await
+        .unwrap();
     assert_eq!(outcome, DeleteProofRequestOutcome::NotCompleted(ProofStatus::Created));
+    assert!(repo.get(explicit_id).await.unwrap().is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_delete_proof_request_by_session_id_rejects_stale_status_and_generation() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+
+    let explicit_id = Uuid::new_v4();
+    let session_id = explicit_id.to_string();
+    let mut req = compressed_request();
+    set_request_session_id(&mut req, session_id.clone());
+
+    let first =
+        repo.create_for_worker_queue(req.clone(), TEST_MAX_PROOF_RETRIES, true).await.unwrap();
+    assert!(matches!(first, CreateProofRequestOutcome::Created(id) if id == explicit_id));
+    let gen_a = u64::try_from(repo.get(explicit_id).await.unwrap().unwrap().generation).unwrap();
+
+    // Fail generation A, then requeue in place via `create_for_worker_queue` and verify generation advances.
+    sqlx::query(
+        "UPDATE proof_requests SET status = 'FAILED', job_status = 'FAILED', \
+         error_message = 'lease expired', completed_at = NOW() WHERE id = $1",
+    )
+    .bind(explicit_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let requeued =
+        repo.create_for_worker_queue(req.clone(), TEST_MAX_PROOF_RETRIES, true).await.unwrap();
+    assert!(matches!(requeued, CreateProofRequestOutcome::Requeued(id) if id == explicit_id));
+    let gen_requeued =
+        u64::try_from(repo.get(explicit_id).await.unwrap().unwrap().generation).unwrap();
+    assert!(gen_requeued > gen_a, "in-place requeue must advance generation");
+
+    // Simulate a stuck PENDING request retried via `retry_or_fail_stuck_request` and verify generation advances again.
+    sqlx::query("UPDATE proof_requests SET status = 'PENDING' WHERE id = $1")
+        .bind(explicit_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let stuck_retry = repo
+        .retry_or_fail_stuck_request(explicit_id, TEST_MAX_PROOF_RETRIES, "stuck in PENDING")
+        .await
+        .unwrap();
+    assert!(matches!(stuck_retry, RetryOutcome::Retried));
+    let gen_stuck_retried =
+        u64::try_from(repo.get(explicit_id).await.unwrap().unwrap().generation).unwrap();
+    assert!(gen_stuck_retried > gen_requeued, "stuck-request retry must advance generation");
+
+    sqlx::query(
+        "UPDATE proof_requests SET status = 'SUCCEEDED', job_status = 'SUCCEEDED', \
+         result_payload = '{}'::jsonb, completed_at = NOW() WHERE id = $1",
+    )
+    .bind(explicit_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Stale Failed cleanup must not delete the newly Succeeded row.
+    let stale_status = repo
+        .delete_proof_request_by_session_id(&session_id, Some(ProofStatus::Failed), Some(gen_a))
+        .await
+        .unwrap();
+    assert_eq!(stale_status, DeleteProofRequestOutcome::Stale(ProofStatus::Succeeded));
+    assert!(repo.get(explicit_id).await.unwrap().is_some());
+
+    // Stale generation must not delete even if expected_status matches.
+    let stale_requeue = repo
+        .delete_proof_request_by_session_id(
+            &session_id,
+            Some(ProofStatus::Succeeded),
+            Some(gen_requeued),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_requeue, DeleteProofRequestOutcome::Stale(ProofStatus::Succeeded));
+    assert!(repo.get(explicit_id).await.unwrap().is_some());
+
+    // Status-only rolling-upgrade guard must reject a Succeeded row and preserve it.
+    let stale_status_only = repo
+        .delete_proof_request_by_session_id(&session_id, Some(ProofStatus::Failed), None)
+        .await
+        .unwrap();
+    assert_eq!(stale_status_only, DeleteProofRequestOutcome::Stale(ProofStatus::Succeeded));
+    assert!(repo.get(explicit_id).await.unwrap().is_some());
+
+    // Generation-only guard must reject a newer-generation terminal row and preserve it.
+    let stale_generation_only = repo
+        .delete_proof_request_by_session_id(&session_id, None, Some(gen_requeued))
+        .await
+        .unwrap();
+    assert_eq!(stale_generation_only, DeleteProofRequestOutcome::Stale(ProofStatus::Succeeded));
+    assert!(repo.get(explicit_id).await.unwrap().is_some());
+
+    // Delete with the matching status and generation, then recreate the same UUID session_id.
+    let deleted = repo
+        .delete_proof_request_by_session_id(
+            &session_id,
+            Some(ProofStatus::Succeeded),
+            Some(gen_stuck_retried),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted, DeleteProofRequestOutcome::Deleted);
+
+    let recreated = repo.create_for_worker_queue(req, TEST_MAX_PROOF_RETRIES, true).await.unwrap();
+    assert!(matches!(recreated, CreateProofRequestOutcome::Created(id) if id == explicit_id));
+    let gen_b = u64::try_from(repo.get(explicit_id).await.unwrap().unwrap().generation).unwrap();
+    assert!(gen_b > gen_stuck_retried, "recreated row must receive a strictly greater generation");
+    sqlx::query(
+        "UPDATE proof_requests SET status = 'SUCCEEDED', job_status = 'SUCCEEDED', \
+         result_payload = '{}'::jsonb, completed_at = NOW() WHERE id = $1",
+    )
+    .bind(explicit_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Retried delete from gen A must not delete recreated gen B even though UUID id matches.
+    let stale_retry = repo
+        .delete_proof_request_by_session_id(
+            &session_id,
+            Some(ProofStatus::Succeeded),
+            Some(gen_stuck_retried),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_retry, DeleteProofRequestOutcome::Stale(ProofStatus::Succeeded));
     assert!(repo.get(explicit_id).await.unwrap().is_some());
 }
 
@@ -1303,6 +1443,7 @@ async fn test_abandon_proof_job_requeues_then_terminally_fails_with_fencing() {
     let mut request = compressed_request();
     set_request_session_id(&mut request, session_id.clone());
     let id = repo.create(request).await.unwrap();
+    let initial_generation = repo.get(id).await.unwrap().expect("created row").generation;
     let first = repo
         .claim_next_proof_job(compressed_claim("abandon-worker-a", 2))
         .await
@@ -1351,6 +1492,11 @@ async fn test_abandon_proof_job_requeues_then_terminally_fails_with_fencing() {
     assert_eq!(requeued.job_status, ProofJobStatus::Pending);
     assert!(requeued.lock_id.is_none());
     assert!(requeued.error_message.is_none());
+    let requeued_generation = repo.get(id).await.unwrap().expect("requeued row").generation;
+    assert!(
+        requeued_generation > initial_generation,
+        "non-exhausted abandon must advance generation"
+    );
     assert_eq!(
         repo.get_active_session(&session_id, SessionType::Stark)
             .await
@@ -1397,6 +1543,11 @@ async fn test_abandon_proof_job_requeues_then_terminally_fails_with_fencing() {
     assert_eq!(failed.job_status, ProofJobStatus::Failed);
     assert_eq!(failed.attempt, 2);
     assert_eq!(failed.error_message.as_deref(), Some("final generation failure"));
+    let failed_generation = repo.get(id).await.unwrap().expect("failed row").generation;
+    assert_eq!(
+        failed_generation, requeued_generation,
+        "exhausted abandon must preserve generation"
+    );
     assert!(repo.get_active_session(&session_id, SessionType::Stark).await.unwrap().is_none());
     let sessions = repo.get_sessions_for_request(id).await.unwrap();
     assert_eq!(sessions.len(), 1);

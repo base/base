@@ -806,6 +806,8 @@ pub struct MockZkProofState {
     pub omit_result_on_success: bool,
     /// Error message returned when status is `Failed`.
     pub error_message: Option<String>,
+    /// Generation returned by `get_proof`.
+    pub generation: Option<u64>,
     /// Every [`ProveBlockRangeRequest`] received by `prove_block_range`, in call order.
     pub prove_block_range_log: Vec<ProveBlockRangeRequest>,
     /// JSON-RPC error codes returned by successive `prove_block_range` calls, in order.
@@ -813,6 +815,8 @@ pub struct MockZkProofState {
     pub prove_error_codes: VecDeque<i32>,
     /// Session id of every `delete_proof_request` call, in call order.
     pub delete_log: Vec<String>,
+    /// Full [`DeleteProofRequest`] received by each `delete_proof_request` call, in call order.
+    pub delete_requests: Vec<DeleteProofRequest>,
     /// JSON-RPC error codes returned by successive `delete_proof_request` calls, in order.
     /// Calls succeed once the queue is empty.
     pub delete_error_codes: VecDeque<i32>,
@@ -883,9 +887,11 @@ impl Default for MockZkProofState {
             result: None,
             omit_result_on_success: false,
             error_message: None,
+            generation: None,
             prove_block_range_log: Vec::new(),
             prove_error_codes: VecDeque::new(),
             delete_log: Vec::new(),
+            delete_requests: Vec::new(),
             delete_error_codes: VecDeque::new(),
             get_proof_results: HashMap::new(),
             session_requesters: HashMap::new(),
@@ -944,6 +950,7 @@ impl ProofRequesterProvider for MockZkProofProvider {
             status: state.proof_status,
             error_message: state.error_message,
             result,
+            generation: state.generation,
         })
     }
 
@@ -952,7 +959,8 @@ impl ProofRequesterProvider for MockZkProofProvider {
         request: DeleteProofRequest,
     ) -> Result<(), ProverServiceClientError> {
         let mut state = self.state.lock().unwrap();
-        state.delete_log.push(request.session_id);
+        state.delete_log.push(request.session_id.clone());
+        state.delete_requests.push(request);
         if let Some(code) = state.delete_error_codes.pop_front() {
             return Err(MockZkProofState::rpc_error(code));
         }

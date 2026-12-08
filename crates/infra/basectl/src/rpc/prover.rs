@@ -755,7 +755,7 @@ mod tests {
                 .expect("status lock should not be poisoned")
                 .pop_front()
                 .unwrap_or(self.last_status);
-            Ok(GetProofResponse { status, error_message: None, result: None })
+            Ok(GetProofResponse { status, error_message: None, result: None, generation: None })
         }
 
         async fn cancel_proof_request(&self, _request: CancelProofRequest) -> RpcResult<()> {

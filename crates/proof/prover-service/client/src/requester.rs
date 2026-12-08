@@ -368,6 +368,7 @@ mod tests {
     enum ScriptedOutcome {
         Retryable,
         Fatal,
+        FailedPrecondition,
         Success,
     }
 
@@ -479,6 +480,14 @@ mod tests {
         ErrorObjectOwned::owned(ErrorCode::InvalidParams.code(), message.into(), None::<()>)
     }
 
+    fn failed_precondition_error(message: impl Into<String>) -> ErrorObjectOwned {
+        ErrorObjectOwned::owned(
+            ProverServiceClientError::ERROR_FAILED_PRECONDITION,
+            message.into(),
+            None::<()>,
+        )
+    }
+
     fn fast_retry_config() -> RetryConfig {
         RetryConfig::new(3, Duration::from_millis(1), Duration::from_millis(1))
     }
@@ -501,6 +510,9 @@ mod tests {
                 Some(ScriptedOutcome::Fatal) => {
                     Err(invalid_params_error("scripted prove_block_range fatal failure"))
                 }
+                Some(ScriptedOutcome::FailedPrecondition) => {
+                    Err(failed_precondition_error("scripted prove_block_range failed precondition"))
+                }
                 None | Some(ScriptedOutcome::Success) => {
                     Ok(ProveBlockRangeResponse { session_id: request.proof.session_id })
                 }
@@ -516,6 +528,12 @@ mod tests {
             if let Some(ScriptedOutcome::Fatal) = scripted {
                 return Err(invalid_params_error(format!(
                     "session_id {} is invalid",
+                    request.session_id
+                )));
+            }
+            if let Some(ScriptedOutcome::FailedPrecondition) = scripted {
+                return Err(failed_precondition_error(format!(
+                    "session_id {} failed precondition",
                     request.session_id
                 )));
             }
@@ -535,6 +553,7 @@ mod tests {
                     proof: vec![0xab, 0xcd].into(),
                     execution_stats: None,
                 })),
+                generation: None,
             })
         }
 
@@ -557,6 +576,9 @@ mod tests {
                 Some(ScriptedOutcome::Fatal) => {
                     Err(invalid_params_error("scripted delete_proof_request fatal failure"))
                 }
+                Some(ScriptedOutcome::FailedPrecondition) => Err(failed_precondition_error(
+                    "scripted delete_proof_request failed precondition",
+                )),
                 None | Some(ScriptedOutcome::Success) => Ok(()),
             }
         }
@@ -649,7 +671,11 @@ mod tests {
             .await
             .expect("cancel_proof_request should succeed");
 
-        let delete_request = DeleteProofRequest { session_id: "session-get".to_owned() };
+        let delete_request = DeleteProofRequest {
+            session_id: "session-get".to_owned(),
+            expected_status: None,
+            expected_generation: None,
+        };
         provider
             .delete_proof_request(delete_request.clone())
             .await
@@ -798,11 +824,43 @@ mod tests {
 
         server
             .client
-            .delete_proof_request(DeleteProofRequest { session_id: "session-delete".to_owned() })
+            .delete_proof_request(DeleteProofRequest {
+                session_id: "session-delete".to_owned(),
+                expected_status: None,
+                expected_generation: None,
+            })
             .await
             .expect("delete_proof_request should succeed after retry");
 
         assert_eq!(api_clone.delete_calls(), 2);
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn requester_does_not_retry_stale_delete_failed_precondition() {
+        let api = MockRequesterApi::new();
+        api.queue_delete_outcomes([ScriptedOutcome::FailedPrecondition]);
+        let api_clone = api.clone();
+        let server = RunningRequesterServer::spawn_with_retry(api, fast_retry_config()).await;
+
+        let delete_request = DeleteProofRequest {
+            session_id: "session-stale".to_owned(),
+            expected_status: Some(ProofStatus::Failed),
+            expected_generation: Some(42),
+        };
+        let err = server
+            .client
+            .delete_proof_request(delete_request.clone())
+            .await
+            .expect_err("failed precondition delete rejection must fail immediately");
+        assert!(!err.is_retryable());
+        assert!(err.is_failed_precondition());
+        assert_eq!(api_clone.delete_calls(), 1);
+        assert_eq!(
+            api_clone.state.lock().expect("state lock should not be poisoned").delete_request,
+            Some(delete_request),
+        );
 
         server.shutdown().await;
     }

@@ -7,7 +7,7 @@ use base_prover_service_protocol::{
     ProofResult, ProofStatus, ZkProofResult, ZkVm,
 };
 use jsonrpsee::core::RpcResult;
-use tracing::info;
+use tracing::{error, info};
 use uuid::Uuid;
 
 use crate::{
@@ -28,6 +28,11 @@ const fn should_use_dry_run_result(proof_req: &ProofRequest) -> bool {
     proof_req.result_payload.is_none()
         && proof_req.stark_receipt.is_none()
         && proof_req.snark_receipt.is_none()
+}
+
+fn generation_from_db(generation: i64) -> RpcResult<u64> {
+    u64::try_from(generation)
+        .map_err(|_| internal(format!("Invalid negative proof request generation: {generation}")))
 }
 
 impl ProverServiceServer {
@@ -93,6 +98,14 @@ impl ProverServiceServer {
             "Getting proof status"
         );
 
+        let generation = generation_from_db(proof_req.generation).inspect_err(|_| {
+            error!(
+                proof_request_id = %proof_request_id,
+                session_id = %proof_req.session_id,
+                generation = proof_req.generation,
+                "Invalid negative proof request generation in database"
+            );
+        })?;
         let (status, result, error_message) = match proof_req.status {
             DbProofStatus::Created | DbProofStatus::Pending => (ProofStatus::Queued, None, None),
             DbProofStatus::Running => (ProofStatus::Running, None, None),
@@ -102,7 +115,7 @@ impl ProverServiceServer {
             DbProofStatus::Failed => (ProofStatus::Failed, None, proof_req.error_message),
         };
 
-        Ok(GetProofResponse { status, error_message, result })
+        Ok(GetProofResponse { status, error_message, result, generation: Some(generation) })
     }
 }
 
@@ -110,6 +123,7 @@ impl ProverServiceServer {
 mod tests {
     use base_prover_service_db::{ApiProofType, ProofRequest, ProofType, ZkVmKind};
     use chrono::Utc;
+    use jsonrpsee::types::error::INTERNAL_ERROR_CODE;
     use uuid::Uuid;
 
     use super::*;
@@ -156,6 +170,7 @@ mod tests {
             updated_at: now,
             completed_at: Some(now),
             retry_count: 0,
+            generation: 1,
         }
     }
 
@@ -236,5 +251,14 @@ mod tests {
         let session_id = "Mock-SESSION-ABC123";
 
         assert_eq!(canonical_session_id(session_id).unwrap(), session_id);
+    }
+
+    #[test]
+    fn generation_from_db_converts_non_negative_values_and_rejects_negative() {
+        assert_eq!(generation_from_db(0).unwrap(), 0);
+        assert_eq!(generation_from_db(42).unwrap(), 42);
+        assert_eq!(generation_from_db(i64::MAX).unwrap(), i64::MAX as u64);
+        assert_eq!(generation_from_db(-1).unwrap_err().code(), INTERNAL_ERROR_CODE);
+        assert_eq!(generation_from_db(i64::MIN).unwrap_err().code(), INTERNAL_ERROR_CODE);
     }
 }

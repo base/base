@@ -62,6 +62,29 @@ enum SubmitOutcome {
     Idle,
 }
 
+/// Result of polling the prover service for the next expected proof.
+#[derive(Debug)]
+pub enum PollOutcome {
+    /// Proof succeeded and is ready for submission.
+    Ready {
+        /// Completed TEE proof result.
+        proof: Box<TeeProofResult>,
+        /// Opaque generation token observed on the completed proof request.
+        generation: Option<u64>,
+    },
+    /// Proof is not yet ready; wait for the next collector tick.
+    Pending,
+    /// Proof was previously dispatched in this session but is missing from the prover service.
+    Missing,
+    /// Proof reached an unusable terminal state and should be deleted for re-proving.
+    Delete {
+        /// Terminal status observed when deciding to delete the proof request.
+        expected_status: ProofStatus,
+        /// Opaque generation token observed when deciding to delete the proof request.
+        generation: Option<u64>,
+    },
+}
+
 /// Polls the next expected proof and submits it when ready.
 pub struct ProofCollector<R>
 where
@@ -165,7 +188,7 @@ where
 
             let session_id =
                 ProposerProofAdapter::tee_session_id(claimed_l2_output_root, self.proposer_address);
-            let proof = match Self::poll_proof(
+            let (proof, generation) = match Self::poll_proof(
                 self.proof_requester.as_ref(),
                 target_block,
                 &session_id,
@@ -173,28 +196,29 @@ where
             )
             .await
             {
-                Ok(Some(proof)) => proof,
-                Ok(None) => return false,
-                Err(error) => {
+                PollOutcome::Ready { proof, generation } => (*proof, generation),
+                PollOutcome::Pending => return false,
+                PollOutcome::Missing => return true,
+                PollOutcome::Delete { expected_status, generation } => {
                     warn!(
                         target_block,
                         session_id = %session_id,
-                        error = %error,
+                        expected_status = ?expected_status,
                         "Deleting proof request after proof collection failure"
                     );
-                    return self.delete_proof_request(&session_id, target_block).await;
+                    return self
+                        .delete_proof_request(
+                            &session_id,
+                            target_block,
+                            expected_status,
+                            generation,
+                        )
+                        .await;
                 }
             };
 
             match self
-                .submit_proof(
-                    starting_block,
-                    target_block,
-                    &session_id,
-                    proof,
-                    current.parent_address,
-                    cancel,
-                )
+                .submit_proof(current, target_block, &session_id, proof, generation, cancel)
                 .await
             {
                 SubmitOutcome::Advanced(next) => current = next,
@@ -209,7 +233,7 @@ where
         target_block: u64,
         session_id: &str,
         request_dispatched: bool,
-    ) -> Result<Option<TeeProofResult>, ProposerError> {
+    ) -> PollOutcome {
         let response = match proof_requester
             .get_proof(GetProofRequest { session_id: session_id.to_owned() })
             .await
@@ -222,7 +246,7 @@ where
                         session_id = %session_id,
                         "Proof request not dispatched yet"
                     );
-                    return Ok(None);
+                    return PollOutcome::Pending;
                 }
 
                 let error = ProposerError::Prover(format!("proof session {session_id} not found"));
@@ -234,7 +258,7 @@ where
                     error = %error,
                     "Proof request missing"
                 );
-                return Err(error);
+                return PollOutcome::Missing;
             }
             Err(e) => {
                 Metrics::errors_total("prover").increment(1);
@@ -244,7 +268,7 @@ where
                     error = %e,
                     "Failed to poll prover service"
                 );
-                return Ok(None);
+                return PollOutcome::Pending;
             }
         };
 
@@ -256,6 +280,7 @@ where
         })
         .increment(1);
 
+        let generation = response.generation;
         match response.status {
             ProofStatus::Queued | ProofStatus::Running => {
                 debug!(
@@ -264,7 +289,7 @@ where
                     status = ?response.status,
                     "Proof request still pending"
                 );
-                Ok(None)
+                PollOutcome::Pending
             }
             ProofStatus::Failed => {
                 let message = response.error_message.unwrap_or_else(|| {
@@ -279,7 +304,7 @@ where
                     error = %error,
                     "Proof session failed"
                 );
-                Err(error)
+                PollOutcome::Delete { expected_status: ProofStatus::Failed, generation }
             }
             ProofStatus::Succeeded => {
                 let Some(result) = response.result else {
@@ -295,7 +320,10 @@ where
                         error = %error,
                         "Proof session returned no result"
                     );
-                    return Err(error);
+                    return PollOutcome::Delete {
+                        expected_status: ProofStatus::Succeeded,
+                        generation,
+                    };
                 };
 
                 match ProposerProofAdapter::tee_proof_result(result) {
@@ -304,7 +332,7 @@ where
                         Metrics::proof_collection_total(Metrics::COLLECTION_OUTCOME_READY)
                             .increment(1);
                         Metrics::last_collected_block().set(target_block as f64);
-                        Ok(Some(proof))
+                        PollOutcome::Ready { proof: Box::new(proof), generation }
                     }
                     Err(error) => {
                         Metrics::proof_collection_total(Metrics::COLLECTION_OUTCOME_FAILED)
@@ -316,7 +344,7 @@ where
                             error = %error,
                             "Proof result rejected"
                         );
-                        Err(error)
+                        PollOutcome::Delete { expected_status: ProofStatus::Succeeded, generation }
                     }
                 }
             }
@@ -327,22 +355,22 @@ where
         name = "proposer.submit_proof",
         skip_all,
         fields(
-            starting_block_number = starting_block,
+            starting_block_number = current.l2_block_number,
             target_block = target_block,
-            parent_address = %parent_address,
+            parent_address = %current.parent_address,
             session_id = %session_id,
         )
     )]
     async fn submit_proof(
         &self,
-        starting_block: u64,
+        current: &RecoveredState,
         target_block: u64,
         session_id: &str,
         proof: TeeProofResult,
-        parent_address: Address,
+        generation: Option<u64>,
         cancel: &CancellationToken,
     ) -> SubmitOutcome {
-        info!(target_block, parent_address = %parent_address, "Submitting proof");
+        info!(target_block, parent_address = %current.parent_address, "Submitting proof");
 
         // Bind up front (`Copy` fields) so the later discard-path match does
         // not read `proof` after it has been borrowed for submission below.
@@ -355,9 +383,9 @@ where
                 let submit = self.submitter.submit(
                     &proof.aggregate_proposal,
                     &proof.intermediate_roots,
-                    starting_block,
+                    current.l2_block_number,
                     target_block,
-                    parent_address,
+                    current.parent_address,
                 );
                 match self.submit_timeout {
                     Some(timeout) => tokio::time::timeout(timeout, submit).await,
@@ -398,7 +426,13 @@ where
             Err(SubmitAction::RootMismatch) => {
                 Metrics::root_mismatch_total().increment(1);
                 warn!(target_block, "Output root mismatch at submit time");
-                self.delete_proof_request(session_id, target_block).await;
+                self.delete_proof_request(
+                    session_id,
+                    target_block,
+                    ProofStatus::Succeeded,
+                    generation,
+                )
+                .await;
                 return SubmitOutcome::Restart;
             }
             Err(SubmitAction::GameAlreadyExists) => {
@@ -431,10 +465,19 @@ where
                                     session_id,
                                     target_block,
                                     l1_origin_number,
+                                    generation,
                                 )
                                 .await
                             }
-                            _ => self.delete_proof_request(session_id, target_block).await,
+                            _ => {
+                                self.delete_proof_request(
+                                    session_id,
+                                    target_block,
+                                    ProofStatus::Succeeded,
+                                    generation,
+                                )
+                                .await
+                            }
                         }
                     })
                     .await;
@@ -448,10 +491,20 @@ where
         SubmitOutcome::Restart
     }
 
-    async fn delete_proof_request(&self, session_id: &str, target_block: u64) -> bool {
+    async fn delete_proof_request(
+        &self,
+        session_id: &str,
+        target_block: u64,
+        expected_status: ProofStatus,
+        expected_generation: Option<u64>,
+    ) -> bool {
         match self
             .proof_requester
-            .delete_proof_request(DeleteProofRequest { session_id: session_id.to_owned() })
+            .delete_proof_request(DeleteProofRequest {
+                session_id: session_id.to_owned(),
+                expected_status: Some(expected_status),
+                expected_generation,
+            })
             .await
         {
             Ok(()) => {
@@ -461,6 +514,17 @@ where
                     "Deleted proof request for re-prove"
                 );
                 true
+            }
+            Err(error) if error.is_failed_precondition() => {
+                info!(
+                    target_block,
+                    session_id = %session_id,
+                    expected_status = ?expected_status,
+                    expected_generation = ?expected_generation,
+                    error = %error,
+                    "Skipped stale proof request deletion because state or generation changed"
+                );
+                false
             }
             Err(error) => {
                 warn!(
@@ -510,6 +574,7 @@ where
         session_id: &str,
         target_block: u64,
         l1_origin_number: u64,
+        expected_generation: Option<u64>,
     ) -> bool {
         let sync_status = match self.rollup_client.sync_status().await {
             Ok(sync_status) => sync_status,
@@ -568,7 +633,8 @@ where
                     max_l1_origin_number,
                     "Batch stale TEE proof delete matched zero rows, falling back to single-session delete"
                 );
-                self.delete_stale_proof_fallback(session_id, target_block).await
+                self.delete_stale_proof_fallback(session_id, target_block, expected_generation)
+                    .await
             }
             Err(error) if error.is_method_not_found() => {
                 warn!(
@@ -578,7 +644,8 @@ where
                     max_l1_origin_number,
                     "prover_deleteStaleTeeProofs is unavailable, falling back to single-session delete"
                 );
-                self.delete_stale_proof_fallback(session_id, target_block).await
+                self.delete_stale_proof_fallback(session_id, target_block, expected_generation)
+                    .await
             }
             Err(error) => {
                 warn!(
@@ -593,8 +660,20 @@ where
         }
     }
 
-    async fn delete_stale_proof_fallback(&self, session_id: &str, target_block: u64) -> bool {
-        let deleted = self.delete_proof_request(session_id, target_block).await;
+    async fn delete_stale_proof_fallback(
+        &self,
+        session_id: &str,
+        target_block: u64,
+        expected_generation: Option<u64>,
+    ) -> bool {
+        let deleted = self
+            .delete_proof_request(
+                session_id,
+                target_block,
+                ProofStatus::Succeeded,
+                expected_generation,
+            )
+            .await;
         if deleted {
             Metrics::stale_tee_proofs_deleted_total().increment(1);
         }
@@ -616,7 +695,13 @@ mod tests {
     use base_proof_primitives::ProofRequest;
     use base_proof_rpc::{RpcError, RpcResult};
     use base_proof_submission::ProofSubmissionError;
-    use base_prover_service_protocol::TeeKind;
+    use base_prover_service_client::ProverServiceClientError;
+    use base_prover_service_protocol::{
+        GetProofResponse, ListProofsRequest, ListProofsResponse, PROOF_REQUEST_NOT_FOUND_MESSAGE,
+        ProofResult, ProveBlockRangeRequest, ProveBlockRangeResponse, TeeKind, ZkProofResult, ZkVm,
+    };
+    use jsonrpsee::{core::client::Error as JsonRpcClientError, types::ErrorObjectOwned};
+    use mockall::Sequence;
     use tokio_util::sync::CancellationToken;
 
     use super::*;
@@ -932,7 +1017,7 @@ mod tests {
         aggregate_proposal.output_root = stale_root;
         let outcome = collector
             .submit_proof(
-                target_block - BLOCK_INTERVAL,
+                &recovered(target_block - BLOCK_INTERVAL),
                 target_block,
                 &session_id,
                 TeeProofResult {
@@ -941,7 +1026,7 @@ mod tests {
                     tee_kind: TeeKind::AwsNitro,
                     tee_signer: Address::repeat_byte(0x11),
                 },
-                Address::ZERO,
+                None,
                 &CancellationToken::new(),
             )
             .await;
@@ -973,6 +1058,219 @@ mod tests {
 
         assert!(restart);
         assert!(!requester.failed_sessions.lock().unwrap().contains_key(&session_id));
+    }
+
+    #[tokio::test]
+    async fn tick_does_not_delete_requeued_succeeded_proof_on_stale_failure_cleanup() {
+        let target_block = 200;
+        let claimed_root = B256::repeat_byte(0xaa);
+        let session_id = ProposerProofAdapter::tee_session_id(claimed_root, PROPOSER);
+        let failed_generation = 10;
+        let succeeded_generation = 11;
+        let mut requester = MockCollectorRequester::new();
+        let mut sequence = Sequence::new();
+
+        let first_session_id = session_id.clone();
+        requester
+            .expect_get_proof()
+            .withf(move |req| req.session_id == first_session_id)
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(move |_| {
+                Ok(GetProofResponse {
+                    status: ProofStatus::Failed,
+                    error_message: Some("worker lease expired".to_owned()),
+                    result: None,
+                    generation: Some(failed_generation),
+                })
+            });
+        let expected_delete = DeleteProofRequest {
+            session_id: session_id.clone(),
+            expected_status: Some(ProofStatus::Failed),
+            expected_generation: Some(failed_generation),
+        };
+        requester
+            .expect_delete_proof_request()
+            .withf(move |req| *req == expected_delete)
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_| Err(failed_precondition_error()));
+        let second_session_id = session_id;
+        requester
+            .expect_get_proof()
+            .withf(move |req| req.session_id == second_session_id)
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(move |_| {
+                Ok(GetProofResponse {
+                    status: ProofStatus::Succeeded,
+                    error_message: None,
+                    result: Some(ProofResult::Tee(tee_proof_result(target_block, claimed_root))),
+                    generation: Some(succeeded_generation),
+                })
+            });
+
+        let created_game = Address::repeat_byte(0x20);
+        let factory =
+            MockDisputeGameFactory::with_uuid_game_responses([Address::ZERO, created_game]);
+        let output_proposer = Arc::new(MockOutputProposer::default());
+        let collector = make_collector_with_contracts(
+            Arc::new(requester),
+            rollup_client(target_block, Some(claimed_root)),
+            Arc::clone(&output_proposer) as Arc<dyn OutputProposer>,
+            Arc::new(factory),
+            Arc::new(MockAggregateVerifier::default()),
+        );
+
+        let mut current = recovered(100);
+        // Tick 1: observes Failed (gen 10), attempts guarded delete, server rejects with FAILED_PRECONDITION.
+        let restart = collector
+            .tick(&mut current, target_block, target_block, &CancellationToken::new())
+            .await;
+        assert!(!restart);
+        assert_eq!(current.l2_block_number, 100);
+
+        // Tick 2: polls the preserved Succeeded proof (gen 11) and submits it without deleting.
+        let restart = collector
+            .tick(&mut current, target_block, target_block, &CancellationToken::new())
+            .await;
+        assert!(!restart);
+        assert_eq!(*output_proposer.created.lock().unwrap(), 1);
+        assert_eq!(current.l2_block_number, target_block);
+        assert_eq!(current.output_root, claimed_root);
+        assert_eq!(current.parent_address, created_game);
+    }
+
+    mockall::mock! {
+        CollectorRequester {}
+
+        #[async_trait]
+        impl ProofRequesterProvider for CollectorRequester {
+            async fn prove_block_range(
+                &self,
+                request: ProveBlockRangeRequest,
+            ) -> Result<ProveBlockRangeResponse, ProverServiceClientError>;
+            async fn get_proof(
+                &self,
+                request: GetProofRequest,
+            ) -> Result<GetProofResponse, ProverServiceClientError>;
+            async fn delete_proof_request(
+                &self,
+                request: DeleteProofRequest,
+            ) -> Result<(), ProverServiceClientError>;
+            async fn delete_proofs_by_tee_signer(
+                &self,
+                request: DeleteProofsByTeeSignerRequest,
+            ) -> Result<u64, ProverServiceClientError>;
+            async fn delete_stale_tee_proofs(
+                &self,
+                request: DeleteStaleTeeProofsRequest,
+            ) -> Result<u64, ProverServiceClientError>;
+            async fn list_proofs(
+                &self,
+                request: ListProofsRequest,
+            ) -> Result<ListProofsResponse, ProverServiceClientError>;
+        }
+    }
+
+    fn failed_precondition_error() -> ProverServiceClientError {
+        ProverServiceClientError::from(JsonRpcClientError::Call(ErrorObjectOwned::owned(
+            ProverServiceClientError::ERROR_FAILED_PRECONDITION,
+            "proof request no longer matches expected state",
+            None::<()>,
+        )))
+    }
+
+    fn not_found_error() -> ProverServiceClientError {
+        ProverServiceClientError::from(JsonRpcClientError::Call(ErrorObjectOwned::owned(
+            ProverServiceClientError::ERROR_NOT_FOUND,
+            PROOF_REQUEST_NOT_FOUND_MESSAGE,
+            None::<()>,
+        )))
+    }
+
+    fn tee_proof_result(target_block: u64, output_root: B256) -> TeeProofResult {
+        let mut aggregate_proposal = test_proposal(target_block);
+        aggregate_proposal.output_root = output_root;
+        TeeProofResult {
+            aggregate_proposal,
+            intermediate_roots: vec![output_root],
+            tee_kind: TeeKind::AwsNitro,
+            tee_signer: Address::repeat_byte(0x11),
+        }
+    }
+
+    #[tokio::test]
+    async fn tick_guards_delete_for_succeeded_without_result_and_unexpected_result_type() {
+        let target_block = 200;
+        let claimed_root = B256::repeat_byte(0xaa);
+        let session_id = ProposerProofAdapter::tee_session_id(claimed_root, PROPOSER);
+        let unexpected_result = ProofResult::Compressed(ZkProofResult {
+            zk_vm: ZkVm::Sp1,
+            proof: vec![0xab].into(),
+            execution_stats: None,
+        });
+
+        for (generation, result) in [(71_u64, None), (72_u64, Some(unexpected_result))] {
+            let mut requester = MockCollectorRequester::new();
+            let expected_session_id = session_id.clone();
+            requester.expect_get_proof().times(1).returning(move |req| {
+                assert_eq!(req.session_id, expected_session_id);
+                Ok(GetProofResponse {
+                    status: ProofStatus::Succeeded,
+                    error_message: None,
+                    result: result.clone(),
+                    generation: Some(generation),
+                })
+            });
+            let expected_delete = DeleteProofRequest {
+                session_id: session_id.clone(),
+                expected_status: Some(ProofStatus::Succeeded),
+                expected_generation: Some(generation),
+            };
+            requester
+                .expect_delete_proof_request()
+                .withf(move |req| *req == expected_delete)
+                .times(1)
+                .returning(|_| Ok(()));
+
+            let collector = make_collector(
+                Arc::new(requester),
+                rollup_client(target_block, Some(claimed_root)),
+                Arc::new(MockOutputProposer::default()),
+            );
+            let mut current = recovered(100);
+            let restart = collector
+                .tick(&mut current, target_block, target_block, &CancellationToken::new())
+                .await;
+            assert!(restart);
+        }
+    }
+
+    #[tokio::test]
+    async fn tick_missing_proof_session_restarts_without_calling_delete() {
+        let target_block = 200;
+        let claimed_root = B256::repeat_byte(0xaa);
+        let session_id = ProposerProofAdapter::tee_session_id(claimed_root, PROPOSER);
+
+        let mut requester = MockCollectorRequester::new();
+        requester
+            .expect_get_proof()
+            .withf(move |req| req.session_id == session_id)
+            .times(1)
+            .returning(|_| Err(not_found_error()));
+        requester.expect_delete_proof_request().never();
+
+        let collector = make_collector(
+            Arc::new(requester),
+            rollup_client(target_block, Some(claimed_root)),
+            Arc::new(MockOutputProposer::default()),
+        );
+        let mut current = recovered(100);
+        let restart = collector
+            .tick(&mut current, target_block, target_block, &CancellationToken::new())
+            .await;
+        assert!(restart);
     }
 
     /// Hand-rolled fake because `RollupProvider` lives in another crate and this test must fail
@@ -1134,6 +1432,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tick_guards_delete_with_succeeded_status_and_generation_on_root_mismatch() {
+        let target_block = 200;
+        let canonical_root = B256::repeat_byte(0xbb);
+        let mismatched_root = B256::repeat_byte(0xaa);
+        let session_id = ProposerProofAdapter::tee_session_id(canonical_root, PROPOSER);
+        let generation = 73_u64;
+
+        let mut requester = MockCollectorRequester::new();
+        requester.expect_get_proof().times(1).returning(move |_| {
+            Ok(GetProofResponse {
+                status: ProofStatus::Succeeded,
+                error_message: None,
+                result: Some(ProofResult::Tee(tee_proof_result(target_block, mismatched_root))),
+                generation: Some(generation),
+            })
+        });
+        let expected_delete = DeleteProofRequest {
+            session_id,
+            expected_status: Some(ProofStatus::Succeeded),
+            expected_generation: Some(generation),
+        };
+        requester
+            .expect_delete_proof_request()
+            .withf(move |req| *req == expected_delete)
+            .times(1)
+            .returning(|_| Ok(()));
+
+        let collector = make_collector(
+            Arc::new(requester),
+            rollup_client(target_block, Some(canonical_root)),
+            Arc::new(MockOutputProposer::default()),
+        );
+        let mut current = recovered(100);
+        let restart = collector
+            .tick(&mut current, target_block, target_block, &CancellationToken::new())
+            .await;
+        assert!(restart);
+    }
+
+    #[tokio::test]
+    async fn tick_guards_delete_and_handles_stale_precondition_on_non_invalid_signer_discard() {
+        let target_block = 200;
+        let claimed_root = B256::repeat_byte(0xcc);
+        let session_id = ProposerProofAdapter::tee_session_id(claimed_root, PROPOSER);
+
+        for (generation, stale_delete, expected_restart) in
+            [(74_u64, false, true), (75_u64, true, false)]
+        {
+            let mut requester = MockCollectorRequester::new();
+            requester.expect_get_proof().times(1).returning(move |_| {
+                Ok(GetProofResponse {
+                    status: ProofStatus::Succeeded,
+                    error_message: None,
+                    result: Some(ProofResult::Tee(tee_proof_result(target_block, claimed_root))),
+                    generation: Some(generation),
+                })
+            });
+            let expected_delete = DeleteProofRequest {
+                session_id: session_id.clone(),
+                expected_status: Some(ProofStatus::Succeeded),
+                expected_generation: Some(generation),
+            };
+            requester
+                .expect_delete_proof_request()
+                .withf(move |req| *req == expected_delete)
+                .times(1)
+                .returning(
+                    move |_| {
+                        if stale_delete { Err(failed_precondition_error()) } else { Ok(()) }
+                    },
+                );
+
+            let collector = make_collector(
+                Arc::new(requester),
+                rollup_client(target_block, Some(claimed_root)),
+                Arc::new(MockOutputProposer::with_create_error(ProposerError::Submission(
+                    ProofSubmissionError::InvalidParentGame,
+                ))),
+            );
+            let mut current = recovered(100);
+            let restart = collector
+                .tick(&mut current, target_block, target_block, &CancellationToken::new())
+                .await;
+            assert_eq!(restart, expected_restart);
+        }
+    }
+
+    #[tokio::test]
+    async fn tick_guards_single_delete_fallback_on_l1_origin_too_old() {
+        let target_block = 200;
+        let claimed_root = B256::repeat_byte(0xdd);
+        let session_id = ProposerProofAdapter::tee_session_id(claimed_root, PROPOSER);
+        let generation = 76_u64;
+
+        let mut requester = MockCollectorRequester::new();
+        let mut proof = tee_proof_result(target_block, claimed_root);
+        proof.aggregate_proposal.l1_origin_number = 19_936;
+        requester.expect_get_proof().times(1).returning(move |_| {
+            Ok(GetProofResponse {
+                status: ProofStatus::Succeeded,
+                error_message: None,
+                result: Some(ProofResult::Tee(proof.clone())),
+                generation: Some(generation),
+            })
+        });
+        requester.expect_delete_stale_tee_proofs().times(1).returning(|_| Ok(0));
+        let expected_delete = DeleteProofRequest {
+            session_id,
+            expected_status: Some(ProofStatus::Succeeded),
+            expected_generation: Some(generation),
+        };
+        requester
+            .expect_delete_proof_request()
+            .withf(move |req| *req == expected_delete)
+            .times(1)
+            .returning(|_| Ok(()));
+
+        let collector = make_collector(
+            Arc::new(requester),
+            rollup_client_at_l1(target_block, Some(claimed_root), 28_500, 28_436),
+            Arc::new(MockOutputProposer::with_create_error(ProposerError::Submission(
+                ProofSubmissionError::L1OriginTooOld,
+            ))),
+        );
+        let mut current = recovered(100);
+        let restart = collector
+            .tick(&mut current, target_block, target_block, &CancellationToken::new())
+            .await;
+        assert!(restart);
+    }
+
+    #[tokio::test]
     async fn tick_caps_proactive_stale_cutoff_below_finalized_l1() {
         let requester = Arc::new(MockProofRequester::default());
         let target_block = 200;
@@ -1272,7 +1702,7 @@ mod tests {
         aggregate_proposal.l1_origin_number = 19_936;
         let outcome = collector
             .submit_proof(
-                target_block - BLOCK_INTERVAL,
+                &recovered(target_block - BLOCK_INTERVAL),
                 target_block,
                 &session_id,
                 TeeProofResult {
@@ -1281,7 +1711,7 @@ mod tests {
                     tee_kind: TeeKind::AwsNitro,
                     tee_signer: Address::repeat_byte(0x11),
                 },
-                Address::ZERO,
+                None,
                 &CancellationToken::new(),
             )
             .await;

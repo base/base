@@ -221,6 +221,7 @@ impl ProofRequestRepo {
                         zk_backend = $4,
                         job_status = 'PENDING',
                         retry_count = retry_count + 1,
+                        generation = nextval('proof_requests_generation_seq'),
                         error_message = NULL,
                         stark_receipt = NULL,
                         snark_receipt = NULL,
@@ -331,10 +332,13 @@ impl ProofRequestRepo {
         Ok(CancelProofRequestOutcome::Cancelled(Box::new(job)))
     }
 
-    /// Delete a terminal proof request by public session id.
+    /// Delete a terminal proof request by public session id, optionally guarded by expected status
+    /// and row generation.
     pub async fn delete_proof_request_by_session_id(
         &self,
         session_id: &str,
+        expected_status: Option<ProofStatus>,
+        expected_generation: Option<u64>,
     ) -> Result<DeleteProofRequestOutcome> {
         let session_id = canonical_session_id(session_id)
             .map_err(|e| sqlx::Error::InvalidArgument(e.to_string()))?;
@@ -342,7 +346,7 @@ impl ProofRequestRepo {
 
         let row = sqlx::query(
             r#"
-            SELECT id, status
+            SELECT id, status, generation
             FROM proof_requests
             WHERE COALESCE(session_id, id::text) = $1
             FOR UPDATE
@@ -361,6 +365,17 @@ impl ProofRequestRepo {
         if !matches!(status, ProofStatus::Succeeded | ProofStatus::Failed) {
             tx.rollback().await?;
             return Ok(DeleteProofRequestOutcome::NotCompleted(status));
+        }
+        if expected_status.is_some_and(|expected| status != expected) {
+            tx.rollback().await?;
+            return Ok(DeleteProofRequestOutcome::Stale(status));
+        }
+        if let Some(expected) = expected_generation {
+            let actual_generation: i64 = row.get("generation");
+            if u64::try_from(actual_generation).ok() != Some(expected) {
+                tx.rollback().await?;
+                return Ok(DeleteProofRequestOutcome::Stale(status));
+            }
         }
 
         let id: Uuid = row.get("id");
@@ -488,7 +503,7 @@ impl ProofRequestRepo {
                 submitted_by_worker_id, submitted_lock_id,
                 status, error_message,
                 prover_address, l1_head,
-                created_at, updated_at, completed_at, retry_count
+                created_at, updated_at, completed_at, retry_count, generation
             FROM proof_requests
             WHERE id = $1
             "#,
@@ -514,7 +529,7 @@ impl ProofRequestRepo {
                 submitted_by_worker_id, submitted_lock_id,
                 status, error_message,
                 prover_address, l1_head,
-                created_at, updated_at, completed_at, retry_count
+                created_at, updated_at, completed_at, retry_count, generation
             FROM proof_requests
             WHERE COALESCE(session_id, id::text) = $1
             "#,
@@ -712,6 +727,7 @@ impl ProofRequestRepo {
                 status = $3,
                 error_message = $4,
                 completed_at = CASE WHEN $2 = 'FAILED' THEN NOW() ELSE NULL END,
+                generation = CASE WHEN $2 = 'FAILED' THEN generation ELSE nextval('proof_requests_generation_seq') END,
                 worker_id = NULL,
                 lock_id = NULL,
                 lock_expires_at = NULL,
@@ -1014,6 +1030,7 @@ impl ProofRequestRepo {
             SET status = $1,
                 job_status = 'PENDING',
                 retry_count = retry_count + 1,
+                generation = nextval('proof_requests_generation_seq'),
                 error_message = NULL,
                 stark_receipt = NULL,
                 snark_receipt = NULL,
@@ -1271,7 +1288,7 @@ impl ProofRequestRepo {
                 pr.sequence_window, pr.proof_type, pr.stark_receipt, pr.snark_receipt,
                 pr.result_payload, pr.submitted_by_worker_id, pr.submitted_lock_id,
                 pr.status, pr.error_message, pr.prover_address, pr.l1_head,
-                pr.created_at, pr.updated_at, pr.completed_at, pr.retry_count
+                pr.created_at, pr.updated_at, pr.completed_at, pr.retry_count, pr.generation
             FROM proof_requests pr
             WHERE pr.updated_at < NOW() - INTERVAL '1 minute' * $1
               AND (
@@ -1316,7 +1333,7 @@ impl ProofRequestRepo {
                     submitted_by_worker_id, submitted_lock_id,
                     status, error_message,
                     prover_address, l1_head,
-                    created_at, updated_at, completed_at, retry_count
+                    created_at, updated_at, completed_at, retry_count, generation
                 FROM proof_requests
                 WHERE status = $1
                 ORDER BY created_at DESC
@@ -1338,7 +1355,7 @@ impl ProofRequestRepo {
                     submitted_by_worker_id, submitted_lock_id,
                     status, error_message,
                     prover_address, l1_head,
-                    created_at, updated_at, completed_at, retry_count
+                    created_at, updated_at, completed_at, retry_count, generation
                 FROM proof_requests
                 ORDER BY created_at DESC
                 LIMIT $1
@@ -1633,6 +1650,7 @@ fn row_to_proof_request(row: &sqlx::postgres::PgRow) -> Result<ProofRequest> {
         updated_at: row.get("updated_at"),
         completed_at: row.get("completed_at"),
         retry_count: row.get("retry_count"),
+        generation: row.get("generation"),
     })
 }
 
@@ -1643,7 +1661,7 @@ const PROOF_JOB_RETURNING_COLUMNS: &str = "id, COALESCE(session_id, id::text) AS
      stark_receipt, snark_receipt, result_payload, \
      submitted_by_worker_id, submitted_lock_id, status, error_message, \
      prover_address, l1_head, \
-     created_at, updated_at, completed_at, retry_count, \
+     created_at, updated_at, completed_at, retry_count, generation, \
      job_status, worker_id, lock_id, lock_expires_at, claimed_at, attempt, last_heartbeat_at";
 
 /// Build the atomic claim query for a proof type.

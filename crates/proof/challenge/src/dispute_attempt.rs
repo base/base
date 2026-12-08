@@ -790,6 +790,7 @@ mod tests {
             status: ProofStatus::Succeeded,
             result: Some(result),
             error_message: None,
+            generation: None,
         }))
     }
 
@@ -1252,6 +1253,7 @@ mod tests {
             status,
             result: None,
             error_message: Some("prover failed".into()),
+            generation: None,
         }))
     }
 

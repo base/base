@@ -231,6 +231,7 @@ impl MockProverService {
                 status: ProofStatus::Running,
                 error_message: None,
                 result: None,
+                generation: None,
             });
         }
         // The first attempt is the one that fails, so a requeued session
@@ -248,6 +249,7 @@ impl MockProverService {
             status: ProofStatus::Succeeded,
             error_message: None,
             result: Some(Self::mock_snark_result()),
+            generation: None,
         })
     }
 
@@ -256,6 +258,7 @@ impl MockProverService {
             status: ProofStatus::Failed,
             error_message: Some("injected by the challenger E2E mock prover".to_owned()),
             result: None,
+            generation: None,
         }
     }
 }
