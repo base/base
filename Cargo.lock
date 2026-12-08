@@ -4972,6 +4972,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-mempool-ingress"
+version = "0.0.0"
+dependencies = [
+ "alloy-consensus 2.5.0",
+ "alloy-primitives",
+ "base-execution-txpool",
+ "base-health",
+ "base-mempool-actor",
+ "base-mempool-check",
+ "base-metrics",
+ "base-observability-events",
+ "jsonrpsee",
+ "metrics",
+ "metrics-util",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tower 0.5.3",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "base-mempool-reth"
 version = "0.0.0"
 dependencies = [

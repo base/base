@@ -629,6 +629,15 @@ pub struct TransactionValidity {
     pub validity_signature: Option<Signature>,
 }
 
+impl From<&TransactionValidity> for Validity {
+    fn from(validity: &TransactionValidity) -> Self {
+        Self {
+            predicates: validity.validity.iter().map(Predicate::from).collect(),
+            signature: validity.validity_signature,
+        }
+    }
+}
+
 /// The wire form of what the mempool holds: the inverse of
 /// [`ValidatedTransactionExtensions::mempool_validity`].
 impl From<&Validity> for TransactionValidity {
@@ -663,10 +672,7 @@ impl ValidatedTransactionExtensions<BasePooledTransaction> for TransactionValidi
     }
 
     fn mempool_validity(&self) -> Validity {
-        Validity {
-            predicates: self.validity.iter().map(Predicate::from).collect(),
-            signature: self.validity_signature,
-        }
+        self.into()
     }
 
     /// Applies the predicates to the builder-inbound transaction.
