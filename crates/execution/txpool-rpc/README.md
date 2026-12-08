@@ -34,9 +34,16 @@ EIP-712 types, signature encoding, rollout requirements, and security limitation
 ### Pool-full rejections
 
 When the validity pool is at capacity, `base_sendRawTransactionValidity` rejects a submission
-with code `-32003` and a message starting with `txpool is full`. The rest of the message, and the
-structured `error.data` (`ValidityPoolFullData`), say why: either the fee that would have
-admitted the submission, or a blocker that no fee on that transaction can lift.
+with code `-32003` and a message starting with `txpool is full`. On nodes that enable
+`SendRawTransactionValidityConfig::pool_full_diagnosis`, the rest of the message and the
+structured `error.data` (`ValidityPoolFullData`) say why: either the fee that would have admitted
+the submission, or a blocker that no fee on that transaction can lift.
+
+The diagnosis is off by default because it holds the validity pool against writers while it
+runs, and block-building nodes cannot spend that time. The standard node enables it only when it
+forwards transactions to builders (`--enable-tx-forwarding`), since those mempool nodes admit
+submissions locally and do not build blocks. The builder and sequencer binaries keep the bare
+`txpool is full` error.
 
 ```json
 {
@@ -64,9 +71,9 @@ A fee floor describes the pool at the moment of the rejection. It is not a quote
 arrive before the resubmission does. Under the pool's byte cap it is also the floor for a
 transaction of the rejected one's size. A resubmission that encodes longer, for instance because
 the higher fee needs one more byte, can have to displace one more transaction and meet a higher
-floor. A forwarding node returns the sequencer's error unchanged,
-including `data`. Builder inserts (`base_insertValidatedTransaction`) do not request the diagnosis
-and keep their existing rejection.
+floor. A node that proxies to a sequencer returns the sequencer's error unchanged, including
+`data`. Builder inserts (`base_insertValidatedTransaction`) do not request the diagnosis and keep
+their existing rejection.
 
 ## Usage
 

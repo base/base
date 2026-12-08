@@ -22,11 +22,23 @@
 //! `bare` is the rejection alone, which is what a builder insert pays. `diagnosed` adds the
 //! diagnosis. The difference between the two is its cost.
 //!
+//! The `reader_under_rejections` group measures what a concurrent reader of the validity pool
+//! pays while another thread keeps submitting such rejected transactions: a lookup by hash takes
+//! the validity pool's read lock, as the block builder's best-transactions snapshot and its
+//! per-commit dormancy wakes do. `idle` has no submitter; `bare` and `diagnosed` submit the
+//! rejected transaction without and with the diagnosis. The diagnosis runs under a read guard,
+//! so `diagnosed` should cost a reader no more than `bare`.
+//!
 //! ```sh
 //! cargo bench -p base-execution-txpool --bench validity_pool_full
 //! ```
 
 mod support;
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use alloy_consensus::{SignableTransaction, TxEip1559, transaction::SignerRecoverable};
 use alloy_eips::eip2718::Encodable2718;
@@ -191,5 +203,43 @@ fn validity_pool_full_benches(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, validity_pool_full_benches);
+fn reader_under_rejections_benches(c: &mut Criterion) {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let mut group = c.benchmark_group("txpool/validity_pool_full/reader_under_rejections");
+    for cap in [Cap::Count, Cap::BytesUnbackedLanes] {
+        let (pool, challenger) = cap.full_pool(&runtime);
+        let resident = *pool.pending_transactions().first().expect("a resident").hash();
+        for arm in ["idle", "bare", "diagnosed"] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let submitter = (arm != "idle").then(|| {
+                let (pool, stop) = (pool.clone(), Arc::clone(&stop));
+                let challenger = if arm == "diagnosed" {
+                    challenger.clone().with_pool_full_diagnosis()
+                } else {
+                    challenger.clone()
+                };
+                let handle = runtime.handle().clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let result = handle.block_on(
+                            pool.add_transaction(TransactionOrigin::Private, challenger.clone()),
+                        );
+                        assert!(result.is_err());
+                    }
+                })
+            });
+            group.bench_function(BenchmarkId::new(cap.name(), arm), |b| {
+                b.iter(|| assert!(pool.get(&resident).is_some()));
+            });
+            stop.store(true, Ordering::Relaxed);
+            if let Some(submitter) = submitter {
+                submitter.join().unwrap();
+            }
+            assert_eq!(pool.pool_size().total, RESIDENTS);
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(benches, validity_pool_full_benches, reader_under_rejections_benches);
 criterion_main!(benches);

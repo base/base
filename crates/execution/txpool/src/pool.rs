@@ -17,7 +17,7 @@ use alloy_primitives::{Address, B256, TxHash, U256, map::AddressSet};
 use base_common_precompiles::NonceManagerStorage;
 use base_execution_base_tx::{FeeCheck, IntrinsicGas};
 use futures::StreamExt;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use reth_eth_wire_types::HandleMempoolData;
 use reth_execution_types::ChangedAccount;
 use reth_primitives_traits::Recovered;
@@ -1477,13 +1477,17 @@ where
                     ValidityPoolMetrics::record_evictions(evicted.len());
                 }
                 if let Some(discarded) = discarded_tx {
-                    let overflow_reason =
-                        diagnose_overflow.then(|| pool.diagnose_discard(&discarded, cursor));
                     evicted.retain(|transaction| *transaction.hash() != inserted_hash);
                     evicted.extend(outcome.replaced);
                     listeners.on_discarded(&evicted);
                     listeners.on_lane_moved(&outcome.anchor);
                     drop(listeners);
+                    // The diagnosis only reads the pool. Downgrading keeps the state it explains
+                    // (no writer can land in between) while letting readers such as the block
+                    // builder's best-transactions snapshot and dormancy wakes proceed.
+                    let pool = RwLockWriteGuard::downgrade(pool);
+                    let overflow_reason =
+                        diagnose_overflow.then(|| pool.diagnose_discard(&discarded, cursor));
                     drop(pool);
                     self.remove_block_expiry(&evicted);
                     return Err(overflow_reason.map_or_else(

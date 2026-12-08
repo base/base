@@ -275,6 +275,7 @@ pub struct SendRawTransactionValidityApiImpl<Provider> {
     max_validity_predicates: usize,
     max_validity_expiry_secs: u64,
     validity_signature_mode: ValiditySignatureMode,
+    pool_full_diagnosis: bool,
     sequencer_client: Option<SequencerClient>,
     transaction_sender: tokio::sync::mpsc::UnboundedSender<BatchTxRequest<BasePooledTransaction>>,
 }
@@ -325,6 +326,7 @@ impl<Provider> SendRawTransactionValidityApiImpl<Provider> {
             max_validity_predicates,
             max_validity_expiry_secs,
             validity_signature_mode: ValiditySignatureMode::Off,
+            pool_full_diagnosis: false,
             sequencer_client: None,
             transaction_sender,
         }
@@ -334,6 +336,16 @@ impl<Provider> SendRawTransactionValidityApiImpl<Provider> {
     #[must_use]
     pub const fn with_validity_signature_mode(mut self, mode: ValiditySignatureMode) -> Self {
         self.validity_signature_mode = mode;
+        self
+    }
+
+    /// Asks the pool to explain why a submission it rejects as full was rejected (default: off).
+    ///
+    /// The explanation walks the pool's eviction order while holding the validity pool's lock,
+    /// so only nodes that do not build blocks, such as forwarding mempool nodes, should enable it.
+    #[must_use]
+    pub const fn with_pool_full_diagnosis(mut self, enabled: bool) -> Self {
+        self.pool_full_diagnosis = enabled;
         self
     }
 
@@ -551,9 +563,13 @@ where
             },
         );
 
-        // Retain predicates and their authorization for canonical forwarding to builders, and ask
-        // the pool to explain a pool-full rejection so the submitter learns what would admit it.
-        let transaction = transaction.with_validity(validity).with_pool_full_diagnosis();
+        // Retain predicates and their authorization for canonical forwarding to builders, and,
+        // where enabled, ask the pool to explain a pool-full rejection so the submitter learns
+        // what would admit it.
+        let mut transaction = transaction.with_validity(validity);
+        if self.pool_full_diagnosis {
+            transaction = transaction.with_pool_full_diagnosis();
+        }
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         self.transaction_sender
             .send(BatchTxRequest::new(TransactionOrigin::Private, transaction, response_tx))
@@ -1999,13 +2015,17 @@ mod tests {
         serde_json::from_str(response.get()).unwrap()
     }
 
-    #[tokio::test]
-    async fn full_validity_pool_reports_the_admitting_fee_through_the_shared_insertion_sender() {
+    /// Submits through `base_sendRawTransactionValidity`, backed by the shared insertion sender,
+    /// a validity transaction a full single-slot pool rejects, and returns its JSON-RPC error.
+    /// The rejection leaves the incumbent pooled, and the fee in the explanation, when there is
+    /// one, admits the same submitter.
+    async fn reject_at_full_validity_pool(pool_full_diagnosis: bool) -> serde_json::Value {
         let (pool, client) = single_slot_validity_pool();
         let (processor, transaction_sender) = BatchTxProcessor::new(pool.clone(), 8);
         tokio::spawn(processor);
         let module = SendRawTransactionValidityApiServer::into_rpc(
-            SendRawTransactionValidityApiImpl::new(client.clone(), transaction_sender),
+            SendRawTransactionValidityApiImpl::new(client.clone(), transaction_sender)
+                .with_pool_full_diagnosis(pool_full_diagnosis),
         );
         let (incumbent, challenger) = (PrivateKeySigner::random(), PrivateKeySigner::random());
         for signer in [&incumbent, &challenger] {
@@ -2020,19 +2040,32 @@ mod tests {
         assert!(pool.contains(&incumbent_hash));
 
         let rejected = submit_validity(&module, signed_eip1559(&challenger, 0, 5)).await;
-        assert_eq!(
-            rejected["error"],
-            json!({
-                "code": -32003,
-                "message": "txpool is full: minimum priority fee per gas to admit is 1001 wei",
-                "data": { "reason": "priorityFeeTooLow", "minPriorityFeePerGas": "0x3e9" },
-            })
-        );
         assert!(pool.contains(&incumbent_hash));
 
         let outbid = submit_validity(&module, signed_eip1559(&challenger, 0, 1_001)).await;
         let challenger_hash: TxHash = serde_json::from_value(outbid["result"].clone()).unwrap();
         assert!(pool.contains(&challenger_hash));
         assert!(!pool.contains(&incumbent_hash));
+        rejected["error"].clone()
+    }
+
+    #[tokio::test]
+    async fn full_validity_pool_reports_the_admitting_fee_through_the_shared_insertion_sender() {
+        assert_eq!(
+            reject_at_full_validity_pool(true).await,
+            json!({
+                "code": -32003,
+                "message": "txpool is full: minimum priority fee per gas to admit is 1001 wei",
+                "data": { "reason": "priorityFeeTooLow", "minPriorityFeePerGas": "0x3e9" },
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn full_validity_pool_without_diagnosis_returns_the_bare_error() {
+        assert_eq!(
+            reject_at_full_validity_pool(false).await,
+            json!({ "code": -32003, "message": "txpool is full" })
+        );
     }
 }
