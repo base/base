@@ -12,7 +12,7 @@ Core security and soundness invariants for Base's L1-to-L2 derivation pipeline, 
 
 ## Channel assembly and resource bounds
 
-6. **Complete, ordered frame assembly.** A channel contributes only the ordered contents of one accepted frame at every position from zero through its closing frame; under strict ordering, frames from a superseded sequence cannot complete its replacement.
+6. **Complete, ordered frame assembly.** A channel contributes only the ordered contents of one accepted frame at every position from zero through its closing frame; under strict ordering, frames must arrive contiguously in order for a single active channel, and an unclosed channel is discarded when superseded by a new opening frame.
 7. **Bounded channel lifetime.** A channel cannot accept further frames or contribute batch data after its opening L1 height plus the active channel timeout.
 8. **Deterministic channel eviction.** When buffered open channels exceed the active combined size limit, the oldest-opened channels are discarded first until the limit holds; under single-channel assembly, a channel exceeding its own limit is discarded, and discarded data never contributes to a derived block.
 9. **Bounded decompression.** Only complete batches decoded from the decompressed prefix within the active channel output-size ceiling may contribute; a channel using an unsupported or inactive compression format contributes none.
@@ -25,10 +25,10 @@ Core security and soundness invariants for Base's L1-to-L2 derivation pipeline, 
 13. **Monotonic, parent-linked L1 origins.** A derived block retains its parent's exact L1 origin or adopts that origin's canonical direct child; subsecond blocks within the same whole second must retain their parent's L1 origin.
 14. **L2 time cannot precede its L1 origin.** A derived L2 block's timestamp must be at least its L1 origin's timestamp.
 15. **Sequencer drift enforcement.** Beyond the active maximum sequencer drift, a block contains no sequencer transactions, and an empty block cannot retain an overdue origin when the next canonical L1 origin is already adoptable—unless it must retain its parent's origin to stay within the same whole second.
-16. **Sequencing window enforcement.** A batch is inadmissible if its L1 inclusion height exceeds its starting epoch height plus the active sequencing-window size; inclusion at that final height remains permitted.
+16. **Sequencing window enforcement.** A batch is inadmissible if its L1 inclusion height exceeds its starting epoch height plus the configured sequencing-window size; inclusion at that final height remains permitted.
 17. **Deterministic competing-batch selection.** For a given canonical L1 history, the active frame, channel, and batch ordering rules deterministically select the first eligible contribution to the next safe block; local arrival order cannot break ties.
 18. **Sequencer-free liveness fallback.** Once the sequencing window and available canonical L1 data determine that no valid batch supplies the next block, derivation must advance with sequencer-empty blocks as needed to cover each epoch.
-19. **Format-activation gating.** A batch format may contribute only when enabled at the activation boundary defined for that format.
+19. **Batch-format lifecycle gating.** A batch format may contribute only while active under the protocol's fork schedule; a format cannot contribute before its activation boundary or after its retirement boundary, including from buffered state crossing that boundary.
 20. **Batch transaction admissibility.** A sequencer batch contribution must not inject a deposit, contain an empty transaction entry, include a transaction type before its admission, or supply sequencer transactions for a block required to be sequencer-empty.
 
 ## Deposit derivation and payload construction
