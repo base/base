@@ -116,6 +116,9 @@ pub use store::PoolStore;
 mod validity_limits;
 pub use validity_limits::ValidityPoolLimits;
 
+mod validity_admission;
+pub use validity_admission::ValidityPoolFullReason;
+
 mod metrics;
 pub use metrics::{GuardMetrics, ValidatorMetrics, ValidityPoolMetrics, ValiditySignatureMetrics};
 

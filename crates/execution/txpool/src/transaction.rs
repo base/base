@@ -100,6 +100,9 @@ pub struct BasePooledTransaction<
     validity_conditions: Option<Arc<crate::ValidityConditions>>,
     /// Sender authorization retained for builder forwarding.
     validity_signature: Option<Signature>,
+    /// Whether a pool-full rejection of this transaction carries its diagnosed
+    /// [`crate::ValidityPoolFullReason`]; set by raw validity ingress only.
+    pool_full_diagnosis: bool,
     /// The set of on-chain state surfaces whose change invalidates this
     /// transaction, computed once during validation and consumed by the pool's
     /// invalidation index. Empty until set; see [`crate::WatchSet`].
@@ -158,6 +161,7 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
             received_at,
             validity_conditions: None,
             validity_signature: None,
+            pool_full_diagnosis: false,
             watch_set: OnceLock::new(),
             limit_class: OnceLock::new(),
             sender_cost: OnceLock::new(),
@@ -212,6 +216,23 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
     pub fn with_validity(mut self, validity: crate::TransactionValidity) -> Self {
         self = self.with_validity_predicates(validity.validity);
         self.validity_signature = validity.validity_signature;
+        self
+    }
+
+    /// Asks the pool to explain a pool-full rejection of this transaction with a
+    /// [`crate::ValidityPoolFullReason`] instead of the bare capacity error.
+    ///
+    /// The diagnosis runs after the node's admission lock is released, under the validity pool's
+    /// read lock, so it blocks writers of the validity pool but not readers or other admissions.
+    /// Only raw validity ingress on nodes that enable it opts in, because it reports the reason to
+    /// the submitter. Builder inserts do not.
+    ///
+    /// The reason arrives as a [`reth_transaction_pool::error::PoolErrorKind::Other`], which
+    /// reth's RPC error conversion reports as an internal error. A caller that opts in must
+    /// recover it with [`crate::ValidityPoolFullReason::from_pool_error`] first.
+    #[must_use]
+    pub const fn with_pool_full_diagnosis(mut self) -> Self {
+        self.pool_full_diagnosis = true;
         self
     }
 
@@ -541,6 +562,12 @@ pub trait BasePooledTx: PoolTransaction + DataAvailabilitySized {
     /// predicates that are not enforced.
     fn validity_conditions(&self) -> &crate::ValidityConditions;
 
+    /// Returns whether a pool-full rejection of this transaction must carry its diagnosed
+    /// [`crate::ValidityPoolFullReason`]. Defaults to `false`.
+    fn pool_full_diagnosis(&self) -> bool {
+        false
+    }
+
     /// Returns the signed Base transaction payload when this transaction carries one.
     ///
     /// Required for the mempool validator's structural admission checks; the
@@ -648,6 +675,10 @@ where
 
     fn validity_conditions(&self) -> &crate::ValidityConditions {
         self.validity_conditions.as_deref().unwrap_or_else(|| crate::ValidityConditions::empty())
+    }
+
+    fn pool_full_diagnosis(&self) -> bool {
+        self.pool_full_diagnosis
     }
 
     fn as_base_tx(&self) -> Option<&TxBaseSigned> {

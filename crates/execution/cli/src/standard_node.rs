@@ -767,6 +767,9 @@ impl StandardBaseRethNode {
                     max_validity_predicates: args.rpc.validity_max_predicates,
                     max_validity_expiry_secs: args.rpc.validity_max_expiry_secs,
                     validity_signature_mode: args.rpc.validity_signature_mode,
+                    // Forwarding nodes admit locally and do not build blocks, so they can afford
+                    // to explain pool-full rejections; query nodes proxy to their sequencer.
+                    pool_full_diagnosis: args.rpc.enable_tx_forwarding,
                     sequencer_url: args
                         .rpc
                         .rollup_args
