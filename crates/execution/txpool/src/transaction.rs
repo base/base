@@ -222,8 +222,9 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
     /// Asks the pool to explain a pool-full rejection of this transaction with a
     /// [`crate::ValidityPoolFullReason`] instead of the bare capacity error.
     ///
-    /// The diagnosis runs under the validity pool's write lock, so only raw validity ingress,
-    /// which reports the reason to the submitter, opts in. Builder inserts do not.
+    /// The diagnosis runs under the validity pool's read lock, which blocks other writers but not
+    /// readers. Only raw validity ingress on nodes that enable it opts in, because it reports the
+    /// reason to the submitter. Builder inserts do not.
     ///
     /// The reason arrives as a [`reth_transaction_pool::error::PoolErrorKind::Other`], which
     /// reth's RPC error conversion reports as an internal error. A caller that opts in must
