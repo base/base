@@ -15,15 +15,19 @@ use alloy_eips::{BlockNumHash, eip2718::Encodable2718};
 use alloy_primitives::{Address, B256, Bytes, TxHash, TxKind, U256};
 use alloy_provider::Provider;
 use alloy_rpc_types_eth::Block;
+use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use base_builder_core::{
     BuilderApiExtension, BuilderApiExtensionConfig, BuilderConfig, MempoolFlag,
     test_utils::{
         ChainDriver, ChainDriverExt, Ipc, LocalInstance, LocalInstanceBuilder, ONE_ETH,
-        default_node_config, sign_base_tx,
+        chain_spec_with_upgrade, default_node_config, node_config_with_chain_spec, sign_base_tx,
     },
 };
-use base_common_consensus::{BaseTxEnvelope, BaseTypedTransaction, TxDeposit};
+use base_common_consensus::{
+    BaseTxEnvelope, BaseTypedTransaction, Call, TxBase, TxBaseConstants, TxBaseSigned, TxDeposit,
+};
+use base_common_evm::BaseUpgrade;
 use base_common_rpc_types::Transaction;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_txpool::{
@@ -35,6 +39,7 @@ use base_mempool_actor::{ChainSource, Mempool, MempoolMode};
 use base_mempool_check::Head;
 use base_mempool_reth::RethChain;
 use base_node_runner::{BaseNodeExtension, NodeHooks};
+use base_txpool_rpc::{TxPoolRpcConfig, TxPoolRpcExtension};
 use reth_node_builder::NodeConfig;
 use serde_json::Value;
 
@@ -54,8 +59,8 @@ impl BaseNodeExtension for ChainProbe {
     }
 }
 
-/// A node running the mempool as `flag` says, with the builder RPC, the mempool, and the
-/// chain the mempool reads.
+/// A node running the mempool as `flag` says, with the builder and pool RPCs, the mempool, and
+/// the chain the mempool reads.
 async fn instance(
     flag: MempoolFlag,
 ) -> eyre::Result<(LocalInstance, Mempool, Arc<dyn ChainSource>)> {
@@ -70,11 +75,13 @@ async fn instance_with(
 ) -> eyre::Result<(LocalInstance, Mempool, Arc<dyn ChainSource>)> {
     let probe = ChainProbe::default();
     let config = BuilderConfig::for_tests().with_mempool_flag(flag);
+    let reads = TxPoolRpcConfig { mempool: Arc::clone(&config.mempool), ..Default::default() };
     let rpc = rpc.with_noop_metering().with_mempool(Arc::clone(&config.mempool));
     let instance = LocalInstanceBuilder::new(config)
         .with_node_config(node)
         .with_extension(Box::new(probe.clone()))
         .install_ext::<BuilderApiExtension>(rpc)
+        .install_ext::<TxPoolRpcExtension>(reads)
         .build()
         .await?;
     let mempool = match instance.builder_config().mempool.get() {
@@ -123,6 +130,28 @@ async fn transfer(
 ) -> Recovered<BaseTxEnvelope> {
     let tx = driver.create_transaction().with_signer(signer).with_to(to).with_value(value);
     tx.with_max_priority_fee_per_gas(tip * GWEI).build().await
+}
+
+/// A nonce-free Base transaction from `signer` on chain `chain_id`, valid until `valid_before`
+/// ms.
+fn nonce_free(
+    signer: &PrivateKeySigner,
+    chain_id: u64,
+    valid_before: u64,
+) -> eyre::Result<Recovered<BaseTxEnvelope>> {
+    let tx = TxBase {
+        chain_id,
+        nonce_key: TxBaseConstants::NONCE_KEY_MAX,
+        valid_before,
+        max_fee_per_gas: 10 * GWEI,
+        max_priority_fee_per_gas: GWEI,
+        gas_limit: 200_000,
+        calls: vec![vec![Call { to: Address::random(), value: U256::from(1), data: Bytes::new() }]],
+        ..TxBase::default()
+    };
+    let auth = signer.sign_hash_sync(&tx.sender_signature_hash())?;
+    let signed = TxBaseSigned::new(tx, auth.as_bytes().to_vec().into(), Bytes::new());
+    Ok(Recovered::new_unchecked(signed.into(), signer.address()))
 }
 
 /// Inserts `txs` as one batch, each with its predicates, and returns their hashes once the
@@ -682,5 +711,47 @@ async fn once_on_a_failure_the_block_explains_releases_its_lane() -> eyre::Resul
     let block = driver.build_new_block().await?;
     assert_eq!(included(&block, &hashes), [hashes[1]]);
     assert!(mempool.get(&hashes[0]).is_none(), "the pool dropped the transaction");
+    Ok(())
+}
+
+/// Once on, the node's own pool is closed, so the pending reads come from the mempool. The
+/// pending nonce counts the pooled transactions that follow the account's nonce without a gap,
+/// not one after the gap nor a nonce-free one; a pooled transaction reads by hash, pending, and
+/// its status is known. The other tags, and mined transactions, read the chain.
+#[tokio::test]
+async fn once_on_the_pending_reads_come_from_the_mempool() -> eyre::Result<()> {
+    let node = node_config_with_chain_spec(chain_spec_with_upgrade(BaseUpgrade::Everest));
+    let (instance, _, _) =
+        instance_with(MempoolFlag::On, node, BuilderApiExtensionConfig::default()).await?;
+    let driver = instance.driver().await?;
+    let provider = driver.provider();
+    let signer = &driver.fund_accounts(1, ONE_ETH).await?[0];
+    let address = signer.address();
+    let nonce = provider.get_transaction_count(address).latest().await?;
+    let mut txs = Vec::new();
+    for n in [nonce, nonce + 1, nonce + 3] {
+        txs.push(driver.create_transaction().with_signer(signer).with_nonce(n).build().await);
+    }
+    let head_ms = driver.latest().await?.header.timestamp * 1_000;
+    txs.push(nonce_free(signer, provider.get_chain_id().await?, head_ms + 10_000)?);
+    let hashes = submit(&driver, txs.iter().map(|tx| (tx, Vec::new())).collect()).await?;
+
+    assert_eq!(provider.get_transaction_count(address).pending().await?, nonce + 2);
+    assert_eq!(provider.get_transaction_count(address).latest().await?, nonce);
+    for hash in &hashes {
+        let tx = provider.get_transaction_by_hash(*hash).await?.expect("the mempool holds it");
+        assert_eq!(tx.block_number, None, "pending");
+    }
+    let status: Value = provider.raw_request("base_transactionStatus".into(), (hashes[3],)).await?;
+    assert_eq!(status["status"], "Known");
+    let status: Value =
+        provider.raw_request("base_transactionStatus".into(), (B256::ZERO,)).await?;
+    assert_eq!(status["status"], "Unknown");
+
+    driver.build_new_block().await?;
+    assert_eq!(provider.get_transaction_count(address).latest().await?, nonce + 2);
+    assert_eq!(provider.get_transaction_count(address).pending().await?, nonce + 2);
+    let mined = provider.get_transaction_by_hash(hashes[0]).await?.expect("mined");
+    assert!(mined.block_number.is_some(), "a mined transaction reads from its block");
     Ok(())
 }

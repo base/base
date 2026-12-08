@@ -1,8 +1,9 @@
 //! A transaction as it enters the check, and as the pool holds it.
 
+use alloy_consensus::Transaction;
 use alloy_eips::eip2718::Typed2718;
 use alloy_primitives::{Address, Bytes, TxHash};
-use base_common_consensus::BasePooledTransaction;
+use base_common_consensus::{BasePooledTransaction, TxBaseConstants};
 use base_common_flz::tx_estimated_size_fjord_bytes;
 
 use crate::Validity;
@@ -60,6 +61,19 @@ impl PooledTx {
     /// Its EIP-2718 type.
     pub fn ty(&self) -> u8 {
         self.tx.ty()
+    }
+
+    /// The nonce it takes on its sender's account, or `None` for a nonce-free Base transaction,
+    /// which takes none.
+    pub fn account_nonce(&self) -> Option<u64> {
+        match &self.tx {
+            BasePooledTransaction::Base(signed)
+                if signed.tx().nonce_key == TxBaseConstants::NONCE_KEY_MAX =>
+            {
+                None
+            }
+            tx => Some(tx.nonce()),
+        }
     }
 
     /// Its sender.

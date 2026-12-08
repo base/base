@@ -148,7 +148,10 @@ impl SequencerCommand {
                 .with_manifest_precheck_enabled(manifest_precheck_enabled)
                 .with_service_builder(NativePayloadServiceBuilder::new(builder_config));
             runner.install_ext::<MeteringStoreExtension>(Arc::clone(&metering_provider));
-            runner.install_ext::<TxPoolRpcExtension>(TxPoolRpcConfig { sequencer_rpc });
+            runner.install_ext::<TxPoolRpcExtension>(TxPoolRpcConfig {
+                sequencer_rpc,
+                mempool: Arc::clone(&mempool),
+            });
             runner.install_ext::<BuilderApiExtension>(
                 builder_api_config
                     .with_metering_provider(metering_provider)
