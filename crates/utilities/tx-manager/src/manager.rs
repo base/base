@@ -900,20 +900,27 @@ where
     /// When `send_tx` exits with an error, the nonce manager may be reset
     /// to prevent stale-counter gaps on the next call:
     ///
-    /// * **Pre-publish errors** before signing reset the cache. After a nonce
-    ///   is signed, it is returned to the reuse pool instead so concurrent
-    ///   `send()` calls cannot rewind past an in-flight higher nonce.
-    ///   `send_async` recycles its pre-reserved nonce so concurrent
-    ///   reservations remain valid.
+    /// * **Pre-publish errors** before signing reset the cache (when no
+    ///   `nonce_override` was supplied). After a nonce is signed — or
+    ///   pre-reserved by `send_async` — the cache is not reset so concurrent
+    ///   calls cannot rewind past in-flight nonces; instead, the nonce is
+    ///   returned to the reuse pool only when it is still unoccupied
+    ///   ([`SendState::can_return_nonce`] is `true` and
+    ///   `!err.implies_nonce_occupied()`), not after `NonceTooLow`,
+    ///   `AlreadyKnown`, `ReplacementUnderpriced`, `NoAnswer`, or a broadcast
+    ///   cancelled mid-flight.
     /// * **`NonceTooHigh`** is retried with the same signed transaction before
     ///   reaching cleanup.
-    /// * **`SendTimeout`**: the nonce is always reset — even after a
-    ///   successful publish — because the timeout may have cancelled
-    ///   `prepare()` mid-flight during a fee bump, leaking a nonce from
-    ///   the nonce manager's internal counter.
-    /// * **Post-publish errors** (other than timeout): the nonce is *not*
-    ///   reset, because a transaction may still be pending and re-fetching
-    ///   the `latest` nonce could conflict with it.
+    /// * **`SendTimeout`**: for `send()` (no `nonce_override`), the nonce
+    ///   cache is always reset — even after a successful publish — because the
+    ///   timeout may have cancelled `prepare()` mid-flight during a fee bump,
+    ///   leaking a nonce from the nonce manager's internal counter. A signed or
+    ///   pre-reserved nonce is returned to the reuse pool only if
+    ///   [`SendState::can_return_nonce`] is still `true`.
+    /// * **Post-publish errors** (other than timeout): the nonce is neither
+    ///   reset nor returned to the reuse pool, because a transaction may still
+    ///   be pending and re-fetching the `latest` nonce or reissuing the nonce
+    ///   could conflict with it.
     ///
     /// # Errors
     ///
@@ -1015,23 +1022,21 @@ where
         }
     }
 
-    /// Returns `true` when an unpublished nonce should be returned to the
-    /// nonce manager's reuse pool.
+    /// Returns `true` when an unused nonce should be returned to the nonce
+    /// manager's reuse pool.
     ///
     /// A nonce is eligible for return when BOTH of these hold:
-    /// 1. The send failed (`result.is_err()`).
-    /// 2. No transaction was ever published — if a tx was published, or its
-    ///    publish got no answer, the nonce may be in the mempool and must not
-    ///    be reused.
+    /// 1. The send failed (`result.is_err()`) with an error that does not imply
+    ///    the nonce is already consumed or pending in the mempool.
+    /// 2. [`SendState::can_return_nonce`] is `true` — no transaction was
+    ///    published, no broadcast was left unanswered or cancelled mid-flight,
+    ///    and no prior step observed an error implying the nonce is occupied.
     fn should_return_reserved_nonce<T>(
         result: &TxManagerResult<T>,
         send_state: &SendState,
     ) -> bool {
-        match result {
-            // A too-low nonce was already consumed and must not be reused.
-            Ok(_) | Err(TxManagerError::NonceTooLow) => false,
-            Err(_) => !send_state.has_published(),
-        }
+        result.as_ref().is_err_and(|err| !err.implies_nonce_occupied())
+            && send_state.can_return_nonce()
     }
 
     /// Drives a signed transaction from publication through mempool to onchain
@@ -1427,7 +1432,9 @@ where
     ///
     /// A publish that gets no JSON-RPC answer (see [`TxManagerError::NoAnswer`]) may
     /// still have reached the node, so it is recorded as a publish too, which keeps the
-    /// nonce of the send from being reused.
+    /// nonce of the send from being reused. Dropping the future while the broadcast is in
+    /// flight (for example, on an outer send timeout) likewise marks the nonce occupied
+    /// on [`SendState`] so it cannot be returned.
     ///
     /// The returned hash never comes from the RPC. It is the decoded envelope's
     /// [`TxEnvelope::tx_hash`], which excludes any EIP-4844 blob sidecar. If `raw_tx`
@@ -1471,6 +1478,10 @@ where
         raw_tx: &Bytes,
         local_tx_hash: B256,
     ) -> TxManagerResult<B256> {
+        // Guard the in-flight broadcast: if this future is dropped before a definitive
+        // non-occupying rejection arrives (for example, cancelled by `tx_send_timeout`),
+        // the nonce stays marked occupied and will not be returned to the reuse pool.
+        let publish_guard = send_state.begin_publish();
         // Decode the result separately so invalid response envelopes remain publication errors.
         let result = RuntimeTimeout::run(
             &self.runtime,
@@ -1518,6 +1529,9 @@ where
                 }
 
                 send_state.process_send_error(&classified);
+                if !classified.implies_nonce_occupied() {
+                    publish_guard.disarm();
+                }
                 if classified.is_rpc_error() {
                     self.metrics.record_publish_error();
                 }
@@ -1887,8 +1901,8 @@ where
 mod tests {
     //! The receipt-checking provider wraps Alloy's concrete RPC builders, which automock
     //! cannot construct, to reject confirmation under an RPC-supplied hash. The
-    //! answer-losing transport fails publishes in transport between mocked answers, which
-    //! the mocked client cannot express.
+    //! answer-losing and request-hanging transports fail or stall specific RPC calls between
+    //! mocked answers, which the mocked client cannot express.
 
     use std::{
         sync::{
@@ -3533,6 +3547,39 @@ mod tests {
         }
     }
 
+    /// Transport over a mocked client that never answers requests matching `hung_method`,
+    /// simulating an RPC call that stays in flight past an outer timeout.
+    #[derive(Debug, Clone)]
+    struct HangingMethodTransport {
+        inner: MockTransport,
+        hung_method: &'static str,
+    }
+
+    impl HangingMethodTransport {
+        /// A provider over `asserter` that stalls requests for `hung_method` forever.
+        fn provider(asserter: &Asserter, hung_method: &'static str) -> RootProvider {
+            let transport = Self { inner: MockTransport::new(asserter.clone()), hung_method };
+            RootProvider::new(RpcClient::new(transport, true))
+        }
+    }
+
+    impl tower::Service<RequestPacket> for HangingMethodTransport {
+        type Response = ResponsePacket;
+        type Error = TransportError;
+        type Future = TransportFut<'static>;
+
+        fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.inner.poll_ready(cx)
+        }
+
+        fn call(&mut self, request: RequestPacket) -> Self::Future {
+            if request.method_names().any(|method| method == self.hung_method) {
+                return Box::pin(std::future::pending());
+            }
+            self.inner.call(request)
+        }
+    }
+
     /// A first blob tx version whose publication got no answer is sent again as it is after
     /// the publish retry delay. Whatever the node then answers, the send follows that version,
     /// which may be in a mempool: it confirms when the version lands, and no fee is raised.
@@ -3923,15 +3970,26 @@ mod tests {
     }
 
     #[rstest]
-    #[case::pre_publish_error(false, Err(TxManagerError::Sign("fail".into())), true)]
-    #[case::after_publish(true, Err(TxManagerError::Sign("fail".into())), false)]
-    #[case::success(false, Ok(()), false)]
-    #[case::timeout_no_publish(false, Err(TxManagerError::SendTimeout), true)]
-    #[case::timeout_after_publish(true, Err(TxManagerError::SendTimeout), false)]
-    #[case::nonce_too_high(false, Err(TxManagerError::NonceTooHigh), true)]
-    #[case::nonce_too_low(false, Err(TxManagerError::NonceTooLow), false)]
+    #[case::pre_publish_error(false, false, Err(TxManagerError::Sign("fail".into())), true)]
+    #[case::after_publish(true, false, Err(TxManagerError::Sign("fail".into())), false)]
+    #[case::occupied_without_publish(false, true, Err(TxManagerError::FeeLimitExceeded { fee: 2, ceiling: 1 }), false)]
+    #[case::success(false, false, Ok(()), false)]
+    #[case::timeout_before_publish(false, false, Err(TxManagerError::SendTimeout), true)]
+    #[case::timeout_after_occupied(false, true, Err(TxManagerError::SendTimeout), false)]
+    #[case::timeout_after_publish(true, false, Err(TxManagerError::SendTimeout), false)]
+    #[case::nonce_too_high(false, false, Err(TxManagerError::NonceTooHigh), true)]
+    #[case::nonce_too_low(false, false, Err(TxManagerError::NonceTooLow), false)]
+    #[case::already_known(false, false, Err(TxManagerError::AlreadyKnown), false)]
+    #[case::replacement_underpriced(
+        false,
+        false,
+        Err(TxManagerError::ReplacementUnderpriced),
+        false
+    )]
+    #[case::no_answer(false, false, Err(TxManagerError::NoAnswer), false)]
     fn should_return_reserved_nonce(
         #[case] has_publish: bool,
+        #[case] nonce_occupied: bool,
         #[case] result: crate::TxManagerResult<()>,
         #[case] expected: bool,
     ) {
@@ -3939,10 +3997,259 @@ mod tests {
         if has_publish {
             send_state.record_publish();
         }
+        if nonce_occupied {
+            send_state.process_send_error(&TxManagerError::ReplacementUnderpriced);
+        }
         assert_eq!(
-            SimpleTxManager::<RootProvider>::should_return_reserved_nonce(&result, &send_state,),
+            SimpleTxManager::<RootProvider>::should_return_reserved_nonce(&result, &send_state),
             expected,
         );
+    }
+
+    #[test]
+    fn replacement_underpriced_on_fresh_send_does_not_return_live_nonce() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let asserter = Asserter::new();
+            let mut latest_block: Block = Block::default();
+            latest_block.header.base_fee_per_gas = Some(1_000_000_000);
+            // Chain ID for manager construction.
+            asserter.push_success(&1u64);
+            // Send 1: pricing, nonce 0, publish succeeds, receipt pending until SendTimeout.
+            asserter.push_success(&U256::from(1_000_000_000u64));
+            asserter.push_success(&Some(&latest_block));
+            asserter.push_success(&21_000u64);
+            asserter.push_success(&0u64);
+            asserter.push_success(&B256::with_last_byte(1));
+            asserter.push_success(&1u64);
+            asserter.push_success(&Option::<TransactionReceipt>::None);
+            // Send 2 (retry after SendTimeout reset): pricing, refetched nonce 0, occupied error.
+            asserter.push_success(&U256::from(1_000_000_000u64));
+            asserter.push_success(&Some(&latest_block));
+            asserter.push_success(&21_000u64);
+            asserter.push_success(&0u64);
+            asserter.push_failure_msg("replacement transaction underpriced");
+
+            let config = TxManagerConfig {
+                num_confirmations: 1,
+                tx_send_timeout: Duration::from_secs(5),
+                resubmission_timeout: Duration::from_secs(60),
+                receipt_query_interval: Duration::from_secs(60),
+                ..TxManagerConfig::default()
+            };
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx,
+                mocked(&asserter),
+                EthereumWallet::from(PrivateKeySigner::random()),
+                config,
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager");
+            let candidate = TxCandidate {
+                to: Some(Address::with_last_byte(0x42)),
+                value: U256::from(1),
+                gas_limit: 21_000,
+                ..Default::default()
+            };
+
+            let err = manager.send(candidate.clone()).await.unwrap_err();
+            assert_eq!(err, TxManagerError::SendTimeout);
+
+            let err = manager.send(candidate).await.unwrap_err();
+            assert_eq!(err, TxManagerError::ReplacementUnderpriced);
+
+            let next = manager.nonce_manager().next_nonce().await.unwrap().nonce();
+            assert_eq!(next, 1, "live pending nonce 0 must not be returned to the reuse pool");
+            assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+        });
+    }
+
+    #[rstest]
+    #[case::already_known("already known", true, TxManagerError::SendTimeout)]
+    #[case::already_imported("already imported", true, TxManagerError::SendTimeout)]
+    #[case::replacement_underpriced(
+        "replacement transaction underpriced",
+        false,
+        TxManagerError::ReplacementUnderpriced
+    )]
+    fn send_async_occupied_nonce_error_does_not_return_live_nonce(
+        #[case] rpc_error: &'static str,
+        #[case] treated_as_published: bool,
+        #[case] expected_err: TxManagerError,
+    ) {
+        Runner::start(Config::seeded(0), move |ctx| async move {
+            let asserter = Asserter::new();
+            let mut latest_block: Block = Block::default();
+            latest_block.header.base_fee_per_gas = Some(1_000_000_000);
+            // Chain ID for manager construction.
+            asserter.push_success(&1u64);
+            // send_async reserves nonce 0, prepares, and receives an occupied-nonce rejection.
+            asserter.push_success(&0u64);
+            asserter.push_success(&U256::from(1_000_000_000u64));
+            asserter.push_success(&Some(&latest_block));
+            asserter.push_success(&21_000u64);
+            asserter.push_failure_msg(rpc_error);
+            if treated_as_published {
+                asserter.push_success(&1u64);
+                asserter.push_success(&Option::<TransactionReceipt>::None);
+            }
+
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx,
+                mocked(&asserter),
+                EthereumWallet::from(PrivateKeySigner::random()),
+                TxManagerConfig {
+                    num_confirmations: 1,
+                    tx_send_timeout: Duration::from_secs(5),
+                    resubmission_timeout: Duration::from_secs(60),
+                    receipt_query_interval: Duration::from_secs(60),
+                    ..TxManagerConfig::default()
+                },
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager");
+            let candidate = TxCandidate {
+                to: Some(Address::with_last_byte(0x42)),
+                value: U256::from(1),
+                gas_limit: 21_000,
+                ..Default::default()
+            };
+
+            let err = manager.send_async(candidate).await.await.unwrap_err();
+            assert_eq!(err, expected_err);
+
+            let next = manager.nonce_manager().next_nonce().await.unwrap().nonce();
+            assert_eq!(next, 1, "live pending nonce 0 must not be returned to the reuse pool");
+            assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+        });
+    }
+
+    #[rstest]
+    #[case::replacement_underpriced_keeps_nonce("replacement transaction underpriced", 1)]
+    #[case::underpriced_returns_nonce("transaction underpriced", 0)]
+    fn blob_fee_limit_exceeded_after_initial_rejection_preserves_nonce_occupancy(
+        #[case] initial_rejection: &'static str,
+        #[case] expected_next_nonce: u64,
+    ) {
+        Runner::start(Config::seeded(0), move |ctx| async move {
+            let asserter = Asserter::new();
+            asserter.push_success(&1u64);
+            push_blob_pricing(&asserter);
+            asserter.push_success(&0u64);
+            asserter.push_failure_msg(initial_rejection);
+            let mut metrics = blob_send_metrics();
+            metrics.expect_record_gas_bump().never();
+            metrics.expect_record_blob_tx_landed().never();
+            metrics.expect_record_tx_failed().times(1).return_const(());
+            let manager =
+                blob_manager(&ctx, mocked(&asserter), (1_000_000_000, 1_000_000_000), metrics)
+                    .await;
+
+            let result = manager.send(blob_candidate()).await;
+            assert_eq!(
+                result.map(|receipt| receipt.transaction_hash),
+                Err(TxManagerError::FeeLimitExceeded {
+                    fee: 2_000_000_000,
+                    ceiling: 1_000_000_000,
+                }),
+            );
+
+            let next = manager.nonce_manager().next_nonce().await.unwrap().nonce();
+            assert_eq!(next, expected_next_nonce);
+            assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+        });
+    }
+
+    #[test]
+    fn send_timeout_during_in_flight_publish_does_not_return_nonce() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let asserter = Asserter::new();
+            let mut latest_block: Block = Block::default();
+            latest_block.header.base_fee_per_gas = Some(1_000_000_000);
+            // Chain ID for manager construction.
+            asserter.push_success(&1u64);
+            // send_async reserves nonce 0, prices tx, then hangs inside eth_sendRawTransaction.
+            asserter.push_success(&0u64);
+            asserter.push_success(&U256::from(1_000_000_000u64));
+            asserter.push_success(&Some(&latest_block));
+            asserter.push_success(&21_000u64);
+
+            let config = TxManagerConfig {
+                tx_send_timeout: Duration::from_secs(5),
+                network_timeout: Duration::from_secs(30),
+                ..TxManagerConfig::default()
+            };
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx,
+                HangingMethodTransport::provider(&asserter, "eth_sendRawTransaction"),
+                EthereumWallet::from(PrivateKeySigner::random()),
+                config,
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager");
+            let candidate = TxCandidate {
+                to: Some(Address::with_last_byte(0x42)),
+                value: U256::from(1),
+                gas_limit: 21_000,
+                ..Default::default()
+            };
+
+            let err = manager.send_async(candidate).await.await.unwrap_err();
+            assert_eq!(err, TxManagerError::SendTimeout);
+
+            let next = manager.nonce_manager().next_nonce().await.unwrap().nonce();
+            assert_eq!(next, 1, "nonce from a cancelled in-flight publish must not be returned");
+            assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+        });
+    }
+
+    #[test]
+    fn send_timeout_before_publish_returns_unused_nonce() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let asserter = Asserter::new();
+            let mut latest_block: Block = Block::default();
+            latest_block.header.base_fee_per_gas = Some(1_000_000_000);
+            // Chain ID for manager construction.
+            asserter.push_success(&1u64);
+            // send_async reserves nonce 0, gets fee caps, then hangs during eth_estimateGas.
+            asserter.push_success(&0u64);
+            asserter.push_success(&U256::from(1_000_000_000u64));
+            asserter.push_success(&Some(&latest_block));
+
+            let config = TxManagerConfig {
+                tx_send_timeout: Duration::from_secs(5),
+                network_timeout: Duration::from_secs(30),
+                ..TxManagerConfig::default()
+            };
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx,
+                HangingMethodTransport::provider(&asserter, "eth_estimateGas"),
+                EthereumWallet::from(PrivateKeySigner::random()),
+                config,
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager");
+            let candidate = TxCandidate {
+                to: Some(Address::with_last_byte(0x42)),
+                value: U256::from(1),
+                gas_limit: 21_000,
+                ..Default::default()
+            };
+
+            let err = manager.send_async(candidate).await.await.unwrap_err();
+            assert_eq!(err, TxManagerError::SendTimeout);
+
+            let next = manager.nonce_manager().next_nonce().await.unwrap().nonce();
+            assert_eq!(next, 0, "unused nonce timed out before publish should be returned");
+            assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+        });
     }
 
     #[tokio::test]

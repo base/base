@@ -20,7 +20,7 @@ mod blob_fee_policy;
 pub use blob_fee_policy::BlobFeePolicy;
 
 mod send_state;
-pub use send_state::SendState;
+pub use send_state::{PublishGuard, SendState};
 
 mod macros;
 

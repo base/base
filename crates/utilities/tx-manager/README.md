@@ -55,11 +55,19 @@ confirmation.
 
 ### Send state
 
-- **`SendState`** — state machine tracking mined hashes, nonce errors, fee bumps, and
-  mempool deadlines to decide whether to retry, bump, or abort. A publish that got no
-  answer counts as published: the send follows that transaction like an accepted one,
-  polls its receipt, replaces it in its fee bumps, and never hands its nonce to another
-  send.
+- **`SendState`** — state machine tracking mined hashes, nonce errors, fee bumps,
+  mempool deadlines, and monotonic nonce occupancy to decide whether to retry, bump,
+  abort, or return a reserved nonce. A publish that got no answer counts as published:
+  the send follows that transaction like an accepted one, polls its receipt, replaces it
+  in its fee bumps, and never hands its nonce to another send. Nonce occupancy is tracked
+  separately from `has_published` and fails closed: `can_return_nonce()` returns `false`
+  while any publish attempt is in flight or after any publish, dropped `PublishGuard`, or
+  nonce-occupying error (`NonceTooLow`, `AlreadyKnown`, `ReplacementUnderpriced`,
+  `NoAnswer`).
+- **`PublishGuard`** — RAII guard created by `SendState::begin_publish` for an in-flight
+  broadcast. Keeps `can_return_nonce()` returning `false` while held (or leaked), and
+  atomically marks the nonce as permanently occupied on drop unless `disarm()` is called
+  after a definitive non-occupying rejection.
 - **`SendHandle`** — future returned by `send_async` that resolves to a `SendResponse`.
 - **`SendResponse`** — type alias for `TxManagerResult<TransactionReceipt>`.
 

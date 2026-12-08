@@ -25,6 +25,8 @@ pub struct SendState {
 struct SendStateInner {
     mined_txs: Vec<B256>,
     has_published: bool,
+    nonce_occupied: bool,
+    in_flight_publishes: usize,
     nonce_too_low_count: u64,
     bump_count: u64,
     mempool_deadline: Option<Duration>,
@@ -48,6 +50,8 @@ impl SendState {
             inner: Mutex::new(SendStateInner {
                 mined_txs: Vec::new(),
                 has_published: false,
+                nonce_occupied: false,
+                in_flight_publishes: 0,
                 nonce_too_low_count: 0,
                 bump_count: 0,
                 mempool_deadline: None,
@@ -60,11 +64,21 @@ impl SendState {
     /// Processes a send error, updating internal state accordingly.
     ///
     /// - [`TxManagerError::NonceTooLow`] increments the nonce-too-low counter.
+    /// - Errors where [`TxManagerError::implies_nonce_occupied`] is `true`
+    ///   permanently mark the nonce as non-returnable.
     /// - Other errors leave state unchanged and are handled by the send loop.
     pub fn process_send_error(&self, err: &TxManagerError) {
-        if matches!(err, TxManagerError::NonceTooLow) {
-            let mut inner = self.inner.lock().expect("SendState mutex poisoned");
+        let is_nonce_too_low = matches!(err, TxManagerError::NonceTooLow);
+        let occupies_nonce = err.implies_nonce_occupied();
+        if !is_nonce_too_low && !occupies_nonce {
+            return;
+        }
+        let mut inner = self.inner.lock().expect("SendState mutex poisoned");
+        if is_nonce_too_low {
             inner.nonce_too_low_count += 1;
+        }
+        if occupies_nonce {
+            inner.nonce_occupied = true;
         }
     }
 
@@ -142,10 +156,11 @@ impl SendState {
 
     /// Records that a transaction may have reached the node: the node accepted it or
     /// already knew it, or its publish got no answer
-    /// ([`TxManagerError::NoAnswer`]).
+    /// ([`TxManagerError::NoAnswer`]). Also marks the nonce as permanently occupied.
     pub fn record_publish(&self) {
         let mut inner = self.inner.lock().expect("SendState mutex poisoned");
         inner.has_published = true;
+        inner.nonce_occupied = true;
     }
 
     /// Records that a fee bump was performed, incrementing the bump counter
@@ -185,6 +200,64 @@ impl SendState {
     pub fn assigned_nonce(&self) -> Option<u64> {
         let inner = self.inner.lock().expect("SendState mutex poisoned");
         inner.assigned_nonce
+    }
+
+    /// Begins an in-flight publish attempt, returning a [`PublishGuard`].
+    ///
+    /// While the guard is live (or if it is leaked), [`can_return_nonce`](Self::can_return_nonce)
+    /// returns `false`. Dropping the guard atomically marks the nonce as permanently occupied
+    /// unless [`PublishGuard::disarm`] is called after a definitive non-occupying rejection.
+    #[must_use = "dropping the guard immediately marks the nonce as occupied"]
+    pub fn begin_publish(&self) -> PublishGuard<'_> {
+        let mut inner = self.inner.lock().expect("SendState mutex poisoned");
+        inner.in_flight_publishes =
+            inner.in_flight_publishes.checked_add(1).expect("in-flight publish count overflow");
+        PublishGuard { send_state: self, armed: true }
+    }
+
+    /// Returns `true` if no publish attempt is currently in flight and no prior
+    /// publish attempt or node response has indicated that the send's nonce may
+    /// be consumed onchain or live in the mempool.
+    #[must_use]
+    pub fn can_return_nonce(&self) -> bool {
+        let inner = self.inner.lock().expect("SendState mutex poisoned");
+        !inner.nonce_occupied && inner.in_flight_publishes == 0
+    }
+}
+
+/// RAII guard for an in-flight transaction broadcast.
+///
+/// Created by [`SendState::begin_publish`] before dispatching
+/// `eth_sendRawTransaction`. While held (or if leaked via [`std::mem::forget`]),
+/// [`SendState::can_return_nonce`] returns `false`. If the broadcast is
+/// cancelled or dropped before a definitive non-occupying rejection arrives,
+/// dropping the guard atomically marks the send's nonce as permanently occupied
+/// on [`SendState`] so it cannot be returned to the reuse pool.
+#[derive(Debug)]
+pub struct PublishGuard<'a> {
+    send_state: &'a SendState,
+    armed: bool,
+}
+
+impl PublishGuard<'_> {
+    /// Disarms the guard after receiving a definitive rejection that leaves the
+    /// nonce unoccupied and eligible for reuse.
+    ///
+    /// Consumes the guard and releases its in-flight publish tracking without
+    /// marking the nonce as occupied.
+    pub fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PublishGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.send_state.inner.lock().expect("SendState mutex poisoned");
+        if self.armed {
+            inner.nonce_occupied = true;
+        }
+        inner.in_flight_publishes =
+            inner.in_flight_publishes.checked_sub(1).expect("in-flight publish count underflow");
     }
 }
 
@@ -543,5 +616,113 @@ mod tests {
     fn send_state_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<SendState>();
+    }
+
+    // ── Nonce occupancy & PublishGuard ──────────────────────────────────
+
+    #[test]
+    fn fresh_state_can_return_nonce() {
+        let state = SendState::new(3).unwrap();
+        assert!(state.can_return_nonce());
+    }
+
+    #[test]
+    fn record_publish_disables_nonce_return() {
+        let state = SendState::new(3).unwrap();
+        state.record_publish();
+        assert!(!state.can_return_nonce());
+        assert!(state.has_published());
+    }
+
+    #[rstest]
+    #[case::nonce_too_low(TxManagerError::NonceTooLow, false)]
+    #[case::already_known(TxManagerError::AlreadyKnown, false)]
+    #[case::replacement_underpriced(TxManagerError::ReplacementUnderpriced, false)]
+    #[case::no_answer(TxManagerError::NoAnswer, false)]
+    #[case::underpriced(TxManagerError::Underpriced, true)]
+    #[case::nonce_too_high(TxManagerError::NonceTooHigh, true)]
+    #[case::fee_limit_exceeded(TxManagerError::FeeLimitExceeded { fee: 2, ceiling: 1 }, true)]
+    #[case::rpc(TxManagerError::Rpc("transient".into()), true)]
+    fn process_send_error_tracks_nonce_occupancy_without_setting_has_published(
+        #[case] error: TxManagerError,
+        #[case] expected_can_return: bool,
+    ) {
+        let state = SendState::new(3).unwrap();
+        state.process_send_error(&error);
+        assert_eq!(state.can_return_nonce(), expected_can_return);
+        assert!(!state.has_published());
+    }
+
+    #[test]
+    fn nonce_occupancy_is_monotonic() {
+        let state = SendState::new(3).unwrap();
+        state.process_send_error(&TxManagerError::ReplacementUnderpriced);
+        assert!(!state.can_return_nonce());
+
+        // Subsequent non-occupying errors or disarmed publish guards cannot clear occupancy.
+        state.process_send_error(&TxManagerError::FeeLimitExceeded { fee: 2, ceiling: 1 });
+        state.begin_publish().disarm();
+        assert!(!state.can_return_nonce());
+        assert!(!state.has_published());
+    }
+
+    #[test]
+    fn publish_guard_marks_occupied_on_drop_unless_disarmed() {
+        let state = SendState::new(3).unwrap();
+        state.begin_publish().disarm();
+        assert!(state.can_return_nonce());
+        assert!(!state.has_published());
+
+        drop(state.begin_publish());
+        assert!(!state.can_return_nonce());
+        assert!(!state.has_published());
+    }
+
+    #[test]
+    fn can_return_nonce_is_false_while_publish_guard_is_live() {
+        let state = SendState::new(3).unwrap();
+        assert!(state.can_return_nonce());
+
+        let guard = state.begin_publish();
+        assert!(!state.can_return_nonce());
+
+        guard.disarm();
+        assert!(state.can_return_nonce());
+        assert!(!state.has_published());
+    }
+
+    #[test]
+    fn can_return_nonce_tracks_overlapping_publish_guards() {
+        let state = SendState::new(3).unwrap();
+        let first = state.begin_publish();
+        let second = state.begin_publish();
+        assert!(!state.can_return_nonce());
+
+        first.disarm();
+        assert!(!state.can_return_nonce());
+
+        second.disarm();
+        assert!(state.can_return_nonce());
+
+        let armed = state.begin_publish();
+        let disarmed = state.begin_publish();
+        drop(armed);
+        assert!(!state.can_return_nonce());
+        disarmed.disarm();
+        assert!(!state.can_return_nonce());
+    }
+
+    #[test]
+    fn leaked_publish_guard_fails_closed() {
+        let state = SendState::new(3).unwrap();
+        std::mem::forget(state.begin_publish());
+        assert!(!state.can_return_nonce());
+        assert!(!state.has_published());
+    }
+
+    #[test]
+    fn publish_guard_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<PublishGuard<'_>>();
     }
 }
