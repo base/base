@@ -4984,6 +4984,7 @@ dependencies = [
  "base-mempool-check",
  "base-metrics",
  "base-observability-events",
+ "eyre",
  "jsonrpsee",
  "metrics",
  "metrics-util",

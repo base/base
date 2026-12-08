@@ -3,7 +3,7 @@
 base_metrics::define_metrics! {
     ingress,
     struct = IngressMetrics,
-    #[describe("Submissions by what the user was told: held, not_now, final, invalid (refused before any copy), timeout (no verdict in time: the leader is behind), no_leader (no copy that may lead took it)")]
+    #[describe("Submissions by what the user was told: held, not_now, final, invalid (refused before any copy), timeout (no verdict in time: the leader is behind), no_leader (no copy answered as the leader)")]
     #[label(name = "status", default = ["held", "not_now", "final", "invalid", "timeout", "no_leader"])]
     verdicts_total: counter,
     #[describe("Seconds from a submission to its answer")]

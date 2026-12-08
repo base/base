@@ -11,14 +11,23 @@ side by side, and `base ingress` runs one.
 | Method | What the ingress does |
 | --- | --- |
 | `eth_sendRawTransaction`, `base_sendRawTransactionValidity` | `Check::shape` and a 1 ETH fee cap, then the fan-out; the answer is the leader's verdict. |
-| `eth_getTransactionCount`, `eth_getTransactionByHash`, `base_transactionStatus` | Forwarded as they came to the copy that last answered as the leader. |
+| `eth_getTransactionCount`, `eth_getTransactionByHash`, `base_transactionStatus` | Forwarded as they came to the copy that leads, at most 64 at a time, over connections of their own. |
 | `eth_sendRawTransactionSync` | Refused with `-32601`: an RPC node forwards and waits for the receipt. |
 | `GET /` | 200 while listening: readiness is listening, so one copy down never takes an ingress out. |
 
+Readiness equals liveness: `stop` closes the listener first, so a probe fails the moment the
+ingress stops taking traffic.
+
 Anything else is `-32601`. A refusal carries `data: { status, reason }`, with `status` one of
 `final` (`-32003`), `notNow` (`-32005`, retry later) and `unknown` (`-32002`). `unknown` means no
-copy that may lead answered within 3 s: the transaction may be held, and resubmitting the same
-bytes is safe, since a copy answers a hash it holds without a check.
+copy answered as the leader: within 3 s (reason `timeout`), or at once when every copy that may
+lead answered without leading or could not take the transaction (reason `no_leader`, as during
+a handover). The transaction may be held, and resubmitting the same bytes is safe, since a copy
+answers a hash it holds without a check. `base_sendRawTransactionValidity` without predicates
+is refused, as a node refuses it.
+
+A forwarded read is `-32002` while no copy is known to lead (the last leader answered without
+leading, or failed), and `-32005` while 64 reads are in flight.
 
 The validity-signature mode should be `verify-if-present` or stronger. The copies trust what
 the ingress sends, so the ingress is the only place a predicate signature is verified, and its
@@ -26,14 +35,17 @@ mode must be at least theirs.
 
 ## How it delivers
 
-Each copy has an outbox bounded in bytes (64 mebibytes) and one call in flight:
+Each transaction is encoded once, and its encoded length is what it counts for. Each copy has
+an outbox bounded in bytes (64 mebibytes) and one call in flight:
 `base_insertValidatedTransactionsV2(txs, gap)`, in submission order, up to 1,024 transactions
-or 8 mebibytes a batch. An idle copy gets an empty batch every 500 ms, which keeps the leader known.
+or 8 mebibytes a batch, so a request stays under the 10 mebibytes the client sends. An idle
+copy gets an empty batch every 500 ms, which keeps the leader known.
 
-- A call whose connection failed is retried with the same batch: the copy missed nothing.
-- A call that timed out (5 s) or that the copy refused is dropped, and so is a transaction that
-  would overflow the outbox. The copy's next batch then carries `gap: true`, and the copy reloads
-  its peers' pools.
+- A call that could not reach the copy (connection refused, reset or cut) is retried with the
+  same batch: the copy missed nothing.
+- Any other failure drops the batch: a timeout (5 s), an error answer, an HTTP status other than
+  success, a request over the client's limit. So does a transaction that would overflow the
+  outbox. The copy's next batch then carries `gap: true`, and the copy reloads its peers' pools.
 - `stop` drains: the server finishes the calls in flight, then each copy gets what its outbox
   still holds, within 5 s.
 
