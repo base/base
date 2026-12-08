@@ -15,6 +15,9 @@ pub use rpc::{
     VALIDITY_TX_PRE_EVEREST_RPC_ERROR,
 };
 
+mod mempool;
+pub use mempool::{MempoolEthApiServer, MempoolReads};
+
 mod extension;
 pub use extension::{
     DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES,

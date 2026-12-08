@@ -76,7 +76,10 @@ fn main() {
             .with_manifest_precheck_enabled(manifest_precheck_enabled)
             .with_service_builder(NativePayloadServiceBuilder::new(builder_config));
         runner.install_ext::<MeteringStoreExtension>(Arc::clone(&metering_provider));
-        runner.install_ext::<TxPoolRpcExtension>(TxPoolRpcConfig::default());
+        runner.install_ext::<TxPoolRpcExtension>(TxPoolRpcConfig {
+            mempool: Arc::clone(&mempool),
+            ..Default::default()
+        });
         runner.install_ext::<BuilderApiExtension>(
             builder_api_config
                 .with_metering_provider(metering_provider)
