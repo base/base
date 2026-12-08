@@ -38,14 +38,6 @@ pub struct LocalNode {
     _node_exit_future: NodeExitFuture,
     _node: Box<dyn Any + Sync + Send>,
     _runtime: Runtime,
-    _db_path: PathBuf,
-}
-
-impl Drop for LocalNode {
-    fn drop(&mut self) {
-        // Clean up the temporary database directory
-        let _ = std::fs::remove_dir_all(&self._db_path);
-    }
 }
 
 impl fmt::Debug for LocalNode {
@@ -145,7 +137,6 @@ impl LocalNode {
             _node_exit_future: node_exit_future,
             _node: Box::new(node_handle),
             _runtime: exec,
-            _db_path: db_path,
         })
     }
 
