@@ -1,6 +1,6 @@
 # Historical State Trie Invariants
 
-Base keeps historical account and storage state so nodes can serve past reads and build Merkle proofs for retained blocks.
+Nodes with historical proofs enabled retain account and storage state for past blocks. These invariants govern reads, proofs, and execution witnesses that use that history.
 
 ## Initialization and block ingestion
 
@@ -11,11 +11,11 @@ Base keeps historical account and storage state so nodes can serve past reads an
 ## Historical reads and proofs
 
 4. **Exact point-in-time reads.** Reading an account or storage slot at a retained block returns its value at the end of that block. Changes from later blocks are invisible. Deleted accounts and zero-valued storage slots read as absent. A storage read sees only the requested account's slots.
-5. **One snapshot per answer.** Every state root, storage root, proof, and trie witness for a retained block must come from one consistent snapshot of that state, including any overlaid changes. An account proof proves presence or absence under that state root. A storage proof proves presence or absence under that account's storage root.
+5. **One state per answer.** Roots and proofs use one consistent view of the selected block's state with any requested changes applied. An account proof establishes the account's value or absence at the requested address under that state root. For a present account, each storage proof establishes the requested slot's value or absence under that account's storage root. An absent account has no storage slots. An execution witness must cover the trie data needed to replay the block from its parent's state.
 
 ## Reorganizations, pruning, and serving
 
-6. **Exact unwind and reorg equivalence.** Unwinding resets the tip to the common ancestor and leaves earlier retained blocks untouched. An unwind cannot remove the earliest retained block. After a reorg, the stored state must match applying the replacement branch directly from that common ancestor. A failed unwind never counts as done and never lets new blocks build over unremoved history.
+6. **Remove only abandoned history.** An unwind removes a suffix of stored blocks and leaves every earlier retained block unchanged. It cannot remove the earliest retained block. If the store has not reached the first block to remove, its tip stays where it is. After a reorg, every retained block must have the same state as if the store had followed the replacement chain from the start. If a required unwind fails, it remains pending and no new block may build on the abandoned suffix.
 7. **Canonical crash recovery.** A store whose tip is off the canonical chain neither serves nor extends abandoned history as canonical. Recovery may reuse a retained prefix only if that prefix is on the canonical chain. Otherwise the affected history stays unavailable until rebuilt or reconciled.
 8. **Safe pruning.** Pruning may advance the earliest retained block, but never backward, never past the tip, and never into the configured retention window measured from the tip. Every block that remains must keep its exact state and proof commitments, even when pruning overlaps a reorg.
-9. **Canonical, in-window serving.** Historical state and proofs are served only when the store is initialized, the requested block is inside the retained window (endpoints included), and the store's tip is canonical at or below the canonical head. A concurrent prune or reorg must never cause a request to return data from a pruned or displaced block.
+9. **Serve only retained canonical state.** Each answer must use a view in which initialization is complete, the store's tip is canonical and no higher than the canonical head, and the selected block lies between the earliest retained block and the tip, inclusive. A request by hash must match the canonical hash at that height. If pruning or a reorg prevents the request from obtaining one consistent view, it must fail rather than return data from another block.
