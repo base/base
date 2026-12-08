@@ -93,6 +93,10 @@ pub struct ExowareStore {
     pub client: PrefixedStoreClient,
     /// Per-request timeout.
     pub timeout: Duration,
+    /// One more than the highest sequence number a [`ArchiveStore::put`] through this handle or
+    /// any clone of it returned; 0 before the first write. Sessions start at that sequence, so a
+    /// query replica that lags ingest still returns this writer's own rows.
+    pub written: Arc<AtomicU64>,
 }
 
 impl ExowareStore {
@@ -120,7 +124,7 @@ impl ExowareStore {
         Self::validate_namespace(namespace)?;
         let prefix = StoreKeyPrefix::new(Bytes::copy_from_slice(namespace.as_bytes()))
             .map_err(|e| ArchiveError::InvalidConfig { reason: format!("namespace: {e}") })?;
-        Ok(Self { client: client.prefixed(prefix), timeout })
+        Ok(Self { client: client.prefixed(prefix), timeout, written: Arc::default() })
     }
 
     /// Requires `namespace` to match `^[a-z0-9-]+/$`: one segment of lowercase letters, digits
@@ -155,12 +159,13 @@ impl ExowareStore {
 impl ArchiveStore for ExowareStore {
     type Session = ExowareSession;
 
+    /// Starts at the highest sequence this store wrote, so reads see its own writes.
     fn session(&self) -> Self::Session {
-        ExowareSession {
-            session: self.client.create_session(),
-            timeout: self.timeout,
-            calls: Arc::default(),
-        }
+        let session = self.written.load(Ordering::Acquire).checked_sub(1).map_or_else(
+            || self.client.create_session(),
+            |sequence| self.client.create_session_with_sequence(sequence),
+        );
+        ExowareSession { session, timeout: self.timeout, calls: Arc::default() }
     }
 
     async fn put(&self, rows: &[(Bytes, Bytes)]) -> Result<u64, ArchiveError> {
@@ -169,7 +174,10 @@ impl ArchiveStore for ExowareStore {
         for (key, value) in rows {
             batch.push(&self.client, key, value).map_err(|e| ArchiveError::store("put", e))?;
         }
-        Self::bounded(self.timeout, "put", self.client.ingest().put_prepared(&batch)).await
+        let sequence =
+            Self::bounded(self.timeout, "put", self.client.ingest().put_prepared(&batch)).await?;
+        self.written.fetch_max(sequence.saturating_add(1), Ordering::AcqRel);
+        Ok(sequence)
     }
 
     async fn prune(&self, policies: &[PrunePolicy]) -> Result<(), ArchiveError> {
@@ -275,6 +283,50 @@ impl StoreSession for ExowareSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::TestSimulator;
+
+    /// Sessions start at the highest sequence any clone of the store wrote, never lower, so a
+    /// query replica behind that write cannot answer them; the store sends that floor to the
+    /// server, which rejects a floor it has not reached.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sessions_read_from_the_highest_sequence_this_store_wrote() {
+        let sim = TestSimulator::start().await;
+        let store = ExowareStore::clone(&sim.store("floor/"));
+        assert_eq!(store.session().session.min_sequence_number(), None, "no write, no floor");
+
+        let key = Bytes::from_static(b"config");
+        let first = store.put(&[(key.clone(), Bytes::from_static(b"v1"))]).await.unwrap();
+        assert_eq!(store.session().session.min_sequence_number(), Some(first), "first write");
+
+        let clone = store.clone();
+        let writes = (0..16u8).map(|i| {
+            let writer = if i % 2 == 0 { store.clone() } else { clone.clone() };
+            tokio::spawn(async move {
+                writer.put(&[(Bytes::from(vec![b'k', i]), Bytes::from_static(b"x"))]).await
+            })
+        });
+        let mut highest = first;
+        for write in futures::future::join_all(writes).await {
+            highest = highest.max(write.unwrap().unwrap());
+        }
+        assert!(highest > first, "later writes are sequenced after the first");
+        for handle in [&store, &clone] {
+            assert_eq!(
+                handle.session().session.min_sequence_number(),
+                Some(highest),
+                "every clone starts at the highest write of any clone"
+            );
+        }
+        assert_eq!(store.session().get(&key).await.unwrap(), Some(Bytes::from_static(b"v1")));
+
+        let zero = ExowareStore::clone(&sim.store("floor/"));
+        zero.written.store(1, Ordering::Release);
+        assert_eq!(zero.session().session.min_sequence_number(), Some(0), "a write at 0 floors");
+
+        let ahead = ExowareStore::clone(&sim.store("floor/"));
+        ahead.written.store(highest + 1_000, Ordering::Release);
+        assert!(ahead.session().get(&key).await.is_err(), "the server enforces the floor");
+    }
 
     /// An `https` store builds its TLS client without a network call and without panicking,
     /// although the workspace enables both of rustls's crypto backends.
