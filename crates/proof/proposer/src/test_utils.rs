@@ -2,7 +2,10 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use alloy_eips::BlockNumberOrTag;
@@ -197,6 +200,8 @@ pub struct MockDisputeGameFactory {
     pub uuid_game_responses: Mutex<VecDeque<Address>>,
     /// When true, all `games()` calls return an error.
     pub games_should_fail: bool,
+    /// Number of `games()` calls made against this mock.
+    pub games_calls: AtomicUsize,
 }
 
 impl MockDisputeGameFactory {
@@ -226,6 +231,7 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
         root_claim: B256,
         extra_data: Bytes,
     ) -> Result<Address, ContractError> {
+        self.games_calls.fetch_add(1, Ordering::Relaxed);
         if self.games_should_fail {
             return Err(ContractError::Validation("mock: simulated games() RPC failure".into()));
         }

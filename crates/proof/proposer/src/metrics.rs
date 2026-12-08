@@ -74,6 +74,9 @@ base_metrics::define_metrics! {
     #[describe("Time for one pipeline tick (seconds)")]
     tick_duration_seconds: histogram,
 
+    #[describe("Time for one recovery tick (seconds)")]
+    recovery_tick_duration_seconds: histogram,
+
     #[describe("Time for one collector tick (seconds)")]
     collector_tick_duration_seconds: histogram,
 
