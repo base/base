@@ -770,6 +770,26 @@ fn failing() -> (Arc<FailingChain>, Mempool, Threads) {
     (chain, mempool, threads)
 }
 
+/// A transaction the pool holds is answered held at once, without a check: with state reads
+/// failing, its resubmission reads nothing, while a new transaction cannot be checked.
+#[tokio::test]
+async fn a_held_transaction_resubmitted_is_held_without_a_check() {
+    let (chain, mempool, threads) = failing();
+    let held = transfer(&signer(0), 0, 2 * GWEI, GWEI);
+    assert_eq!(submit_one(&mempool, &held).await, Verdict::Held);
+
+    chain.failing.store(true, Ordering::Relaxed);
+    let new = transfer(&signer(1), 0, 2 * GWEI, GWEI);
+    let verdicts = mempool.submit_waiting(vec![held.clone(), new, held]).await;
+    assert_eq!(
+        verdicts,
+        vec![Verdict::Held, Verdict::NotNow(Later::State), Verdict::Held],
+        "answers keep their order"
+    );
+    assert_eq!(chain.failures.load(Ordering::Relaxed), 1, "only the new transaction read state");
+    stop(mempool, threads);
+}
+
 /// A check again refused by the rules removes the transaction, and so does one whose state
 /// read failed at the pool's head: the node serves state at its head, so the failure is a node
 /// fault, not a reason to keep a transaction nobody can check.

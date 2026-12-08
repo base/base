@@ -1,6 +1,7 @@
 //! A starting copy loads its peers' pools. Once its node has caught up with the chain, it
 //! admits the pool of every peer that serves it, page by page, skipping one that does not, and
-//! only then serves its own, so a starting copy never loads another starting one.
+//! only then serves its own, so a starting copy never loads another starting one. A loaded copy
+//! loads again when a gap is reported to it, at most once per cooldown.
 
 use core::{net::Ipv4Addr, num::NonZeroUsize, time::Duration};
 use std::sync::Arc;
@@ -17,7 +18,8 @@ use base_builder_core::{
     },
 };
 use base_execution_txpool::{
-    MempoolSnapshot, TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate,
+    InsertResponse, MempoolSnapshot, TransactionValidity, ValidatedTransaction, ValidityOperator,
+    ValidityPredicate,
 };
 use base_mempool::Status;
 use base_mempool_actor::{Mempool, MempoolMode};
@@ -90,6 +92,17 @@ async fn insert(
     Ok(driver.provider().raw_request("base_insertValidatedTransactions".into(), (txs,)).await?)
 }
 
+/// Waits up to 10 seconds for `pool` to be loaded.
+async fn wait_loaded(pool: &Mempool) {
+    for _ in 0..100 {
+        if pool.is_loaded() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the pool did not load");
+}
+
 #[tokio::test]
 async fn a_starting_copy_loads_its_peers_once_caught_up() -> eyre::Result<()> {
     let port = get_available_port();
@@ -126,13 +139,7 @@ async fn a_starting_copy_loads_its_peers_once_caught_up() -> eyre::Result<()> {
     assert!(snapshot(&b_driver).await.is_err(), "a copy that is not loaded serves nothing");
 
     b_driver.build_new_block().await?;
-    for _ in 0..100 {
-        if b_pool.is_loaded() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(b_pool.is_loaded(), "B loads once its head is current");
+    wait_loaded(&b_pool).await;
     assert_eq!(statuses(&b_pool, &txs), held, "B holds what A holds, as A holds it");
     assert_eq!(b_pool.len(), txs.len());
     assert_eq!(snapshot(&b_driver).await?.txs.len(), txs.len(), "B now serves its pool");
@@ -174,24 +181,61 @@ async fn a_loader_pages_every_peer_that_serves() -> eyre::Result<()> {
         let checks = BuilderApiExtensionConfig::default();
         let loader =
             MempoolLoader { mempool: pool.clone(), peers, page: NonZeroUsize::MIN, checks };
-        tokio::time::timeout(Duration::from_secs(30), loader.run())
+        async move { tokio::time::timeout(Duration::from_secs(30), loader.load()).await }
     };
 
-    load(vec![peer(d_port)?, peer(a_port)?]).await?;
+    assert!(load(vec![peer(d_port)?, peer(a_port)?]).await?, "A serves");
     let ready = Some(Status::Ready);
     assert_eq!(statuses(&pool, &on_a), vec![ready, ready, Some(Status::Parked), ready]);
     assert_eq!(statuses(&pool, &on_d), vec![None], "D is not loaded, so it serves nothing");
 
     d_driver.build_new_block().await?;
+    wait_loaded(&d_pool).await;
+    assert!(load(vec![peer(a_port)?, peer(d_port)?]).await?);
+    assert_eq!(statuses(&pool, &on_d), vec![ready], "a peer after one that served is asked too");
+    assert_eq!(statuses(&pool, &on_a), vec![ready; 4], "the union fills alice's gap");
+    Ok(())
+}
+
+/// A v2 call that reports a gap makes the copy load its peers' pools again, so it ends up
+/// holding what it missed; another gap during the reload's cooldown waits for it to end.
+#[tokio::test]
+async fn a_reported_gap_reloads_the_peers_pools_once_per_cooldown() -> eyre::Result<()> {
+    let port = get_available_port();
+    let (a, _) = copy(Vec::new(), Some(port)).await?;
+    let a_driver = a.driver().await?;
+    a_driver.build_new_block().await?;
+    let (b, b_pool) = copy(vec![peer(port)?], None).await?;
+    let b_driver = b.driver().await?;
+    b_driver.build_new_block().await?;
+    wait_loaded(&b_pool).await;
+    let gap = || async {
+        let txs: Vec<ValidatedTransaction<TransactionValidity>> = Vec::new();
+        b_driver
+            .provider()
+            .raw_request::<_, InsertResponse>(
+                "base_insertValidatedTransactionsV2".into(),
+                (txs, true),
+            )
+            .await
+    };
+
+    let missed = vec![wire(&a_driver, &funded_signer(), 0, Vec::new()).await];
+    assert!(insert(&a_driver, &missed).await?[0].is_null(), "A holds it");
+    assert_eq!(statuses(&b_pool, &missed), vec![None]);
+    gap().await?;
     for _ in 0..100 {
-        if d_pool.is_loaded() {
+        if b_pool.len() == 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(d_pool.is_loaded());
-    load(vec![peer(a_port)?, peer(d_port)?]).await?;
-    assert_eq!(statuses(&pool, &on_d), vec![ready], "a peer after one that served is asked too");
-    assert_eq!(statuses(&pool, &on_a), vec![ready; 4], "the union fills alice's gap");
+    assert_eq!(statuses(&b_pool, &missed), vec![Some(Status::Ready)], "B reloaded from A");
+
+    let later = vec![wire(&a_driver, &builder_signer(), 0, Vec::new()).await];
+    assert!(insert(&a_driver, &later).await?[0].is_null());
+    gap().await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(statuses(&b_pool, &later), vec![None], "the next reload waits for the cooldown");
     Ok(())
 }

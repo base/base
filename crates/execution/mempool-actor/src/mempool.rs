@@ -10,11 +10,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_primitives::{Address, B256, TxHash};
+use alloy_primitives::{Address, B256, TxHash, keccak256};
 use base_mempool::{AuditError, Config, Key};
 use base_mempool_check::{Check, CheckConfig, Head, Submission};
 use parking_lot::Mutex;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 use crate::{
     Actor, BuildAttributes, BuildView, ChainSource, CheckJob, CheckQueue, Later, Mailbox,
@@ -51,6 +51,26 @@ impl MempoolConfig {
     }
 }
 
+/// Why a pool may lack transactions its peers hold: see [`Mempool::ask_reload`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadCause {
+    /// The node sending transactions lost some for this pool since its last delivered batch.
+    Gap,
+    /// This pool refused transactions for reasons of its own ([`Later::is_local`]), which
+    /// nobody sends again.
+    Shed,
+}
+
+impl ReloadCause {
+    /// Its metric label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Gap => "gap",
+            Self::Shed => "shed",
+        }
+    }
+}
+
 /// Why the mempool did not start.
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
@@ -78,6 +98,8 @@ pub struct Shared {
     pub(crate) check: Check,
     /// Whether the pool is loaded: see [`Mempool::is_loaded`].
     pub(crate) loaded: AtomicBool,
+    /// Asks for a reload of the peers' pools: see [`Mempool::ask_reload`].
+    pub(crate) reload: Notify,
 }
 
 impl fmt::Debug for Shared {
@@ -159,6 +181,7 @@ impl Mempool {
             chain,
             check: Check::new(config.check),
             loaded: AtomicBool::new(false),
+            reload: Notify::new(),
         });
         MempoolMetrics::loaded().set(0.0);
         let actor = Actor::new(Arc::clone(&shared), config.pool, config.max_build_txs, head);
@@ -193,7 +216,9 @@ impl Mempool {
         })
     }
 
-    /// Checks and admits `txs`; one verdict each, in order. Batches beyond
+    /// Checks and admits `txs`; one verdict each, in order. One the pool already holds is
+    /// answered [`Verdict::Held`] at once from the read table, so a resubmission, a reload from
+    /// a peer or a replay costs a hash lookup, not a check. Batches beyond
     /// [`Self::ADMIT_BATCH`] are split, and a batch the check queue has no room for is
     /// answered [`Later::Busy`].
     pub async fn submit(&self, txs: Vec<Submission>) -> Vec<Verdict> {
@@ -210,12 +235,21 @@ impl Mempool {
     async fn submit_with(&self, txs: Vec<Submission>, wait: bool) -> Vec<Verdict> {
         let received = Instant::now();
         let deadline = received + Self::MAX_WAIT;
-        let total = txs.len();
+        let mut verdicts: Vec<Option<Verdict>> = Vec::with_capacity(txs.len());
+        let mut unknown = Vec::with_capacity(txs.len());
+        for tx in txs {
+            if self.shared.table.get(&keccak256(&tx.raw)).is_some() {
+                verdicts.push(Some(Verdict::Held));
+            } else {
+                unknown.push((verdicts.len(), tx));
+                verdicts.push(None);
+            }
+        }
         let mut answers = Vec::new();
-        let mut txs = txs.into_iter().peekable();
-        while txs.peek().is_some() {
-            let chunk: Vec<Submission> = txs.by_ref().take(Self::ADMIT_BATCH).collect();
-            let len = chunk.len();
+        let mut unknown = unknown.into_iter().peekable();
+        while unknown.peek().is_some() {
+            let (indices, chunk): (Vec<usize>, Vec<Submission>) =
+                unknown.by_ref().take(Self::ADMIT_BATCH).unzip();
             let (reply, answer) = oneshot::channel();
             let job = CheckJob::Submit { txs: chunk, received, reply };
             let queued = if wait {
@@ -223,22 +257,25 @@ impl Mempool {
             } else {
                 self.shared.checks.submit(job)
             };
-            answers.push((len, queued.ok().map(|()| answer)));
+            answers.push((indices, queued.ok().map(|()| answer)));
         }
-        let mut verdicts = Vec::with_capacity(total);
-        for (len, answer) in answers {
-            match answer {
-                Some(answer) => match answer.await {
-                    Ok(chunk) => verdicts.extend(chunk),
-                    Err(_) => verdicts.extend((0..len).map(|_| Verdict::NotNow(Later::Busy))),
-                },
+        for (indices, answer) in answers {
+            let chunk = match answer {
+                Some(answer) => answer.await.unwrap_or_default(),
                 None => {
-                    MempoolMetrics::busy().increment(len as u64);
-                    verdicts.extend((0..len).map(|_| Verdict::NotNow(Later::Busy)));
+                    MempoolMetrics::busy().increment(indices.len() as u64);
+                    Vec::new()
                 }
+            };
+            for (index, verdict) in indices.into_iter().zip(chunk) {
+                verdicts[index] = Some(verdict);
             }
         }
+        // What the queue had no room for, or the stopping pool dropped, is busy.
         verdicts
+            .into_iter()
+            .map(|verdict| verdict.unwrap_or(Verdict::NotNow(Later::Busy)))
+            .collect()
     }
 
     /// The Ready transactions at `parent` for a block with `attributes`, or `None` when the
@@ -326,6 +363,20 @@ impl Mempool {
     pub fn mark_loaded(&self) {
         self.shared.loaded.store(true, Ordering::Release);
         MempoolMetrics::loaded().set(1.0);
+    }
+
+    /// Asks the node to load its peers' pools again, because this pool may lack transactions
+    /// they hold, for `cause`. Asks nobody waits for yet are kept as one, so a flood of them is
+    /// one reload: see [`Self::reload_asked`].
+    pub fn ask_reload(&self, cause: ReloadCause) {
+        MempoolMetrics::reload_requests(cause.label()).increment(1);
+        self.shared.reload.notify_one();
+    }
+
+    /// Waits until a reload is asked for, or returns at once if one was asked for since the
+    /// last wait.
+    pub async fn reload_asked(&self) {
+        self.shared.reload.notified().await;
     }
 
     /// Number of pooled transactions.
