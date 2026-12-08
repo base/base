@@ -9,7 +9,7 @@ Core security and soundness invariants for Base's stateful native precompiles, n
 3. **Version-bound operations.** A stateful precompile exposes only the operations defined by the active protocol version.
 4. **Atomic precompile reverts.** A failed precompile call commits no state changes or logs from that call.
 5. **Faithful precompile failure semantics.** Running out of gas in a precompile is an out-of-gas halt, not an application revert. If required underlying state cannot be read, the call produces no valid execution result.
-6. **Bounded cryptographic inputs.** A cryptographic call must fail if its input exceeds the protocol limit for that operation, and more gas cannot override a size limit. For modular exponentiation, the limit applies separately to the declared lengths of the base, exponent, and modulus.
+6. **Bounded cryptographic inputs.** When the active protocol version imposes an input limit on a cryptographic precompile, a call exceeding that limit must fail and extra gas cannot override it. Where modular exponentiation enforces per-operand limits, they apply separately to the declared lengths of the base, exponent, and modulus.
 
 ## Native token factory and lifecycle
 
