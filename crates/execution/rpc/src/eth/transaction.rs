@@ -191,11 +191,36 @@ where
         hash: B256,
     ) -> Result<Option<TransactionSource<ProviderTx<Self::Provider>>>, Self::Error> {
         // 1. Try to find the transaction on disk (historical blocks)
+        if let Some(source) = self.mined_transaction_source(hash).await? {
+            return Ok(Some(source));
+        }
+
+        // 2. check local pool
+        if let Some(tx) = self.pool().get(&hash).map(|tx| tx.transaction.clone_into_consensus()) {
+            return Ok(Some(TransactionSource::Pool(tx)));
+        }
+
+        // Included after the first disk read and already removed from the pool.
+        self.mined_transaction_source(hash).await
+    }
+}
+
+impl<N, Rpc> BaseEthApi<N, Rpc>
+where
+    N: RpcNodeCore,
+    BaseEthApiError: FromEvmError<N::Evm>,
+    Rpc: RpcConvert<Primitives = N::Primitives, Error = BaseEthApiError>,
+{
+    /// Loads a mined transaction and its block metadata from chain storage.
+    async fn mined_transaction_source(
+        &self,
+        hash: B256,
+    ) -> Result<Option<TransactionSource<ProviderTx<N::Provider>>>, BaseEthApiError> {
         if let Some((tx, meta)) = self
             .spawn_blocking_io(move |this| {
                 this.provider()
                     .transaction_by_hash_with_meta(hash)
-                    .map_err(Self::Error::from_eth_err)
+                    .map_err(BaseEthApiError::from_eth_err)
             })
             .await?
         {
@@ -211,11 +236,6 @@ where
                 block_timestamp: meta.timestamp,
                 base_fee: meta.base_fee,
             }));
-        }
-
-        // 2. check local pool
-        if let Some(tx) = self.pool().get(&hash).map(|tx| tx.transaction.clone_into_consensus()) {
-            return Ok(Some(TransactionSource::Pool(tx)));
         }
 
         Ok(None)
@@ -292,5 +312,161 @@ where
             };
 
         Ok(BaseTransactionInfo { inner: tx_info, deposit_meta, block_timestamp_ms })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The node double supplies two provider snapshots and a one-shot inclusion callback because
+    //! the concrete provider and pool must change together between transaction lookup reads.
+
+    use std::sync::{Arc, Mutex};
+
+    use alloy_consensus::{Header, Transaction, TxEip1559};
+    use alloy_primitives::{Address, B256, Signature, U256};
+    use base_common_consensus::{
+        BaseBlock, BaseBlockBody, BasePrimitives, BaseTransactionSigned, BaseTypedTransaction,
+    };
+    use base_common_rpc_types::BaseRpcTypes;
+    use base_execution_chainspec::BaseChainSpec;
+    use base_execution_evm::BaseEvmConfig;
+    use base_execution_txpool::BasePooledTransaction;
+    use reth_network_api::noop::NoopNetwork;
+    use reth_primitives_traits::Recovered;
+    use reth_provider::test_utils::MockEthProvider;
+    use reth_rpc::EthApiBuilder;
+    use reth_rpc_convert::RpcConverter;
+    use reth_rpc_eth_api::{RpcNodeCore, helpers::LoadTransaction, node::RpcNodeCoreAdapter};
+    use reth_rpc_eth_types::TransactionSource;
+    use reth_transaction_pool::{
+        CoinbaseTipOrdering, Pool, TransactionOrigin, TransactionPool,
+        blobstore::InMemoryBlobStore, noop::MockTransactionValidator,
+    };
+
+    use super::BaseTxInfoMapper;
+    use crate::{BaseEthApi, BaseTimeCache, eth::receipt::BaseReceiptConverter};
+
+    /// Shared one-shot transition performed when the earlier snapshot is selected.
+    type InclusionTransition = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+    /// Node components with a one-shot transition from an earlier provider snapshot.
+    #[derive(Clone)]
+    struct InclusionNode<N: RpcNodeCore> {
+        inner: N,
+        before: N::Provider,
+        transition: InclusionTransition,
+    }
+
+    impl<N: RpcNodeCore> RpcNodeCore for InclusionNode<N> {
+        type Primitives = N::Primitives;
+        type Provider = N::Provider;
+        type Pool = N::Pool;
+        type Evm = N::Evm;
+        type Network = N::Network;
+
+        fn pool(&self) -> &Self::Pool {
+            self.inner.pool()
+        }
+        fn evm_config(&self) -> &Self::Evm {
+            self.inner.evm_config()
+        }
+        fn network(&self) -> &Self::Network {
+            self.inner.network()
+        }
+        fn provider(&self) -> &Self::Provider {
+            self.transition.lock().expect("transition lock must be available").take().map_or_else(
+                || self.inner.provider(),
+                |transition| {
+                    transition();
+                    &self.before
+                },
+            )
+        }
+    }
+
+    /// Inclusion between the initial chain snapshot and pool read must return mined metadata.
+    #[tokio::test]
+    async fn transaction_included_between_lookup_reads() {
+        let provider =
+            MockEthProvider::<BasePrimitives>::new().with_chain_spec(BaseChainSpec::mainnet());
+        let before =
+            MockEthProvider::<BasePrimitives>::new().with_chain_spec(BaseChainSpec::mainnet());
+        let pool = Pool::new(
+            MockTransactionValidator::<BasePooledTransaction>::default(),
+            CoinbaseTipOrdering::default(),
+            InMemoryBlobStore::default(),
+            Default::default(),
+        );
+        let signed = BaseTransactionSigned::new_unhashed(
+            BaseTypedTransaction::Eip1559(TxEip1559 {
+                gas_limit: 21_000,
+                max_fee_per_gas: 7,
+                max_priority_fee_per_gas: 2,
+                ..Default::default()
+            }),
+            Signature::new(U256::from(1), U256::from(1), false),
+        );
+        let tx = BasePooledTransaction::new(
+            Recovered::new_unchecked(signed.clone(), Address::with_last_byte(1)),
+            100,
+        );
+        let hash = pool
+            .add_transaction(TransactionOrigin::Local, tx)
+            .await
+            .expect("pending transaction must be accepted")
+            .hash;
+        let transition = Arc::new(Mutex::new(None));
+        let components = InclusionNode {
+            inner: RpcNodeCoreAdapter::new(
+                provider.clone(),
+                pool.clone(),
+                NoopNetwork::default(),
+                BaseEvmConfig::base(Arc::new(BaseChainSpec::mainnet())),
+            ),
+            before,
+            transition: Arc::clone(&transition),
+        };
+        let base_time = BaseTimeCache::default();
+        let converter = RpcConverter::<BaseRpcTypes, BaseEvmConfig<BaseChainSpec>, _, (), _>::new(
+            BaseReceiptConverter::new(provider.clone(), base_time.clone()),
+        )
+        .with_mapper(BaseTxInfoMapper::new(provider.clone(), base_time.clone()));
+        let inner = EthApiBuilder::new_with_components(components)
+            .with_rpc_converter(converter)
+            .build_inner();
+        let api = BaseEthApi::new(inner, None, U256::ZERO, base_time);
+        *transition.lock().expect("transition lock must be available") =
+            Some(Box::new(move || {
+                provider.add_block(
+                    B256::repeat_byte(1),
+                    BaseBlock {
+                        header: Header { number: 1, ..Default::default() },
+                        body: BaseBlockBody { transactions: vec![signed], ..Default::default() },
+                    },
+                );
+                let removed = pool.remove_transactions(vec![hash]);
+                assert_eq!(
+                    removed.len(),
+                    1,
+                    "inclusion must remove exactly one pooled transaction"
+                );
+            }));
+        let source = api
+            .transaction_by_hash(hash)
+            .await
+            .expect("lookup must succeed")
+            .expect("included transaction must remain available");
+        let TransactionSource::Block { transaction, block_number, index, .. } = source else {
+            panic!("included transaction must have a Block source");
+        };
+        assert_eq!(block_number, 1, "included block number must be preserved");
+        assert_eq!(index, 0, "included transaction index must be preserved");
+        assert_eq!(transaction.gas_limit(), 21_000, "included gas limit must be preserved");
+        assert_eq!(transaction.max_fee_per_gas(), 7, "included fee cap must be preserved");
+        assert_eq!(
+            transaction.max_priority_fee_per_gas(),
+            Some(2),
+            "included tip must be preserved"
+        );
     }
 }
