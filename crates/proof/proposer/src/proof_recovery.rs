@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use alloy_primitives::{Address, Bytes};
+use base_optimism_rpc::SyncStatus;
 use base_proof_contracts::{AnchorStateRegistryClient, DisputeGameFactoryClient, game_lookup_key};
 use base_proof_rpc::{RollupProvider, RpcError};
 use futures::{StreamExt, TryStreamExt, stream};
@@ -57,14 +58,14 @@ impl ProofRecovery {
         Self { config, rollup_client, anchor_registry, factory_client, intervals }
     }
 
-    /// Attempts to recover onchain state and fetch the finalized head.
+    /// Attempts to recover onchain state and fetch the latest rollup sync status.
     ///
-    /// Returns `None` if either step fails (logged as warnings), allowing the
+    /// Returns `None` if any step fails (logged as warnings), allowing the
     /// caller to fall through to the poll-tick sleep.
     pub async fn try_recover_and_plan(
         &self,
         cache: &mut Option<ProofRecoveryCache>,
-    ) -> Option<(RecoveredState, u64)> {
+    ) -> Option<(RecoveredState, SyncStatus)> {
         let sync_status = match self.rollup_client.sync_status().await {
             Ok(status) => status,
             Err(e) => {
@@ -82,7 +83,7 @@ impl ProofRecovery {
             }
         };
 
-        Some((state, finalized_head))
+        Some((state, sync_status))
     }
 
     /// Recovers the latest onchain state using a deterministic forward walk
@@ -865,9 +866,8 @@ mod tests {
         );
 
         let mut cache: Option<ProofRecoveryCache> = None;
-        let (state, finalized_head) =
-            recovery_before.try_recover_and_plan(&mut cache).await.unwrap();
-        assert_eq!(finalized_head, TEST_BLOCK_INTERVAL);
+        let (state, sync_status) = recovery_before.try_recover_and_plan(&mut cache).await.unwrap();
+        assert_eq!(sync_status.finalized_l2.number, TEST_BLOCK_INTERVAL);
         assert_eq!(state.l2_block_number, TEST_BLOCK_INTERVAL);
         assert!(cache.as_ref().unwrap().tip_extra_data.is_some());
 
@@ -884,9 +884,8 @@ mod tests {
             None,
             TEST_BLOCK_INTERVAL,
         );
-        let (state, finalized_head) =
-            recovery_after.try_recover_and_plan(&mut cache).await.unwrap();
-        assert_eq!(finalized_head, TEST_BLOCK_INTERVAL);
+        let (state, sync_status) = recovery_after.try_recover_and_plan(&mut cache).await.unwrap();
+        assert_eq!(sync_status.finalized_l2.number, TEST_BLOCK_INTERVAL);
         assert_eq!(state.l2_block_number, TEST_ANCHOR_BLOCK);
         assert_eq!(state.parent_address, Address::ZERO);
     }
