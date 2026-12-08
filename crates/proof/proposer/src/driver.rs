@@ -49,10 +49,6 @@ pub struct DriverConfig {
     /// Address of the `AnchorStateRegistry` contract on L1.
     /// Used as the "no parent" sentinel when creating the first game from anchor state.
     pub anchor_state_registry_address: Address,
-    /// Whether the proposer is running in dry-run mode (L1 transactions are
-    /// skipped and the collector keeps its in-memory cursor without restarting
-    /// on unconfirmed recovery snapshots).
-    pub dry_run: bool,
 }
 
 impl Default for DriverConfig {
@@ -64,7 +60,6 @@ impl Default for DriverConfig {
             game_type: 0,
             proposer_address: Address::ZERO,
             anchor_state_registry_address: Address::ZERO,
-            dry_run: false,
         }
     }
 }

@@ -877,7 +877,7 @@ mod tests {
 
     #[cfg(feature = "metrics")]
     #[test]
-    fn submit_dry_run_does_not_increment_proposals_metric() {
+    fn submit_dry_run_does_not_record_proposal_metrics() {
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
 
@@ -914,9 +914,19 @@ mod tests {
 
         let snapshot = snapshotter.snapshot().into_vec();
         assert!(snapshot.iter().all(|(ck, _, _, value)| {
-            ck.kind() != MetricKind::Counter
-                || ck.key().name() != "base_proposer.l2_output_proposals_total"
-                || !matches!(value, DebugValue::Counter(value) if *value > 0)
+            match (ck.kind(), ck.key().name(), value) {
+                (
+                    MetricKind::Counter,
+                    "base_proposer.l2_output_proposals_total",
+                    DebugValue::Counter(v),
+                ) => *v == 0,
+                (
+                    MetricKind::Histogram,
+                    "base_proposer.proposal_l1_tx_duration_seconds",
+                    DebugValue::Histogram(samples),
+                ) => samples.is_empty(),
+                _ => true,
+            }
         }));
     }
 }

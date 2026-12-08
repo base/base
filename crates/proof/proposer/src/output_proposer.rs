@@ -317,4 +317,29 @@ mod tests {
 
         assert_eq!(*sent_values.lock().unwrap(), vec![U256::from(100_u64), U256::from(250_u64)]);
     }
+
+    #[tokio::test]
+    async fn propose_output_maps_init_bond_lookup_error_without_sending_tx() {
+        let factory =
+            Arc::new(MockDisputeGameFactory { init_bond_should_fail: true, ..Default::default() });
+        let sent_values = Arc::new(Mutex::new(Vec::new()));
+        let submitter = ProposalSubmitter::new(
+            MockTxManager {
+                response: Ok(receipt_with_status(true)),
+                sent_values: Arc::clone(&sent_values),
+            },
+            factory,
+            Address::repeat_byte(0x01),
+            1,
+        );
+
+        let err =
+            submitter.propose_output(&test_proposal(200), Address::ZERO, &[]).await.unwrap_err();
+
+        assert!(
+            matches!(err, ProposerError::Contract(ref msg) if msg.contains("initBonds lookup failed")),
+            "expected Contract initBonds lookup error, got {err:?}",
+        );
+        assert!(sent_values.lock().unwrap().is_empty());
+    }
 }

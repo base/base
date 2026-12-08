@@ -127,7 +127,7 @@ mod tests {
     use super::{ProposerProofAdapter, TeeSessionKey};
     use crate::{
         CollectorOutcome, DriverConfig, DryRunProposer, ProofCollector, ProofDispatcher,
-        ProofSubmitter, ProposerError, RecoveredState,
+        ProofSubmitter, ProposalOutcome, ProposerError, RecoveredState,
         test_utils::{
             MockAggregateVerifier, MockDisputeGameFactory, MockL1, MockL2, MockProofRequester,
             MockRollupClient, test_fixed_interval_resolver, test_proposal, test_sync_status,
@@ -270,9 +270,10 @@ mod tests {
             assert!(requester.requests.lock().unwrap().contains_key(&expected_session_id));
 
             let mut collect_cursor = initial;
-            let outcome =
+            let (outcome, last_proposal) =
                 collector.tick(&mut collect_cursor, 200, 200, &CancellationToken::new()).await;
             assert_eq!(outcome, CollectorOutcome::Idle);
+            assert_eq!(last_proposal, Some(ProposalOutcome::DryRun));
             assert_eq!(collect_cursor.l2_block_number, 200);
             assert_eq!(collect_cursor.output_root, B256::repeat_byte(200));
         }

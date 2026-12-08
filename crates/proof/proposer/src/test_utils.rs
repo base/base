@@ -204,6 +204,8 @@ pub struct MockDisputeGameFactory {
     pub games_should_fail: bool,
     /// Bond amount returned by `init_bonds()`.
     pub init_bond: Mutex<U256>,
+    /// When true, all `init_bonds()` calls return an error.
+    pub init_bond_should_fail: bool,
     /// Number of `games()` calls observed.
     pub games_calls: AtomicUsize,
 }
@@ -224,6 +226,11 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
         unimplemented!("unused in proposer tests")
     }
     async fn init_bonds(&self, _: u32) -> Result<U256, ContractError> {
+        if self.init_bond_should_fail {
+            return Err(ContractError::Validation(
+                "mock: simulated init_bonds() RPC failure".into(),
+            ));
+        }
         Ok(*self.init_bond.lock().unwrap())
     }
     async fn game_impls(&self, _: u32) -> Result<Address, ContractError> {
