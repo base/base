@@ -4995,6 +4995,7 @@ dependencies = [
  "metrics",
  "mockall",
  "roaring",
+ "rustls 0.23.43",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",

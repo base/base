@@ -37,6 +37,7 @@ futures.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 
 # misc
+rustls = { workspace = true, features = ["ring"] }
 bytes.workspace = true
 metrics = { workspace = true, optional = true }
 tracing.workspace = true

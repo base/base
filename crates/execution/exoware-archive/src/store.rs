@@ -98,7 +98,12 @@ pub struct ExowareStore {
 impl ExowareStore {
     /// Creates a store for `url` under `namespace`. The SDK reads the API key from
     /// `EXOWARE_API_KEY` when set.
+    ///
+    /// An `https` URL makes the SDK build a rustls client, which needs a process-level crypto
+    /// provider: with both of rustls's backends enabled, as in the node, rustls cannot pick one
+    /// and panics. This installs the workspace's `ring` provider unless one is already installed.
     pub fn connect(url: &str, namespace: &str, timeout: Duration) -> Result<Self, ArchiveError> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = StoreClient::builder()
             .url(url)
             .build()
@@ -270,6 +275,14 @@ impl StoreSession for ExowareSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An `https` store builds its TLS client without a network call and without panicking,
+    /// although the workspace enables both of rustls's crypto backends.
+    #[test]
+    fn https_store_connects_without_a_crypto_provider_panic() {
+        let store = ExowareStore::connect("https://localhost:1", "test/", Duration::from_secs(1));
+        assert!(store.is_ok(), "an https store is built: {store:?}");
+    }
 
     /// Frames are bounded by bytes: a worst-case frame of maximum-size values fits the SDK's
     /// response budget. This checks the constant only; that `get_many` and `range` pass it to
