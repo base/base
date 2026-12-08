@@ -4,41 +4,42 @@ Core security and soundness invariants for Base's L2 block validation, fee accou
 
 ## Block, header, and receipt validity
 
-1. **Canonical parent linkage.** Every non-genesis block must link to its immediate parent by hash, consecutive height, and strictly increasing timestamp, except that consecutive subsecond blocks may share the same whole-second timestamp.
-2. **Deterministic state commitment.** A block's header state root must equal the post-execution state root after applying all block transactions in order.
+1. **Canonical parent linkage.** Every non-genesis block must link to its immediate parent by hash and consecutive height; under monotonic timestamp rules, whole-second timestamps must strictly increase unless both blocks use subsecond scheduling.
+2. **Deterministic state commitment.** A non-genesis block header's state root must equal the state root obtained from its parent by applying all prescribed block-level transitions and executing its ordered transactions.
 3. **Canonical block identity.** A block is identified by the hash of its canonical header; a supplied block hash cannot override that identity.
 4. **Canonical transaction encoding.** A transaction encoded non-canonically under its transaction type's active rules is invalid.
-5. **Committed transaction, receipt, and log roots.** The block header must contain the root of the ordered transactions, the root of their execution receipts, and the logs bloom computed from those receipts.
+5. **Committed transaction, receipt, and log structures.** The block header must commit to the ordered transactions and to the ordered receipts in their consensus encoding for that block, and its logs bloom must equal the aggregate bloom of those receipts.
 6. **Message-passer storage commitment.** Once active, the header withdrawals root commits to the post-execution storage root of the L2-to-L1 message passer.
-7. **Subsecond block timestamps.** Under subsecond scheduling, the header timestamp and the timestamp exposed to execution must agree with the instant assigned to that non-genesis block number.
+7. **Subsecond block timestamps.** For each scheduled non-genesis block under subsecond scheduling, the header contains the whole-second part of its assigned time, and the protocol time update supplies the corresponding millisecond component before user transactions execute.
 
 ## Gas, data availability, and fee accounting
 
-8. **Block gas ceiling.** Cumulative transaction gas used in a block cannot exceed the block gas limit, and each transaction's declared gas limit must fit within the remaining block gas.
-9. **Block data-availability footprint ceiling.** When data-availability footprint accounting is active, cumulative transaction data-availability footprint in a block cannot exceed the block gas limit, and each transaction's footprint must fit within the remaining capacity.
-10. **Accurate block resource accounting.** The execution gas and any data-availability footprint reported by a block header must equal the amounts computed from its included transactions under the active accounting rules.
+8. **Block gas ceiling.** Cumulative block gas used cannot exceed the block gas limit, and each transaction subject to reservation must fit its full chargeable gas reservation—including separately charged payer authentication—within the remaining block gas.
+9. **Block data-availability footprint ceiling.** When data-availability footprint accounting is active, the sum of non-deposit transaction footprints cannot exceed the block gas limit; deposits consume no data-availability footprint.
+10. **Accurate block resource accounting.** Header gas used must equal the cumulative gas accounted for in the block's receipts, and when data-availability footprint accounting is active, the header must record the sum of included transaction footprints.
 11. **Deterministic base fee.** A child block's base fee is determined by the active fee rules and its validated parent header, including any minimum fee and the greater of execution gas and data footprint where applicable.
-12. **Effective gas price and fee caps.** In consensus execution, a non-deposit transaction's maximum fee per gas must be at least the block base fee, its priority fee cap cannot exceed its maximum fee per gas, and its effective gas price cannot fall below the base fee.
-13. **Upfront fee reservation.** Before calls execute, the fee payer must be able to cover the required execution and L1 data fees, and the funds reserved for those fees must remain unavailable to the calls.
-14. **ETH supply conservation.** Total ETH supply across accounts, fee vaults, and execution outputs changes only by deposit mints and protocol-permitted EVM self-destruct burns; non-deposit fees are split strictly among the designated fee recipients without creating or destroying ETH.
-15. **Gas-limit billing.** When gas-limit billing is active, a non-deposit transaction is billed at its effective gas price for its full chargeable gas reservation, whether its calls succeed or revert.
+12. **Effective gas price and fee caps.** In consensus execution, a non-deposit transaction's effective gas price must be at least the block base fee, and for a fee-capped transaction its maximum fee per gas must be at least the base fee and at least its priority fee cap.
+13. **Upfront fee reservation.** Before user calls execute, the fee payer must satisfy the applicable affordability checks, and funds prepaid for execution, L1 data, and any operator fee must remain unavailable to those calls.
+14. **ETH supply conservation.** Across a Base transaction, total ETH supply across L2 accounts changes only by deposit mints and protocol-permitted EVM self-destruct burns.
+15. **Fee accounting conservation.** Net non-deposit fees debited from the payer must equal the fees credited to the designated fee recipients.
+16. **Gas-limit billing.** When gas-limit billing is active, a non-deposit transaction is billed at its effective gas price for its full chargeable gas reservation, whether its calls succeed or revert.
 
 ## Deposits
 
-16. **Mandatory deposit ordering.** Every block begins with its L1 attributes deposit, followed by any remaining deposits in exact derived order; no deposit may appear after a non-deposit transaction.
-17. **Isolated deposit failures.** A failed deposit preserves its mint and sender nonce consumption while discarding all effects of the failed call; an ordinary call revert does not by itself consume the full gas limit.
-18. **Domain-separated deposit identity.** A deposit's source identity must distinguish its originating event or protocol action from every other deposit source, including those of another kind.
+17. **Mandatory deposit ordering.** Every derived non-genesis block begins with its L1 attributes deposit and includes exactly the prescribed deposit prefix in derived order before any sequenced transaction.
+18. **Isolated deposit failures.** A failed deposit preserves its mint and sender nonce consumption while discarding all effects of the failed call; an ordinary call revert does not by itself consume the full gas limit.
+19. **Domain-separated deposit identity.** A deposit's source identity must distinguish its originating event or protocol action from every other deposit source, including those of another kind.
 
 ## Transaction authorization and replay protection
 
-19. **Ordinary transaction authorization and replay.** An ordinary signed transaction may spend only from its authenticated sender, at that account's exact current nonce, and on the chain authorized by its signing format.
-20. **Strict native call validation.** A native Base transaction must have at least one call, reject calls targeting an invalid address, and reject any call targeting a transaction-level contract creation.
-21. **Domain-separated native signatures.** Native transaction sender, payer, and nonce-free replay hashes are cryptographically domain-separated so signatures cannot cross roles, chains, or transaction types.
-22. **Authenticated native sender and payer.** Native sender and payer authorizations must satisfy the canonical signature rules of their active authorization scheme and authorize the exact accounts charged or exercised.
-23. **Payer-sender isolation.** A native transaction cannot name the sender as an explicit separate fee payer, and when an explicit payer is present, execution and L1 data fees are charged strictly to the payer while call value is debited strictly from the sender.
-24. **Millisecond validity windows.** A native Base transaction is valid only within its signed validity window, evaluated against the block's millisecond timestamp, including exact inclusive or exclusive boundary rules.
-25. **Sequenced native replay protection.** A sequenced native transaction is includable only at the exact current sequence of its selected channel and consumes the next sequence exactly once, including when its calls revert; an exhausted channel cannot be used.
-26. **Expiry-bounded nonce-free replay protection.** An expiry-bounded nonce-free intent may be included only once before its deadline, even if re-signed or given different gas or fee parameters, and accepting another intent must never erase that protection.
-27. **Narrow sender-bound code delegation.** A native transaction may set or clear at most one delegation, for its authenticated sender on the protocol nonce channel, and may replace only code designated as replaceable by the delegation rules.
-28. **Invalid native transaction invalidates the block.** In consensus execution, a block is invalid if it includes a native transaction that fails a protocol admission rule, and no effects of that invalid block become canonical.
-29. **Per-phase native atomicity.** In a native Base transaction, a reverting call rolls back only the call phase while preserving fee charges, replay consumption, and delegation updates; an out-of-gas or invalid-state failure inside the call phase still commits fees and replay consumption.
+20. **Ordinary transaction authorization and replay.** An ordinary signed transaction originates from its recovered sender at that account's exact current nonce, charges its top-level value and fees to that sender, and where its signature binds a chain ID, executes only on that chain.
+21. **Message-call-only native transactions.** Every call in a native Base transaction targets an address and executes as a message call rather than transaction-level contract creation; a native transaction need not contain any call.
+22. **Domain-separated native signatures.** Native transaction sender, payer, and nonce-free replay hashes are cryptographically domain-separated so signatures cannot cross roles, chains, or transaction types.
+23. **Authenticated native sender and payer.** Native sender and payer authorizations must satisfy the canonical signature rules of their active authorization scheme and authorize the exact accounts charged or exercised.
+24. **Native payer and sender accounting separation.** In a native transaction, execution, L1 data, and operator fees are charged to the authenticated fee payer (or the sender in self-pay mode) while top-level call value is debited from the authenticated sender; the two roles may resolve to the same account.
+25. **Millisecond validity windows.** Native transaction validity bounds are evaluated against block time in milliseconds: a set lower bound is inclusive, a sequenced transaction's set upper bound is inclusive, and a nonce-free transaction requires a strictly future expiry within the permitted horizon.
+26. **Sequenced native replay protection.** A sequenced native transaction is includable only at the exact current sequence of its selected channel and consumes the next sequence exactly once, including when its calls revert; an exhausted channel cannot be used.
+27. **Expiry-bounded nonce-free replay protection.** An expiry-bounded nonce-free intent may be included only once before its deadline, even if re-signed or given different gas or fee parameters, and accepting another intent must never erase that protection.
+28. **Narrow sender-bound code delegation.** Only a native transaction consuming its sender's protocol nonce may set or clear that sender's delegation, performing at most one such change and never overwriting ordinary contract code.
+29. **Consensus inclusion validity.** Failure of a consensus inclusion check invalidates the entire block so none of its effects become canonical; a local mempool rejection is not a consensus failure, and an included transaction's call-phase revert is an execution outcome rather than an invalid block.
+30. **Per-phase native atomicity.** Native calls execute in ordered phases: on a deterministic call failure (including out-of-gas), only the failing phase rolls back while earlier successful phases, delegation updates, replay consumption, and applicable fees remain effective, and later phases do not run. Unavailable execution state is not a call failure and yields no valid transaction result.
