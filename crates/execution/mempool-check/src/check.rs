@@ -149,18 +149,6 @@ impl Check {
                 self.reduce_classic(head, &mut reader, signed, shaped.sender, raw)?
             }
         };
-        for cond in &shaped.conds {
-            match cond.subject {
-                Subject::Balance(address) | Subject::Nonce(address) => {
-                    reader.account(address)?;
-                }
-                Subject::Storage(slot, _) => {
-                    reader.storage(slot)?;
-                }
-                Subject::Timestamp | Subject::Number => {}
-            }
-        }
-
         let size = raw.len();
         let size = u32::try_from(size)
             .map_err(|_| Invalid::Oversized { size, limit: self.config.max_tx_bytes })?;
@@ -183,6 +171,18 @@ impl Check {
             if needed > available {
                 let account = charge.account;
                 return Err(Retryable::InsufficientFunds { account, needed, available }.into());
+            }
+        }
+        // After the funds rule, so a transaction nobody pays for costs no predicate read.
+        for cond in &shaped.conds {
+            match cond.subject {
+                Subject::Balance(address) | Subject::Nonce(address) => {
+                    reader.account(address)?;
+                }
+                Subject::Storage(slot, _) => {
+                    reader.storage(slot)?;
+                }
+                Subject::Timestamp | Subject::Number => {}
             }
         }
         let pooled = PooledTx::new(

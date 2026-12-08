@@ -22,7 +22,10 @@ signatures of the sender, the payer and the predicates. `check` runs it first, t
 of the head (forks, gas, DA footprint), then reads state. A node in front of the pool calls
 `shape` alone to refuse what every pool would refuse, without a head. An account the
 transaction charges that cannot pay for it alone at the head is refused for now
-(`Retryable::InsufficientFunds`), before the transaction reaches the pool. The result carries
+(`Retryable::InsufficientFunds`), before the transaction reaches the pool and before the
+subjects of its predicates are read, so one nobody pays for costs its accounts' reads only. An
+unfunded transaction with an expired predicate is therefore refused for now, not for good. The
+result carries
 the head it read at and every value it read, so the pool decides readiness, funding, base fee
 and expiry on its own current values; the check refuses only what no later block can include.
 

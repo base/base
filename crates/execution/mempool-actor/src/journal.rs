@@ -7,24 +7,31 @@ use base_mempool::{Effects, Removal, Status};
 use base_mempool_check::PooledTx;
 use base_observability_events::{
     GlobalTransactionEventWriter, TransactionEventBuilder, TransactionEventProducer,
-    TransactionEventType,
+    TransactionEventType, TransactionEventWriter,
 };
 
 /// The pool's transaction events: one per transaction a pool input files, moves or removes.
 ///
-/// They go to the process's transaction journal, if it has one. A sequencer's journal is open
-/// only while it leads, so of the copies only the leader's pool writes them. The journal's
-/// queue is bounded: under pressure it drops events and counts them, and the pool never waits.
+/// They go to the process's transaction journal, if it has one and they are `on`. A
+/// sequencer's journal is open only while it leads, so of the copies only the leader's pool
+/// writes them. The journal's queue is bounded: under pressure it drops events and counts them,
+/// and the pool never waits.
 #[derive(Debug, Clone, Copy)]
-pub struct PoolEvents;
+pub struct PoolEvents {
+    /// Whether the pool journals at all: see [`crate::MempoolConfig::journal`].
+    pub on: bool,
+}
 
 impl PoolEvents {
     /// Journals what one pool input did. `arrived` says the transaction it added is new rather
     /// than checked again; a new one is journaled pending or queued, as it was filed.
-    pub fn record(fx: &Effects<PooledTx>, arrived: bool) {
-        if GlobalTransactionEventWriter::get().is_none() {
+    pub fn record(self, fx: &Effects<PooledTx>, arrived: bool) {
+        if !self.on {
             return;
         }
+        let Some(writer) = GlobalTransactionEventWriter::get() else {
+            return;
+        };
         let new = fx.added.as_ref().filter(|_| arrived).map(|tx| tx.hash());
         if let Some(hash) = new {
             let event = if fx.moved.contains(&(hash, Status::Ready)) {
@@ -32,7 +39,7 @@ impl PoolEvents {
             } else {
                 TransactionEventType::Queued
             };
-            Self::emit(hash, event, None);
+            Self::emit(writer, hash, event, None);
         }
         for (hash, status) in &fx.moved {
             if Some(*hash) == new {
@@ -42,14 +49,14 @@ impl PoolEvents {
                 Status::Ready => TransactionEventType::QueuedToPending,
                 Status::Parked => TransactionEventType::PendingToQueued,
             };
-            Self::emit(*hash, event, None);
+            Self::emit(writer, *hash, event, None);
         }
         for removed in &fx.removed {
             let reason = match removed.reason {
                 // The builder journals what it includes, and a resync files the transaction again.
                 Removal::Included | Removal::Resync => continue,
                 Removal::Replaced => {
-                    Self::emit(removed.hash, TransactionEventType::Replaced, None);
+                    Self::emit(writer, removed.hash, TransactionEventType::Replaced, None);
                     continue;
                 }
                 Removal::SlotConsumed => "slot_consumed",
@@ -58,14 +65,16 @@ impl PoolEvents {
                 Removal::Flapping => "flapping",
                 Removal::Refused => "refused",
             };
-            Self::emit(removed.hash, TransactionEventType::Dropped, Some(reason));
+            Self::emit(writer, removed.hash, TransactionEventType::Dropped, Some(reason));
         }
     }
 
-    fn emit(hash: TxHash, event_type: TransactionEventType, reason: Option<&'static str>) {
-        let Some(writer) = GlobalTransactionEventWriter::get() else {
-            return;
-        };
+    fn emit(
+        writer: &TransactionEventWriter,
+        hash: TxHash,
+        event_type: TransactionEventType,
+        reason: Option<&'static str>,
+    ) {
         // A transaction can take the same transition twice; the time keeps their IDs apart.
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

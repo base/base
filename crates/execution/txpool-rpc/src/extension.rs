@@ -18,7 +18,8 @@ use crate::{
 #[derive(Debug, Clone, Default)]
 pub struct TxPoolRpcConfig {
     /// Sequencer RPC endpoint for transaction status proxying.
-    /// If None, queries the local transaction pool.
+    /// If None, queries the local transaction pool. Ignored when the mempool runs `on`: the
+    /// status then comes from it.
     pub sequencer_rpc: Option<String>,
     /// The node's mempool. When it runs `on`, the node's own pool is closed, so the pending
     /// reads (`eth_getTransactionCount` at `pending`, `eth_getTransactionByHash` and

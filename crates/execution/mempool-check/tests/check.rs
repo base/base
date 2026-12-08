@@ -909,6 +909,35 @@ impl State for Unreadable {
     }
 }
 
+/// State whose storage cannot be read.
+struct NoStorage(MemoryState);
+
+impl State for NoStorage {
+    fn account(&self, address: Address) -> Result<AccountState, StateError> {
+        self.0.account(address)
+    }
+
+    fn code(&self, address: Address) -> Result<Bytes, StateError> {
+        self.0.code(address)
+    }
+
+    fn storage(&self, _slot: StorageSlot) -> Result<U256, StateError> {
+        Err(StateError("unreadable".into()))
+    }
+}
+
+/// The funds rule comes before the predicates' subjects are read, so a transaction nobody pays
+/// for costs no storage read.
+#[test]
+fn funds_come_before_predicate_reads() {
+    let validity = Validity { predicates: predicates(), signature: None };
+    let submission = Submission { validity, ..submit(sign(&alice(), eip1559())) };
+    assert!(matches!(
+        check().check(&head(), &NoStorage(MemoryState::default()), submission),
+        Err(CheckError::Retryable(Retryable::InsufficientFunds { .. }))
+    ));
+}
+
 /// The predicates' signature is verified before any state read, so a forged one costs no read.
 #[test]
 fn predicate_signatures_are_verified_before_state() {
