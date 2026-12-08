@@ -10,12 +10,12 @@ Core security and soundness invariants for Base's consensus-execution boundary, 
 
 ## Consolidation and unsafe block authentication
 
-4. **Exact consolidation against L1 derivation.** An existing executed block becomes safe only if it matches the block prescribed by the L1-derived parent, ordered transactions, and all consensus-relevant payload attributes; otherwise the L1-derived chain replaces it.
-5. **L1-exclusive safe progression.** The safe head advances only through L1 derivation, never through gossip or unverified remote claims.
-6. **Authenticated unsafe gossip.** A block received over gossip may be accepted as unsafe only when authenticated for this chain by the authorized unsafe-block signer from L1 system configuration, and that authentication alone never makes it safe or final.
+4. **Exact consolidation against L1 derivation.** During L1 consolidation, an existing executed block becomes safe only if its parent, ordered transaction bytes, and consensus-relevant payload attributes match the effective derivation result; a mismatch cannot be promoted, and any replacement must itself satisfy the active derivation and execution rules.
+5. **L1-exclusive canonical safety.** Canonical L2 safety is established strictly by canonical L1 derivation, never by gossip or unverified remote claims. A node configured to follow a trusted source imports that source's safety assessment and must never represent a local hash match as independent L1 derivation.
+6. **Authenticated unsafe gossip.** A block received over gossip may be accepted as unsafe only when authenticated for this chain by the chain's authorized unsafe-block signer; a valid signature is neither execution confirmation nor evidence of L1 safety or finality.
 
 ## Finality and L1 reorganization recovery
 
-7. **L1-finalized derivation prerequisite.** An L2 block can be finalized only when its derivation is determined entirely by the finalized canonical L1 chain.
+7. **L1-finalized canonical finality.** Canonical L2 finality requires the block's derivation to be determined entirely by the finalized canonical L1 chain; a node following a trusted source may only import finality from that configured source, never elevate local execution or gossip to finalized.
 8. **Irreversible L2 finality.** Once an L2 block is finalized, every later finalized head must be that block or its descendant.
 9. **Finality-preserving L1 reorg recovery.** Recovery after an L1 reorganization must preserve finalized L2 history and must not retain as safe any block whose derivation depends on the displaced L1 branch.
