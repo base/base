@@ -21,7 +21,7 @@ Core security, soundness, authentication, denial-of-service resistance, fault-is
 ## Pre-authentication resource bounds
 
 11. **Pre-allocation wire and structural bounds.** Before allocating memory sized by untrusted wire lengths or nested collection counts, a node must enforce protocol bounds on compressed wire size, declared decompressed size, and collection cardinalities on every decoding path that reads them, including bounded decompression during message-identity computation.
-12. **Bounded pre-authentication processing.** Pre-authentication gossip work must remain bounded: canonical transaction decoding, transaction-trie computation, and execution-header verification must not run on unauthenticated payloads—or must otherwise be strictly bounded per peer—so unauthenticated peers cannot trigger execution-body CPU or memory exhaustion.
+12. **Bounded pre-authentication processing.** Pre-authentication gossip work must remain strictly bounded: signature authentication must succeed before canonical transaction decoding, transaction-trie computation, or execution-header verification runs, so unauthenticated peers cannot trigger execution-body CPU or memory exhaustion.
 13. **Bounded peer connections and state.** Untrusted peers must not cause unbounded growth in pending connection attempts, established connections, or retained untrusted peer state, and stalled dial capacity must be reclaimed.
 14. **No discovery-record amplification.** Where discovery peer records are persisted, updating one peer's record must not amplify its share of the retained peer set or displace other peers.
 
