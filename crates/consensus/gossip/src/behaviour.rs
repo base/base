@@ -12,7 +12,7 @@ use libp2p::{
 };
 use tracing::info;
 
-use crate::{ConnectionLimitsConfig, Event, Handler};
+use crate::{ConnectionLimitsBehaviour, ConnectionLimitsConfig, Event, Handler};
 
 /// An error that can occur when creating a [`Behaviour`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -36,7 +36,7 @@ pub struct Behaviour {
     // limits should reject excess connections before other behaviours allocate handlers.
     /// Enforces hard caps for pending and established libp2p connections.
     #[debug(skip)]
-    pub connection_limits: libp2p::connection_limits::Behaviour,
+    pub connection_limits: ConnectionLimitsBehaviour,
     /// Responds to inbound pings and send outbound pings.
     #[debug(skip)]
     pub ping: libp2p::ping::Behaviour,
@@ -74,7 +74,7 @@ impl Behaviour {
         handlers: &[Box<dyn Handler>],
         connection_limits: ConnectionLimitsConfig,
     ) -> Result<Self, BehaviourError> {
-        let connection_limits = libp2p::connection_limits::Behaviour::new(connection_limits.into());
+        let connection_limits = ConnectionLimitsBehaviour::new(connection_limits);
         let ping = libp2p::ping::Behaviour::default();
 
         // Peers may only advertise our block topics, so they cannot make the node store
