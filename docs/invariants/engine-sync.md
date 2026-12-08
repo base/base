@@ -11,7 +11,7 @@ Core security and soundness invariants for Base's consensus-execution boundary, 
 ## Consolidation and unsafe block authentication
 
 4. **Exact consolidation against L1 derivation.** During L1 consolidation, an existing executed block becomes safe only if its parent, ordered transaction bytes, and consensus-relevant payload attributes match the effective derivation result; a mismatch cannot be promoted, and any replacement must itself satisfy the active derivation and execution rules.
-5. **L1-exclusive canonical safety.** Canonical L2 safety is established strictly by canonical L1 derivation, never by gossip or unverified remote claims. A node configured to follow a trusted source imports that source's safety assessment and must never represent a local hash match as independent L1 derivation.
+5. **L1-exclusive canonical safety.** Canonical L2 safety is established strictly by canonical L1 derivation from the chain's canonical batch inbox and L1-authorized batch sender, never by gossip, unverified remote claims, or local batch-source overrides. A node configured to follow a trusted source may import safety only from that source for a locally executed matching block, never elevating local execution or gossip to safe or reporting independent L1 derivation progress.
 6. **Authenticated unsafe gossip.** A block received over gossip may be accepted as unsafe only when authenticated for this chain by the chain's authorized unsafe-block signer; a valid signature is neither execution confirmation nor evidence of L1 safety or finality.
 
 ## Finality and L1 reorganization recovery
