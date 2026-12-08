@@ -91,8 +91,9 @@ fn transaction(
 }
 
 /// A pool of `resting` never-satisfied validity transactions, each watching its own balance, plus
-/// one block of filler, and the parent state that funds every sender.
-pub(crate) fn resting_pool(resting: usize) -> (Pool, InMemoryDB) {
+/// one block of transfers, and the parent state that funds every sender. The first
+/// `included_validity` transfers carry satisfiable predicates; the rest are plain.
+pub(crate) fn build_loop_pool(resting: usize, included_validity: usize) -> (Pool, InMemoryDB) {
     let mut pool = PendingPool::new(Ordering::coinbase_tip());
     let mut db = InMemoryDB::default();
     for sender_index in 0..resting + FILLER_PER_BLOCK {
@@ -104,6 +105,17 @@ pub(crate) fn resting_pool(resting: usize) -> (Pool, InMemoryDB) {
                     op: ValidityOperator::Equal,
                     value: U256::ONE,
                 }],
+            )
+        } else if sender_index < resting + included_validity {
+            // All 16 bounds match the block under construction; the digest binds every one.
+            (
+                1,
+                (1..=16u64)
+                    .map(|bound| ValidityPredicate::BlockNumber {
+                        op: ValidityOperator::LessThanOrEqual,
+                        value: U256::from(bound),
+                    })
+                    .collect(),
             )
         } else {
             (1, Vec::new())

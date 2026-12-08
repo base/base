@@ -2,7 +2,7 @@
 use std::{
     marker::PhantomData,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use alloy_consensus::{BlockHeader, Transaction, Typed2718, transaction::TxHashRef};
@@ -20,10 +20,12 @@ use base_common_rpc_types_engine::PayloadReady;
 use base_execution_base_tx::IntrinsicGas;
 use base_execution_txpool::{
     BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PredicateContext,
-    UnixMillis, estimated_da_size::DataAvailabilitySized,
+    UnixMillis, ValidityAuthorization, ValidityConditions,
+    estimated_da_size::DataAvailabilitySized,
 };
 use base_observability_events::{
-    TransactionEventProducer, TransactionEventType, transaction_event,
+    GlobalTransactionEventWriter, TransactionEventBuilder, TransactionEventProducer,
+    TransactionEventType, transaction_event,
 };
 use reth_basic_payload_builder::{
     BuildArguments, BuildOutcome, BuildOutcomeKind, MissingPayloadBehaviour, PayloadBuilder,
@@ -719,6 +721,11 @@ impl<Txs> Builder<'_, Txs> {
             // in the payload. In other words, the payload is deterministic and we can
             // freeze it once we've successfully built it.
             // Denim-active sequencer builds are one-shot, so this payload is also final.
+            info.journal_frozen_validity_inclusions(
+                payload.block().hash(),
+                block_num,
+                ctx.payload_id(),
+            );
             Ok(BuildOutcomeKind::Freeze(payload))
         } else {
             Ok(BuildOutcomeKind::Better { payload })
@@ -804,6 +811,9 @@ pub struct ExecutionInfo {
     pub cumulative_da_bytes_used: u64,
     /// Uncompressed (EIP-2718 encoded) bytes of the transactions included so far.
     pub cumulative_uncompressed_bytes: u64,
+    /// Transaction hash, chain ID, and shared sidecar for committed validity orders.
+    /// The journal worker computes the order digest only after this payload freezes.
+    pub validity_inclusions: Vec<(TxHash, u64, Arc<ValidityConditions>)>,
     /// Tracks fees from executed mempool transactions
     pub total_fees: U256,
     /// Inclusion and fee revenue from executed mempool transactions.
@@ -824,8 +834,50 @@ impl ExecutionInfo {
             cumulative_uncompressed_bytes: 0,
             total_fees: U256::ZERO,
             inclusion: InclusionTracker::default(),
+            validity_inclusions: Vec::new(),
             resource_metering_usage: Vec::new(),
             permanently_rejected_txs: Vec::new(),
+        }
+    }
+
+    /// Sends frozen inclusion evidence to the journal without retaining transaction bodies.
+    /// The file writer computes the digest and formats event fields on its worker thread.
+    pub fn journal_frozen_validity_inclusions(
+        self,
+        block_hash: B256,
+        block_num: u64,
+        payload_id: PayloadId,
+    ) {
+        if self.validity_inclusions.is_empty() {
+            return;
+        }
+        let Some(writer) = GlobalTransactionEventWriter::get() else {
+            return;
+        };
+        let sealed_at = SystemTime::now();
+        for (tx_hash, chain_id, conditions) in self.validity_inclusions {
+            if let Err(error) = writer.try_write_with(move |network| {
+                let digest = ValidityAuthorization::signing_hash(
+                    chain_id,
+                    tx_hash,
+                    &conditions.submitted().cloned().collect::<Vec<_>>(),
+                );
+                TransactionEventBuilder::new(
+                    TransactionEventProducer::BaseBuilder,
+                    TransactionEventType::BuilderIncluded,
+                )
+                .event_time(sealed_at.into())
+                .tx_hash(tx_hash)
+                .block_hash(block_hash)
+                .block_number(block_num)
+                .payload_id(payload_id.to_string())
+                .id_part("validity_order_digest", digest)
+                .data_field("inclusion_signal", "builder_finalized_payload".into())
+                .data_field("validity_order_digest", serde_json::json!(digest))
+                .build_with_network(network)
+            }) {
+                warn!(%error, %tx_hash, "failed to journal sealed validity inclusion");
+            }
         }
     }
 
@@ -1744,6 +1796,16 @@ where
                 miner_fee as f64,
             );
             if has_validity_predicates {
+                if can_finalize_early
+                    && GlobalTransactionEventWriter::get().is_some()
+                    && let Some(chain_id) = tx.chain_id()
+                {
+                    info.validity_inclusions.push((
+                        tx_hash,
+                        chain_id,
+                        pooled.transaction.share_validity_conditions(),
+                    ));
+                }
                 if metered_gas.is_none() {
                     warn!(
                         target: "payload_builder",
@@ -1837,7 +1899,7 @@ mod tests {
     use base_execution_evm::BaseEvmConfig;
     use base_execution_txpool::{
         BasePooledTransaction, BasePooledTx, BestTransactionsHold, DormancyBuild, UnixMillis,
-        ValidityOperator, ValidityPredicate, WatchManifest,
+        ValidityAuthorization, ValidityOperator, ValidityPredicate, WatchManifest,
     };
     use base_observability_events::{TransactionEventCapture, TransactionEventType};
     use reth_basic_payload_builder::{BuildOutcomeKind, PayloadConfig};
@@ -2400,6 +2462,11 @@ mod tests {
                 op: ValidityOperator::Equal,
                 value: U256::ONE,
             }]);
+        let submitted_digest = ValidityAuthorization::signing_hash(
+            8_453,
+            *transaction.hash(),
+            &[ValidityPredicate::BlockNumber { op: ValidityOperator::Equal, value: U256::ONE }],
+        );
         let sender = transaction.sender();
         let transaction_hash = *transaction.hash();
 
@@ -2421,8 +2488,109 @@ mod tests {
             .collect::<Vec<_>>();
         let event_types =
             transaction_events.iter().map(|event| event.event_type).collect::<Vec<_>>();
-        assert_eq!(event_types, [TransactionEventType::BuilderAccepted]);
+        assert_eq!(
+            event_types,
+            [TransactionEventType::BuilderAccepted, TransactionEventType::BuilderIncluded]
+        );
+        assert_eq!(
+            transaction_events[1].data["validity_order_digest"],
+            submitted_digest.to_string()
+        );
+        assert_eq!(transaction_events[1].block_hash, Some(payload.block().hash()));
+        assert_eq!(transaction_events[1].data["inclusion_signal"], "builder_finalized_payload");
         assert_eq!(transaction_events[0].data["builder_mode"], "native");
+    }
+
+    #[test]
+    fn pre_one_shot_improved_rebuild_does_not_journal_finalized_inclusion() {
+        let capture = TransactionEventCapture::install();
+        let order = pool_transaction_to(0, Address::repeat_byte(0x8d), U256::ZERO)
+            .with_validity_predicates(vec![ValidityPredicate::BlockNumber {
+                op: ValidityOperator::Equal,
+                value: U256::ONE,
+            }]);
+        let extra = pool_transaction_to(0, Address::repeat_byte(0x8e), U256::ZERO);
+        let hash = *order.hash();
+        let senders = [order.sender(), extra.sender()];
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP - 1);
+        let BuildOutcomeKind::Better { payload: first } = build_parkable_pool_payload(
+            pool_payload_context(DENIM_TIMESTAMP - 1),
+            TestParkableTransactions::new(vec![order.clone()]),
+            &senders,
+        ) else {
+            panic!("expected first candidate")
+        };
+        assert_eq!(*first.block().body().transactions[0].tx_hash(), hash);
+        let first_hash = first.block().hash();
+        ctx.best_payload = Some(first);
+        let BuildOutcomeKind::Better { payload: second } = build_parkable_pool_payload(
+            ctx,
+            TestParkableTransactions::new(vec![order, extra]),
+            &senders,
+        ) else {
+            panic!("extra fee-paying transaction should improve the candidate")
+        };
+        assert_ne!(first_hash, second.block().hash());
+        assert!(second.block().body().transactions.iter().any(|tx| *tx.tx_hash() == hash));
+        assert!(
+            !capture.events().iter().any(|e| e.tx_hash == Some(hash)
+                && e.event_type == TransactionEventType::BuilderIncluded)
+        );
+    }
+
+    #[test]
+    fn sealed_inclusion_ids_distinguish_orders_but_deduplicate_replays() {
+        let capture = TransactionEventCapture::install();
+        let transaction = pool_transaction_to(0, Address::repeat_byte(0x7d), U256::ZERO);
+        let hash = *transaction.hash();
+        let sender = transaction.sender();
+        for op in
+            [ValidityOperator::Equal, ValidityOperator::LessThanOrEqual, ValidityOperator::Equal]
+        {
+            let order = transaction.clone().with_validity_predicates(vec![
+                ValidityPredicate::BlockNumber { op, value: U256::ONE },
+            ]);
+            let BuildOutcomeKind::Freeze(payload) = build_parkable_pool_payload(
+                pool_payload_context(DENIM_TIMESTAMP),
+                TestParkableTransactions::new(vec![order]),
+                &[sender],
+            ) else {
+                panic!("Denim payload must freeze")
+            };
+            assert_eq!(*payload.block().body().transactions[0].tx_hash(), hash);
+        }
+        let events: Vec<_> = capture
+            .events()
+            .into_iter()
+            .filter(|e| {
+                e.tx_hash == Some(hash) && e.event_type == TransactionEventType::BuilderIncluded
+            })
+            .collect();
+        assert_eq!(events.len(), 3);
+        for event in &events[1..] {
+            assert_eq!(event.block_hash, events[0].block_hash);
+            assert_eq!(event.payload_id, events[0].payload_id);
+        }
+        assert_ne!(events[0].event_id, events[1].event_id);
+        assert_eq!(events[0].event_id, events[2].event_id);
+    }
+
+    #[test]
+    fn ordinary_inclusion_does_not_emit_sealed_validity_evidence() {
+        let capture = TransactionEventCapture::install();
+        let transaction = pool_transaction_to(0, Address::repeat_byte(0x5e), U256::ZERO);
+        let hash = *transaction.hash();
+        let sender = transaction.sender();
+        let BuildOutcomeKind::Freeze(payload) = build_parkable_pool_payload(
+            pool_payload_context(DENIM_TIMESTAMP),
+            TestParkableTransactions::new(vec![transaction]),
+            &[sender],
+        ) else {
+            panic!("Denim payload must freeze")
+        };
+        assert_eq!(*payload.block().body().transactions[0].tx_hash(), hash);
+        assert!(!capture.events().iter().any(|event| event.tx_hash == Some(hash)
+            && event.event_type == TransactionEventType::BuilderIncluded));
     }
 
     #[test]

@@ -52,7 +52,7 @@ use base_observability_events::{
     GlobalTransactionEventWriter, TransactionEventProducer, TransactionEventWriterConfig,
 };
 use fixture::{
-    FILLER_PER_BLOCK, parkable, payload_context, populated_rejection_cache, resting_pool,
+    FILLER_PER_BLOCK, build_loop_pool, parkable, payload_context, populated_rejection_cache,
 };
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
 use reth_evm::execute::{BlockBuilder, BlockExecutor};
@@ -148,7 +148,7 @@ fn setup() -> Blocks {
     }))
     .expect("event writer initializes");
 
-    let (pool, db) = resting_pool(RESTING);
+    let (pool, db) = build_loop_pool(RESTING, 0);
     // Each block builder borrows the context and its state, and the prepared run must own the
     // builders, so both are leaked for the life of the single-run bench process.
     let mut ctx = payload_context(populated_rejection_cache(0));
