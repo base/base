@@ -20,7 +20,7 @@ pub use rpc::{
 };
 
 mod behaviour;
-pub use behaviour::{Behaviour, BehaviourError};
+pub use behaviour::{AnonymousDataTransform, Behaviour, BehaviourError};
 
 mod config;
 pub use config::{
