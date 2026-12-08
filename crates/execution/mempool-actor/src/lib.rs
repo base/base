@@ -22,7 +22,7 @@ mod actor;
 pub use actor::{Actor, Applied, Walk};
 
 mod mempool;
-pub use mempool::{Mempool, MempoolConfig, Shared, StartError, StopOnPanic, Threads};
+pub use mempool::{Mempool, MempoolConfig, ReloadCause, Shared, StartError, StopOnPanic, Threads};
 
 mod mode;
 pub use mode::{MempoolMode, SharedMempool};

@@ -45,6 +45,14 @@ pub enum Refused {
     Invalid(Invalid),
 }
 
+impl Later {
+    /// Whether this pool refused for a reason of its own, not the transaction's: a peer with
+    /// room, state and a settled head would take it.
+    pub const fn is_local(&self) -> bool {
+        matches!(self, Self::Busy | Self::State | Self::HeadMoving)
+    }
+}
+
 impl Verdict {
     /// The verdict for a pool admission, or `None` for [`Admission::Stale`], which the check
     /// workers answer by checking again.

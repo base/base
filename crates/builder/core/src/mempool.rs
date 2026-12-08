@@ -97,6 +97,12 @@ impl MempoolFlag {
 /// the union of the peers' pools. A peer that fails, or refuses because it is not loaded
 /// itself, is skipped. With no peer, or none that serves, the pool starts empty.
 ///
+/// Once loaded, it loads again each time the pool asks for it ([`Mempool::ask_reload`]): when
+/// the node sending transactions reports it lost some for this copy, or this copy shed some
+/// itself. A transaction the pool holds is answered at once, so a reload checks only what the
+/// pool lacks. After each reload it rests for [`Self::RELOAD_COOLDOWN`]; asks meanwhile make one
+/// more reload after it.
+///
 /// A loaded transaction starts its validity lifetime and flips afresh, as a resent one does.
 #[derive(Debug)]
 pub struct MempoolLoader {
@@ -115,18 +121,33 @@ impl MempoolLoader {
     pub const CAUGHT_UP: Duration = Duration::from_secs(10);
     /// How long a peer may take to serve one page.
     pub const PAGE_TIMEOUT: Duration = Duration::from_secs(10);
+    /// The rest after a reload before the next one.
+    pub const RELOAD_COOLDOWN: Duration = Duration::from_secs(60);
 
-    /// Loads the pool, then marks it loaded.
+    /// Loads the pool and marks it loaded, then reloads it each time the pool asks, until the
+    /// node stops.
     pub async fn run(self) {
-        if !self.peers.is_empty() && !self.load().await {
+        if self.peers.is_empty() {
+            self.mempool.mark_loaded();
+            return;
+        }
+        if !self.load().await {
             warn!("no mempool peer served its pool: the mempool starts empty");
         }
         self.mempool.mark_loaded();
+        loop {
+            self.mempool.reload_asked().await;
+            info!("reloading the mempool peers' pools");
+            if !self.load().await {
+                warn!("no mempool peer served its pool for a reload");
+            }
+            tokio::time::sleep(Self::RELOAD_COOLDOWN).await;
+        }
     }
 
     /// Waits for the node to catch up with the chain, then loads the pool of every peer that
     /// serves it. Returns whether one did.
-    async fn load(&self) -> bool {
+    pub async fn load(&self) -> bool {
         if !self.caught_up() {
             info!("waiting for the node to catch up with the chain before loading the mempool");
             while !self.caught_up() {

@@ -19,6 +19,9 @@ base_metrics::define_metrics! {
     busy: counter,
     #[describe("1 once the pool loaded a peer's pool at start, or found none to load from; 0 before")]
     loaded: gauge,
+    #[describe("Reloads of the peers' pools this pool asked for, by cause: a gap the sending node reported, or transactions it shed itself (busy, state, head moving). Asks during a reload or its cooldown make one more reload")]
+    #[label(name = "cause", default = ["gap", "shed"])]
+    reload_requests: counter,
     #[describe("Seconds the pool takes to offer a transaction to builds: from its submission to its admission as Ready. Parked transactions are left out: they wait on the chain")]
     ready_latency: histogram,
     #[describe("Seconds a build waits for the mempool's transactions: the full round trip of a build request")]

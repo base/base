@@ -311,7 +311,10 @@ async fn once_on_v2_answers_each_verdict_and_the_leader_bit() -> eyre::Result<()
     let v2 = |txs: Vec<ValidatedTransaction<TransactionValidity>>| async {
         driver
             .provider()
-            .raw_request::<_, InsertResponse>("base_insertValidatedTransactionsV2".into(), (txs,))
+            .raw_request::<_, InsertResponse>(
+                "base_insertValidatedTransactionsV2".into(),
+                (txs, false),
+            )
             .await
     };
 

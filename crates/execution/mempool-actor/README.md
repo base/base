@@ -23,7 +23,9 @@ the change that replaced it.
   waits behind the message in progress: one batch of admissions or rechecks (at most 100
   transactions), or the blocks to apply. It never waits on I/O: blocks come from the node's
   memory, state is read by the workers.
-- **Check workers.** `Mempool::submit` queues batches for the workers (a full queue answers
+- **Check workers.** `Mempool::submit` first answers `Held` at once for a transaction the
+  read table holds, so a resubmission, a reload from a peer or a replay costs a hash lookup.
+  It queues the rest in batches for the workers (a full queue answers
   `NotNow(Busy)`; `Mempool::submit_waiting` waits for room instead, up to `Mempool::MAX_WAIT`
   (2 s), for a trusted caller whose requests in flight are bounded, so the wait is its
   back-pressure). A worker checks a batch at the pool's head, sends the checked transactions to
@@ -75,6 +77,8 @@ the change that replaced it.
 
 A restart starts empty and not loaded. The node loads a peer's pool, then calls
 `Mempool::mark_loaded`; only a loaded pool serves pages to peers (`Mempool::is_loaded`).
+`Mempool::ask_reload` asks the node to load its peers' pools again, when the pool may lack
+transactions they hold; the node waits for it with `Mempool::reload_asked`.
 A panic in any mempool thread stops all of them, and `Threads::join`
 returns it so the node stops.
 
@@ -84,7 +88,7 @@ Under the `mempool` scope, with the `metrics` feature (on by default): `alerts` 
 (`unexplained`, `diverged`, `code_diverged`), `resyncs`, `rewinds` (blocks),
 `build_parent_unknown`, `txs` by status (`ready`, `parked`), `busy` (submitted
 transactions answered busy because the check queue was full), `loaded` (1 once the pool is
-loaded), and `ready_latency`: the
+loaded), `reload_requests` by cause (`gap`, `shed`), and `ready_latency`: the
 seconds from a submission to its admission as Ready, the delay the pool adds before a build
 can take the transaction. Parked admissions and duplicates are left out: the first wait on the
 chain, the second were offered when they first came. `build_seconds` is the round trip of

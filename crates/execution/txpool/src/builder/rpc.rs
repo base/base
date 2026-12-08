@@ -10,7 +10,7 @@ use std::{
 
 use alloy_primitives::{Address, Signature, TxHash, keccak256};
 use base_bundles::MeterBundleResponse;
-use base_mempool_actor::{Mempool, MempoolMode, Verdict};
+use base_mempool_actor::{Mempool, MempoolMode, ReloadCause, Verdict};
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
 };
@@ -99,12 +99,18 @@ pub trait BuilderApi<E> {
     /// room in the mempool's checks rather than answering busy, so a caller keeps few batches in
     /// flight. An empty batch answers only whether it leads.
     ///
+    /// `gap` says the caller lost transactions for this copy since its last delivered batch.
+    /// The copy then loads its peers' pools again, and so it does when it answers a transaction
+    /// `notNow` for a reason of its own (busy, state, head moving), since no caller resends
+    /// those to a copy that does not lead.
+    ///
     /// Only in `--mempool.mode on`. Fails as a whole otherwise, for an oversized batch, or when
     /// any entry does not deserialize as a `ValidatedTransaction`.
     #[method(name = "insertValidatedTransactionsV2")]
     async fn insert_validated_transactions_v2(
         &self,
         txs: Vec<ValidatedTransaction<E>>,
+        gap: bool,
     ) -> RpcResult<InsertResponse>;
 
     /// A page of the mempool, for a starting copy that loads it: the transactions of the
@@ -262,8 +268,9 @@ where
     async fn insert_validated_transactions_v2(
         &self,
         txs: Vec<ValidatedTransaction<E>>,
+        gap: bool,
     ) -> RpcResult<InsertResponse> {
-        debug!(txs = txs.len(), "rpc::insert_validated_transactions_v2");
+        debug!(txs = txs.len(), gap, "rpc::insert_validated_transactions_v2");
         Self::check_batch_size(txs.len())?;
         let MempoolMode::On(mempool) = &self.mempool else {
             return Err(ErrorObjectOwned::owned(
@@ -273,6 +280,14 @@ where
             ));
         };
         let answers = self.submit(mempool, txs, true).await;
+        let shed = answers
+            .iter()
+            .any(|answer| matches!(answer, Ok(Verdict::NotNow(why)) if why.is_local()));
+        if gap {
+            mempool.ask_reload(ReloadCause::Gap);
+        } else if shed {
+            mempool.ask_reload(ReloadCause::Shed);
+        }
         let verdicts = answers
             .into_iter()
             .map(|answer| match answer {
@@ -678,6 +693,7 @@ impl<P, E> BuilderApiImpl<P, E> {
 
 #[cfg(test)]
 mod tests {
+    use core::time::Duration;
     use std::sync::{Arc, Mutex};
 
     use alloy_consensus::{SignableTransaction, TxEip1559};
@@ -687,6 +703,12 @@ mod tests {
     use alloy_signer_local::PrivateKeySigner;
     use base_bundles::MeterBundleResponse;
     use base_common_consensus::{BaseTransactionSigned, BaseTypedTransaction, TxDeposit};
+    use base_common_genesis::BaseUpgrade;
+    use base_mempool_actor::{
+        MempoolConfig,
+        test_utils::{CHAIN_ID, GWEI, MemoryChain, signer, transfer},
+    };
+    use base_mempool_check::test_utils::MemoryState;
     use reth_transaction_pool::noop::NoopTransactionPool;
 
     use super::*;
@@ -732,7 +754,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), ErrorCode::InvalidParams.code());
         let error = handler
-            .insert_validated_transactions_v2(vec![tx.clone(); MAX_VALIDATED_INSERT_BATCH + 1])
+            .insert_validated_transactions_v2(
+                vec![tx.clone(); MAX_VALIDATED_INSERT_BATCH + 1],
+                false,
+            )
             .await
             .unwrap_err();
         assert_eq!(error.code(), ErrorCode::InvalidParams.code());
@@ -746,8 +771,48 @@ mod tests {
     async fn the_snapshot_and_v2_are_refused_while_the_mempool_is_off() {
         let error = handler().mempool_snapshot(None, 10).await.unwrap_err();
         assert_eq!(error.code(), RESOURCE_UNAVAILABLE);
-        let error = handler().insert_validated_transactions_v2(vec![]).await.unwrap_err();
+        let error = handler().insert_validated_transactions_v2(vec![], false).await.unwrap_err();
         assert_eq!(error.code(), RESOURCE_UNAVAILABLE);
+    }
+
+    /// v2 asks the mempool to reload its peers' pools on a reported gap, or when it sheds a
+    /// transaction for a reason of its own; not for a refusal every copy gives alike.
+    #[tokio::test]
+    async fn v2_asks_for_a_reload_on_a_gap_or_what_it_sheds() {
+        let chain = Arc::new(MemoryChain::new(MemoryState::default(), BaseUpgrade::Jovian, &[]));
+        let (mempool, threads) = Mempool::start(MempoolConfig::new(CHAIN_ID), chain).unwrap();
+        let handler = BuilderApiImpl::<_, TransactionValidity>::with_extensions(
+            NoopTransactionPool::<BasePooledTransaction>::new(),
+            true,
+            DEFAULT_MAX_VALIDITY_PREDICATES,
+        )
+        .with_mempool(MempoolMode::On(mempool.clone()));
+        let asked = || tokio::time::timeout(Duration::from_millis(100), mempool.reload_asked());
+        let alice = signer(0);
+        let unfunded = ValidatedTransaction {
+            sender: alice.address(),
+            raw: transfer(&alice, 0, 2 * GWEI, GWEI).raw,
+            metering: None,
+            extensions: TransactionValidity::default(),
+        };
+        let not_now = |response: InsertResponse| {
+            let [WireVerdict::NotNow(why)] = &response.verdicts[..] else {
+                panic!("one notNow verdict: {response:?}");
+            };
+            why.clone()
+        };
+
+        let response = handler.insert_validated_transactions_v2(vec![unfunded.clone()], false);
+        assert!(not_now(response.await.unwrap()).contains("insufficient funds"));
+        assert!(asked().await.is_err(), "every copy refuses it alike");
+        handler.insert_validated_transactions_v2(Vec::new(), true).await.unwrap();
+        assert!(asked().await.is_ok(), "a gap asks");
+
+        mempool.stop();
+        threads.join().unwrap();
+        let response = handler.insert_validated_transactions_v2(vec![unfunded], false);
+        assert!(not_now(response.await.unwrap()).contains("busy"));
+        assert!(asked().await.is_ok(), "a stopped mempool sheds what it gets");
     }
 
     #[tokio::test]
