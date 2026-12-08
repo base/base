@@ -564,7 +564,7 @@ thiserror = { version = "2.0", default-features = false }
 
 # collections and concurrency
 lru = "0.16"
-moka = "0.12"
+moka = "0.12.16"
 rayon = "1.11"
 dashmap = "6.2"
 parking_lot = "0.12.3"
