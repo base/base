@@ -270,10 +270,10 @@ mod tests {
             assert!(requester.requests.lock().unwrap().contains_key(&expected_session_id));
 
             let mut collect_cursor = initial;
-            let (outcome, last_proposal) =
+            let tick =
                 collector.tick(&mut collect_cursor, 200, 200, &CancellationToken::new()).await;
-            assert_eq!(outcome, CollectorOutcome::Idle);
-            assert_eq!(last_proposal, Some(ProposalOutcome::DryRun));
+            assert_eq!(tick.outcome, CollectorOutcome::Idle);
+            assert_eq!(tick.last_proposal, Some(ProposalOutcome::DryRun));
             assert_eq!(collect_cursor.l2_block_number, 200);
             assert_eq!(collect_cursor.output_root, B256::repeat_byte(200));
         }

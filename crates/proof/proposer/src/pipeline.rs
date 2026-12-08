@@ -282,7 +282,7 @@ where
                     cursor.as_mut().expect("collector cursor initialized from recovered state");
                 let before_block = current.l2_block_number;
 
-                let (outcome, last_proposal) = self
+                let tick = self
                     .proof_collector
                     .tick(
                         current,
@@ -292,7 +292,7 @@ where
                     )
                     .await;
 
-                if let Some(proposal_outcome) = last_proposal {
+                if let Some(proposal_outcome) = tick.last_proposal {
                     cursor_is_dry_run = proposal_outcome == ProposalOutcome::DryRun;
                 }
 
@@ -305,7 +305,7 @@ where
                     unconfirmed_snapshots = 0;
                 }
 
-                outcome
+                tick.outcome
             };
 
             match outcome {
@@ -345,7 +345,8 @@ where
     /// the cursor across [`MAX_UNCONFIRMED_SNAPSHOTS`] polls, signaling the session to restart so
     /// recovery, dispatcher, and collector reset together without split-brain state. When the
     /// cursor was advanced in dry-run mode, no L1 games were submitted, so lagging snapshots
-    /// never trigger a restart and onchain catch-up at the same block refreshes `parent_address`.
+    /// never trigger a restart, onchain catch-up at the same block and output root refreshes
+    /// `parent_address`, and a same-block output root mismatch restarts the session.
     fn reconcile_collector_cursor(
         cursor: &mut Option<RecoveredState>,
         cursor_is_dry_run: &mut bool,
@@ -369,12 +370,24 @@ where
                 true
             }
             Some(current) if *current == recovered => {
+                if *cursor_is_dry_run {
+                    Metrics::last_proposed_block().set(recovered.l2_block_number as f64);
+                }
                 *cursor_is_dry_run = false;
                 *unconfirmed_snapshots = 0;
                 true
             }
             Some(current) if *cursor_is_dry_run => {
                 if recovered.l2_block_number == current.l2_block_number {
+                    if recovered.output_root != current.output_root {
+                        warn!(
+                            cursor_block = current.l2_block_number,
+                            cursor_root = ?current.output_root,
+                            recovered_root = ?recovered.output_root,
+                            "Dry-run collector cursor disagrees with recovered output root at same block, restarting session"
+                        );
+                        return false;
+                    }
                     *current = recovered;
                     *cursor_is_dry_run = false;
                     Metrics::last_proposed_block().set(recovered.l2_block_number as f64);
@@ -436,6 +449,11 @@ mod tests {
         DeleteProofRequest, DeleteProofsByTeeSignerRequest, GetProofRequest, GetProofResponse,
         ListProofsRequest, ListProofsResponse, ProofRequestKind, ProofStatus,
         ProveBlockRangeRequest, ProveBlockRangeResponse,
+    };
+    #[cfg(feature = "metrics")]
+    use metrics_util::{
+        MetricKind,
+        debugging::{DebugValue, DebuggingRecorder},
     };
     use tokio::task::JoinHandle;
     use tokio_util::sync::CancellationToken;
@@ -1381,6 +1399,68 @@ mod tests {
         assert_eq!(cursor, Some(onchain_same_block));
         assert!(!cursor_is_dry_run);
         assert_eq!(unconfirmed, 0);
+    }
+
+    #[test]
+    fn reconcile_collector_cursor_dry_run_restarts_on_same_block_root_mismatch() {
+        let dry_run_tip = RecoveredState {
+            parent_address: Address::ZERO,
+            output_root: B256::repeat_byte(0x02),
+            l2_block_number: 200,
+        };
+        let mut cursor = Some(dry_run_tip);
+        let mut cursor_is_dry_run = true;
+        let mut unconfirmed = 0;
+
+        let diverged_onchain = RecoveredState {
+            parent_address: Address::repeat_byte(0xaa),
+            output_root: B256::repeat_byte(0x99),
+            l2_block_number: 200,
+        };
+        assert!(!ProvingPipeline::<MockRollupClient>::reconcile_collector_cursor(
+            &mut cursor,
+            &mut cursor_is_dry_run,
+            &mut unconfirmed,
+            diverged_onchain,
+            1,
+        ));
+        assert_eq!(cursor, Some(dry_run_tip));
+        assert!(cursor_is_dry_run);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn reconcile_collector_cursor_dry_run_records_metric_on_exact_match_catch_up() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let attached_tip = RecoveredState {
+            parent_address: Address::repeat_byte(0xaa),
+            output_root: B256::repeat_byte(0x02),
+            l2_block_number: 200,
+        };
+        let mut cursor = Some(attached_tip);
+        let mut cursor_is_dry_run = true;
+        let mut unconfirmed = 0;
+
+        ::metrics::with_local_recorder(&recorder, || {
+            assert!(ProvingPipeline::<MockRollupClient>::reconcile_collector_cursor(
+                &mut cursor,
+                &mut cursor_is_dry_run,
+                &mut unconfirmed,
+                attached_tip,
+                1,
+            ));
+        });
+
+        assert_eq!(cursor, Some(attached_tip));
+        assert!(!cursor_is_dry_run);
+        assert_eq!(unconfirmed, 0);
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert!(snapshot.iter().any(|(ck, _, _, value)| {
+            ck.kind() == MetricKind::Gauge
+                && ck.key().name() == "base_proposer.last_proposed_block"
+                && matches!(value, DebugValue::Gauge(v) if (v.into_inner() - 200.0).abs() < f64::EPSILON)
+        }));
     }
 
     #[tokio::test(start_paused = true)]

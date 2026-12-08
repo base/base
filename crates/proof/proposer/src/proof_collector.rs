@@ -47,6 +47,15 @@ pub enum CollectorOutcome {
     Restart,
 }
 
+/// Result of one [`ProofCollector::tick`] execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollectorTick {
+    /// How the pipeline should proceed after this tick.
+    pub outcome: CollectorOutcome,
+    /// Outcome of the last proposal that advanced the cursor during this tick, if any.
+    pub last_proposal: Option<ProposalOutcome>,
+}
+
 /// Polls the next expected proof and submits it when ready.
 pub struct ProofCollector<R>
 where
@@ -97,14 +106,14 @@ where
 
     /// Runs one collector tick.
     ///
-    /// Returns `(outcome, last_proposal)` where `outcome` is
+    /// Returns a [`CollectorTick`] whose `outcome` is
     /// [`CollectorOutcome::Restart`] when the pipeline should drop stale
     /// recovery caches and reload state from chain,
     /// [`CollectorOutcome::Backoff`] when a retryable submission or cleanup
     /// error requires waiting a full poll interval, or
     /// [`CollectorOutcome::Idle`] when no further proof is ready yet, and
-    /// `last_proposal` records the [`ProposalOutcome`] of the last proposal
-    /// that advanced `current` during this tick.
+    /// whose `last_proposal` records the [`ProposalOutcome`] of the last
+    /// proposal that advanced `current` during this tick.
     ///
     /// `dispatched_through` is the highest target block accepted by the
     /// dispatcher in the current pipeline session.
@@ -114,9 +123,9 @@ where
         finalized_head: u64,
         dispatched_through: u64,
         cancel: &CancellationToken,
-    ) -> (CollectorOutcome, Option<ProposalOutcome>) {
+    ) -> CollectorTick {
         if cancel.is_cancelled() {
-            return (CollectorOutcome::Idle, None);
+            return CollectorTick { outcome: CollectorOutcome::Idle, last_proposal: None };
         }
 
         let mut last_proposal = None;
@@ -208,7 +217,7 @@ where
             }
         };
 
-        (outcome, last_proposal)
+        CollectorTick { outcome, last_proposal }
     }
 
     async fn poll_proof(
@@ -609,12 +618,12 @@ mod tests {
 
         let mut current = recovered(100);
         let dispatched_through = current.l2_block_number;
-        let (outcome, last_proposal) = collector
+        let tick = collector
             .tick(&mut current, target_block, dispatched_through, &CancellationToken::new())
             .await;
 
-        assert_eq!(outcome, CollectorOutcome::Idle);
-        assert_eq!(last_proposal, None);
+        assert_eq!(tick.outcome, CollectorOutcome::Idle);
+        assert_eq!(tick.last_proposal, None);
     }
 
     #[tokio::test]
@@ -627,11 +636,11 @@ mod tests {
         );
 
         let mut current = recovered(100);
-        let (outcome, _) = collector
+        let tick = collector
             .tick(&mut current, target_block, target_block, &CancellationToken::new())
             .await;
 
-        assert_eq!(outcome, CollectorOutcome::Restart);
+        assert_eq!(tick.outcome, CollectorOutcome::Restart);
     }
 
     #[tokio::test]
@@ -656,11 +665,11 @@ mod tests {
         );
 
         let mut current = recovered(100);
-        let (outcome, _) = collector
+        let tick = collector
             .tick(&mut current, target_block, target_block, &CancellationToken::new())
             .await;
 
-        assert_eq!(outcome, CollectorOutcome::Restart);
+        assert_eq!(tick.outcome, CollectorOutcome::Restart);
     }
 
     #[tokio::test]
@@ -727,11 +736,10 @@ mod tests {
         );
         let mut current = recovered(100);
 
-        let (outcome, last_proposal) =
-            collector.tick(&mut current, 400, 400, &CancellationToken::new()).await;
+        let tick = collector.tick(&mut current, 400, 400, &CancellationToken::new()).await;
 
-        assert_eq!(outcome, CollectorOutcome::Restart);
-        assert_eq!(last_proposal, Some(ProposalOutcome::Submitted));
+        assert_eq!(tick.outcome, CollectorOutcome::Restart);
+        assert_eq!(tick.last_proposal, Some(ProposalOutcome::Submitted));
         assert_eq!(current.l2_block_number, second_target);
         assert_eq!(current.parent_address, second_game);
     }
@@ -777,11 +785,11 @@ mod tests {
         );
 
         let mut current = recovered(100);
-        let (outcome, _) = collector
+        let tick = collector
             .tick(&mut current, target_block, target_block, &CancellationToken::new())
             .await;
 
-        assert_eq!(outcome, CollectorOutcome::Restart);
+        assert_eq!(tick.outcome, CollectorOutcome::Restart);
         assert!(!requester.requests.lock().unwrap().contains_key(&session_id));
         assert!(!requester.requests.lock().unwrap().contains_key(&later_session_id));
         assert_eq!(
@@ -831,12 +839,12 @@ mod tests {
         );
 
         let mut current = recovered(100);
-        let (outcome, last_proposal) = collector
+        let tick = collector
             .tick(&mut current, target_block, target_block, &CancellationToken::new())
             .await;
 
-        assert_eq!(outcome, CollectorOutcome::Restart);
-        assert_eq!(last_proposal, None);
+        assert_eq!(tick.outcome, CollectorOutcome::Restart);
+        assert_eq!(tick.last_proposal, None);
         assert!(!requester.requests.lock().unwrap().contains_key(&session_id));
         assert!(requester.requests.lock().unwrap().contains_key(&later_session_id));
         assert!(requester.deleted_tee_signers.lock().unwrap().is_empty());
@@ -869,11 +877,11 @@ mod tests {
         );
 
         let mut current = recovered(100);
-        let (outcome, _) = collector
+        let tick = collector
             .tick(&mut current, target_block, target_block, &CancellationToken::new())
             .await;
 
-        assert_eq!(outcome, CollectorOutcome::Backoff);
+        assert_eq!(tick.outcome, CollectorOutcome::Backoff);
         assert!(requester.requests.lock().unwrap().contains_key(&session_id));
     }
 
@@ -947,11 +955,11 @@ mod tests {
         );
 
         let mut current = recovered(100);
-        let (outcome, _) = collector
+        let tick = collector
             .tick(&mut current, target_block, target_block, &CancellationToken::new())
             .await;
 
-        assert_eq!(outcome, CollectorOutcome::Restart);
+        assert_eq!(tick.outcome, CollectorOutcome::Restart);
         assert!(!requester.failed_sessions.lock().unwrap().contains_key(&session_id));
     }
 
@@ -979,11 +987,11 @@ mod tests {
         );
 
         let mut current = recovered(100);
-        let (outcome, _) = collector
+        let tick = collector
             .tick(&mut current, target_block, target_block, &CancellationToken::new())
             .await;
 
-        assert_eq!(outcome, CollectorOutcome::Backoff);
+        assert_eq!(tick.outcome, CollectorOutcome::Backoff);
         assert_eq!(current.l2_block_number, 100);
     }
 
@@ -1022,12 +1030,12 @@ mod tests {
         );
 
         let mut current = recovered(100);
-        let (outcome, last_proposal) = collector
+        let tick = collector
             .tick(&mut current, target_block, target_block, &CancellationToken::new())
             .await;
 
-        assert_eq!(outcome, CollectorOutcome::Idle);
-        assert_eq!(last_proposal, Some(ProposalOutcome::DryRun));
+        assert_eq!(tick.outcome, CollectorOutcome::Idle);
+        assert_eq!(tick.last_proposal, Some(ProposalOutcome::DryRun));
         assert_eq!(current.l2_block_number, target_block);
     }
 
@@ -1075,11 +1083,11 @@ mod tests {
                 );
 
                 let mut current = recovered(100);
-                let (outcome, last_proposal) = collector
+                let tick = collector
                     .tick(&mut current, target_block, target_block, &CancellationToken::new())
                     .await;
-                assert_eq!(outcome, CollectorOutcome::Idle);
-                assert_eq!(last_proposal, Some(ProposalOutcome::DryRun));
+                assert_eq!(tick.outcome, CollectorOutcome::Idle);
+                assert_eq!(tick.last_proposal, Some(ProposalOutcome::DryRun));
                 assert_eq!(current.l2_block_number, target_block);
             });
         });

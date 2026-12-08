@@ -209,14 +209,6 @@ impl ProofSubmitter {
                 .await;
         }
 
-        info!(
-            target_block,
-            output_root = ?aggregate_proposal.output_root,
-            parent_address = %parent_address,
-            intermediate_roots_count = intermediate_roots.len(),
-            "Proposing output (creating dispute game)"
-        );
-
         let mut propose_timer = base_metrics::timed!(Metrics::proposal_l1_tx_duration_seconds());
         let propose_result = self
             .output_proposer
@@ -347,13 +339,6 @@ impl ProofSubmitter {
             );
             return Err(SubmitAction::GameAlreadyExists);
         }
-
-        info!(
-            target_block,
-            game_address = %game_address,
-            output_root = ?aggregate_proposal.output_root,
-            "Attaching TEE proof to existing dispute game"
-        );
 
         let mut attach_timer = base_metrics::timed!(Metrics::proposal_l1_tx_duration_seconds());
         let outcome = match self
