@@ -3225,6 +3225,7 @@ dependencies = [
  "base-mempool",
  "base-mempool-actor",
  "base-mempool-check",
+ "base-mempool-ingress",
  "base-mempool-reth",
  "base-metrics",
  "base-node-core",
