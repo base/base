@@ -94,6 +94,16 @@ can take the transaction. Parked admissions and duplicates are left out: the fir
 chain, the second were offered when they first came. `build_seconds` is the round trip of
 each `Mempool::build`. The node's shadow mode records its own metrics, next to its code.
 
+## Transaction events
+
+`PoolEvents` writes the pool's transitions to the process's transaction journal, when it has
+one: `TXPOOL_PENDING` or `TXPOOL_QUEUED` for a new transaction as it is filed,
+`TXPOOL_QUEUED_TO_PENDING` and `TXPOOL_PENDING_TO_QUEUED` when its status changes,
+`TXPOOL_REPLACED`, and `TXPOOL_DROPPED` with a reason when it leaves for any cause but
+inclusion, which the builder journals. A sequencer's journal is open only while it leads, so
+of the copies only the leader's pool writes them; the journal's bounded queue drops what it
+cannot take, and counts it, so the pool never waits.
+
 ## API
 
 The node uses `Mempool` (`start`, `submit`, `build`, `report`, `chain_changed`, the reads,
@@ -110,7 +120,8 @@ admission and the read table, new blocks, missed notifications, reorgs of every 
 re-admission, the walk bound, deep gaps, forgotten blocks, fork activation (also during a
 reorg), blocks during checks, failed state reads, builds (also on a parent the node dropped),
 reports and the wake index. A stress test races them all and audits the read table against the
-pool after every chain move.
+pool after every chain move. `tests/journal.rs`, its own binary since the journal is
+process-global, checks the events while the journal is open and their absence while it is closed.
 
 `cargo bench -p base-mempool-actor --features test-utils` measures admission throughput through
 the workers and the actor, the latency of a build on a full pool with and without 40k

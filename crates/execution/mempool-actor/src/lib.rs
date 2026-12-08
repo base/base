@@ -30,5 +30,8 @@ pub use mode::{MempoolMode, SharedMempool};
 mod metrics;
 pub use metrics::MempoolMetrics;
 
+mod journal;
+pub use journal::PoolEvents;
+
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
