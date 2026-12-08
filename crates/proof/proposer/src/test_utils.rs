@@ -34,7 +34,9 @@ use base_prover_service_protocol::{
 use jsonrpsee::{core::client::Error as JsonRpcClientError, types::ErrorObjectOwned};
 
 use crate::{
-    error::ProposerError, output_proposer::OutputProposer, proposal_intervals::IntervalResolver,
+    error::ProposerError,
+    output_proposer::{OutputProposer, ProposalOutcome},
+    proposal_intervals::IntervalResolver,
 };
 
 const TEST_SIGNATURE: [u8; 65] = {
@@ -200,7 +202,11 @@ pub struct MockDisputeGameFactory {
     pub uuid_game_responses: Mutex<VecDeque<Address>>,
     /// When true, all `games()` calls return an error.
     pub games_should_fail: bool,
-    /// Number of `games()` calls made against this mock.
+    /// Bond amount returned by `init_bonds()`.
+    pub init_bond: Mutex<U256>,
+    /// When true, all `init_bonds()` calls return an error.
+    pub init_bond_should_fail: bool,
+    /// Number of `games()` calls observed.
     pub games_calls: AtomicUsize,
 }
 
@@ -220,7 +226,12 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
         unimplemented!("unused in proposer tests")
     }
     async fn init_bonds(&self, _: u32) -> Result<U256, ContractError> {
-        Ok(U256::ZERO)
+        if self.init_bond_should_fail {
+            return Err(ContractError::Validation(
+                "mock: simulated init_bonds() RPC failure".into(),
+            ));
+        }
+        Ok(*self.init_bond.lock().unwrap())
     }
     async fn game_impls(&self, _: u32) -> Result<Address, ContractError> {
         Ok(TEST_IMPL_ADDRESS)
@@ -231,7 +242,7 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
         root_claim: B256,
         extra_data: Bytes,
     ) -> Result<Address, ContractError> {
-        self.games_calls.fetch_add(1, Ordering::Relaxed);
+        self.games_calls.fetch_add(1, Ordering::SeqCst);
         if self.games_should_fail {
             return Err(ContractError::Validation("mock: simulated games() RPC failure".into()));
         }
@@ -639,23 +650,23 @@ impl OutputProposer for MockOutputProposer {
         _proposal: &Proposal,
         _parent_address: Address,
         _intermediate_roots: &[B256],
-    ) -> Result<(), ProposerError> {
+    ) -> Result<ProposalOutcome, ProposerError> {
         *self.created.lock().unwrap() += 1;
         if let Some(error) = self.create_error.lock().unwrap().take() {
             return Err(error);
         }
-        Ok(())
+        Ok(ProposalOutcome::Submitted)
     }
 
     async fn verify_proposal_proof(
         &self,
         game_address: Address,
         _proposal: &Proposal,
-    ) -> Result<(), ProposerError> {
+    ) -> Result<ProposalOutcome, ProposerError> {
         self.verified.lock().unwrap().push(game_address);
         if let Some(error) = self.verify_error.lock().unwrap().take() {
             return Err(error);
         }
-        Ok(())
+        Ok(ProposalOutcome::Submitted)
     }
 }

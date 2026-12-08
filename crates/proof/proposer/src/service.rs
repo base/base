@@ -206,9 +206,9 @@ impl ProposerService {
 
                 let submitter = ProposalSubmitter::new(
                     tx_manager,
+                    Arc::clone(&factory_client),
                     config.dispute_game_factory_addr,
                     config.game_type,
-                    init_bond,
                 );
                 (Arc::new(submitter), Some(sender_addr))
             };
@@ -255,6 +255,7 @@ impl ProposerService {
             proof_submitter,
             Arc::clone(&intervals),
             driver_config.submit_timeout,
+            driver_config.proposer_address,
         );
         let pipeline =
             ProvingPipeline::new(driver_config, proof_dispatcher, proof_recovery, proof_collector);
