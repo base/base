@@ -3,8 +3,8 @@
 //! A fake copy is a JSON-RPC server that answers `base_insertValidatedTransactionsV2` from a
 //! script the test changes while calls are in flight: whether it leads, a verdict per hash
 //! (held by default), whether it refuses calls or never answers them, and a delay. It logs each
-//! call it answers, and answers the forwarded reads with its name. A hand-rolled fake, because
-//! the ingress reaches copies over HTTP only.
+//! call it answers, and answers the forwarded reads with its name, after a delay of their own.
+//! A hand-rolled fake, because the ingress reaches copies over HTTP only.
 
 use core::time::Duration;
 use std::{
@@ -16,14 +16,16 @@ use std::{
     },
 };
 
-use alloy_primitives::{Bytes, Signature, TxHash, U256, keccak256};
+use alloy_primitives::{Address, Bytes, Signature, TxHash, U256, keccak256};
 use base_execution_txpool::{
     InsertResponse, SendRawTransactionValidityOptions, TransactionValidity, ValidatedTransaction,
     ValidityOperator, ValidityPredicate, WireVerdict,
 };
 use base_mempool_actor::test_utils::{CHAIN_ID, GWEI, signer, transfer, transfer_with_gas};
 use base_mempool_check::SignatureMode;
-use base_mempool_ingress::{Ingress, IngressConfig, IngressHandle, Item, Limits};
+use base_mempool_ingress::{
+    FORWARDED_READS, Ingress, IngressConfig, IngressHandle, Limits, MAX_READS, Refusal,
+};
 use jsonrpsee::{
     RpcModule,
     core::{
@@ -41,7 +43,11 @@ use metrics_util::{
     debugging::{DebugValue, DebuggingRecorder, Snapshotter},
 };
 use serde_json::Value;
-use tokio::time::Instant;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    time::Instant,
+};
 use url::Url;
 
 type Wire = ValidatedTransaction<TransactionValidity>;
@@ -66,6 +72,8 @@ struct Script {
     hang: AtomicBool,
     /// Milliseconds to wait before answering.
     delay_ms: AtomicU64,
+    /// Milliseconds to wait before answering a read.
+    read_delay_ms: AtomicU64,
     verdicts: Mutex<HashMap<TxHash, WireVerdict>>,
     /// Each call answered: its transactions and its gap bit.
     calls: Mutex<Vec<(Vec<TxHash>, bool)>>,
@@ -140,11 +148,13 @@ impl Fake {
                 },
             )
             .unwrap();
-        for read in
-            ["eth_getTransactionCount", "eth_getTransactionByHash", "base_transactionStatus"]
-        {
+        for read in FORWARDED_READS {
             module
-                .register_method(read, |params, script, _| {
+                .register_async_method(read, |params, script, _| async move {
+                    tokio::time::sleep(Duration::from_millis(
+                        script.read_delay_ms.load(Ordering::Relaxed),
+                    ))
+                    .await;
                     Value::from(format!("{} {}", script.name, params.as_str().unwrap_or_default()))
                 })
                 .unwrap();
@@ -191,6 +201,19 @@ fn connect(ingress: &IngressHandle) -> HttpClient {
 /// The transfer number `nonce` of signer 0.
 fn tx(nonce: u64) -> Bytes {
     transfer(&signer(0), nonce, 2 * GWEI, GWEI).raw
+}
+
+/// What `raw` from signer 0 counts for in an outbox: its length as the copies get it.
+fn encoded_len(raw: Bytes) -> usize {
+    let wire =
+        Wire { sender: signer(0).address(), raw, metering: None, extensions: Default::default() };
+    serde_json::to_string(&wire).unwrap().len()
+}
+
+/// The `reason` of a refusal's data.
+fn reason(error: &ErrorObjectOwned) -> String {
+    let data: Value = serde_json::from_str(error.data().expect("data").get()).unwrap();
+    data["reason"].as_str().unwrap().to_owned()
 }
 
 async fn send(client: &HttpClient, raw: &Bytes) -> Result<TxHash, ErrorObjectOwned> {
@@ -278,8 +301,8 @@ async fn without_a_leader_the_user_hears_unknown_at_once() {
     let started = Instant::now();
     let error = send(&connect(&ingress), &tx(0)).await.unwrap_err();
     assert_eq!((error.code(), status(&error).as_str()), (-32002, "unknown"));
-    assert!(error.message().contains("no leader"));
-    assert!(started.elapsed() < LIMITS.verdict, "the follower's answer says no leader took it");
+    assert_eq!(reason(&error), "no_leader");
+    assert!(started.elapsed() < LIMITS.verdict, "the follower's answer says it does not lead");
     assert!(until(|| follower.script.received().len() == 1).await, "the follower holds it");
 }
 
@@ -287,12 +310,7 @@ async fn without_a_leader_the_user_hears_unknown_at_once() {
 async fn every_leader_over_its_bytes_is_no_leader_at_once() {
     let leader = Fake::start("a", true).await;
     leader.script.hang.store(true, Ordering::Relaxed);
-    let size = Item::size(&Wire {
-        sender: Default::default(),
-        raw: tx(0),
-        metering: None,
-        extensions: TransactionValidity::default(),
-    });
+    let size = encoded_len(tx(0));
     let limits = Limits { outbox_bytes: size, verdict: Duration::from_secs(2), ..LIMITS };
     let ingress = ingress(&[&leader], &[], limits).await;
     let client = connect(&ingress);
@@ -304,7 +322,7 @@ async fn every_leader_over_its_bytes_is_no_leader_at_once() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let started = Instant::now();
     let error = send(&client, &tx(1)).await.unwrap_err();
-    assert!(error.message().contains("no leader"), "{error:?}");
+    assert_eq!(reason(&error), "no_leader");
     assert!(started.elapsed() < limits.verdict);
     drop(first);
 }
@@ -323,12 +341,30 @@ async fn the_first_leader_answers_and_an_observer_never_does() {
     let ingress = ingress(&[&sequencer], &[&observer], LIMITS).await;
     let client = connect(&ingress);
     assert_eq!(send(&client, &raw).await, Ok(keccak256(&raw)));
+    tokio::time::sleep(LIMITS.ping * 2).await;
+    let read: String = client.request("eth_getTransactionCount", rpc_params![]).await.unwrap();
+    assert!(read.starts_with("a "), "reads never go to an observer: {read}");
 
     sequencer.script.set_leader(false);
     let error = send(&client, &tx(1)).await.unwrap_err();
-    assert!(error.message().contains("no leader"), "an observer's leader bit is ignored");
-    let read: String = client.request("eth_getTransactionCount", rpc_params![]).await.unwrap();
-    assert!(read.starts_with("a "), "reads never go to an observer: {read}");
+    assert_eq!(reason(&error), "no_leader", "an observer's leader bit is ignored");
+    let error = call_error(
+        client.request::<String, _>("eth_getTransactionCount", rpc_params![]).await.unwrap_err(),
+    );
+    assert_eq!(error.code(), Refusal::UNKNOWN, "nor do reads");
+}
+
+#[tokio::test]
+async fn of_two_copies_claiming_to_lead_the_first_to_answer_does() {
+    let slow = Fake::start("slow", true).await;
+    let fast = Fake::start("fast", true).await;
+    slow.script.delay_ms.store(150, Ordering::Relaxed);
+    let raw = tx(0);
+    slow.script.verdicts.lock().unwrap().insert(keccak256(&raw), WireVerdict::Final("slow".into()));
+    let ingress = ingress(&[&slow, &fast], &[], LIMITS).await;
+    let started = Instant::now();
+    assert_eq!(send(&connect(&ingress), &raw).await, Ok(keccak256(&raw)));
+    assert!(started.elapsed() < Duration::from_millis(150), "it did not wait for the slow one");
 }
 
 #[tokio::test]
@@ -346,6 +382,14 @@ async fn what_needs_no_state_to_refuse_reaches_no_copy() {
 
     let predicate =
         ValidityPredicate::BlockNumber { op: ValidityOperator::GreaterThan, value: U256::ZERO };
+    let none = SendRawTransactionValidityOptions { validity: vec![], validity_signature: None };
+    let error = client
+        .request::<TxHash, _>("base_sendRawTransactionValidity", rpc_params![tx(1), none])
+        .await
+        .map_err(call_error)
+        .unwrap_err();
+    assert_eq!(error.code(), -32003, "predicates are what the method is for: {error:?}");
+
     let bad_signature = SendRawTransactionValidityOptions {
         validity: vec![predicate.clone()],
         validity_signature: Some(Signature::test_signature()),
@@ -464,12 +508,7 @@ async fn a_batch_a_copy_did_not_take_marks_a_gap_on_the_next() {
 async fn a_full_outbox_drops_for_that_copy_only_and_frees_once_sent() {
     let leader = Fake::start("a", true).await;
     let observer = Fake::start("o", false).await;
-    let size = Item::size(&Wire {
-        sender: Default::default(),
-        raw: tx(0),
-        metering: None,
-        extensions: TransactionValidity::default(),
-    });
+    let size = encoded_len(tx(0));
     // No pings: the one call in flight is the first transaction's.
     let limits = Limits { outbox_bytes: 3 * size, ping: Duration::from_secs(60), ..LIMITS };
     let ingress = ingress(&[&leader], &[&observer], limits).await;
@@ -502,8 +541,11 @@ async fn a_leader_too_slow_answers_unknown_and_the_same_bytes_are_safe_to_resend
     let ingress = ingress(&[&leader], &[], LIMITS).await;
     let client = connect(&ingress);
     let raw = tx(0);
+    let started = Instant::now();
     let error = send(&client, &raw).await.unwrap_err();
     assert_eq!((error.code(), status(&error).as_str()), (-32002, "unknown"));
+    assert_eq!(reason(&error), "timeout", "the leader answered, too late");
+    assert!(started.elapsed() >= LIMITS.verdict);
     assert!(error.message().contains("resubmitting the same bytes is safe"));
 
     leader.script.delay_ms.store(0, Ordering::Relaxed);
@@ -521,13 +563,17 @@ async fn reads_go_to_the_last_leader_and_nothing_else_is_served() {
         client.request::<String, _>("eth_getTransactionCount", rpc_params!["0x01", "pending"]).await
     };
     let error = call_error(read().await.unwrap_err());
-    assert!(error.message().contains("no leader"), "{error:?}");
+    assert_eq!(error.code(), Refusal::UNKNOWN);
+    assert!(error.message().contains("no copy leads"), "{error:?}");
 
     a.script.set_leader(true);
     assert!(until(|| a.script.calls().len() > 2).await, "pings learn the leader");
     tokio::time::sleep(LIMITS.ping * 2).await;
     assert_eq!(read().await.unwrap(), r#"a ["0x01","pending"]"#, "params untouched");
     a.script.set_leader(false);
+    tokio::time::sleep(LIMITS.ping * 3).await;
+    let error = call_error(read().await.unwrap_err());
+    assert!(error.message().contains("no copy leads"), "not the stale leader: {error:?}");
     b.script.set_leader(true);
     tokio::time::sleep(LIMITS.ping * 3).await;
     assert!(read().await.unwrap().starts_with("b "));
@@ -579,4 +625,113 @@ async fn stopping_delivers_every_outbox_first() {
     let hashes: Vec<TxHash> = txs.iter().map(keccak256).collect();
     assert_eq!(observer.script.received(), hashes, "every item, in order");
     assert!(tokio::net::TcpStream::connect(addr).await.is_err(), "the server is gone");
+}
+
+/// Answers every request on `listener` with `404 Not Found`, as a copy URL with a wrong path
+/// would.
+async fn not_found(listener: TcpListener) {
+    while let Ok((mut stream, _)) = listener.accept().await {
+        tokio::spawn(async move {
+            let mut request = vec![0; 64 * 1024];
+            let _ = stream.read(&mut request).await;
+            let answer =
+                b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            let _ = stream.write_all(answer).await;
+        });
+    }
+}
+
+#[tokio::test]
+async fn a_copy_answering_an_http_error_loses_the_batch_rather_than_retrying_it() {
+    let leader = Fake::start("a", true).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let wrong = tokio::spawn(not_found(listener));
+    let url: Url = format!("http://{addr}").parse().unwrap();
+    let label = format!("127.0.0.1:{}", addr.port());
+    metrics();
+    let ingress =
+        ingress_with(CHAIN_ID, vec![leader.url()], vec![url], LIMITS, SignatureMode::Off).await;
+
+    send(&connect(&ingress), &tx(0)).await.unwrap();
+    let dropped = || counter("ingress.dropped_total", &[("copy", &label), ("kind", "refused")]);
+    assert!(until(|| dropped() == 1).await, "dropped once, not retried");
+    assert_eq!(counter("ingress.failed_total", &[("copy", &label), ("kind", "transport")]), 0);
+    wrong.abort();
+}
+
+#[tokio::test]
+async fn forwarded_reads_are_bounded() {
+    let leader = Fake::start("a", true).await;
+    let ingress = ingress(&[&leader], &[], LIMITS).await;
+    let client = connect(&ingress);
+    assert!(until(|| !leader.script.calls().is_empty()).await, "pings learn the leader");
+    tokio::time::sleep(LIMITS.ping * 2).await;
+    leader.script.read_delay_ms.store(300, Ordering::Relaxed);
+
+    let reads = (0..2 * MAX_READS).map(|_| {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client.request::<String, _>("eth_getTransactionCount", rpc_params![]).await
+        })
+    });
+    let mut busy = 0;
+    for read in reads.collect::<Vec<_>>() {
+        if let Err(error) = read.await.unwrap() {
+            assert_eq!(call_error(error).code(), Refusal::LATER);
+            busy += 1;
+        }
+    }
+    assert!(busy > 0, "over the bound, reads are told to retry");
+    assert!(busy <= MAX_READS, "up to the bound, they are served");
+}
+
+#[tokio::test]
+async fn large_transactions_leave_in_batches_a_copy_accepts() {
+    const COUNT: u64 = 600;
+    let leader = Fake::start("a", true).await;
+    let observer = Fake::start("o", false).await;
+    // The copy's first call, a ping, takes 4 s: everything waits in its outbox meanwhile, about
+    // 12 megabytes, and then leaves in batches as large as the bounds allow.
+    observer.script.delay_ms.store(4_000, Ordering::Relaxed);
+    let limits =
+        Limits { verdict: Duration::from_secs(2), request: Duration::from_secs(5), ..LIMITS };
+    let ingress = ingress(&[&leader], &[&observer], limits).await;
+    let client = connect(&ingress);
+    let predicates: Vec<ValidityPredicate> = (0..64)
+        .map(|slot| ValidityPredicate::Storage {
+            address: Address::repeat_byte(0x33),
+            slot: U256::MAX - U256::from(slot),
+            mask: U256::MAX,
+            op: ValidityOperator::Equal,
+            value: U256::MAX,
+        })
+        .collect();
+    let txs: Vec<Bytes> = (0..COUNT).map(tx).collect();
+
+    let mut requests = Vec::new();
+    for chunk in txs.chunks(100) {
+        let mut batch = BatchRequestBuilder::new();
+        for raw in chunk {
+            let options = SendRawTransactionValidityOptions {
+                validity: predicates.clone(),
+                validity_signature: None,
+            };
+            batch.insert("base_sendRawTransactionValidity", rpc_params![raw, options]).unwrap();
+        }
+        let client = client.clone();
+        requests.push(tokio::spawn(async move {
+            let answers: BatchResponse<'_, TxHash> = client.batch_request(batch).await.unwrap();
+            assert_eq!(answers.num_failed_calls(), 0);
+        }));
+    }
+    for request in requests {
+        request.await.unwrap();
+    }
+    observer.script.delay_ms.store(0, Ordering::Relaxed);
+    assert!(observer.script.calls().is_empty(), "all of it waited for the first call");
+
+    assert!(until(|| observer.script.received().len() == COUNT as usize).await);
+    assert!(observer.script.calls().iter().all(|(_, gap)| !gap), "no batch was refused");
+    assert!(observer.script.batches().len() > 1);
 }

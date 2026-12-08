@@ -24,11 +24,13 @@ use base_builder_core::{
         funded_signer, get_available_port,
     },
 };
-use base_execution_txpool::{ValidityOperator, ValidityPredicate};
+use base_execution_txpool::{
+    TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate,
+};
 use base_mempool::Status;
 use base_mempool_actor::{Mempool, MempoolMode};
 use base_mempool_check::SignatureMode;
-use base_mempool_ingress::{ITEM_OVERHEAD, Ingress, IngressConfig, IngressHandle, Limits, Refusal};
+use base_mempool_ingress::{Ingress, IngressConfig, IngressHandle, Limits, Refusal};
 use base_txpool_rpc::{SendRawTransactionValidityOptions, TxPoolRpcConfig, TxPoolRpcExtension};
 use serde_json::Value;
 use tokio::{
@@ -343,8 +345,14 @@ async fn a_cut_copy_reloads_what_it_missed() -> eyre::Result<()> {
         }
         txs
     };
-    // Room for 8 of them in each outbox.
-    let outbox_bytes = 8 * (2 * txs[0].len() + ITEM_OVERHEAD);
+    // Room for 8 of them in each outbox, counted as the copies get them.
+    let wire = ValidatedTransaction {
+        sender: alice.address(),
+        raw: txs[0].clone(),
+        metering: None,
+        extensions: TransactionValidity::default(),
+    };
+    let outbox_bytes = 8 * serde_json::to_string(&wire)?.len();
     let (ingress, client) =
         ingress(&a.driver, vec![a.url(), relay.url.clone()], outbox_bytes).await?;
 

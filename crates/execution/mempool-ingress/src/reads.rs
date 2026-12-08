@@ -15,6 +15,10 @@ use crate::{Ingress, Refusal};
 pub const FORWARDED_READS: [&str; 3] =
     ["eth_getTransactionCount", "eth_getTransactionByHash", "base_transactionStatus"];
 
+/// Most forwarded reads in flight at once. Each holds a connection to the leader, which also
+/// builds blocks, and a read flood must not take its connection slots.
+pub const MAX_READS: usize = 64;
+
 /// Why `eth_sendRawTransactionSync` is refused.
 pub const SYNC_REFUSAL: &str = "not served here: send through eth_sendRawTransaction, or through \
                                 an RPC node, which forwards and waits for the receipt";
@@ -37,17 +41,23 @@ impl ToRpcParams for RawParams {
 }
 
 impl Ingress {
-    /// Forwards `method` with `params` to the copy that last answered as the leader, and
-    /// returns its answer, errors included.
+    /// Forwards `method` with `params` to the copy that leads, and returns its answer, errors
+    /// included. With no copy known to lead, or [`MAX_READS`] reads in flight, the user is told
+    /// to retry at once.
     pub async fn forward(
         &self,
         method: &str,
         params: RawParams,
     ) -> Result<Box<RawValue>, ErrorObjectOwned> {
         let Some(copy) = self.leader.load(Ordering::Relaxed).checked_sub(1) else {
-            return Err(Refusal::NoLeader.into());
+            let why = "no copy leads at the moment; retry later";
+            return Err(ErrorObjectOwned::owned(Refusal::UNKNOWN, why, None::<()>));
         };
-        match self.copies[copy].client.request(method, params).await {
+        let Ok(_permit) = self.reads.try_acquire() else {
+            let why = "too many reads in flight; retry later";
+            return Err(ErrorObjectOwned::owned(Refusal::LATER, why, None::<()>));
+        };
+        match self.copies[copy].reads.request(method, params).await {
             Ok(answer) => Ok(answer),
             Err(ClientError::Call(error)) => Err(error),
             Err(error) => Err(ErrorObjectOwned::owned(

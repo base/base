@@ -1,13 +1,19 @@
 //! A submission: the stateless check, the fan-out to every copy, and the leader's verdict.
 
+use core::fmt;
 use std::{sync::Arc, time::Instant};
 
 use alloy_consensus::Transaction;
 use alloy_primitives::{Bytes, TxHash, U256};
-use base_execution_txpool::{TransactionValidity, ValidatedTransaction, WireVerdict};
+use base_execution_txpool::{
+    TransactionValidity, ValidatedTransaction, ValidityPredicateError, WireVerdict,
+};
 use base_mempool_check::Submission;
 use jsonrpsee::types::ErrorObjectOwned;
-use serde_json::json;
+use serde_json::{
+    json,
+    value::{RawValue, to_raw_value},
+};
 use tokio::sync::mpsc;
 
 use crate::{Ingress, IngressEvents, IngressMetrics};
@@ -46,7 +52,8 @@ pub enum Refusal {
     NotNow(String),
     /// No verdict in time: the leader may still hold it.
     Timeout,
-    /// No copy that may lead took it.
+    /// No copy answered as the leader: none leads at the moment, or none that may lead could
+    /// take it.
     NoLeader,
 }
 
@@ -70,29 +77,31 @@ impl Refusal {
     }
 }
 
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let held = "the transaction may be held; resubmitting the same bytes is safe";
+        match self {
+            Self::Invalid(reason) | Self::Final(reason) => {
+                write!(f, "transaction rejected: {reason}")
+            }
+            Self::NotNow(reason) => write!(f, "{reason}; retry later"),
+            Self::Timeout => write!(f, "no verdict in time: {held}"),
+            Self::NoLeader => write!(f, "no copy answered as the leader: {held}"),
+        }
+    }
+}
+
 impl From<Refusal> for ErrorObjectOwned {
     fn from(refusal: Refusal) -> Self {
-        let (code, status, message, reason) = match refusal {
+        let message = refusal.to_string();
+        let (code, status, reason) = match refusal {
             Refusal::Invalid(reason) | Refusal::Final(reason) => {
-                (Refusal::REJECTED, "final", format!("transaction rejected: {reason}"), reason)
+                (Refusal::REJECTED, "final", reason)
             }
-            Refusal::NotNow(reason) => {
-                (Refusal::LATER, "notNow", format!("{reason}; retry later"), reason)
+            Refusal::NotNow(reason) => (Refusal::LATER, "notNow", reason),
+            Refusal::Timeout | Refusal::NoLeader => {
+                (Refusal::UNKNOWN, "unknown", refusal.label().to_owned())
             }
-            Refusal::Timeout => (
-                Refusal::UNKNOWN,
-                "unknown",
-                "no verdict in time: the transaction may be held; resubmitting the same bytes \
-                 is safe"
-                    .to_owned(),
-                "timeout".to_owned(),
-            ),
-            Refusal::NoLeader => (
-                Refusal::UNKNOWN,
-                "unknown",
-                "no leader known: no copy that may lead took the transaction".to_owned(),
-                "no leader".to_owned(),
-            ),
         };
         Self::owned(code, message, Some(json!({ "status": status, "reason": reason })))
     }
@@ -121,6 +130,11 @@ impl Ingress {
         validity: TransactionValidity,
         method: Method,
     ) -> Result<TxHash, Refusal> {
+        if method == Method::Validity && validity.validity.is_empty() {
+            // As a node refuses it: without predicates it would be a plain transaction sent
+            // through the wrong method.
+            return Err(Refusal::Invalid(ValidityPredicateError::Empty.to_string()));
+        }
         let submission = Submission { raw, sender: None, validity: (&validity).into() };
         let shaped =
             self.check.shape(&submission).map_err(|why| Refusal::Invalid(why.to_string()))?;
@@ -132,12 +146,13 @@ impl Ingress {
         let hash = *shaped.tx.hash();
         IngressEvents::received(hash, method, &validity.validity);
 
-        let tx = Arc::new(ValidatedTransaction {
+        let tx = ValidatedTransaction {
             sender: shaped.sender,
             raw: submission.raw,
             metering: None,
             extensions: validity,
-        });
+        };
+        let tx: Arc<RawValue> = to_raw_value(&tx).expect("a transaction encodes to JSON").into();
         // Room for every copy that may lead, so none waits to answer.
         let (reply, mut verdicts) = mpsc::channel(self.copies.len().max(1));
         for copy in &self.copies {

@@ -1,4 +1,4 @@
-//! Transaction events: one on receipt, one per retried or dropped delivery to a copy.
+//! Transaction events: one on receipt, one per transaction dropped for a copy.
 
 use alloy_primitives::TxHash;
 use base_execution_txpool::ValidityPredicate;
@@ -27,17 +27,6 @@ impl IngressEvents {
                 "rpc_method" => method.name(),
                 "validity_predicates" => predicates,
             },
-        );
-    }
-
-    /// The call carrying `hash` to `copy` failed to connect, and is tried again.
-    pub fn retried(hash: TxHash, copy: &str) {
-        let _ = transaction_event!(
-            producer: TransactionEventProducer::BaseIngress,
-            event_type: TransactionEventType::TxpoolBuilderForwardAttempt,
-            tx_hash: hash,
-            id: { "copy" => copy },
-            data: { "copy" => copy },
         );
     }
 
