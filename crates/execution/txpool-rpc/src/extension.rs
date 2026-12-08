@@ -56,7 +56,7 @@ pub struct SendRawTransactionValidityConfig {
     /// Staged sender-signature policy for validity predicates (default: off).
     pub validity_signature_mode: ValiditySignatureMode,
     /// Explain pool-full (`-32003`) rejections in the error (default: off). Enable it only on
-    /// nodes that do not build blocks: the explanation runs under the validity pool's lock.
+    /// nodes that do not build blocks: writers of the validity pool wait for the explanation.
     pub pool_full_diagnosis: bool,
     /// Upstream sequencer RPC for query nodes that proxy rather than build transactions.
     pub sequencer_url: Option<String>,

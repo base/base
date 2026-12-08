@@ -341,8 +341,9 @@ impl<Provider> SendRawTransactionValidityApiImpl<Provider> {
 
     /// Asks the pool to explain why a submission it rejects as full was rejected (default: off).
     ///
-    /// The explanation walks the pool's eviction order while holding the validity pool's lock,
-    /// so only nodes that do not build blocks, such as forwarding mempool nodes, should enable it.
+    /// The explanation walks the pool's eviction order under the validity pool's read lock, so
+    /// writers of that pool wait for it. Only nodes that do not build blocks, such as forwarding
+    /// mempool nodes, should enable it.
     #[must_use]
     pub const fn with_pool_full_diagnosis(mut self, enabled: bool) -> Self {
         self.pool_full_diagnosis = enabled;

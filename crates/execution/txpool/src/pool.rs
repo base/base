@@ -1335,7 +1335,7 @@ where
         // a finite 2D-nonce-channel transaction has no time-based expiry, so
         // without this it would linger indefinitely.
         let block_expiry_bound = Self::validity_block_expiry_bound(&validated);
-        let _admission_guard = self.protocol_admission_lock.lock();
+        let admission_guard = self.protocol_admission_lock.lock();
         if let Some(transaction) = validated.as_valid_transaction() {
             let hash = *transaction.transaction().hash();
             self.ensure_base_tx_fits_block_gas_limit(hash, &validated)?;
@@ -1486,10 +1486,15 @@ where
                     // (no writer can land in between) while letting readers such as the block
                     // builder's best-transactions snapshot and dormancy wakes proceed.
                     let pool = RwLockWriteGuard::downgrade(pool);
+                    // Finish the admission-side bookkeeping, then release the node-wide admission
+                    // lock so other admissions and pool maintenance only wait for the walk if they
+                    // need to write this store. Every block-expiry access holds the admission
+                    // lock, so updating the index under this read guard cannot invert lock order.
+                    self.remove_block_expiry(&evicted);
+                    drop(admission_guard);
                     let overflow_reason =
                         diagnose_overflow.then(|| pool.diagnose_discard(&discarded, cursor));
                     drop(pool);
-                    self.remove_block_expiry(&evicted);
                     return Err(overflow_reason.map_or_else(
                         || PoolError::new(inserted_hash, PoolErrorKind::DiscardedOnInsert),
                         |reason| reason.into_pool_error(inserted_hash),

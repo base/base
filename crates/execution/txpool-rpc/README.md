@@ -39,8 +39,8 @@ with code `-32003` and a message starting with `txpool is full`. On nodes that e
 structured `error.data` (`ValidityPoolFullData`) say why: either the fee that would have admitted
 the submission, or a blocker that no fee on that transaction can lift.
 
-The diagnosis is off by default because it holds the validity pool against writers while it
-runs, and block-building nodes cannot spend that time. The standard node enables it only when it
+The diagnosis is off by default because, while it runs, anything that must write the validity pool
+waits for it, and block-building nodes cannot spend that time. The standard node enables it only when it
 forwards transactions to builders (`--enable-tx-forwarding`), since those mempool nodes admit
 submissions locally and do not build blocks. The builder and sequencer binaries keep the bare
 `txpool is full` error.
