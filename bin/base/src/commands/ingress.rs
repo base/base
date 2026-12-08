@@ -37,11 +37,15 @@ pub(crate) struct IngressCommand {
 
     /// How the signature over validity predicates is checked. The builders trust what the
     /// ingress sends, so this must never be weaker than their own mode.
-    #[arg(long = "validity-signature-mode", default_value_t = ValiditySignatureMode::VerifyIfPresent)]
+    #[arg(
+        long = "validity-signature-mode",
+        env = "BASE_INGRESS_VALIDITY_SIGNATURE_MODE",
+        default_value_t = ValiditySignatureMode::VerifyIfPresent
+    )]
     pub(crate) validity_signature_mode: ValiditySignatureMode,
 
-    /// Transaction event journal. Only the journal flags apply: the ingress journals what it
-    /// receives whatever the sequencer's leadership.
+    /// Transaction event journal: the ingress journals what it receives whatever the
+    /// sequencer's leadership.
     #[command(flatten)]
     pub(crate) transaction_events: TransactionEventsArgs,
 }
@@ -103,5 +107,18 @@ mod tests {
     #[test]
     fn requires_sequencers() {
         assert!(BaseCli::try_parse_from(["base", "ingress"]).is_err());
+    }
+
+    #[test]
+    fn takes_no_leadership_flag() {
+        let cli = BaseCli::try_parse_from([
+            "base",
+            "ingress",
+            "--ingress.sequencers",
+            "http://seq-0:8545",
+            "--builder.consensus-url",
+            "http://consensus:7545",
+        ]);
+        assert!(cli.is_err(), "the ingress journals whatever the leadership");
     }
 }

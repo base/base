@@ -65,7 +65,41 @@ pub struct TransactionEventsArgs {
         default_value = "unknown"
     )]
     pub network: String,
+}
 
+impl Default for TransactionEventsArgs {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            file_path: PathBuf::from("/var/log/transaction-events/base-builder/events.jsonl"),
+            queue_capacity: DEFAULT_QUEUE_CAPACITY,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            max_files: DEFAULT_MAX_FILES,
+            required: false,
+            network: "unknown".to_string(),
+        }
+    }
+}
+
+impl TransactionEventsArgs {
+    /// Converts these args into the shared transaction event writer config.
+    pub fn writer_config(&self) -> TransactionEventWriterConfig {
+        TransactionEventWriterConfig {
+            enabled: self.enabled,
+            file_path: self.file_path.clone(),
+            queue_capacity: self.queue_capacity,
+            max_file_bytes: self.max_file_bytes,
+            max_files: self.max_files,
+            required: self.required,
+            producer: TransactionEventProducer::BaseBuilder,
+            network: self.network.clone(),
+        }
+    }
+}
+
+/// Where the builder learns whether its sequencer leads.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct LeadershipArgs {
     /// RPC URL of the consensus node whose `admin_sequencerActive` answer decides whether this
     /// builder journals transaction events, and whether its mempool answers as the leader. Unset,
     /// the standalone builder journals regardless of leadership and cannot run `--mempool.mode
@@ -87,35 +121,12 @@ pub struct TransactionEventsArgs {
     pub leader_poll_interval_ms: u64,
 }
 
-impl Default for TransactionEventsArgs {
+impl Default for LeadershipArgs {
     fn default() -> Self {
         Self {
-            enabled: false,
-            file_path: PathBuf::from("/var/log/transaction-events/base-builder/events.jsonl"),
-            queue_capacity: DEFAULT_QUEUE_CAPACITY,
-            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
-            max_files: DEFAULT_MAX_FILES,
-            required: false,
-            network: "unknown".to_string(),
             consensus_url: None,
             leader_poll_interval_ms: SequencerLeadershipConfig::DEFAULT_POLL_INTERVAL.as_millis()
                 as u64,
-        }
-    }
-}
-
-impl TransactionEventsArgs {
-    /// Converts these args into the shared transaction event writer config.
-    pub fn writer_config(&self) -> TransactionEventWriterConfig {
-        TransactionEventWriterConfig {
-            enabled: self.enabled,
-            file_path: self.file_path.clone(),
-            queue_capacity: self.queue_capacity,
-            max_file_bytes: self.max_file_bytes,
-            max_files: self.max_files,
-            required: self.required,
-            producer: TransactionEventProducer::BaseBuilder,
-            network: self.network.clone(),
         }
     }
 }
@@ -236,6 +247,10 @@ pub struct Args {
     #[command(flatten)]
     pub transaction_events: TransactionEventsArgs,
 
+    /// Sequencer leadership probe configuration
+    #[command(flatten)]
+    pub leadership: LeadershipArgs,
+
     /// Shadow indexer `ExEx` configuration
     #[command(flatten)]
     pub shadow_indexer: ShadowIndexerArgs,
@@ -278,6 +293,7 @@ impl Default for Args {
             mempool_workers: MempoolFlag::DEFAULT_WORKERS,
             mempool_peers: Vec::new(),
             transaction_events: TransactionEventsArgs::default(),
+            leadership: LeadershipArgs::default(),
             shadow_indexer: ShadowIndexerArgs::default(),
         }
     }
@@ -294,12 +310,12 @@ impl Args {
         &self,
         default_consensus_url: Option<Url>,
     ) -> eyre::Result<Option<SequencerLeadershipConfig>> {
-        let events = &self.transaction_events;
         let mempool_on = self.mempool_mode == MempoolFlag::On;
-        if !events.enabled && !mempool_on {
+        if !self.transaction_events.enabled && !mempool_on {
             return Ok(None);
         }
-        let Some(consensus_url) = events.consensus_url.clone().or(default_consensus_url) else {
+        let Some(consensus_url) = self.leadership.consensus_url.clone().or(default_consensus_url)
+        else {
             eyre::ensure!(
                 !mempool_on,
                 "--mempool.mode on needs a consensus node to read leadership from: set \
@@ -309,7 +325,7 @@ impl Args {
             return Ok(None);
         };
         Ok(Some(SequencerLeadershipConfig {
-            poll_interval: Duration::from_millis(events.leader_poll_interval_ms),
+            poll_interval: Duration::from_millis(self.leadership.leader_poll_interval_ms),
             ..SequencerLeadershipConfig::new(consensus_url)
         }))
     }

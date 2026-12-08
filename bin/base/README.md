@@ -125,12 +125,12 @@ base --chain sepolia ingress --ingress.sequencers <url>,<url>,<url>
   leads answers the user.
 - `--ingress.observers` lists builder RPCs that get every transaction but never answer, such as
   shadow builders.
-- `--validity-signature-mode` checks the signature over validity predicates (default
+- `--validity-signature-mode` (`BASE_INGRESS_VALIDITY_SIGNATURE_MODE`) checks the signature over validity predicates (default
   `verify-if-present`). The builders trust what the ingress sends, so this is the only place the
   signature is verified: never set it weaker than the builders' own mode, and tighten it here
   first. `off` must be given explicitly.
 - `--builder.transaction-events.*` journals what the ingress receives and what it fails to
-  deliver; only the journal flags apply, as the ingress journals whatever the leadership.
+  deliver, whatever the leadership.
 
 The chain ID comes from the root `--chain`. On SIGINT or SIGTERM the ingress stops accepting,
 lets in-flight requests finish, and delivers what each copy's outbox still holds.
