@@ -289,13 +289,6 @@ pub struct RpcStandardNodeArgs {
     #[arg(long = "enable-transaction-tracing", value_name = "ENABLE_TRANSACTION_TRACING")]
     pub enable_transaction_tracing: bool,
 
-    /// Enable `info` logs for transaction tracing
-    #[arg(
-        long = "enable-transaction-tracing-logs",
-        value_name = "ENABLE_TRANSACTION_TRACING_LOGS"
-    )]
-    pub enable_transaction_tracing_logs: bool,
-
     /// Enable durable transaction event journal emission from txpool tracing.
     #[arg(
         long = "enable-transaction-event-journal",
@@ -723,7 +716,6 @@ impl StandardBaseRethNode {
             tracing_enabled: args.rpc.enable_transaction_tracing
                 || args.rpc.enable_transaction_event_journal
                 || transaction_event_env.enabled,
-            tracing_logs_enabled: args.rpc.enable_transaction_tracing_logs,
             transaction_event_node_role: transaction_event_node_role(),
         });
 
@@ -969,7 +961,6 @@ mod tests {
             rollup_args: RollupArgs::default(),
             rpc_forwarding_endpoint: None,
             enable_transaction_tracing: false,
-            enable_transaction_tracing_logs: false,
             enable_transaction_event_journal: false,
             transaction_event_journal_path: None,
             enable_tx_forwarding: false,
