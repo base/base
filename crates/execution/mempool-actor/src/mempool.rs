@@ -253,10 +253,6 @@ impl Mempool {
 
     /// Tells the pool the node's canonical head may have moved. It carries nothing: the pool
     /// reads the head and pulls the blocks it misses, so a lost or late call loses nothing.
-    ///
-    /// The node calls it on every change of its canonical head. A build on a parent behind the
-    /// head leaves the pool at that parent until the next message, and the call for the head
-    /// is already queued.
     pub fn chain_changed(&self) {
         self.shared.mailbox.chain();
     }
@@ -271,21 +267,8 @@ impl Mempool {
         self.shared.table.by_sender(sender)
     }
 
-    /// The Parked transactions a write to `key` may make Ready, for a build executing on
-    /// `parent`, as a copy the build consumes with [`Waiters::wake`]. None once the pool has
-    /// left `parent`: each record holds the truth of its conditions at the pool's head. Each is the first
-    /// Parked transaction of its lane, it waits only on user conditions on state, and its first
-    /// unmet one is on `key`. The next transaction of the same
-    /// lane cannot join the same block, so it is not listed. Each still needs
-    /// [`Predicate::holds`](base_mempool::Predicate::holds) at the block's values when it comes
-    /// up, and ranks by [`Wakeable::standing`](base_mempool::Wakeable::standing) at the block's
-    /// base fee.
-    ///
-    /// The cost is one copy of the key's waiters, so a build that takes each key once does work
-    /// bounded by the number of wakeable transactions, whatever its writes do.
-    ///
-    /// The index is live: a transaction admitted during the build may be listed, valid at the
-    /// parent, so the builder executes or skips it.
+    /// The Parked transactions a write to `key` may make Ready, for a build on `parent`: see
+    /// [`ReadTable::waiters`]. A copy, which the build consumes with [`Waiters::wake`].
     pub fn waiters(&self, key: Key, parent: B256) -> Waiters {
         self.shared.table.waiters(key, parent)
     }

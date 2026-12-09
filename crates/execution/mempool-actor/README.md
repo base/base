@@ -48,24 +48,14 @@ the change that replaced it.
   after a reorg lacks the transactions the abandoned blocks included, and the next one has
   them. Checking them on the actor before that build would put state reads on the thread
   every pool input waits on, for a one-block delay in a rare event.
-- **Build.** `Mempool::build(parent, attributes)` blocks until the pool is at `parent`, then
-  returns a `BuildView`: the Ready transactions there, best first, with their standing, their
-  lane, and their conditions on state, which a write earlier in the block can falsify. A lane
-  one of whose transactions is left out of a block cannot follow in that block. The block's
-  environment is the builder's `BuildAttributes` (timestamp) over
-  the parent's (number, base fee, rollup fee prices, rules). While the block executes, the
-  builder takes `Mempool::waiters(key, parent)` on its first write to `key`: the Parked transactions
-  that wait only on user conditions on state and whose first unmet one is on `key`, by
-  threshold. `Waiters::wake(old, new)` removes and
-  returns those the write makes true, so a build wakes each at most once, and its waking work
-  is bounded by the number of wakeable transactions whatever its writes do. A woken
-  transaction whose other conditions do not hold yet when it comes up waits for the next
-  block. The actor keeps that index in the read table, from the pool's `Effects::wake`, and
-  serves it only to a build on the pool's head, since each record holds the truth of its
-  conditions there. `Mempool::left_out` tells the pool a build woke a transaction and left
-  it out; it is not woken again until it has been Ready at a head.
-  `Mempool::refuse` removes a transaction the builder refused: the EVM refused it, or its
-  resource limits exclude it for good, so it does not stay Ready for ever.
+- **Build.** `Mempool::build(parent, attributes)` moves the pool to `parent` and returns its
+  Ready transactions, best first, each with its standing, lane and conditions on state. While
+  the block executes, the builder takes `Mempool::waiters(key, parent)` on its first write to
+  `key`: the lanes' first Parked transactions that a write to `key` can make Ready, each with
+  the truth of its conditions at the pool's head, served only to a build on that head.
+  `Waiters::wake` returns each at most once per build. `Mempool::left_out` stops waking one a
+  build left out until it has been Ready at a head, and `Mempool::refuse` removes one the
+  builder refused.
 - **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a
   table only the actor writes, from the pool's effects, before it answers an admission.
   `Mempool::page` reads it for a peer that loads this pool: transactions by hash, until a

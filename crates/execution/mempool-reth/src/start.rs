@@ -15,13 +15,7 @@ pub struct RethMempool;
 
 impl RethMempool {
     /// Starts the pool at the node's canonical head and keeps it on the node's chain until the
-    /// node shuts down.
-    ///
-    /// Every change of the canonical chain wakes the pool, a missed one too: the pool reads
-    /// the head and pulls the blocks it lacks. A panic in the pool stops the node.
-    ///
-    /// The pool reads the head's state from reth's in-memory chain, so reth must keep the head
-    /// in memory (`--engine.memory-block-buffer-target` above 0, as by default).
+    /// node shuts down. A panic in the pool stops the node.
     pub fn start<P: RethProvider>(
         provider: P,
         executor: &TaskExecutor,
