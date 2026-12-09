@@ -14,8 +14,8 @@ use alloy_signer_local::PrivateKeySigner;
 use base_common_genesis::BaseUpgrade;
 use base_mempool::{Key, Op, Status, StorageSlot};
 use base_mempool_actor::{
-    Actor, BuildView, ChainBlock, ChainSource, Later, Mempool, MempoolConfig, Refused, Threads,
-    Verdict,
+    Actor, BuildView, ChainBlock, ChainSource, Later, Mempool, MempoolConfig, Refused, Report,
+    Threads, Verdict,
     test_utils::{
         CHAIN_ID, EXPIRY, GWEI, MemoryChain, hash_of, signer, transfer, transfer_with_gas,
         with_predicates,
@@ -653,6 +653,27 @@ async fn a_code_change_checks_the_transactions_of_the_account_again() {
     wait_for("the delegated account's transaction to be back", || {
         status(&mempool, &delegated) == Some(Status::Ready)
     });
+    stop(mempool, threads);
+}
+
+/// A build's report is filed at the build's parent: a refusal removes the transaction there,
+/// and a report from a parent the pool has left is ignored, since what that build saw says
+/// nothing of the pool's head.
+#[tokio::test]
+async fn a_report_is_filed_only_at_the_build_parent() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let (kept, refused) =
+        (transfer(&signer(0), 0, 2 * GWEI, GWEI), transfer(&signer(1), 0, 2 * GWEI, GWEI));
+    assert_eq!(mempool.submit(vec![kept.clone(), refused.clone()]).await, vec![Verdict::Held; 2]);
+    let parent = chain.tip_hash();
+    let head = chain.child(parent, Vec::new(), |_| {});
+    advance(&mempool, &chain, head);
+
+    mempool.report(Report { parent, refused: vec![hash_of(&kept)], ..Report::default() });
+    mempool.report(Report { parent: head, refused: vec![hash_of(&refused)], ..Report::default() });
+    wait_for("the refusal at the head", || status(&mempool, &refused).is_none());
+    assert_eq!(status(&mempool, &kept), Some(Status::Ready), "the stale report is ignored");
     stop(mempool, threads);
 }
 

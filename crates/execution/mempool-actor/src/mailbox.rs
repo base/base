@@ -25,18 +25,16 @@ pub struct BuildRequest {
     pub reply: mpsc::SyncSender<BuildView>,
 }
 
-/// What the builder says of a transaction it did not include.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Report {
-    /// The builder refused it: the EVM refused it, or no block can include it.
-    Refused(TxHash),
-    /// A build on `parent` woke it and left it out.
-    LeftOut {
-        /// The parent block of the build.
-        parent: B256,
-        /// The transaction.
-        tx: TxHash,
-    },
+/// What a build on `parent` says of the transactions it did not include, sent once when the
+/// build ends.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Report {
+    /// The parent block of the build.
+    pub parent: B256,
+    /// The transactions it refused: the EVM refused them, or no block can include them.
+    pub refused: Vec<TxHash>,
+    /// The transactions its writes woke whose conditions did not hold when they came up.
+    pub left_out: Vec<TxHash>,
 }
 
 /// Checked transactions to admit, at most [`crate::Mempool::ADMIT_BATCH`].
@@ -68,7 +66,7 @@ pub enum Message {
     Build(BuildRequest),
     /// The chain may have moved.
     Chain,
-    /// A transaction the builder did not include.
+    /// What a build did not include.
     Report(Report),
     /// Pooled transactions checked again.
     Rechecked(Rechecked),
@@ -93,7 +91,10 @@ pub struct Queues {
 }
 
 impl Queues {
-    /// The highest-priority message: Stop, Build, Chain, Report, Rechecked, Admit, then Audit.
+    /// The highest-priority message: Stop, Report, Build, Chain, Rechecked, Admit, then Audit.
+    ///
+    /// A build sends its report before it ends, so the pool files it at the build's parent,
+    /// before the block built lands or the next build is answered.
     ///
     /// Results of checks again that wait while a block lands are stale once the actor reads
     /// them, and it checks them again. That costs one more round, short next to a block:
@@ -102,14 +103,14 @@ impl Queues {
         if self.stopping {
             return Some(Message::Stop);
         }
+        if let Some(report) = self.reports.pop_front() {
+            return Some(Message::Report(report));
+        }
         if let Some(build) = self.builds.pop_front() {
             return Some(Message::Build(build));
         }
         if core::mem::take(&mut self.chain) {
             return Some(Message::Chain);
-        }
-        if let Some(report) = self.reports.pop_front() {
-            return Some(Message::Report(report));
         }
         if let Some(rechecked) = self.rechecked.pop_front() {
             return Some(Message::Rechecked(rechecked));
@@ -148,7 +149,7 @@ impl Mailbox {
         self.post(|queues| queues.chain = true);
     }
 
-    /// Reports a transaction the builder did not include.
+    /// Files what a build did not include.
     pub fn report(&self, report: Report) {
         self.post(|queues| queues.reports.push_back(report));
     }
@@ -214,8 +215,10 @@ mod tests {
     use super::*;
     use crate::test_utils::MemoryChain;
 
-    /// Builds go first, then a single coalesced chain wake-up, reports, results of checks
+    /// Reports go first, then builds, a single coalesced chain wake-up, results of checks
     /// again, admissions one batch per message, and audits last; stopping overrides everything.
+    /// A build's report queued with the chain wake-up for the block it built is filed first,
+    /// at the build's parent.
     #[test]
     fn messages_come_out_by_priority() {
         let chain =
@@ -234,7 +237,7 @@ mod tests {
             received: Instant::now(),
             reply: admit_reply,
         });
-        queues.reports.push_back(Report::Refused(TxHash::ZERO));
+        queues.reports.push_back(Report::default());
         queues.rechecked.push_back(Rechecked {
             at: chain.id(chain.tip_hash()),
             txs: Vec::new(),
@@ -261,7 +264,7 @@ mod tests {
                 Message::Stop => "stop",
             })
             .collect();
-        assert_eq!(order, ["build", "chain", "report", "rechecked", "admit", "admit", "audit"]);
+        assert_eq!(order, ["report", "build", "chain", "rechecked", "admit", "admit", "audit"]);
 
         queues.chain = true;
         queues.stopping = true;

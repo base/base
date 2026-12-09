@@ -71,10 +71,11 @@ impl<T> Pool<T> {
         fx
     }
 
-    /// Records that a build on `parent` woke a Parked transaction and left it out, whatever
-    /// the reason. It is not woken again until it has been Ready at a head, so a build
-    /// evaluates a woken transaction at most once until then, however its keys move. A report
-    /// on another parent, or about a transaction that is not Parked, is ignored.
+    /// Records that a build on `parent` woke a Parked transaction and left it out because its
+    /// conditions did not hold when it came up. It is not woken again until it has been Ready
+    /// at a head, so a build evaluates a woken transaction at most once until then, however its
+    /// keys move. A report on another parent, or about a transaction that is not Parked, is
+    /// ignored.
     pub fn left_out(&mut self, parent: B256, hash: TxHash) -> Effects<T> {
         let mut fx = Effects::default();
         if parent == self.head.hash

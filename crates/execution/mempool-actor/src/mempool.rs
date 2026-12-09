@@ -237,18 +237,16 @@ impl Mempool {
         view
     }
 
-    /// Removes a transaction the builder refused: the EVM refused it, or its resource limits
-    /// exclude it for good. Every build would try it again otherwise, and it would hold a place
-    /// among the Ready transactions a build is offered.
-    pub fn refuse(&self, tx: TxHash) {
-        self.shared.mailbox.report(Report::Refused(tx));
-    }
-
-    /// Tells the pool that a build on `parent` woke `tx` and left it out, for any reason. The
-    /// pool does not wake it again until it has been Ready at a head, so no build evaluates it
-    /// again on writes alone.
-    pub fn left_out(&self, parent: B256, tx: TxHash) {
-        self.shared.mailbox.report(Report::LeftOut { parent, tx });
+    /// Files what a build did not include, once, when it ends; an empty report sends nothing.
+    /// The pool removes the transactions it refused: every build would try them again
+    /// otherwise, and they would hold a place among the Ready transactions a build is offered.
+    /// It does not wake those it left out again until they have been Ready at a head, so no
+    /// build evaluates them again on writes alone. A report from a parent the pool has left is
+    /// ignored.
+    pub fn report(&self, report: Report) {
+        if !report.refused.is_empty() || !report.left_out.is_empty() {
+            self.shared.mailbox.report(report);
+        }
     }
 
     /// Tells the pool the node's canonical head may have moved. It carries nothing: the pool
