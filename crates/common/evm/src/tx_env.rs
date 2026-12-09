@@ -12,9 +12,12 @@ pub trait BaseTxEnv {
 
     /// Returns the `FastLZ` compressed size of the encoded bytes, computing and caching it on
     /// first use so later L1 cost calculation for this transaction reuses it. `None` when the
-    /// encoded bytes are unavailable.
+    /// encoded bytes are unavailable or empty, as on the `eth_simulateV1` path, which passes an
+    /// empty envelope to zero the L1 cost.
     fn cache_encoded_bytes_fastlz_size(&mut self) -> Option<u32> {
-        self.encoded_bytes().map(|encoded| flz_compress_len(encoded))
+        self.encoded_bytes()
+            .filter(|encoded| !encoded.is_empty())
+            .map(|encoded| flz_compress_len(encoded))
     }
 
     /// Returns the signed Base transaction envelope for a Base transaction, or
@@ -36,7 +39,7 @@ impl<T: revm::context::Transaction> BaseTxEnv for BaseTransaction<T> {
     }
 
     fn cache_encoded_bytes_fastlz_size(&mut self) -> Option<u32> {
-        let encoded = self.enveloped_tx.as_ref()?;
+        let encoded = self.enveloped_tx.as_ref().filter(|encoded| !encoded.is_empty())?;
         Some(*self.enveloped_tx_fastlz_size.get_or_insert_with(|| flz_compress_len(encoded)))
     }
 
