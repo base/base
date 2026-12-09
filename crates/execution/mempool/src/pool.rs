@@ -11,7 +11,7 @@ use alloy_primitives::{
 use crate::{
     AccountIdx, AccountState, Alert, Arena, Budget, CondRef, Config, Effects, EntryId, Env, Facts,
     Fees, Key, LaneIdx, LaneKey, Newcomer, Order, Place, Predicate, Prices, Reads, Removal,
-    Removed, Standing, Status, Terms, Wait, Waits, Wakeable, Watches,
+    Removed, Standing, Status, Terms, Unmet, Wait, Waits, Wakeable, Watches,
 };
 
 /// How a condition affects its transaction.
@@ -121,20 +121,25 @@ impl<T> Entry<T> {
         self.place.status
     }
 
-    /// Its user conditions on state keys, met or not: the ones a block's own writes can change.
-    pub fn state_preds(&self) -> Vec<Predicate> {
-        self.conds.iter().filter(|live| live.on_state()).map(|live| live.pred).collect()
+    /// Its user conditions on state keys, the ones a block's own writes can change, each with
+    /// whether it holds now.
+    pub fn state_preds(&self) -> Vec<(Predicate, bool)> {
+        self.conds
+            .iter()
+            .filter(|live| live.on_state())
+            .map(|live| (live.pred, live.holds))
+            .collect()
     }
 
-    /// Its first unmet condition, if it waits on nothing but conditions a block's own writes
-    /// can meet: user conditions on state keys. It is filed for waking under that one alone.
-    pub fn waits_only_on(&self) -> Option<Predicate> {
+    /// Its unmet conditions, if it waits on nothing but conditions a block's own writes can
+    /// meet: user conditions on state keys. It is filed for waking under the first alone.
+    pub fn waits_only_on(&self) -> Option<Unmet> {
         if self.waits() != Waits::from(Wait::Condition)
             || !self.conds.iter().all(|live| live.holds || live.on_state())
         {
             return None;
         }
-        self.conds.iter().find(|live| !live.holds).map(|live| live.pred)
+        Some(Unmet::of(&self.conds))
     }
 }
 
@@ -145,9 +150,10 @@ pub struct Lane {
     pub(crate) txs: VecDeque<EntryId>,
     pub(crate) ready: u16,
     /// Its first Parked transaction, if a block's own writes can make it Ready (in order, and
-    /// waiting only on user conditions on state keys), with the terms and the first unmet
-    /// condition its wake record carries.
-    pub(crate) wakeable: Option<(TxHash, Terms, Predicate)>,
+    /// waiting only on user conditions on state keys), with the terms and the unmet conditions
+    /// its wake record carries. A change of either sends a new record: the record carries the
+    /// truth of each condition at the head.
+    pub(crate) wakeable: Option<(TxHash, Terms, Unmet)>,
     pub(crate) dirty: bool,
 }
 
@@ -199,9 +205,9 @@ pub struct Ranked<'a, T> {
     pub standing: Standing,
     /// Its lane.
     pub lane: LaneKey,
-    /// Its user conditions on state keys. All hold for a Ready transaction, until a write of
-    /// the block being built changes one.
-    pub preds: Vec<Predicate>,
+    /// Its user conditions on state keys, each with whether it holds at the head: all do for a
+    /// Ready transaction, until a write of the block being built changes one.
+    pub preds: Vec<(Predicate, bool)>,
 }
 
 /// The pool: every transaction either Ready for the next block or Parked with its reasons.
@@ -314,12 +320,12 @@ impl<T> Pool<T> {
     }
 
     /// The wake index, recomputed: one record per lane whose first Parked transaction waits
-    /// only on conditions on state, filed under its first unmet one. [`Effects::wake`] reports each change of it; this read
-    /// audits a copy kept from them.
+    /// only on conditions on state, filed under its first unmet one. [`Effects::wake`] reports
+    /// each change of it; this read audits a copy kept from them.
     pub fn wakeable(&self) -> impl Iterator<Item = Wakeable<T>> + '_ {
         self.lanes.iter().filter_map(|(_, lane)| {
-            let (hash, _, waits_on) = lane.wakeable?;
-            Some(Wakeable::new(&self.entries[self.by_hash[&hash]], lane.key, waits_on))
+            let (hash, _, unmet) = lane.wakeable?;
+            Some(Wakeable::new(&self.entries[self.by_hash[&hash]], lane.key, unmet))
         })
     }
 
@@ -1308,5 +1314,35 @@ mod tests {
         assert_eq!(listed, vec![tx_hash(4)]);
         let waits_on = pool.wakeable().map(|wakeable| wakeable.waits_on.key).collect::<Vec<_>>();
         assert_eq!(waits_on, vec![Key::Storage(other)]);
+    }
+
+    /// A wake record carries the truth of each condition at the head, so a block that makes one
+    /// condition true and another false sends a new record, even though the first unmet
+    /// condition stays the same.
+    #[test]
+    fn a_wake_record_follows_the_truth_of_each_condition() {
+        let (mut world, mut pool) = setup(Config::default(), &[ALICE]);
+        let slots = [7u64, 8, 9].map(|slot| StorageSlot { address: BOB, slot: U256::from(slot) });
+        let equals = |slot: StorageSlot, value: u64| Cond {
+            subject: Subject::Storage(slot, Field::FULL),
+            op: Op::Eq,
+            value: U256::from(value),
+        };
+        let mut tx = TestTx::new(0, ALICE, 0);
+        tx.conds = vec![equals(slots[0], 1), equals(slots[1], 0), equals(slots[2], 1)];
+        let (_, fx) = admit_fx(&world, &mut pool, &tx);
+        let record = fx.wake[0].1.as_ref().expect("it is wakeable");
+        let flags = record.preds.iter().map(|(_, holds)| *holds).collect::<Vec<_>>();
+        assert_eq!(flags, [false, true, false]);
+
+        let edits = Edits {
+            storage: vec![(slots[1], U256::from(5)), (slots[2], U256::from(1))],
+            ..Default::default()
+        };
+        let fx = extend(&mut world, &mut pool, edits);
+        let record = fx.wake.last().and_then(|(_, record)| record.as_ref()).expect("a new record");
+        assert_eq!(record.waits_on.key, Key::Storage(slots[0]));
+        let flags = record.preds.iter().map(|(_, holds)| *holds).collect::<Vec<_>>();
+        assert_eq!(flags, [false, false, true]);
     }
 }

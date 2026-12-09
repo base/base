@@ -5,7 +5,31 @@ use std::sync::Arc;
 
 use alloy_primitives::TxHash;
 
-use crate::{Entry, LaneKey, Predicate, Standing, Terms};
+use crate::{Entry, LaneKey, LiveCond, Predicate, Standing, Terms};
+
+/// The conditions of a pooled transaction that do not hold, by index: bit `i` is its condition
+/// `i`. A transaction numbers its conditions with a `u8`, so 256 bits cover them all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unmet([u64; 4]);
+
+impl Unmet {
+    /// The conditions of `conds` that do not hold.
+    pub fn of(conds: &[LiveCond]) -> Self {
+        let mut set = [0u64; 4];
+        for (index, live) in conds.iter().enumerate() {
+            if !live.holds {
+                set[index / 64] |= 1 << (index % 64);
+            }
+        }
+        Self(set)
+    }
+
+    /// The index of the first condition that does not hold.
+    pub fn first(&self) -> Option<usize> {
+        let word = self.0.iter().position(|word| *word != 0)?;
+        Some(word * 64 + self.0[word].trailing_zeros() as usize)
+    }
+}
 
 /// A Parked transaction a block built on the head can make Ready with its own writes: the first
 /// Parked transaction of its lane, waiting only on user conditions on state keys. It is filed
@@ -26,21 +50,24 @@ pub struct Wakeable<T> {
     pub lane: LaneKey,
     /// The condition it waits on.
     pub waits_on: Predicate,
-    /// Its user conditions on state keys, the one it waits on included: an earlier write of the
-    /// block can falsify those that hold at the head.
-    pub preds: Vec<Predicate>,
+    /// Its user conditions on state keys, the one it waits on included, each with whether it
+    /// holds at the head. A build reads only those on keys its block wrote; the others keep
+    /// their truth at the head.
+    pub preds: Vec<(Predicate, bool)>,
 }
 
 impl<T> Wakeable<T> {
-    /// The wakeable view of a pooled transaction on `lane` that waits only on `waits_on`.
-    pub fn new(entry: &Entry<T>, lane: LaneKey, waits_on: Predicate) -> Self {
+    /// The wakeable view of a pooled transaction on `lane` whose conditions `unmet` do not hold,
+    /// all of them on state keys.
+    pub fn new(entry: &Entry<T>, lane: LaneKey, unmet: Unmet) -> Self {
+        let first = unmet.first().expect("a wakeable transaction has an unmet condition");
         Self {
             hash: entry.hash,
             tx: Arc::clone(&entry.tx),
             terms: entry.terms,
             nonce: entry.nonce,
             lane,
-            waits_on,
+            waits_on: entry.conds[first].pred,
             preds: entry.state_preds(),
         }
     }
