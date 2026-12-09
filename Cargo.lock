@@ -4603,6 +4603,7 @@ dependencies = [
  "reth-chainspec",
  "reth-db-api",
  "reth-errors",
+ "reth-ethereum-primitives",
  "reth-evm",
  "reth-execution-types",
  "reth-network-api",

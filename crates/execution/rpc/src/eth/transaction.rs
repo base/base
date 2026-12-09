@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use alloy_consensus::{BlockHeader, Typed2718};
+use alloy_consensus::{BlockHeader, Typed2718, transaction::TransactionMeta};
 use alloy_primitives::{B256, BlockHash, Bytes};
 use alloy_rpc_types_eth::TransactionInfo;
 use base_common_chains::{BaseFeature, Upgrades};
@@ -31,8 +31,9 @@ use reth_rpc_eth_api::{
 };
 use reth_rpc_eth_types::{EthApiError, TransactionSource, block::convert_transaction_receipt};
 use reth_storage_api::{
-    BlockReader, BlockReaderIdExt, ProviderTx, ReceiptProvider, TransactionsProvider,
-    errors::ProviderError,
+    BlockNumReader, BlockReader, BlockReaderIdExt, ProviderTx, ReceiptProvider,
+    TransactionsProvider,
+    errors::{ProviderError, ProviderResult},
 };
 use reth_transaction_pool::{
     AddedTransactionOutcome, PoolTransaction, TransactionOrigin, TransactionPool,
@@ -179,6 +180,9 @@ where
             else {
                 return Ok(None);
             };
+            if !CanonicalTxMeta::is_canonical(this.provider(), &meta)? {
+                return Ok(None);
+            }
             this.build_transaction_receipt(tx, meta, receipt, all_receipts, block).await.map(Some)
         }
     }
@@ -197,9 +201,11 @@ where
         // 1. Try to find the transaction on disk (historical blocks)
         if let Some((tx, meta)) = self
             .spawn_blocking_io(move |this| {
-                this.provider()
-                    .transaction_by_hash_with_meta(hash)
-                    .map_err(Self::Error::from_eth_err)
+                let provider = this.provider();
+                let Some((tx, meta)) = provider.transaction_by_hash_with_meta(hash)? else {
+                    return Ok(None);
+                };
+                Ok(CanonicalTxMeta::is_canonical(provider, &meta)?.then_some((tx, meta)))
             })
             .await?
         {
@@ -240,6 +246,27 @@ where
             .provider()
             .chain_spec()
             .is_feature_active_at_timestamp(BaseFeature::TxBase, header.timestamp()))
+    }
+}
+
+/// Checks that a mined transaction's location is on the provider's current canonical chain.
+///
+/// The transaction-hash index of persisted blocks can briefly outlive a reorg: the new canonical
+/// chain is served from memory while the replaced blocks are still being removed from storage.
+/// A hash lookup may then return a transaction or receipt from a replaced block, so the metadata
+/// is accepted only if its block hash is the canonical hash at its height.
+#[derive(Debug, Clone, Copy)]
+pub struct CanonicalTxMeta;
+
+impl CanonicalTxMeta {
+    /// Returns whether `meta.block_hash` is the canonical block at `meta.block_number`, at or
+    /// below the canonical head.
+    pub fn is_canonical<P: BlockNumReader>(
+        provider: &P,
+        meta: &TransactionMeta,
+    ) -> ProviderResult<bool> {
+        Ok(meta.block_number <= provider.best_block_number()?
+            && provider.block_hash(meta.block_number)? == Some(meta.block_hash))
     }
 }
 
@@ -374,7 +401,14 @@ mod tests {
     use base_common_consensus::{
         BaseBlock, BasePrimitives, BaseReceipt, BaseTxEnvelope, DepositReceipt, TxDeposit,
     };
-    use reth_provider::test_utils::MockEthProvider;
+    use reth_chain_state::{ExecutedBlock, NewCanonicalChain};
+    use reth_ethereum_primitives::Block as EthBlock;
+    use reth_primitives_traits::RecoveredBlock;
+    use reth_provider::{
+        BlockWriter, CanonChainTracker, DBProvider, DatabaseProviderFactory,
+        providers::BlockchainProvider,
+        test_utils::{MockEthProvider, MockNodeTypesWithDB, create_test_provider_factory},
+    };
     use rstest::rstest;
 
     use super::*;
@@ -448,6 +482,81 @@ mod tests {
             deposit_meta(&mapper(Some(7), Some(1)), block_hash, index),
             DepositInfo::default()
         );
+    }
+
+    const FORK_POINT: u64 = 1;
+    const PERSISTED_HEAD: u64 = 4;
+
+    fn chain_block_hash(number: u64, fork: u8) -> B256 {
+        let mut hash = [0; 32];
+        hash[0] = number as u8;
+        hash[1] = fork;
+        B256::new(hash)
+    }
+
+    /// Block `number` of chain `fork`; every fork shares the blocks up to `FORK_POINT`.
+    fn chain_block(number: u64, fork: u8) -> RecoveredBlock<EthBlock> {
+        let fork = if number <= FORK_POINT { 0 } else { fork };
+        let parent_fork = if number <= FORK_POINT + 1 { 0 } else { fork };
+        let mut block = RecoveredBlock::<EthBlock>::default();
+        block.set_block_number(number);
+        block.set_hash(chain_block_hash(number, fork));
+        block.set_parent_hash(chain_block_hash(number.saturating_sub(1), parent_fork));
+        block
+    }
+
+    /// Persists blocks `0..=PERSISTED_HEAD`, then makes a fork of the blocks after `FORK_POINT`
+    /// up to `fork_head` canonical in memory, leaving the replaced blocks in storage.
+    fn provider_with_in_memory_fork(fork_head: u64) -> BlockchainProvider<MockNodeTypesWithDB> {
+        let factory = create_test_provider_factory();
+        let provider_rw = factory.database_provider_rw().unwrap();
+        for number in 0..=PERSISTED_HEAD {
+            provider_rw.insert_block(&chain_block(number, 0)).unwrap();
+        }
+        provider_rw.commit().unwrap();
+
+        let provider = BlockchainProvider::new(factory).unwrap();
+        let fork: Vec<_> =
+            (FORK_POINT + 1..=fork_head).map(|number| chain_block(number, 1)).collect();
+        provider.set_canonical_head(fork.last().unwrap().clone_sealed_header());
+        provider.canonical_in_memory_state().update_chain(NewCanonicalChain::Commit {
+            new: fork
+                .into_iter()
+                .map(|block| ExecutedBlock {
+                    recovered_block: Arc::new(block),
+                    ..Default::default()
+                })
+                .collect(),
+        });
+        provider
+    }
+
+    fn is_canonical(provider: &impl BlockNumReader, block: &RecoveredBlock<EthBlock>) -> bool {
+        let meta = TransactionMeta {
+            block_hash: block.hash(),
+            block_number: block.number,
+            ..Default::default()
+        };
+        CanonicalTxMeta::is_canonical(provider, &meta).unwrap()
+    }
+
+    #[test]
+    fn mined_transaction_from_block_replaced_at_same_height_is_not_canonical() {
+        let provider = provider_with_in_memory_fork(PERSISTED_HEAD);
+
+        assert!(is_canonical(&provider, &chain_block(FORK_POINT, 0)));
+        assert!(is_canonical(&provider, &chain_block(3, 1)));
+        assert!(is_canonical(&provider, &chain_block(PERSISTED_HEAD, 1)));
+        assert!(!is_canonical(&provider, &chain_block(3, 0)));
+        assert!(!is_canonical(&provider, &chain_block(PERSISTED_HEAD, 0)));
+    }
+
+    #[test]
+    fn mined_transaction_above_canonical_head_is_not_canonical() {
+        let provider = provider_with_in_memory_fork(PERSISTED_HEAD - 1);
+
+        assert!(is_canonical(&provider, &chain_block(PERSISTED_HEAD - 1, 1)));
+        assert!(!is_canonical(&provider, &chain_block(PERSISTED_HEAD, 0)));
     }
 
     #[test]
