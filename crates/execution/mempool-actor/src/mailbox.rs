@@ -127,8 +127,7 @@ impl Queues {
 /// coalesce into one.
 ///
 /// Admissions are not bounded here: each check worker has at most one batch in flight and waits
-/// for its answer, so the queue holds at most one batch per worker. The bounded queue is the
-/// check queue in front of the workers.
+/// for its answer, so the queue holds at most one batch per worker.
 #[derive(Debug, Default)]
 pub struct Mailbox {
     queues: Mutex<Queues>,

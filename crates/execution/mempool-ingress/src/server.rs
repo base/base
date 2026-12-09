@@ -13,8 +13,8 @@ use jsonrpsee::{
 
 use crate::{FORWARDED_READS, Ingress, Method, RawParams, SYNC_REFUSAL};
 
-/// Most open connections. A submission is held up to [`crate::Limits::verdict`], so connections
-/// are the ingress's concurrency: 100 would serve 33 submissions a second while no copy leads.
+/// Most open connections. A submission holds its connection until the leader answers, so
+/// connections are the ingress's concurrency.
 pub const MAX_CONNECTIONS: u32 = 4_096;
 
 /// Most calls in one batch request, so one request cannot fan out tens of thousands of items.

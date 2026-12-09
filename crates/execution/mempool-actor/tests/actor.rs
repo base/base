@@ -142,26 +142,6 @@ async fn batches_beyond_one_admission_are_split_and_answered_in_order() {
     stop(mempool, threads);
 }
 
-/// With room for one job in the check queue, a batch of several jobs waits for room instead of
-/// being answered busy.
-#[tokio::test]
-async fn a_batch_waits_for_room_in_a_full_check_queue() {
-    let chain = Arc::new(MemoryChain::new(funded(1000), BaseUpgrade::Jovian, &[]));
-    let config = MempoolConfig {
-        workers: NonZeroUsize::MIN,
-        max_queued_checks: NonZeroUsize::MIN,
-        ..MempoolConfig::new(CHAIN_ID)
-    };
-    let (mempool, threads) = start_on(Arc::clone(&chain) as Arc<dyn ChainSource>, config);
-    let batch = |signers: core::ops::Range<u64>| -> Vec<Submission> {
-        signers.map(|n| transfer(&signer(n), 0, 2 * GWEI, GWEI)).collect()
-    };
-
-    let verdicts = mempool.submit(batch(0..500)).await;
-    assert!(verdicts.iter().all(|verdict| *verdict == Verdict::Held), "{verdicts:?}");
-    stop(mempool, threads);
-}
-
 /// Pages cover the pool by sender, senders in order and each one's transactions in admission
 /// order, whole senders until the limit. A transaction held from the first page to the last is
 /// in exactly one, whatever is admitted between pages.
@@ -933,7 +913,7 @@ async fn a_panic_in_the_actor_stops_every_mempool_thread() {
     mempool.chain_changed();
     assert!(threads.join().is_err(), "the panic reaches the node");
     let verdict = submit_one(&mempool, &transfer(&signer(0), 0, 2 * GWEI, GWEI)).await;
-    assert_eq!(verdict, Verdict::NotNow(Later::Busy));
+    assert_eq!(verdict, Verdict::NotNow(Later::Stopping));
 }
 
 /// The pool follows a walk of up to [`Actor::REORG_DEPTH`] blocks block by block, checking

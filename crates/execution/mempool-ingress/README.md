@@ -20,9 +20,10 @@ ingress stops taking traffic.
 
 Anything else is `-32601`. A refusal carries `data: { status, reason }`, with `status` one of
 `final` (`-32003`), `notNow` (`-32005`, retry later) and `unknown` (`-32002`). `unknown` means no
-copy answered as the leader: within 3 s (reason `timeout`), or at once when every copy that may
-lead answered without leading or could not take the transaction (reason `no_leader`, as during
-a handover). The transaction may be held, and resubmitting the same bytes is safe, since a copy
+copy answered as the leader: every copy that may lead answered without leading or could not take
+the transaction (reason `no_leader`, as during a handover). The user waits for the leader's
+answer, or until each copy that may lead has answered or failed its call; a copy that cannot be
+reached keeps the transaction while it retries, so the client's own timeout bounds that wait. The transaction may be held, and resubmitting the same bytes is safe, since a copy
 answers a hash it holds without a check. `base_sendRawTransactionValidity` without predicates
 is refused, as a node refuses it.
 

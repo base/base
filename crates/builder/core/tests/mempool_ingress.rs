@@ -164,7 +164,6 @@ async fn ingress(
         observers: Vec::new(),
         signature_mode: ValiditySignatureMode::VerifyIfPresent,
         limits: Limits {
-            verdict: Duration::from_secs(2),
             request: Duration::from_secs(1),
             ping: Duration::from_millis(100),
             retry: Duration::from_millis(50),
