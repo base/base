@@ -444,11 +444,15 @@ async fn a_candidate_carries_its_conditions_on_state() {
     let view = view(&mempool, &chain, chain.tip_hash());
     assert_eq!(view.txs.len(), 2);
     assert_eq!(view.txs[0].tx.hash(), hash_of(&guarded));
-    let [storage] =
-        &view.txs[0].preds.iter().filter(|pred| pred.key != Key::Number).collect::<Vec<_>>()[..]
+    let [(storage, holds)] = &view.txs[0]
+        .preds
+        .iter()
+        .filter(|(pred, _)| pred.key != Key::Number)
+        .collect::<Vec<_>>()[..]
     else {
         panic!("one condition on state: {:?}", view.txs[0].preds);
     };
+    assert!(*holds, "it holds at the parent");
     assert_eq!(storage.key, Key::Storage(slot));
     assert!(storage.holds(U256::ZERO));
     assert!(!storage.holds(U256::from(1)));

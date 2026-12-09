@@ -86,8 +86,9 @@ impl<T> Pool<T> {
     }
 
     /// The Ready prefix of a lane, its wakeable transaction, and every member's status and
-    /// place in the order. The wake record changes only when the wakeable transaction or its
-    /// terms do, so a flip that leaves them as they were costs the index nothing.
+    /// place in the order. The wake record changes only when the wakeable transaction, its
+    /// terms or its unmet conditions do, so a flip that leaves them as they were costs the index
+    /// nothing.
     fn derive_readiness(&mut self, lane: LaneIdx, fx: &mut Effects<T>) {
         let Some(next) = self.lanes.get(lane).map(|state| self.lane_next(state)) else { return };
         let state = &mut self.lanes[lane];
@@ -108,15 +109,15 @@ impl<T> Pool<T> {
             .map(|id| &self.entries[*id])
             .filter(|entry| Lane::in_order(next, ready, entry.nonce))
             .and_then(|entry| Some((entry, entry.waits_only_on()?)));
-        let record = wakeable.map(|(entry, waits_on)| (entry.hash, entry.terms, waits_on));
+        let record = wakeable.map(|(entry, unmet)| (entry.hash, entry.terms, unmet));
         if state.wakeable != record {
             if let Some((old, ..)) = state.wakeable
                 && Some(old) != record.map(|(hash, ..)| hash)
             {
                 fx.wake.push((old, None));
             }
-            if let Some((entry, waits_on)) = wakeable {
-                let record = Wakeable::new(entry, state.key, waits_on);
+            if let Some((entry, unmet)) = wakeable {
+                let record = Wakeable::new(entry, state.key, unmet);
                 fx.wake.push((entry.hash, Some(Arc::new(record))));
             }
             state.wakeable = record;

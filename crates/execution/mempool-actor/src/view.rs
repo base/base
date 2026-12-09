@@ -40,7 +40,8 @@ pub struct Candidate {
     /// Its lane: once one of its transactions is left out of a block, the rest of the lane
     /// cannot follow in that block.
     pub lane: LaneKey,
-    /// Its user conditions on state keys. All hold at the parent; the builder evaluates each
-    /// with [`Predicate::holds`] on the keys its block wrote before the transaction.
-    pub preds: Vec<Predicate>,
+    /// Its user conditions on state keys, each with whether it holds at the parent: all do for
+    /// a Ready transaction. The builder evaluates with [`Predicate::holds`] only those on the
+    /// keys its block wrote before the transaction.
+    pub preds: Vec<(Predicate, bool)>,
 }

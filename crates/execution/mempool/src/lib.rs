@@ -37,7 +37,7 @@ mod pool;
 pub use pool::{Account, CondKind, Entry, Lane, LiveCharge, LiveCond, Pool, Ranked, TxInfo, Usage};
 
 mod wake;
-pub use wake::Wakeable;
+pub use wake::{Unmet, Wakeable};
 
 mod admit;
 pub use admit::{Newcomer, Room};

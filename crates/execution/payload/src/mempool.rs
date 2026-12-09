@@ -162,10 +162,10 @@ impl<'a> MempoolSelection<'a> {
 
     /// Whether every condition in `preds` holds on the block's state so far.
     pub fn conditions_hold<DB: Database>(
-        preds: &[Predicate],
+        preds: &[(Predicate, bool)],
         db: &mut DB,
     ) -> Result<bool, DB::Error> {
-        for pred in preds {
+        for (pred, _) in preds {
             let value = match pred.key {
                 Key::Balance(address) => db.basic(address)?.map_or(U256::ZERO, |info| info.balance),
                 Key::Nonce(address) => U256::from(db.basic(address)?.map_or(0, |info| info.nonce)),

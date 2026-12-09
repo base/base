@@ -1042,7 +1042,8 @@ fn fold_wake(index: &mut WakeIndex, fx: &Effects<()>) -> Result<(), TestCaseErro
                 let old = index.insert(*hash, Arc::clone(record));
                 prop_assert!(
                     old.is_none_or(|old| {
-                        (old.terms, old.waits_on) != (record.terms, record.waits_on)
+                        (old.terms, old.waits_on, &old.preds)
+                            != (record.terms, record.waits_on, &record.preds)
                     }),
                     "re-emitted an unchanged record"
                 );
@@ -1100,7 +1101,12 @@ fn check(
             // The pool drops the conditions that always hold.
             let keys = tx.conds.iter().filter(|cond| !always(cond)).map(|cond| cond.subject.key());
             let keys = state_keys(keys);
-            (tx.hash(), (true, rank, arrival, nonce), keys, waits_on)
+            let unmet = tx
+                .conds
+                .iter()
+                .filter(|cond| !compare(read(cond.subject, world), cond.op, cond.value))
+                .map(|cond| cond.subject.key());
+            (tx.hash(), (true, rank, arrival, nonce), keys, state_keys(unmet), waits_on)
         })
         .collect();
     expected.sort_by_key(|(hash, ..)| *hash);
@@ -1108,9 +1114,10 @@ fn check(
         .iter()
         .map(|(hash, record)| {
             let standing = record.standing(world.env.base_fee);
-            let keys = state_keys(record.preds.iter().map(|pred| pred.key));
+            let keys = state_keys(record.preds.iter().map(|(pred, _)| pred.key));
+            let unmet = record.preds.iter().filter(|(_, holds)| !holds).map(|(pred, _)| pred.key);
             let standing = (standing.ready, standing.rank, standing.arrival, standing.nonce);
-            (*hash, standing, keys, record.waits_on.key)
+            (*hash, standing, keys, state_keys(unmet), record.waits_on.key)
         })
         .collect();
     prop_assert_eq!(actual, expected, "wake index");
