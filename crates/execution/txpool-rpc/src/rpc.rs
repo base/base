@@ -400,8 +400,10 @@ where
 impl<Pool: TransactionPool + 'static> TransactionStatusApiImpl<Pool> {
     /// Creates a new transaction status API instance.
     ///
-    /// If `sequencer_url` is provided, transaction status queries are forwarded to the
-    /// sequencer. Otherwise, the local transaction pool is used.
+    /// A transaction in the local pool is always reported as known. If `sequencer_url` is
+    /// provided, queries for transactions missing from the local pool are forwarded to the
+    /// sequencer, so a node that admits some transactions locally before forwarding them (such
+    /// as validity transactions waiting on a nonce gap) still reports the ones it holds.
     pub fn new(
         sequencer_url: Option<String>,
         pool: Pool,
@@ -423,9 +425,11 @@ impl<Pool: TransactionPool + 'static> TransactionStatusApiServer
     for TransactionStatusApiImpl<Pool>
 {
     async fn transaction_status(&self, tx_hash: TxHash) -> RpcResult<TransactionStatusResponse> {
+        if self.pool.contains(&tx_hash) {
+            return Ok(TransactionStatusResponse { status: Status::Known });
+        }
         let Some(ref sequencer_client) = self.sequencer_client else {
-            let status = if self.pool.contains(&tx_hash) { Status::Known } else { Status::Unknown };
-            return Ok(TransactionStatusResponse { status });
+            return Ok(TransactionStatusResponse { status: Status::Unknown });
         };
 
         sequencer_client
@@ -1712,6 +1716,37 @@ mod tests {
             .expect("should be able to fetch transaction status");
         assert_eq!(Status::Unknown, status.status);
         unknown_mock.assert();
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_remote_status_reports_locally_held_transaction() -> eyre::Result<()> {
+        let pool = testing_pool();
+        let sequencer = MockServer::start();
+        // The sequencer has not seen any transaction, e.g. one held locally behind a nonce gap.
+        let sequencer_mock = sequencer.mock(|when, then| {
+            when.method(POST).path("/");
+            then.status(200).header("content-type", "application/json").json_body(
+                json!({"jsonrpc": "2.0", "id": 0, "result": {"status": Status::Unknown}}),
+            );
+        });
+        let rpc = TransactionStatusApiImpl::new(Some(sequencer.base_url()), pool.clone())
+            .expect("should be able to init rpc");
+
+        let tx = MockTransaction::eip1559();
+        let hash = *tx.hash();
+        pool.add_transaction(TransactionOrigin::Private, tx)
+            .await
+            .expect("should be able to add private transaction");
+
+        let status = rpc
+            .transaction_status(hash)
+            .await
+            .expect("should be able to fetch transaction status")
+            .status;
+        assert_eq!(Status::Known, status);
+        sequencer_mock.assert_calls(0);
 
         Ok(())
     }
