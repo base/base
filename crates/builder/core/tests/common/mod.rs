@@ -54,7 +54,8 @@ pub(crate) fn series(prefix: &str) -> BTreeMap<String, f64> {
         .collect()
 }
 
-/// The `p`th percentile of `samples`, sorted.
-pub(crate) fn percentile(samples: &[Duration], p: usize) -> Duration {
-    samples[(samples.len() - 1) * p / 100]
+/// The `p`th percentile of `samples`, sorted, or zero if there are none.
+pub(crate) fn percentile(samples: &[Duration], p: f64) -> Duration {
+    let index = (samples.len().saturating_sub(1) as f64 * p / 100.0) as usize;
+    samples.get(index).copied().unwrap_or_default()
 }

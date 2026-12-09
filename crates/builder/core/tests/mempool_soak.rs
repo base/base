@@ -229,8 +229,8 @@ async fn once_on_a_bounded_soak_includes_every_valid_transaction_and_drains() ->
     );
     println!(
         "insert round trip per batch: p50 {:?}, p99 {:?}, max {:?}",
-        percentile(&inserts, 50),
-        percentile(&inserts, 99),
+        percentile(&inserts, 50.0),
+        percentile(&inserts, 99.0),
         inserts.last().unwrap()
     );
     for (series, value) in

@@ -16,7 +16,7 @@
 //! do, the new one through `Mempool::submit`, which decodes.
 
 use core::time::Duration;
-use std::{process::Command, sync::Arc, time::Instant};
+use std::{sync::Arc, time::Instant};
 
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::eip2718::Decodable2718;
@@ -37,9 +37,12 @@ use base_execution_txpool::BasePooledTransaction;
 use base_mempool::Status;
 use base_mempool_actor::{Mempool, MempoolMode, Verdict};
 use base_mempool_rpc::{ValidatedTransaction, ValidityOperator, ValidityPredicate};
-use common::{percentile, series, transfer};
+use builds::{BUILD_SECONDS, EXECUTION_SECONDS, histogram, usage};
+use common::{percentile, transfer};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
+#[path = "common/builds.rs"]
+mod builds;
 mod common;
 
 const SEED: u64 = 0xbe9c;
@@ -64,8 +67,6 @@ const POOR: usize = 100;
 const OLD_POOL_MAX: usize = 200_000;
 /// The old pool's size limits, in megabytes.
 const OLD_POOL_MAX_MB: usize = 2_048;
-const BUILD_SECONDS: &str = "reth_base_builder_native_payload_build_duration";
-const EXECUTION_SECONDS: &str = "reth_base_builder_native_payload_execution_duration";
 
 /// The pool a node builds from, as the benchmark submits to it.
 enum Pool {
@@ -118,7 +119,11 @@ impl Pool {
                             .with_validity(tx.validity.clone())
                     })
                     .collect();
-                pool.add_external_transactions(txs).await.iter().filter(|added| added.is_ok()).count()
+                pool.add_external_transactions(txs)
+                    .await
+                    .iter()
+                    .filter(|added| added.is_ok())
+                    .count()
             }
             Self::New(mempool) => {
                 let txs = batch.iter().map(ValidatedTransaction::submission).collect();
@@ -233,13 +238,6 @@ async fn ingest(pool: &Pool, txs: &[ValidatedTransaction]) -> (usize, Duration, 
     (held, elapsed, batches)
 }
 
-/// The sum and count of the builder's histogram `name`.
-fn histogram(name: &str) -> (f64, f64) {
-    let series = series(name);
-    let value = |suffix| series.get(&format!("{name}_{suffix}")).copied().unwrap_or_default();
-    (value("sum"), value("count"))
-}
-
 /// Ingests the workload, with spam or not, then builds [`BLOCKS`] blocks from the pool, and
 /// prints what it measured.
 async fn ingest_and_build(flag: MempoolFlag, spam: bool) -> eyre::Result<()> {
@@ -263,8 +261,8 @@ async fn ingest_and_build(flag: MempoolFlag, spam: bool) -> eyre::Result<()> {
     );
     println!(
         "RESULT {label} batch of {BATCH}: p50 {:?}, p99 {:?}, max {:?}",
-        percentile(&batches, 50),
-        percentile(&batches, 99),
+        percentile(&batches, 50.0),
+        percentile(&batches, 99.0),
         batches.last().expect("batches"),
     );
 
@@ -288,22 +286,15 @@ async fn ingest_and_build(flag: MempoolFlag, spam: bool) -> eyre::Result<()> {
     println!(
         "RESULT {label} build: {BLOCKS} blocks, {runs} builds, build p50 {:?} p99 {:?} max {:?}, \
          execution p50 {:?} p99 {:?}, {} txs/block, {} gas/block, then ready {ready} pooled {pooled}",
-        percentile(&builds, 50),
-        percentile(&builds, 99),
+        percentile(&builds, 50.0),
+        percentile(&builds, 99.0),
         builds.last().expect("builds"),
-        percentile(&executions, 50),
-        percentile(&executions, 99),
+        percentile(&executions, 50.0),
+        percentile(&executions, 99.0),
         included / BLOCKS,
         gas / BLOCKS as u64,
     );
     Ok(())
-}
-
-/// This process's resident memory, in KiB.
-fn rss_kib() -> u64 {
-    let pid = std::process::id().to_string();
-    let out = Command::new("ps").args(["-o", "rss=", "-p", &pid]).output().expect("ps runs");
-    String::from_utf8_lossy(&out.stdout).trim().parse().expect("ps prints the RSS")
 }
 
 /// Pools 100k transactions and prints how much the process's resident memory grew.
@@ -315,10 +306,10 @@ async fn memory(flag: MempoolFlag) -> eyre::Result<()> {
     // Built before the first reading, and kept until the last, so neither counts them.
     let txs = workload(chain_id, head, &senders, &[]);
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let before = rss_kib();
+    let before = usage().0;
     let (held, elapsed, _) = ingest(&pool, &txs).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let after = rss_kib();
+    let after = usage().0;
     let (ready, pooled) = pool.size(&txs);
     println!(
         "RESULT memory_{} : held {held} of {}, ready {ready}, pooled {pooled}, in {elapsed:?}; \
