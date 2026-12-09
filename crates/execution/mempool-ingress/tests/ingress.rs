@@ -374,10 +374,9 @@ async fn what_needs_no_state_to_refuse_reaches_no_copy() {
     let leader = Fake::start("a", true).await;
     let ingress = ingress(&[&leader], &[], LIMITS).await;
     let client = connect(&ingress);
-    let over_the_fee_cap = transfer_with_gas(&signer(0), 0, 1_000_000 * GWEI, GWEI, 21_000).raw;
     let oversize = transfer_with_gas(&signer(0), 0, 2 * GWEI, GWEI, 21_000).raw;
     let oversize = Bytes::from([oversize.to_vec(), vec![0; 128 * 1024]].concat());
-    for raw in [Bytes::from_static(b"garbage"), over_the_fee_cap, oversize] {
+    for raw in [Bytes::from_static(b"garbage"), oversize] {
         let error = send(&client, &raw).await.unwrap_err();
         assert_eq!((error.code(), status(&error).as_str()), (-32003, "final"), "{error:?}");
     }
@@ -421,6 +420,17 @@ async fn what_needs_no_state_to_refuse_reaches_no_copy() {
         .unwrap_err();
     assert_eq!(error.code(), -32003, "required wants a signature: {error:?}");
     assert!(leader.script.received().is_empty(), "no copy saw any of them");
+}
+
+/// A transaction whose fees could exceed 1 ETH reaches the copies: what its payer can afford is
+/// theirs to check.
+#[tokio::test]
+async fn a_costly_transaction_reaches_the_copies() {
+    let leader = Fake::start("a", true).await;
+    let ingress = ingress(&[&leader], &[], LIMITS).await;
+    let costly = transfer_with_gas(&signer(0), 0, 1_000_000 * GWEI, GWEI, 21_000).raw;
+    send(&connect(&ingress), &costly).await.unwrap();
+    assert_eq!(leader.script.received(), vec![keccak256(&costly)]);
 }
 
 #[tokio::test]

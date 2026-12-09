@@ -8,7 +8,7 @@ mod ingress;
 pub use ingress::{Ingress, IngressHandle};
 
 mod submit;
-pub use submit::{FEE_CAP, Method, Refusal};
+pub use submit::{Method, Refusal};
 
 mod copy;
 pub use copy::{Copy, CopyTask, Item};

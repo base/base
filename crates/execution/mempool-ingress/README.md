@@ -10,7 +10,7 @@ side by side, and `base ingress` runs one.
 
 | Method | What the ingress does |
 | --- | --- |
-| `eth_sendRawTransaction`, `base_sendRawTransactionValidity` | `Check::shape` and a 1 ETH fee cap, then the fan-out; the answer is the leader's verdict. |
+| `eth_sendRawTransaction`, `base_sendRawTransactionValidity` | `Check::shape`, then the fan-out; the answer is the leader's verdict. |
 | `eth_getTransactionCount`, `eth_getTransactionByHash`, `base_transactionStatus` | Forwarded as they came to the copy that leads, over connections of their own. |
 | `eth_sendRawTransactionSync` | Refused with `-32601`: an RPC node forwards and waits for the receipt. |
 | `GET /` | 200 while listening: readiness is listening, so one copy down never takes an ingress out. |
