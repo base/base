@@ -55,17 +55,16 @@ impl Config {
 
     /// Whether a transaction with fees `new` may take the slot of one with fees `old`: it
     /// raises both the fee cap and the tip cap by [`Self::replacement_bump_percent`], and by at
-    /// least 1 wei where the percent rounds down to nothing. A zero tip has nothing to raise.
+    /// least 1 wei where the percent rounds down to nothing, so no replacement is free. A zero
+    /// tip has nothing to raise.
     pub fn allows_replacement(&self, old: &Fees, new: &Fees) -> bool {
         let bumped = |fee: u128| {
-            if fee == 0 {
-                return 0;
-            }
             let raise = fee.saturating_mul(u128::from(self.replacement_bump_percent)) / 100;
             fee.saturating_add(raise.max(1))
         };
+        let tip = old.max_priority_fee_per_gas;
         new.max_fee_per_gas >= bumped(old.max_fee_per_gas)
-            && new.max_priority_fee_per_gas >= bumped(old.max_priority_fee_per_gas)
+            && (tip == 0 || new.max_priority_fee_per_gas >= bumped(tip))
     }
 }
 
@@ -96,5 +95,7 @@ mod tests {
         assert!(config.allows_replacement(&fees(7, 0), &fees(8, 0)));
         assert!(!config.allows_replacement(&fees(100, 50), &fees(109, 55)));
         assert!(config.allows_replacement(&fees(100, 50), &fees(110, 55)));
+        assert!(!config.allows_replacement(&fees(0, 0), &fees(0, 0)), "a zero fee cap too");
+        assert!(config.allows_replacement(&fees(0, 0), &fees(1, 0)));
     }
 }

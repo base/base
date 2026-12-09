@@ -693,6 +693,24 @@ mod tests {
         assert_eq!(ready(&pool), vec![tx_hash(2), tx_hash(3), tx_hash(0), tx_hash(1)]);
     }
 
+    /// A fee cap under the base fee, however low, parks, and a zero fee cap cannot be replaced
+    /// for free.
+    #[test]
+    fn a_low_fee_cap_parks_and_its_replacement_pays() {
+        let (world, mut pool) = setup(Config::default(), &[ALICE]);
+        let mut low = TestTx::new(0, ALICE, 0);
+        (low.max_fee, low.tip) = (1, 0);
+        assert_eq!(admit(&world, &mut pool, &low), Admission::Held);
+        assert_eq!(status(&pool, 0), Some((Status::Parked, Waits::from(Wait::BelowBaseFee))));
+        let mut zero = TestTx::new(1, ALICE, 0);
+        (zero.max_fee, zero.tip) = (0, 0);
+        let mut same = zero.clone();
+        same.id = 2;
+        let (world, mut pool) = setup(Config::default(), &[ALICE]);
+        admit(&world, &mut pool, &zero);
+        assert_eq!(admit(&world, &mut pool, &same), Admission::NotNow(NotNow::Underpriced));
+    }
+
     #[test]
     fn replacement_needs_a_bump() {
         let (world, mut pool) = setup(Config::default(), &[ALICE]);

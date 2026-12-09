@@ -3,7 +3,6 @@
 use alloy_consensus::{SignableTransaction, TxEip1559, TxEip2930, TxEip7702, TxLegacy};
 use alloy_eips::{
     BlockNumHash,
-    eip1559::MIN_PROTOCOL_BASE_FEE,
     eip2718::{Decodable2718, Encodable2718},
     eip2930::{AccessList, AccessListItem},
     eip7702::{Authorization, SignedAuthorization},
@@ -428,33 +427,12 @@ fn minimum_priority_fee() {
     assert!(check_with(&node, &head(), &state, tip(2 * GWEI)).is_ok());
 }
 
-/// No block's base fee is below the protocol minimum, so a fee cap under it is refused for
-/// good, by [`Check::shape`] already, whatever the type; a fee cap at it is accepted.
+/// A fee cap has no floor of its own: one under every base fee is accepted, and the pool parks
+/// it below the base fee, the first to go when the pool is full.
 #[test]
-fn fee_cap_below_the_minimum_base_fee() {
-    let floor = u128::from(MIN_PROTOCOL_BASE_FEE);
-    let below = |fee_cap| Invalid::FeeCapBelowMinimumBaseFee { fee_cap };
-    let eip1559_at = |max_fee_per_gas| {
-        let tx = TxEip1559 { max_fee_per_gas, max_priority_fee_per_gas: 0, ..eip1559() };
-        submit(sign(&alice(), tx))
-    };
-    assert_eq!(refuse(eip1559_at(0)), below(0));
-    assert_eq!(refuse(eip1559_at(floor - 1)), below(floor - 1));
-    assert!(run(&head(), &funded(), eip1559_at(floor)).is_ok());
-    let legacy = TxLegacy {
-        chain_id: Some(CHAIN_ID),
-        gas_price: floor - 1,
-        gas_limit: 21_000,
-        to: TxKind::Call(BOB),
-        ..TxLegacy::default()
-    };
-    assert_eq!(refuse(submit(sign(&alice(), legacy))), below(floor - 1));
-    let base_at = |max_fee_per_gas| {
-        let tx = TxBase { max_fee_per_gas, max_priority_fee_per_gas: 0, ..base_tx() };
-        submit(encode(eoa(tx)))
-    };
-    assert_eq!(refuse(base_at(0)), below(0));
-    assert!(run(&head(), &funded(), base_at(floor)).is_ok());
+fn a_fee_cap_has_no_floor() {
+    let tx = TxEip1559 { max_fee_per_gas: 1, max_priority_fee_per_gas: 0, ..eip1559() };
+    assert!(run(&head(), &funded(), submit(sign(&alice(), tx))).is_ok());
 }
 
 #[test]
