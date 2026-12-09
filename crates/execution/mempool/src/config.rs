@@ -20,7 +20,8 @@ pub struct Config {
     pub regular: BudgetLimits,
     /// Limits of the validity budget.
     pub validity: BudgetLimits,
-    /// Most transactions naming one account, in any role.
+    /// Most transactions naming one account, in any role. The default is reth's per sender
+    /// (`--txpool.max-account-slots`).
     pub max_account_txs: NonZeroUsize,
     /// Percentage by which a replacement must raise both the fee cap and the tip cap.
     pub replacement_bump_percent: u32,
@@ -33,7 +34,7 @@ impl Default for Config {
         Self {
             regular: BudgetLimits { max_count: 100_000, max_bytes: 256 << 20 },
             validity: BudgetLimits { max_count: 40_000, max_bytes: 128 << 20 },
-            max_account_txs: NonZeroUsize::new(64).unwrap(),
+            max_account_txs: NonZeroUsize::new(16).unwrap(),
             replacement_bump_percent: 10,
             max_eviction_scan: 1024,
         }
