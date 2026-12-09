@@ -7,8 +7,9 @@
 //! created token's marker bytecode.
 //!
 //! Beryl, Cobalt and Denim are live and charge only the outer calldata, however many internal
-//! calls it carries or how its offsets alias. From Everest each internal call also pays calldata
-//! gas for its own bytes. The two gas tables below pin both sides of that boundary.
+//! calls it carries or how its offsets alias. From Everest each internal call, and each `createB20`
+//! `params` string, also pays calldata gas for its own bytes. The two gas tables below pin both
+//! sides of that boundary.
 //!
 //! The charge is a fork rule and adds no logic version. The versioning table pins, for every fork
 //! from Azul on, the asset, stablecoin, factory and policy versions it resolves, its storage
@@ -266,7 +267,7 @@ struct ForkProfile {
     factory: Option<FactoryVersion>,
     policy: Option<PolicyVersion>,
     storage: StorageFeatures,
-    charges_internal_calls: bool,
+    charges_decoded_calldata: bool,
 }
 
 impl ForkProfile {
@@ -279,7 +280,7 @@ impl ForkProfile {
             factory: FactoryVersions::from_base_upgrade(upgrade),
             policy: PolicyVersions::from_base_upgrade(upgrade),
             storage,
-            charges_internal_calls: storage.internal_call_calldata_gas_enabled(),
+            charges_decoded_calldata: storage.decoded_calldata_gas_enabled(),
         }
     }
 }
@@ -413,8 +414,9 @@ fn golden_internal_call_gas_is_frozen_before_everest() {
 }
 
 /// From Everest each internal call and init call also pays calldata gas for its own bytes, at 6
-/// gas per 32-byte word. Calls that carry none, and `batchMint`, whose arrays hold static elements
-/// and route nothing, cost what they cost before Everest. Later forks inherit the charge.
+/// gas per 32-byte word, and so does each `createB20` `params` string. `announce` calls that carry
+/// no internal calls, and `batchMint`, whose arrays hold static elements and route nothing, cost
+/// what they cost before Everest. Later forks inherit the charge.
 #[test]
 fn golden_internal_call_gas_from_everest() {
     let expected: &[(&str, u64)] = &[
@@ -428,15 +430,18 @@ fn golden_internal_call_gas_from_everest() {
         // 180 + 8 * 66: the same shape with `isAnnouncementIdUsed(string)` as the shared call.
         ("announce_aliased_id_lookups", 708),
         ("batch_mint_static_arrays", 54),
-        ("create_asset_no_init_calls", 32_338),
-        // 32,368 + 18 for one 68-byte call.
-        ("create_asset_one_init_call", 32_386),
-        // 32,380 + 18 for one 68-byte call.
-        ("create_stablecoin_one_init_call", 32_398),
-        // 32,458 + 8 * 66: every reference pays for the 324-byte payload it aliases.
-        ("create_asset_aliased_init_calls", 32_986),
-        // 32,458 + 108 for the 548-byte `announce`, + 12 + 12 for its two 36-byte calls.
-        ("create_asset_nested_announce_init_call", 32_590),
+        // Every `createB20` below also pays for its `params` strings: + 12 for the asset's two
+        // one-word strings, + 18 for the stablecoin's three.
+        // 32,338 + 12.
+        ("create_asset_no_init_calls", 32_350),
+        // 32,368 + 12 + 18 for one 68-byte call.
+        ("create_asset_one_init_call", 32_398),
+        // 32,380 + 18 + 18 for one 68-byte call.
+        ("create_stablecoin_one_init_call", 32_416),
+        // 32,458 + 12 + 8 * 66: every reference pays for the 324-byte payload it aliases.
+        ("create_asset_aliased_init_calls", 32_998),
+        // 32,458 + 12 + 108 for the 548-byte `announce`, + 12 + 12 for its two 36-byte calls.
+        ("create_asset_nested_announce_init_call", 32_602),
     ];
 
     for upgrade in [BaseUpgrade::Everest, BaseUpgrade::Zenith] {
@@ -458,7 +463,7 @@ fn golden_fork_profiles() {
         factory: Some(FactoryVersion::V1),
         policy: Some(policy),
         storage,
-        charges_internal_calls: false,
+        charges_decoded_calldata: false,
     };
     let from_everest = || ForkProfile {
         asset: Some(AssetVersion::V3),
@@ -466,7 +471,7 @@ fn golden_fork_profiles() {
         factory: Some(FactoryVersion::V1),
         policy: Some(PolicyVersion::V3),
         storage: StorageFeatures::Everest,
-        charges_internal_calls: true,
+        charges_decoded_calldata: true,
     };
     let expected = [
         (
@@ -477,7 +482,7 @@ fn golden_fork_profiles() {
                 factory: None,
                 policy: None,
                 storage: StorageFeatures::Legacy,
-                charges_internal_calls: false,
+                charges_decoded_calldata: false,
             },
         ),
         (

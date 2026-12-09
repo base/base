@@ -606,6 +606,20 @@ mod tests {
         calldata.into()
     }
 
+    /// Encodes asset `createB20` `params` whose `name` and `symbol` both point at one `string`.
+    fn aliased_asset_params(string: &[u8]) -> Vec<u8> {
+        // Both string offsets point past the five head words, at the one shared tail.
+        let string_offset = abi_word(5 * 32);
+        let mut params = abi_word(32).to_vec();
+        params.extend_from_slice(&abi_word(usize::from(B20Variant::Asset.supported_version())));
+        params.extend_from_slice(&string_offset);
+        params.extend_from_slice(&string_offset);
+        params.extend_from_slice(Address::repeat_byte(0xab).into_word().as_slice());
+        params.extend_from_slice(&abi_word(usize::from(B20AssetStorage::MIN_DECIMALS)));
+        params.extend(abi_tail(string));
+        params
+    }
+
     /// Encodes an `announce` whose `references` internal calls all point at one `call`.
     fn aliased_announce_calldata(references: usize, call: &[u8]) -> Bytes {
         let calls = aliased_calls(references, call);
@@ -678,6 +692,55 @@ mod tests {
 
         for (upgrade, expected) in [
             (BaseUpgrade::Denim, InstructionResult::Return),
+            (BaseUpgrade::Everest, InstructionResult::PrecompileOOG),
+        ] {
+            assert_calls_on_both_factories(
+                upgrade,
+                admin,
+                gas_limit,
+                &[
+                    (
+                        ActivationRegistryStorage::ADDRESS,
+                        activate.clone(),
+                        InstructionResult::Return,
+                    ),
+                    (B20FactoryStorage::ADDRESS, create.clone(), expected),
+                ],
+            );
+        }
+    }
+
+    /// An asset `createB20` whose `name` and `symbol` alias one string that is not UTF-8. At Denim
+    /// the factory decodes `params` and reverts on the invalid string. From Everest each string is
+    /// charged before that decode, so the same call runs out of gas first, identically on the
+    /// execution and proof precompile sets.
+    #[test]
+    fn aliased_params_strings_are_charged_before_decoding_from_everest_on_both_factories() {
+        let admin = Address::repeat_byte(0x11);
+        let string = alloc::vec![0xff; 2 * 1024 * 1024];
+        let create: Bytes = IB20Factory::createB20Call {
+            variant: IB20Factory::B20Variant::ASSET,
+            salt: B256::repeat_byte(0x34),
+            params: aliased_asset_params(&string).into(),
+            initCalls: Vec::new(),
+        }
+        .abi_encode()
+        .into();
+        let calldata_gas = (create.len() as u64).div_ceil(32) * CALLDATA_WORD_GAS;
+        let string_gas = 2 * (string.len() as u64).div_ceil(32) * CALLDATA_WORD_GAS;
+        let gas_limit = 1_000_000;
+        assert!(calldata_gas < gas_limit / 2, "the call must leave Denim room to reach the decode");
+        assert!(
+            calldata_gas + string_gas > gas_limit,
+            "the string charge must not fit the gas limit"
+        );
+        let activate: Bytes =
+            IActivationRegistry::activateCall { feature: ActivationFeature::B20Asset.id() }
+                .abi_encode()
+                .into();
+
+        for (upgrade, expected) in [
+            (BaseUpgrade::Denim, InstructionResult::Revert),
             (BaseUpgrade::Everest, InstructionResult::PrecompileOOG),
         ] {
             assert_calls_on_both_factories(

@@ -702,7 +702,7 @@ mod tests {
                 | BaseFeature::NativeNonceManager
                 | BaseFeature::GasLimitBilling
                 | BaseFeature::CheckGasBeforePrecompileRead
-                | BaseFeature::ChargeB20InternalCallCalldata => BaseUpgrade::Everest,
+                | BaseFeature::ChargeB20DecodedCalldata => BaseUpgrade::Everest,
             };
             assert_eq!(feature.activation_upgrade(), upgrade, "{feature:?}");
             let mut cfg = RollupConfig::default();

@@ -227,8 +227,9 @@ features! {
         GasLimitBilling,
         /// Admit native precompile reads against their gas budget before loading cold data.
         CheckGasBeforePrecompileRead,
-        /// Charge calldata gas for each internal call routed by B20 `announce` and `createB20`.
-        ChargeB20InternalCallCalldata,
+        /// Charge calldata gas for each nested payload B20 decodes again: internal calls routed by
+        /// `announce` and `createB20`, and the strings `createB20` copies out of its `params`.
+        ChargeB20DecodedCalldata,
     },
 }
 

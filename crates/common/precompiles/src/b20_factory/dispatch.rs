@@ -146,12 +146,13 @@ impl<'a> B20FactoryStorage<'a> {
     where
         O: PrecompileCallObserver,
     {
+        let variant = B20Variant::from_abi(request.variant)
+            .expect("decode paths reject non-canonical discriminants before dispatch");
         CalldataGas::deduct_internal_calls(ctx, &request.init_calls)?;
+        CalldataGas::deduct_decoded_fields(ctx, || request.params_string_fields(variant))?;
 
         let logic = version.implementation();
         let caller = ctx.caller();
-        let variant = B20Variant::from_abi(request.variant)
-            .expect("decode paths reject non-canonical discriminants before dispatch");
         let address_hash = ctx.metered_keccak256(&(caller, request.salt).abi_encode())?;
         let internal_call_count = request.init_calls.len();
         let internal_call_bytes = request.init_calls.iter().map(|c| c.len()).sum();
@@ -216,6 +217,27 @@ impl<'a> CreateB20Request<'a> {
         }))
     }
 
+    /// Returns the string fields of `params` as slices into it, without copying or validating them.
+    ///
+    /// The factory copies each string once per field, so offsets that alias one string make it
+    /// copy that string several times; callers price that work from these slices first. Returns
+    /// no fields when `params` fails structural decoding, because decoding then fails before it
+    /// copies anything. Type checks such as UTF-8 validation run later, after the charge.
+    fn params_string_fields(&self, variant: B20Variant) -> Vec<&'a [u8]> {
+        match variant {
+            B20Variant::Stablecoin => abi::decode::<
+                <IB20Factory::B20StablecoinCreateParams as SolType>::Token<'a>,
+            >(self.params)
+            .map(|p| alloc::vec![p.1.0, p.2.0, p.4.0])
+            .unwrap_or_default(),
+            B20Variant::Asset => abi::decode::<
+                <IB20Factory::B20AssetCreateParams as SolType>::Token<'a>,
+            >(self.params)
+            .map(|p| alloc::vec![p.1.0, p.2.0])
+            .unwrap_or_default(),
+        }
+    }
+
     fn from_call(call: &'a IB20Factory::createB20Call) -> Self {
         Self {
             variant: call.variant,
@@ -228,7 +250,7 @@ impl<'a> CreateB20Request<'a> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::string::ToString;
+    use alloc::{string::ToString, vec::Vec};
 
     use alloy_primitives::{Address, B256, Bytes, U256, address};
     use alloy_sol_types::{SolCall, SolError, SolEvent, SolValue};
@@ -1372,6 +1394,12 @@ mod tests {
             B256::repeat_byte(0x60),
             variant,
         );
+        create_b20_gas(upgrade, &calldata)
+    }
+
+    /// Dispatches the `createB20` `calldata` at `upgrade`, and returns the gas it was charged beyond
+    /// its own calldata.
+    fn create_b20_gas(upgrade: BaseUpgrade, calldata: &[u8]) -> u64 {
         let mut storage = HashMapStorageProvider::new_with_storage_features(
             1,
             UpgradeGatedStorageFeatures::from_upgrade(upgrade),
@@ -1380,11 +1408,114 @@ mod tests {
         storage.set_caller(Address::repeat_byte(0xCA));
         let before = storage.gas_deducted();
         let output = StorageCtx::enter(&mut storage, |ctx| {
-            B20FactoryStorage::new(ctx).dispatch(ctx, &calldata, upgrade)
+            B20FactoryStorage::new(ctx).dispatch(ctx, calldata, upgrade)
         })
         .expect("dispatch should not fatally error");
         assert!(!output.is_revert(), "createB20 must succeed at {upgrade:?}: {:?}", output.bytes);
-        storage.gas_deducted() - before - calldata_gas(&calldata)
+        storage.gas_deducted() - before - calldata_gas(calldata)
+    }
+
+    /// `params` for `variant` whose string fields all point at one copy of `value`.
+    fn aliased_params(variant: IB20Factory::B20Variant, value: &str) -> Bytes {
+        let word = |value: usize| U256::from(value).to_be_bytes::<32>();
+        let variant = B20Variant::from_abi(variant).expect("canonical variant");
+        // Both params structs have five head words; the shared string follows them.
+        let string_offset = word(5 * 32);
+        let mut out = word(32).to_vec();
+        out.extend_from_slice(&word(usize::from(variant.supported_version())));
+        out.extend_from_slice(&string_offset);
+        out.extend_from_slice(&string_offset);
+        out.extend_from_slice(Address::repeat_byte(0xAB).into_word().as_slice());
+        match variant {
+            B20Variant::Stablecoin => out.extend_from_slice(&string_offset),
+            B20Variant::Asset => {
+                out.extend_from_slice(&word(usize::from(B20AssetStorage::MIN_DECIMALS)));
+            }
+        }
+        out.extend_from_slice(&word(value.len()));
+        out.extend_from_slice(value.as_bytes());
+        out.resize(out.len().next_multiple_of(32), 0);
+        out.into()
+    }
+
+    /// Returns the gas a `createB20` with no init calls is charged beyond its calldata at `upgrade`.
+    fn create_b20_params_gas(
+        upgrade: BaseUpgrade,
+        variant: IB20Factory::B20Variant,
+        params: Bytes,
+    ) -> u64 {
+        let calldata = IB20Factory::createB20Call {
+            variant,
+            salt: B256::repeat_byte(0x61),
+            params,
+            initCalls: Vec::new(),
+        }
+        .abi_encode();
+        create_b20_gas(upgrade, &calldata)
+    }
+
+    /// The aliased builder is hand-encoded, so pin it: every string field decodes to the one value.
+    #[test]
+    fn aliased_params_decode_one_string_into_every_field() {
+        let value = "ALIASED";
+        let stablecoin =
+            <IB20Factory::B20StablecoinCreateParams as alloy_sol_types::SolType>::abi_decode(
+                &aliased_params(IB20Factory::B20Variant::STABLECOIN, value),
+            )
+            .expect("valid stablecoin params");
+        assert_eq!([stablecoin.name, stablecoin.symbol, stablecoin.currency], [value; 3]);
+
+        let asset = <IB20Factory::B20AssetCreateParams as alloy_sol_types::SolType>::abi_decode(
+            &aliased_params(IB20Factory::B20Variant::ASSET, value),
+        )
+        .expect("valid asset params");
+        assert_eq!([asset.name, asset.symbol], [value; 2]);
+    }
+
+    /// Before Everest, aliased `params` strings cost the same whatever their size.
+    #[test]
+    fn create_b20_params_string_gas_is_unchanged_before_everest() {
+        let large = "X".repeat(1_000);
+        for upgrade in [BaseUpgrade::Beryl, BaseUpgrade::Cobalt, BaseUpgrade::Denim] {
+            for variant in [IB20Factory::B20Variant::ASSET, IB20Factory::B20Variant::STABLECOIN] {
+                let gas = |value: &str| {
+                    create_b20_params_gas(upgrade, variant, aliased_params(variant, value))
+                };
+                assert_eq!(gas(&large), gas("X"), "{upgrade:?} {variant:?}");
+            }
+        }
+    }
+
+    /// From Everest each `params` string pays calldata gas for its own bytes, so a string that every
+    /// field aliases pays once per field. Honest params pay for each of their strings.
+    #[test]
+    fn everest_create_b20_charges_calldata_gas_for_each_params_string() {
+        let large = "X".repeat(1_000);
+        let everest_only = |variant, params: Bytes| {
+            create_b20_params_gas(BaseUpgrade::Everest, variant, params.clone())
+                - create_b20_params_gas(BaseUpgrade::Denim, variant, params)
+        };
+
+        for (variant, fields) in
+            [(IB20Factory::B20Variant::ASSET, 2), (IB20Factory::B20Variant::STABLECOIN, 3)]
+        {
+            assert_eq!(
+                everest_only(variant, aliased_params(variant, &large)),
+                fields * calldata_gas(large.as_bytes()),
+                "{variant:?}",
+            );
+        }
+
+        // "Metered Token" and "MTR".
+        assert_eq!(
+            everest_only(IB20Factory::B20Variant::ASSET, asset_params()),
+            2 * CALLDATA_WORD_GAS
+        );
+        // "Stablecoin Token", "USD" and "USD".
+        assert_eq!(
+            everest_only(IB20Factory::B20Variant::STABLECOIN, stablecoin_params()),
+            3 * CALLDATA_WORD_GAS,
+        );
     }
 
     /// Before Everest, extra references to a shared init call cost the same whatever its size.
@@ -1456,7 +1587,12 @@ mod tests {
         let everest_only = |internal_calls| {
             gas(BaseUpgrade::Everest, internal_calls) - gas(BaseUpgrade::Denim, internal_calls)
         };
-        assert_eq!(everest_only(0), calldata_gas(&announce(0)));
-        assert_eq!(everest_only(4), calldata_gas(&announce(4)) + 4 * calldata_gas(&internal_call),);
+        // `asset_params()` also pays for its two one-word strings.
+        let params_strings = 2 * CALLDATA_WORD_GAS;
+        assert_eq!(everest_only(0), params_strings + calldata_gas(&announce(0)));
+        assert_eq!(
+            everest_only(4),
+            params_strings + calldata_gas(&announce(4)) + 4 * calldata_gas(&internal_call),
+        );
     }
 }

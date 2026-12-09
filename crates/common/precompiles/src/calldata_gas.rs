@@ -1,5 +1,7 @@
 //! Gas charged for the calldata a native precompile decodes.
 
+use alloc::vec::Vec;
+
 use base_precompile_storage::{Result, StorageCtx};
 
 /// Per-word calldata ingestion cost charged by native precompile dispatchers.
@@ -33,10 +35,30 @@ impl CalldataGas {
     /// cost. Charging the whole batch before any call runs bounds the routing work by gas even
     /// when ABI offsets alias one payload many times. Earlier upgrades charge nothing here.
     pub fn deduct_internal_calls(ctx: StorageCtx<'_>, calls: &[&[u8]]) -> Result<()> {
-        if !ctx.storage_features().internal_call_calldata_gas_enabled() {
+        if !ctx.storage_features().decoded_calldata_gas_enabled() {
             return Ok(());
         }
-        ctx.deduct_gas(calls.iter().fold(0u64, |gas, call| gas.saturating_add(Self::cost(call))))
+        ctx.deduct_gas(Self::total_cost(calls))
+    }
+
+    /// Deducts calldata gas for every dynamic field a precompile is about to copy out of a nested
+    /// ABI payload.
+    ///
+    /// From Everest each copied field pays the same per-word cost as a routed call, before the copy,
+    /// so ABI offsets that alias one field several times cannot multiply the copying work. Earlier
+    /// upgrades charge nothing here and never call `fields`.
+    pub fn deduct_decoded_fields<'a>(
+        ctx: StorageCtx<'_>,
+        fields: impl FnOnce() -> Vec<&'a [u8]>,
+    ) -> Result<()> {
+        if !ctx.storage_features().decoded_calldata_gas_enabled() {
+            return Ok(());
+        }
+        ctx.deduct_gas(Self::total_cost(&fields()))
+    }
+
+    fn total_cost(payloads: &[&[u8]]) -> u64 {
+        payloads.iter().fold(0u64, |gas, payload| gas.saturating_add(Self::cost(payload)))
     }
 }
 
