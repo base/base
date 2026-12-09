@@ -12,7 +12,7 @@ use base_common_genesis::BaseUpgrade;
 use base_execution_payload_builder::MempoolSelection;
 use base_mempool::{Field, Key, Op, StorageSlot, Test};
 use base_mempool_actor::{
-    ChainSource, Mempool, MempoolConfig, Verdict,
+    ChainSource, Mempool, MempoolConfig, Report, Verdict,
     test_utils::{CHAIN_ID, EXPIRY, GWEI, MemoryChain, hash_of, signer, transfer, with_predicates},
 };
 use base_mempool_check::{Predicate, test_utils::MemoryState};
@@ -191,7 +191,7 @@ fn a_build_reads_only_the_conditions_on_keys_its_block_wrote() {
 /// The bound of a build's work on a transaction no write can make Ready: 20 transactions wait
 /// on `X == 0` and `X == 1`, and every block toggles `X`. The first build wakes and evaluates
 /// each once, leaves it out and reports it; no later build wakes it again, since none was Ready
-/// at a head in between.
+/// at a head in between. Nothing waits for the reports before the next block.
 #[test]
 fn a_transaction_left_out_is_not_woken_again_until_ready() {
     const TXS: u64 = 20;
@@ -232,14 +232,17 @@ fn a_transaction_left_out_is_not_woken_again_until_ready() {
         let (old, new) = (block % 2, (block + 1) % 2);
         selection.wake(key, U256::from(old), U256::from(new));
         let mut db = CountingDb { reads: 0, written: U256::from(new) };
+        let mut report = Report { parent: head, ..Report::default() };
         while let Some(candidate) = selection.pop() {
             evaluated += 1;
             assert!(candidate.is_woken());
             assert_eq!(selection.conditions_hold(&candidate.preds, &mut db), Ok(false));
-            mempool.left_out(head, candidate.tx.hash());
+            report.left_out.push(candidate.tx.hash());
         }
         reads += db.reads;
-        wait_for("the reports", &|| mempool.waiters(key, head).is_empty());
+        // The report and the block built may be queued together: the pool files the report
+        // first, at the build's parent.
+        mempool.report(report);
         head = chain.child(head, Vec::new(), move |state| {
             state.set_storage(CONTRACT, U256::from(7), U256::from(new));
         });

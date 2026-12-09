@@ -6,7 +6,7 @@ transaction is either Ready for the next block or Parked with its reasons.
 ## Overview
 
 Seven methods change the pool: `admit` a checked transaction; `extend` or `rewind` across a
-block; `set_env` for the next block; `refuse` a transaction the builder refused; `left_out` for a woken transaction a build left out; and
+block; `set_env` for the next block; `refuse` a transaction the builder refused; `left_out` for a woken transaction whose conditions did not hold in a build; and
 `restart` at a block that does not follow the pool's blocks. Each returns exactly what it
 produced. None does I/O, reads a clock or takes a lock, so the pool is a deterministic function
 of the inputs it applied. The actor that owns it, the check that

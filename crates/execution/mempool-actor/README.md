@@ -53,9 +53,10 @@ the change that replaced it.
   the block executes, the builder takes `Mempool::waiters(key, parent)` on its first write to
   `key`: the lanes' first Parked transactions that a write to `key` can make Ready, each with
   the truth of its conditions at the pool's head, served only to a build on that head.
-  `Waiters::wake` returns each at most once per build. `Mempool::left_out` stops waking one a
-  build left out until it has been Ready at a head, and `Mempool::refuse` removes one the
-  builder refused.
+  `Waiters::wake` returns each at most once per build. A build ends with one `Mempool::report`,
+  filed at its parent before the next build or block: the pool removes the transactions it
+  refused, and stops waking those it woke whose conditions did not hold until they have been
+  Ready at a head.
 - **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a
   table only the actor writes, from the pool's effects, before it answers an admission.
   `Mempool::page` reads it for a peer that loads this pool: transactions by hash, until a
@@ -91,7 +92,7 @@ cannot take, and counts it, so the pool never waits.
 
 ## API
 
-The node uses `Mempool` (`start`, `submit`, `build`, `refuse`, `left_out`, `chain_changed`, the reads,
+The node uses `Mempool` (`start`, `submit`, `build`, `report`, `chain_changed`, the reads,
 `stop`) with `MempoolConfig`, `Threads` and `StartError`; it implements `ChainSource` and
 builds `ChainBlock`s; it gets `Verdict`s, `TxRecord`s, and `BuildView`s of `Candidate`s for
 its `BuildAttributes`. The node keeps the pool in a `MempoolMode` (`Off`, or `On`, building
@@ -103,7 +104,7 @@ the blocks), set once in a `SharedMempool` after the pool started. The other pub
 admission and the read table, new blocks, missed notifications, reorgs of every shape with
 re-admission, the walk bound, deep gaps, forgotten blocks, fork activation (also during a
 reorg), blocks during checks, failed state reads, builds (also on a parent the node dropped),
-left-out transactions and the wake index. A stress test races them all and audits the read table against the
+build reports and the wake index. A stress test races them all and audits the read table against the
 pool after every chain move. `tests/journal.rs`, its own binary since the journal is
 process-global, checks the events while the journal is open and their absence while it is
 closed.

@@ -128,13 +128,27 @@ impl Actor {
         }
     }
 
-    /// Removes a transaction the builder refused, or stops waking one a build left out.
+    /// Files a build's report: removes the transactions it refused and stops waking those it
+    /// left out, in one write to the read table. A report from a parent the pool has left is
+    /// ignored: what the build saw there says nothing of the pool's head, and a block that
+    /// consumed a refused transaction's nonce removes it anyway.
     fn report(&mut self, report: Report) {
-        let fx = match report {
-            Report::Refused(tx) => self.pool.refuse(tx),
-            Report::LeftOut { parent, tx } => self.pool.left_out(parent, tx),
-        };
-        self.absorb(fx);
+        let head = self.pool.head().hash;
+        if report.parent != head {
+            return;
+        }
+        let mut fxs = Vec::with_capacity(report.refused.len() + report.left_out.len());
+        for tx in report.refused {
+            fxs.push(self.pool.refuse(tx));
+        }
+        for tx in report.left_out {
+            fxs.push(self.pool.left_out(head, tx));
+        }
+        self.shared.table.apply(head, &fxs);
+        for fx in fxs {
+            PoolEvents::record(&fx, false);
+            self.react(fx);
+        }
     }
 
     /// Admits a batch of checked transactions, recording them in the read table, under one

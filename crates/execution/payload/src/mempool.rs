@@ -19,7 +19,7 @@ use base_common_consensus::{BasePooledTransaction, CoinbaseTip, DepositReceiptEx
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
 use base_execution_base_tx::IntrinsicGas;
 use base_mempool::{Key, LaneKey, Predicate, Standing, StorageSlot, Wakeable};
-use base_mempool_actor::{BuildAttributes, BuildView, Candidate, Mempool, Waiters};
+use base_mempool_actor::{BuildAttributes, BuildView, Candidate, Mempool, Report, Waiters};
 use base_mempool_check::PooledTx;
 use reth_evm::{
     ConfigureEvm, Database,
@@ -254,7 +254,8 @@ where
     ///
     /// A transaction left out takes the rest of its lane with it. One whose condition a write of
     /// this block falsified is left out silently; one the EVM refuses, Ready or woken, leaves
-    /// the pool.
+    /// the pool. The build reports both to the pool once, before it returns, so the pool files
+    /// the report at this parent.
     ///
     /// Returns `Ok(Some(()))` if the job was cancelled.
     #[instrument(skip_all, fields(phase = "mempool_txs"))]
@@ -307,6 +308,7 @@ where
         let mut resource_throttled = 0u64;
         let mut validity_index = 0u64;
         let mut cancelled = false;
+        let mut report = Report { parent, ..Report::default() };
 
         while let Some(candidate) = selection.pop() {
             if self.cancel.is_cancelled() {
@@ -324,54 +326,56 @@ where
                 validity_index
             });
             let lane = candidate.lane;
-            let woken = candidate.is_woken();
-            // A transaction no later block can include either leaves the pool: every build
-            // would skip it, and it would hold a place among the Ready transactions offered. A
-            // woken one is not woken again until it has been Ready at a head, so no build
-            // evaluates it again on writes alone.
-            let leave_out = |selection: &mut MempoolSelection<'_>, rejection: Option<Rejection>| {
-                if woken {
-                    mempool.left_out(parent, tx_hash);
+            if self.builder_config.rejection_cache.is_rejected(&tx_hash) {
+                RejectionCacheMetrics::hits().increment(1);
+                trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping previously rejected transaction");
+                report.refused.push(tx_hash);
+                selection.skip(lane);
+                continue;
+            }
+            match selection.conditions_hold(&candidate.preds, builder.evm_mut().db_mut()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping transaction whose condition this block falsified");
+                    // A woken one is not woken again until it has been Ready at a head, so no
+                    // build evaluates it again on writes alone. One whose conditions held but
+                    // did not fit is woken again: a later block may have room for it.
+                    if candidate.is_woken() {
+                        report.left_out.push(tx_hash);
+                    }
+                    selection.skip(lane);
+                    continue;
                 }
+                Err(error) => {
+                    warn!(target: "payload_builder", tx_hash = %tx_hash, error = ?error, "failed to read validity predicate state");
+                    if let Some(index) = index {
+                        self.emit_validity_rejection(
+                            tx_hash,
+                            index,
+                            "validity_predicate_read_failed",
+                            "failed to read state required by a validity predicate",
+                            false,
+                        );
+                    }
+                    selection.skip(lane);
+                    continue;
+                }
+            }
+
+            // A transaction no later block can include either leaves the pool: every build
+            // would skip it, and it would hold a place among the Ready transactions offered.
+            let mut leave_out = |selection: &mut MempoolSelection<'_>,
+                                 rejection: Option<Rejection>| {
                 if let Some((reason, detail, permanent)) = rejection {
                     if let Some(index) = index {
                         self.emit_validity_rejection(tx_hash, index, reason, detail, permanent);
                     }
                     if permanent {
-                        mempool.refuse(tx_hash);
+                        report.refused.push(tx_hash);
                     }
                 }
                 selection.skip(lane);
             };
-
-            match selection.conditions_hold(&candidate.preds, builder.evm_mut().db_mut()) {
-                Ok(true) => {}
-                Ok(false) => {
-                    trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping transaction whose condition this block falsified");
-                    leave_out(&mut selection, None);
-                    continue;
-                }
-                Err(error) => {
-                    warn!(target: "payload_builder", tx_hash = %tx_hash, error = ?error, "failed to read validity predicate state");
-                    leave_out(
-                        &mut selection,
-                        Some((
-                            "validity_predicate_read_failed",
-                            "failed to read state required by a validity predicate",
-                            false,
-                        )),
-                    );
-                    continue;
-                }
-            }
-
-            if self.builder_config.rejection_cache.is_rejected(&tx_hash) {
-                RejectionCacheMetrics::hits().increment(1);
-                trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping previously rejected transaction");
-                mempool.refuse(tx_hash);
-                leave_out(&mut selection, None);
-                continue;
-            }
 
             let base_tx = match tx {
                 BasePooledTransaction::Base(signed) => Some(signed),
@@ -597,6 +601,7 @@ where
             }
         }
 
+        mempool.report(report);
         if resource_throttled > 0 {
             info!(
                 target: "payload_builder",

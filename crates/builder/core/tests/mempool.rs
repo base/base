@@ -602,6 +602,49 @@ async fn once_on_a_woken_transaction_left_out_is_not_filed_again() -> eyre::Resu
     Ok(())
 }
 
+/// A woken transaction whose conditions held but that did not fit the block, here one over the
+/// DA limit per transaction, is not reported: after the block, it is still filed under the key
+/// it waits on, so a later block's write can wake it again.
+#[tokio::test]
+async fn once_on_a_woken_transaction_that_did_not_fit_stays_filed() -> eyre::Result<()> {
+    let (instance, mempool, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let accounts = driver.fund_accounts(3, ONE_ETH).await?;
+    let receiver = accounts[2].address();
+    let funds = driver.provider().get_balance(receiver).await?;
+    let funded = ValidityPredicate::Balance {
+        address: receiver,
+        op: ValidityOperator::GreaterThan,
+        value: funds,
+    };
+    let expiry = validity_expiry(driver.provider().get_block_number().await?);
+    let input: Vec<u8> = (0..64).flat_map(|_| B256::random().0).collect();
+    let large = driver
+        .create_transaction()
+        .with_signer(&accounts[0])
+        .with_to(Address::random())
+        .with_input(input.into())
+        .with_max_priority_fee_per_gas(5 * GWEI)
+        .build()
+        .await;
+    let fund = transfer(&driver, &accounts[1], 10, receiver, 1_000).await;
+    let spend = transfer(&driver, &accounts[2], 1, Address::random(), 1_000).await;
+    let hashes = submit(
+        &driver,
+        vec![(&large, vec![funded, expiry]), (&fund, Vec::new()), (&spend, Vec::new())],
+    )
+    .await?;
+
+    instance.builder_config().da_config.set_max_da_size(1_000, 0);
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), [hashes[1], hashes[2]]);
+    let id = BlockNumHash::new(block.header.number, block.header.hash);
+    assert!(reaches(&mempool, id).await);
+    assert_eq!(mempool.get(&hashes[0]).expect("the pool keeps it").status, Status::Parked);
+    assert_eq!(mempool.waiters(Key::Balance(receiver), id.hash).len(), 1, "still filed");
+    Ok(())
+}
+
 /// A Ready transaction whose condition a better-paying transaction of the same block falsifies
 /// is left out, unreported: the pool parks it from the next block, as its condition fails there.
 #[tokio::test]
@@ -677,8 +720,10 @@ async fn once_on_a_transaction_over_the_da_limit_waits_for_it_to_rise() -> eyre:
     Ok(())
 }
 
-/// A transaction whose nonce a deposit of the same block used fails and leaves the pool, with
-/// the rest of its lane left out of that block; the next one of its lane joins the next block.
+/// A transaction whose nonce a deposit of the same block used fails, with the rest of its lane
+/// left out of that block; the next one of its lane joins the next block. The transaction
+/// leaves the pool either way: refused by the build at its parent, or removed when the block
+/// that consumed its nonce lands. The refusal's own rule is tested in the actor's tests.
 #[tokio::test]
 async fn once_on_a_transaction_the_evm_refuses_leaves_the_pool() -> eyre::Result<()> {
     let (instance, mempool, _) = instance(MempoolFlag::On).await?;
