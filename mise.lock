@@ -27,9 +27,6 @@ version = "0.20.2"
 backend = "github:EmbarkStudios/cargo-deny"
 specifiers = ["0.20.2"]
 
-[tools."github:EmbarkStudios/cargo-deny".options]
-matching_regex = '(linux-musl|apple-darwin)\.tar\.gz$'
-
 [tools."github:EmbarkStudios/cargo-deny"."platforms.linux-arm64"]
 checksum = "sha256:995c82be0defc7a025cae49a2aa2644ce8245c9a3318fc4103907c6a285e8c7d"
 url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-aarch64-unknown-linux-musl.tar.gz"
@@ -116,9 +113,6 @@ url_api = "https://api.github.com/repos/lycheeverse/lychee/releases/assets/40995
 version = "0.18.0"
 backend = "github:mozilla/sccache"
 specifiers = ["0.18.0"]
-
-[tools."github:mozilla/sccache".options]
-matching_regex = '(linux-musl|apple-darwin)\.tar\.gz$'
 
 [tools."github:mozilla/sccache"."platforms.linux-arm64"]
 checksum = "sha256:2b3284d5da3b46a47dc4229e75bb7b88ac4aa99c8d754fb7d2f84997e5a4354a"
