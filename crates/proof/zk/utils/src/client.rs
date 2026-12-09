@@ -188,7 +188,9 @@ where
         let l2_info =
             L2BlockInfo::from_block_and_genesis(&block, &driver.pipeline.rollup_config().genesis)?;
         let output_root = driver.executor.compute_output_root().map_err(DriverError::Executor)?;
-        intermediate_roots.push(output_root);
+        intermediate_roots
+            .push(l2_info.block_info.number, output_root)
+            .map_err(|e| PipelineError::Provider(e.to_string()).crit())?;
         let tip_cursor = TipCursor::new(l2_info, outcome.header, output_root);
 
         // Advance the derivation pipeline cursor

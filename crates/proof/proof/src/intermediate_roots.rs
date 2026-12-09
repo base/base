@@ -6,7 +6,7 @@ use core::num::NonZeroU64;
 use alloy_primitives::B256;
 use thiserror::Error;
 
-/// Error returned by [`IntermediateRootSampler::finish`].
+/// Error returned by [`IntermediateRootSampler`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum IntermediateRootSamplerError {
     /// No block was derived, so there is no root to commit.
@@ -22,6 +22,14 @@ pub enum IntermediateRootSamplerError {
         /// Number of blocks between two intermediate roots.
         interval: u64,
     },
+    /// A block was fed out of order, so the sampled roots would not sit at checkpoint heights.
+    #[error("derived block {got} does not follow the previous block, expected {expected}")]
+    NonConsecutiveBlock {
+        /// Block number that would follow the previously fed block.
+        expected: u64,
+        /// Block number that was fed.
+        got: u64,
+    },
 }
 
 /// Samples the intermediate output roots of a proven block range.
@@ -33,21 +41,38 @@ pub enum IntermediateRootSamplerError {
 pub struct IntermediateRootSampler {
     interval: NonZeroU64,
     blocks: u64,
+    last_block: Option<u64>,
     roots: Vec<B256>,
 }
 
 impl IntermediateRootSampler {
     /// Creates a sampler that keeps the root of every `interval`-th block.
     pub const fn new(interval: NonZeroU64) -> Self {
-        Self { interval, blocks: 0, roots: Vec::new() }
+        Self { interval, blocks: 0, last_block: None, roots: Vec::new() }
     }
 
     /// Records the output root of the next derived block.
-    pub fn push(&mut self, output_root: B256) {
+    ///
+    /// Returns an error if `block_number` does not directly follow the previously fed block.
+    pub fn push(
+        &mut self,
+        block_number: u64,
+        output_root: B256,
+    ) -> Result<(), IntermediateRootSamplerError> {
+        if let Some(last) = self.last_block
+            && last.checked_add(1) != Some(block_number)
+        {
+            return Err(IntermediateRootSamplerError::NonConsecutiveBlock {
+                expected: last.saturating_add(1),
+                got: block_number,
+            });
+        }
+        self.last_block = Some(block_number);
         self.blocks += 1;
         if self.blocks.is_multiple_of(self.interval.get()) {
             self.roots.push(output_root);
         }
+        Ok(())
     }
 
     /// Returns the sampled roots, or an error if the range is empty or does not end on an
@@ -93,7 +118,7 @@ mod tests {
     ) {
         let mut sampler = IntermediateRootSampler::new(NonZeroU64::new(interval).unwrap());
         for block in 1..=blocks {
-            sampler.push(root(block));
+            sampler.push(block, root(block)).unwrap();
         }
 
         let expected =
@@ -103,5 +128,18 @@ mod tests {
         if let Ok(roots) = roots {
             assert_eq!(roots.last(), Some(&root(blocks)));
         }
+    }
+
+    #[rstest]
+    #[case::repeated_block(11, 11)]
+    #[case::rewound_block(11, 10)]
+    #[case::skipped_block(11, 13)]
+    fn rejects_non_consecutive_block(#[case] last: u64, #[case] next: u64) {
+        let mut sampler = IntermediateRootSampler::new(NonZeroU64::MIN);
+        sampler.push(last, root(last)).unwrap();
+        assert_eq!(
+            sampler.push(next, root(next)),
+            Err(IntermediateRootSamplerError::NonConsecutiveBlock { expected: 12, got: next })
+        );
     }
 }
