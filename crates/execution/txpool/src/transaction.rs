@@ -20,6 +20,7 @@ use alloy_primitives::{Address, B256, Bytes, Signature, TxHash, TxKind, U256};
 use base_common_consensus::{
     BASE_TX_TYPE_ID, BaseTransactionSigned, CoinbaseTip, TxBaseConstants, TxBaseSigned,
 };
+use base_mempool_rpc::{TransactionValidity, ValidityPredicate};
 use c_kzg::KzgSettings;
 use reth_primitives_traits::{InMemorySize, SignedTransaction};
 use reth_transaction_pool::{
@@ -169,10 +170,7 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
     /// Conditions are compiled once into timing bounds and separate state groups;
     /// each predicate is stored exactly once and re-combined for builder forwarding.
     #[must_use]
-    pub fn with_validity_predicates(
-        mut self,
-        validity_predicates: Vec<base_mempool_rpc::ValidityPredicate>,
-    ) -> Self {
+    pub fn with_validity_predicates(mut self, validity_predicates: Vec<ValidityPredicate>) -> Self {
         self.validity_conditions = (!validity_predicates.is_empty())
             .then(|| Arc::new(crate::ValidityConditions::new(validity_predicates)));
         self.validity_signature = None;
@@ -181,9 +179,7 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
 
     /// Returns every submitted predicate, regrouped by kind, for builder forwarding.
     /// Pool and builder checks must use [`Self::validity_conditions`] instead.
-    pub fn validity_predicates(
-        &self,
-    ) -> impl Iterator<Item = &base_mempool_rpc::ValidityPredicate> {
+    pub fn validity_predicates(&self) -> impl Iterator<Item = &ValidityPredicate> {
         self.validity_conditions().submitted()
     }
 
@@ -193,10 +189,10 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
         self.validity_conditions.as_deref().unwrap_or_else(|| crate::ValidityConditions::empty())
     }
 
-    /// Attaches a validity sidecar without verifying its signature.
-    /// Raw ingress must validate authorization first; builder insertion trusts its forwarder.
+    /// Attaches a validity sidecar without verifying its signature: the `off`-mode raw ingress
+    /// validates its authorization first.
     #[must_use]
-    pub fn with_validity(mut self, validity: base_mempool_rpc::TransactionValidity) -> Self {
+    pub fn with_validity(mut self, validity: TransactionValidity) -> Self {
         self = self.with_validity_predicates(validity.validity);
         self.validity_signature = validity.validity_signature;
         self
