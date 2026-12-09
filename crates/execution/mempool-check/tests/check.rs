@@ -1011,6 +1011,44 @@ fn funds_come_before_predicate_reads() {
     ));
 }
 
+/// State in which only Alice's account can be read.
+struct OnlyAlice(MemoryState);
+
+impl State for OnlyAlice {
+    fn account(&self, address: Address) -> Result<AccountState, StateError> {
+        if address != alice().address() {
+            return Err(StateError("unreadable".into()));
+        }
+        self.0.account(address)
+    }
+
+    fn code(&self, address: Address) -> Result<Bytes, StateError> {
+        self.0.code(address)
+    }
+
+    fn storage(&self, slot: StorageSlot) -> Result<U256, StateError> {
+        self.0.storage(slot)
+    }
+}
+
+/// The sender's funds come before an EIP-7702 transaction's authorities are recovered and
+/// read, so a transaction its sender cannot pay for costs no signature recovery.
+#[test]
+fn funds_come_before_authorities() {
+    let raw = sign(&alice(), eip7702(vec![authorization(&carol(), CHAIN_ID)]));
+    assert!(matches!(
+        check().check(&head(), &OnlyAlice(MemoryState::default()), submit(raw.clone())),
+        Err(CheckError::Retryable(Retryable::InsufficientFunds { .. }))
+    ));
+    assert!(
+        matches!(
+            check().check(&head(), &OnlyAlice(funded()), submit(raw)),
+            Err(CheckError::State(_))
+        ),
+        "a funded sender's authorities are read"
+    );
+}
+
 /// The predicates' signature is verified before any state read, so a forged one costs no read.
 #[test]
 fn predicate_signatures_are_verified_before_state() {
