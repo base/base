@@ -31,13 +31,13 @@ back-pressure. An empty batch answers only `leader`. In `Off` it answers `-32002
 since its last delivered batch; the copy then asks for a reload of its peers' pools
 (`Mempool::ask_reload`).
 
-`base_mempoolSnapshot(after, limit)` serves a page of the mempool, in `On`, once
-it is loaded (`Mempool::is_loaded`), to a starting copy that loads it: the transactions of the
-senders above `after`, by sender, each sender's in admission order, as
-`ValidatedTransaction` (`TransactionValidity::from(&Validity)` is the inverse of
-`Validity::from(&TransactionValidity)`), whole senders until at least `limit` transactions (at most
-`MAX_SNAPSHOT_PAGE`) or `MAX_SNAPSHOT_PAGE_BYTES` of encodings (far below the cap reth
-puts on a response), and `next`, where the next page starts. Off or not loaded yet, it answers
+`base_mempoolSnapshot(after)` serves a page of the mempool, in `On`, once
+it is loaded (`Mempool::is_loaded`), to a starting copy that loads it: the transactions whose
+hash is above `after`, by hash, as `ValidatedTransaction` (`TransactionValidity::from(&Validity)`
+is the inverse of `Validity::from(&TransactionValidity)`), until their encodings, which hex
+doubles, reach half of `MAX_MESSAGE_BYTES`, and `next`, where the next page starts. A sender's
+transactions may span pages: the loading copy parks a later nonce until the page with the
+earlier one lands. Off or not loaded yet, it answers
 `-32002`, so a starting copy never loads another starting one, itself included. It hands out
 the whole pool: this API must only be reachable by the other copies and the ingress.
 

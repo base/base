@@ -84,7 +84,7 @@ async fn with_the_mempool_off_the_builder_rpc_refuses() -> eyre::Result<()> {
         .request::<_, InsertResponse>("base_insertValidatedTransactionsV2", (vec![tx], false))
         .await;
     let snapshot =
-        client.request::<_, MempoolSnapshot>("base_mempoolSnapshot", (None::<Address>, 10)).await;
+        client.request::<_, MempoolSnapshot>("base_mempoolSnapshot", (None::<TxHash>,)).await;
     for error in [insert.unwrap_err(), snapshot.unwrap_err()] {
         let RpcError::ErrorResp(error) = error else { panic!("a JSON-RPC error, not {error}") };
         assert_eq!(error.code, -32002, "{error}");

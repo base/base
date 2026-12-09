@@ -1,4 +1,4 @@
-use alloy_primitives::{Address, Bytes, Signature};
+use alloy_primitives::{Address, Bytes, Signature, TxHash};
 use base_mempool_actor::Verdict;
 use base_mempool_check::{PooledTx, Submission, Validity};
 use serde::{Deserialize, Serialize};
@@ -69,10 +69,10 @@ impl From<SendRawTransactionValidityOptions> for TransactionValidity {
 /// A page of a copy's pool, as `base_mempoolSnapshot` answers it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MempoolSnapshot {
-    /// The transactions, by sender, each sender's in admission order.
+    /// The transactions, by hash.
     pub txs: Vec<ValidatedTransaction>,
     /// Where the next page starts, or `None` on the last page.
-    pub next: Option<Address>,
+    pub next: Option<TxHash>,
 }
 
 /// What `base_insertValidatedTransactionsV2` answers.
