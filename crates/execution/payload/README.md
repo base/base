@@ -11,9 +11,9 @@ verifies
 built payloads against consensus rules. Also provides data availability configuration via
 `BaseDAConfig` for fee calculation.
 
-`BasePayloadBuilder::with_source` sets where builds take their pool transactions from, as a
-`PoolSource` made from the node's mempool mode: the node's own pool (`Node`) or the new mempool
-(`base-mempool-actor`, `Mempool`). From the mempool,
+`BasePayloadBuilder::with_mempool` takes the node's mempool mode (`MempoolMode` from
+`base-mempool-actor`), which says where builds take their pool transactions from: the node's
+own pool (`Off`) or the new mempool (`On`). From the mempool,
 `BasePayloadBuilderCtx::execute_mempool_transactions` asks it for the Ready transactions at
 the parent and executes them through a `MempoolSelection`. Each write a transaction (or a
 system call or deposit before it) makes wakes the Parked transactions filed under the

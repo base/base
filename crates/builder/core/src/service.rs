@@ -83,7 +83,7 @@ where
             )
             .with_task_executor(ctx.task_executor().clone())
             .with_payload_ready(self.payload_ready)
-            .with_source(mempool.into());
+            .with_mempool(mempool);
 
         let payload_config = ctx.config().builder.clone();
         let payload_job_config = BasicPayloadJobGeneratorConfig::default()
