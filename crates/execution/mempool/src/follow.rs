@@ -166,12 +166,14 @@ impl<T> Pool<T> {
             }
         }
 
-        // A check reads the code of every account a transaction names.
+        // A check reads its sender's code: a transaction whose sender's code changed is checked
+        // again, and returns as a new arrival.
         for account in code_changed {
             let Some(state) = self.accounts.get(account) else { continue };
-            let charged: Vec<EntryId> = state.charged.iter().map(|(id, _)| *id).collect();
-            for id in charged {
-                self.mark_recheck(id, &mut fx);
+            let sent: Vec<EntryId> =
+                state.charged.iter().filter(|(_, index)| *index == 0).map(|(id, _)| *id).collect();
+            for id in sent {
+                self.remove(id, Removal::Resync, &mut fx);
             }
         }
 
@@ -230,7 +232,8 @@ impl<T> Pool<T> {
         }
     }
 
-    /// Sets the environment of the next block. New rules check every transaction again.
+    /// Sets the environment of the next block. New rules check every transaction again: each
+    /// leaves and returns as a new arrival.
     fn apply_env(&mut self, env: Env, fx: &mut Effects<T>) {
         let old = self.env;
         self.env = env;
@@ -271,7 +274,7 @@ impl<T> Pool<T> {
         if old.rules != env.rules {
             let ids: Vec<EntryId> = self.entries.ids().collect();
             for id in ids {
-                self.mark_recheck(id, fx);
+                self.remove(id, Removal::Resync, fx);
             }
         }
     }

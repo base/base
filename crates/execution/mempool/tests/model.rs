@@ -213,8 +213,6 @@ fn is_validity(tx: &TestTx) -> bool {
 struct ModelTx {
     tx: TestTx,
     seq: u64,
-    /// Whether it waits for a check again.
-    recheck: bool,
     /// Whether a build woke it and left it out since it was last Ready.
     left_out: bool,
 }
@@ -315,9 +313,6 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
                 };
                 waits[i].insert(wait);
             }
-        }
-        if tx.recheck {
-            waits[i].insert(Wait::Recheck);
         }
     }
 
@@ -428,22 +423,13 @@ struct Model {
     config: Config,
     txs: Vec<ModelTx>,
     next_seq: u64,
-    /// Transactions marked for a check again, ever.
-    marked: usize,
 }
 
 type Removed = Vec<(TxHash, Removal)>;
 
 impl Model {
-    /// Admits `tx`. `kept` is the transaction it was before a check again, whose arrival it
-    /// keeps.
-    fn admit(
-        &mut self,
-        world: &World,
-        tx: &TestTx,
-        stale: bool,
-        kept: Option<&ModelTx>,
-    ) -> (Admission, Removed) {
+    /// Admits `tx`.
+    fn admit(&mut self, world: &World, tx: &TestTx, stale: bool) -> (Admission, Removed) {
         let refuse = |admission| (admission, Vec::new());
         if self.txs.iter().any(|other| other.tx.hash() == tx.hash()) {
             return refuse(Admission::Held);
@@ -456,7 +442,7 @@ impl Model {
         }
         let validity = is_validity(tx);
         let replaced = self.txs.iter().position(|other| same_slot(&other.tx, tx));
-        let seq = kept.map_or(self.next_seq, |old| old.seq);
+        let seq = self.next_seq;
         if checks(tx).iter().any(|check| check.expired(world)) {
             return refuse(Admission::Final(Final::Expired));
         }
@@ -473,7 +459,7 @@ impl Model {
             return refuse(Admission::NotNow(NotNow::Underpriced));
         }
 
-        let newcomer = ModelTx { tx: tx.clone(), seq, recheck: false, left_out: false };
+        let newcomer = ModelTx { tx: tx.clone(), seq, left_out: false };
         let current = derive(&self.txs, world);
         let mut hypothetical: Vec<ModelTx> = self
             .txs
@@ -559,48 +545,15 @@ impl Model {
         let removed = drop.into_iter().map(|(i, reason)| (self.txs.remove(i).tx.hash(), reason));
         let removed = removed.collect();
         self.txs.push(newcomer);
-        if kept.is_none() {
-            self.next_seq += 1;
-        }
+        self.next_seq += 1;
         (Admission::Held, removed)
     }
 
-    /// A check again of `tx` at the head, or at another head when `stale`.
-    fn recheck(&mut self, world: &World, tx: &TestTx, stale: bool) -> (Admission, Removed) {
-        if stale {
-            return (Admission::Stale, Vec::new());
-        }
-        match self.txs.iter().position(|other| other.tx.hash() == tx.hash()) {
-            Some(i) if self.txs[i].recheck => {
-                let old = self.txs.remove(i);
-                let (admission, mut removed) = self.admit(world, tx, false, Some(&old));
-                if admission != Admission::Held {
-                    removed.push((old.tx.hash(), Removal::Refused));
-                }
-                (admission, removed)
-            }
-            Some(_) => (Admission::Held, Vec::new()),
-            None => self.admit(world, tx, false, None),
-        }
-    }
-
-    /// A check again refused `hash`, or, if `build`, the builder did.
-    fn refuse(&mut self, hash: TxHash, build: bool) -> Removed {
+    /// The builder refused `hash`.
+    fn refuse(&mut self, hash: TxHash) -> Removed {
         let mut removed = Vec::new();
-        self.remove_where(&mut removed, |tx| {
-            (tx.tx.hash() == hash && (build || tx.recheck)).then_some(Removal::Refused)
-        });
+        self.remove_where(&mut removed, |tx| (tx.tx.hash() == hash).then_some(Removal::Refused));
         removed
-    }
-
-    /// Marks the transactions `which` selects for a check again.
-    fn mark(&mut self, which: impl Fn(&ModelTx) -> bool) {
-        for tx in &mut self.txs {
-            if !tx.recheck && which(tx) {
-                tx.recheck = true;
-                self.marked += 1;
-            }
-        }
     }
 
     /// Adds transaction `i` and every transaction after it in its lane, in any budget.
@@ -634,7 +587,7 @@ impl Model {
             tx.checks().iter().any(|check| check.expired(world)).then_some(Removal::Expired)
         });
         if old.rules != world.env.rules {
-            self.mark(|_| true);
+            self.remove_where(removed, |_| Some(Removal::Resync));
         }
     }
 
@@ -664,7 +617,9 @@ impl Model {
             .filter(|(_, change)| change.before.code_hash != change.after.code_hash)
             .map(|(address, _)| *address)
             .collect();
-        self.mark(|tx| accounts(&tx.tx).iter().any(|account| code_changed.contains(account)));
+        self.remove_where(&mut removed, |tx| {
+            code_changed.contains(&tx.tx.sender).then_some(Removal::Resync)
+        });
 
         self.env_stage(world, old, &mut removed);
         removed
@@ -780,19 +735,14 @@ enum Action {
         pick: usize,
         stale: bool,
     },
-    /// A check again: of a transaction waiting for one if `marked` and there is one, else of
-    /// any transaction ever submitted.
-    Recheck {
+    /// A transaction ever submitted comes again, as one the pool dropped to check again does.
+    Again {
         pick: usize,
-        marked: bool,
         stale: bool,
     },
-    /// A check again refused a transaction waiting for one if `marked`, else any; or, if
-    /// `build`, the builder refused it.
+    /// The builder refused a transaction ever submitted.
     Refuse {
         pick: usize,
-        marked: bool,
-        build: bool,
     },
 }
 
@@ -903,10 +853,9 @@ fn action() -> impl Strategy<Value = Action> {
         1 => env_spec().prop_map(Action::Env),
         1 => (any::<usize>(), prop::bool::weighted(0.2))
             .prop_map(|(pick, stale)| Action::LeftOut { pick, stale }),
-        2 => (any::<usize>(), prop::bool::weighted(0.8), prop::bool::weighted(0.1))
-            .prop_map(|(pick, marked, stale)| Action::Recheck { pick, marked, stale }),
-        1 => (any::<usize>(), any::<bool>(), prop::bool::weighted(0.3))
-            .prop_map(|(pick, marked, build)| Action::Refuse { pick, marked, build }),
+        2 => (any::<usize>(), prop::bool::weighted(0.1))
+            .prop_map(|(pick, stale)| Action::Again { pick, stale }),
+        1 => any::<usize>().prop_map(|pick| Action::Refuse { pick }),
     ]
 }
 
@@ -1131,20 +1080,10 @@ fn edits(spec: &BlockSpec, world: &World, model: &Model) -> Edits {
     edits
 }
 
-/// A transaction waiting for a check again if `marked` and there is one, else one ever
-/// submitted.
-fn pick_tx(model: &Model, history: &[TestTx], pick: usize, marked: bool) -> Option<TestTx> {
-    let waiting: Vec<&ModelTx> = model.txs.iter().filter(|tx| tx.recheck).collect();
-    if marked && !waiting.is_empty() {
-        return Some(waiting[pick % waiting.len()].tx.clone());
-    }
-    (!history.is_empty()).then(|| history[pick % history.len()].clone())
-}
-
 fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
     let mut world = World::new();
     let mut pool = Pool::new(config(), world.head, world.env);
-    let mut model = Model { config: config(), txs: Vec::new(), next_seq: 0, marked: 0 };
+    let mut model = Model { config: config(), txs: Vec::new(), next_seq: 0 };
     let funded = AccountState { balance: U256::from(10_000_000u64), ..Default::default() };
     let funding = Edits {
         accounts: ADDRESSES.iter().map(|address| (*address, funded)).collect(),
@@ -1154,12 +1093,11 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
     pool.extend(&block, world.env);
     let mut next_id = 0;
     let mut wake = WakeIndex::new();
-    // Every transaction submitted, for checks again of transactions the pool no longer holds.
+    // Every transaction submitted, to send again.
     let mut history: Vec<TestTx> = Vec::new();
 
     for action in actions {
         let before = statuses(&model, &world);
-        let marked = model.marked;
         let stale_at = BlockNumHash { number: world.head.number, hash: B256::repeat_byte(5) };
         let (fx, admission, removed) = match action {
             Action::Admit(spec) => {
@@ -1172,7 +1110,7 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 history.push(tx.clone());
                 let checked =
                     if spec.stale { world.check_at(&tx, stale_at) } else { world.check(&tx) };
-                let (admission, removed) = model.admit(&world, &tx, spec.stale, None);
+                let (admission, removed) = model.admit(&world, &tx, spec.stale);
                 let (answer, fx) = pool.admit(checked);
                 prop_assert_eq!(answer, admission, "admission of tx {}", tx.id);
                 let added = answer == Admission::Held && !before.contains_key(&tx.hash());
@@ -1223,23 +1161,27 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 model.left_out(&world, parent, hash);
                 (pool.left_out(parent, hash), Admission::Held, Vec::new())
             }
-            Action::Recheck { pick, marked, stale } => {
-                let Some(tx) = pick_tx(&model, &history, pick, marked) else { continue };
+            Action::Again { pick, stale } => {
+                let Some(tx) = (!history.is_empty()).then(|| history[pick % history.len()].clone())
+                else {
+                    continue;
+                };
                 let checked = if stale { world.check_at(&tx, stale_at) } else { world.check(&tx) };
-                let (admission, removed) = model.recheck(&world, &tx, stale);
-                let (answer, fx) = pool.rechecked(checked);
-                prop_assert_eq!(answer, admission, "check again of tx {}", tx.id);
+                let (admission, removed) = model.admit(&world, &tx, stale);
+                let (answer, fx) = pool.admit(checked);
+                prop_assert_eq!(answer, admission, "tx {} again", tx.id);
                 (fx, admission, removed)
             }
-            Action::Refuse { pick, marked, build } => {
-                let Some(tx) = pick_tx(&model, &history, pick, marked) else { continue };
-                let removed = model.refuse(tx.hash(), build);
-                let fx = if build { pool.refuse(tx.hash()) } else { pool.refused(tx.hash()) };
-                (fx, Admission::Held, removed)
+            Action::Refuse { pick } => {
+                let Some(tx) = (!history.is_empty()).then(|| history[pick % history.len()].clone())
+                else {
+                    continue;
+                };
+                let removed = model.refuse(tx.hash());
+                (pool.refuse(tx.hash()), Admission::Held, removed)
             }
         };
         model.settle(&world);
-        prop_assert_eq!(fx.rechecks.len(), model.marked - marked, "marked after {:?}", admission);
         prop_assert_eq!(removed_of(&fx), sorted(removed));
         prop_assert!(fx.alerts.is_empty(), "alerts: {:?}", fx.alerts);
         let after = statuses(&model, &world);

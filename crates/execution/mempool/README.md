@@ -5,9 +5,8 @@ transaction is either Ready for the next block or Parked with its reasons.
 
 ## Overview
 
-Nine methods change the pool: `admit` a checked transaction; `rechecked` and `refused` to answer a
-check again; `extend` or `rewind` across a block; `set_env` for the next block; `refuse` a
-transaction the builder refused; `left_out` for a woken transaction a build left out; and
+Seven methods change the pool: `admit` a checked transaction; `extend` or `rewind` across a
+block; `set_env` for the next block; `refuse` a transaction the builder refused; `left_out` for a woken transaction a build left out; and
 `restart` at a block that does not follow the pool's blocks. Each returns exactly what it
 produced. None does I/O, reads a clock or takes a lock, so the pool is a deterministic function
 of the inputs it applied. The actor that owns it, the check that
@@ -38,19 +37,16 @@ rules read nothing else.
   at the account cap too, so eviction never opens a nonce gap; every entry an eviction looks
   at, lane suffixes included, counts toward its scan limit. At the account cap, the victim is
   taken outside the newcomer's lane when possible. A base-fee move re-files only the
-  transactions whose rank formula changes. A transaction being checked again is Parked, so a
-  full pool evicts it among the first; eviction is a removal, so it ends its arrival order.
+  transactions whose rank formula changes.
 - **Conditions.** Every condition is indexed by the value it reads and the threshold where its
   truth flips, so a block visits only the conditions its changes flip. The ordered conditions
   a transaction puts on one field merge into one interval (the highest lower bound, the lowest
   upper bound), and an empty interval is refused, so a value change visits at most two ordered
   conditions per field.
-- **Checks again.** When a block changes the code of an account a transaction names, or the
-  rules (`Env::rules`) change, the transaction's check may answer differently. The pool marks
-  it (`Wait::Recheck`: Parked, in its place) and lists it in `Effects::rechecks`; the caller
-  checks it again at the head. `rechecked` files it again as it now checks and `refused`
-  removes it with `Removal::Refused`. A transaction's arrival order is fixed at its first entry
-  and ends only at a removal: a check again keeps it.
+- **Checks again.** When a block changes the code of a transaction's sender, or the rules
+  (`Env::rules`) change, the transaction's check may answer differently. The pool removes it
+  with `Removal::Resync`; the caller checks it again at the head and admits it, as a new
+  arrival, unless the check refuses it.
 - **Chain.** A block is a list of values with their value before and after; extending applies
   `after`, rewinding restores `before`. `restart` drops every transaction with
   `Removal::Resync` and starts empty at a block the pool cannot reach by extending or

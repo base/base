@@ -7,16 +7,15 @@ use alloy_primitives::{TxHash, U256, map::HashSet};
 
 use crate::{
     Admission, Checked, CondKind, Effects, EntryId, Facts, Field, Final, Key, Lane, LaneIdx,
-    LiveCond, NotNow, Pool, Predicate, Removal, Removed, Slot, Standing, Status, Terms, Test,
-    Usage, Wait, Waits,
+    LiveCond, NotNow, Pool, Predicate, Removal, Slot, Standing, Status, Terms, Test, Usage, Wait,
+    Waits,
 };
 
 /// A newcomer's conditions as admission evaluated them, kept so that inserting it evaluates
 /// nothing again.
 #[derive(Debug, Default)]
 pub struct Newcomer {
-    /// Its arrival order, kept from its first entry until it leaves the pool: checking it
-    /// again keeps it.
+    /// Its arrival order.
     pub seq: u64,
     /// Built-in conditions, then user conditions, with whether each holds now.
     pub conds: Vec<LiveCond>,
@@ -91,44 +90,9 @@ impl<T> Pool<T> {
     /// replacement, account limit, budget.
     pub fn admit(&mut self, checked: Checked<T>) -> (Admission, Effects<T>) {
         let mut fx = Effects::default();
-        let admission = self.insert(checked, None, &mut fx);
+        let admission = self.insert(checked, &mut fx);
         self.settle(&mut fx);
         (admission, fx)
-    }
-
-    /// Answers a check again of a transaction, made at the head. A pooled transaction waiting
-    /// for it is filed again as it now checks, keeping its arrival order; refused, it leaves
-    /// with [`Removal::Refused`]. A pooled transaction not waiting for it is already settled,
-    /// and one the pool does not hold comes in as a new arrival.
-    pub fn rechecked(&mut self, checked: Checked<T>) -> (Admission, Effects<T>) {
-        let mut fx = Effects::default();
-        if checked.at() != self.head {
-            return (Admission::Stale, fx);
-        }
-        let admission = match self.by_hash.get(&checked.facts().hash()).copied() {
-            Some(id) if self.entries[id].recheck => {
-                let old = self.detach(id, &mut fx);
-                let admission = self.insert(checked, Some(old.seq), &mut fx);
-                if admission != Admission::Held {
-                    let reason = Removal::Refused;
-                    fx.removed.push(Removed { hash: old.hash, tx: old.tx, reason });
-                }
-                admission
-            }
-            Some(_) => Admission::Held,
-            None => self.insert(checked, None, &mut fx),
-        };
-        self.settle(&mut fx);
-        (admission, fx)
-    }
-
-    /// Removes a pooled transaction waiting for a check again that the check refused, or could
-    /// not finish. Anything else is left as it is.
-    pub fn refused(&mut self, hash: TxHash) -> Effects<T> {
-        if self.by_hash.get(&hash).is_some_and(|id| self.entries[*id].recheck) {
-            return self.refuse(hash);
-        }
-        Effects::default()
     }
 
     /// Removes a pooled transaction the builder refused: the EVM refused it, or its resource
@@ -143,9 +107,8 @@ impl<T> Pool<T> {
         fx
     }
 
-    /// Admission proper. `seq` is the arrival order a transaction checked again keeps; without
-    /// it, the transaction arrives now.
-    fn insert(&mut self, checked: Checked<T>, seq: Option<u64>, fx: &mut Effects<T>) -> Admission {
+    /// Admission proper.
+    fn insert(&mut self, checked: Checked<T>, fx: &mut Effects<T>) -> Admission {
         if self.by_hash.contains_key(&checked.facts().hash()) {
             return Admission::Held;
         }
@@ -165,7 +128,7 @@ impl<T> Pool<T> {
             self.lanes[lane].txs.iter().copied().find(|id| self.entries[*id].nonce == nonce)
         }));
 
-        let mut newcomer = Newcomer { seq: seq.unwrap_or(self.next_seq), ..Newcomer::default() };
+        let mut newcomer = Newcomer { seq: self.next_seq, ..Newcomer::default() };
         let users = facts.preds().iter().map(|pred| (*pred, CondKind::User));
         for (pred, kind) in Newcomer::builtins(&facts).chain(users) {
             let value = self.value(pred.key, &reads, fx);
@@ -305,8 +268,7 @@ impl<T> Pool<T> {
     /// it can also remove Ready transactions and transactions of the other budget, each ranked
     /// below the victim. Every entry looked at, lane suffixes included, counts toward
     /// [`Config::max_eviction_scan`](crate::Config::max_eviction_scan), so a refusal costs at
-    /// most that many steps. A transaction being checked again is Parked, so it goes first;
-    /// eviction ends its arrival order, and it returns from its check as a new arrival.
+    /// most that many steps.
     fn make_room(
         &self,
         facts: &Facts,

@@ -63,12 +63,10 @@ pub enum Removal {
     Replaced,
     /// A better transaction needed its room.
     Evicted,
-    /// Checked again, after the code of an account it names or the rules changed, and refused,
-    /// or the check could not finish; or refused by the builder: the EVM refused it, or no block
-    /// can include it.
+    /// The builder refused it: the EVM refused it, or no block can include it.
     Refused,
-    /// The pool lost track of the chain and dropped every transaction; each is checked again
-    /// at the new head and returns as a new arrival.
+    /// To be checked again at the head, where it returns as a new arrival: its sender's code or
+    /// the rules changed, or the pool lost track of the chain and dropped every transaction.
     Resync,
 }
 
@@ -102,8 +100,6 @@ pub enum Wait {
     Funds = 2,
     /// A condition does not hold.
     Condition = 4,
-    /// It is being checked again: the code of an account it names, or the rules, changed.
-    Recheck = 8,
 }
 
 /// A set of [`Wait`] reasons.
@@ -156,9 +152,7 @@ pub enum Alert {
 /// Everything an input changed, for the read table, listeners and metrics.
 #[derive(Debug)]
 pub struct Effects<T> {
-    /// The transaction the input added, filed Parked until [`Self::moved`] lists it Ready. A
-    /// transaction checked again is listed too: [`Pool::rechecked`](crate::Pool::rechecked)
-    /// files it again, under the same hash and arrival order, as it now checks.
+    /// The transaction the input added, filed Parked until [`Self::moved`] lists it Ready.
     pub added: Option<Arc<T>>,
     /// Transactions whose status changed. A new transaction is listed only if it is Ready: the
     /// [`Admission::Held`] answer already says it is in the pool, Parked until listed.
@@ -167,10 +161,6 @@ pub struct Effects<T> {
     pub removed: Vec<Removed<T>>,
     /// Alerts, each once, in the order first raised.
     pub alerts: Vec<Alert>,
-    /// Transactions to check again at the head: the input changed what their check read. Each
-    /// stays pooled and Parked until [`Pool::rechecked`](crate::Pool::rechecked) or
-    /// [`Pool::refused`](crate::Pool::refused) answers for it.
-    pub rechecks: Vec<Arc<T>>,
     /// Changes to the wake index, in order: `Some` sets a transaction's record, `None` drops it.
     /// The index is every lane's [`Wakeable`] transaction; this is its only source.
     pub wake: Vec<(TxHash, Option<Arc<Wakeable<T>>>)>,
@@ -185,7 +175,6 @@ impl<T> Default for Effects<T> {
             moved: Vec::new(),
             removed: Vec::new(),
             alerts: Vec::new(),
-            rechecks: Vec::new(),
             wake: Vec::new(),
             raised: HashSet::default(),
         }

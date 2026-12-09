@@ -20,7 +20,7 @@ pub struct PoolEvents;
 
 impl PoolEvents {
     /// Journals what one pool input did. `arrived` says the transaction it added is new rather
-    /// than checked again; a new one is journaled pending or queued, as it was filed.
+    /// than back from a check again; a new one is journaled pending or queued, as it was filed.
     pub fn record(fx: &Effects<PooledTx>, arrived: bool) {
         let Some(writer) = GlobalTransactionEventWriter::get() else {
             return;
@@ -58,6 +58,14 @@ impl PoolEvents {
                 Removal::Refused => "refused",
             };
             Self::emit(writer, removed.hash, TransactionEventType::Dropped, Some(reason));
+        }
+    }
+
+    /// Journals a transaction that left the pool to be checked again and that its check
+    /// refused: the pool already removed it, as a resync, which is not journaled.
+    pub fn refused(hash: TxHash) {
+        if let Some(writer) = GlobalTransactionEventWriter::get() {
+            Self::emit(writer, hash, TransactionEventType::Dropped, Some("refused"));
         }
     }
 
