@@ -145,7 +145,7 @@ impl Tracker {
             );
         }
 
-        self.txs.put(tx_hash, EventLog::new(Local::now(), event));
+        self.txs.put(tx_hash, EventLog::new(event));
         self.emit_transaction_event(
             tx_hash,
             event,
@@ -189,7 +189,7 @@ impl Tracker {
                     event_log.pending_time = Some(Instant::now());
                 }
 
-                event_log.push(Local::now(), event);
+                event_log.push(event);
                 let event_index = event_log.events.len() - 1;
                 self.txs.put(tx_hash, event_log);
 
@@ -223,7 +223,7 @@ impl Tracker {
             }
             // Don't add it back to LRU so that we keep the LRU cache size small which will help longer-lived txs
             // but do update the event log with the final event (i.e., included/dropped).
-            event_log.push(Local::now(), event);
+            event_log.push(event);
 
             let time_pending_to_inclusion = if event == TxEvent::BlockInclusion {
                 event_log.pending_time.map(|pending_time| received_at.duration_since(pending_time))
@@ -270,7 +270,7 @@ impl Tracker {
             if self.is_overflowed(&tx_hash, &event_log) {
                 return;
             }
-            event_log.push(Local::now(), TxEvent::Replaced);
+            event_log.push(TxEvent::Replaced);
             let event_index = event_log.events.len() - 1;
             // Reset pending_time so the replacement tx measures its own
             // inclusion duration rather than inheriting from the original.
@@ -513,7 +513,7 @@ mod tests {
 
         assert_eq!(tracker.txs.len(), 1);
         let event_log = tracker.txs.peek(&tx_hash).expect("tx should exist");
-        let events: Vec<TxEvent> = event_log.events.iter().map(|(_, event)| *event).collect();
+        let events: Vec<TxEvent> = event_log.events.clone();
         assert_eq!(events, expected_events);
     }
 
@@ -557,7 +557,7 @@ mod tests {
         // Verify event was logged and pending_time is preserved
         let event_log = tracker.txs.get(&tx_hash).expect("tx should exist");
         assert_eq!(event_log.events.len(), 2);
-        assert_eq!(event_log.events[1].1, TxEvent::PendingToQueued);
+        assert_eq!(event_log.events[1], TxEvent::PendingToQueued);
         // pending_time should be preserved (not reset)
         assert_eq!(event_log.pending_time, pending_time);
     }
@@ -635,8 +635,8 @@ mod tests {
 
         let event_log = tracker.txs.get(&replacement_hash).unwrap();
         assert_eq!(event_log.events.len(), 2);
-        assert_eq!(event_log.events[0].1, TxEvent::Pending);
-        assert_eq!(event_log.events[1].1, TxEvent::Replaced);
+        assert_eq!(event_log.events[0], TxEvent::Pending);
+        assert_eq!(event_log.events[1], TxEvent::Replaced);
 
         // pending_time should be reset, not inherited from original
         assert!(event_log.pending_time.unwrap() > original_pending_time.unwrap());
@@ -667,7 +667,7 @@ mod tests {
         // Add events until we hit the limit (limit is 10, we have 1 event already)
         for _ in 0..9 {
             if let Some(mut event_log) = tracker.txs.pop(&tx_hash) {
-                event_log.push(Local::now(), TxEvent::PendingToQueued);
+                event_log.push(TxEvent::PendingToQueued);
                 tracker.txs.put(tx_hash, event_log);
             }
         }
@@ -725,8 +725,8 @@ mod tests {
 
         let event_log = tracker.txs.get(&tx_hash).unwrap();
         assert_eq!(event_log.events.len(), 2);
-        assert_eq!(event_log.events[0].1, TxEvent::Queued);
-        assert_eq!(event_log.events[1].1, TxEvent::QueuedToPending);
+        assert_eq!(event_log.events[0], TxEvent::Queued);
+        assert_eq!(event_log.events[1], TxEvent::QueuedToPending);
 
         // 3. Transaction included in block
         tracker.transaction_completed(tx_hash, TxEvent::BlockInclusion, Instant::now());

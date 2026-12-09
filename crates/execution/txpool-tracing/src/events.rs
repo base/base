@@ -3,7 +3,6 @@
 use std::time::Instant;
 
 use alloy_primitives::Address;
-use chrono::{DateTime, Local};
 use derive_more::Display;
 
 /// Types of transaction events to track.
@@ -126,26 +125,26 @@ pub struct EventLog {
     pub(crate) mempool_time: Instant,
     pub(crate) pending_time: Option<Instant>,
     pub(crate) flow: TxFlow,
-    pub(crate) events: Vec<(DateTime<Local>, TxEvent)>,
+    pub(crate) events: Vec<TxEvent>,
     pub(crate) limit: usize,
 }
 
 impl EventLog {
     /// Create a new log seeded with the first event.
-    pub fn new(t: DateTime<Local>, event: TxEvent) -> Self {
+    pub fn new(event: TxEvent) -> Self {
         let now = Instant::now();
         let pending_time = if event == TxEvent::Pending { Some(now) } else { None };
         Self {
             mempool_time: now,
             pending_time,
             flow: TxFlow::Standard,
-            events: vec![(t, event)],
+            events: vec![event],
             limit: 10,
         }
     }
 
-    /// Append a new `(timestamp, event)` tuple to the log.
-    pub fn push(&mut self, t: DateTime<Local>, event: TxEvent) {
-        self.events.push((t, event));
+    /// Append a new event to the log.
+    pub fn push(&mut self, event: TxEvent) {
+        self.events.push(event);
     }
 }
