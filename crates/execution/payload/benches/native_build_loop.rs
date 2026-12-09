@@ -28,7 +28,7 @@ use base_execution_payload_builder::{
 use base_mempool::Op;
 use base_mempool_actor::{
     ChainSource, Mempool, MempoolConfig, Threads, Verdict,
-    test_utils::{CHAIN_ID, GWEI, MemoryChain, signer, transfer, with_predicates},
+    test_utils::{CHAIN_ID, EXPIRY, GWEI, MemoryChain, signer, transfer, with_predicates},
 };
 use base_mempool_check::{Predicate, Submission, test_utils::MemoryState};
 use base_observability_events::{
@@ -117,7 +117,7 @@ fn resting_mempool(resting: usize) -> (Mempool, Threads, Arc<MemoryChain>, InMem
                     op: Op::Eq,
                     value: U256::ONE,
                 };
-                with_predicates(transfer(&signer(n), 0, 10 * GWEI, 10), vec![predicate])
+                with_predicates(transfer(&signer(n), 0, 10 * GWEI, 10), vec![predicate, EXPIRY])
             } else {
                 transfer(&signer(n), 0, 10 * GWEI, 1)
             }

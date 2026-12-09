@@ -1,7 +1,8 @@
 //! A bounded soak of a node building from the mempool: thousands of transactions over many
 //! blocks, with nonce gaps, replacements, same-block backruns and transactions no block may
 //! include. Every valid transaction lands, a backrun lands right after the write it waits for,
-//! no invalid transaction lands, and the pool drains to what can never be included. The test
+//! no invalid transaction lands, and the pool drains to what can never be included and has not
+//! expired. The test
 //! prints the mempool's latency from submission to Ready and the round trip of its builds.
 
 use core::time::Duration;
@@ -20,7 +21,8 @@ use base_builder_core::{
     BuilderApiExtension, BuilderApiExtensionArgs, BuilderApiExtensionConfig, BuilderConfig,
     MempoolFlag,
     test_utils::{
-        ChainDriverExt, LocalInstanceBuilder, ONE_ETH, generate_signer_from_seed, sign_base_tx,
+        ChainDriverExt, LocalInstanceBuilder, ONE_ETH, VALIDITY_EXPIRY_BLOCKS,
+        generate_signer_from_seed, sign_base_tx, validity_expiry,
     },
 };
 use base_common_consensus::BaseTypedTransaction;
@@ -119,7 +121,8 @@ async fn once_on_a_bounded_soak_includes_every_valid_transaction_and_drains() ->
 
     let mut rng = StdRng::seed_from_u64(SEED);
     let (mut valid, mut invalid) = (HashSet::<TxHash>::new(), HashSet::<TxHash>::new());
-    let mut never = HashSet::<TxHash>::new();
+    // What no block may include, with the last block it may live to.
+    let mut never = HashMap::<TxHash, u64>::new();
     let mut backruns = Vec::<(TxHash, TxHash)>::new();
     let mut included = HashMap::<TxHash, (u64, usize)>::new();
     let mut inserts = Vec::new();
@@ -129,7 +132,9 @@ async fn once_on_a_bounded_soak_includes_every_valid_transaction_and_drains() ->
     let started = Instant::now();
     let before = series("reth_mempool_");
 
+    let mut head = driver.provider().get_block_number().await?;
     for round in 0..ROUNDS + DRAIN {
+        let expiry = validity_expiry(head);
         let (mut first, mut second) = (Vec::new(), Vec::new());
         // A transaction held back opens a gap in its lane until the next round.
         first.extend(held.iter_mut().filter_map(Option::take));
@@ -163,11 +168,14 @@ async fn once_on_a_bounded_soak_includes_every_valid_transaction_and_drains() ->
                 let nonce = pair_nonce[pair];
                 pair_nonce[pair] += 1;
                 let write = transfer(&writers[pair], chain_id, nonce, 1, target, Vec::new());
-                let waits = vec![ValidityPredicate::Balance {
-                    address: target,
-                    op: ValidityOperator::GreaterThanOrEqual,
-                    value: U256::from(1),
-                }];
+                let waits = vec![
+                    ValidityPredicate::Balance {
+                        address: target,
+                        op: ValidityOperator::GreaterThanOrEqual,
+                        value: U256::from(1),
+                    },
+                    expiry.clone(),
+                ];
                 let backrun = transfer(&backrunners[pair], chain_id, nonce, 10, target, waits);
                 backruns.push((keccak256(&write.raw), keccak256(&backrun.raw)));
                 valid.extend([keccak256(&write.raw), keccak256(&backrun.raw)]);
@@ -179,13 +187,16 @@ async fn once_on_a_bounded_soak_includes_every_valid_transaction_and_drains() ->
             let foreign = transfer(&spare[2 * round], chain_id + 1, 1, 1, to, Vec::new());
             let used = transfer(&lanes[round % LANES], chain_id, 0, 1, to, Vec::new());
             let poor = transfer(&poor[round], chain_id, 1, 1, to, Vec::new());
-            let waits = vec![ValidityPredicate::Balance {
-                address: Address::repeat_byte(0xee),
-                op: ValidityOperator::Equal,
-                value: U256::from(1),
-            }];
+            let waits = vec![
+                ValidityPredicate::Balance {
+                    address: Address::repeat_byte(0xee),
+                    op: ValidityOperator::Equal,
+                    value: U256::from(1),
+                },
+                expiry.clone(),
+            ];
             let waiting = transfer(&spare[2 * round + 1], chain_id, 1, 1, to, waits);
-            never.insert(keccak256(&waiting.raw));
+            never.insert(keccak256(&waiting.raw), head + VALIDITY_EXPIRY_BLOCKS);
             for tx in [foreign, used, poor, waiting] {
                 invalid.insert(keccak256(&tx.raw));
                 first.push(tx);
@@ -212,6 +223,7 @@ async fn once_on_a_bounded_soak_includes_every_valid_transaction_and_drains() ->
         }
 
         let block = driver.build_new_block().await?;
+        head = block.header.number;
         for (index, hash) in block.transactions.hashes().enumerate() {
             included.insert(hash, (block.header.number, index));
         }
@@ -233,14 +245,18 @@ async fn once_on_a_bounded_soak_includes_every_valid_transaction_and_drains() ->
         let (write, backrun) = (included[write], included[backrun]);
         assert_eq!((backrun.0, backrun.1), (write.0, write.1 + 1), "a backrun follows its write");
     }
+    // The next block is past the last block of an expired one.
+    let alive: Vec<_> =
+        never.iter().filter(|&(_, last)| *last > head).map(|(hash, _)| hash).collect();
     for _ in 0..500 {
-        if mempool.len() == never.len() {
+        if mempool.len() == alive.len() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(mempool.len(), never.len(), "the pool drains to what it can never include");
-    for hash in &never {
+    assert_eq!(mempool.len(), alive.len(), "the pool drains to what it can never include");
+    assert!(alive.len() < never.len(), "the soak outlives the first expiries");
+    for hash in alive {
         assert_eq!(mempool.get(hash).map(|record| record.status), Some(Status::Parked));
     }
     assert!(mempool.audit().expect("the pool runs").is_ok());

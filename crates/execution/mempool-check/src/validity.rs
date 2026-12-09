@@ -5,6 +5,8 @@ use alloy_primitives::{Address, B256, Signature, U256};
 use alloy_sol_types::{SolStruct, eip712_domain, sol};
 use base_mempool::{Cond, Field, Op, StorageSlot, Subject};
 
+use crate::{CheckError, Invalid, Retryable};
+
 sol! {
     /// One predicate as the sender signs it (EIP-712); unused fields are zero.
     #[derive(Debug)]
@@ -112,6 +114,15 @@ pub enum ValidityError {
     /// A signature that is malleable or not from the sender.
     #[error("validity signature not from the sender")]
     InvalidSignature,
+    /// Predicates without a block-number upper bound: the transaction would never expire.
+    #[error("validity predicates require a block-number upper bound")]
+    MissingExpiry,
+    /// The tightest block-number upper bound is before the block being built.
+    #[error("block-number predicate {index} has already passed")]
+    Expired {
+        /// Position of the predicate.
+        index: usize,
+    },
 }
 
 /// How the sender's signature over its predicates is enforced while wallets adopt it.
@@ -210,6 +221,43 @@ impl Validity {
     /// Most predicates one transaction may carry.
     pub const MAX_PREDICATES: usize = 64;
 
+    /// Longest a transaction with predicates may wait for inclusion, in seconds.
+    pub const MAX_EXPIRY_SECS: u64 = 60;
+
+    /// Checks that predicates expire: one of them bounds the block number from above (`<`, `<=`
+    /// or `=`), and the tightest such bound is neither before `next_block`, the block being
+    /// built, nor more than [`Self::MAX_EXPIRY_SECS`] of blocks at `block_interval_ms` after it.
+    /// A transaction without predicates passes.
+    ///
+    /// A missing or passed bound is [`Invalid`]; a bound too far ahead is [`Retryable`], since a
+    /// later head brings it within reach.
+    pub fn check_expiry(&self, next_block: u64, block_interval_ms: u64) -> Result<(), CheckError> {
+        if self.predicates.is_empty() {
+            return Ok(());
+        }
+        let (index, last) = self
+            .predicates
+            .iter()
+            .enumerate()
+            .filter_map(|(index, predicate)| match *predicate {
+                Predicate::BlockNumber { op: Op::Lt, value } => {
+                    Some((index, value.saturating_sub(U256::from(1))))
+                }
+                Predicate::BlockNumber { op: Op::Le | Op::Eq, value } => Some((index, value)),
+                _ => None,
+            })
+            .min_by_key(|&(_, last)| last)
+            .ok_or(Invalid::Validity(ValidityError::MissingExpiry))?;
+        if last < U256::from(next_block) {
+            return Err(Invalid::Validity(ValidityError::Expired { index }).into());
+        }
+        let blocks = (Self::MAX_EXPIRY_SECS * 1_000).div_ceil(block_interval_ms);
+        if last > U256::from(next_block.saturating_add(blocks)) {
+            return Err(Retryable::ValidityExpiryTooFar { index }.into());
+        }
+        Ok(())
+    }
+
     /// The conditions the pool reads, one per predicate.
     pub fn conds(&self) -> Result<Vec<Cond>, ValidityError> {
         if self.predicates.len() > Self::MAX_PREDICATES {
@@ -277,6 +325,7 @@ mod tests {
     use base_mempool::Test;
 
     use super::*;
+    use crate::Head;
 
     const HASH: B256 = B256::repeat_byte(0x44);
 
@@ -369,6 +418,49 @@ mod tests {
         assert_eq!(refused(vec![flashblock]), Err(ValidityError::FlashblockIndex { index: 0 }));
         assert_eq!(refused(vec![ok; Validity::MAX_PREDICATES]).map(|conds| conds.len()), Ok(64));
         assert_eq!(refused(vec![ok; Validity::MAX_PREDICATES + 1]), Err(ValidityError::TooMany));
+    }
+
+    /// At 2-second blocks the 60-second window spans 30 blocks: building block 100, bounds 100
+    /// to 130 pass.
+    #[test]
+    fn predicates_must_expire_within_the_window() {
+        let expiry = |predicates: Vec<Predicate>| {
+            Validity { predicates, signature: None }
+                .check_expiry(100, Head::LEGACY_BLOCK_INTERVAL_MS)
+                .map_err(|error| error.to_string())
+        };
+        let number = |op, value: u64| Predicate::BlockNumber { op, value: U256::from(value) };
+        let balance =
+            Predicate::Balance { address: Address::ZERO, op: Op::Ge, value: U256::from(1) };
+        let missing = Invalid::Validity(ValidityError::MissingExpiry).to_string();
+
+        assert_eq!(expiry(Vec::new()), Ok(()), "a plain transaction needs no expiry");
+        assert_eq!(expiry(vec![balance]), Err(missing.clone()));
+        assert_eq!(
+            expiry(vec![balance, number(Op::Ge, 0), number(Op::Ne, 0)]),
+            Err(missing),
+            "lower bounds and inequalities never expire"
+        );
+        for (op, value) in [(Op::Eq, 100), (Op::Le, 100), (Op::Lt, 101), (Op::Le, 130)] {
+            assert_eq!(expiry(vec![balance, number(op, value)]), Ok(()), "{op:?} {value}");
+        }
+        for (op, value) in [(Op::Lt, 100), (Op::Le, 99), (Op::Lt, 0)] {
+            assert_eq!(
+                expiry(vec![balance, number(op, value)]),
+                Err(Invalid::Validity(ValidityError::Expired { index: 1 }).to_string()),
+                "{op:?} {value}"
+            );
+        }
+        assert_eq!(
+            expiry(vec![balance, number(Op::Le, 131)]),
+            Err(Retryable::ValidityExpiryTooFar { index: 1 }.to_string())
+        );
+        assert_eq!(
+            expiry(vec![number(Op::Le, 150), number(Op::Le, 140)]),
+            Err(Retryable::ValidityExpiryTooFar { index: 1 }.to_string()),
+            "the tightest bound decides"
+        );
+        assert_eq!(expiry(vec![number(Op::Le, 150), number(Op::Le, 130)]), Ok(()));
     }
 
     #[test]

@@ -8,10 +8,11 @@ use base_common_consensus::BASE_TX_TYPE_ID;
 use base_common_genesis::RollupConfig;
 use base_execution_rpc::SequencerClient;
 use base_execution_txpool::{BasePooledTransaction, ValidityPoolFullReason};
+use base_mempool_check::{Head, Validity};
 pub use base_mempool_rpc::SendRawTransactionValidityOptions;
 use base_mempool_rpc::{
-    DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES, TransactionValidity,
-    ValidityAuthorization, ValidityPredicate, ValiditySignatureMetrics, ValiditySignatureMode,
+    DEFAULT_MAX_VALIDITY_PREDICATES, TransactionValidity, ValidityAuthorization, ValidityPredicate,
+    ValiditySignatureMetrics, ValiditySignatureMode,
 };
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -43,9 +44,6 @@ pub const VALIDITY_TX_PRE_EVEREST_RPC_ERROR: &str = "Base transaction validity t
 /// Error returned for flashblock-index predicates, which no builder can satisfy.
 const FLASHBLOCK_INDEX_UNSUPPORTED_MESSAGE: &str =
     "flashblock_index predicates are not supported: Base no longer builds flashblocks";
-
-/// Legacy full-block cadence used before Denim activates.
-const LEGACY_BLOCK_INTERVAL_MILLIS: u64 = 2_000;
 
 /// The status of a transaction.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
@@ -256,7 +254,6 @@ impl ValidityPoolFullData {
 pub struct SendRawTransactionValidityApiImpl<Provider> {
     provider: Provider,
     max_validity_predicates: usize,
-    max_validity_expiry_secs: u64,
     validity_signature_mode: ValiditySignatureMode,
     pool_full_diagnosis: bool,
     sequencer_client: Option<SequencerClient>,
@@ -264,22 +261,22 @@ pub struct SendRawTransactionValidityApiImpl<Provider> {
 }
 
 impl<Provider> SendRawTransactionValidityApiImpl<Provider> {
-    /// Creates a validity transaction ingress backed by the shared pool sender and default limits.
+    /// Creates a validity transaction ingress backed by the shared pool sender and the default
+    /// predicate limit.
     pub const fn new(
         provider: Provider,
         transaction_sender: tokio::sync::mpsc::UnboundedSender<
             BatchTxRequest<BasePooledTransaction>,
         >,
     ) -> Self {
-        Self::with_validity_limits(
+        Self::with_max_validity_predicates(
             provider,
             DEFAULT_MAX_VALIDITY_PREDICATES,
-            DEFAULT_MAX_VALIDITY_EXPIRY_SECS,
             transaction_sender,
         )
     }
 
-    /// Creates a validity transaction ingress with a predicate limit and default expiry window.
+    /// Creates a validity transaction ingress with a predicate limit.
     pub const fn with_max_validity_predicates(
         provider: Provider,
         max_validity_predicates: usize,
@@ -287,27 +284,9 @@ impl<Provider> SendRawTransactionValidityApiImpl<Provider> {
             BatchTxRequest<BasePooledTransaction>,
         >,
     ) -> Self {
-        Self::with_validity_limits(
-            provider,
-            max_validity_predicates,
-            DEFAULT_MAX_VALIDITY_EXPIRY_SECS,
-            transaction_sender,
-        )
-    }
-
-    /// Creates a validity transaction ingress with explicit predicate and expiry limits.
-    pub const fn with_validity_limits(
-        provider: Provider,
-        max_validity_predicates: usize,
-        max_validity_expiry_secs: u64,
-        transaction_sender: tokio::sync::mpsc::UnboundedSender<
-            BatchTxRequest<BasePooledTransaction>,
-        >,
-    ) -> Self {
         Self {
             provider,
             max_validity_predicates,
-            max_validity_expiry_secs,
             validity_signature_mode: ValiditySignatureMode::Off,
             pool_full_diagnosis: false,
             sequencer_client: None,
@@ -363,7 +342,7 @@ where
         // is pre-Denim. Check both its parent timestamp and the next legacy block timestamp so
         // the transition block counts as a subsecond block.
         let next_legacy_timestamp =
-            latest_timestamp.saturating_add(LEGACY_BLOCK_INTERVAL_MILLIS.saturating_div(1_000));
+            latest_timestamp.saturating_add(Head::LEGACY_BLOCK_INTERVAL_MS.saturating_div(1_000));
         let chain_spec = self.provider.chain_spec();
         chain_spec.is_feature_active_at_timestamp(BaseFeature::SubsecondBlocks, latest_timestamp)
             || chain_spec
@@ -375,7 +354,7 @@ where
         if self.builds_subsecond_blocks(latest_timestamp) {
             RollupConfig::NATIVE_SUBSECOND_BLOCK_INTERVAL_MILLIS
         } else {
-            LEGACY_BLOCK_INTERVAL_MILLIS
+            Head::LEGACY_BLOCK_INTERVAL_MS
         }
     }
 }
@@ -467,27 +446,19 @@ where
                 )
             })?;
 
-        // Every validity transaction must carry a finite `block_number` expiry. When a canonical
-        // head exists, also reject bounds already in the past and bounds outside the configured
-        // wall-clock window. This validates the submission without injecting or rewriting a
-        // predicate.
-        let expiry_validation = match latest {
-            Some((latest_block, latest_timestamp)) => {
-                ValidityPredicate::validate_block_expiry_bounds(
-                    &options.validity,
-                    latest_block.saturating_add(1),
-                    self.max_validity_expiry_secs,
-                    self.block_interval_millis(latest_timestamp),
-                )
-            }
-            // Before genesis is committed there is no build target from which to measure the
-            // window, but a finite expiry is still mandatory.
-            None => ValidityPredicate::validate_has_block_expiry(&options.validity),
+        let validity = TransactionValidity {
+            validity: options.validity,
+            validity_signature: options.validity_signature,
         };
-        expiry_validation.map_err(|error| {
-            // The returned message omits the local head; keep it in the log for diagnosing
-            // ingress latency.
-            debug!(error = ?error, "rejected validity transaction block expiry");
+        // The mempool's own expiry rule, measured from the block being built. Before genesis
+        // is committed there is no head, so the window counts from block zero.
+        let (next_block, block_interval_ms) = latest.map_or(
+            (0, Head::LEGACY_BLOCK_INTERVAL_MS),
+            |(latest_block, latest_timestamp)| {
+                (latest_block.saturating_add(1), self.block_interval_millis(latest_timestamp))
+            },
+        );
+        Validity::from(&validity).check_expiry(next_block, block_interval_ms).map_err(|error| {
             ErrorObjectOwned::owned(ErrorCode::InvalidParams.code(), error.to_string(), None::<()>)
         })?;
 
@@ -516,15 +487,12 @@ where
             ));
         }
 
-        let signed = options.validity_signature.is_some();
+        let signed = validity.validity_signature.is_some();
         let validity = ValidityAuthorization::validate_recovered(
             transaction.sender(),
             transaction.chain_id(),
             *transaction.hash(),
-            TransactionValidity {
-                validity: options.validity,
-                validity_signature: options.validity_signature,
-            },
+            validity,
             self.validity_signature_mode,
         )
         .map_err(|error| {
@@ -916,7 +884,7 @@ mod tests {
             pre_everest_provider(),
             test_transaction_sender(),
         );
-        assert_eq!(legacy.block_interval_millis(0), LEGACY_BLOCK_INTERVAL_MILLIS);
+        assert_eq!(legacy.block_interval_millis(0), Head::LEGACY_BLOCK_INTERVAL_MS);
 
         let denim_provider = MockEthProvider::<BasePrimitives>::new()
             .with_chain_spec(Arc::new(
@@ -1372,7 +1340,7 @@ mod tests {
             .expect_err("a validity transaction without an upper block bound should be rejected");
 
         assert_eq!(error.code(), ErrorCode::InvalidParams.code());
-        assert!(error.message().contains("require a block-number predicate"));
+        assert!(error.message().contains("require a block-number upper bound"));
     }
 
     #[tokio::test]
@@ -1400,9 +1368,8 @@ mod tests {
             .expect_err("a block bound beyond the configured window should be rejected");
 
         assert_eq!(error.code(), ErrorCode::InvalidParams.code());
-        assert!(error.message().contains("expires too far in the future"));
         assert!(
-            error.message().contains("maximum validity window of 60 seconds"),
+            error.message().contains("expires more than 60 seconds ahead"),
             "message should state the window: {error}"
         );
         assert!(
@@ -1510,7 +1477,7 @@ mod tests {
             .expect_err("a block bound below the block being built should be rejected");
 
         assert_eq!(error.code(), ErrorCode::InvalidParams.code());
-        assert!(error.message().contains("already expired"), "unexpected message: {error}");
+        assert!(error.message().contains("has already passed"), "unexpected message: {error}");
     }
 
     #[tokio::test]
@@ -1538,7 +1505,7 @@ mod tests {
             .expect_err("a block bound at the sealed head should be rejected");
 
         assert_eq!(error.code(), ErrorCode::InvalidParams.code());
-        assert!(error.message().contains("already expired"), "unexpected message: {error}");
+        assert!(error.message().contains("has already passed"), "unexpected message: {error}");
         assert!(
             !error.message().contains("101"),
             "message must not expose the local head: {error}"
@@ -1575,7 +1542,7 @@ mod tests {
             .expect_err("the noop pool rejects insertion after expiry validation passes");
 
         assert!(
-            !error.message().contains("already expired"),
+            !error.message().contains("has already passed"),
             "bound on the block being built should pass expiry validation: {error}"
         );
         assert!(

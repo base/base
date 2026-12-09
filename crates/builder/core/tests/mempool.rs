@@ -21,6 +21,7 @@ use base_builder_core::{
     test_utils::{
         ChainDriver, ChainDriverExt, Ipc, LocalInstance, LocalInstanceBuilder, ONE_ETH,
         chain_spec_with_upgrade, default_node_config, node_config_with_chain_spec, sign_base_tx,
+        validity_expiry,
     },
 };
 use base_common_consensus::{
@@ -459,6 +460,7 @@ async fn once_on_a_backrun_lands_right_after_the_write_it_waits_for() -> eyre::R
         op: ValidityOperator::GreaterThanOrEqual,
         value: U256::from(1),
     };
+    let expiry = validity_expiry(driver.provider().get_block_number().await?);
     let backrun = transfer(&driver, &accounts[0], 10, Address::random(), 1).await;
     let before = transfer(&driver, &accounts[1], 5, Address::random(), 1).await;
     let write = transfer(&driver, &accounts[2], 3, target, 1).await;
@@ -466,7 +468,7 @@ async fn once_on_a_backrun_lands_right_after_the_write_it_waits_for() -> eyre::R
     let hashes = submit(
         &driver,
         vec![
-            (&backrun, vec![waits]),
+            (&backrun, vec![waits, expiry]),
             (&before, Vec::new()),
             (&write, Vec::new()),
             (&after, Vec::new()),
@@ -493,6 +495,7 @@ async fn once_on_a_transaction_waiting_on_two_writes_joins_after_the_second() ->
         op: ValidityOperator::GreaterThanOrEqual,
         value: U256::from(2),
     };
+    let expiry = validity_expiry(driver.provider().get_block_number().await?);
     let backrun = transfer(&driver, &accounts[0], 10, Address::random(), 1).await;
     let first = transfer(&driver, &accounts[1], 5, target, 1).await;
     let second = transfer(&driver, &accounts[2], 3, target, 1).await;
@@ -500,7 +503,7 @@ async fn once_on_a_transaction_waiting_on_two_writes_joins_after_the_second() ->
     let hashes = submit(
         &driver,
         vec![
-            (&backrun, vec![waits]),
+            (&backrun, vec![waits, expiry]),
             (&first, Vec::new()),
             (&second, Vec::new()),
             (&after, Vec::new()),
@@ -524,6 +527,7 @@ async fn once_on_a_transaction_waiting_on_two_keys_one_write_meets_joins_after_i
     let writer = accounts[1].address();
     let nonce = driver.provider().get_transaction_count(writer).await?;
     let target = Address::random();
+    let expiry = validity_expiry(driver.provider().get_block_number().await?);
     let waits = vec![
         ValidityPredicate::Balance {
             address: target,
@@ -535,6 +539,7 @@ async fn once_on_a_transaction_waiting_on_two_keys_one_write_meets_joins_after_i
             op: ValidityOperator::Equal,
             value: U256::from(nonce + 1),
         },
+        expiry,
     ];
     let backrun = transfer(&driver, &accounts[0], 10, Address::random(), 1).await;
     let write = transfer(&driver, &accounts[1], 5, target, 1).await;
@@ -562,9 +567,11 @@ async fn once_on_a_ready_transaction_an_earlier_write_falsifies_is_left_out() ->
         op: ValidityOperator::Equal,
         value: U256::from(nonce),
     };
+    let expiry = validity_expiry(driver.provider().get_block_number().await?);
     let falsified = transfer(&driver, &accounts[0], 1, Address::random(), 1).await;
     let write = transfer(&driver, &accounts[1], 5, Address::random(), 1).await;
-    let hashes = submit(&driver, vec![(&falsified, vec![waits]), (&write, Vec::new())]).await?;
+    let hashes =
+        submit(&driver, vec![(&falsified, vec![waits, expiry]), (&write, Vec::new())]).await?;
 
     let block = driver.build_new_block().await?;
     assert_eq!(included(&block, &hashes), [hashes[1]]);

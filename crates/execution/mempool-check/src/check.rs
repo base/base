@@ -116,7 +116,8 @@ impl Check {
     /// Checks `submission` at `head`, reading `state`, the state at `head`.
     ///
     /// [`Self::shape`] runs first, so sizes are bounded before any decoding and the signatures
-    /// verified before any rule of the head; state is read last. An account that cannot pay
+    /// verified before any rule of the head, the first of which is the predicates' expiry
+    /// ([`Validity::check_expiry`](crate::Validity::check_expiry)); state is read last. An account that cannot pay
     /// for the transaction alone is refused here, before the transaction takes the pool's
     /// time. The result carries every value read, so the pool decides readiness, funding and
     /// expiry on its own current values.
@@ -130,6 +131,9 @@ impl Check {
         submission: Submission,
     ) -> Result<Checked<PooledTx>, CheckError> {
         let shaped = self.shape(&submission)?;
+        submission
+            .validity
+            .check_expiry(head.id().number.saturating_add(1), head.block_interval_ms())?;
         let raw = &submission.raw;
         let mut reader = Reader::new(state);
         let reduced = match &shaped.tx {

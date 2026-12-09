@@ -13,7 +13,7 @@ use alloy_signer_local::PrivateKeySigner;
 use base_common_consensus::BasePooledTransaction;
 use base_common_genesis::BaseUpgrade;
 use base_common_l1_fees::L1FeeParams;
-use base_mempool::{AccountState, Block, Change, Changes, Env, StorageSlot};
+use base_mempool::{AccountState, Block, Change, Changes, Env, Op, StorageSlot};
 use base_mempool_check::{
     Head, Predicate, State, StateError, Submission, Validity, test_utils::MemoryState,
 };
@@ -33,6 +33,10 @@ pub const BLOCK_TIME_MS: u64 = 200;
 pub const GENESIS_MS: u64 = 1_700_000_000_000;
 /// One gwei.
 pub const GWEI: u128 = 1_000_000_000;
+/// A block-number bound within the expiry window of a young test chain: the check refuses
+/// predicates without one ([`Validity::check_expiry`]).
+pub const EXPIRY: Predicate =
+    Predicate::BlockNumber { op: Op::Le, value: U256::from_limbs([30, 0, 0, 0]) };
 
 /// The L1 fee parameters of every test block.
 pub fn l1_fees() -> L1FeeParams {

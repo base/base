@@ -22,7 +22,7 @@ use base_builder_core::{
     MempoolFlag,
     test_utils::{
         ChainDriver, Ipc, LocalInstance, LocalInstanceBuilder, builder_signer, default_node_config,
-        funded_signer, get_available_port,
+        funded_signer, get_available_port, validity_expiry,
     },
 };
 use base_mempool::Status;
@@ -268,8 +268,9 @@ async fn the_leaders_verdict_answers_and_both_copies_hold_what_it_holds() -> eyr
         op: ValidityOperator::Equal,
         value: U256::from(1),
     };
+    let expiry = validity_expiry(a.driver.provider().get_block_number().await?);
     let parked = transfer(&a.driver, &bob, 0).await;
-    assert_eq!(send_validity(&client, &parked, vec![unmet]).await?, hash(&parked));
+    assert_eq!(send_validity(&client, &parked, vec![unmet, expiry.clone()]).await?, hash(&parked));
     assert_eq!(a.status(&hash(&parked)), Some(Status::Parked));
     eventually("B parks it", || b.status(&hash(&parked)) == Some(Status::Parked)).await;
 
@@ -278,7 +279,7 @@ async fn the_leaders_verdict_answers_and_both_copies_hold_what_it_holds() -> eyr
         ValidityPredicate::FlashblockIndex { op: ValidityOperator::Equal, value: U256::ZERO };
     let refused = transfer(&a.driver, &bob, 1).await;
     assert_eq!(
-        refusal(send_validity(&client, &refused, vec![flashblock]).await),
+        refusal(send_validity(&client, &refused, vec![flashblock, expiry]).await),
         (i64::from(Refusal::REJECTED), "final".to_owned())
     );
 

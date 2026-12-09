@@ -381,7 +381,7 @@ mod tests {
         let raw = transfer(&alice, 0, 2 * GWEI, GWEI).raw;
         let validity = vec![ValidityPredicate::BlockNumber {
             op: ValidityOperator::LessThanOrEqual,
-            value: U256::from(1_000_000),
+            value: U256::from(30),
         }];
         let hash = ValidityAuthorization::signing_hash(CHAIN_ID, keccak256(&raw), &validity);
         let signature = alice.sign_hash_sync(&hash).unwrap();

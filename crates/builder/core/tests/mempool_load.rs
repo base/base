@@ -15,7 +15,7 @@ use base_builder_core::{
     MempoolFlag, MempoolLoader,
     test_utils::{
         ChainDriver, Ipc, LocalInstance, LocalInstanceBuilder, builder_signer, default_node_config,
-        funded_signer, get_available_port,
+        funded_signer, get_available_port, validity_expiry,
     },
 };
 use base_mempool::Status;
@@ -115,11 +115,12 @@ async fn a_starting_copy_loads_its_peers_once_caught_up() -> eyre::Result<()> {
         op: ValidityOperator::Equal,
         value: U256::from(1),
     };
+    let expiry = validity_expiry(a_driver.provider().get_block_number().await?);
     let txs = vec![
         wire(&a_driver, &alice, 0, Vec::new()).await,
         wire(&a_driver, &alice, 1, Vec::new()).await,
         wire(&a_driver, &alice, 3, Vec::new()).await,
-        wire(&a_driver, &bob, 0, vec![unmet]).await,
+        wire(&a_driver, &bob, 0, vec![unmet, expiry]).await,
     ];
     assert!(holds(&a_driver, &txs).await?, "A holds each");
     let hashes: Vec<TxHash> = txs.iter().map(|tx| keccak256(&tx.raw)).collect();
