@@ -402,7 +402,11 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
 }
 
 fn allows_replacement(config: &Config, old: &TestTx, new: &TestTx) -> bool {
-    let bump = |fee: u128| fee + fee * u128::from(config.replacement_bump_percent) / 100;
+    // A raise of the percent, and of at least 1 wei unless there is nothing to raise.
+    let bump = |fee: u128| match fee {
+        0 => 0,
+        _ => fee + (fee * u128::from(config.replacement_bump_percent) / 100).max(1),
+    };
     new.max_fee >= bump(old.max_fee) && new.tip >= bump(old.tip)
 }
 

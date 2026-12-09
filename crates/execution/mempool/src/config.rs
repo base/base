@@ -51,12 +51,47 @@ impl Config {
     }
 
     /// Whether a transaction with fees `new` may take the slot of one with fees `old`: it
-    /// raises both the fee cap and the tip cap by [`Self::replacement_bump_percent`].
+    /// raises both the fee cap and the tip cap by [`Self::replacement_bump_percent`], and by at
+    /// least 1 wei where the percent rounds down to nothing. A zero tip has nothing to raise.
     pub fn allows_replacement(&self, old: &Fees, new: &Fees) -> bool {
         let bumped = |fee: u128| {
-            fee.saturating_add(fee.saturating_mul(u128::from(self.replacement_bump_percent)) / 100)
+            if fee == 0 {
+                return 0;
+            }
+            let raise = fee.saturating_mul(u128::from(self.replacement_bump_percent)) / 100;
+            fee.saturating_add(raise.max(1))
         };
         new.max_fee_per_gas >= bumped(old.max_fee_per_gas)
             && new.max_priority_fee_per_gas >= bumped(old.max_priority_fee_per_gas)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::U256;
+
+    use super::*;
+
+    fn fees(max_fee_per_gas: u128, max_priority_fee_per_gas: u128) -> Fees {
+        Fees {
+            gas_limit: 21_000,
+            max_fee_per_gas,
+            max_priority_fee_per_gas,
+            coinbase_tip: U256::ZERO,
+            l1_units: 0,
+        }
+    }
+
+    /// A replacement raises each fee by the percent, and by at least 1 wei where the percent
+    /// rounds down to nothing; a zero tip may stay zero.
+    #[test]
+    fn a_replacement_raises_each_fee_by_at_least_one_wei() {
+        let config = Config::default();
+        assert!(!config.allows_replacement(&fees(7, 1), &fees(7, 1)));
+        assert!(!config.allows_replacement(&fees(7, 1), &fees(8, 1)));
+        assert!(config.allows_replacement(&fees(7, 1), &fees(8, 2)));
+        assert!(config.allows_replacement(&fees(7, 0), &fees(8, 0)));
+        assert!(!config.allows_replacement(&fees(100, 50), &fees(109, 55)));
+        assert!(config.allows_replacement(&fees(100, 50), &fees(110, 55)));
     }
 }
