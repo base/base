@@ -55,7 +55,7 @@ where
 
     let mut updates = HashMap::default();
     for address in CODELESS_SYSTEM_ACCOUNTS {
-        let mut acc_info = db.basic(address)?.unwrap_or_default();
+        let acc_info = db.basic(address)?.unwrap_or_default();
 
         // Skip if the account already carries code (real deployment, or the stub
         // planted on a previous block); only an empty-code account needs it.
@@ -63,10 +63,11 @@ where
             continue;
         }
 
-        acc_info.code_hash = stub_hash;
-        acc_info.code = Some(stub.clone());
-
+        // Convert before planting the stub: `Account::from` records its input as the original
+        // info, and a state hook (reth's state-root task) ignores accounts whose info equals it.
         let mut revm_acc: revm::state::Account = acc_info.into();
+        revm_acc.info.code_hash = stub_hash;
+        revm_acc.info.code = Some(stub.clone());
         revm_acc.mark_touch();
         updates.insert(address, revm_acc);
     }
@@ -80,12 +81,38 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use base_common_genesis::{BaseUpgrade, RollupConfig};
-    use revm::{Database as _, database::InMemoryDB, state::AccountInfo};
+    use revm::{
+        Database as _,
+        database::{InMemoryDB, State},
+        state::{AccountInfo, EvmState},
+    };
 
     use super::*;
 
     const ADDR: Address = NonceManagerStorage::ADDRESS;
+
+    /// The commit must hand a state hook (reth's state-root task) an account whose info differs
+    /// from its original info. The task drops touched accounts with `info == original_info`, so
+    /// otherwise the stub is in the block's state but missing from the task's state root.
+    #[test]
+    fn state_hook_sees_stub_as_a_changed_account() {
+        let seen: Arc<Mutex<Vec<EvmState>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        let mut db = State::builder().with_database(InMemoryDB::default()).build();
+        db.set_state_hook(Some(Box::new(move |state: EvmState| sink.lock().unwrap().push(state))));
+
+        ensure_base_tx_system_accounts(everest(Some(0)), 100, &mut db).unwrap();
+
+        let seen = seen.lock().unwrap();
+        let acc = seen.iter().find_map(|s| s.get(&ADDR)).expect("hook must see the system account");
+        assert!(acc.is_touched());
+        assert!(!acc.info.is_empty_code_hash(), "hook must see the stub");
+        assert!(acc.original_info().is_empty_code_hash(), "original info must predate the stub");
+        assert_ne!(acc.info, acc.original_info(), "hook must see the stub as a change");
+    }
 
     /// Everest active: the code-less nonce manager is given the `0xEF` stub so it
     /// is no longer EIP-161-empty.
