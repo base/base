@@ -9,8 +9,6 @@ use base_mempool::{AccountState, StorageSlot};
 #[error("state read failed: {0}")]
 pub struct StateError(pub Box<dyn core::error::Error + Send + Sync>);
 
-impl revm::database_interface::DBErrorMarker for StateError {}
-
 /// Read access to the state at one block: the only thing a check needs from a node.
 ///
 /// A missing account reads as [`AccountState::default`], a missing slot as zero and missing

@@ -48,9 +48,9 @@ still included. An EIP-7702 authority is not named: the transaction only touches
 block that lands the transaction updates the authority's own transactions.
 
 Fees are the gas limit times the fee cap, plus the L1 data fee and the operator fee. `Head`
-reads their parameters from the L1 block predeploy the way execution does (`Head::read`), or
-takes them from the block's L1 info transaction, which is what that predeploy holds once the
-block executed (`Head::from_l1_info`). It exposes them as the pool's `Prices` and each
+takes their parameters from the block's L1 info transaction, which is what the L1 block
+predeploy holds once the block executed (`Head::from_l1_info`); tests read them from the
+predeploy the way execution does (`Head::read`, with `test-utils`) to check that both agree. It exposes them as the pool's `Prices` and each
 transaction's L1 size units, so the pool prices every pooled transaction on the current
 parameters.
 
