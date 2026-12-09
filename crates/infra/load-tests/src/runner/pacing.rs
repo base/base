@@ -2310,7 +2310,7 @@ mod tests {
             }],
             validity_ratio: 1.0,
             validity_predicates: vec![crate::runner::ValidityPredicateTemplate::BlockNumber {
-                op: base_execution_txpool::ValidityOperator::GreaterThanOrEqual,
+                op: base_mempool_rpc::ValidityOperator::GreaterThanOrEqual,
                 bound: crate::runner::BlockNumberBound::Absolute(U256::ZERO),
             }],
             validity_priority_lead_ratio: 0.5,

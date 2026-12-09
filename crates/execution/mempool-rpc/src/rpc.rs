@@ -20,10 +20,10 @@ use jsonrpsee::{
 use serde_json::{Map, json};
 use tracing::debug;
 
-use super::metrics::Metrics as BuilderApiMetrics;
 use crate::{
-    DEFAULT_MAX_VALIDITY_PREDICATES, InsertResponse, MempoolSnapshot, TransactionValidity,
-    ValidatedTransaction, ValiditySignatureMetrics, ValiditySignatureMode, WireVerdict,
+    BuilderApiMetrics, DEFAULT_MAX_VALIDITY_PREDICATES, InsertResponse, MempoolSnapshot,
+    TransactionValidity, ValidatedTransaction, ValiditySignatureMetrics, ValiditySignatureMode,
+    WireVerdict,
 };
 
 /// Host name of this builder, part of the validated-insert event ID.

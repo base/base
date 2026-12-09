@@ -1,10 +1,10 @@
 //! `TxPool` RPC extension for registering transaction pool management APIs.
 
 use base_execution_rpc::SequencerClient;
-pub use base_execution_txpool::{
+use base_mempool_actor::{MempoolMode, SharedMempool};
+pub use base_mempool_rpc::{
     DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES, ValiditySignatureMode,
 };
-use base_mempool_actor::{MempoolMode, SharedMempool};
 use base_node_runner::{BaseNodeExtension, BaseRpcContext, FromExtensionConfig, NodeHooks};
 use reth_rpc_server_types::RethRpcModule;
 

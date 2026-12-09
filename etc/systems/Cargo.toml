@@ -27,6 +27,7 @@ base-load-tests.workspace = true
 base-txpool-rpc.workspace = true
 base-tx-manager.workspace = true
 base-execution-cli.workspace = true
+base-mempool-rpc.workspace = true
 base-mempool-ingress.workspace = true
 base-execution-base-tx-rpc-node.workspace = true
 base-txpool-tracing.workspace = true

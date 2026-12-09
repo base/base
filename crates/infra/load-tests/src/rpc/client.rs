@@ -15,7 +15,7 @@ use alloy_provider::{
     fillers::{ChainIdFiller, FillProvider, JoinFill, WalletFiller},
 };
 use base_common_network::Base;
-use base_execution_txpool::{ValidityAuthorizationError, ValidityPredicate};
+use base_mempool_rpc::{ValidityAuthorizationError, ValidityPredicate};
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -578,7 +578,7 @@ mod tests {
     use std::net::TcpListener;
 
     use alloy_primitives::{U256, address};
-    use base_execution_txpool::ValidityOperator;
+    use base_mempool_rpc::ValidityOperator;
 
     use super::*;
 

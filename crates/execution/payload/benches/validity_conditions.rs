@@ -25,9 +25,9 @@ use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
 use base_common_consensus::{BaseTransactionSigned, BaseTxEnvelope};
 use base_execution_payload_builder::ValidityPredicateKey;
-use base_execution_txpool::{
-    BasePooledTransaction, PredicateContext, TransactionValidity, ValidityConditions,
-    ValidityOperator, ValidityPredicate,
+use base_execution_txpool::{BasePooledTransaction, ValidityConditions};
+use base_mempool_rpc::{
+    PredicateContext, TransactionValidity, ValidityOperator, ValidityPredicate,
 };
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
 use reth_primitives_traits::Recovered;

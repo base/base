@@ -27,7 +27,7 @@ accepts invalid supplied signatures.
 Predicates are enforced during block construction; an unsatisfied transaction is deferred
 and an expired one is evicted. Regular RPC nodes with a configured sequencer URL proxy
 the complete sidecar and upstream error response instead of admitting it locally.
-See the [wallet signing contract](../txpool/README.md#signed-validity-predicates) for
+See the [wallet signing contract](../mempool-rpc/README.md#signed-validity-predicates) for
 EIP-712 types, signature encoding, rollout requirements, and security limitations.
 
 On a node that runs the new mempool `on` (`TxPoolRpcConfig::mempool`), the node's own pool is

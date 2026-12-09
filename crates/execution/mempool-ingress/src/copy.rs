@@ -9,7 +9,7 @@ use std::{
 };
 
 use alloy_primitives::TxHash;
-use base_execution_txpool::{InsertResponse, MAX_VALIDATED_INSERT_BATCH, WireVerdict};
+use base_mempool_rpc::{InsertResponse, MAX_VALIDATED_INSERT_BATCH, WireVerdict};
 use jsonrpsee::{
     core::{BoxError, ClientError, client::ClientT, http_helpers::HttpError},
     http_client::{HttpClient, HttpClientBuilder, transport},

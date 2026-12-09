@@ -19,6 +19,7 @@ base-common-genesis.workspace = true
 base-execution-txpool.workspace = true
 base-common-consensus.workspace = true
 base-execution-rpc.workspace = true
+base-mempool-rpc.workspace = true
 base-mempool-actor.workspace = true
 base-common-rpc-types.workspace = true
 base-observability-events.workspace = true

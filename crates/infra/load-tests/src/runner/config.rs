@@ -1,7 +1,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use alloy_primitives::{Address, U256};
-use base_execution_txpool::ValidityOperator;
+use base_mempool_rpc::ValidityOperator;
 use revm::precompile::PrecompileId;
 use url::Url;
 
@@ -514,10 +514,10 @@ impl LoadConfig {
                     .into(),
             ));
         }
-        if self.validity_predicates.len() > base_execution_txpool::DEFAULT_MAX_VALIDITY_PREDICATES {
+        if self.validity_predicates.len() > base_mempool_rpc::DEFAULT_MAX_VALIDITY_PREDICATES {
             return Err(BaselineError::Config(format!(
                 "validity_predicates exceeds the maximum of {}",
-                base_execution_txpool::DEFAULT_MAX_VALIDITY_PREDICATES
+                base_mempool_rpc::DEFAULT_MAX_VALIDITY_PREDICATES
             )));
         }
         if self.validity_ratio > 0.0 && self.validity_predicates.is_empty() {

@@ -450,13 +450,11 @@ mod tests {
     use base_common_consensus::{
         BasePooledTransaction as ConsensusPooledTransaction, TxBase, TxBaseConstants, TxBaseSigned,
     };
+    use base_mempool_rpc::{ValidityOperator, ValidityPredicate};
     use reth_transaction_pool::{TransactionOrigin, identifier::TransactionId};
 
     use super::*;
-    use crate::{
-        BaseOrdering, BasePooledTransaction, TimestampedTransaction, ValidityOperator,
-        ValidityPredicate,
-    };
+    use crate::{BaseOrdering, BasePooledTransaction, TimestampedTransaction};
 
     #[derive(Debug)]
     struct StaticBestTransactions<T: BasePooledTx> {

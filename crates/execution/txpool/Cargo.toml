@@ -14,7 +14,6 @@ workspace = true
 [dependencies]
 # ethereum
 alloy-eips.workspace = true
-alloy-sol-types.workspace = true
 alloy-consensus.workspace = true
 alloy-primitives = { workspace = true, features = ["k256", "map-foldhash", "map-indexmap"] }
 
@@ -33,7 +32,6 @@ base-common-flz.workspace = true
 base-common-chains.workspace = true
 base-common-evm.workspace = true
 base-common-genesis.workspace = true
-base-observability-events.workspace = true
 base-execution-evm.workspace = true
 base-precompile-storage.workspace = true
 base-common-precompiles.workspace = true
@@ -41,32 +39,26 @@ base-execution-base-tx.workspace = true
 base-common-consensus = { workspace = true, features = ["reth"] }
 
 # mempool
-base-mempool.workspace = true
-base-mempool-check.workspace = true
-base-mempool-actor.workspace = true
+base-mempool-rpc.workspace = true
 
 # metrics
 base-metrics.workspace = true
 metrics = { workspace = true, optional = true }
 
 # misc
-serde.workspace = true
-serde_json.workspace = true
 c-kzg.workspace = true
 revm.workspace = true
 futures.workspace = true
 tracing.workspace = true
-hostname.workspace = true
 thiserror.workspace = true
-async-trait.workspace = true
 derive_more.workspace = true
 parking_lot.workspace = true
 tokio-stream.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "time"] }
-jsonrpsee = { workspace = true, features = ["http-client", "server", "macros"] }
 
 [dev-dependencies]
 rstest.workspace = true
+serde_json.workspace = true
 criterion.workspace = true
 iai-callgrind.workspace = true
 alloy-signer.workspace = true
@@ -77,9 +69,6 @@ base-execution-chainspec.workspace = true
 metrics-util = { workspace = true, features = ["debugging"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-transaction-pool = { workspace = true, features = ["test-utils"] }
-base-mempool-check = { workspace = true, features = ["test-utils"] }
-base-mempool-actor = { workspace = true, features = ["test-utils"] }
-base-observability-events = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["time", "rt-multi-thread", "macros"] }
 
 [[bench]]
@@ -100,7 +89,6 @@ metrics = [
 	"base-common-evm/metrics",
 	"base-common-precompiles/metrics",
 	"base-metrics/metrics",
-	"base-observability-events/metrics",
 	"dep:metrics",
 	"reth-evm/metrics",
 ]

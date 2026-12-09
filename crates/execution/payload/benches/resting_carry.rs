@@ -17,7 +17,7 @@ use alloy_primitives::{Address, B256, U256, keccak256};
 use base_execution_payload_builder::{
     DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, RESTING_UNSEEN_RETAINED_BLOCKS, RestingPredicates,
 };
-use base_execution_txpool::{ValidityOperator, ValidityPredicate};
+use base_mempool_rpc::{ValidityOperator, ValidityPredicate};
 use criterion::{BatchSize, BenchmarkId, Criterion};
 use revm::database::TransitionState;
 

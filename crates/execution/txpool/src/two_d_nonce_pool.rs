@@ -16,6 +16,7 @@ use alloy_primitives::{
     map::{AddressMap, B256Map, HashMap, IndexSet},
 };
 use base_common_consensus::TxBaseConstants;
+use base_mempool_rpc::ValidityPredicate;
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
 use reth_transaction_pool::{
     AddedTransactionOutcome, BestTransactions, LocalTransactionConfig, PoolConfig, PoolResult,
@@ -28,7 +29,6 @@ use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
     BasePooledTx, BestTransactionPriority, BuildParks, UnifiedTipPriority, ValidityPoolMetrics,
-    ValidityPredicate,
     best::MergeSource,
     dormancy::{Dormancy, DormantSlot},
 };
@@ -2152,13 +2152,12 @@ mod tests {
         BasePooledTransaction as ConsensusPooledTransaction, BaseTxEnvelope, Call, Predeploys,
         TxBase, TxBaseSigned,
     };
+    use base_mempool_rpc::{ValidityOperator, ValidityPredicate};
     use reth_primitives_traits::InMemorySize;
     use reth_transaction_pool::{PoolTransaction, PriceBumpConfig, Priority, TransactionOrigin};
 
     use super::*;
-    use crate::{
-        BaseOrdering, BasePooledTransaction, LimitClass, ValidityOperator, ValidityPredicate,
-    };
+    use crate::{BaseOrdering, BasePooledTransaction, LimitClass};
 
     #[derive(Clone, Debug, Default)]
     struct CountingOrdering {

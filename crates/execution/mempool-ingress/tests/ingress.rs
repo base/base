@@ -17,14 +17,14 @@ use std::{
 };
 
 use alloy_primitives::{Address, Bytes, Signature, TxHash, U256, keccak256};
-use base_execution_txpool::{
-    InsertResponse, SendRawTransactionValidityOptions, ValidatedTransaction, ValidityOperator,
-    ValidityPredicate, WireVerdict,
-};
 use base_mempool_actor::test_utils::{CHAIN_ID, GWEI, signer, transfer, transfer_with_gas};
 use base_mempool_check::SignatureMode;
 use base_mempool_ingress::{
     FORWARDED_READS, Ingress, IngressConfig, IngressHandle, Limits, MAX_READS, Refusal,
+};
+use base_mempool_rpc::{
+    InsertResponse, SendRawTransactionValidityOptions, ValidatedTransaction, ValidityOperator,
+    ValidityPredicate, WireVerdict,
 };
 use jsonrpsee::{
     RpcModule,

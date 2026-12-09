@@ -14,9 +14,8 @@ use base_builder_core::{
 };
 use base_common_consensus::BaseTxEnvelope;
 use base_common_rpc_types::Transaction;
-use base_execution_txpool::{
-    BasePooledTransaction, TransactionValidity, ValidityOperator, ValidityPredicate,
-};
+use base_execution_txpool::BasePooledTransaction;
+use base_mempool_rpc::{TransactionValidity, ValidityOperator, ValidityPredicate};
 use futures::{StreamExt, future::join_all, stream};
 use reth_primitives_traits::Recovered;
 

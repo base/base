@@ -17,10 +17,8 @@ use base_execution_payload_builder::{
     REJECTION_CACHE_TTL, RejectionCache, SharedRestingPredicates, builder::BasePayloadBuilderCtx,
     config::BaseBuilderConfig, payload::EthPayloadBuilderAttributes,
 };
-use base_execution_txpool::{
-    BaseOrdering, BasePooledTransaction, ParkedBestTransactions, ValidityOperator,
-    ValidityPredicate,
-};
+use base_execution_txpool::{BaseOrdering, BasePooledTransaction, ParkedBestTransactions};
+use base_mempool_rpc::{ValidityOperator, ValidityPredicate};
 use reth_basic_payload_builder::PayloadConfig;
 use reth_ethereum_forks::ForkCondition;
 use reth_payload_builder::PayloadId;

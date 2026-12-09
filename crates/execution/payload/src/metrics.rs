@@ -348,7 +348,7 @@ mod tests {
     use std::time::Duration;
 
     use alloy_primitives::{Address, B256, U256};
-    use base_execution_txpool::{ValidityOperator, ValidityPredicate};
+    use base_mempool_rpc::{ValidityOperator, ValidityPredicate};
     use metrics_exporter_prometheus::PrometheusBuilder;
 
     use super::*;

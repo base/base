@@ -555,12 +555,13 @@ mod tests {
     use base_common_consensus::{
         BasePooledTransaction as ConsensusPooledTransaction, TxBase, TxBaseConstants, TxBaseSigned,
     };
+    use base_mempool_rpc::{ValidityOperator, ValidityPredicate};
     use parking_lot::Mutex;
     use reth_primitives_traits::Recovered;
     use reth_transaction_pool::{TransactionOrigin, identifier::TransactionId};
 
     use super::*;
-    use crate::{BaseOrdering, BasePooledTransaction, ValidityOperator, ValidityPredicate};
+    use crate::{BaseOrdering, BasePooledTransaction};
 
     #[derive(Debug)]
     struct StaticBestTransactions {
