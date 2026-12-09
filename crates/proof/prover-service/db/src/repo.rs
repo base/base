@@ -1,5 +1,5 @@
 use base_prover_service_protocol::{
-    PROOF_REQUEST_CANCELLED_MESSAGE, ProofResult as ProtocolProofResult, ZkBackend,
+    ClaimPriority, PROOF_REQUEST_CANCELLED_MESSAGE, ProofResult as ProtocolProofResult, ZkBackend,
 };
 use chrono::Utc;
 use sqlx::{FromRow, PgPool, Result, Row};
@@ -47,9 +47,9 @@ impl ProofRequestRepo {
             INSERT INTO proof_requests (
                 id, session_id, request_payload, api_proof_type, zk_vm, tee_kind, zk_backend,
                 start_block_number, number_of_blocks_to_prove, sequence_window, proof_type, status,
-                prover_address, l1_head
+                prover_address, l1_head, claim_priority
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
             "#,
         )
         .bind(prepared.id)
@@ -66,6 +66,7 @@ impl ProofRequestRepo {
         .bind(ProofStatus::Created)
         .bind(&prepared.prover_address)
         .bind(&prepared.l1_head)
+        .bind(prepared.claim_priority)
         .execute(&self.pool)
         .await?;
 
@@ -88,9 +89,9 @@ impl ProofRequestRepo {
             INSERT INTO proof_requests (
                 id, session_id, request_payload, api_proof_type, zk_vm, tee_kind, zk_backend,
                 start_block_number, number_of_blocks_to_prove, sequence_window, proof_type, status,
-                prover_address, l1_head
+                prover_address, l1_head, claim_priority
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
             ON CONFLICT ((COALESCE(session_id, id::text))) DO NOTHING
             "#,
         )
@@ -108,6 +109,7 @@ impl ProofRequestRepo {
         .bind(ProofStatus::Created)
         .bind(&prepared.prover_address)
         .bind(&prepared.l1_head)
+        .bind(prepared.claim_priority)
         .execute(&mut *tx)
         .await?;
 
@@ -170,10 +172,25 @@ impl ProofRequestRepo {
         }
 
         match status {
-            ProofStatus::Created
-            | ProofStatus::Pending
-            | ProofStatus::Running
-            | ProofStatus::Succeeded => {
+            ProofStatus::Created | ProofStatus::Pending | ProofStatus::Running => {
+                // Promote, never demote: a replay that ranks ahead of the stored
+                // priority moves the request up the claim order, and one that
+                // ranks behind leaves it where it is.
+                sqlx::query(
+                    r#"
+                    UPDATE proof_requests
+                    SET claim_priority = $1
+                    WHERE id = $2 AND claim_priority > $1
+                    "#,
+                )
+                .bind(prepared.claim_priority)
+                .bind(existing_id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(CreateProofRequestOutcome::Replayed(existing_id))
+            }
+            ProofStatus::Succeeded => {
                 tx.rollback().await?;
                 Ok(CreateProofRequestOutcome::Replayed(existing_id))
             }
@@ -235,14 +252,16 @@ impl ProofRequestRepo {
                         lock_expires_at = NULL,
                         claimed_at = NULL,
                         last_heartbeat_at = NULL,
-                        attempt = 0
-                    WHERE id = $5
+                        attempt = 0,
+                        claim_priority = $5
+                    WHERE id = $6
                     "#,
                 )
                 .bind(ProofStatus::Created)
                 .bind(&prepared.request_payload)
                 .bind(&prepared.l1_head)
                 .bind(prepared.zk_backend.map(|backend| backend.as_str()))
+                .bind(prepared.claim_priority)
                 .bind(existing_id)
                 .execute(&mut *tx)
                 .await?;
@@ -1485,6 +1504,8 @@ struct PreparedProofRequest {
     proof_type: Option<ProofType>,
     prover_address: Option<String>,
     l1_head: Option<String>,
+    /// `proof_requests.claim_priority` rank; workers claim lower ranks first.
+    claim_priority: i16,
 }
 
 impl TryFrom<CreateProofRequest> for PreparedProofRequest {
@@ -1531,6 +1552,7 @@ impl TryFrom<CreateProofRequest> for PreparedProofRequest {
             proof_type: req.proof_type,
             prover_address: req.prover_address,
             l1_head: req.l1_head,
+            claim_priority: req.claim_priority.rank(),
         })
     }
 }
@@ -1660,7 +1682,7 @@ const PROOF_JOB_RETURNING_COLUMNS: &str = "id, COALESCE(session_id, id::text) AS
      start_block_number, number_of_blocks_to_prove, sequence_window, proof_type, \
      stark_receipt, snark_receipt, result_payload, \
      submitted_by_worker_id, submitted_lock_id, status, error_message, \
-     prover_address, l1_head, \
+     prover_address, l1_head, claim_priority, \
      created_at, updated_at, completed_at, retry_count, generation, \
      job_status, worker_id, lock_id, lock_expires_at, claimed_at, attempt, last_heartbeat_at";
 
@@ -1670,6 +1692,10 @@ const PROOF_JOB_RETURNING_COLUMNS: &str = "id, COALESCE(session_id, id::text) AS
 /// hardcoded as literals in each variant rather than interpolated from a value,
 /// so no caller-derived string can ever reach the SQL as a column name. The only
 /// interpolated token is the fixed [`PROOF_JOB_RETURNING_COLUMNS`] constant.
+///
+/// The `ORDER BY` matches `idx_proof_requests_job_claim_priority` after its
+/// `api_proof_type` prefix, so normal jobs are claimed before backfill jobs
+/// without sorting every claimable row.
 fn claim_query(api_proof_type: ApiProofType) -> String {
     let columns = PROOF_JOB_RETURNING_COLUMNS;
     match api_proof_type {
@@ -1692,7 +1718,7 @@ fn claim_query(api_proof_type: ApiProofType) -> String {
                       job_status = 'PENDING'
                       OR (job_status = 'CLAIMED' AND lock_expires_at < NOW() AND attempt < $6)
                   )
-                ORDER BY start_block_number ASC, created_at ASC, id ASC
+                ORDER BY claim_priority ASC, start_block_number ASC, created_at ASC, id ASC
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
             )
@@ -1719,7 +1745,7 @@ fn claim_query(api_proof_type: ApiProofType) -> String {
                       job_status = 'PENDING'
                       OR (job_status = 'CLAIMED' AND lock_expires_at < NOW() AND attempt < $7)
                   )
-                ORDER BY start_block_number ASC, created_at ASC, id ASC
+                ORDER BY claim_priority ASC, start_block_number ASC, created_at ASC, id ASC
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
             )
@@ -1735,6 +1761,12 @@ fn row_to_proof_job(row: &sqlx::postgres::PgRow) -> Result<ProofJob> {
     let base = row_to_proof_request(row)?;
 
     let job_status: ProofJobStatus = row.try_get("job_status")?;
+    let claim_priority_rank: i16 = row.try_get("claim_priority")?;
+    let claim_priority =
+        ClaimPriority::from_rank(claim_priority_rank).ok_or_else(|| sqlx::Error::ColumnDecode {
+            index: "claim_priority".to_owned(),
+            source: format!("unknown claim priority rank {claim_priority_rank}").into(),
+        })?;
 
     Ok(ProofJob {
         id: base.id,
@@ -1753,6 +1785,7 @@ fn row_to_proof_job(row: &sqlx::postgres::PgRow) -> Result<ProofJob> {
         last_heartbeat_at: row.get("last_heartbeat_at"),
         error_message: base.error_message,
         result_payload: base.result_payload,
+        claim_priority,
         created_at: base.created_at,
         updated_at: base.updated_at,
         completed_at: base.completed_at,

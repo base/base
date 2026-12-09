@@ -344,7 +344,7 @@ mod tests {
 
     use async_trait::async_trait;
     use base_prover_service_protocol::{
-        CancelProofRequest, DeleteProofRequest, DeleteProofsByTeeSignerRequest,
+        CancelProofRequest, ClaimPriority, DeleteProofRequest, DeleteProofsByTeeSignerRequest,
         DeleteStaleTeeProofsRequest, GetProofRequest, GetProofResponse, ListProofsRequest,
         ListProofsResponse, ProofRequest, ProofRequestKind, ProofResult, ProofStatus, ProofSummary,
         ProofType, ProveBlockRangeRequest, ProveBlockRangeResponse, ProverRequesterApiServer,
@@ -636,6 +636,7 @@ mod tests {
                 }),
             },
             retry_failed: true,
+            priority: ClaimPriority::Normal,
         }
     }
 

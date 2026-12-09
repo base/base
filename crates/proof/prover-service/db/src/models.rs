@@ -1,9 +1,9 @@
 use std::convert::TryFrom;
 
 use base_prover_service_protocol::{
-    ProofRequest as ProtocolProofRequest, ProofRequestKind as ProtocolProofRequestKind,
-    ProofResult as ProtocolProofResult, TeeKind as ProtocolTeeKind, ZkBackend, ZkRangeError,
-    ZkVm as ProtocolZkVm,
+    ClaimPriority, ProofRequest as ProtocolProofRequest,
+    ProofRequestKind as ProtocolProofRequestKind, ProofResult as ProtocolProofResult,
+    TeeKind as ProtocolTeeKind, ZkBackend, ZkRangeError, ZkVm as ProtocolZkVm,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -508,6 +508,8 @@ pub struct ProofJob {
     pub error_message: Option<String>,
     /// Stored protocol result payload once the job has completed.
     pub result_payload: Option<serde_json::Value>,
+    /// Order in which workers claim this job relative to others of its proof type.
+    pub claim_priority: ClaimPriority,
     /// Timestamp when the job was created.
     pub created_at: DateTime<Utc>,
     /// Timestamp of the last update.
@@ -653,6 +655,12 @@ pub struct CreateProofRequest {
     pub prover_address: Option<String>,
     /// Explicit L1 head hash for witness generation.
     pub l1_head: Option<String>,
+    /// Order in which workers claim this request relative to others of its proof type.
+    ///
+    /// Not part of the request identity: an idempotent replay of a non-terminal
+    /// request promotes the stored priority to this one when it ranks ahead, and
+    /// never demotes it; a failed-request requeue adopts this one.
+    pub claim_priority: ClaimPriority,
 }
 
 impl CreateProofRequest {
@@ -675,7 +683,15 @@ impl CreateProofRequest {
             sequence_window: fields.sequence_window,
             prover_address: fields.prover_address,
             l1_head: fields.l1_head,
+            claim_priority: ClaimPriority::Normal,
         })
+    }
+
+    /// Sets the order in which workers claim this request.
+    #[must_use]
+    pub const fn with_claim_priority(mut self, claim_priority: ClaimPriority) -> Self {
+        self.claim_priority = claim_priority;
+        self
     }
 
     /// Validate that explicit DB fields match the protocol payload and supported backends.
@@ -1116,6 +1132,7 @@ mod tests {
             last_heartbeat_at: Some(now),
             error_message: None,
             result_payload: None,
+            claim_priority: ClaimPriority::Normal,
             created_at: now,
             updated_at: now,
             completed_at: None,

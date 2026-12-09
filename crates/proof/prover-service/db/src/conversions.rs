@@ -264,7 +264,8 @@ mod tests {
     use std::num::NonZeroU64;
 
     use base_prover_service_protocol::{
-        ProofRequest as ProtocolProofRequest, ProofRequestKind, ZkBackend as ProtocolZkBackend,
+        ClaimPriority, ProofRequest as ProtocolProofRequest, ProofRequestKind,
+        ZkBackend as ProtocolZkBackend,
     };
     use chrono::Utc;
     use uuid::Uuid;
@@ -307,6 +308,7 @@ mod tests {
             last_heartbeat_at: Some(now),
             error_message: None,
             result_payload: None,
+            claim_priority: ClaimPriority::Normal,
             created_at: now,
             updated_at: now,
             completed_at: None,

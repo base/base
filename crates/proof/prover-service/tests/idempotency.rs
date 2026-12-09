@@ -8,8 +8,8 @@ mod common;
 use std::num::NonZeroU64;
 
 use base_prover_service_protocol::{
-    ProofRequest, ProofRequestKind, ProveBlockRangeRequest, ProverRequesterApiClient, ZkBackend,
-    ZkProofRequest, ZkVm,
+    ClaimPriority, ProofRequest, ProofRequestKind, ProveBlockRangeRequest,
+    ProverRequesterApiClient, ZkBackend, ZkProofRequest, ZkVm,
 };
 use common::connect;
 use uuid::Uuid;
@@ -30,6 +30,7 @@ fn compressed_request(session_id: &str, start_block_number: u64) -> ProveBlockRa
             }),
         },
         retry_failed: true,
+        priority: ClaimPriority::Normal,
     }
 }
 

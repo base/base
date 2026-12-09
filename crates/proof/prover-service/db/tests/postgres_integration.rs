@@ -26,7 +26,7 @@ use base_prover_service_db::{
     WorkerSessionUpsert, ZkVmKind,
 };
 use base_prover_service_protocol::{
-    PROOF_REQUEST_CANCELLED_MESSAGE, ProofRequest as ProtocolProofRequest,
+    ClaimPriority, PROOF_REQUEST_CANCELLED_MESSAGE, ProofRequest as ProtocolProofRequest,
     ProofRequestKind as ProtocolProofRequestKind, ProofResult as ProtocolProofResult,
     SnarkPlonkProofRequest, SnarkPlonkProofResult, TeeKind as ProtocolTeeKind, TeeProofRequest,
     TeeProofResult, ZkBackend, ZkProofRequest, ZkProofResult, ZkVm,
@@ -126,10 +126,14 @@ fn snark_request() -> CreateProofRequest {
 }
 
 fn tee_request() -> CreateProofRequest {
+    tee_request_at(600)
+}
+
+fn tee_request_at(target: u64) -> CreateProofRequest {
     CreateProofRequest::new(ProtocolProofRequest {
         session_id: Uuid::new_v4().to_string(),
         request: ProtocolProofRequestKind::Tee(TeeProofRequest {
-            proof: PrimitiveProofRequest::for_tests(600, 30),
+            proof: PrimitiveProofRequest::for_tests(target, 30),
             tee_kind: ProtocolTeeKind::AwsNitro,
         }),
     })
@@ -753,6 +757,88 @@ async fn test_create_for_worker_queue_does_not_requeue_failed_row_without_approv
     assert!(after.completed_at.is_some());
 }
 
+/// Read the stored worker claim priority of a request.
+async fn stored_claim_priority(pool: &PgPool, id: Uuid) -> ClaimPriority {
+    let rank: i16 = sqlx::query_scalar("SELECT claim_priority FROM proof_requests WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    ClaimPriority::from_rank(rank).expect("stored rank should be a known priority")
+}
+
+/// Create a worker-queue request at `stored`, then replay it at `replayed` and
+/// return the priority left in the database.
+async fn replay_with_priority(stored: ClaimPriority, replayed: ClaimPriority) -> ClaimPriority {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+
+    let explicit_id = Uuid::new_v4();
+    let mut req = compressed_request();
+    set_request_session_id(&mut req, explicit_id.to_string());
+
+    let first = repo
+        .create_for_worker_queue(
+            req.clone().with_claim_priority(stored),
+            TEST_MAX_PROOF_RETRIES,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(first, CreateProofRequestOutcome::Created(id) if id == explicit_id));
+
+    let second = repo
+        .create_for_worker_queue(req.with_claim_priority(replayed), TEST_MAX_PROOF_RETRIES, true)
+        .await
+        .expect("a different priority should not collide");
+    assert!(matches!(second, CreateProofRequestOutcome::Replayed(id) if id == explicit_id));
+
+    stored_claim_priority(&pool, explicit_id).await
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn worker_queue_replay_promotes_backfill_to_normal() {
+    assert_eq!(
+        replay_with_priority(ClaimPriority::Backfill, ClaimPriority::Normal).await,
+        ClaimPriority::Normal,
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn worker_queue_replay_never_demotes_normal_to_backfill() {
+    assert_eq!(
+        replay_with_priority(ClaimPriority::Normal, ClaimPriority::Backfill).await,
+        ClaimPriority::Normal,
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn worker_queue_requeue_adopts_the_new_claim_priority() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+
+    let explicit_id = Uuid::new_v4();
+    let mut req = compressed_request();
+    set_request_session_id(&mut req, explicit_id.to_string());
+
+    repo.create_for_worker_queue(req.clone(), TEST_MAX_PROOF_RETRIES, true).await.unwrap();
+    drive_to_failed(&pool, explicit_id, "transient backend error").await;
+
+    let requeued = repo
+        .create_for_worker_queue(
+            req.with_claim_priority(ClaimPriority::Backfill),
+            TEST_MAX_PROOF_RETRIES,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(requeued, CreateProofRequestOutcome::Requeued(id) if id == explicit_id));
+    assert_eq!(stored_claim_priority(&pool, explicit_id).await, ClaimPriority::Backfill);
+}
+
 #[tokio::test]
 #[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
 async fn test_create_for_worker_queue_replays_succeeded_row() {
@@ -1311,6 +1397,72 @@ async fn test_claim_next_proof_job_orders_by_start_block_number() {
     assert_eq!(job.id, low_block_id);
     assert_ne!(job.id, high_block_id);
     assert_eq!(job.api_proof_type, ApiProofType::Compressed);
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn nitro_claims_new_proposals_before_older_backfills() {
+    let repo = test_repo(test_pool().await);
+    drain_claimable_tee_jobs(&repo).await;
+
+    let backfill = tee_request_at(300).with_claim_priority(ClaimPriority::Backfill);
+    let CreateProofRequestOutcome::Created(backfill) =
+        repo.create_for_worker_queue(backfill, TEST_MAX_PROOF_RETRIES, true).await.unwrap()
+    else {
+        panic!("backfill request should be created");
+    };
+    let CreateProofRequestOutcome::Created(proposal) = repo
+        .create_for_worker_queue(tee_request_at(900), TEST_MAX_PROOF_RETRIES, true)
+        .await
+        .unwrap()
+    else {
+        panic!("proposal request should be created");
+    };
+
+    let first = repo.claim_next_proof_job(tee_claim("foreground", 3)).await.unwrap().unwrap();
+    assert_eq!(first.id, proposal);
+    let next = repo.claim_next_proof_job(tee_claim("backfill", 3)).await.unwrap().unwrap();
+    assert_eq!(next.id, backfill);
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn backfill_claims_stay_in_start_block_order() {
+    let repo = test_repo(test_pool().await);
+    drain_claimable_tee_jobs(&repo).await;
+
+    let later = repo
+        .create(tee_request_at(900).with_claim_priority(ClaimPriority::Backfill))
+        .await
+        .unwrap();
+    let earlier = repo
+        .create(tee_request_at(300).with_claim_priority(ClaimPriority::Backfill))
+        .await
+        .unwrap();
+
+    let first = repo.claim_next_proof_job(tee_claim("backfill-a", 3)).await.unwrap().unwrap();
+    assert_eq!(first.id, earlier);
+    let next = repo.claim_next_proof_job(tee_claim("backfill-b", 3)).await.unwrap().unwrap();
+    assert_eq!(next.id, later);
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn zk_claims_normal_jobs_before_older_backfills() {
+    let repo = test_repo(test_pool().await);
+    drain_claimable_compressed_jobs(&repo).await;
+
+    let backfill = repo
+        .create(compressed_request_at(100).with_claim_priority(ClaimPriority::Backfill))
+        .await
+        .unwrap();
+    let normal = repo.create(compressed_request_at(900)).await.unwrap();
+
+    let first = repo.claim_next_proof_job(compressed_claim("zk-normal", 3)).await.unwrap().unwrap();
+    assert_eq!((first.id, first.claim_priority), (normal, ClaimPriority::Normal));
+    let next =
+        repo.claim_next_proof_job(compressed_claim("zk-backfill", 3)).await.unwrap().unwrap();
+    assert_eq!((next.id, next.claim_priority), (backfill, ClaimPriority::Backfill));
 }
 
 #[tokio::test]

@@ -8,9 +8,9 @@ use base_prover_service_client::{
     ProverServiceClientError,
 };
 use base_prover_service_protocol::{
-    GetProofRequest, GetProofResponse, ListProofsRequest, ListProofsResponse, ProofRequest,
-    ProofRequestKind, ProofSessionId, ProofStatus, ProveBlockRangeRequest, SnarkPlonkProofRequest,
-    ZkBackend, ZkProofRequest, ZkVm,
+    ClaimPriority, GetProofRequest, GetProofResponse, ListProofsRequest, ListProofsResponse,
+    ProofRequest, ProofRequestKind, ProofSessionId, ProofStatus, ProveBlockRangeRequest,
+    SnarkPlonkProofRequest, ZkBackend, ZkProofRequest, ZkVm,
 };
 use jsonrpsee::core::client::Error as JsonRpcClientError;
 use tokio::time::{Instant, sleep};
@@ -253,6 +253,7 @@ impl ProofProposeRequest {
                 }),
             },
             retry_failed,
+            priority: ClaimPriority::Normal,
         }
     }
 }

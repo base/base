@@ -3,8 +3,8 @@
 use alloy_primitives::{Address, B256};
 use base_proof_primitives::ProofRequest as PrimitiveProofRequest;
 use base_prover_service_protocol::{
-    ProofRequest, ProofRequestKind, ProofResult, ProofSessionId, ProveBlockRangeRequest, TeeKind,
-    TeeProofRequest, TeeProofResult,
+    ClaimPriority, ProofRequest, ProofRequestKind, ProofResult, ProofSessionId,
+    ProveBlockRangeRequest, TeeKind, TeeProofRequest, TeeProofResult,
 };
 
 use crate::ProposerError;
@@ -47,6 +47,7 @@ impl ProposerProofAdapter {
                 }),
             },
             retry_failed: true,
+            priority: ClaimPriority::Normal,
         }
     }
 

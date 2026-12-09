@@ -13,7 +13,7 @@ pub use session::ProofSessionId;
 mod types;
 pub use types::{
     AbandonProofRequest, AbandonProofResponse, BackendSession, BackendSessionState,
-    CancelProofRequest, DeleteProofRequest, DeleteProofsByTeeSignerRequest,
+    CancelProofRequest, ClaimPriority, DeleteProofRequest, DeleteProofsByTeeSignerRequest,
     DeleteStaleTeeProofsRequest, ExecutionStats, GetNextProofRequest, GetNextProofResponse,
     GetProofRequest, GetProofResponse, GetProofSessionRequest, GetProofSessionResponse,
     HeartbeatRequest, HeartbeatResponse, ListProofsRequest, ListProofsResponse,

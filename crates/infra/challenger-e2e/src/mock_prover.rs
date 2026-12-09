@@ -414,7 +414,8 @@ mod tests {
     use base_proof_primitives::ProofRequest as TeeRequest;
     use base_proof_submission::SnarkReceiptEncoder;
     use base_prover_service_protocol::{
-        ProofRequest, SnarkPlonkProofRequest, TeeKind, TeeProofRequest, ZkBackend, ZkProofRequest,
+        ClaimPriority, ProofRequest, SnarkPlonkProofRequest, TeeKind, TeeProofRequest, ZkBackend,
+        ZkProofRequest,
     };
 
     use super::*;
@@ -453,6 +454,7 @@ mod tests {
                 }),
             },
             retry_failed: true,
+            priority: ClaimPriority::Normal,
         }
     }
 
@@ -551,6 +553,7 @@ mod tests {
                 }),
             },
             retry_failed: true,
+            priority: ClaimPriority::Normal,
         };
         let error = service(Duration::ZERO).prove(request).expect_err("TEE refused");
         assert_eq!(error.code(), ErrorCode::InvalidParams.code());
@@ -567,6 +570,7 @@ mod tests {
                 request: ProofRequestKind::Compressed(snark_request.proof),
             },
             retry_failed: true,
+            priority: ClaimPriority::Normal,
         };
         let error = service(Duration::ZERO).prove(request).expect_err("compressed refused");
         assert_eq!(error.code(), ErrorCode::InvalidParams.code());

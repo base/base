@@ -34,8 +34,9 @@ impl ProverServiceServer {
         let session_id = parse_session_id(&proof_request.session_id)?;
         proof_request.session_id = session_id.clone();
 
-        let db_request =
-            CreateProofRequest::new(proof_request).map_err(|e| invalid_argument(format!("{e}")))?;
+        let db_request = CreateProofRequest::new(proof_request)
+            .map_err(|e| invalid_argument(format!("{e}")))?
+            .with_claim_priority(request.priority);
 
         info!(
             start_block_number = db_request.start_block_number,
@@ -43,6 +44,7 @@ impl ProverServiceServer {
             proof_type = ?db_request.proof_type,
             prover_address = ?db_request.prover_address.as_deref(),
             l1_head = ?db_request.l1_head.as_deref(),
+            claim_priority = db_request.claim_priority.as_str(),
             "Attempting to prove base block(s)",
         );
 

@@ -9,8 +9,9 @@ use base_common_network::Base;
 use base_optimism_rpc::OptimismRollupProviderExt;
 use base_prover_service_client::{ProofRequesterClient, ProverServiceClientConfig};
 use base_prover_service_protocol::{
-    ExecutionStats, GetProofRequest, GetProofResponse, ProofRequest, ProofRequestKind, ProofResult,
-    ProofStatus, ProveBlockRangeRequest, ZkBackend, ZkProofRequest, ZkVm,
+    ClaimPriority, ExecutionStats, GetProofRequest, GetProofResponse, ProofRequest,
+    ProofRequestKind, ProofResult, ProofStatus, ProveBlockRangeRequest, ZkBackend, ZkProofRequest,
+    ZkVm,
 };
 use eyre::{Result, WrapErr};
 use tokio::time::{sleep, timeout};
@@ -83,6 +84,7 @@ pub(crate) async fn prove_block_range_with_dry_run_stats(
                 }),
             },
             retry_failed: true,
+            priority: ClaimPriority::Normal,
         })
         .await?;
 

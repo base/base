@@ -123,6 +123,54 @@ pub enum ProofJobStatus {
     Failed,
 }
 
+/// Order in which workers claim queued proof jobs.
+///
+/// Workers claim every pending [`ClaimPriority::Normal`] job of a proof type
+/// before any [`ClaimPriority::Backfill`] job, then order by start block within
+/// each priority.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimPriority {
+    /// Proof needed for normal forward progress, such as a new proposal.
+    #[default]
+    Normal,
+    /// Best-effort proof that repairs existing state and may wait behind normal jobs.
+    Backfill,
+}
+
+impl ClaimPriority {
+    /// Returns `true` for [`ClaimPriority::Normal`], the value omitted on the wire.
+    pub const fn is_normal(&self) -> bool {
+        matches!(self, Self::Normal)
+    }
+
+    /// Stored `proof_requests.claim_priority` value. Workers claim lower ranks
+    /// first; migration 020 defaults the column to [`ClaimPriority::Normal`]'s rank.
+    pub const fn rank(self) -> i16 {
+        match self {
+            Self::Normal => 0,
+            Self::Backfill => 1,
+        }
+    }
+
+    /// Inverse of [`ClaimPriority::rank`]; `None` for a rank with no priority.
+    pub const fn from_rank(rank: i16) -> Option<Self> {
+        match rank {
+            0 => Some(Self::Normal),
+            1 => Some(Self::Backfill),
+            _ => None,
+        }
+    }
+
+    /// Lowercase name, matching the wire encoding; used as a metric label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Backfill => "backfill",
+        }
+    }
+}
+
 /// Request to prove a block range.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProveBlockRangeRequest {
@@ -134,6 +182,12 @@ pub struct ProveBlockRangeRequest {
     /// predate explicit failed-session retry control.
     #[serde(default = "ProveBlockRangeRequest::default_retry_failed")]
     pub retry_failed: bool,
+    /// Worker claim priority for a newly queued or requeued request.
+    ///
+    /// Omitted when [`ClaimPriority::Normal`] so servers that predate the field
+    /// accept the request, and defaults to normal when a client omits it.
+    #[serde(default, skip_serializing_if = "ClaimPriority::is_normal")]
+    pub priority: ClaimPriority,
 }
 
 impl ProveBlockRangeRequest {
@@ -683,6 +737,7 @@ mod tests {
                 }),
             },
             retry_failed: true,
+            priority: ClaimPriority::Normal,
         };
 
         let value = serde_json::to_value(request).expect("proof request should serialize");
@@ -728,6 +783,59 @@ mod tests {
         .expect("legacy request should deserialize");
 
         assert!(request.retry_failed);
+        assert_eq!(request.priority, ClaimPriority::Normal);
+    }
+
+    #[test]
+    fn backfill_priority_round_trips_on_the_wire() {
+        let request = ProveBlockRangeRequest {
+            proof: ProofRequest {
+                session_id: "proof-session".to_owned(),
+                request: ProofRequestKind::Compressed(ZkProofRequest {
+                    start_block_number: 10,
+                    number_of_blocks_to_prove: 20,
+                    sequence_window: None,
+                    l1_head: None,
+                    schedule_l2_block_number: None,
+                    intermediate_block_interval: NonZeroU64::new(10).unwrap(),
+                    zk_vm: ZkVm::Sp1,
+                    zk_backend: ZkBackend::Cluster,
+                }),
+            },
+            retry_failed: false,
+            priority: ClaimPriority::Backfill,
+        };
+
+        let value = serde_json::to_value(&request).expect("proof request should serialize");
+        assert_eq!(value["priority"], json!("backfill"));
+
+        let decoded = serde_json::from_value::<ProveBlockRangeRequest>(value)
+            .expect("proof request should deserialize");
+        assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn normal_priority_ranks_ahead_of_backfill() {
+        assert_eq!(ClaimPriority::Normal.rank(), 0, "matches the migration 020 column default");
+        assert!(ClaimPriority::Normal.rank() < ClaimPriority::Backfill.rank());
+    }
+
+    #[test]
+    fn claim_priority_rank_and_name_round_trip() {
+        for priority in [ClaimPriority::Normal, ClaimPriority::Backfill] {
+            assert_eq!(ClaimPriority::from_rank(priority.rank()), Some(priority));
+            assert_eq!(json!(priority.as_str()), serde_json::to_value(priority).unwrap());
+        }
+        assert_eq!(ClaimPriority::from_rank(2), None);
+        assert_eq!(ClaimPriority::from_rank(-1), None);
+    }
+
+    #[test]
+    fn unknown_claim_priority_is_rejected() {
+        let error = serde_json::from_value::<ClaimPriority>(json!("urgent"))
+            .expect_err("unknown priority should not deserialize");
+
+        assert!(error.to_string().contains("unknown variant"));
     }
 
     #[test]

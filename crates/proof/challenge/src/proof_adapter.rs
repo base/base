@@ -4,8 +4,8 @@ use alloy_primitives::{Address, B256, Bytes};
 use base_proof_primitives::{ProofEncoder, ProofRequest as PrimitiveProofRequest};
 use base_proof_submission::SnarkReceiptEncoder;
 use base_prover_service_protocol::{
-    ProofRequest, ProofRequestKind, ProofResult, ProofSessionId, ProveBlockRangeRequest,
-    SnarkPlonkProofRequest, TeeKind, TeeProofRequest,
+    ClaimPriority, ProofRequest, ProofRequestKind, ProofResult, ProofSessionId,
+    ProveBlockRangeRequest, SnarkPlonkProofRequest, TeeKind, TeeProofRequest,
 };
 use eyre::{Result, WrapErr, bail};
 
@@ -65,6 +65,7 @@ impl ChallengerProofAdapter {
         ProveBlockRangeRequest {
             proof: ProofRequest { session_id, request: ProofRequestKind::SnarkPlonk(request) },
             retry_failed: true,
+            priority: ClaimPriority::Normal,
         }
     }
 
@@ -85,6 +86,7 @@ impl ChallengerProofAdapter {
                 }),
             },
             retry_failed: true,
+            priority: ClaimPriority::Normal,
         }
     }
 
