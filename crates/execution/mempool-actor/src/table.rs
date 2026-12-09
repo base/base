@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use alloy_primitives::{Address, TxHash, U256, map::HashMap};
+use alloy_primitives::{Address, B256, TxHash, U256, map::HashMap};
 use base_mempool::{AuditError, Effects, Key, Pool, Status, Thresholds, Wakeable};
 use base_mempool_check::PooledTx;
 use parking_lot::RwLock;
@@ -65,6 +65,9 @@ impl Waiters {
 /// own writes can make Ready, each under the state key of its first unmet condition.
 #[derive(Debug, Default)]
 pub struct Records {
+    /// The pool's head when it sent the effects recorded last. A wake record holds the truth of
+    /// its conditions at that head, so it is served to a build on that head only.
+    head: B256,
     by_hash: HashMap<TxHash, TxRecord>,
     by_sender: HashMap<Address, Vec<TxHash>>,
     wake: HashMap<TxHash, Key>,
@@ -165,9 +168,14 @@ impl ReadTable {
         (txs, None)
     }
 
-    /// A copy of the transactions waiting on `key`.
-    pub fn waiters(&self, key: Key) -> Waiters {
-        self.records.read().by_key.get(&key).cloned().unwrap_or_default()
+    /// A copy of the transactions waiting on `key`, for a build on `parent`: none if the pool
+    /// has left `parent`, since each record holds the truth of its conditions at the head.
+    pub fn waiters(&self, key: Key, parent: B256) -> Waiters {
+        let records = self.records.read();
+        if records.head != parent {
+            return Waiters::default();
+        }
+        records.by_key.get(&key).cloned().unwrap_or_default()
     }
 
     /// Number of pooled transactions.
@@ -180,9 +188,11 @@ impl ReadTable {
         self.len() == 0
     }
 
-    /// Records what a run of pool inputs did, in order, under one write lock.
-    pub fn apply(&self, fxs: &[Effects<PooledTx>]) {
+    /// Records what a run of pool inputs did, in order, under one write lock, with `head` the
+    /// pool's head once it applied them.
+    pub fn apply(&self, head: B256, fxs: &[Effects<PooledTx>]) {
         let mut records = self.records.write();
+        records.head = head;
         for fx in fxs {
             if let Some(tx) = &fx.added {
                 records.insert(tx);

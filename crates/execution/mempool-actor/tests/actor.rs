@@ -528,12 +528,15 @@ async fn the_wake_index_files_each_tx_under_its_first_unmet_state_condition() {
     assert_eq!(mempool.submit(txs).await, vec![Verdict::Held; 3]);
     assert_eq!(status(&mempool, &both), Some(Status::Parked));
 
-    let view = view(&mempool, &chain, chain.tip_hash());
+    let head = chain.tip_hash();
+    let view = view(&mempool, &chain, head);
     assert!(view.txs.is_empty());
     let key = Key::Storage(slot);
-    let mut waiters = mempool.waiters(key);
+    let mut waiters = mempool.waiters(key, head);
     assert_eq!(waiters.len(), 3);
-    assert!(mempool.waiters(Key::Storage(StorageSlot { slot: U256::from(8), ..slot })).is_empty());
+    assert!(
+        mempool.waiters(Key::Storage(StorageSlot { slot: U256::from(8), ..slot }), head).is_empty()
+    );
     assert!(waiters.wake(U256::ZERO, U256::from(5)).is_empty());
     let woken = waiters.wake(U256::ZERO, U256::from(1));
     let mut hashes: Vec<_> = woken.iter().map(|wakeable| wakeable.tx.hash()).collect();
@@ -549,8 +552,8 @@ async fn the_wake_index_files_each_tx_under_its_first_unmet_state_condition() {
         assert!(waiters.wake(U256::from(value), U256::from((value + 1) % 3)).is_empty());
     }
     assert!(waiters.is_empty());
-    assert_eq!(mempool.waiters(key).len(), 3, "each build takes its own copy");
-    assert!(mempool.waiters(Key::Balance(CONTRACT)).is_empty());
+    assert_eq!(mempool.waiters(key, head).len(), 3, "each build takes its own copy");
+    assert!(mempool.waiters(Key::Balance(CONTRACT), head).is_empty());
 
     // A block that writes the slot makes one Ready, which leaves the index, and moves the
     // transaction with two conditions under its other one.
@@ -559,8 +562,10 @@ async fn the_wake_index_files_each_tx_under_its_first_unmet_state_condition() {
     });
     advance(&mempool, &chain, written);
     assert_eq!(status(&mempool, &backrun), Some(Status::Ready));
-    assert_eq!(mempool.waiters(key).len(), 1);
-    let second = mempool.waiters(Key::Storage(StorageSlot { slot: U256::from(8), ..slot }));
+    assert!(mempool.waiters(key, head).is_empty(), "the records hold the truth at the new head");
+    assert_eq!(mempool.waiters(key, written).len(), 1);
+    let second =
+        mempool.waiters(Key::Storage(StorageSlot { slot: U256::from(8), ..slot }), written);
     assert_eq!(second.len(), 1);
     stop(mempool, threads);
 }

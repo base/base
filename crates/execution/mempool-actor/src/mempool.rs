@@ -272,8 +272,9 @@ impl Mempool {
         self.shared.table.by_sender(sender)
     }
 
-    /// The Parked transactions a write to `key` may make Ready, for a build executing on the
-    /// pool's head, as a copy the build consumes with [`Waiters::wake`]. Each is the first
+    /// The Parked transactions a write to `key` may make Ready, for a build executing on
+    /// `parent`, as a copy the build consumes with [`Waiters::wake`]. None once the pool has
+    /// left `parent`: each record holds the truth of its conditions at the pool's head. Each is the first
     /// Parked transaction of its lane, it waits only on user conditions on state, and its first
     /// unmet one is on `key`. The next transaction of the same
     /// lane cannot join the same block, so it is not listed. Each still needs
@@ -286,8 +287,8 @@ impl Mempool {
     ///
     /// The index is live: a transaction admitted during the build may be listed, valid at the
     /// parent, so the builder executes or skips it.
-    pub fn waiters(&self, key: Key) -> Waiters {
-        self.shared.table.waiters(key)
+    pub fn waiters(&self, key: Key, parent: B256) -> Waiters {
+        self.shared.table.waiters(key, parent)
     }
 
     /// A page of the pool for a peer that loads it: see [`ReadTable::page`].

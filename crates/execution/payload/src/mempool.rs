@@ -13,7 +13,7 @@ use alloy_evm::{
     Evm as AlloyEvm,
     block::{CommitChanges, TxResult},
 };
-use alloy_primitives::{U256, map::HashMap};
+use alloy_primitives::{B256, U256, map::HashMap};
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{BasePooledTransaction, CoinbaseTip, DepositReceiptExt};
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
@@ -56,6 +56,7 @@ use crate::{
 #[derive(Debug)]
 pub struct MempoolSelection<'a> {
     mempool: &'a Mempool,
+    parent: B256,
     base_fee: u64,
     ready: Peekable<vec::IntoIter<Candidate>>,
     woken: BinaryHeap<(Standing, usize)>,
@@ -69,6 +70,7 @@ impl<'a> MempoolSelection<'a> {
     pub fn new(mempool: &'a Mempool, view: BuildView, base_fee: u64) -> Self {
         Self {
             mempool,
+            parent: view.parent.hash,
             base_fee,
             ready: view.txs.into_iter().peekable(),
             woken: BinaryHeap::new(),
@@ -114,8 +116,8 @@ impl<'a> MempoolSelection<'a> {
         if old == new {
             return;
         }
-        let mempool = self.mempool;
-        let waiters = self.waiters.entry(key).or_insert_with(|| mempool.waiters(key));
+        let (mempool, parent) = (self.mempool, self.parent);
+        let waiters = self.waiters.entry(key).or_insert_with(|| mempool.waiters(key, parent));
         for woken in waiters.wake(old, new) {
             let standing = woken.standing(self.base_fee);
             if self.skipped.contains(&woken.lane) {
