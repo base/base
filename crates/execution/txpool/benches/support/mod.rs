@@ -70,11 +70,21 @@ pub(crate) fn funded_signer(client: &Client) -> PrivateKeySigner {
 }
 
 pub(crate) fn standard(signer: &PrivateKeySigner, nonce: u64, tip: u128) -> BasePooledTransaction {
+    standard_with_fees(signer, nonce, 1_000, tip)
+}
+
+/// Builds a standard transaction with explicit replacement fee caps.
+pub(crate) fn standard_with_fees(
+    signer: &PrivateKeySigner,
+    nonce: u64,
+    max_fee_per_gas: u128,
+    tip: u128,
+) -> BasePooledTransaction {
     let tx = TxEip1559 {
         chain_id: chain_id(),
         nonce,
         gas_limit: 50_000,
-        max_fee_per_gas: 1_000,
+        max_fee_per_gas,
         max_priority_fee_per_gas: tip,
         to: TxKind::Call(Address::repeat_byte(0xEE)),
         value: U256::ZERO,

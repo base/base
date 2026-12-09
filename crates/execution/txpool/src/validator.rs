@@ -348,6 +348,9 @@ pub struct BaseTransactionValidator<Client, Tx, Evm> {
     /// Advanced whenever a canonical state change may invalidate a limit
     /// classification captured by an in-flight validation.
     limit_class_generation: Arc<AtomicU64>,
+    /// Counts real validation entries independently for each test pool.
+    #[cfg(test)]
+    pub validation_calls: Arc<AtomicU64>,
 }
 
 impl<Client, Tx, Evm> BaseTransactionValidator<Client, Tx, Evm> {
@@ -487,6 +490,8 @@ where
             max_tx_gas_limit: None,
             allowlisted_validations: Arc::default(),
             limit_class_generation: Arc::default(),
+            #[cfg(test)]
+            validation_calls: Arc::default(),
         }
     }
 
@@ -555,6 +560,8 @@ where
         transaction: Tx,
         state: &mut Option<Box<dyn AccountInfoReader + Send>>,
     ) -> TransactionValidationOutcome<Tx> {
+        #[cfg(test)]
+        self.validation_calls.fetch_add(1, Ordering::Relaxed);
         let kind = if transaction.as_base_tx().is_some() { "base_tx" } else { "standard" };
         let start = Instant::now();
         let outcome = self.validate_one_with_state_inner(origin, transaction, state);

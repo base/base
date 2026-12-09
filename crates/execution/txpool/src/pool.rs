@@ -2,7 +2,7 @@
 //! Base transaction 2D nonce sidecar and a separate validity pool.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     sync::Arc,
     time::Instant,
@@ -1099,10 +1099,35 @@ where
             .iter()
             .map(|(origin, tx)| (*origin, *tx.hash(), tx.sender(), tx.nonce()))
             .collect();
-        let validated = self.validator().validate_transactions(transactions).await;
+        let mut earlier_slots = HashSet::new();
+        let mut prechecks = Vec::with_capacity(transactions.len());
+        let survivors: Vec<_> = transactions
+            .into_iter()
+            .filter_map(|(origin, transaction)| {
+                let slot = (transaction.sender(), transaction.nonce());
+                // An earlier survivor may clear this slot during ordered admission.
+                // Leave later members to the locked recheck after validation.
+                let precheck = if earlier_slots.contains(&slot) {
+                    Ok(())
+                } else {
+                    self.cross_store_replacement(PoolStore::Protocol, &transaction).map(|_| ())
+                };
+                let survives = precheck.is_ok();
+                prechecks.push(precheck);
+                if survives {
+                    earlier_slots.insert(slot);
+                    Some((origin, transaction))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut validated = self.validator().validate_transactions(survivors).await.into_iter();
         keys.into_iter()
-            .zip(validated)
-            .map(|((origin, hash, sender, nonce), validated)| {
+            .zip(prechecks)
+            .map(|((origin, hash, sender, nonce), precheck)| {
+                precheck?;
+                let validated = validated.next().expect("every survivor has a validation outcome");
                 self.add_validated_protocol_transaction(origin, hash, sender, nonce, validated)
             })
             .collect()
@@ -1796,6 +1821,7 @@ where
         let store = PoolStore::of(&transaction);
         let hash = *transaction.hash();
         let Some(lane_store) = self.lane_store(store) else {
+            self.cross_store_replacement(PoolStore::Protocol, &transaction)?;
             let sender = transaction.sender();
             let nonce = transaction.nonce();
             let validated = self.validator().validate_transaction(origin, transaction).await;
@@ -1820,6 +1846,7 @@ where
         match PoolStore::of(&transaction) {
             PoolStore::Protocol => {
                 let hash = *transaction.hash();
+                self.cross_store_replacement(PoolStore::Protocol, &transaction)?;
                 let sender = transaction.sender();
                 let nonce = transaction.nonce();
                 let validated = self.validator().validate_transaction(origin, transaction).await;
@@ -6235,6 +6262,146 @@ mod tests {
 
         set_balance(&pool, signer.address(), U256::from(1_000_000_000_000_000_000u64));
         assert_eq!(best_hashes(&pool), vec![standard0, validity1]);
+    }
+
+    /// Underpriced cross-store replacements never enter full validation.
+    #[rstest::rstest]
+    #[case(0)]
+    #[case(1)]
+    #[case(2)]
+    #[tokio::test]
+    async fn early_replacement_precheck_skips_validation(#[case] path: u8) {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let incumbent = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let calls = &pool.validator().validator().validation_calls;
+        calls.store(0, std::sync::atomic::Ordering::Relaxed);
+        for fee in [1_001, 1_002, 1_003, 1_004, 1_005, 1_006] {
+            let tx = signed_1559_with_fees(&signer, 0, fee, fee);
+            let error = match path {
+                0 => pool.add_transaction(TransactionOrigin::External, tx).await.unwrap_err(),
+                1 => pool
+                    .add_transaction_and_subscribe(TransactionOrigin::External, tx)
+                    .await
+                    .expect_err("replacement must fail"),
+                2 => pool
+                    .add_protocol_batch(vec![(TransactionOrigin::External, tx)])
+                    .await
+                    .pop()
+                    .expect("one result")
+                    .unwrap_err(),
+                _ => unreachable!(),
+            };
+            assert!(
+                matches!(error.kind, PoolErrorKind::ReplacementUnderpriced),
+                "expected underpriced: {error:?}"
+            );
+        }
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "six rejected replacements must not validate"
+        );
+        assert_store(&pool, incumbent, PoolStore::Validity);
+    }
+
+    /// Removed and expired incumbents no longer prevent protocol admission.
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test]
+    async fn early_replacement_precheck_absent_incumbent(#[case] expire: bool) {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let incumbent = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        if expire {
+            pool.expire_by_block(RESTING_EXPIRY_BLOCK + 1);
+        } else {
+            pool.remove_transactions(vec![incumbent]);
+        }
+        assert_gone(&pool, incumbent);
+        let calls = &pool.validator().validator().validation_calls;
+        calls.store(0, std::sync::atomic::Ordering::Relaxed);
+        let tx = signed_1559_with_fees(&signer, 0, 1_001, 1_001);
+        let hash = add(&pool, tx).await;
+        assert_store(&pool, hash, PoolStore::Protocol);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "absent incumbent requires one validation"
+        );
+    }
+
+    /// A priced replacement validates once and removes the validity incumbent.
+    #[tokio::test]
+    async fn early_replacement_precheck_priced_replacement() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let incumbent = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let calls = &pool.validator().validator().validation_calls;
+        calls.store(0, std::sync::atomic::Ordering::Relaxed);
+        let hash = add(&pool, signed_1559_with_fees(&signer, 0, 1_100, 1_100)).await;
+        assert_gone(&pool, incumbent);
+        assert_store(&pool, hash, PoolStore::Protocol);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "priced replacement validates exactly once"
+        );
+    }
+
+    /// Batch outcomes retain input order, including after an earlier member clears a slot.
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test]
+    async fn early_replacement_precheck_batch_order(#[case] same_slot: bool) {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let other = funded_signer(&client);
+        let incumbent = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let calls = &pool.validator().validator().validation_calls;
+        calls.store(0, std::sync::atomic::Ordering::Relaxed);
+        let first = if same_slot {
+            signed_1559_with_fees(&signer, 0, 1_100, 1_100)
+        } else {
+            signed_1559(&other, 0)
+        };
+        let first_hash = *first.hash();
+        let results = pool
+            .add_protocol_batch(vec![
+                (TransactionOrigin::External, first),
+                (TransactionOrigin::External, signed_1559_with_fees(&signer, 0, 1_001, 1_001)),
+                (TransactionOrigin::External, signed_1559_with_fees(&signer, 0, 1_210, 1_210)),
+            ])
+            .await;
+        assert_eq!(results.len(), 3, "batch returns exactly three indexed outcomes");
+        assert_eq!(
+            results[0].as_ref().expect("first accepted").hash,
+            first_hash,
+            "first outcome stays first"
+        );
+        assert!(
+            matches!(&results[1], Err(error) if matches!(error.kind, PoolErrorKind::ReplacementUnderpriced)),
+            "second is underpriced: {:?}",
+            results[1]
+        );
+        assert!(results[2].is_ok(), "third replacement accepted: {:?}", results[2]);
+        assert_gone(&pool, incumbent);
+        if same_slot {
+            assert_gone(&pool, first_hash);
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::Relaxed),
+                3,
+                "same-slot successors retain sequential admission semantics"
+            );
+        } else {
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::Relaxed),
+                2,
+                "only mixed-batch survivors validate"
+            );
+        }
     }
 
     #[tokio::test]

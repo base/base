@@ -62,5 +62,56 @@ fn admission_benches(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, admission_benches);
+/// Compares protocol admission with absent, priced, and underpriced validity incumbents.
+fn replacement_benches(c: &mut Criterion) {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let mut group = c.benchmark_group("txpool/replacement");
+    group.sample_size(30);
+    for batch in [false, true] {
+        for (arm, fee) in [("absent", 1_001), ("priced", 1_100), ("underpriced", 1_001)] {
+            group.bench_function(
+                format!("{}/{arm}", if batch { "batch" } else { "single" }),
+                |b| {
+                    b.iter_batched(
+                        || {
+                            let _guard = runtime.enter();
+                            let (pool, client) = build_pool(QUEUED_LIMIT);
+                            let signer = funded_signer(&client);
+                            if arm != "absent" {
+                                runtime
+                                    .block_on(pool.add_transaction(
+                                        TransactionOrigin::External,
+                                        validity(&signer, 0, 1_000),
+                                    ))
+                                    .unwrap();
+                            }
+                            let tx = support::standard_with_fees(&signer, 0, fee, fee);
+                            (pool, tx)
+                        },
+                        |(pool, tx)| {
+                            let result = if batch {
+                                runtime
+                                    .block_on(pool.add_protocol_batch(vec![(
+                                        TransactionOrigin::External,
+                                        tx,
+                                    )]))
+                                    .pop()
+                                    .unwrap()
+                            } else {
+                                runtime
+                                    .block_on(pool.add_transaction(TransactionOrigin::External, tx))
+                            };
+                            assert_eq!(result.is_ok(), arm != "underpriced", "replacement outcome");
+                            pool
+                        },
+                        BatchSize::PerIteration,
+                    );
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(benches, admission_benches, replacement_benches);
 criterion_main!(benches);
