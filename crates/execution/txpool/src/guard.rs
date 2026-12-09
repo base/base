@@ -325,26 +325,36 @@ impl MempoolGuard {
     }
 
     /// Checks, without mutating, whether replacing the tracked `replaced` with
-    /// `admission` fits the caps. Keeping the payer is net-neutral and always
-    /// fits. Naming a different payer charges that payer as a fresh admission
-    /// would, so the new payer must have room; otherwise a fee bump could
-    /// rotate a sponsor past its caps through [`Self::insert_forced`].
+    /// `admission` fits the caps. Keeping the payer is net-neutral on the count
+    /// cap, but an allowlisted payer's new max cost must fit its balance once
+    /// the replaced reservation is released. Naming a different payer charges
+    /// that payer as a fresh admission would, so the new payer must have room;
+    /// otherwise a fee bump could rotate a sponsor past its caps through
+    /// [`Self::insert_forced`].
     pub fn check_replacement(
         &self,
         replaced: &TxHash,
         admission: &Admission,
     ) -> Result<(), LimitRejection> {
-        if self.records.get(replaced).is_none_or(|(record, _)| record.payer == admission.payer) {
+        let Some((record, _)) = self.records.get(replaced) else {
             return Ok(());
-        }
-        if self.payment_counts.get(&admission.payer) >= self.payment_limit(admission) {
+        };
+        let same_payer = record.payer == admission.payer;
+        if !same_payer && self.payment_counts.get(&admission.payer) >= self.payment_limit(admission)
+        {
             return Err(LimitRejection::PaymentLimit);
         }
-        let available = self
+        if !admission.payer_allowlisted {
+            return Ok(());
+        }
+        let mut available = self
             .payer_books
             .get(&admission.payer)
             .map_or(admission.payer_balance, PayerBook::available);
-        if admission.payer_allowlisted && admission.max_cost > available {
+        if same_payer && record.payer_booked {
+            available = available.saturating_add(record.max_cost);
+        }
+        if admission.max_cost > available {
             return Err(LimitRejection::PayerBalance);
         }
         Ok(())
@@ -730,6 +740,32 @@ mod tests {
             Err(LimitRejection::PayerBalance)
         );
         assert_eq!(guard.check_replacement(&hash(2), &booked(3, addr(11), 20)), Ok(()));
+    }
+
+    #[rstest::rstest]
+    #[case::exceeds_other_reservation(true, 50, Err(LimitRejection::PayerBalance))]
+    #[case::fits_after_own_release(true, 40, Ok(()))]
+    #[case::not_allowlisted(false, 500, Ok(()))]
+    fn same_payer_replacement_must_fit_balance_after_own_release(
+        #[case] payer_allowlisted: bool,
+        #[case] replacement_cost: u64,
+        #[case] expected: Result<(), LimitRejection>,
+    ) {
+        let mut guard = MempoolGuard::new(GuardLimits::default());
+        let payer = addr(70);
+        let make = |h: u8, sender: Address, cost: u64| Admission {
+            payer,
+            payer_allowlisted,
+            payer_balance: U256::from(100u64),
+            ..self_pay(h, sender, cost)
+        };
+        guard.try_admit(make(1, addr(10), 60)).unwrap();
+        guard.try_admit(make(2, addr(11), 30)).unwrap();
+
+        assert_eq!(
+            guard.check_replacement(&hash(2), &make(3, addr(11), replacement_cost)),
+            expected
+        );
     }
 
     #[test]
