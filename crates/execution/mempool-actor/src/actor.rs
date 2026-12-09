@@ -146,7 +146,7 @@ impl Actor {
             admissions.push(admission);
             fxs.push(fx);
         }
-        self.shared.table.apply(&fxs);
+        self.shared.table.apply(self.pool.head().hash, &fxs);
         // Only the transactions this batch added: a duplicate was offered when it first came.
         let (ready_latency, latency) =
             (MempoolMetrics::ready_latency(), request.received.elapsed().as_secs_f64());
@@ -215,7 +215,7 @@ impl Actor {
         if refused > 0 {
             info!(txs = refused, "transactions refused when checked again");
         }
-        self.shared.table.apply(&fxs);
+        self.shared.table.apply(self.pool.head().hash, &fxs);
         for fx in fxs {
             PoolEvents::record(&fx, false);
             self.react(fx);
@@ -297,7 +297,7 @@ impl Actor {
     /// Records what a pool input did in the read table and the journal, then acts on it.
     /// Returns the pooled transactions it consumed.
     fn absorb(&mut self, fx: Effects<PooledTx>) -> Vec<Arc<PooledTx>> {
-        self.shared.table.apply(slice::from_ref(&fx));
+        self.shared.table.apply(self.pool.head().hash, slice::from_ref(&fx));
         PoolEvents::record(&fx, false);
         self.react(fx)
     }
