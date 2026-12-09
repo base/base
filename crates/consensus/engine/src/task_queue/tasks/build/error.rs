@@ -1,10 +1,18 @@
 //! Contains error types for direct engine build operations.
 
-use alloy_rpc_types_engine::PayloadStatusEnum;
+use alloy_rpc_types_engine::{INVALID_PAYLOAD_ATTRIBUTES_ERROR, PayloadStatusEnum};
 use alloy_transport::{RpcError, TransportErrorKind};
+use jsonrpsee::types::error::{INVALID_PARAMS_CODE, INVALID_REQUEST_CODE, METHOD_NOT_FOUND_CODE};
 use thiserror::Error;
 
 use crate::{EngineTaskError, task_queue::tasks::task::EngineTaskErrorSeverity};
+
+/// Engine API error code for an unsupported fork (`-38005`).
+const UNSUPPORTED_FORK_ERROR_CODE: i64 = -38005;
+const INVALID_PAYLOAD_ATTRIBUTES_CODE: i64 = INVALID_PAYLOAD_ATTRIBUTES_ERROR as i64;
+const INVALID_REQUEST_ERR_CODE: i64 = INVALID_REQUEST_CODE as i64;
+const METHOD_NOT_FOUND_ERR_CODE: i64 = METHOD_NOT_FOUND_CODE as i64;
+const INVALID_PARAMS_ERR_CODE: i64 = INVALID_PARAMS_CODE as i64;
 
 /// An error that occurs during payload building within the engine.
 ///
@@ -55,9 +63,11 @@ pub enum BuildTaskError {
 impl BuildTaskError {
     /// Whether this error is fatal from the sequencer's perspective.
     ///
-    /// The execution layer answering the forkchoice update with an error response or an
-    /// `INVALID` status rejects the attributes deterministically, so rebuilding them would fail
-    /// the same way. Like [`crate::SealTaskError::is_fatal`], this is intentionally separate from
+    /// The execution layer answering the forkchoice update with a deterministic request/attribute
+    /// rejection error code or an `INVALID` status rejects the attributes deterministically, so
+    /// rebuilding them would fail the same way. Transient JSON-RPC server/internal errors (such as
+    /// `-32603` or `-32000`) remain non-fatal so the sequencer retries. Like
+    /// [`crate::SealTaskError::is_fatal`], this is intentionally separate from
     /// [`EngineTaskError::severity`], and the exhaustive match forces new variants to be
     /// classified here.
     pub const fn is_fatal(&self) -> bool {
@@ -67,7 +77,18 @@ impl BuildTaskError {
                 | EngineBuildError::InvalidPayload(_),
             ) => true,
             Self::EngineBuildError(EngineBuildError::AttributesInsertionFailed(error)) => {
-                matches!(error, RpcError::ErrorResp(_))
+                matches!(
+                    error,
+                    RpcError::ErrorResp(payload)
+                        if matches!(
+                            payload.code,
+                            INVALID_PAYLOAD_ATTRIBUTES_CODE
+                                | UNSUPPORTED_FORK_ERROR_CODE
+                                | INVALID_REQUEST_ERR_CODE
+                                | METHOD_NOT_FOUND_ERR_CODE
+                                | INVALID_PARAMS_ERR_CODE
+                        )
+                )
             }
             Self::EngineBuildError(
                 EngineBuildError::ForkchoiceStateInvalid
@@ -116,6 +137,7 @@ mod tests {
     use alloy_rpc_types_engine::{
         INVALID_PAYLOAD_ATTRIBUTES_ERROR, INVALID_PAYLOAD_ATTRIBUTES_ERROR_MSG,
     };
+    use jsonrpsee::types::error::INTERNAL_ERROR_CODE;
     use rstest::rstest;
 
     use super::*;
@@ -130,6 +152,38 @@ mod tests {
             data: None,
         })),
         true
+    )]
+    #[case::unsupported_fork(
+        EngineBuildError::AttributesInsertionFailed(RpcError::err_resp(ErrorPayload {
+            code: UNSUPPORTED_FORK_ERROR_CODE,
+            message: "Unsupported fork".into(),
+            data: None,
+        })),
+        true
+    )]
+    #[case::invalid_params(
+        EngineBuildError::AttributesInsertionFailed(RpcError::err_resp(ErrorPayload {
+            code: INVALID_PARAMS_ERR_CODE,
+            message: "Invalid params".into(),
+            data: None,
+        })),
+        true
+    )]
+    #[case::internal_error(
+        EngineBuildError::AttributesInsertionFailed(RpcError::err_resp(ErrorPayload {
+            code: INTERNAL_ERROR_CODE.into(),
+            message: "Internal error".into(),
+            data: None,
+        })),
+        false
+    )]
+    #[case::server_error(
+        EngineBuildError::AttributesInsertionFailed(RpcError::err_resp(ErrorPayload {
+            code: -32000,
+            message: "EL busy".into(),
+            data: None,
+        })),
+        false
     )]
     #[case::transport(
         EngineBuildError::AttributesInsertionFailed(TransportErrorKind::custom_str("reset")),

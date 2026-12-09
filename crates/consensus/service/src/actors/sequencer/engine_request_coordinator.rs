@@ -675,14 +675,25 @@ where
                             Err(err) => {
                                 let severity = err.severity();
                                 let error = format!("{err:?}");
-                                result_tx
-                                    .send(Err(err))
-                                    .await
-                                    .map_err(|_| EngineError::ChannelClosed)?;
                                 let outcome = self
                                     .processor
                                     .handle_engine_task_error_severity(severity, error)
-                                    .await?;
+                                    .await;
+                                self.unsafe_head_tx.send_if_modified(|val| {
+                                    let new_head =
+                                        self.processor.engine_state().sync_state.unsafe_head();
+                                    if *val == new_head {
+                                        return false;
+                                    }
+                                    *val = new_head;
+                                    true
+                                });
+                                let send_res = result_tx
+                                    .send(Err(err))
+                                    .await
+                                    .map_err(|_| EngineError::ChannelClosed);
+                                let outcome = outcome?;
+                                send_res?;
                                 if self.is_shadow_active() && outcome == ResetOutcome::Reset {
                                     return Err(EngineError::ShadowInternalReset);
                                 }

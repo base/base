@@ -2,7 +2,7 @@ use std::{
     num::NonZeroU64,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -26,7 +26,7 @@ use rstest::rstest;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    ConductorError, L1OriginSelectorError, NodeActor, NodeOperatingMode, ResetReason,
+    BuildOutcome, ConductorError, L1OriginSelectorError, NodeActor, NodeOperatingMode, ResetReason,
     ScheduledTicker, SealState, SealStepError, SealStepOutcome, SequencerActor,
     SequencerActorError, SequencerAdminQuery, SequencerConfig, ShadowFunding,
     UnsafePayloadGossipClientError, UnsealedPayloadHandle,
@@ -903,6 +903,84 @@ async fn test_abandoned_seal_is_dropped_and_rebuilds_on_unsafe_head(#[case] acti
         cancellation_token.cancel();
     }
     actor_task.await.unwrap().unwrap();
+}
+
+/// When engine insertion fails with an invalid forkchoice state on an uncommitted seal, the actor
+/// must reset the engine before answering a pending stop so callers observe the post-reset head.
+#[tokio::test(start_paused = true)]
+async fn test_seal_insert_invalid_forkchoice_resets_engine_before_stop_response() {
+    let sealed_parent = head_at_with_hash(10, B256::with_last_byte(10));
+    let reorged_head = head_at_with_hash(8, B256::with_last_byte(8));
+    let mut actor = test_actor();
+    let cancellation_token = actor.cancellation_token.clone();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let reset_done = Arc::new(AtomicBool::new(false));
+    let reset_done_for_reset = Arc::clone(&reset_done);
+    let reset_done_for_head = Arc::clone(&reset_done);
+
+    let mut client = MockSequencerEngineClient::new();
+    client
+        .expect_reset_engine_forkchoice()
+        .times(1)
+        .with(mockall::predicate::eq(ResetReason::SequencerStartup))
+        .return_once(|_| Ok(()));
+    client
+        .expect_reset_engine_forkchoice()
+        .times(1)
+        .with(mockall::predicate::eq(ResetReason::InsertForkchoiceInvalid))
+        .return_once(move |_| {
+            reset_done_for_reset.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+    client.expect_insert_unsafe_payload().times(1).return_once(|_| {
+        Err(EngineClientError::InsertError(InsertTaskError::ForkchoiceUpdateFailed(
+            SynchronizeTaskError::InvalidForkchoiceState,
+        )))
+    });
+    client.expect_get_unsafe_head().times(2).returning(move || {
+        Ok(if reset_done_for_head.load(Ordering::SeqCst) { reorged_head } else { sealed_parent })
+    });
+
+    let rollup_config = Arc::new(RollupConfig { block_time: 2, ..Default::default() });
+    let mut sealer = PayloadSealer::new(envelope_on(sealed_parent));
+    sealer.state = SealState::Gossiped;
+    actor.sealer = Some(sealer);
+    actor.is_active = false;
+    actor.pending_stop = Some(stop_tx);
+    actor.engine_client = Arc::new(client);
+    actor.builder.rollup_config = Arc::clone(&rollup_config);
+    actor.rollup_config = rollup_config;
+
+    let actor_task = tokio::spawn(actor.start(()));
+    assert_eq!(stop_rx.await.unwrap().unwrap(), reorged_head.block_info.hash);
+    cancellation_token.cancel();
+    actor_task.await.unwrap().unwrap();
+}
+
+/// `PayloadBuilder::build_on` itself maps non-fatal `StartBuildError`s to `BuildOutcome::Deferred`
+/// so eager callers outside `handle_build_tick` also recover instead of failing the actor.
+#[tokio::test]
+async fn test_build_on_defers_non_fatal_start_build_error() {
+    let head = head_at_with_hash(10, B256::with_last_byte(10));
+    let mut client = MockSequencerEngineClient::new();
+    client.expect_start_build_block().times(1).return_once(|_| {
+        Err(EngineClientError::StartBuildError(BuildTaskError::EngineBuildError(
+            EngineBuildError::EngineSyncing,
+        )))
+    });
+    let mut origin_selector = MockOriginSelector::new();
+    origin_selector.expect_next_l1_origin().times(1).return_once(|_| Ok(BlockInfo::default()));
+
+    let mut actor = test_actor();
+    actor.builder.attributes_builder = TestAttributesBuilder {
+        attributes: vec![Ok(BasePayloadAttributes::default())],
+        ..Default::default()
+    };
+    actor.builder.engine_client = Arc::new(client);
+    actor.builder.origin_selector = origin_selector;
+
+    let outcome = actor.builder.build_on(head, None).await.unwrap();
+    assert!(matches!(outcome, BuildOutcome::Deferred));
 }
 
 #[tokio::test]

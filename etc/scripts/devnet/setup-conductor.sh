@@ -212,37 +212,36 @@ check_existing_cluster() {
       done
       echo "cluster already formed; leader is ${leader:-unknown}"
       warn_paused_conductors
-      echo ""
-      echo "=== Conductor cluster setup complete ==="
-      exit 0
+      return 0
     fi
     echo "Membership on $url has $voters voter(s): $response"
   done
+  return 1
 }
 
 echo ""
 echo "=== Checking for an existing cluster ==="
-check_existing_cluster
+if ! check_existing_cluster; then
+  echo ""
+  echo "=== Waiting for op-conductor-0 leadership ==="
+  wait_for_leader "$CONDUCTOR0_URL" "op-conductor-0"
 
-echo ""
-echo "=== Waiting for op-conductor-0 leadership ==="
-wait_for_leader "$CONDUCTOR0_URL" "op-conductor-0"
+  echo ""
+  echo "=== Adding sequencer-1 as Raft voter ==="
+  add_voter "sequencer-1" "$CONDUCTOR1_RAFT_ADDR"
 
-echo ""
-echo "=== Adding sequencer-1 as Raft voter ==="
-add_voter "sequencer-1" "$CONDUCTOR1_RAFT_ADDR"
+  echo ""
+  echo "=== Adding sequencer-2 as Raft voter ==="
+  add_voter "sequencer-2" "$CONDUCTOR2_RAFT_ADDR"
 
-echo ""
-echo "=== Adding sequencer-2 as Raft voter ==="
-add_voter "sequencer-2" "$CONDUCTOR2_RAFT_ADDR"
+  echo ""
+  echo "=== Verifying cluster membership ==="
+  verify_membership
 
-echo ""
-echo "=== Verifying cluster membership ==="
-verify_membership
-
-echo ""
-echo "=== Ensuring op-conductor-0 is resumed ==="
-ensure_resumed
+  echo ""
+  echo "=== Ensuring op-conductor-0 is resumed ==="
+  ensure_resumed
+fi
 
 echo ""
 echo "=== Starting the leader's sequencer ==="

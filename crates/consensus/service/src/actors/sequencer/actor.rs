@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use base_common_genesis::{BaseFeature, RollupConfig};
 use base_common_rpc_types_engine::PayloadReady;
 use base_consensus_derive::AttributesBuilder;
+use base_consensus_engine::{InsertTaskError, SynchronizeTaskError};
 use base_consensus_rpc::SequencerAdminAPIError;
 use base_protocol::{L2BlockInfo, to_system_config_from_payload};
 use tokio::{
@@ -579,6 +580,19 @@ where
                 {
                     warn!(target: "sequencer", error = ?error, "Engine cannot insert the sealed payload, rebuilding on the unsafe head");
                     self.sealer = None;
+                    if matches!(
+                        error,
+                        InsertTaskError::ForkchoiceUpdateFailed(
+                            SynchronizeTaskError::InvalidForkchoiceState
+                                | SynchronizeTaskError::UnexpectedPayloadStatus(_)
+                        )
+                    ) && let Err(reset_err) = self
+                        .engine_client
+                        .reset_engine_forkchoice(ResetReason::InsertForkchoiceInvalid)
+                        .await
+                    {
+                        warn!(target: "sequencer", error = ?reset_err, "Failed to reset engine after uninsertable seal forkchoice error");
+                    }
                     self.respond_pending_stop().await;
                     build_ticker.reset_immediately();
                 } else {
@@ -770,22 +784,12 @@ where
         build_ticker: &mut ScheduledTicker,
         shadow_funding: Option<ShadowFunding>,
     ) -> Result<(), SequencerActorError> {
-        let result = if pipeline.pending_build_parent.is_some() {
+        if pipeline.pending_build_parent.is_some() {
             self.start_pending_child_build(pipeline, build_ticker, shadow_funding).await
         } else if pipeline.next_payload_to_seal.is_some() {
             self.advance_seal_or_rebuild(pipeline, build_ticker, shadow_funding).await
         } else {
             self.build_fresh(pipeline, build_ticker, shadow_funding).await
-        };
-        match result {
-            Err(SequencerActorError::EngineError(EngineClientError::StartBuildError(err)))
-                if !err.is_fatal() =>
-            {
-                warn!(target: "sequencer", error = ?err, "Recoverable build start error, rebuilding on the unsafe head");
-                self.schedule_build_outcome(BuildOutcome::Deferred, pipeline, build_ticker);
-                Ok(())
-            }
-            result => result,
         }
     }
 }
