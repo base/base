@@ -34,8 +34,9 @@ since its last delivered batch; the copy then asks for a reload of its peers' po
 `base_mempoolSnapshot(after)` serves a page of the mempool, in `On`, once
 it is loaded (`Mempool::is_loaded`), to a starting copy that loads it: the transactions whose
 hash is above `after`, by hash, as `ValidatedTransaction` (`TransactionValidity::from(&Validity)`
-is the inverse of `Validity::from(&TransactionValidity)`), until their encodings, which hex
-doubles, reach half of `MAX_MESSAGE_BYTES`, and `next`, where the next page starts. A sender's
+is the inverse of `Validity::from(&TransactionValidity)`), until their JSON reaches
+`MAX_MESSAGE_BYTES`, and `next`, where the next page starts. A page holds at least one
+transaction, so it stays under the 160 MB response a reth node answers. A sender's
 transactions may span pages: the loading copy parks a later nonce until the page with the
 earlier one lands. Off or not loaded yet, it answers
 `-32002`, so a starting copy never loads another starting one, itself included. It hands out
