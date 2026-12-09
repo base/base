@@ -270,8 +270,7 @@ where
         Builder: BlockBuilder<Primitives = Evm::Primitives>,
         <<Builder::Executor as BlockExecutor>::Evm as AlloyEvm>::DB: Database,
     {
-        let chain_gas_limit = builder.evm_mut().block().gas_limit();
-        let block_gas_limit = self.block_gas_limit(chain_gas_limit);
+        let block_gas_limit = self.block_gas_limit(builder.evm_mut().block().gas_limit());
         let block_da_limit = self.builder_config.da_config.max_da_block_size();
         let tx_da_limit = self.builder_config.da_config.max_da_tx_size();
         let block_uncompressed_limit = self.builder_config.max_uncompressed_block_size;
@@ -384,21 +383,9 @@ where
             let payer_auth = base_tx.map_or(0, IntrinsicGas::payer_auth_cost_of);
             let tx_da_size = pooled.da_size();
             let tx_reserved_gas = tx.gas_limit().saturating_add(payer_auth);
-            // No block of this chain can hold a transaction that reserves more gas than the
-            // chain's block gas limit, so it leaves the pool. The DA limits and the builder's own
-            // gas limit are set at run time, so going over them is not final.
-            if tx_reserved_gas > chain_gas_limit {
-                leave_out(
-                    &mut selection,
-                    Some((
-                        "block_gas_limit_exceeded",
-                        "transaction reserves more gas than the block gas limit",
-                        true,
-                    )),
-                );
-                continue;
-            }
             // Integer tests before the tip, whose price needs the transaction's compressed size.
+            // None is final: the block gas limit comes with each payload's attributes, and the
+            // DA limits and the builder's own gas limit are set at run time.
             if info.is_tx_over_limits(
                 tx_da_size,
                 block_gas_limit,

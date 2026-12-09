@@ -720,6 +720,34 @@ async fn once_on_a_transaction_over_the_da_limit_waits_for_it_to_rise() -> eyre:
     Ok(())
 }
 
+/// A transaction that reserves more gas than one payload's gas limit is left out and stays
+/// pooled: the limit comes with each payload, and the next one with room includes it.
+#[tokio::test]
+async fn once_on_a_transaction_over_a_payload_gas_limit_waits_for_room() -> eyre::Result<()> {
+    let (instance, mempool, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let signer = &driver.fund_accounts(1, ONE_ETH).await?[0];
+    let tx = driver
+        .create_transaction()
+        .with_signer(signer)
+        .with_to(Address::random())
+        .with_gas_limit(1_500_000)
+        .build()
+        .await;
+    let hashes = submit(&driver, vec![(&tx, Vec::new())]).await?;
+
+    let small = instance.driver().await?.with_gas_limit(1_000_000);
+    let block = small.build_new_block().await?;
+    assert!(included(&block, &hashes).is_empty());
+    let id = BlockNumHash::new(block.header.number, block.header.hash);
+    assert!(reaches(&mempool, id).await);
+    assert!(mempool.get(&hashes[0]).is_some(), "the pool keeps it");
+
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), hashes);
+    Ok(())
+}
+
 /// A transaction whose nonce a deposit of the same block used fails, with the rest of its lane
 /// left out of that block; the next one of its lane joins the next block. The transaction
 /// leaves the pool either way: refused by the build at its parent, or removed when the block
