@@ -39,13 +39,13 @@ base-common-rpc-types.workspace = true
 base-common-consensus.workspace = true
 tokio = { workspace = true, features = ["time"] }
 tracing = { workspace = true, features = ["std"] }
-reqwest = { workspace = true, features = ["json"] }
 clap = { workspace = true, features = ["derive", "env"] }
 alloy-consensus = { workspace = true, features = ["std"] }
 coins-bip39 = { workspace = true, features = ["english"] }
 alloy-signer-ledger = { workspace = true, optional = true }
 alloy-primitives = { workspace = true, features = ["std"] }
 alloy-rpc-types-eth = { workspace = true, features = ["std"] }
+reqwest = { workspace = true, default-features = true, features = ["json"] }
 
 [dev-dependencies]
 serde = { workspace = true, features = ["derive"] }

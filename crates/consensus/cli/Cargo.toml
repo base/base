@@ -47,8 +47,8 @@ alloy-rpc-types-engine.workspace = true
 alloy-chains = { workspace = true, features = ["std"] }
 
 # networking
-reqwest.workspace = true
 discv5 = { workspace = true, features = ["libp2p"] }
+reqwest = { workspace = true, default-features = true }
 libp2p = { workspace = true, features = ["secp256k1", "macros", "tokio", "tcp", "noise", "gossipsub", "ping", "yamux", "identify"] }
 
 # cli

@@ -16,8 +16,8 @@ use std::{
     time::Duration,
 };
 
-use alloy_transport_http::reqwest::{self, Method, StatusCode};
 use chrono::{DateTime, Datelike, Utc};
+use reqwest::{self, Method, StatusCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use tokio::{process::Command, sync::oneshot};
@@ -278,6 +278,7 @@ impl GateSettings {
         // Never follow redirects: requests carry a bearer token, execute is a
         // non-idempotent POST, and only the configured base URL is trusted.
         let http = reqwest::Client::builder()
+            .tls_backend_rustls()
             .timeout(self.timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
