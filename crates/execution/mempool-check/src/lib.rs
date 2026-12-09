@@ -4,7 +4,7 @@ mod state;
 pub use state::{State, StateError};
 
 mod head;
-pub use head::{Head, HeadError, StateDatabase};
+pub use head::{Head, HeadError};
 
 mod validity;
 pub use validity::{
