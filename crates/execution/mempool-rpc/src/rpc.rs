@@ -67,9 +67,9 @@ pub trait BuilderApi {
     ) -> RpcResult<InsertResponse>;
 
     /// A page of the mempool, for a starting copy that loads it: the transactions whose hash
-    /// is above `after`, by hash, until their encodings, which hex doubles, reach half of
-    /// [`MAX_MESSAGE_BYTES`], and where the next page starts. Refused while the mempool is off
-    /// or not loaded yet.
+    /// is above `after`, by hash, until their JSON reaches [`MAX_MESSAGE_BYTES`], and where the
+    /// next page starts. A page holds at least one transaction, so its JSON stays under the
+    /// 160 MB a reth node answers. Refused while the mempool is off or not loaded yet.
     ///
     /// It hands out the whole pool, like the inserts it trusts: serve this API to the other
     /// copies and the ingress only, never to the public.
@@ -165,8 +165,20 @@ impl BuilderApiServer for BuilderApiImpl {
                 ));
             }
         };
-        let (records, next) = mempool.page(after, MAX_MESSAGE_BYTES / 2);
-        let txs = records.iter().map(|record| ValidatedTransaction::from(&*record.tx)).collect();
+        // A transaction's JSON is longer than its raw bytes, so this page holds every
+        // transaction the JSON bound below can take.
+        let (records, mut next) = mempool.page(after, MAX_MESSAGE_BYTES);
+        let (mut txs, mut bytes) = (Vec::with_capacity(records.len()), 0);
+        for (taken, record) in records.iter().enumerate() {
+            let tx = ValidatedTransaction::from(&*record.tx);
+            // Plus one for the comma that separates it from the next.
+            bytes += serde_json::to_vec(&tx).map_or(0, |json| json.len()) + 1;
+            if bytes > MAX_MESSAGE_BYTES && taken > 0 {
+                next = Some(records[taken - 1].tx.hash());
+                break;
+            }
+            txs.push(tx);
+        }
         Ok(MempoolSnapshot { txs, next })
     }
 }
