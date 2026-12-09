@@ -83,8 +83,8 @@ pub enum Predicate {
 /// Why submitted predicates are refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ValidityError {
-    /// A storage mask that is empty or not one run of bits.
-    #[error("storage predicate {index} does not mask one run of bits")]
+    /// A storage mask that is empty or not one run of whole bytes.
+    #[error("storage predicate {index} does not mask one run of whole bytes")]
     SplitMask {
         /// Position of the predicate.
         index: usize,
@@ -438,9 +438,10 @@ mod tests {
         let refused = |predicates: Vec<Predicate>| Validity { predicates, signature: None }.conds();
         let ok = storage(0xff, 1);
         assert_eq!(
-            refused(vec![ok, storage(0xf0f0, 0)]),
+            refused(vec![ok, storage(0xff00ff, 0)]),
             Err(ValidityError::SplitMask { index: 1 })
         );
+        assert_eq!(refused(vec![storage(0xf, 0)]), Err(ValidityError::SplitMask { index: 0 }));
         assert_eq!(refused(vec![storage(0, 0)]), Err(ValidityError::SplitMask { index: 0 }));
         assert_eq!(
             refused(vec![ok, storage(0xff, 0x100)]),

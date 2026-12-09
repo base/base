@@ -41,7 +41,8 @@ impl Waiters {
     }
 
     /// Removes and returns the transactions whose condition a write from `old` to `new` makes
-    /// true. The cost follows how many it returns.
+    /// true. It visits each field filed under the key (at most 528, see [`base_mempool::Field`])
+    /// and the conditions the write flips.
     pub fn wake(&mut self, old: U256, new: U256) -> Vec<Arc<Wakeable<PooledTx>>> {
         let mut flipped = Vec::new();
         self.conds.flips(old, new, &mut flipped);

@@ -761,9 +761,9 @@ fn subject(index: usize) -> Subject {
         4..8 => Subject::Nonce(ADDRESSES[index - 4]),
         8 => Subject::Storage(slot(0), Field::FULL),
         9 => Subject::Storage(slot(0), Field::new(8, 8).unwrap()),
-        10 => Subject::Storage(slot(0), Field::new(0, 4).unwrap()),
+        10 => Subject::Storage(slot(0), Field::new(0, 8).unwrap()),
         11 => Subject::Storage(slot(1), Field::FULL),
-        12 => Subject::Storage(slot(1), Field::new(0, 4).unwrap()),
+        12 => Subject::Storage(slot(1), Field::new(0, 8).unwrap()),
         13 => Subject::Number,
         _ => Subject::Timestamp,
     }
