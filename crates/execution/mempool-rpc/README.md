@@ -117,8 +117,9 @@ Predicates remain builder-side metadata, not on-chain consensus rules: a holder
 can still strip the entire sidecar and submit the underlying plain transaction.
 This feature prevents unauthorized predicate attachment, not all sandwich attacks.
 
-`ValidityAuthorization::validate_recovered` reuses the sender already recovered at raw
-ingress, including the builder's own `base_sendRawTransactionValidity` endpoint.
+`ValidityAuthorization::validate_recovered` takes the transaction recovered at raw ingress
+(`Recovered<T>`), including at the builder's own `base_sendRawTransactionValidity` endpoint,
+so the sender, chain ID and hash it checks come from one transaction.
 `base_insertValidatedTransactionsV2` trusts the ingress to verify signatures
 and only checks the local mode against signature presence. It does not recover either
 the envelope sender or the sidecar signer again; restrict this endpoint to the ingress.

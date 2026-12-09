@@ -1,6 +1,6 @@
 //! RPC implementation for transaction submission, status queries, and pool management.
 
-use alloy_consensus::{BlockHeader, Transaction, Typed2718};
+use alloy_consensus::{BlockHeader, Typed2718};
 use alloy_primitives::{Address, Bytes, TxHash, U64, U128, U256};
 use alloy_rpc_types_eth::error::EthRpcErrorCode;
 use base_common_chains::{BaseFeature, Upgrades};
@@ -489,9 +489,7 @@ where
 
         let signed = validity.validity_signature.is_some();
         let validity = ValidityAuthorization::validate_recovered(
-            transaction.sender(),
-            transaction.chain_id(),
-            *transaction.hash(),
+            transaction.transaction(),
             validity,
             self.validity_signature_mode,
         )

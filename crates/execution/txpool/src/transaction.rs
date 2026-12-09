@@ -706,9 +706,7 @@ where
 mod tests {
     use std::sync::Arc;
 
-    use alloy_consensus::{
-        SignableTransaction, Transaction as AlloyTransaction, TxEip1559, transaction::Recovered,
-    };
+    use alloy_consensus::{SignableTransaction, TxEip1559, transaction::Recovered};
     use alloy_eips::eip2718::Encodable2718;
     use alloy_primitives::{Address, Bytes, TxKind, U256};
     use alloy_signer::SignerSync;
@@ -1132,9 +1130,7 @@ mod tests {
         let tx = BasePooledTransaction::recover_raw_transaction(&signed.encoded_2718()).unwrap();
         let authorize = |tx: &BasePooledTransaction| {
             ValidityAuthorization::validate_recovered(
-                tx.sender(),
-                AlloyTransaction::chain_id(tx),
-                *tx.hash(),
+                tx.transaction(),
                 TransactionValidity {
                     validity: tx.validity_predicates().cloned().collect(),
                     validity_signature: tx.validity_signature(),

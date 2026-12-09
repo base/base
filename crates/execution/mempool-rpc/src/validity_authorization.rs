@@ -1,5 +1,9 @@
 //! Sender authorization for off-chain validity predicates.
 
+use alloy_consensus::{
+    Transaction,
+    transaction::{Recovered, TxHashRef},
+};
 use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::{SolStruct, eip712_domain};
 
@@ -42,14 +46,11 @@ impl ValidityAuthorizationError {
 pub struct ValidityAuthorization;
 
 impl ValidityAuthorization {
-    /// Validates a sidecar at raw ingress for the transaction `transaction_hash` on `chain_id`
-    /// (`None` for deposits and unprotected legacy transactions), whose `sender` the caller
-    /// recovered from the transaction's signature. Never use this for a sender supplied on the
-    /// wire.
-    pub fn validate_recovered(
-        sender: Address,
-        chain_id: Option<u64>,
-        transaction_hash: B256,
+    /// Validates a sidecar at raw ingress for `transaction`, whose signer was recovered from its
+    /// signature: the sender, the chain ID (`None` for deposits and unprotected legacy
+    /// transactions) and the hash the signature binds all come from that one transaction.
+    pub fn validate_recovered<T: Transaction + TxHashRef>(
+        transaction: &Recovered<T>,
         sidecar: TransactionValidity,
         mode: ValiditySignatureMode,
     ) -> Result<TransactionValidity, ValidityAuthorizationError> {
@@ -57,15 +58,16 @@ impl ValidityAuthorization {
         if mode != ValiditySignatureMode::Off
             && let Some(signature) = &sidecar.validity_signature
         {
-            let chain_id = chain_id.ok_or(ValidityAuthorizationError::MissingChainId)?;
+            let chain_id =
+                transaction.chain_id().ok_or(ValidityAuthorizationError::MissingChainId)?;
             if signature.normalize_s().is_some() {
                 return Err(ValidityAuthorizationError::InvalidSignature);
             }
-            let digest = Self::signing_hash(chain_id, transaction_hash, &sidecar.validity);
+            let digest = Self::signing_hash(chain_id, *transaction.tx_hash(), &sidecar.validity);
             let signer = signature
                 .recover_address_from_prehash(&digest)
                 .map_err(|_| ValidityAuthorizationError::InvalidSignature)?;
-            if signer != sender {
+            if signer != transaction.signer() {
                 return Err(ValidityAuthorizationError::InvalidSignature);
             }
         }
@@ -142,21 +144,6 @@ mod tests {
     use super::*;
     use crate::{ValidityOperator, ValidityPredicateKind};
 
-    /// Validates `sidecar` for `tx` as raw ingress does.
-    fn validate(
-        tx: &Recovered<BaseTransactionSigned>,
-        sidecar: TransactionValidity,
-        mode: ValiditySignatureMode,
-    ) -> Result<TransactionValidity, ValidityAuthorizationError> {
-        ValidityAuthorization::validate_recovered(
-            tx.signer(),
-            tx.inner().chain_id(),
-            tx.inner().tx_hash(),
-            sidecar,
-            mode,
-        )
-    }
-
     /// `signed` with its sender recovered from its signature.
     fn recover(signed: BaseTransactionSigned) -> Recovered<BaseTransactionSigned> {
         signed.try_into_recovered().unwrap()
@@ -167,7 +154,7 @@ mod tests {
         predicates: &[ValidityPredicate],
         signature: Option<&Signature>,
     ) -> Result<(), ValidityAuthorizationError> {
-        validate(
+        ValidityAuthorization::validate_recovered(
             tx,
             TransactionValidity {
                 validity: predicates.to_vec(),
@@ -296,7 +283,7 @@ mod tests {
             Err(ValidityAuthorizationError::MissingChainId),
         );
         assert!(
-            validate(
+            ValidityAuthorization::validate_recovered(
                 &tx,
                 TransactionValidity { validity: predicates(), validity_signature: Some(signature) },
                 ValiditySignatureMode::Off,
@@ -453,7 +440,7 @@ mod tests {
         let tx = transaction(&signer, 8453, 0);
         let predicates = predicates();
         let signature = signed.then(|| sign(&signer, &tx, &predicates));
-        let result = validate(
+        let result = ValidityAuthorization::validate_recovered(
             &tx,
             TransactionValidity { validity: predicates, validity_signature: signature },
             mode,
@@ -480,7 +467,9 @@ mod tests {
                 validity: predicates.clone(),
                 validity_signature: Some(signature),
             };
-            let validity = validate(&tx, sidecar, ValiditySignatureMode::Off).unwrap();
+            let validity =
+                ValidityAuthorization::validate_recovered(&tx, sidecar, ValiditySignatureMode::Off)
+                    .unwrap();
             assert_eq!(validity.validity_signature, Some(signature));
             assert_eq!(validity.validity, predicates);
         }
@@ -495,7 +484,7 @@ mod tests {
         let predicates = predicates();
         let signature = sign(&PrivateKeySigner::random(), &tx, &predicates);
         assert_eq!(
-            validate(
+            ValidityAuthorization::validate_recovered(
                 &tx,
                 TransactionValidity { validity: predicates, validity_signature: Some(signature) },
                 mode
