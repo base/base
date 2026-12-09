@@ -719,6 +719,32 @@ fn nonce_free_transactions_use_their_one_time_id() {
     assert_eq!(refuse(submit(encode(eoa(sequenced)))), malformed);
 }
 
+/// A nonce a block already consumed is refused for good by the check, for every type that
+/// takes the account nonce; a nonce-free transaction takes none.
+#[test]
+fn a_consumed_nonce_is_refused() {
+    let mut state = funded();
+    state.set_nonce(alice().address(), 4);
+    let classic = |nonce| submit(sign(&alice(), TxEip1559 { nonce, ..eip1559() }));
+    assert_eq!(
+        refuse_with(&check(), &head(), &state, classic(3)),
+        Invalid::NonceTooLow { nonce: 3, next: 4 }
+    );
+    assert!(run(&head(), &state, classic(4)).is_ok());
+    let base = |nonce_sequence| submit(encode(eoa(TxBase { nonce_sequence, ..base_tx() })));
+    assert_eq!(
+        refuse_with(&check(), &head(), &state, base(3)),
+        Invalid::NonceTooLow { nonce: 3, next: 4 }
+    );
+    assert!(run(&head(), &state, base(4)).is_ok());
+    let nonce_free = TxBase {
+        nonce_key: TxBaseConstants::NONCE_KEY_MAX,
+        valid_before: NOW_MS + 1_000,
+        ..base_tx()
+    };
+    assert!(run(&head(), &state, submit(encode(eoa(nonce_free)))).is_ok());
+}
+
 #[test]
 fn recorded_one_time_ids_are_refused_until_they_expire() {
     let tx = TxBase {

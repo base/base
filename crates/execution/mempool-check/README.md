@@ -21,7 +21,10 @@ converting them, then the fee cap against the protocol's minimum base fee, the c
 the other stateless rules of the type, and last the
 signatures of the sender, the payer and the predicates. `check` runs it first, then the rules
 of the head (the predicates' expiry, forks, gas, DA footprint), then reads state. A node in front of the pool calls
-`shape` alone to refuse what every pool would refuse, without a head. An account the
+`shape` alone to refuse what every pool would refuse, without a head. A nonce below the
+sender's account nonce is refused for good (`Invalid::NonceTooLow`) as soon as the sender is
+read, as the pool would, so a flood of used nonces costs the check workers, not the pool's
+single writer. An account the
 transaction charges that cannot pay for it alone at the head is refused for now
 (`Retryable::InsufficientFunds`), before the transaction reaches the pool and before the
 subjects of its predicates are read, so one nobody pays for costs its accounts' reads only. An

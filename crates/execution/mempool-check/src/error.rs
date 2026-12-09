@@ -33,6 +33,14 @@ pub enum Invalid {
     /// The nonce is `u64::MAX`, which can never be consumed (EIP-2681).
     #[error("nonce cannot be consumed")]
     NonceSaturated,
+    /// The nonce is below the sender's account nonce at the head: a block already consumed it.
+    #[error("nonce too low: next nonce {next}, tx nonce {nonce}")]
+    NonceTooLow {
+        /// The transaction's nonce.
+        nonce: u64,
+        /// The sender's account nonce.
+        next: u64,
+    },
     /// A contract creation whose init code exceeds the limit (EIP-3860).
     #[error("init code too large")]
     InitCodeTooLarge,

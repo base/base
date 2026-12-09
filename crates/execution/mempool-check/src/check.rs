@@ -334,6 +334,7 @@ impl Check {
         }
 
         let account = reader.account(sender)?;
+        Self::check_nonce(tx.nonce(), account.nonce)?;
         if account.code_hash.has_code() {
             let code = reader.code(sender)?;
             if !(head.has(BaseFeature::Eip7702) && Self::is_delegation(&code)) {
@@ -414,6 +415,9 @@ impl Check {
         Self::check_da_footprint(head, raw)?;
 
         let account = reader.account(sender)?;
+        if !nonce_free {
+            Self::check_nonce(tx.nonce_sequence, account.nonce)?;
+        }
         if shaped.delegation.is_some() && account.code_hash.has_code() {
             let code = reader.code(sender)?;
             if !DelegationEffect::can_replace_code(&code) {
@@ -474,6 +478,16 @@ impl Check {
         }
         if tip < self.config.min_priority_fee {
             return Err(Invalid::PriorityFeeBelowMinimum.into());
+        }
+        Ok(())
+    }
+
+    /// A nonce below the sender's account nonce `next` was consumed by a block. The pool has
+    /// the same rule; refusing here, on a check worker, keeps a flood of used nonces off the
+    /// pool's single writer.
+    const fn check_nonce(nonce: u64, next: u64) -> Result<(), Invalid> {
+        if nonce < next {
+            return Err(Invalid::NonceTooLow { nonce, next });
         }
         Ok(())
     }
