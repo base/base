@@ -35,8 +35,8 @@ pub struct Jobs {
     stopping: bool,
 }
 
-/// The queue in front of the check workers. Submissions are bounded, and refused or kept
-/// waiting when it is full; rechecks are not, since they are bounded by the pool, and go first.
+/// The queue in front of the check workers. Submissions are bounded, and kept waiting when it
+/// is full; rechecks are not, since they are bounded by the pool, and go first.
 #[derive(Debug)]
 pub struct CheckQueue {
     jobs: Mutex<Jobs>,
@@ -55,20 +55,9 @@ impl CheckQueue {
         }
     }
 
-    /// Queues a submission job, or gives it back if the queue is full or stopping.
-    pub fn submit(&self, job: CheckJob) -> Result<(), CheckJob> {
-        match self.room.try_acquire() {
-            Ok(place) => {
-                place.forget();
-                self.push(job)
-            }
-            Err(_) => Err(job),
-        }
-    }
-
     /// Queues a submission job once the queue has room for it, or gives it back if stopping or
     /// still full at `deadline`.
-    pub async fn submit_waiting(&self, job: CheckJob, deadline: Instant) -> Result<(), CheckJob> {
+    pub async fn submit(&self, job: CheckJob, deadline: Instant) -> Result<(), CheckJob> {
         match tokio::time::timeout_at(deadline.into(), self.room.acquire()).await {
             Ok(Ok(place)) => {
                 place.forget();
@@ -244,7 +233,7 @@ impl Worker {
 mod tests {
     use super::*;
 
-    fn submit() -> CheckJob {
+    fn job() -> CheckJob {
         CheckJob::Submit { txs: Vec::new(), received: Instant::now(), reply: oneshot::channel().0 }
     }
 
@@ -253,21 +242,22 @@ mod tests {
     }
 
     /// Submissions beyond the bound are given back until a worker takes one; checks again are
-    /// never refused, and go first; stopping refuses everything.
-    #[test]
-    fn the_queue_bounds_submissions_only() {
+    /// never refused, and go first; stopping refuses everything. A deadline of now takes a
+    /// free place but does not wait for one.
+    #[tokio::test]
+    async fn the_queue_bounds_submissions_only() {
         let queue = CheckQueue::new(NonZeroUsize::MIN);
-        assert!(queue.submit(submit()).is_ok());
-        assert!(queue.submit(submit()).is_err(), "full");
+        assert!(queue.submit(job(), Instant::now()).await.is_ok());
+        assert!(queue.submit(job(), Instant::now()).await.is_err(), "full");
         queue.recheck(Vec::new());
         queue.recheck(Vec::new());
         assert!(matches!(queue.next(), Some(CheckJob::Recheck(_))));
         assert!(matches!(queue.next(), Some(CheckJob::Recheck(_))));
         assert!(matches!(queue.next(), Some(CheckJob::Submit { .. })));
-        assert!(queue.submit(submit()).is_ok(), "room again");
+        assert!(queue.submit(job(), Instant::now()).await.is_ok(), "room again");
 
         queue.stop();
-        assert!(queue.submit(submit()).is_err());
+        assert!(queue.submit(job(), later()).await.is_err());
         assert!(queue.next().is_none());
     }
 
@@ -276,20 +266,23 @@ mod tests {
     #[tokio::test]
     async fn a_waiting_submission_gets_the_next_free_place() {
         let queue = Arc::new(CheckQueue::new(NonZeroUsize::MIN));
-        assert!(queue.submit(submit()).is_ok());
+        assert!(queue.submit(job(), Instant::now()).await.is_ok());
         let waiting = tokio::spawn({
             let queue = Arc::clone(&queue);
-            async move { queue.submit_waiting(submit(), later()).await.is_ok() }
+            async move { queue.submit(job(), later()).await.is_ok() }
         });
         tokio::task::yield_now().await;
         assert!(!waiting.is_finished(), "full");
         assert!(matches!(queue.next(), Some(CheckJob::Submit { .. })));
         assert!(waiting.await.unwrap(), "queued once a worker took a job");
-        assert!(queue.submit(submit()).is_err(), "the waiter took the free place");
+        assert!(
+            queue.submit(job(), Instant::now()).await.is_err(),
+            "the waiter took the free place"
+        );
 
         let waiting = tokio::spawn({
             let queue = Arc::clone(&queue);
-            async move { queue.submit_waiting(submit(), later()).await.is_ok() }
+            async move { queue.submit(job(), later()).await.is_ok() }
         });
         tokio::task::yield_now().await;
         queue.stop();
@@ -300,14 +293,12 @@ mod tests {
     #[tokio::test]
     async fn a_waiting_submission_gives_up_at_its_deadline() {
         let queue = CheckQueue::new(NonZeroUsize::MIN);
-        assert!(queue.submit(submit()).is_ok());
+        assert!(queue.submit(job(), Instant::now()).await.is_ok());
         let deadline = Instant::now() + core::time::Duration::from_millis(50);
-        let waited = tokio::time::timeout(
-            core::time::Duration::from_secs(5),
-            queue.submit_waiting(submit(), deadline),
-        )
-        .await
-        .expect("the wait ends at its deadline");
+        let waited =
+            tokio::time::timeout(core::time::Duration::from_secs(5), queue.submit(job(), deadline))
+                .await
+                .expect("the wait ends at its deadline");
         assert!(waited.is_err(), "still full");
         assert!(Instant::now() >= deadline, "it waited until the deadline");
     }
