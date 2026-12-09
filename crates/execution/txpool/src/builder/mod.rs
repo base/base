@@ -6,8 +6,5 @@ pub use rpc::{
     MAX_VALIDATED_INSERT_BATCH, is_already_imported_rejection,
 };
 
-mod shadow;
-pub use shadow::{ShadowBatch, ShadowMetrics};
-
 mod metrics;
 pub use metrics::Metrics as BuilderApiMetrics;

@@ -17,8 +17,6 @@ pub mod config;
 pub use config::{BuilderStateProvider, ResourceMeteringConfig};
 mod mempool;
 pub use mempool::{MempoolSelection, Rejection};
-mod shadow;
-pub use shadow::{ShadowBuild, ShadowBuilds, ShadowMetrics};
 
 mod source;
 pub use source::PoolSource;

@@ -41,8 +41,7 @@ use reth_payload_builder_primitives::PayloadBuilderError;
 use reth_payload_primitives::{BuildNextEnv, BuiltPayloadExecutedBlock};
 use reth_payload_util::{NoopPayloadTransactions, PayloadTransactions};
 use reth_primitives_traits::{
-    BlockBody, HeaderTy, NodePrimitives, SealedHeader, SealedHeaderFor, SignedTransaction, TxTy,
-    WithEncoded,
+    HeaderTy, NodePrimitives, SealedHeader, SealedHeaderFor, SignedTransaction, TxTy, WithEncoded,
 };
 use reth_revm::{database::StateProviderDatabase, db::State, witness::ExecutionWitnessRecord};
 use reth_storage_api::{BlockReader, StateProvider, StateProviderFactory, errors::ProviderError};
@@ -586,7 +585,6 @@ impl<Txs> Builder<'_, Txs> {
         // 3. if mem pool transactions are requested we execute them
         let mut resting = None;
         let mut dormancy = None;
-        let mut shadow_included = None;
         if !ctx.attributes().no_tx_pool() {
             let cancelled = if let PoolSource::Mempool(mempool) = &source {
                 // The system calls and deposits, a few accounts, may make Parked transactions
@@ -599,12 +597,6 @@ impl<Txs> Builder<'_, Txs> {
                     system_writes.as_ref(),
                 )?
             } else {
-                // In shadow mode the mempool builds the same block on a thread of its own.
-                if let PoolSource::Shadow(shadow) = &source {
-                    let gas_limit = ctx.block_gas_limit(builder.evm_mut().block().gas_limit());
-                    let attributes = ctx.mempool_attributes(&info, gas_limit, &mut builder);
-                    shadow_included = shadow.start(ctx.parent().hash(), attributes);
-                }
                 // Parked transactions stay dormant in the pool across blocks, from Denim on, when
                 // the pool runs dormancy and no other build owns its index. The transitions hold
                 // the system calls and deposits applied on top of the parent state.
@@ -717,12 +709,6 @@ impl<Txs> Builder<'_, Txs> {
             block_access_list,
         } = debug_span!("finish_payload", block_num)
             .in_scope(|| builder.finish(state_provider, state_root))?;
-
-        if let Some(included) = shadow_included {
-            let sequencer_txs = ctx.attributes().sequencer_transactions().len();
-            let pool_txs = block.body().transaction_hashes_iter().skip(sequencer_txs).copied();
-            let _ = included.send(pool_txs.collect());
-        }
 
         let sealed_block = Arc::new(block.sealed_block().clone());
         debug!(target: "payload_builder", id=%ctx.payload_id(), sealed_block_header = ?sealed_block.header(), "sealed built block");

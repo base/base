@@ -1,8 +1,6 @@
-//! The new mempool on a running node. In shadow mode its head follows the node, each block it
-//! converts agrees with the node's state, the node keeps building once it stopped, and it gets
-//! the builder's inserts next to the node's own pool. Once on, it answers the inserts, v2 with
-//! typed verdicts and the leader bit, the node's own pool refuses every transaction, and the
-//! blocks are built from it.
+//! The new mempool on a running node. Once on, its head follows the node, each block it converts
+//! agrees with the node's state, it answers the inserts, v2 with typed verdicts and the leader
+//! bit, the node's own pool refuses every transaction, and the blocks are built from it.
 
 use core::time::Duration;
 use std::sync::{
@@ -85,15 +83,11 @@ async fn instance_with(
         .build()
         .await?;
     let mempool = match instance.builder_config().mempool.get() {
-        Some(MempoolMode::Shadow(mempool) | MempoolMode::On(mempool)) => mempool.clone(),
+        Some(MempoolMode::On(mempool)) => mempool.clone(),
         mode => panic!("the payload service starts the mempool, not {mode:?}"),
     };
     let chain = Arc::clone(probe.0.get().expect("the node started"));
     Ok((instance, mempool, chain))
-}
-
-async fn shadow_instance() -> eyre::Result<(LocalInstance, Mempool, Arc<dyn ChainSource>)> {
-    instance(MempoolFlag::Shadow).await
 }
 
 /// `tx` with `validity`, as the forwarding node sends it to builders.
@@ -197,15 +191,16 @@ async fn reaches(mempool: &Mempool, id: BlockNumHash) -> bool {
 }
 
 #[tokio::test]
-async fn the_shadow_head_follows_the_node() -> eyre::Result<()> {
-    let (instance, mempool, _) = shadow_instance().await?;
+async fn once_on_the_head_follows_the_node() -> eyre::Result<()> {
+    let (instance, mempool, _) = instance(MempoolFlag::On).await?;
     let driver = instance.driver().await?;
     let accounts = driver.fund_accounts(3, ONE_ETH).await?;
 
     for signer in &accounts {
-        let tx = driver.create_transaction().with_signer(signer).send().await?;
+        let tx = transfer(&driver, signer, 1, Address::random(), 1).await;
+        let hashes = submit(&driver, vec![(&tx, Vec::new())]).await?;
         let block = driver.build_new_block().await?;
-        assert!(block.transactions.hashes().any(|hash| hash == *tx.tx_hash()));
+        assert_eq!(included(&block, &hashes), hashes);
         let id = BlockNumHash::new(block.header.number, block.header.hash);
         assert!(reaches(&mempool, id).await, "the pool stays at {:?}", mempool.head().id());
     }
@@ -217,18 +212,19 @@ async fn the_shadow_head_follows_the_node() -> eyre::Result<()> {
 /// the block's state.
 #[tokio::test]
 async fn converted_blocks_agree_with_the_node_state() -> eyre::Result<()> {
-    let (instance, mempool, chain) = shadow_instance().await?;
+    let (instance, mempool, chain) = instance(MempoolFlag::On).await?;
     let driver = instance.driver().await?;
     let accounts = driver.fund_accounts(4, ONE_ETH).await?;
     for signer in &accounts {
-        let mut sent = Vec::new();
+        let mut txs = Vec::new();
         let next = driver.provider().get_transaction_count(signer.address()).await?;
         for nonce in next..next + 3 {
             let tx = driver.create_transaction().with_signer(signer).with_nonce(nonce);
-            sent.push(*tx.with_to(Address::random()).send().await?.tx_hash());
+            txs.push(tx.with_to(Address::random()).build().await);
         }
+        let hashes = submit(&driver, txs.iter().map(|tx| (tx, Vec::new())).collect()).await?;
         let block = driver.build_new_block().await?;
-        assert!(sent.iter().all(|sent| block.transactions.hashes().any(|hash| hash == *sent)));
+        assert_eq!(included(&block, &hashes), hashes);
     }
 
     let tip = driver.latest().await?.header.number;
@@ -257,22 +253,6 @@ async fn converted_blocks_agree_with_the_node_state() -> eyre::Result<()> {
     assert!(chain.block(driver.latest().await?.header.hash).is_some(), "the tip is in memory");
     assert!(checked >= 2, "only {checked} blocks in memory");
     assert!(mempool.audit().expect("the pool runs").is_ok());
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_node_keeps_building_once_the_shadow_pool_stopped() -> eyre::Result<()> {
-    let (instance, mempool, _) = shadow_instance().await?;
-    mempool.stop();
-    let driver = instance.driver().await?;
-    let accounts = driver.fund_accounts(2, ONE_ETH).await?;
-
-    for signer in &accounts {
-        let tx = driver.create_transaction().with_signer(signer).send().await?;
-        let block = driver.build_new_block().await?;
-        assert!(block.transactions.hashes().any(|hash| hash == *tx.tx_hash()));
-    }
-    assert!(mempool.audit().is_none(), "the pool stays stopped");
     Ok(())
 }
 
@@ -369,69 +349,6 @@ async fn once_on_v2_answers_each_verdict_and_the_leader_bit() -> eyre::Result<()
 
     leader.store(true, Ordering::Relaxed);
     assert_eq!(v2(Vec::new()).await?, InsertResponse { leader: true, verdicts: Vec::new() });
-    Ok(())
-}
-
-#[tokio::test]
-async fn in_shadow_both_pools_get_each_insert() -> eyre::Result<()> {
-    let (instance, mempool, _) = shadow_instance().await?;
-    let driver = instance.driver().await?;
-    let accounts = driver.fund_accounts(1, ONE_ETH).await?;
-    let chain_id = driver.provider().get_chain_id().await?;
-    let (hash, tx) = validated(&driver, &accounts[0], chain_id).await;
-    let (foreign_hash, foreign) = validated(&driver, &accounts[0], chain_id + 1).await;
-
-    let answers = insert(&driver, vec![tx, foreign]).await?;
-    assert_eq!(answers[0], Value::Null, "the node's pool answers");
-    message(&answers[1]);
-    assert!(driver.provider().get_transaction_by_hash(hash).await?.is_some());
-
-    let mut held = false;
-    for _ in 0..500 {
-        held = mempool.get(&hash).is_some();
-        if held {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(held, "the mempool gets the insert too");
-    assert!(mempool.get(&foreign_hash).is_none(), "and refuses what the node's pool refused");
-    Ok(())
-}
-
-/// What the builder RPC refuses itself, here predicates without the signature its policy
-/// requires, never reaches the mempool: shadow compares the two pools alone.
-#[tokio::test]
-async fn in_shadow_the_mempool_does_not_get_what_the_rpc_refused() -> eyre::Result<()> {
-    let rpc = BuilderApiExtensionConfig::default()
-        .with_validity_signature_mode(ValiditySignatureMode::Required);
-    let (instance, mempool, _) =
-        instance_with(MempoolFlag::Shadow, default_node_config(), rpc).await?;
-    let driver = instance.driver().await?;
-    let accounts = driver.fund_accounts(2, ONE_ETH).await?;
-    let unsigned = transfer(&driver, &accounts[0], 1, Address::random(), 1).await;
-    let plain = transfer(&driver, &accounts[1], 1, Address::random(), 1).await;
-    let waits = ValidityPredicate::Balance {
-        address: accounts[0].address(),
-        op: ValidityOperator::GreaterThanOrEqual,
-        value: U256::ZERO,
-    };
-    let (unsigned_hash, unsigned) = wire(&unsigned, vec![waits]);
-    let (plain_hash, plain) = wire(&plain, Vec::new());
-
-    let answers = insert(&driver, vec![unsigned, plain]).await?;
-    message(&answers[0]);
-    assert_eq!(answers[1], Value::Null);
-    let mut held = false;
-    for _ in 0..500 {
-        held = mempool.get(&plain_hash).is_some();
-        if held {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(held, "the mempool gets what the RPC passed");
-    assert!(mempool.get(&unsigned_hash).is_none(), "and not what it refused");
     Ok(())
 }
 

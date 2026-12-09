@@ -92,7 +92,7 @@ loaded), `reload_requests` by cause (`gap`, `shed`), and `ready_latency`: the
 seconds from a submission to its admission as Ready, the delay the pool adds before a build
 can take the transaction. Parked admissions and duplicates are left out: the first wait on the
 chain, the second were offered when they first came. `build_seconds` is the round trip of
-each `Mempool::build`. The node's shadow mode records its own metrics, next to its code.
+each `Mempool::build`.
 
 ## Transaction events
 
@@ -102,17 +102,15 @@ one: `TXPOOL_PENDING` or `TXPOOL_QUEUED` for a new transaction as it is filed,
 `TXPOOL_REPLACED`, and `TXPOOL_DROPPED` with a reason when it leaves for any cause but
 inclusion, which the builder journals. A sequencer's journal is open only while it leads, so
 of the copies only the leader's pool writes them; the journal's bounded queue drops what it
-cannot take, and counts it, so the pool never waits. A shadow pool journals nothing
-(`MempoolConfig::journal`): its node's own pool does.
+cannot take, and counts it, so the pool never waits.
 
 ## API
 
 The node uses `Mempool` (`start`, `submit`, `build`, `report`, `chain_changed`, the reads,
 `stop`) with `MempoolConfig`, `Threads` and `StartError`; it implements `ChainSource` and
 builds `ChainBlock`s; it gets `Verdict`s, `TxRecord`s, and `BuildView`s of `Candidate`s for
-its `BuildAttributes`. The node keeps the pool in a `MempoolMode` (`Off`, `Shadow` next to
-its own pool, or `On`, building the blocks), set once in a `SharedMempool` after the pool
-started. The other public types are the actor's parts.
+its `BuildAttributes`. The node keeps the pool in a `MempoolMode` (`Off`, or `On`, building
+the blocks), set once in a `SharedMempool` after the pool started. The other public types are the actor's parts.
 
 ## Testing
 
@@ -122,8 +120,8 @@ re-admission, the walk bound, deep gaps, forgotten blocks, fork activation (also
 reorg), blocks during checks, failed state reads, builds (also on a parent the node dropped),
 reports and the wake index. A stress test races them all and audits the read table against the
 pool after every chain move. `tests/journal.rs`, its own binary since the journal is
-process-global, checks the events while the journal is open and their absence while it is closed or the pool
-is a shadow.
+process-global, checks the events while the journal is open and their absence while it is
+closed.
 
 `cargo bench -p base-mempool-actor --features test-utils` measures admission throughput through
 the workers and the actor, the latency of a build on a full pool with and without 40k

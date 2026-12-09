@@ -227,9 +227,8 @@ pub struct Args {
     )]
     pub manifest_precheck_enabled: bool,
 
-    /// How the node runs `base-mempool`: `off`; `shadow`, next to the node's own pool, which
-    /// builds the blocks; or `on`, building the blocks while the node's own pool refuses every
-    /// transaction.
+    /// How the node runs `base-mempool`: `off`; or `on`, building the blocks while the node's own
+    /// pool refuses every transaction.
     #[arg(long = "mempool.mode", value_enum, default_value_t = MempoolFlag::Off)]
     pub mempool_mode: MempoolFlag,
 
@@ -465,12 +464,8 @@ mod tests {
             "the journal's flag still names the consensus node"
         );
 
-        let neither = parse(&[
-            "--mempool.mode",
-            "shadow",
-            "--builder.consensus-url",
-            "http://localhost:9545",
-        ]);
+        let neither =
+            parse(&["--mempool.mode", "off", "--builder.consensus-url", "http://localhost:9545"]);
         assert_eq!(neither.leadership_config(Some(in_process)).unwrap(), None);
 
         let zero = CommandParser::try_parse_from([
@@ -569,17 +564,15 @@ mod tests {
         let parsed = CommandParser::parse_from([
             "builder",
             "--mempool.mode",
-            "shadow",
+            "on",
             "--mempool.workers",
             "2",
         ]);
         let config = convert(parsed.args);
-        assert_eq!(config.mempool_flag, MempoolFlag::Shadow);
+        assert_eq!(config.mempool_flag, MempoolFlag::On);
         assert_eq!(config.mempool_workers.get(), 2);
 
-        let on = CommandParser::parse_from(["builder", "--mempool.mode", "on"]);
-        assert_eq!(on.args.mempool_mode, MempoolFlag::On);
-        assert!(CommandParser::try_parse_from(["builder", "--mempool.mode", "both"]).is_err());
+        assert!(CommandParser::try_parse_from(["builder", "--mempool.mode", "shadow"]).is_err());
         assert!(CommandParser::try_parse_from(["builder", "--mempool.workers", "0"]).is_err());
     }
 

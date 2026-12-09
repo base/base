@@ -93,8 +93,8 @@ impl BuilderApiExtensionArgs {
 /// Extension that registers the Builder API RPC module (`base_insertValidatedTransaction`).
 ///
 /// Its configuration controls predicate limits and validity-signature authorization.
-/// Ordinary validated transactions remain available in all modes. The new mempool, in shadow
-/// mode, gets every insert too; once on, it answers them.
+/// Ordinary validated transactions remain available in all modes. With the new mempool on, it
+/// answers them.
 #[derive(Debug, Clone)]
 pub struct BuilderApiExtension {
     config: BuilderApiExtensionConfig,

@@ -78,24 +78,6 @@ async fn the_pool_journals_transitions_only_while_the_journal_is_open() {
     wait_for_len(&capture, 6);
     assert_eq!(journal(&capture)[5..], [(hash_of(&last), TransactionEventType::Pending)]);
 
-    // A shadow pool writes nothing, even while the journal is open: its node's pool does.
-    let config = MempoolConfig {
-        workers: NonZeroUsize::new(1).unwrap(),
-        journal: false,
-        ..MempoolConfig::new(CHAIN_ID)
-    };
-    let (shadow, shadow_threads) =
-        Mempool::start(config, Arc::clone(&chain) as Arc<dyn ChainSource>)
-            .expect("the shadow mempool starts");
-    assert_eq!(shadow.submit(vec![first.clone()]).await, vec![Verdict::Held]);
-    shadow.build(tip, chain.attributes_after(tip)).expect("the shadow mempool runs");
-    let after = transfer(&alice, 4, 2 * GWEI, GWEI);
-    assert_eq!(mempool.submit(vec![after.clone()]).await, vec![Verdict::Held]);
-    wait_for_len(&capture, 7);
-    assert_eq!(journal(&capture)[6..], [(hash_of(&after), TransactionEventType::Pending)]);
-    shadow.stop();
-    shadow_threads.join().expect("no shadow mempool thread panicked");
-
     mempool.stop();
     threads.join().expect("no mempool thread panicked");
 }

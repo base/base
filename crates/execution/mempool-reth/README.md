@@ -46,11 +46,7 @@ alone, and reads nothing else:
 `RethMempool::start` starts the pool at the canonical head, joins its threads on a node
 task, and calls `chain_changed` on every canonical state notification, a lagged one too:
 the call carries nothing, so a missed notification loses nothing. On graceful shutdown it
-stops the pool.
-
-When `critical`, a panic in the pool stops the node. Otherwise it is logged and the pool
-stays stopped while the node runs: builds get no pool transactions and submissions are
-answered busy.
+stops the pool. A panic in the pool stops the node.
 
 ## Testing
 

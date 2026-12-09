@@ -4531,7 +4531,6 @@ dependencies = [
  "iai-callgrind",
  "metrics",
  "metrics-exporter-prometheus",
- "metrics-util",
  "moka",
  "parking_lot",
  "reth-basic-payload-builder",

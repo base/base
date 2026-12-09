@@ -12,8 +12,7 @@ built payloads against consensus rules. Also provides data availability configur
 `BaseDAConfig` for fee calculation.
 
 `BasePayloadBuilder::with_source` sets where builds take their pool transactions from, as a
-`PoolSource` that `PoolSource::start` makes from the node's mempool mode: the node's own pool
-(`Node`), the same compared with the new mempool (`Shadow`), or the new mempool
+`PoolSource` made from the node's mempool mode: the node's own pool (`Node`) or the new mempool
 (`base-mempool-actor`, `Mempool`). From the mempool,
 `BasePayloadBuilderCtx::execute_mempool_transactions` asks it for the Ready transactions at
 the parent and executes them through a `MempoolSelection`. Each write a transaction (or a
@@ -27,18 +26,7 @@ next block. Every candidate's conditions on state are checked against the block'
 before it executes: one an earlier write falsified is left out, with the rest of its lane. A
 transaction that fails execution is reported to the mempool, and one that resource metering
 excludes for good, or that the rejection cache holds, is refused, so it leaves the mempool
-instead of staying Ready. The old loop builds the block in every other mode.
-
-In shadow mode the old loop builds the block, and `ShadowBuilds` compares it with the
-mempool's, on a thread of its own: it asks the mempool for the same build, then counts the
-block's pool transactions in `ShadowMetrics::shadow_included` (`mempool_shadow_included`) by
-`status`: `offered` by that build, or else their status in the mempool when compared, `ready`
-(offered too late), `parked` (such as one the block's own writes woke) or `absent` (such as
-one that reached the node's pool first; read once the block is sealed, so a real miss counts
-as `absent` if the mempool already applied the block), and logs one it did not offer at most once a second.
-The live build hands it the request and, once the block is sealed, its pool transactions, and
-never waits on it: a request that finds the thread busy is dropped and counted in
-`shadow_dropped`.
+instead of staying Ready. The old loop builds the block from the node's own pool.
 
 ## Benchmarks
 
