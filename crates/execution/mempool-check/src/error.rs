@@ -78,9 +78,6 @@ pub enum Invalid {
     /// An EIP-7702 transaction without authorizations.
     #[error("empty authorization list")]
     EmptyAuthorizationList,
-    /// More authorizations than the pool can name accounts for.
-    #[error("more than {} authorizations", crate::Check::MAX_AUTHORIZATIONS)]
-    TooManyAuthorizations,
     /// A forwarded Base transaction whose authorized sender is not the forwarded one.
     #[error("forwarded sender does not authorize the transaction")]
     SenderMismatch,

@@ -20,7 +20,7 @@ pub struct Config {
     pub regular: BudgetLimits,
     /// Limits of the validity budget.
     pub validity: BudgetLimits,
-    /// Most transactions naming one account, in any role: sender, sponsor, EIP-7702 authority.
+    /// Most transactions naming one account, as sender or sponsor.
     /// The default, 16, is reth's per sender (`--txpool.max-account-slots`) and also the
     /// node's default per paying account (`--rollup.mempool-payer-limit`), which counts
     /// sponsors. One cap for every role, because admission and every funding change walk all

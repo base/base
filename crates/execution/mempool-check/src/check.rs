@@ -16,7 +16,7 @@ use base_execution_base_tx::{
     TransactionAuthorizer,
 };
 use base_mempool::{
-    Accounts, Charge, Checked, Cond, Facts, FactsError, Fees, MAX_ACCOUNTS, Slot, Subject, Window,
+    Accounts, Charge, Checked, Cond, Facts, FactsError, Fees, Slot, Subject, Window,
 };
 use revm::{
     context_interface::cfg::gas::calculate_initial_tx_gas,
@@ -63,11 +63,6 @@ pub struct Check {
 }
 
 impl Check {
-    /// Most authorizations an EIP-7702 transaction may carry: each names an account, and the
-    /// sender takes one of the [`MAX_ACCOUNTS`] a transaction may name. Bounding the list also
-    /// bounds the signatures one submission makes the check recover.
-    pub const MAX_AUTHORIZATIONS: usize = MAX_ACCOUNTS - 1;
-
     /// A check with the node policy `config`.
     pub const fn new(config: CheckConfig) -> Self {
         Self { config }
@@ -230,13 +225,8 @@ impl Check {
         if tx.max_priority_fee_per_gas().is_some_and(|tip| tip > tx.max_fee_per_gas()) {
             return Err(FactsError::TipAboveFeeCap.into());
         }
-        if let Some(authorizations) = tx.authorization_list() {
-            if authorizations.is_empty() {
-                return Err(Invalid::EmptyAuthorizationList);
-            }
-            if authorizations.len() > Self::MAX_AUTHORIZATIONS {
-                return Err(Invalid::TooManyAuthorizations);
-            }
+        if tx.authorization_list().is_some_and(|authorizations| authorizations.is_empty()) {
+            return Err(Invalid::EmptyAuthorizationList);
         }
         let sender = match submission.sender {
             Some(sender) => sender,
@@ -281,9 +271,7 @@ impl Check {
     /// Reduces a legacy, EIP-2930, EIP-1559 or EIP-7702 transaction.
     ///
     /// The sender pays gas, L1 and operator fees, and the value, which the protocol requires
-    /// up front; the lane is the account nonce. The authorities an EIP-7702 transaction would
-    /// delegate at the head are named so that their other transactions see the nonce and code
-    /// changes it makes.
+    /// up front; the lane is the account nonce.
     fn reduce_classic<T: Transaction, S: State + ?Sized>(
         &self,
         head: &Head,
@@ -337,47 +325,10 @@ impl Check {
             coinbase_tip: U256::ZERO,
             l1_units: head.l1_units(raw),
         };
-        // The funds rule of `check` on the sender, the one account a classic transaction takes
-        // from, before any authority is recovered: a transaction its sender cannot pay for costs
-        // no signature recovery.
-        let needed = fees.cost(tx.value(), true, true, &head.prices());
-        if needed > account.balance {
-            let available = account.balance;
-            return Err(Retryable::InsufficientFunds { account: sender, needed, available }.into());
-        }
-
-        // The authorities of the authorizations execution applies: on this chain or any, with a
-        // valid signature, on the authority's current nonce, over no code but a delegation. One
-        // it would skip names nobody, so a replayed authorization cannot fill its authority's
-        // quota. The first applicable one per authority counts; the sender is already named.
-        let mut others: Vec<Charge> = Vec::new();
-        for authorization in tx.authorization_list().unwrap_or_default() {
-            let chain_id = authorization.chain_id();
-            if !chain_id.is_zero() && *chain_id != U256::from(self.config.chain_id) {
-                continue;
-            }
-            let Ok(authority) = authorization.recover_authority() else { continue };
-            if authority == sender || others.iter().any(|other| other.account == authority) {
-                continue;
-            }
-            let state = reader.account(authority)?;
-            if authorization.nonce != state.nonce {
-                continue;
-            }
-            if state.code_hash.has_code() && !Self::is_delegation(&reader.code(authority)?) {
-                continue;
-            }
-            others.push(Charge { account: authority, value: U256::ZERO });
-        }
-
         Ok(Reduced {
             slot: Slot::Nonce(tx.nonce()),
             fees,
-            accounts: Accounts {
-                sender: Charge { account: sender, value: tx.value() },
-                sponsor: None,
-                others,
-            },
+            accounts: Accounts::sender(sender, tx.value()),
             window: Window::ANY,
         })
     }
@@ -454,11 +405,7 @@ impl Check {
                 coinbase_tip,
                 l1_units: head.l1_units(raw),
             },
-            accounts: Accounts {
-                sender: Charge { account: sender, value: U256::ZERO },
-                sponsor,
-                others: Vec::new(),
-            },
+            accounts: Accounts { sender: Charge { account: sender, value: U256::ZERO }, sponsor },
             window: Window {
                 first_ms: tx.valid_after_ms(),
                 last_ms: tx.last_valid_ms().unwrap_or(u64::MAX),

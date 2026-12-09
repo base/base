@@ -14,10 +14,6 @@ pub const MAX_CONDITIONS: usize = u8::MAX as usize + 1 - 4;
 /// budget bounds the conditions the pool holds, and so the conditions a build can meet.
 pub const COND_BYTES: u32 = (size_of::<LiveCond>() + size_of::<(U256, CondRef)>()) as u32;
 
-/// Most accounts one transaction may name. Each named account is charged and counts toward
-/// that account's transaction cap, and funding walks each one.
-pub const MAX_ACCOUNTS: usize = 16;
-
 /// Fee terms are clamped to this bound before ranking. A fee per gas this high can never be
 /// funded, so the clamp changes no outcome, and it keeps every rank computation exact in `i128`.
 pub const MAX_RANK_TERM: u128 = 1 << 120;
@@ -130,22 +126,22 @@ pub struct Charge {
     pub value: U256,
 }
 
-/// Every account a transaction names, by role. The sender pays the value it sends and the
-/// coinbase tip; the fee payer (the sponsor, or else the sender) pays gas, L1 and operator fees.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The accounts a transaction names: its sender and, if any, its sponsor. The sender pays the
+/// value it sends and the coinbase tip; the fee payer (the sponsor, or else the sender) pays gas,
+/// L1 and operator fees. An account a transaction only touches, such as an EIP-7702 authority,
+/// is not named: a block that changes it updates its own transactions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Accounts {
     /// The sender.
     pub sender: Charge,
     /// The account paying the fees instead of the sender, if any.
     pub sponsor: Option<Charge>,
-    /// Other named accounts, such as authorities that pay nothing.
-    pub others: Vec<Charge>,
 }
 
 impl Accounts {
-    /// A sender paying for itself and naming no other account.
+    /// A sender paying for itself.
     pub const fn sender(account: Address, value: U256) -> Self {
-        Self { sender: Charge { account, value }, sponsor: None, others: Vec::new() }
+        Self { sender: Charge { account, value }, sponsor: None }
     }
 }
 
@@ -178,12 +174,9 @@ pub enum FactsError {
     /// The gas limit is zero.
     #[error("zero gas limit")]
     ZeroGasLimit,
-    /// Two charges name the same account.
+    /// The sponsor is the sender.
     #[error("account charged twice")]
     DuplicateAccount,
-    /// More than [`MAX_ACCOUNTS`] named accounts.
-    #[error("too many accounts")]
-    TooManyAccounts,
     /// More than [`MAX_CONDITIONS`] user conditions.
     #[error("too many conditions")]
     TooManyConditions,
@@ -205,7 +198,7 @@ pub struct Facts {
     size: u32,
     slot: Slot,
     fees: Fees,
-    /// The sender first, then the sponsor if any, then the other named accounts.
+    /// The sender first, then the sponsor if any.
     charges: Vec<Charge>,
     sponsored: bool,
     window: Window,
@@ -237,19 +230,12 @@ impl Facts {
         if fees.gas_limit == 0 {
             return Err(FactsError::ZeroGasLimit);
         }
+        if accounts.sponsor.is_some_and(|sponsor| sponsor.account == accounts.sender.account) {
+            return Err(FactsError::DuplicateAccount);
+        }
         let sponsored = accounts.sponsor.is_some();
-        let mut charges = Vec::with_capacity(2 + accounts.others.len());
-        charges.push(accounts.sender);
-        charges.extend(accounts.sponsor);
-        charges.extend(accounts.others);
-        if charges.len() > MAX_ACCOUNTS {
-            return Err(FactsError::TooManyAccounts);
-        }
-        for (index, charge) in charges.iter().enumerate() {
-            if charges[..index].iter().any(|other| other.account == charge.account) {
-                return Err(FactsError::DuplicateAccount);
-            }
-        }
+        let charges: Vec<Charge> =
+            core::iter::once(accounts.sender).chain(accounts.sponsor).collect();
         if window.first_ms > window.last_ms {
             return Err(FactsError::EmptyWindow);
         }
@@ -410,7 +396,6 @@ mod tests {
         let accounts = Accounts {
             sender: Charge { account: ALICE, value: U256::from(7) },
             sponsor: Some(Charge { account: BOB, value: U256::ZERO }),
-            others: Vec::new(),
         };
         let facts = facts_of(accounts, Window::ANY, &[]).unwrap();
         assert_eq!((facts.sender(), facts.fee_payer()), (ALICE, BOB));
@@ -422,14 +407,10 @@ mod tests {
     }
 
     #[test]
-    fn named_accounts_are_distinct_and_bounded() {
+    fn the_sponsor_is_not_the_sender() {
         let mut accounts = Accounts::sender(ALICE, U256::ZERO);
-        accounts.others = vec![Charge { account: ALICE, value: U256::ZERO }];
-        assert_eq!(facts_of(accounts.clone(), Window::ANY, &[]), Err(FactsError::DuplicateAccount));
-        accounts.others = (1..MAX_ACCOUNTS as u8 + 1)
-            .map(|i| Charge { account: Address::repeat_byte(i), value: U256::ZERO })
-            .collect();
-        assert_eq!(facts_of(accounts, Window::ANY, &[]), Err(FactsError::TooManyAccounts));
+        accounts.sponsor = Some(Charge { account: ALICE, value: U256::ZERO });
+        assert_eq!(facts_of(accounts, Window::ANY, &[]), Err(FactsError::DuplicateAccount));
     }
 
     #[test]

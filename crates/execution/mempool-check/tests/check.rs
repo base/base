@@ -278,53 +278,16 @@ fn eip7702(authorization_list: Vec<SignedAuthorization>) -> TxEip7702 {
     }
 }
 
-/// The authorities an EIP-7702 transaction can delegate are named, each once, so their own
-/// transactions see the nonce and code it changes. Authorizations execution would skip
-/// (another chain, a bad signature) name nobody.
+/// An EIP-7702 transaction names its sender alone: an authority is only touched, and a block
+/// that lands the transaction updates the authority's own transactions. So any number of
+/// authorizations costs no signature recovery and fills no other account's cap.
 #[test]
-fn eip7702_names_its_authorities() {
-    let (carol, dave) = (signer(0xc0), signer(0xd0));
-    let mut forged = authorization(&dave, CHAIN_ID);
-    forged =
-        SignedAuthorization::new_unchecked(forged.strip_signature(), 0, U256::ZERO, U256::ZERO);
-    let list = vec![
-        authorization(&carol, CHAIN_ID),
-        authorization(&carol, 0),
-        authorization(&alice(), CHAIN_ID),
-        authorization(&dave, 1),
-        forged,
-    ];
+fn eip7702_names_its_sender_alone() {
+    let list: Vec<_> = (0..20u8).map(|i| authorization(&signer(i + 1), CHAIN_ID)).collect();
     let checked = accept(submit(sign(&alice(), eip7702(list))));
     let accounts: Vec<Address> =
         checked.facts().charges().iter().map(|charge| charge.account).collect();
-    assert_eq!(accounts, vec![alice().address(), carol.address()]);
-    assert!(checked.reads().account(carol.address()).is_some());
-}
-
-/// An authorization names its authority only if execution would apply it at the head: its
-/// nonce is the authority's current nonce, and the authority holds no code but a delegation.
-/// A replayed or stale authorization names nobody, so it cannot fill another account's quota.
-#[test]
-fn eip7702_names_only_authorities_it_can_apply() {
-    let (carol, dave, erin, frank) = (signer(0xc0), signer(0xd0), signer(0xe0), signer(0xf0));
-    let mut state = funded();
-    state.set_nonce(carol.address(), 1);
-    state.set_nonce(dave.address(), 1);
-    state.set_code(erin.address(), Bytes::from_static(&[0x60, 0x00]));
-    let mut designator = vec![0xef, 0x01, 0x00];
-    designator.extend_from_slice(BOB.as_slice());
-    state.set_code(frank.address(), designator.into());
-    let list = vec![
-        authorization_at(&carol, CHAIN_ID, 0),
-        authorization_at(&dave, CHAIN_ID, 2),
-        authorization_at(&dave, CHAIN_ID, 1),
-        authorization(&erin, CHAIN_ID),
-        authorization(&frank, CHAIN_ID),
-    ];
-    let checked = run(&head(), &state, submit(sign(&alice(), eip7702(list)))).unwrap();
-    let accounts: Vec<Address> =
-        checked.facts().charges().iter().map(|charge| charge.account).collect();
-    assert_eq!(accounts, vec![alice().address(), dave.address(), frank.address()]);
+    assert_eq!(accounts, vec![alice().address()]);
 }
 
 #[test]
@@ -339,13 +302,6 @@ fn eip7702_rules() {
         refuse(submit(sign(&alice(), eip7702(Vec::new())))),
         Invalid::EmptyAuthorizationList
     );
-    let full: Vec<_> = (0..Check::MAX_AUTHORIZATIONS as u8)
-        .map(|i| authorization(&signer(i + 1), CHAIN_ID))
-        .collect();
-    assert_eq!(accept(submit(sign(&alice(), eip7702(full.clone())))).facts().charges().len(), 16);
-    let mut over = full;
-    over.push(authorization(&signer(0xee), CHAIN_ID));
-    assert_eq!(refuse(submit(sign(&alice(), eip7702(over)))), Invalid::TooManyAuthorizations);
 }
 
 #[test]
@@ -1008,44 +964,6 @@ fn funds_come_before_predicate_reads() {
         check().check(&head(), &NoStorage(MemoryState::default()), submission),
         Err(CheckError::Retryable(Retryable::InsufficientFunds { .. }))
     ));
-}
-
-/// State in which only Alice's account can be read.
-struct OnlyAlice(MemoryState);
-
-impl State for OnlyAlice {
-    fn account(&self, address: Address) -> Result<AccountState, StateError> {
-        if address != alice().address() {
-            return Err(StateError("unreadable".into()));
-        }
-        self.0.account(address)
-    }
-
-    fn code(&self, address: Address) -> Result<Bytes, StateError> {
-        self.0.code(address)
-    }
-
-    fn storage(&self, slot: StorageSlot) -> Result<U256, StateError> {
-        self.0.storage(slot)
-    }
-}
-
-/// The sender's funds come before an EIP-7702 transaction's authorities are recovered and
-/// read, so a transaction its sender cannot pay for costs no signature recovery.
-#[test]
-fn funds_come_before_authorities() {
-    let raw = sign(&alice(), eip7702(vec![authorization(&carol(), CHAIN_ID)]));
-    assert!(matches!(
-        check().check(&head(), &OnlyAlice(MemoryState::default()), submit(raw.clone())),
-        Err(CheckError::Retryable(Retryable::InsufficientFunds { .. }))
-    ));
-    assert!(
-        matches!(
-            check().check(&head(), &OnlyAlice(funded()), submit(raw)),
-            Err(CheckError::State(_))
-        ),
-        "a funded sender's authorities are read"
-    );
 }
 
 /// The predicates' signature is verified before any state read, so a forged one costs no read.
