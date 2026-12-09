@@ -64,7 +64,6 @@ impl RethBlock {
             timestamp_ms,
             // As the EVM config computes it: genesis has no base fee parameters to read.
             base_fee: spec.next_block_base_fee(header, timestamp).unwrap_or_default(),
-            tx_gas_limit: header.gas_limit(),
             prices: head.prices(),
             rules: upgrade as u64,
         };

@@ -52,7 +52,7 @@ the change that replaced it.
   returns a `BuildView`: the Ready transactions there, best first, with their standing, their
   lane, and their conditions on state, which a write earlier in the block can falsify. A lane
   one of whose transactions is left out of a block cannot follow in that block. The block's
-  environment is the builder's `BuildAttributes` (timestamp, per-transaction gas limit) over
+  environment is the builder's `BuildAttributes` (timestamp) over
   the parent's (number, base fee, rollup fee prices, rules). While the block executes, the
   builder takes `Mempool::waiters(key, parent)` on its first write to `key`: the Parked transactions
   that wait only on user conditions on state and whose first unmet one is on `key`, by

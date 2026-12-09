@@ -210,7 +210,7 @@ impl MemoryChain {
     /// What a builder sets in the child of `hash`.
     pub fn attributes_after(&self, hash: B256) -> BuildAttributes {
         let env = *self.blocks.lock().blocks[&hash].env();
-        BuildAttributes { timestamp_ms: env.timestamp_ms, tx_gas_limit: env.tx_gas_limit }
+        BuildAttributes { timestamp_ms: env.timestamp_ms }
     }
 
     fn insert(
@@ -238,7 +238,6 @@ impl MemoryChain {
             number: number + 1,
             timestamp_ms: timestamp_ms + BLOCK_TIME_MS,
             base_fee: BASE_FEE,
-            tx_gas_limit: GAS_LIMIT,
             prices: head.prices(),
             rules: upgrade as u64,
         };

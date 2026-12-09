@@ -97,11 +97,7 @@ impl Actor {
             };
             self.sync(parent);
         }
-        let env = Env {
-            timestamp_ms: request.attributes.timestamp_ms,
-            tx_gas_limit: request.attributes.tx_gas_limit,
-            ..*self.head_block().env()
-        };
+        let env = Env { timestamp_ms: request.attributes.timestamp_ms, ..*self.head_block().env() };
         let fx = self.pool.set_env(env);
         self.absorb(fx);
         let txs: Vec<Candidate> = self

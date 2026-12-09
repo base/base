@@ -16,7 +16,7 @@ use crate::{
 pub enum CondKind {
     /// The fee cap against the base fee: waits with [`Wait::BelowBaseFee`].
     BaseFee,
-    /// A condition the pool adds (fits a block, time window): waits with [`Wait::Condition`].
+    /// A condition the pool adds (its time window): waits with [`Wait::Condition`].
     Builtin,
     /// A condition the sender wrote: waits with [`Wait::Condition`].
     User,
