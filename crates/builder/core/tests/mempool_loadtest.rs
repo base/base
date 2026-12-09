@@ -38,12 +38,10 @@ use std::{
 
 use alloy_consensus::TxEip1559;
 use alloy_eips::eip2718::Encodable2718;
-use alloy_json_rpc::RpcError;
-use alloy_primitives::{Address, Bytes, TxHash, TxKind, U256, keccak256};
+use alloy_primitives::{Address, Bytes, TxHash, TxKind, U256};
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_client::RpcClient;
 use alloy_signer_local::PrivateKeySigner;
-use alloy_transport::TransportErrorKind;
 use base_builder_core::{
     BuilderApiExtension, BuilderApiExtensionArgs, BuilderApiExtensionConfig, BuilderConfig,
     MempoolFlag,
@@ -59,20 +57,18 @@ use base_mempool_actor::{Mempool, MempoolMode};
 use base_mempool_check::ValiditySignatureMode;
 use base_mempool_ingress::{Ingress, IngressConfig, IngressHandle, Limits};
 use base_mempool_rpc::{ValidityOperator, ValidityPredicate};
-use base_txpool_rpc::{
-    SendRawTransactionValidityConfig, SendRawTransactionValidityExtension,
-    SendRawTransactionValidityOptions,
-};
+use base_txpool_rpc::{SendRawTransactionValidityConfig, SendRawTransactionValidityExtension};
 use builds::{BUILD_SECONDS, EXECUTION_SECONDS, histogram, usage};
 use common::{percentile, transfer};
-use dashmap::DashMap;
+use load::{Generator, Sent, Tx, ms, send_all};
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use tokio::{runtime::Runtime, sync::Semaphore};
 use url::Url;
 
 #[path = "common/builds.rs"]
 mod builds;
 mod common;
+#[path = "common/load.rs"]
+mod load;
 
 const SEED: u64 = 0x10ad;
 const GWEI: u128 = 1_000_000_000;
@@ -84,8 +80,6 @@ const POOR: usize = 1_000;
 const FUNDING_GAS: u64 = 60_000;
 /// Input of an oversized transaction: above the 128 kibibytes a node accepts.
 const OVERSIZED: usize = 132 * 1024;
-/// Longest the generator waits for an answer.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// A step's pool has drained once it holds no more than this, or stops shrinking for
 /// [`STALLED`]: transactions that wait on a nonce gap or a fee never leave it.
 const DRAINED: usize = 2_000;
@@ -204,16 +198,8 @@ struct Plan {
     kind: Kind,
 }
 
-/// A signed transaction to send.
-#[derive(Debug)]
-struct Tx {
-    raw: Bytes,
-    validity: Option<Vec<ValidityPredicate>>,
-    kind: Kind,
-}
-
 impl Plan {
-    fn sign(&self) -> Tx {
+    fn sign(&self) -> Tx<Kind> {
         let raw = match self.kind {
             Kind::FeeTooLow | Kind::Oversized => {
                 let oversized = self.kind == Kind::Oversized;
@@ -250,7 +236,7 @@ impl Plan {
     }
 
     /// Signs `plans` on every core.
-    fn sign_all(plans: &[Self]) -> Vec<Tx> {
+    fn sign_all(plans: &[Self]) -> Vec<Tx<Kind>> {
         let threads = std::thread::available_parallelism().map_or(4, usize::from);
         let chunk = plans.len().div_ceil(threads).max(1);
         std::thread::scope(|scope| {
@@ -546,7 +532,7 @@ struct BlockRow {
 #[derive(Debug, Default)]
 struct Shared {
     /// When each transaction in flight or pooled was sent, and in which step.
-    sent: DashMap<TxHash, (usize, Instant)>,
+    sent: Arc<Sent>,
     /// Each included transaction's step and time from its send to its block.
     inclusions: Mutex<Vec<(usize, Duration)>>,
     blocks: Mutex<Vec<BlockRow>>,
@@ -615,125 +601,6 @@ impl Shared {
             tokio::time::sleep(SAMPLE_EVERY).await;
         }
     }
-}
-
-/// An answer to one transaction.
-#[derive(Debug)]
-struct Outcome {
-    hash: TxHash,
-    kind: Kind,
-    /// From when it was due to be sent to when its request went out: the generator's lag,
-    /// waiting for a connection included.
-    lag: Duration,
-    /// From when it was due to be sent to its answer.
-    latency: Duration,
-    /// Why it was refused, or `None` if it was held.
-    refusal: Option<String>,
-}
-
-impl Outcome {
-    fn held_valid(&self) -> bool {
-        self.kind == Kind::Valid && self.refusal.is_none()
-    }
-
-    /// Whether no verdict came: a timeout or a transport error.
-    fn lost(&self) -> bool {
-        self.refusal.as_deref().is_some_and(|why| why == "timeout" || why.starts_with("transport"))
-    }
-}
-
-/// Sends `txs` at `rate`, each when it is due whatever the answers to the earlier ones, with at
-/// most `connections` in flight: their answers, and how long the sending took.
-async fn send_all(
-    client: RpcClient,
-    txs: Vec<Tx>,
-    rate: u64,
-    connections: usize,
-    shared: Arc<Shared>,
-    step: usize,
-) -> (Vec<Outcome>, Duration) {
-    let start = Instant::now();
-    let slots = Arc::new(Semaphore::new(connections));
-    let mut answers = Vec::with_capacity(txs.len());
-    for (index, tx) in txs.into_iter().enumerate() {
-        let due = start + Duration::from_secs_f64(index as f64 / rate as f64);
-        tokio::time::sleep_until(due.into()).await;
-        let slot = Arc::clone(&slots).acquire_owned().await.expect("never closed");
-        let (client, shared) = (client.clone(), Arc::clone(&shared));
-        answers.push(tokio::spawn(async move {
-            let hash = keccak256(&tx.raw);
-            let lag = due.elapsed();
-            shared.sent.insert(hash, (step, due));
-            let refusal = submit(&client, &tx).await.err();
-            drop(slot);
-            if refusal.is_some() {
-                shared.sent.remove(&hash);
-            }
-            Outcome { hash, kind: tx.kind, lag, latency: due.elapsed(), refusal }
-        }));
-    }
-    let sending = start.elapsed();
-    let mut outcomes = Vec::with_capacity(answers.len());
-    for answer in answers {
-        outcomes.push(answer.await.expect("the request task ends"));
-    }
-    (outcomes, sending)
-}
-
-/// Sends `tx` through the method a user would, and answers why it was refused, if it was.
-async fn submit(client: &RpcClient, tx: &Tx) -> Result<(), String> {
-    let call = async {
-        match &tx.validity {
-            None => client.request::<_, TxHash>("eth_sendRawTransaction", (&tx.raw,)).await,
-            Some(validity) => {
-                let options = SendRawTransactionValidityOptions {
-                    validity: validity.clone(),
-                    validity_signature: None,
-                };
-                client.request("base_sendRawTransactionValidity", (&tx.raw, options)).await
-            }
-        }
-    };
-    match tokio::time::timeout(REQUEST_TIMEOUT, call).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(error)) => Err(reason(&error)),
-        Err(_) => Err("timeout".into()),
-    }
-}
-
-/// A refusal's code and message, numbers masked, so refusals group by reason.
-fn reason(error: &RpcError<TransportErrorKind>) -> String {
-    let (code, message) = match error {
-        RpcError::ErrorResp(payload) => (payload.code.to_string(), payload.message.to_string()),
-        other => ("transport:".into(), other.to_string()),
-    };
-    let message: String = message
-        .chars()
-        .take(120)
-        .map(|char| match char {
-            '0'..='9' => '#',
-            ',' => ';',
-            char => char,
-        })
-        .collect();
-    format!("{code} {message}")
-}
-
-/// The generator's runtime, shut down without blocking when dropped, as the test's own runtime
-/// does not allow blocking.
-#[derive(Debug)]
-struct Generator(Option<Runtime>);
-
-impl Drop for Generator {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.0.take() {
-            runtime.shutdown_background();
-        }
-    }
-}
-
-fn ms(duration: Duration) -> f64 {
-    duration.as_secs_f64() * 1e3
 }
 
 /// One step's results.
@@ -832,13 +699,7 @@ async fn ramp(flag: MempoolFlag, mode: Mode, workload: Workload) -> eyre::Result
     let started = Instant::now();
     let producer = tokio::spawn(Arc::clone(&shared).produce(driver, side.pool.clone(), started));
     let sampler = tokio::spawn(Arc::clone(&shared).sample());
-    let generator = Generator(Some(
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(params.generator_threads)
-            .thread_name("load-generator")
-            .enable_all()
-            .build()?,
-    ));
+    let generator = Generator::start(params.generator_threads)?;
     let client = RpcClient::builder().http(side.url.clone());
 
     let mut steps = format!("{}\n", Step::HEADER);
@@ -862,10 +723,9 @@ async fn ramp(flag: MempoolFlag, mode: Mode, workload: Workload) -> eyre::Result
         let (rss, cpu) = usage();
         shared.peak_rss.store(rss, Ordering::Relaxed);
         let (begin, window) = (started.elapsed(), Instant::now());
-        let send =
-            send_all(client.clone(), txs, rate, params.connections, Arc::clone(&shared), step);
-        let runtime = generator.0.as_ref().expect("running");
-        let (outcomes, sending) = runtime.spawn(send).await?;
+        let in_flight = Arc::clone(&shared.sent);
+        let send = send_all(client.clone(), txs, rate, params.connections, in_flight, step);
+        let (outcomes, sending) = generator.runtime().spawn(send).await?;
         side.drain(params.drain).await;
         let (rss_end, cpu_end) = usage();
         let end = started.elapsed();
@@ -883,7 +743,10 @@ async fn ramp(flag: MempoolFlag, mode: Mode, workload: Workload) -> eyre::Result
             valid,
             sending,
             held: outcomes.iter().filter(|outcome| outcome.refusal.is_none()).count(),
-            held_valid: outcomes.iter().filter(|outcome| outcome.held_valid()).count(),
+            held_valid: outcomes
+                .iter()
+                .filter(|outcome| outcome.kind == Kind::Valid && outcome.refusal.is_none())
+                .count(),
             errors: outcomes.iter().filter(|outcome| outcome.lost()).count(),
             lags: outcomes.iter().map(|outcome| outcome.lag).collect(),
             latencies: outcomes.iter().map(|outcome| outcome.latency).collect(),
