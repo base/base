@@ -1087,7 +1087,7 @@ where
     /// Validates protocol-bound transactions together and admits them in order.
     ///
     /// Protocol validation reads canonical state, never pool contents. Every
-    /// transaction is validated against one snapshot taken when the batch job
+    /// transaction surviving the precheck is validated against one snapshot taken when the batch job
     /// starts and admitted in order only after the whole batch is validated, so
     /// outcomes match per-transaction adds unless the canonical head or the pool
     /// changes concurrently in that window.
@@ -1122,7 +1122,12 @@ where
                 }
             })
             .collect();
-        let mut validated = self.validator().validate_transactions(survivors).await.into_iter();
+        let mut validated = if survivors.is_empty() {
+            Vec::new()
+        } else {
+            self.validator().validate_transactions(survivors).await
+        }
+        .into_iter();
         keys.into_iter()
             .zip(prechecks)
             .map(|((origin, hash, sender, nonce), precheck)| {
@@ -6303,6 +6308,40 @@ mod tests {
             "six rejected replacements must not validate"
         );
         assert_store(&pool, incumbent, PoolStore::Validity);
+    }
+
+    /// An entirely rejected batch skips the validator and preserves indexed errors.
+    #[tokio::test]
+    async fn early_replacement_precheck_all_rejected_batch() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let incumbent = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let first = signed_1559_with_fees(&signer, 0, 1_001, 1_001);
+        let second = signed_1559_with_fees(&signer, 0, 1_002, 1_002);
+        let hashes = [*first.hash(), *second.hash()];
+        let calls = &pool.validator().validator().batch_validation_calls;
+        calls.store(0, std::sync::atomic::Ordering::Relaxed);
+        let results = pool
+            .add_protocol_batch(vec![
+                (TransactionOrigin::External, first),
+                (TransactionOrigin::External, second),
+            ])
+            .await;
+        assert_eq!(results.len(), 2, "exactly two rejection outcomes");
+        for (result, hash) in results.into_iter().zip(hashes) {
+            let error = result.expect_err("underpriced replacement must fail");
+            assert_eq!(error.hash, hash, "rejection retains its input index");
+            assert!(
+                matches!(error.kind, PoolErrorKind::ReplacementUnderpriced),
+                "expected underpriced: {error:?}"
+            );
+        }
+        assert_store(&pool, incumbent, PoolStore::Validity);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "all-rejected batch must never enter batch validation"
+        );
     }
 
     /// Removed and expired incumbents no longer prevent protocol admission.

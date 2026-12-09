@@ -351,6 +351,9 @@ pub struct BaseTransactionValidator<Client, Tx, Evm> {
     /// Counts real validation entries independently for each test pool.
     #[cfg(test)]
     pub validation_calls: Arc<AtomicU64>,
+    /// Counts batch validation entries independently for each test pool.
+    #[cfg(test)]
+    pub batch_validation_calls: Arc<AtomicU64>,
 }
 
 impl<Client, Tx, Evm> BaseTransactionValidator<Client, Tx, Evm> {
@@ -492,6 +495,8 @@ where
             limit_class_generation: Arc::default(),
             #[cfg(test)]
             validation_calls: Arc::default(),
+            #[cfg(test)]
+            batch_validation_calls: Arc::default(),
         }
     }
 
@@ -1296,6 +1301,8 @@ where
         transactions: impl IntoIterator<Item = (TransactionOrigin, Self::Transaction), IntoIter: Send>
         + Send,
     ) -> Vec<TransactionValidationOutcome<Self::Transaction>> {
+        #[cfg(test)]
+        self.batch_validation_calls.fetch_add(1, Ordering::Relaxed);
         let mut state = None;
         let mut outcomes = Vec::new();
         for (origin, transaction) in transactions {
