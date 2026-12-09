@@ -53,8 +53,10 @@ pub enum ValidityPredicateError {
     },
 }
 
-/// Stable predicate-kind identifiers in the EIP-712 signing contract.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Stable predicate-kind identifiers in the EIP-712 signing contract, named on the wire by the
+/// predicate's `type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum ValidityPredicateKind {
     /// Account balance comparison.
@@ -155,8 +157,11 @@ pub struct PredicateContext {
 /// `block_number` predicate compares the block currently being built against
 /// `value`. It and `flashblock_index` accept only `op` and `value`;
 /// `flashblock_index` is rejected at ingress and never holds.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(tag = "type", content = "params", rename_all = "snake_case", deny_unknown_fields)]
+///
+/// `params` decodes into typed fields whichever of `type` and `params` comes first, so a
+/// request cannot make the node buffer `params` as an untyped tree before its type is known.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "type", content = "params", rename_all = "snake_case")]
 pub enum ValidityPredicate {
     /// Compares an account balance with a value.
     Balance {
@@ -183,7 +188,6 @@ pub enum ValidityPredicate {
         /// Storage slot to read.
         slot: U256,
         /// Bit mask applied to the loaded storage value.
-        #[serde(default = "ValidityPredicate::default_mask")]
         mask: U256,
         /// Comparison to apply to the masked storage value.
         op: ValidityOperator,
@@ -402,6 +406,78 @@ impl From<&ValidityPredicate> for Predicate {
     }
 }
 
+impl<'de> serde::Deserialize<'de> for ValidityPredicate {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// The wire form: the kind, and every parameter any kind takes. A field present with
+        /// `null` is refused like any value of the wrong type.
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            #[serde(rename = "type")]
+            kind: ValidityPredicateKind,
+            params: Params,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            #[serde(default, deserialize_with = "present")]
+            address: Option<Address>,
+            #[serde(default, deserialize_with = "present")]
+            slot: Option<U256>,
+            #[serde(default, deserialize_with = "present")]
+            mask: Option<U256>,
+            op: ValidityOperator,
+            value: U256,
+        }
+
+        fn present<'de, D: Deserializer<'de>, T: serde::Deserialize<'de>>(
+            deserializer: D,
+        ) -> Result<Option<T>, D::Error> {
+            T::deserialize(deserializer).map(Some)
+        }
+
+        const ACCOUNT: &[&str] = &["address", "op", "value"];
+        const BLOCK: &[&str] = &["op", "value"];
+        let wire = Wire::deserialize(deserializer)?;
+        let params = wire.params;
+        let (op, value) = (params.op, params.value);
+        let refuse = |present: bool, field: &'static str, expected: &'static [&'static str]| {
+            if present { Err(de::Error::unknown_field(field, expected)) } else { Ok(()) }
+        };
+        let address = || params.address.ok_or_else(|| de::Error::missing_field("address"));
+        match wire.kind {
+            ValidityPredicateKind::Balance | ValidityPredicateKind::Nonce => {
+                refuse(params.slot.is_some(), "slot", ACCOUNT)?;
+                refuse(params.mask.is_some(), "mask", ACCOUNT)?;
+                let address = address()?;
+                Ok(if wire.kind == ValidityPredicateKind::Balance {
+                    Self::Balance { address, op, value }
+                } else {
+                    Self::Nonce { address, op, value }
+                })
+            }
+            ValidityPredicateKind::Storage => Ok(Self::Storage {
+                address: address()?,
+                slot: params.slot.ok_or_else(|| de::Error::missing_field("slot"))?,
+                mask: params.mask.unwrap_or_else(Self::default_mask),
+                op,
+                value,
+            }),
+            ValidityPredicateKind::BlockNumber | ValidityPredicateKind::FlashblockIndex => {
+                refuse(params.address.is_some(), "address", BLOCK)?;
+                refuse(params.slot.is_some(), "slot", BLOCK)?;
+                refuse(params.mask.is_some(), "mask", BLOCK)?;
+                Ok(if wire.kind == ValidityPredicateKind::BlockNumber {
+                    Self::BlockNumber { op, value }
+                } else {
+                    Self::FlashblockIndex { op, value }
+                })
+            }
+        }
+    }
+}
+
 impl From<Predicate> for ValidityPredicate {
     fn from(predicate: Predicate) -> Self {
         match predicate {
@@ -599,6 +675,28 @@ mod tests {
 
         assert!(serde_json::from_str::<ValidityPredicate>(balance_with_slot).is_err());
         assert!(serde_json::from_str::<ValidityPredicate>(storage_without_slot).is_err());
+    }
+
+    /// `params` decodes the same whichever of `type` and `params` comes first, and a large
+    /// array where a parameter belongs fails the same way in both orders.
+    #[test]
+    fn predicate_json_decodes_in_either_key_order() {
+        let params = r#"{"address":"0x1111111111111111111111111111111111111111","slot":"0x7","op":"=","value":"0x1"}"#;
+        let type_first = format!(r#"{{"type":"storage","params":{params}}}"#);
+        let params_first = format!(r#"{{"params":{params},"type":"storage"}}"#);
+        let decoded = serde_json::from_str::<ValidityPredicate>(&type_first).unwrap();
+        assert_eq!(serde_json::from_str::<ValidityPredicate>(&params_first).unwrap(), decoded);
+
+        let array = format!("[{}0]", "0,".repeat(100_000));
+        let params = format!(r#"{{"address":{array},"op":"=","value":"0x1"}}"#);
+        let type_first = format!(r#"{{"type":"balance","params":{params}}}"#);
+        let params_first = format!(r#"{{"params":{params},"type":"balance"}}"#);
+        let error = |json: &str| {
+            let error = serde_json::from_str::<ValidityPredicate>(json).unwrap_err().to_string();
+            error.split(" at line").next().unwrap().to_owned()
+        };
+        assert_eq!(error(&type_first), "invalid length 21, expected exactly 20 bytes");
+        assert_eq!(error(&params_first), error(&type_first));
     }
 
     #[test]
