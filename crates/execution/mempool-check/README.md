@@ -17,7 +17,8 @@ run in parallel. It does not depend on reth: a node provides the three reads of 
 
 The work is ordered from cheap to expensive. `Check::shape` is the part that needs neither a
 head nor state: the encoded size is bounded before decoding, the predicate count before
-converting them, then the chain id and the other stateless rules of the type, and last the
+converting them, then the fee cap against the protocol's minimum base fee, the chain id and
+the other stateless rules of the type, and last the
 signatures of the sender, the payer and the predicates. `check` runs it first, then the rules
 of the head (the predicates' expiry, forks, gas, DA footprint), then reads state. A node in front of the pool calls
 `shape` alone to refuse what every pool would refuse, without a head. An account the

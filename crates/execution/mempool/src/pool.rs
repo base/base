@@ -787,6 +787,36 @@ mod tests {
         assert_eq!(removed(&fx), vec![(tx_hash(0), Removal::Evicted)]);
     }
 
+    /// A full pool makes room for a paying newcomer by evicting the transaction whose fee cap is
+    /// below the base fee first: it ranks below every other Parked transaction, even a newer
+    /// one, and below every Ready one.
+    #[test]
+    fn a_full_pool_evicts_below_base_fee_first() {
+        let config = Config {
+            regular: BudgetLimits { max_count: 3, max_bytes: usize::MAX },
+            ..Config::default()
+        };
+        let (world, mut pool) = setup(config, &[ALICE, BOB, CAROL, DAVE]);
+        let mut ready = TestTx::new(0, ALICE, 0);
+        ready.tip = 1;
+        admit(&world, &mut pool, &ready);
+        let mut gapped = TestTx::new(1, BOB, 1);
+        gapped.tip = 1;
+        admit(&world, &mut pool, &gapped);
+        let mut below = TestTx::new(2, CAROL, 0);
+        below.max_fee = u128::from(world.env.base_fee) - 1;
+        below.tip = 0;
+        admit(&world, &mut pool, &below);
+        assert_eq!(status(&pool, 2), Some((Status::Parked, Waits::from(Wait::BelowBaseFee))));
+        assert_eq!(pool.len(), 3);
+
+        let mut paying = TestTx::new(3, DAVE, 0);
+        paying.tip = 2;
+        let (admission, fx) = admit_fx(&world, &mut pool, &paying);
+        assert_eq!(admission, Admission::Held);
+        assert_eq!(removed(&fx), vec![(tx_hash(2), Removal::Evicted)]);
+    }
+
     #[test]
     fn account_cap_lets_a_ready_newcomer_evict_its_own_parked_tail() {
         let config = Config { max_account_txs: NonZeroUsize::new(2).unwrap(), ..Config::default() };

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use alloy_consensus::{Signed, Transaction, transaction::SignerRecoverable};
-use alloy_eips::eip2718::Decodable2718;
+use alloy_eips::{eip1559::MIN_PROTOCOL_BASE_FEE, eip2718::Decodable2718};
 use alloy_primitives::{Address, B256, Bytes, U256};
 use base_common_base_tx::IntrinsicGas;
 use base_common_chains::BaseUpgradeExt;
@@ -79,9 +79,10 @@ impl Check {
     }
 
     /// The rules of the check that need neither a head nor state: the size bound, the
-    /// predicates' shape, the decoding, the chain id, and the signatures of the sender, the
-    /// payer and the predicates. A trusted submission skips recovering a classic sender and
-    /// verifying the predicates' signature; a Base transaction is still authorized.
+    /// predicates' shape, the decoding, the fee cap floor, the chain id, and the signatures of
+    /// the sender, the payer and the predicates. A trusted submission skips recovering a
+    /// classic sender and verifying the predicates' signature; a Base transaction is still
+    /// authorized.
     ///
     /// Every refusal is [`Invalid`], the one [`Self::check`] gives for the same submission.
     pub fn shape(&self, submission: &Submission) -> Result<Shaped, Invalid> {
@@ -92,6 +93,12 @@ impl Check {
         let conds = submission.validity.conds()?;
         let tx = BasePooledTransaction::decode_2718_exact(&submission.raw)
             .map_err(|_| Invalid::Undecodable)?;
+        // No block's base fee is below the protocol minimum, so a lower fee cap is never
+        // included, and parking it would hold a pool slot for free.
+        let fee_cap = tx.max_fee_per_gas();
+        if fee_cap < u128::from(MIN_PROTOCOL_BASE_FEE) {
+            return Err(Invalid::FeeCapBelowMinimumBaseFee { fee_cap });
+        }
         let (sender, payer, delegation) = match &tx {
             BasePooledTransaction::Base(signed) => {
                 let authorized = self.shape_base(signed, submission)?;
