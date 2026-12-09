@@ -257,11 +257,6 @@ impl<T> Pool<T> {
         &self.env
     }
 
-    /// Configuration.
-    pub const fn config(&self) -> &Config {
-        &self.config
-    }
-
     /// Number of pooled transactions.
     pub const fn len(&self) -> usize {
         self.entries.len()
@@ -275,11 +270,6 @@ impl<T> Pool<T> {
     /// What `budget` holds.
     pub const fn usage(&self, budget: Budget) -> Usage {
         self.usage[budget.index()]
-    }
-
-    /// Whether `hash` is pooled.
-    pub fn contains(&self, hash: &TxHash) -> bool {
-        self.by_hash.contains_key(hash)
     }
 
     /// One pooled transaction.

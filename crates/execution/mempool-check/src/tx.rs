@@ -1,7 +1,6 @@
 //! A transaction as it enters the check, and as the pool holds it.
 
 use alloy_consensus::Transaction;
-use alloy_eips::eip2718::Typed2718;
 use alloy_primitives::{Address, Bytes, TxHash};
 use base_common_consensus::{BasePooledTransaction, TxBaseConstants};
 use base_common_flz::tx_estimated_size_fjord_bytes;
@@ -56,11 +55,6 @@ impl PooledTx {
     /// Its hash.
     pub fn hash(&self) -> TxHash {
         *self.tx.hash()
-    }
-
-    /// Its EIP-2718 type.
-    pub fn ty(&self) -> u8 {
-        self.tx.ty()
     }
 
     /// The nonce it takes on its sender's account, or `None` for a nonce-free Base transaction,
