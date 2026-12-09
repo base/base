@@ -97,6 +97,7 @@ impl ShadowSequencer {
             metrics_port: None,
             extra_extensions: Vec::new(),
             validity_signature_mode: ValiditySignatureMode::Off,
+            mempool: false,
             persistence_threshold: None,
             persistence_backpressure_threshold: None,
             txpool_max_transactions: None,

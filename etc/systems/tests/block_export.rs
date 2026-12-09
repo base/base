@@ -62,6 +62,7 @@ async fn datadir_export_matches_builder_export_and_replays() -> Result<()> {
         p2p_port: None,
         metrics_port: None,
         validity_signature_mode: ValiditySignatureMode::Off,
+        mempool: false,
         extra_extensions: Vec::new(),
         persistence_threshold: Some(0),
         persistence_backpressure_threshold: None,

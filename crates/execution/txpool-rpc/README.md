@@ -11,20 +11,19 @@ Exposes JSON-RPC APIs for transaction pool administration and transaction lifecy
 `AdminTxPoolApiImpl` provides admin-level pool management, while `TransactionStatusApiImpl`
 allows clients to query the current status of individual transactions by hash. The separate
 `SendRawTransactionValidityExtension` registers local ingress through
-`base_sendRawTransactionValidity` on forwarding ingress nodes and builders. Typed
-validity predicates and their optional `validity_signature` are preserved in the pool and
-while forwarding to builders. The endpoint is registered at startup. Use one shared
-`--validity-signature-mode off|verify-if-present|required` option on ingress and builders.
-It defaults to `off`, accepting unsigned or signed submissions without signature verification
-and preserving supplied signatures for forwarding. Deploy `verify-if-present` fleet-wide
+`base_sendRawTransactionValidity` on builders. Typed validity predicates and their optional
+`validity_signature` are preserved in the pool. The endpoint is registered at startup. Use one
+shared `--validity-signature-mode off|verify-if-present|required` option on the ingress and
+builders. On builders it defaults to `off`, accepting unsigned or signed submissions without
+signature verification and preserving supplied signatures. Deploy `verify-if-present` fleet-wide
 to accept unsigned submissions while checking all supplied signatures at raw ingress, migrate clients,
 then enable `required` to reject unsigned predicates. Neither `off` nor optional verification
 protects against signature stripping and unsigned resubmission.
 The trusted `base_insertValidatedTransaction` endpoint checks signature presence only;
-it does not re-verify signatures. Protection requires every forwarding ingress node
-and each builder's raw ingress to run `required`, builders to require signatures on
-insert, and the insert endpoint to be restricted to trusted forwarders. A `required`
-builder receiving from an `off` forwarder still accepts invalid supplied signatures.
+it does not re-verify signatures. Protection requires every ingress and each builder's raw
+ingress to run `required`, builders to require signatures on insert, and the insert endpoint
+to be restricted to the ingress. A `required` builder receiving from an `off` ingress still
+accepts invalid supplied signatures.
 Predicates are enforced during block construction; an unsatisfied transaction is deferred
 and an expired one is evicted. Regular RPC nodes with a configured sequencer URL proxy
 the complete sidecar and upstream error response instead of admitting it locally.
@@ -48,10 +47,9 @@ structured `error.data` (`ValidityPoolFullData`) say why: either the fee that wo
 the submission, or a blocker that no fee on that transaction can lift.
 
 The diagnosis is off by default because, while it runs, anything that must write the validity pool
-waits for it, and block-building nodes cannot spend that time. The standard node enables it only when it
-forwards transactions to builders (`--enable-tx-forwarding`), since those mempool nodes admit
-submissions locally and do not build blocks. The builder and sequencer binaries keep the bare
-`txpool is full` error.
+waits for it, and block-building nodes cannot spend that time. No binary enables it: the builder
+and sequencer binaries keep the bare `txpool is full` error, and RPC nodes proxy the method to their
+sequencer.
 
 ```json
 {
