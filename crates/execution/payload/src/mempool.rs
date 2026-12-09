@@ -320,9 +320,15 @@ where
                 validity_index
             });
             let lane = candidate.lane;
+            let woken = candidate.is_woken();
             // A transaction no later block can include either leaves the pool: every build
-            // would skip it, and it would hold a place among the Ready transactions offered.
+            // would skip it, and it would hold a place among the Ready transactions offered. A
+            // woken one is not woken again until it has been Ready at a head, so no build
+            // evaluates it again on writes alone.
             let leave_out = |selection: &mut MempoolSelection<'_>, rejection: Option<Rejection>| {
+                if woken {
+                    mempool.left_out(parent, tx_hash);
+                }
                 if let Some((reason, detail, permanent)) = rejection {
                     if let Some(index) = index {
                         self.emit_validity_rejection(tx_hash, index, reason, detail, permanent);

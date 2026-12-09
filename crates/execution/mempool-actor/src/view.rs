@@ -45,3 +45,11 @@ pub struct Candidate {
     /// keys its block wrote before the transaction.
     pub preds: Vec<(Predicate, bool)>,
 }
+
+impl Candidate {
+    /// Whether a write of the block woke it: it was Parked at the parent, where one of its
+    /// conditions did not hold.
+    pub fn is_woken(&self) -> bool {
+        self.preds.iter().any(|(_, holds)| !holds)
+    }
+}

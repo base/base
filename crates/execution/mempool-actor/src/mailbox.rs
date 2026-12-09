@@ -37,6 +37,13 @@ pub enum Report {
     },
     /// No block can include it.
     Refused(TxHash),
+    /// A build on `parent` woke it and left it out.
+    LeftOut {
+        /// The parent block of the build.
+        parent: B256,
+        /// The transaction.
+        tx: TxHash,
+    },
 }
 
 /// Checked transactions to admit, at most [`crate::Mempool::ADMIT_BATCH`].

@@ -210,6 +210,8 @@ struct ModelTx {
     unexplained: bool,
     /// Whether it waits for a check again.
     recheck: bool,
+    /// Whether a build woke it and left it out since it was last Ready.
+    left_out: bool,
 }
 
 impl ModelTx {
@@ -381,7 +383,8 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
                 .collect();
             wakeable[i] = match unmet.first() {
                 Some(&first)
-                    if waits[i] == Waits::from(Wait::Condition)
+                    if !txs[i].left_out
+                        && waits[i] == Waits::from(Wait::Condition)
                         && unmet.iter().all(Option::is_some) =>
                 {
                     first
@@ -471,7 +474,8 @@ impl Model {
             return refuse(Admission::NotNow(NotNow::Underpriced));
         }
 
-        let newcomer = ModelTx { tx: tx.clone(), seq, unexplained: false, recheck: false };
+        let newcomer =
+            ModelTx { tx: tx.clone(), seq, unexplained: false, recheck: false, left_out: false };
         let current = derive(&self.txs, world);
         let mut hypothetical: Vec<ModelTx> = self
             .txs
@@ -728,6 +732,28 @@ impl Model {
         (removed, alerts)
     }
 
+    /// A build on `parent` woke `hash` and left it out: unless it is Ready, it is not wakeable
+    /// until it has been Ready.
+    fn left_out(&mut self, world: &World, parent: B256, hash: TxHash) {
+        if parent != world.head.hash {
+            return;
+        }
+        let derived = derive(&self.txs, world);
+        if let Some(i) = self.txs.iter().position(|tx| tx.tx.hash() == hash)
+            && derived.status[i] == Status::Parked
+        {
+            self.txs[i].left_out = true;
+        }
+    }
+
+    /// A Ready transaction is no longer left out.
+    fn settle(&mut self, world: &World) {
+        let derived = derive(&self.txs, world);
+        for (tx, status) in self.txs.iter_mut().zip(derived.status) {
+            tx.left_out &= status == Status::Parked;
+        }
+    }
+
     /// Parks a reported transaction, Ready or wakeable; the next block decides whether it
     /// alerts.
     fn report(&mut self, world: &World, parent: B256, hash: TxHash) {
@@ -829,6 +855,11 @@ enum Action {
     Rewind,
     Env(EnvSpec),
     Report {
+        pick: usize,
+        stale: bool,
+    },
+    /// A build woke a transaction and left it out.
+    LeftOut {
         pick: usize,
         stale: bool,
     },
@@ -957,6 +988,8 @@ fn action() -> impl Strategy<Value = Action> {
         1 => env_spec().prop_map(Action::Env),
         1 => (any::<usize>(), prop::bool::weighted(0.2))
             .prop_map(|(pick, stale)| Action::Report { pick, stale }),
+        1 => (any::<usize>(), prop::bool::weighted(0.2))
+            .prop_map(|(pick, stale)| Action::LeftOut { pick, stale }),
         2 => (any::<usize>(), prop::bool::weighted(0.8), prop::bool::weighted(0.1))
             .prop_map(|(pick, marked, stale)| Action::Recheck { pick, marked, stale }),
         1 => (any::<usize>(), any::<bool>(), prop::bool::weighted(0.3))
@@ -1284,6 +1317,15 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 model.report(&world, parent, hash);
                 (pool.report(parent, hash), Admission::Held, Vec::new(), Vec::new())
             }
+            Action::LeftOut { pick, stale } => {
+                if model.txs.is_empty() {
+                    continue;
+                }
+                let hash = model.txs[pick % model.txs.len()].tx.hash();
+                let parent = if stale { B256::repeat_byte(5) } else { world.head.hash };
+                model.left_out(&world, parent, hash);
+                (pool.left_out(parent, hash), Admission::Held, Vec::new(), Vec::new())
+            }
             Action::Recheck { pick, marked, stale } => {
                 let Some(tx) = pick_tx(&model, &history, pick, marked) else { continue };
                 let checked = if stale { world.check_at(&tx, stale_at) } else { world.check(&tx) };
@@ -1299,6 +1341,7 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 (fx, Admission::Held, removed, Vec::new())
             }
         };
+        model.settle(&world);
         prop_assert_eq!(fx.rechecks.len(), model.marked - marked, "marked after {:?}", admission);
         prop_assert_eq!(removed_of(&fx), sorted(removed));
         prop_assert_eq!(&fx.alerts, &alerts);

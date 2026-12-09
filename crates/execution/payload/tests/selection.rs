@@ -1,7 +1,11 @@
 //! The selection's waking and the state reads of its conditions, against a running mempool.
 
 use core::convert::Infallible;
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{
+    num::NonZeroUsize,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use alloy_primitives::{Address, B256, U256};
 use base_common_genesis::BaseUpgrade;
@@ -143,6 +147,70 @@ fn a_build_reads_only_the_conditions_on_keys_its_block_wrote() {
     assert_eq!(db.reads, 1);
     assert_eq!(selection.conditions_hold(&[(equals(0, 1), false)], &mut db), Ok(true));
     assert_eq!(db.reads, 2);
+    mempool.stop();
+    threads.join().unwrap();
+}
+
+/// The bound of a build's work on a transaction no write can make Ready: 20 transactions wait
+/// on `X == 0` and `X == 1`, and every block toggles `X`. The first build wakes and evaluates
+/// each once, leaves it out and reports it; no later build wakes it again, since none was Ready
+/// at a head in between.
+#[test]
+fn a_transaction_left_out_is_not_woken_again_until_ready() {
+    const TXS: u64 = 20;
+    let mut state = MemoryState::default();
+    for n in 0..TXS {
+        state.fund(signer(n).address(), U256::from(10u128.pow(24)));
+    }
+    let chain = Arc::new(MemoryChain::new(state, BaseUpgrade::Jovian, &[]));
+    let (mempool, threads) =
+        Mempool::start(MempoolConfig::new(CHAIN_ID), Arc::clone(&chain) as Arc<dyn ChainSource>)
+            .unwrap();
+    let x = |value: u64| Predicate::Storage {
+        address: CONTRACT,
+        slot: U256::from(7),
+        mask: U256::MAX,
+        op: Op::Eq,
+        value: U256::from(value),
+    };
+    let txs: Vec<_> = (0..TXS)
+        .map(|n| with_predicates(transfer(&signer(n), 0, 2 * GWEI, GWEI), vec![x(0), x(1), EXPIRY]))
+        .collect();
+    let verdicts = Runtime::new().unwrap().block_on(mempool.submit(txs));
+    assert_eq!(verdicts, vec![Verdict::Held; TXS as usize]);
+    let key = Key::Storage(StorageSlot { address: CONTRACT, slot: U256::from(7) });
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    let (mut evaluated, mut reads) = (0, 0);
+    let mut head = chain.tip_hash();
+    for block in 0..6u64 {
+        let view = mempool.build(head, chain.attributes_after(head)).expect("the mempool runs");
+        let mut selection = MempoolSelection::new(&mempool, view, 1);
+        let (old, new) = (block % 2, (block + 1) % 2);
+        selection.wake(key, U256::from(old), U256::from(new));
+        let mut db = CountingDb { reads: 0, written: U256::from(new) };
+        while let Some(candidate) = selection.pop() {
+            evaluated += 1;
+            assert!(candidate.is_woken());
+            assert_eq!(selection.conditions_hold(&candidate.preds, &mut db), Ok(false));
+            mempool.left_out(head, candidate.tx.hash());
+        }
+        reads += db.reads;
+        wait_for("the reports", &|| mempool.waiters(key, head).is_empty());
+        head = chain.child(head, Vec::new(), move |state| {
+            state.set_storage(CONTRACT, U256::from(7), U256::from(new));
+        });
+        chain.set_tip(head);
+        mempool.chain_changed();
+        wait_for("the pool to reach the tip", &|| mempool.head().id().hash == head);
+    }
+    assert_eq!((evaluated, reads), (TXS, TXS as usize), "one build evaluates each, once");
     mempool.stop();
     threads.join().unwrap();
 }

@@ -34,6 +34,7 @@ impl<T> Pool<T> {
                 entry.unexplained == self.unexplained.contains(&id),
                 "unexplained set of {id:?}"
             );
+            ensure!(!entry.left_out || entry.status() == Status::Parked, "left out of {id:?}");
 
             let (mut below_base_fee, mut unmet) = (false, 0);
             for (index, live) in entry.conds.iter().enumerate() {
