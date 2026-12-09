@@ -327,9 +327,10 @@ impl MempoolGuard {
     /// Checks, without mutating, whether replacing the tracked `replaced` with
     /// `admission` fits the caps. Keeping the payer is net-neutral on the count
     /// cap, but an allowlisted payer's new max cost must fit its balance once
-    /// the replaced reservation is released. Naming a different payer charges that payer as a fresh admission
-    /// would, so the new payer must have room; otherwise a fee bump could
-    /// rotate a sponsor past its caps through [`Self::insert_forced`].
+    /// the replaced reservation is released. Naming a different payer charges
+    /// that payer as a fresh admission would, so the new payer must have room;
+    /// otherwise a fee bump could rotate a sponsor past its caps through
+    /// [`Self::insert_forced`].
     pub fn check_replacement(
         &self,
         replaced: &TxHash,
@@ -343,6 +344,9 @@ impl MempoolGuard {
         {
             return Err(LimitRejection::PaymentLimit);
         }
+        if !admission.payer_allowlisted {
+            return Ok(());
+        }
         let mut available = self
             .payer_books
             .get(&admission.payer)
@@ -350,7 +354,7 @@ impl MempoolGuard {
         if same_payer && record.payer_booked {
             available = available.saturating_add(record.max_cost);
         }
-        if admission.payer_allowlisted && admission.max_cost > available {
+        if admission.max_cost > available {
             return Err(LimitRejection::PayerBalance);
         }
         Ok(())

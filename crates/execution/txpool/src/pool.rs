@@ -6363,7 +6363,11 @@ mod tests {
         assert_gone(&pool, incumbent);
 
         let error = add_err(&pool, over_budget_tx).await;
-        assert!(matches!(error, PoolErrorKind::Other(_)), "{error:?}");
+        assert!(
+            matches!(error, PoolErrorKind::Other(_))
+                && error.to_string().contains("payer cannot fund another Base transaction"),
+            "{error:?}"
+        );
         assert!(pool.guard.read().contains(&replacement));
     }
 
