@@ -349,7 +349,8 @@ impl<RpcProtocol: Protocol> ChainDriver<RpcProtocol> {
 // 3. Zero operator fee constant
 // 4. DA footprint of 400 applied
 // See: // https://specs.base.org/upgrades/jovian/l1-attributes for Jovian specs.
-const JOVIAN_DATA: &[u8] = &hex!(
+/// The input of the L1 info deposit every block the driver builds opens with.
+pub const JOVIAN_DATA: &[u8] = &hex!(
     "3db6be2b0000146b000f79c500000000000000040000000066d052e700000000013ad8a
     3000000000000000000000000000000000000000000000000000000003ef12787000000
     00000000000000000000000000000000000000000000000000000000012fdf87b89884a
