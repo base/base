@@ -30,7 +30,8 @@ impl IngressEvents {
         );
     }
 
-    /// `hash` did not reach `copy`, for `kind`: a full outbox, a timeout or a refusal.
+    /// `hash` did not reach `copy`, for `kind`: a full outbox, a transport failure, a timeout or
+    /// a refusal.
     pub fn dropped(hash: TxHash, copy: &str, kind: &str) {
         let _ = transaction_event!(
             producer: TransactionEventProducer::BaseIngress,

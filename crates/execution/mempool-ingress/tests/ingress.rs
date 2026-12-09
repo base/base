@@ -466,25 +466,31 @@ async fn submissions_reach_every_copy_once_in_the_same_order_in_bounded_batches(
     assert!(observer.script.batches().len() <= 2, "a slow copy gets full batches");
 }
 
+/// A copy that cannot be reached loses its batch: with the only copy that may lead refusing
+/// connections, the user hears that no copy leads at once, and the copy's next batch, once it
+/// listens, carries the gap.
 #[tokio::test]
-async fn a_copy_that_cannot_be_reached_gets_its_batch_once_it_listens() {
-    let leader = Fake::start("a", true).await;
+async fn a_copy_that_cannot_be_reached_loses_its_batch_and_marks_a_gap() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let url: Url = format!("http://{port}").parse().unwrap();
+    let limits = Limits { request: Duration::from_secs(60), ..LIMITS };
     let ingress =
-        ingress_with(CHAIN_ID, vec![leader.url()], vec![url], LIMITS, ValiditySignatureMode::Off)
-            .await;
+        ingress_with(CHAIN_ID, vec![url], vec![], limits, ValiditySignatureMode::Off).await;
     let client = connect(&ingress);
-    let txs: Vec<Bytes> = (0..3).map(tx).collect();
-    for raw in &txs {
-        send(&client, raw).await.unwrap();
-    }
+    let lost = tx(0);
+    let refusal = tokio::time::timeout(Duration::from_secs(5), send(&client, &lost))
+        .await
+        .expect("an answer before the call timeout")
+        .unwrap_err();
+    assert_eq!(status(&refusal), "unknown");
+    assert_eq!(reason(&refusal), "no_leader");
 
-    let late = Fake::start_on("late", false, port).await;
-    assert!(until(|| late.script.received().len() == 3).await);
-    let hashes: Vec<TxHash> = txs.iter().map(keccak256).collect();
-    assert_eq!(late.script.received(), hashes, "once each, in order");
-    assert!(late.script.calls().iter().all(|(_, gap)| !gap), "it missed nothing");
+    let late = Fake::start_on("late", true, port).await;
+    let delivered = tx(1);
+    send(&client, &delivered).await.unwrap();
+    let calls = late.script.calls();
+    assert!(calls[0].1, "its first call carries the gap");
+    assert_eq!(late.script.received(), vec![keccak256(&delivered)], "not the lost one");
 }
 
 #[tokio::test]
@@ -654,9 +660,8 @@ async fn a_copy_answering_an_http_error_loses_the_batch_rather_than_retrying_it(
             .await;
 
     send(&connect(&ingress), &tx(0)).await.unwrap();
-    let dropped = || counter("ingress.dropped_total", &[("copy", &label), ("kind", "refused")]);
+    let dropped = || counter("ingress.dropped_total", &[("copy", &label), ("kind", "transport")]);
     assert!(until(|| dropped() == 1).await, "dropped once, not retried");
-    assert_eq!(counter("ingress.failed_total", &[("copy", &label), ("kind", "transport")]), 0);
     wrong.abort();
 }
 

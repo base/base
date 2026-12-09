@@ -14,11 +14,11 @@ base_metrics::define_metrics! {
     #[describe("Seconds one call to a copy takes")]
     #[label(copy)]
     batch_seconds: histogram,
-    #[describe("Transactions that did not reach a copy, by cause: its outbox was full, the call timed out, or the copy refused it")]
+    #[describe("Transactions that did not reach a copy, by cause: its outbox was full, the copy could not be reached, the call timed out, or the copy refused it")]
     #[label(copy)]
     #[label(kind)]
     dropped_total: counter,
-    #[describe("Calls to a copy that did not deliver, by cause; transport failures are retried")]
+    #[describe("Calls to a copy that did not deliver, by cause")]
     #[label(copy)]
     #[label(kind)]
     failed_total: counter,
