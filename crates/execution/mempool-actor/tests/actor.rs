@@ -142,67 +142,35 @@ async fn batches_beyond_one_admission_are_split_and_answered_in_order() {
     stop(mempool, threads);
 }
 
-/// Pages cover the pool by sender, senders in order and each one's transactions in admission
-/// order, whole senders until the limit. A transaction held from the first page to the last is
-/// in exactly one, whatever is admitted between pages.
+/// Pages cover the pool by hash, each up to its byte budget. A transaction held from the first
+/// page to the last is in exactly one, whatever is admitted between pages.
 #[tokio::test]
-async fn pages_cover_the_pool_by_sender_in_admission_order() {
+async fn pages_cover_the_pool_by_hash() {
     let chain = chain(BaseUpgrade::Jovian);
     let (mempool, threads) = start(&chain);
     let mut txs: Vec<Submission> =
         [2, 0, 1].into_iter().map(|nonce| transfer(&signer(0), nonce, 2 * GWEI, GWEI)).collect();
     txs.extend((1..6).map(|n| transfer(&signer(n), 0, 2 * GWEI, GWEI)));
     assert!(mempool.submit(txs.clone()).await.iter().all(|verdict| *verdict == Verdict::Held));
+    let (all, next) = mempool.page(None, usize::MAX);
+    assert_eq!((all.len(), next), (txs.len(), None), "one page holds the pool");
 
+    // A budget of one byte holds one transaction per page.
     let (mut seen, mut after, mut late) = (Vec::new(), None, 6..8);
     loop {
-        let (page, next) = mempool.page(after, NonZeroUsize::new(2).unwrap(), usize::MAX);
-        assert!(next.is_none() || page.len() >= 2, "a page fills up to its limit");
-        seen.extend(page);
+        let (page, next) = mempool.page(after, 1);
+        assert_eq!(page.len(), 1);
+        seen.extend(page.iter().map(|record| record.tx.hash()));
         if let Some(n) = late.next() {
             mempool.submit(vec![transfer(&signer(n), 0, 2 * GWEI, GWEI)]).await;
         }
         let Some(next) = next else { break };
         after = Some(next);
     }
-
-    let mut runs: Vec<Address> = seen.iter().map(|record| record.tx.sender()).collect();
-    runs.dedup();
-    assert!(runs.windows(2).all(|pair| pair[0] < pair[1]), "by sender, each sender once");
+    assert!(seen.windows(2).all(|pair| pair[0] < pair[1]), "by hash, each once");
     for tx in &txs {
-        let copies = seen.iter().filter(|record| record.tx.hash() == hash_of(tx)).count();
-        assert_eq!(copies, 1, "held throughout, so in exactly one page");
+        assert!(seen.contains(&hash_of(tx)), "held throughout, so in a page");
     }
-    let first: Vec<_> = seen
-        .iter()
-        .filter(|record| record.tx.sender() == signer(0).address())
-        .map(|record| record.tx.hash())
-        .collect();
-    assert_eq!(first, txs[..3].iter().map(hash_of).collect::<Vec<_>>(), "admission order");
-    stop(mempool, threads);
-}
-
-/// A page also stops at its byte budget, still by whole senders: a sender alone over it goes
-/// out alone, whole.
-#[tokio::test]
-async fn a_page_stops_at_its_byte_budget() {
-    let chain = chain(BaseUpgrade::Jovian);
-    let (mempool, threads) = start(&chain);
-    let mut txs: Vec<Submission> =
-        (0..3).map(|nonce| transfer(&signer(0), nonce, 2 * GWEI, GWEI)).collect();
-    txs.extend((1..4).map(|n| transfer(&signer(n), 0, 2 * GWEI, GWEI)));
-    assert!(mempool.submit(txs).await.iter().all(|verdict| *verdict == Verdict::Held));
-
-    let (mut pages, mut after) = (Vec::new(), None);
-    loop {
-        let (page, next) = mempool.page(after, NonZeroUsize::new(1000).unwrap(), 1);
-        pages.push(page.iter().map(|record| record.tx.sender()).collect::<Vec<_>>());
-        let Some(next) = next else { break };
-        after = Some(next);
-    }
-    assert_eq!(pages.len(), 4, "one sender per page: {pages:?}");
-    assert!(pages.iter().all(|page| page.iter().all(|sender| *sender == page[0])));
-    assert!(pages.iter().any(|page| page.len() == 3), "a sender goes out whole");
     stop(mempool, threads);
 }
 

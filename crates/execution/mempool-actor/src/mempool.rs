@@ -291,13 +291,8 @@ impl Mempool {
     }
 
     /// A page of the pool for a peer that loads it: see [`ReadTable::page`].
-    pub fn page(
-        &self,
-        after: Option<Address>,
-        limit: NonZeroUsize,
-        max_bytes: usize,
-    ) -> (Vec<TxRecord>, Option<Address>) {
-        self.shared.table.page(after, limit, max_bytes)
+    pub fn page(&self, after: Option<TxHash>, max_bytes: usize) -> (Vec<TxRecord>, Option<TxHash>) {
+        self.shared.table.page(after, max_bytes)
     }
 
     /// Whether the pool is loaded: it loaded a peer's pool at start, or found none to load

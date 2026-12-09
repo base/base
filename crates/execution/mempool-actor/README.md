@@ -68,9 +68,8 @@ the change that replaced it.
   builder's resource limits exclude for good, so it does not stay Ready for ever.
 - **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a
   table only the actor writes, from the pool's effects, before it answers an admission.
-  `Mempool::page` reads it for a peer that loads this pool: whole senders in address order,
-  each sender's transactions in admission order, so the peer admits each lane as this pool did,
-  until a page holds a count or a byte budget of transactions.
+  `Mempool::page` reads it for a peer that loads this pool: transactions by hash, until a
+  page holds a byte budget of encodings.
 
 A restart starts empty and not loaded. The node loads a peer's pool, then calls
 `Mempool::mark_loaded`; only a loaded pool serves pages to peers (`Mempool::is_loaded`).

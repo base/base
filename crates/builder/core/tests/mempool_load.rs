@@ -1,9 +1,9 @@
-//! A starting copy loads its peers' pools. Once its node has caught up with the chain, it
-//! admits the pool of every peer that serves it, page by page, skipping one that does not, and
-//! only then serves its own, so a starting copy never loads another starting one. A loaded copy
-//! loads again when a gap is reported to it, at most once per cooldown.
+//! A starting copy loads its peers' pools. It admits the pool of every peer that serves it,
+//! page by page, skipping one that does not, and only then serves its own, so a starting copy
+//! never loads another starting one. A loaded copy loads again when a gap is reported to it, at
+//! most once per cooldown.
 
-use core::{net::Ipv4Addr, num::NonZeroUsize, time::Duration};
+use core::{net::Ipv4Addr, time::Duration};
 use std::sync::Arc;
 
 use alloy_eips::eip2718::Encodable2718;
@@ -77,7 +77,7 @@ fn statuses(pool: &Mempool, txs: &[ValidatedTransaction]) -> Vec<Option<Status>>
 }
 
 async fn snapshot(driver: &ChainDriver<Ipc>) -> eyre::Result<MempoolSnapshot> {
-    Ok(driver.provider().raw_request("base_mempoolSnapshot".into(), (None::<Address>, 10)).await?)
+    Ok(driver.provider().raw_request("base_mempoolSnapshot".into(), (None::<TxHash>,)).await?)
 }
 
 /// Inserts `txs` as one batch, and returns whether the mempool holds each.
@@ -101,7 +101,7 @@ async fn wait_loaded(pool: &Mempool) {
 }
 
 #[tokio::test]
-async fn a_starting_copy_loads_its_peers_once_caught_up() -> eyre::Result<()> {
+async fn a_starting_copy_loads_its_peers() -> eyre::Result<()> {
     let port = get_available_port();
     let (a, a_pool) = copy(Vec::new(), Some(port)).await?;
     let a_driver = a.driver().await?;
@@ -131,12 +131,7 @@ async fn a_starting_copy_loads_its_peers_once_caught_up() -> eyre::Result<()> {
 
     let (b, b_pool) = copy(vec![peer(get_available_port())?, peer(port)?], None).await?;
     let b_driver = b.driver().await?;
-    // B's head is its genesis, long past: it waits for the chain, and serves nothing meanwhile.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert!(!b_pool.is_loaded());
-    assert!(snapshot(&b_driver).await.is_err(), "a copy that is not loaded serves nothing");
-
-    b_driver.build_new_block().await?;
+    // B loads at its genesis and skips the peer that does not answer.
     wait_loaded(&b_pool).await;
     assert_eq!(statuses(&b_pool, &txs), held, "B holds what A holds, as A holds it");
     assert_eq!(b_pool.len(), txs.len());
@@ -149,7 +144,7 @@ async fn a_starting_copy_loads_its_peers_once_caught_up() -> eyre::Result<()> {
     Ok(())
 }
 
-/// A loader asks every peer, page by page, and skips one that is not loaded yet: the pool ends
+/// A loader asks every peer, page by page, and skips one that does not serve: the pool ends
 /// with the union of what the serving peers hold.
 #[tokio::test]
 async fn a_loader_pages_every_peer_that_serves() -> eyre::Result<()> {
@@ -157,13 +152,12 @@ async fn a_loader_pages_every_peer_that_serves() -> eyre::Result<()> {
     let (a, _) = copy(Vec::new(), Some(a_port)).await?;
     let a_driver = a.driver().await?;
     a_driver.build_new_block().await?;
-    // D waits for the chain before it loads, so it serves nothing until it builds a block.
-    let (d, d_pool) = copy(vec![peer(get_available_port())?], Some(d_port)).await?;
+    let (d, _) = copy(Vec::new(), Some(d_port)).await?;
     let d_driver = d.driver().await?;
     let (target, pool) = copy(Vec::new(), None).await?;
     target.driver().await?.build_new_block().await?;
 
-    // A holds two senders, so pages of one transaction take two; D holds the nonce A misses.
+    // D holds the nonce A misses.
     let (alice, bob) = (funded_signer(), builder_signer());
     let on_a = vec![
         wire(&a_driver, &alice, 0, Vec::new()).await,
@@ -174,21 +168,18 @@ async fn a_loader_pages_every_peer_that_serves() -> eyre::Result<()> {
     let on_d = vec![wire(&d_driver, &alice, 2, Vec::new()).await];
     assert!(holds(&a_driver, &on_a).await?, "A holds each");
     assert!(holds(&d_driver, &on_d).await?, "D holds it");
-    assert!(!d_pool.is_loaded());
     let load = |peers: Vec<Url>| {
         let checks = BuilderApiExtensionConfig::default();
-        let loader =
-            MempoolLoader { mempool: pool.clone(), peers, page: NonZeroUsize::MIN, checks };
+        let loader = MempoolLoader { mempool: pool.clone(), peers, checks };
         async move { tokio::time::timeout(Duration::from_secs(30), loader.load()).await }
     };
 
-    assert!(load(vec![peer(d_port)?, peer(a_port)?]).await?, "A serves");
+    let silent = peer(get_available_port())?;
+    assert!(load(vec![silent, peer(a_port)?]).await?, "A serves");
     let ready = Some(Status::Ready);
     assert_eq!(statuses(&pool, &on_a), vec![ready, ready, Some(Status::Parked), ready]);
-    assert_eq!(statuses(&pool, &on_d), vec![None], "D is not loaded, so it serves nothing");
+    assert_eq!(statuses(&pool, &on_d), vec![None]);
 
-    d_driver.build_new_block().await?;
-    wait_loaded(&d_pool).await;
     assert!(load(vec![peer(a_port)?, peer(d_port)?]).await?);
     assert_eq!(statuses(&pool, &on_d), vec![ready], "a peer after one that served is asked too");
     assert_eq!(statuses(&pool, &on_a), vec![ready; 4], "the union fills alice's gap");

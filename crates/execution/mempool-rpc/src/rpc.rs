@@ -1,4 +1,4 @@
-use core::num::NonZeroUsize;
+use core::time::Duration;
 use std::{
     sync::{
         Arc, LazyLock,
@@ -7,7 +7,7 @@ use std::{
     time::Instant,
 };
 
-use alloy_primitives::{Address, TxHash, keccak256};
+use alloy_primitives::{TxHash, keccak256};
 use base_mempool_actor::{Mempool, MempoolMode, Verdict};
 use base_mempool_check::ValiditySignatureMode;
 use base_observability_events::{
@@ -39,15 +39,13 @@ static BUILDER_HOST: LazyLock<String> = LazyLock::new(|| {
 /// Most transactions one `base_insertValidatedTransactionsV2` call may carry.
 pub const MAX_VALIDATED_INSERT_BATCH: usize = 1024;
 
-/// Most transactions a `base_mempoolSnapshot` page holds, but for one sender's beyond it (a
-/// sender holds at most the pool's `max_account_txs`).
-pub const MAX_SNAPSHOT_PAGE: NonZeroUsize = NonZeroUsize::new(1000).unwrap();
+/// Most bytes of one message the copies and the ingress send each other: jsonrpsee's default
+/// bound on a request or response body, under the caps a reth node puts on a request (15 MB)
+/// and a response (160 MB).
+pub const MAX_MESSAGE_BYTES: usize = 10 * 1024 * 1024;
 
-/// Most bytes of transaction encodings a `base_mempoolSnapshot` page holds, but for one sender's
-/// beyond it. Hex in JSON doubles them, so a page stays far below reth's default cap on an RPC
-/// response, 160 MB (`--rpc.max-response-size`), even with a full sender of the largest
-/// transactions beyond the budget.
-pub const MAX_SNAPSHOT_PAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Longest one call between the copies and the ingress may take.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// EIP-1474's "resource unavailable": what this node's mempool cannot serve in its state.
 const RESOURCE_UNAVAILABLE: i32 = -32002;
@@ -71,20 +69,15 @@ pub trait BuilderApi {
         gap: bool,
     ) -> RpcResult<InsertResponse>;
 
-    /// A page of the mempool, for a starting copy that loads it: the transactions of the
-    /// senders above `after`, by sender, each sender's in admission order, whole senders until
-    /// the page holds at least `limit` transactions (at most [`MAX_SNAPSHOT_PAGE`]) or
-    /// [`MAX_SNAPSHOT_PAGE_BYTES`] of encodings, and where the next page starts. Refused while
-    /// the mempool is off or not loaded yet.
+    /// A page of the mempool, for a starting copy that loads it: the transactions whose hash
+    /// is above `after`, by hash, until their encodings, which hex doubles, reach half of
+    /// [`MAX_MESSAGE_BYTES`], and where the next page starts. Refused while the mempool is off
+    /// or not loaded yet.
     ///
     /// It hands out the whole pool, like the inserts it trusts: serve this API to the other
     /// copies and the ingress only, never to the public.
     #[method(name = "mempoolSnapshot")]
-    async fn mempool_snapshot(
-        &self,
-        after: Option<Address>,
-        limit: usize,
-    ) -> RpcResult<MempoolSnapshot>;
+    async fn mempool_snapshot(&self, after: Option<TxHash>) -> RpcResult<MempoolSnapshot>;
 }
 
 /// Server implementation of [`BuilderApi`] backed by the new mempool.
@@ -165,11 +158,7 @@ impl BuilderApiServer for BuilderApiImpl {
         Ok(InsertResponse { leader: self.leader.load(Ordering::Relaxed), verdicts })
     }
 
-    async fn mempool_snapshot(
-        &self,
-        after: Option<Address>,
-        limit: usize,
-    ) -> RpcResult<MempoolSnapshot> {
+    async fn mempool_snapshot(&self, after: Option<TxHash>) -> RpcResult<MempoolSnapshot> {
         let mempool = match &self.mempool {
             MempoolMode::On(mempool) if mempool.is_loaded() => mempool,
             _ => {
@@ -180,8 +169,7 @@ impl BuilderApiServer for BuilderApiImpl {
                 ));
             }
         };
-        let limit = NonZeroUsize::new(limit).unwrap_or(NonZeroUsize::MIN).min(MAX_SNAPSHOT_PAGE);
-        let (records, next) = mempool.page(after, limit, MAX_SNAPSHOT_PAGE_BYTES);
+        let (records, next) = mempool.page(after, MAX_MESSAGE_BYTES / 2);
         let txs = records.iter().map(|record| ValidatedTransaction::from(&*record.tx)).collect();
         Ok(MempoolSnapshot { txs, next })
     }
@@ -324,9 +312,7 @@ impl BuilderApiImpl {
 
 #[cfg(test)]
 mod tests {
-    use core::time::Duration;
-
-    use alloy_primitives::{Bytes, Signature, U256};
+    use alloy_primitives::{Address, Bytes, Signature, U256};
     use alloy_signer::SignerSync;
     use base_common_genesis::BaseUpgrade;
     use base_mempool_actor::{
@@ -395,7 +381,7 @@ mod tests {
     #[tokio::test]
     async fn the_snapshot_and_v2_are_refused_while_the_mempool_is_off() {
         let handler = BuilderApiImpl::new(MempoolMode::Off);
-        let error = handler.mempool_snapshot(None, 10).await.unwrap_err();
+        let error = handler.mempool_snapshot(None).await.unwrap_err();
         assert_eq!(error.code(), RESOURCE_UNAVAILABLE);
         let error = handler.insert_validated_transactions_v2(vec![], false).await.unwrap_err();
         assert_eq!(error.code(), RESOURCE_UNAVAILABLE);

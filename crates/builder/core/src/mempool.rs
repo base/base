@@ -1,12 +1,12 @@
 //! The flag that runs the new mempool, and its start on the node.
 
 use core::{num::NonZeroUsize, time::Duration};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use alloy_rpc_client::RpcClient;
 use base_mempool_actor::{Mempool, MempoolConfig, MempoolMode, Verdict};
 use base_mempool_reth::{RethMempool, RethProvider};
-use base_mempool_rpc::{MAX_SNAPSHOT_PAGE, MempoolSnapshot, ValidatedTransaction};
+use base_mempool_rpc::{MempoolSnapshot, REQUEST_TIMEOUT, ValidatedTransaction};
 use reth_chainspec::EthChainSpec;
 use reth_node_builder::BuilderContext;
 use tracing::{info, warn};
@@ -56,8 +56,7 @@ impl MempoolFlag {
         config.check.min_priority_fee = txpool.minimum_priority_fee.unwrap_or_default();
         let mempool = RethMempool::start(ctx.provider().clone(), ctx.task_executor(), config)?;
         info!(workers = %workers, "mempool started");
-        let loader =
-            MempoolLoader { mempool: mempool.clone(), peers, page: MAX_SNAPSHOT_PAGE, checks };
+        let loader = MempoolLoader { mempool: mempool.clone(), peers, checks };
         ctx.task_executor().spawn_task(loader.run());
         Ok(MempoolMode::On(mempool))
     }
@@ -67,12 +66,11 @@ impl MempoolFlag {
 /// restarts holds what the other copies hold: what users were told is held, and what waits on
 /// the chain.
 ///
-/// It first waits for the node to catch up with the chain, so the transactions are checked at
-/// a current head: a halted chain defers the load until blocks move. Then it asks every peer
-/// for its pool, page by page, holds each transaction to the builder RPC's own checks on
-/// validity predicates, as the RPC does an insert, and admits each page as it admits live
-/// traffic, waiting for room in the check queue. Admission is idempotent, so the pool ends with
-/// the union of the peers' pools. A peer that fails, or refuses because it is not loaded
+/// It asks every peer for its pool, page by page, holds each transaction to the builder RPC's
+/// own checks on validity predicates, as the RPC does an insert, and admits each page as it
+/// admits live traffic. Admission is idempotent, so the pool ends with the union of the peers'
+/// pools. A load at a head the node has not caught up on yet converges as the pool follows the
+/// chain, as live traffic does. A peer that fails, or refuses because it is not loaded
 /// itself, is skipped. With no peer, or none that serves, the pool starts empty.
 ///
 /// Once loaded, it loads again each time the pool asks for it ([`Mempool::ask_reload`]): when
@@ -85,17 +83,11 @@ pub struct MempoolLoader {
     pub mempool: Mempool,
     /// The builder RPC URLs of the other copies.
     pub peers: Vec<Url>,
-    /// Most transactions to ask a peer for in one page.
-    pub page: NonZeroUsize,
     /// The builder RPC's checks on validity predicates.
     pub checks: BuilderApiExtensionConfig,
 }
 
 impl MempoolLoader {
-    /// How recent the node's head must be for the node to have caught up with the chain.
-    pub const CAUGHT_UP: Duration = Duration::from_secs(10);
-    /// How long a peer may take to serve one page.
-    pub const PAGE_TIMEOUT: Duration = Duration::from_secs(10);
     /// The rest after a reload before the next one.
     pub const RELOAD_COOLDOWN: Duration = Duration::from_secs(60);
 
@@ -120,16 +112,9 @@ impl MempoolLoader {
         }
     }
 
-    /// Waits for the node to catch up with the chain, then loads the pool of every peer that
-    /// serves it, once. Returns whether one did. [`Self::run`] is the loop; this is public so a
-    /// test can run one load.
+    /// Loads the pool of every peer that serves it, once. Returns whether one did. [`Self::run`]
+    /// is the loop; this is public so a test can run one load.
     pub async fn load(&self) -> bool {
-        if !self.caught_up() {
-            info!("waiting for the node to catch up with the chain before loading the mempool");
-            while !self.caught_up() {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
         let mut served = false;
         for peer in &self.peers {
             let start = Instant::now();
@@ -145,20 +130,13 @@ impl MempoolLoader {
         served
     }
 
-    /// Whether the node's head is recent enough to check transactions at.
-    fn caught_up(&self) -> bool {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        Duration::from_millis(self.mempool.head().timestamp_ms()) + Self::CAUGHT_UP >= now
-    }
-
     /// Admits the pool of `peer`. Returns how many transactions the pool holds and refused.
     async fn load_from(&self, peer: &Url) -> eyre::Result<(usize, usize)> {
         let client = RpcClient::builder().http(peer.clone());
         let (mut after, mut held, mut refused) = (None, 0, 0);
         loop {
-            let request =
-                client.request::<_, MempoolSnapshot>("base_mempoolSnapshot", (after, self.page));
-            let page = tokio::time::timeout(Self::PAGE_TIMEOUT, request).await??;
+            let request = client.request::<_, MempoolSnapshot>("base_mempoolSnapshot", (after,));
+            let page = tokio::time::timeout(REQUEST_TIMEOUT, request).await??;
             let (admissible, refusing): (Vec<_>, Vec<_>) =
                 page.txs.iter().partition(|tx| self.admissible(tx));
             refused += refusing.len();

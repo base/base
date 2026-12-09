@@ -6,8 +6,8 @@ pub use metrics::{BuilderApiMetrics, ValiditySignatureMetrics};
 
 mod rpc;
 pub use rpc::{
-    BuilderApiImpl, BuilderApiServer, MAX_SNAPSHOT_PAGE, MAX_SNAPSHOT_PAGE_BYTES,
-    MAX_VALIDATED_INSERT_BATCH,
+    BuilderApiImpl, BuilderApiServer, MAX_MESSAGE_BYTES, MAX_VALIDATED_INSERT_BATCH,
+    REQUEST_TIMEOUT,
 };
 
 mod validity;

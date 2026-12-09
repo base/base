@@ -1,6 +1,5 @@
 //! The read table: what the node's synchronous reads see of the pool.
 
-use core::num::NonZeroUsize;
 use std::sync::Arc;
 
 use alloy_primitives::{Address, TxHash, U256, map::HashMap};
@@ -136,47 +135,33 @@ impl ReadTable {
             .collect()
     }
 
-    /// A page of the pool for a peer that loads it: the transactions of the senders above
-    /// `after`, by sender, each sender's in admission order, so the peer admits each lane as
-    /// this pool did. Whole senders, until the page holds at least `limit` transactions or
-    /// `max_bytes` of encodings, so a sender alone over either goes out alone. Also returns the
-    /// page's last sender while senders above it remain, the `after` of the next page. A sender
+    /// A page of the pool for a peer that loads it: the transactions whose hash is above
+    /// `after`, by hash, until their encodings reach `max_bytes`. Also returns the page's last
+    /// hash while transactions above it remain, the `after` of the next page. A transaction
     /// held from the first page to the last is in exactly one page.
-    pub fn page(
-        &self,
-        after: Option<Address>,
-        limit: NonZeroUsize,
-        max_bytes: usize,
-    ) -> (Vec<TxRecord>, Option<Address>) {
-        let limit = limit.get();
-        let records = self.records.read();
-        let mut senders: Vec<Address> = records
-            .by_sender
+    pub fn page(&self, after: Option<TxHash>, max_bytes: usize) -> (Vec<TxRecord>, Option<TxHash>) {
+        // Sorted outside the lock, so the pool's writes do not wait for the sort.
+        let mut hashes: Vec<TxHash> = self
+            .records
+            .read()
+            .by_hash
             .keys()
-            .filter(|sender| after.is_none_or(|after| **sender > after))
+            .filter(|hash| after.is_none_or(|after| **hash > after))
             .copied()
             .collect();
-        let remaining = senders.len();
-        // Each sender holds a transaction at least, so the `limit` lowest fill the page.
-        if remaining > limit {
-            senders.select_nth_unstable(limit);
-            senders.truncate(limit);
-        }
-        senders.sort_unstable();
-        let (mut txs, mut bytes, mut taken) = (Vec::new(), 0, 0);
-        for sender in &senders {
-            if txs.len() >= limit || bytes >= max_bytes {
-                break;
+        hashes.sort_unstable();
+        let records = self.records.read();
+        let (mut txs, mut bytes) = (Vec::new(), 0);
+        for (taken, hash) in hashes.iter().enumerate() {
+            if bytes >= max_bytes {
+                return (txs, Some(hashes[taken - 1]));
             }
-            let hashes = &records.by_sender[sender];
-            for record in hashes.iter().filter_map(|hash| records.by_hash.get(hash)) {
+            if let Some(record) = records.by_hash.get(hash) {
                 bytes += record.tx.raw().len();
                 txs.push(record.clone());
             }
-            taken += 1;
         }
-        let next = (taken < remaining).then(|| senders[taken - 1]);
-        (txs, next)
+        (txs, None)
     }
 
     /// A copy of the transactions waiting on `key`.
