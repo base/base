@@ -44,6 +44,11 @@ pub const MAX_MESSAGE_BYTES: usize = 10 * 1024 * 1024;
 /// Longest one call between the copies and the ingress may take.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How often a copy learns whether its sequencer leads, and so how often the ingress needs to
+/// hear from each copy. Leadership moves rarely, and the consensus node answers the question
+/// locally, so this bounds the events leaked or lost around a transfer to a few blocks.
+pub const LEADER_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
 /// EIP-1474's "resource unavailable": what this node's mempool cannot serve in its state.
 const RESOURCE_UNAVAILABLE: i32 = -32002;
 

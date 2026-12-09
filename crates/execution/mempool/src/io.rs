@@ -51,7 +51,7 @@ pub enum Final {
 /// a transaction, it never removes one.
 ///
 /// When one input gives a transaction several reasons, the first in declaration order is
-/// reported: a transaction a block both expired and made flap is reported as expired.
+/// reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Removal {
     /// A block included it.

@@ -15,6 +15,7 @@ use std::sync::{
 };
 
 use alloy_rpc_client::RpcClient;
+use base_mempool_rpc::LEADER_POLL_INTERVAL;
 use base_observability_events::TransactionEventGate;
 use tokio::{task::JoinHandle, time::MissedTickBehavior};
 use tracing::{info, warn};
@@ -33,10 +34,8 @@ pub struct SequencerLeadershipConfig {
 }
 
 impl SequencerLeadershipConfig {
-    /// Default time between two `admin_sequencerActive` requests. Leadership moves rarely, and
-    /// the request is answered locally, so this bounds the events leaked or lost around a
-    /// transfer to a few blocks.
-    pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+    /// Default time between two `admin_sequencerActive` requests: [`LEADER_POLL_INTERVAL`].
+    pub const DEFAULT_POLL_INTERVAL: Duration = LEADER_POLL_INTERVAL;
 
     /// Probes `consensus_url` at the default interval.
     pub const fn new(consensus_url: Url) -> Self {
