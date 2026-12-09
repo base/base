@@ -2,12 +2,17 @@
 
 use alloy_primitives::{Address, B256, TxHash, U256};
 
-use crate::{Cond, Key, Predicate, Prices, Test};
+use crate::{Cond, CondRef, Key, LiveCond, Predicate, Prices, Test};
 
 /// Most user conditions one transaction may carry, after normalization: the pool numbers a
 /// transaction's conditions with a `u8`, its four built-in ones (base fee, gas, window start and
 /// end) first. The builder RPC sets the bound users meet, well below this one.
 pub const MAX_CONDITIONS: usize = u8::MAX as usize + 1 - 4;
+
+/// Bytes one user condition holds in the pool beyond the transaction's encoding: its live state
+/// and its entry in the condition index. A transaction's size counts them, so the validity byte
+/// budget bounds the conditions the pool holds, and so the conditions a build can meet.
+pub const COND_BYTES: u32 = (size_of::<LiveCond>() + size_of::<(U256, CondRef)>()) as u32;
 
 /// Most accounts one transaction may name. Each named account is charged and counts toward
 /// that account's transaction cap, and funding walks each one.
@@ -209,7 +214,8 @@ pub struct Facts {
 }
 
 impl Facts {
-    /// Builds the facts of one transaction, checking that they are consistent.
+    /// Builds the facts of one transaction of `size` encoded bytes, checking that they are
+    /// consistent.
     ///
     /// User conditions are stored in normal form (see [`Cond::predicates`]): one that holds for
     /// every value is dropped and one that never holds is refused. The ordered tests on one field
@@ -259,6 +265,7 @@ impl Facts {
         }
         let preds = Self::merge_intervals(preds)?;
         let budget = if preds.is_empty() { Budget::Regular } else { Budget::Validity };
+        let size = size.saturating_add(preds.len() as u32 * COND_BYTES);
         Ok(Self { hash, size, slot, fees, charges, sponsored, window, preds, budget })
     }
 
@@ -306,7 +313,7 @@ impl Facts {
         self.hash
     }
 
-    /// Encoded size in bytes.
+    /// Bytes it holds in the pool: its encoding and [`COND_BYTES`] per user condition.
     pub const fn size(&self) -> u32 {
         self.size
     }
