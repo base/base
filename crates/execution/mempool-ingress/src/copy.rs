@@ -19,7 +19,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::{IngressEvents, IngressMetrics, Limits};
+use crate::{IngressEvents, IngressMetrics, Limits, MAX_READS};
 
 /// The copy's method: a batch of transactions, and whether the copy missed some since its last
 /// batch.
@@ -57,8 +57,8 @@ pub struct Copy {
     pub may_lead: bool,
     /// Its builder RPC, for the batches.
     pub client: HttpClient,
-    /// Its builder RPC for forwarded reads. A client of its own, so reads never take the
-    /// connections the batches use.
+    /// Its builder RPC for forwarded reads, at most [`MAX_READS`] at once. A client of its own,
+    /// so reads never take the connections the batches use.
     pub reads: HttpClient,
     outbox: mpsc::UnboundedSender<Item>,
     bytes: Arc<Semaphore>,
@@ -74,7 +74,6 @@ impl Copy {
         may_lead: bool,
         limits: &Limits,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<Item>), ClientError> {
-        let client = || HttpClientBuilder::default().request_timeout(limits.request).build(url);
         let label = match (url.host_str(), url.port_or_known_default()) {
             (Some(host), Some(port)) => format!("{host}:{port}"),
             _ => url.to_string(),
@@ -84,8 +83,11 @@ impl Copy {
             label,
             index,
             may_lead,
-            client: client()?,
-            reads: client()?,
+            client: HttpClientBuilder::default().request_timeout(limits.request).build(url)?,
+            reads: HttpClientBuilder::default()
+                .request_timeout(limits.request)
+                .max_concurrent_requests(MAX_READS)
+                .build(url)?,
             outbox,
             bytes: Arc::new(Semaphore::new(limits.outbox_bytes)),
             gap: AtomicBool::new(false),

@@ -29,7 +29,8 @@ answers a hash it holds without a check. `base_sendRawTransactionValidity` witho
 is refused, as a node refuses it.
 
 A forwarded read is `-32002` while no copy is known to lead (the last leader answered without
-leading, or failed).
+leading, or failed). At most `MAX_READS` reads are in flight to the leader at once; more wait
+for a slot, so reads cannot take the leader's connections.
 
 The validity-signature mode should be `verify-if-present` or stronger. The copies trust what
 the ingress sends, so the ingress is the only place a predicate signature is verified, and its
