@@ -4,10 +4,7 @@ use core::{num::NonZeroUsize, time::Duration};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use alloy_rpc_client::RpcClient;
-use base_execution_txpool::{
-    MAX_SNAPSHOT_PAGE, MempoolSnapshot, TransactionValidity, ValidatedTransaction,
-    ValidatedTransactionExtensions,
-};
+use base_execution_txpool::{MAX_SNAPSHOT_PAGE, MempoolSnapshot, ValidatedTransaction};
 use base_mempool_actor::{Mempool, MempoolConfig, MempoolMode, Verdict};
 use base_mempool_reth::{RethMempool, RethProvider};
 use reth_chainspec::EthChainSpec;
@@ -184,9 +181,9 @@ impl MempoolLoader {
 
     /// Whether the builder RPC would pass `tx` on to the pool: at most as many validity
     /// predicates as it takes, signed as its rollout policy requires.
-    fn admissible(&self, tx: &ValidatedTransaction<TransactionValidity>) -> bool {
-        let validity = &tx.extensions;
-        validity.validate(self.checks.max_validity_predicates).is_ok()
+    const fn admissible(&self, tx: &ValidatedTransaction) -> bool {
+        let validity = &tx.validity;
+        validity.validity.len() <= self.checks.max_validity_predicates
             && self
                 .checks
                 .validity_signature_mode

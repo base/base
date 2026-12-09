@@ -14,7 +14,8 @@ use alloy_rpc_types_engine::{PayloadAttributes, PayloadStatusEnum};
 use alloy_rpc_types_eth::Block;
 use alloy_signer_local::PrivateKeySigner;
 use base_builder_core::{
-    BuilderApiExtension, BuilderApiExtensionConfig, BuilderConfig, MempoolFlag,
+    BuilderApiExtension, BuilderApiExtensionArgs, BuilderApiExtensionConfig, BuilderConfig,
+    MempoolFlag,
     test_utils::{
         ChainDriver, ChainDriverExt, DEFAULT_DENOMINATOR, DEFAULT_ELASTICITY, DEFAULT_GAS_LIMIT,
         Ipc, LocalInstance, LocalInstanceBuilder, ONE_ETH, sign_base_tx,
@@ -24,10 +25,11 @@ use base_common_consensus::{BaseTxEnvelope, BaseTypedTransaction, TxDeposit};
 use base_common_rpc_types::Transaction;
 use base_common_rpc_types_engine::BasePayloadAttributes;
 use base_execution_payload_builder::BasePayloadBuilderAttributes;
-use base_execution_txpool::{TransactionValidity, ValidatedTransaction};
+use base_execution_txpool::{
+    InsertResponse, TransactionValidity, ValidatedTransaction, WireVerdict,
+};
 use base_mempool_actor::{Mempool, MempoolMode};
 use reth_node_metrics::recorder::install_prometheus_recorder;
-use serde_json::Value;
 
 /// Blocks the pool remembers to rewind a reorg; a deeper one makes it resync.
 const RING: usize = 64;
@@ -126,15 +128,14 @@ impl Engine<'_> {
         let wire = ValidatedTransaction {
             sender: tx.signer(),
             raw: tx.encoded_2718().into(),
-            metering: None,
-            extensions: TransactionValidity::default(),
+            validity: TransactionValidity::default(),
         };
-        let answers: Vec<Value> = self
+        let response: InsertResponse = self
             .driver
             .provider()
-            .raw_request("base_insertValidatedTransactions".into(), (vec![wire],))
+            .raw_request("base_insertValidatedTransactionsV2".into(), (vec![wire], false))
             .await?;
-        assert!(answers[0].is_null(), "the mempool holds it: {answers:?}");
+        assert_eq!(response.verdicts, [WireVerdict::Held], "the mempool holds it");
         Ok(tx.tx_hash())
     }
 }
@@ -157,8 +158,7 @@ fn includes(block: &Block<Transaction>, hash: TxHash) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn once_on_the_pool_rewinds_a_shallow_reorg_and_resyncs_past_its_ring() -> eyre::Result<()> {
     let config = BuilderConfig::for_tests().with_mempool_flag(MempoolFlag::On);
-    let rpc = BuilderApiExtensionConfig::default()
-        .with_noop_metering()
+    let rpc = BuilderApiExtensionArgs::from(BuilderApiExtensionConfig::default())
         .with_mempool(Arc::clone(&config.mempool));
     let instance =
         LocalInstanceBuilder::new(config).install_ext::<BuilderApiExtension>(rpc).build().await?;

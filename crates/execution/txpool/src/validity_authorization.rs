@@ -134,14 +134,10 @@ mod tests {
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use base_common_consensus::{BaseTransactionSigned, BaseTypedTransaction, TxDeposit};
-    use reth_transaction_pool::{
-        TransactionOrigin, ValidPoolTransaction, identifier::TransactionId,
-    };
 
     use super::*;
     use crate::{
-        TransactionValidity, ValidatedTransaction, ValidatedTransactionExtensions,
-        ValidityOperator, ValidityPredicateKind,
+        TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicateKind,
     };
 
     fn verify(
@@ -304,24 +300,19 @@ mod tests {
         )
         .unwrap();
         let tx = tx.with_validity(validity);
-        let pooled = ValidPoolTransaction {
-            transaction: tx,
-            transaction_id: TransactionId::new(0.into(), 0),
-            propagate: false,
-            timestamp: std::time::Instant::now(),
-            origin: TransactionOrigin::Private,
-            authority_ids: None,
-        };
         let wire = ValidatedTransaction {
-            sender: pooled.transaction.sender(),
-            raw: pooled.transaction.encoded_2718().clone(),
-            metering: None,
-            extensions: TransactionValidity::extract(&pooled),
+            sender: tx.sender(),
+            raw: tx.encoded_2718().clone(),
+            validity: TransactionValidity {
+                validity: tx.validity_predicates().cloned().collect(),
+                validity_signature: tx.validity_signature(),
+            },
         };
-        let decoded: ValidatedTransaction<TransactionValidity> =
+        let decoded: ValidatedTransaction =
             serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
-        let inbound = BasePooledTransaction::recover_raw_transaction(&decoded.raw).unwrap();
-        let inbound = decoded.extensions.apply(inbound).unwrap();
+        let inbound = BasePooledTransaction::recover_raw_transaction(&decoded.raw)
+            .unwrap()
+            .with_validity(decoded.validity);
         assert_eq!(inbound.validity_signature(), Some(signature));
         assert_eq!(
             verify(

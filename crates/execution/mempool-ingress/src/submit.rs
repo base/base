@@ -146,12 +146,7 @@ impl Ingress {
         let hash = *shaped.tx.hash();
         IngressEvents::received(hash, method, &validity.validity);
 
-        let tx = ValidatedTransaction {
-            sender: shaped.sender,
-            raw: submission.raw,
-            metering: None,
-            extensions: validity,
-        };
+        let tx = ValidatedTransaction { sender: shaped.sender, raw: submission.raw, validity };
         let tx: Arc<RawValue> = to_raw_value(&tx).expect("a transaction encodes to JSON").into();
         // Room for every copy that may lead, so none waits to answer.
         let (reply, mut verdicts) = mpsc::channel(self.copies.len().max(1));
