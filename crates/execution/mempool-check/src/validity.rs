@@ -7,7 +7,7 @@ use alloy_primitives::{Address, B256, Signature, U256};
 use alloy_sol_types::{SolStruct, eip712_domain, sol};
 use base_mempool::{Cond, Field, Op, StorageSlot, Subject};
 
-use crate::{CheckError, Invalid, Retryable};
+use crate::{CheckError, Invalid};
 
 sol! {
     /// One predicate as the sender signs it (EIP-712); unused fields are zero.
@@ -83,9 +83,6 @@ pub enum Predicate {
 /// Why submitted predicates are refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ValidityError {
-    /// More than [`Validity::MAX_PREDICATES`] predicates.
-    #[error("more than {} validity predicates", Validity::MAX_PREDICATES)]
-    TooMany,
     /// A storage mask that is empty or not one run of bits.
     #[error("storage predicate {index} does not mask one run of bits")]
     SplitMask {
@@ -122,6 +119,16 @@ pub enum ValidityError {
     /// The tightest block-number upper bound is before the block being built.
     #[error("block-number predicate {index} has already passed")]
     Expired {
+        /// Position of the predicate.
+        index: usize,
+    },
+    /// The tightest block-number upper bound is further after the block being built than
+    /// [`Validity::MAX_EXPIRY_SECS`] of blocks.
+    #[error(
+        "block-number predicate {index} expires more than {} seconds ahead",
+        Validity::MAX_EXPIRY_SECS
+    )]
+    ExpiryTooFar {
         /// Position of the predicate.
         index: usize,
     },
@@ -247,9 +254,6 @@ impl Predicate {
 }
 
 impl Validity {
-    /// Most predicates one transaction may carry.
-    pub const MAX_PREDICATES: usize = 64;
-
     /// Longest a transaction with predicates may wait for inclusion, in seconds.
     pub const MAX_EXPIRY_SECS: u64 = 60;
 
@@ -258,8 +262,7 @@ impl Validity {
     /// built, nor more than [`Self::MAX_EXPIRY_SECS`] of blocks at `block_interval_ms` after it.
     /// A transaction without predicates passes.
     ///
-    /// A missing or passed bound is [`Invalid`]; a bound too far ahead is [`Retryable`], since a
-    /// later head brings it within reach.
+    /// A bound that fails any of these is [`Invalid`].
     pub fn check_expiry(&self, next_block: u64, block_interval_ms: u64) -> Result<(), CheckError> {
         if self.predicates.is_empty() {
             return Ok(());
@@ -282,16 +285,14 @@ impl Validity {
         }
         let blocks = (Self::MAX_EXPIRY_SECS * 1_000).div_ceil(block_interval_ms);
         if last > U256::from(next_block.saturating_add(blocks)) {
-            return Err(Retryable::ValidityExpiryTooFar { index }.into());
+            return Err(Invalid::Validity(ValidityError::ExpiryTooFar { index }).into());
         }
         Ok(())
     }
 
-    /// The conditions the pool reads, one per predicate.
+    /// The conditions the pool reads, one per predicate. The builder RPC bounds how many a
+    /// transaction carries before it reaches the check.
     pub fn conds(&self) -> Result<Vec<Cond>, ValidityError> {
-        if self.predicates.len() > Self::MAX_PREDICATES {
-            return Err(ValidityError::TooMany);
-        }
         self.predicates.iter().enumerate().map(|(index, pred)| pred.cond(index)).collect()
     }
 
@@ -447,8 +448,6 @@ mod tests {
         );
         let flashblock = Predicate::FlashblockIndex { op: Op::Eq, value: U256::ZERO };
         assert_eq!(refused(vec![flashblock]), Err(ValidityError::FlashblockIndex { index: 0 }));
-        assert_eq!(refused(vec![ok; Validity::MAX_PREDICATES]).map(|conds| conds.len()), Ok(64));
-        assert_eq!(refused(vec![ok; Validity::MAX_PREDICATES + 1]), Err(ValidityError::TooMany));
     }
 
     /// At 2-second blocks the 60-second window spans 30 blocks: building block 100, bounds 100
@@ -484,11 +483,11 @@ mod tests {
         }
         assert_eq!(
             expiry(vec![balance, number(Op::Le, 131)]),
-            Err(Retryable::ValidityExpiryTooFar { index: 1 }.to_string())
+            Err(Invalid::Validity(ValidityError::ExpiryTooFar { index: 1 }).to_string())
         );
         assert_eq!(
             expiry(vec![number(Op::Le, 150), number(Op::Le, 140)]),
-            Err(Retryable::ValidityExpiryTooFar { index: 1 }.to_string()),
+            Err(Invalid::Validity(ValidityError::ExpiryTooFar { index: 1 }).to_string()),
             "the tightest bound decides"
         );
         assert_eq!(expiry(vec![number(Op::Le, 150), number(Op::Le, 130)]), Ok(()));

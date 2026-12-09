@@ -374,15 +374,6 @@ fn sizes_are_bounded_before_decoding() {
     let big = TxEip1559 { input: vec![1; limit].into(), gas_limit: 5_000_000, ..eip1559() };
     let raw = sign(&alice(), big);
     assert_eq!(refuse(submit(raw.clone())), Invalid::Oversized { size: raw.len(), limit });
-    let mut validity = Validity::default();
-    let pred = Predicate::BlockNumber { op: Op::Le, value: U256::from(20) };
-    validity.predicates = vec![pred; Validity::MAX_PREDICATES + 1];
-    let undecodable = Submission { raw: Bytes::from_static(&[0xff]), sender: None, validity };
-    assert_eq!(
-        refuse(undecodable),
-        Invalid::Validity(ValidityError::TooMany),
-        "counted before decoding"
-    );
 }
 
 #[test]
@@ -415,9 +406,17 @@ fn classic_stateless_rules() {
         )
         .is_ok()
     );
+    let tip_above_cap = TxEip1559 { max_priority_fee_per_gas: 11 * GWEI, ..eip1559() };
+    assert_eq!(refuse_tx(tip_above_cap.clone()), Invalid::Facts(FactsError::TipAboveFeeCap));
     assert_eq!(
-        refuse_tx(TxEip1559 { max_priority_fee_per_gas: 11 * GWEI, ..eip1559() }),
-        Invalid::Facts(FactsError::TipAboveFeeCap)
+        refuse_with(
+            &check(),
+            &head(),
+            &MemoryState::default(),
+            submit(sign(&alice(), tip_above_cap))
+        ),
+        Invalid::Facts(FactsError::TipAboveFeeCap),
+        "a shape refusal comes before the funds"
     );
     assert_eq!(
         refuse_tx(TxEip1559 { gas_limit: 20_999, ..eip1559() }),
@@ -909,8 +908,8 @@ fn predicates_without_a_near_block_bound_are_refused() {
     let late = HEAD.number + 1 + window + 1;
     let late = Predicate::BlockNumber { op: Op::Le, value: U256::from(late) };
     assert_eq!(
-        retry_with(&head(), &funded(), with(vec![funds, late])),
-        Retryable::ValidityExpiryTooFar { index: 1 }
+        refuse(with(vec![funds, late])),
+        Invalid::Validity(ValidityError::ExpiryTooFar { index: 1 })
     );
 }
 
