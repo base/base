@@ -23,7 +23,6 @@ use base_common_genesis::{BaseUpgrade, RollupConfig, RuntimeUpgradeRegistry, Upg
 use base_common_network::Base;
 use base_execution_txpool::ValiditySignatureMode;
 use base_node_runner::BaseNodeExtension;
-use base_tx_forwarding::TxForwardingConfig;
 #[cfg(feature = "upgrade-signal")]
 use eyre::ensure;
 use eyre::{OptionExt, Result, WrapErr};
@@ -395,7 +394,7 @@ pub struct SystemTestStackBuilder {
     base_everest_activation_block: Option<u64>,
     base_zenith_activation_block: Option<u64>,
     output_dir: Option<PathBuf>,
-    tx_forwarding_config: Option<TxForwardingConfig>,
+    ingress: bool,
     validity_signature_mode: ValiditySignatureMode,
     verifier_l1_confs: u64,
     force_batch_submission: bool,
@@ -523,11 +522,10 @@ impl SystemTestStackBuilder {
         self
     }
 
-    /// Enables transaction forwarding on the client node.
-    /// When enabled, the client will forward transactions to the builder via
-    /// the `base_insertValidatedTransaction` RPC endpoint.
-    pub fn with_tx_forwarding(mut self, config: TxForwardingConfig) -> Self {
-        self.tx_forwarding_config = Some(config);
+    /// Runs the builder's mempool `on` with an ingress in front of it: the client proxies the
+    /// transactions it is sent to the ingress, which sends them to the builder's mempool.
+    pub const fn with_ingress(mut self) -> Self {
+        self.ingress = true;
         self
     }
 
@@ -600,7 +598,7 @@ impl SystemTestStackBuilder {
         self
     }
 
-    /// Sets the same staged validity signature policy on forwarding ingress and the builder.
+    /// Sets the same staged validity signature policy on the ingress and the builder.
     pub const fn with_validity_signature_mode(mut self, mode: ValiditySignatureMode) -> Self {
         self.validity_signature_mode = mode;
         self
@@ -927,7 +925,7 @@ impl SystemTestStackBuilder {
             l1_beacon_url: l1_stack.beacon_url().await?,
             l1_slot_duration: slot_duration,
             container_config: l2_container_config,
-            tx_forwarding_config: self.tx_forwarding_config,
+            ingress: self.ingress,
             validity_signature_mode: self.validity_signature_mode,
             verifier_l1_confs: self.verifier_l1_confs,
             force_batch_submission: self.force_batch_submission,

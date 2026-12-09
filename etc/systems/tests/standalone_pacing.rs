@@ -57,6 +57,7 @@ async fn standalone_sequencer_paces_historical_denim_activation() -> Result<()> 
         p2p_port: None,
         metrics_port: None,
         validity_signature_mode: ValiditySignatureMode::Off,
+        mempool: false,
         extra_extensions: Vec::new(),
         persistence_threshold: None,
         persistence_backpressure_threshold: None,

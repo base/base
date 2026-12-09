@@ -229,32 +229,29 @@ incoming one. `base_insertValidatedTransaction` uses
 Forwarding:
 
 - `TXPOOL_BUILDER_CONSUMED` (retired)
-- `TXPOOL_BUILDER_FORWARD_ATTEMPT`
+- `TXPOOL_BUILDER_FORWARD_ATTEMPT` (retired)
 - `TXPOOL_BUILDER_FORWARD_SUCCESS` (retired)
 - `TXPOOL_BUILDER_FORWARD_FAILURE` (retired)
 - `TXPOOL_BUILDER_FORWARD_DROPPED`
 - `TXPOOL_VALIDATED_INSERT_ACCEPTED`
 - `TXPOOL_VALIDATED_INSERT_REJECTED`
 
-A mempool node forwards each pending transaction to every configured builder,
-and forwards it again every `--tx-forwarding-resend-after-ms` while it stays
-pending. A transaction carrying validity predicates is resent only after its
-forward to that builder failed. Each destination has its own pool reader and queue, so the mempool
-node does not journal the hand-off: it no longer emits
-`TXPOOL_BUILDER_CONSUMED`, `TXPOOL_BUILDER_FORWARD_SUCCESS` or
-`TXPOOL_BUILDER_FORWARD_FAILURE`. A send that reaches a builder is recorded by
+The ingress (`base ingress`, producer `base-ingress`) sends each transaction to
+every copy of the mempool: the sequencers and the observers. It journals the
+receipt as `TXPOOL_SEND_RAW_TRANSACTION` or
+`TXPOOL_SEND_RAW_TRANSACTION_VALIDITY` and does not journal the hand-off to each
+copy. The mempool nodes that forwarded to builders before the ingress emitted
+the four retired types, which stay in the schema so historical journals still
+parse. A send that reaches a builder is recorded by
 that builder as `TXPOOL_VALIDATED_INSERT_ACCEPTED` or
 `TXPOOL_VALIDATED_INSERT_REJECTED`, whose event ID includes the builder host and
 which only the active sequencer journals. Every builder receives every
-transaction, so a node-side failure row per destination duplicated the leader's
-verdict and added standby and canary verdicts that never decide inclusion; on
-mainnet those were 88% of the rows. Per-builder rejection counts remain in the
-forwarder metrics. A send that never reaches the builder is recorded by the
-mempool node as `TXPOOL_BUILDER_FORWARD_DROPPED`, and
-`TXPOOL_BUILDER_FORWARD_ATTEMPT` is emitted only for RPC retries
-(`data.attempt` >= 1). The time a transaction was queued for each destination,
-its position in the pool iterator, and how many times it was resent are not
-journaled; the reader and forwarder metrics cover them in aggregate.
+transaction, so a sender-side row per destination would duplicate the leader's
+verdict and add standby and observer verdicts that never decide inclusion. A
+transaction that never reaches a copy is recorded by the ingress as
+`TXPOOL_BUILDER_FORWARD_DROPPED`, with the copy in `data.copy` and the cause in
+`data.kind`: `bytes` (the copy's outbox was full), `timeout` or `refused`. The
+ingress metrics count the same drops per copy.
 
 One builder verdict is not journaled: a capacity discard. When a store of the
 builder's pool (validity, standard or Base transaction sidecar) is full and evicts the
@@ -273,11 +270,6 @@ neither `TXPOOL_VALIDATED_INSERT_ACCEPTED` nor `TXPOOL_VALIDATED_INSERT_REJECTED
 from the leader did not necessarily fail to reach it. Capacity discards leave no
 verdict, and neither do inserts the builder refuses before asking the pool
 (undecodable bytes, extension or validity-signature policy, an oversized batch).
-
-`TXPOOL_BUILDER_FORWARD_DROPPED` is emitted only for transaction-scoped drops
-where the forwarding task still knows the `tx_hash`, such as final RPC failure
-after retries. Broadcast lag is intentionally excluded from the transaction
-journal and remains visible through logs and metrics.
 
 Builder:
 
@@ -300,8 +292,8 @@ validity transaction, with `data.defer_reason` set to
 stays in the schema so journals from those builders still parse, and no
 current builder emits it.
 
-Leader gating: every sequencer runs a builder, and every mempool node forwards
-every transaction to every builder, so without gating each builder journals its
+Leader gating: every sequencer runs a builder, and the ingress sends every
+transaction to every builder, so without gating each builder journals its
 own `TXPOOL_VALIDATED_INSERT_ACCEPTED` or `TXPOOL_VALIDATED_INSERT_REJECTED`
 verdict for the same transaction (five rows per transaction on mainnet). Only
 the active sequencer builds blocks, so only its journal, verdicts included, is

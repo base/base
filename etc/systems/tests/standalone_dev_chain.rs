@@ -108,6 +108,7 @@ async fn standalone_dev_chain_extends_and_resumes_denim_head() -> Result<()> {
         p2p_port: None,
         metrics_port: None,
         validity_signature_mode: ValiditySignatureMode::Off,
+        mempool: false,
         extra_extensions: vec![Box::new(ImpersonationRpcExtension(queue.clone()))],
         persistence_threshold: Some(0),
         persistence_backpressure_threshold: None,

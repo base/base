@@ -94,6 +94,7 @@ impl SnapshotL2Stack {
             metrics_port: None,
             extra_extensions: Vec::new(),
             validity_signature_mode: ValiditySignatureMode::Off,
+            mempool: false,
             persistence_threshold: Some(0),
             persistence_backpressure_threshold: Some(
                 block_interval.snapshot_persistence_backpressure_threshold(),
@@ -156,10 +157,8 @@ impl SnapshotL2Stack {
                 block_interval.snapshot_persistence_backpressure_threshold(),
             ),
             state_root_task_compare_updates: false,
-            tx_forwarding_config: None,
             upgrade_signal: None,
             extra_extensions: Vec::new(),
-            validity_signature_mode: ValiditySignatureMode::Off,
         });
         let client = match client_config {
             Some(client_config) => Some(

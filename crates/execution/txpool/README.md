@@ -11,8 +11,8 @@ Also includes a `BuilderApiImpl` for builder-specific pool management.
 
 ### Pluggable builder wire format
 
-`ValidatedTransaction<E>` is the payload of `base_insertValidatedTransaction`, the endpoint mempool
-nodes use to forward transactions to a builder. `E` carries additional wire fields and defaults to
+`ValidatedTransaction<E>` is the payload of the builder's insert endpoints, which take the
+transactions the ingress sends. `E` carries additional wire fields and defaults to
 `NoExtensions`, which encodes to exactly the same bytes as a struct without the field at all — so
 the default is wire-compatible in both directions with peers that predate the parameter.
 `SendRawTransactionValidityOptions` is the user-facing form of the predicates, the second
@@ -41,8 +41,6 @@ impl ValidatedTransactionExtensions<MyPooledTx> for MyExtensions {
 // Builder (ingress) side, in place of the stock `BuilderApiExtension`:
 let api = BuilderApiImpl::<_, MyExtensions>::with_extensions(pool, true, DEFAULT_MAX_VALIDITY_PREDICATES);
 modules.merge_configured(api.into_rpc())?;
-
-// Mempool (egress) forwarding is provided by `base-tx-forwarding`.
 ```
 
 Extension payloads must serialize as a JSON map (a braced struct, not a unit struct) and must avoid
@@ -81,7 +79,7 @@ inverse of `mempool_validity`), whole senders until at least `limit` transaction
 `MAX_SNAPSHOT_PAGE`) or `MAX_SNAPSHOT_PAGE_BYTES` of encodings (far below the cap reth
 puts on a response), and `next`, where the next page starts. Off or not loaded yet, it answers
 `-32002`, so a starting copy never loads another starting one, itself included. It hands out
-the whole pool: this API must only be reachable by the other copies and their forwarders.
+the whole pool: this API must only be reachable by the other copies and the ingress.
 
 In `On` this pool is closed: `BaseTransactionValidator::with_closed` refuses every transaction
 with `BaseTxPoolError::Closed`, "this node's transaction pool is closed; it builds from base-mempool", so a
@@ -96,9 +94,9 @@ inclusion until their front-run has changed a pool's reserves. This can aid a sa
 within the user's on-chain slippage limit; it does not change their signed calldata.
 
 Use the shared `--validity-signature-mode off|verify-if-present|required` option
-on forwarding ingress nodes and builders. It defaults to `off`: unsigned and signed
+on the ingress and builders. It defaults to `off` (the ingress: `verify-if-present`): unsigned and signed
 predicates are accepted without signature verification. Supplied signatures, even invalid
-ones, are preserved for forwarding; malformed wire encodings and invalid predicate
+ones, are passed on to the builders; malformed wire encodings and invalid predicate
 parameters are still rejected. On builders the mode covers both
 `base_sendRawTransactionValidity` and `base_insertValidatedTransaction`.
 
@@ -107,17 +105,17 @@ Deploy `verify-if-present` to **every** ingress and builder so raw ingress verif
 while continuing to accept unsigned predicates. Migrate wallets and load clients to
 signing, observe signed/unsigned admission counters, then switch the fleet to `required`.
 At raw ingress, `required` rejects any non-empty predicate batch without valid sender
-authorization. Builder insertion checks signature presence only and trusts the forwarder
+authorization. Builder insertion checks signature presence only and trusts the ingress
 to have verified it. Plain transactions need no extra signature.
 Query nodes proxy sidecars unchanged and leave policy to the upstream sequencer.
 
 **Off and optional verification modes are compatibility stages, not sandwich protection.**
 As long as unsigned predicates are accepted, an intermediary can remove a
 signature and submit different unsigned predicates. Do not claim protection
-until **every forwarding ingress node** and each builder's raw ingress runs `required`,
+until **every ingress** and each builder's raw ingress runs `required`,
 each builder's insert policy requires signatures, and `base_insertValidatedTransaction`
-is reachable only by trusted forwarders. A `required` builder alone is not protection:
-an `off` forwarder can pass through a dummy signature and modified predicates, which
+is reachable only by the ingress. A `required` builder alone is not protection:
+an `off` ingress can pass through a dummy signature and modified predicates, which
 the builder's presence-only check will accept. Mixed-mode deployments are rollout
 stages, not an authorization guarantee.
 
@@ -163,9 +161,9 @@ This feature prevents unauthorized predicate attachment, not all sandwich attack
 
 `ValidityAuthorization::validate_recovered` reuses the sender already recovered at raw
 ingress, including the builder's own `base_sendRawTransactionValidity` endpoint.
-`base_insertValidatedTransaction` trusts forwarding mempool nodes to verify signatures
+`base_insertValidatedTransaction` trusts the ingress to verify signatures
 and only checks the local mode against signature presence. It does not recover either
-the envelope sender or the sidecar signer again; restrict this endpoint to trusted forwarders.
+the envelope sender or the sidecar signer again; restrict this endpoint to the ingress.
 Generic extension attachment does not take a validity-specific mode or enforce signature policy.
 `with_validity(TransactionValidity)` attaches the sidecar without signature verification.
 Raw ingress calls `validate_recovered` before attachment; the trusted builder insert
@@ -249,7 +247,7 @@ rolled out.
   lanes that share a nonce space with a standard store, dormant ones included, to collect the
   standard transactions bridged behind them; that cost for mixed lanes is a known gap. Every other
   snapshot offers them: a build started while another owns the index, a build before the Denim
-  network upgrade, and RPC and forwarding readers. Pending and queued counts and lane events do
+  network upgrade, and RPC readers. Pending and queued counts and lane events do
   not change.
 - **Park.** A transaction still parked on a failed predicate when the owning build stops
   selecting becomes dormant when the build seals, under that predicate, and the sealed block

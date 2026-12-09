@@ -703,8 +703,9 @@ confirm the spike landed via the `by_cohort` / `fullest_block` breakdown in the
 summary. Exactly one of `value` or `offset` may be set on a `block_number`
 predicate; setting both or neither is a configuration error.
 
-**Required setup for end-to-end evaluation.** If forwarding is used, configure `--enable-tx-forwarding` and `--builder-rpc-urls=<url>` on ingress.
-The submission proxy must also route `base_sendRawTransactionValidity` to that ingress.
+**Required setup for end-to-end evaluation.** Submit to an endpoint that serves
+`base_sendRawTransactionValidity`: the builder, an RPC node that proxies to it, or the ingress
+in front of the sequencers.
 Rejected requests must not be retried as plain `eth_sendRawTransaction`.
 The builder evaluates state and block predicates against state during block building.
 

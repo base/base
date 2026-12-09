@@ -24,21 +24,15 @@ use base_shadow_indexer::{ShadowIndexerConfig, ShadowIndexerExtension, ShadowRet
 use base_shadow_indexer_db::{
     DEFAULT_DATABASE, DEFAULT_PORT, DEFAULT_USERNAME, PgConnectionParams, ShadowDbConfig,
 };
-use base_tx_forwarding::{
-    DEFAULT_FIFO_PERCENT, DEFAULT_MAX_BATCH_SIZE, DEFAULT_MAX_RPS, DEFAULT_RESEND_AFTER_MS,
-    TxForwardingConfig, TxForwardingExtension,
-};
 use base_txpool_rpc::{
-    DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES,
     SendRawTransactionValidityConfig, SendRawTransactionValidityExtension, TxPoolRpcConfig,
-    TxPoolRpcExtension, ValiditySignatureMode,
+    TxPoolRpcExtension,
 };
 use base_txpool_tracing::{TxPoolExtension, TxpoolConfig};
 use base_upgrade_signal::{
     UpgradeSignalMetricLayer, UpgradeSignalMetrics, UpgradeSignalStartupMode,
 };
 use tracing::warn;
-use url::Url;
 
 use crate::upgrade_signal::{
     ExecutionUpgradeSignal, ExecutionUpgradeSignalConfig, ExecutionUpgradeSignalRuntimeExtension,
@@ -311,39 +305,6 @@ pub struct RpcStandardNodeArgs {
     )]
     pub transaction_event_journal_path: Option<PathBuf>,
 
-    /// Enable transaction forwarding for mempool nodes to builder RPC endpoints
-    #[arg(
-        long = "enable-tx-forwarding",
-        value_name = "ENABLE_TX_FORWARDING",
-        requires = "builder_rpc_urls"
-    )]
-    pub enable_tx_forwarding: bool,
-
-    /// Maximum validity predicates accepted per validity transaction.
-    ///
-    /// Capped at [`DEFAULT_MAX_VALIDITY_PREDICATES`], the fixed wire ceiling the
-    /// request deserializer enforces. Values above it can never be honored and
-    /// are rejected at startup rather than silently truncated.
-    #[arg(
-        long = "validity-max-predicates",
-        default_value_t = DEFAULT_MAX_VALIDITY_PREDICATES,
-        value_parser = clap::builder::RangedU64ValueParser::<usize>::new()
-            .range(1..=DEFAULT_MAX_VALIDITY_PREDICATES as u64),
-    )]
-    pub validity_max_predicates: usize,
-
-    /// Staged validity signature rollout policy at local forwarding ingress.
-    /// Query nodes proxy the signature unchanged; the sequencer enforces its own policy.
-    #[arg(long = "validity-signature-mode", default_value_t = ValiditySignatureMode::Off)]
-    pub validity_signature_mode: ValiditySignatureMode,
-
-    /// Maximum lifetime, in seconds, for a validity transaction.
-    #[arg(
-        long = "validity-max-expiry-secs",
-        default_value_t = DEFAULT_MAX_VALIDITY_EXPIRY_SECS,
-    )]
-    pub validity_max_expiry_secs: u64,
-
     /// Serve `payer_getTerms` and `payer_sendTransaction`, forwarding them to the sequencer URL,
     /// which routes them to the payer.
     ///
@@ -356,74 +317,6 @@ pub struct RpcStandardNodeArgs {
     /// sequencer URL. Enables those methods.
     #[arg(long = "rollup.payer", value_name = "PAYER_URL")]
     pub payer_url: Option<String>,
-
-    /// Builder RPC endpoints for transaction forwarding (one forwarder per URL), used by mempool nodes
-    #[arg(
-        long = "builder-rpc-urls",
-        value_name = "BUILDER_RPC_URLS",
-        value_delimiter = ',',
-        requires = "enable_tx_forwarding"
-    )]
-    pub builder_rpc_urls: Vec<Url>,
-
-    /// Resend transactions that haven't been included after this duration in ms (default: 2 blocks)
-    #[arg(
-        long = "tx-forwarding-resend-after-ms",
-        value_name = "TX_FORWARDING_RESEND_AFTER_MS",
-        default_value_t = DEFAULT_RESEND_AFTER_MS,
-        requires = "enable_tx_forwarding"
-    )]
-    pub tx_forwarding_resend_after_ms: u64,
-
-    /// Maximum number of transactions per forwarding batch
-    #[arg(
-        long = "tx-forwarding-batch-size",
-        value_name = "TX_FORWARDING_BATCH_SIZE",
-        default_value_t = DEFAULT_MAX_BATCH_SIZE,
-        requires = "enable_tx_forwarding"
-    )]
-    pub tx_forwarding_batch_size: usize,
-
-    /// Average RPC requests per second per forwarder (0 = unlimited). After an idle second sends
-    /// go out with little spacing, which grows as the second's budget is spent, so a one-second
-    /// window can carry up to twice as many.
-    #[arg(
-        long = "tx-forwarding-max-rps",
-        value_name = "TX_FORWARDING_MAX_RPS",
-        default_value_t = DEFAULT_MAX_RPS,
-        requires = "enable_tx_forwarding"
-    )]
-    pub tx_forwarding_max_rps: u32,
-
-    /// Percentage of forwarded transactions picked oldest-first (0-100).
-    ///
-    /// The rest are picked by highest tip per gas. 100 is pure FIFO. Only matters while a builder
-    /// queue is backed up; with no backlog every pending transaction goes in the next batch.
-    #[arg(
-        long = "tx-forwarding-fifo-percent",
-        value_name = "TX_FORWARDING_FIFO_PERCENT",
-        default_value_t = DEFAULT_FIFO_PERCENT,
-        value_parser = clap::value_parser!(u8).range(0..=100),
-        requires = "enable_tx_forwarding"
-    )]
-    pub tx_forwarding_fifo_percent: u8,
-
-    /// Per-builder forwarding queue capacity [default: 2x the batch size].
-    ///
-    /// A transaction's forwarding order is fixed once it enters this queue, so a deeper queue
-    /// delays the point where FIFO and priority picks apply.
-    #[arg(
-        long = "tx-forwarding-queue-capacity",
-        value_name = "TX_FORWARDING_QUEUE_CAPACITY",
-        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..),
-        requires = "enable_tx_forwarding"
-    )]
-    pub tx_forwarding_queue_capacity: Option<usize>,
-
-    /// Deprecated and ignored: forwarding batches always use `base_insertValidatedTransactions`.
-    /// Kept so older deployment configurations remain accepted.
-    #[arg(long = "tx-forwarding-batched-insert", requires = "enable_tx_forwarding", hide = true)]
-    pub tx_forwarding_batched_insert: bool,
 }
 
 impl RpcStandardNodeArgs {
@@ -542,22 +435,6 @@ impl TryFrom<&ShadowIndexerArgs> for ShadowIndexerConfig {
 impl HasRollupArgs for StandardNodeArgs {
     fn rollup_args(&self) -> &RollupArgs {
         &self.rpc.rollup_args
-    }
-}
-
-impl From<&StandardNodeArgs> for TxForwardingConfig {
-    fn from(args: &StandardNodeArgs) -> Self {
-        if !args.rpc.enable_tx_forwarding || args.rpc.builder_rpc_urls.is_empty() {
-            return Self::default();
-        }
-
-        Self::new(args.rpc.builder_rpc_urls.clone())
-            .with_resend_after_ms(args.rpc.tx_forwarding_resend_after_ms)
-            .with_validity_lifetime_secs(args.rpc.validity_max_expiry_secs)
-            .with_max_batch_size(args.rpc.tx_forwarding_batch_size)
-            .with_max_rps(args.rpc.tx_forwarding_max_rps)
-            .with_fifo_percent(args.rpc.tx_forwarding_fifo_percent)
-            .with_queue_capacity(args.rpc.tx_forwarding_queue_capacity)
     }
 }
 
@@ -701,7 +578,7 @@ impl StandardBaseRethNode {
         let transaction_event_writer_config =
             transaction_event_writer_config(&args.rpc, &transaction_event_env)?;
         // Initialize before installing extensions so node-started hooks that emit
-        // transaction events (e.g. tx forwarding) see a ready writer.
+        // transaction events see a ready writer.
         if let Some(config) = transaction_event_writer_config
             && let Err(err) = GlobalTransactionEventWriter::init(Some(config))
         {
@@ -736,12 +613,6 @@ impl StandardBaseRethNode {
             warn!("deprecated metering resource limit flags are ignored");
         }
 
-        if args.rpc.tx_forwarding_batched_insert {
-            warn!(
-                "deprecated --tx-forwarding-batched-insert is ignored; batched inserts are always on"
-            );
-        }
-
         let metering_config = if args.metering.enable_metering {
             let opcode_names = inspector_opcode_names(
                 args.metering.metering_metered_opcodes.clone(),
@@ -760,25 +631,16 @@ impl StandardBaseRethNode {
         };
         runner.install_ext::<MeteringExtension>(metering_config);
         runner.install_ext::<ShadowIndexerExtension>((&args.shadow_indexer).try_into()?);
-        let tx_forwarding_config: TxForwardingConfig = (&args).into();
-        // Query nodes proxy validity metadata to their sequencer; forwarders submit locally.
-        if args.rpc.enable_tx_forwarding || args.rpc.rollup_args.sequencer.is_some() {
+        // Query nodes proxy validity transactions to their sequencer.
+        if let Some(sequencer_url) = args.rpc.rollup_args.sequencer.clone() {
             runner.install_ext::<SendRawTransactionValidityExtension>(
                 SendRawTransactionValidityConfig {
-                    max_validity_predicates: args.rpc.validity_max_predicates,
-                    max_validity_expiry_secs: args.rpc.validity_max_expiry_secs,
-                    validity_signature_mode: args.rpc.validity_signature_mode,
-                    sequencer_url: args
-                        .rpc
-                        .rollup_args
-                        .sequencer
-                        .clone()
-                        .filter(|_| !args.rpc.enable_tx_forwarding),
+                    sequencer_url: Some(sequencer_url),
                     sequencer_headers: args.rpc.rollup_args.sequencer_headers.clone(),
+                    ..Default::default()
                 },
             );
         }
-        runner.install_ext::<TxForwardingExtension>(tx_forwarding_config);
         if let Some(payer) = args.rpc.payer_upstream() {
             runner.install_ext::<PayerRpcExtension>(payer);
         } else if args.rpc.payer_enabled {
@@ -970,17 +832,6 @@ mod tests {
             enable_transaction_tracing_logs: false,
             enable_transaction_event_journal: false,
             transaction_event_journal_path: None,
-            enable_tx_forwarding: false,
-            validity_max_predicates: DEFAULT_MAX_VALIDITY_PREDICATES,
-            validity_signature_mode: ValiditySignatureMode::Off,
-            validity_max_expiry_secs: DEFAULT_MAX_VALIDITY_EXPIRY_SECS,
-            builder_rpc_urls: Vec::new(),
-            tx_forwarding_resend_after_ms: DEFAULT_RESEND_AFTER_MS,
-            tx_forwarding_batch_size: DEFAULT_MAX_BATCH_SIZE,
-            tx_forwarding_max_rps: DEFAULT_MAX_RPS,
-            tx_forwarding_fifo_percent: DEFAULT_FIFO_PERCENT,
-            tx_forwarding_queue_capacity: None,
-            tx_forwarding_batched_insert: false,
             payer_enabled: false,
             payer_url: None,
         }
@@ -1087,151 +938,6 @@ mod tests {
             args.transaction_event_journal_path.as_deref(),
             Some(std::path::Path::new("/var/log/transaction-events/execution/events.jsonl"))
         );
-    }
-
-    #[test]
-    fn test_rpc_forwarding_endpoint_keeps_tx_forwarding_extension_disabled() {
-        let args = CommandParser::<RpcStandardNodeArgs>::parse_from([
-            "reth",
-            "--rpc.forwarding-endpoint",
-            "http://localhost:8545",
-        ])
-        .args;
-
-        let standard_args = StandardNodeArgs::from(args);
-        let config = TxForwardingConfig::from(&standard_args);
-
-        assert!(!config.enabled);
-        assert!(config.builder_urls.is_empty());
-    }
-
-    #[test]
-    fn test_rpc_default_keeps_forwarding_disabled() {
-        let standard_args = StandardNodeArgs::from(default_rpc_standard_node_args());
-        let config = TxForwardingConfig::from(&standard_args);
-
-        assert_eq!(standard_args.rpc.rollup_args.sequencer, None);
-        assert_eq!(standard_args.rpc.validity_max_predicates, DEFAULT_MAX_VALIDITY_PREDICATES);
-        assert_eq!(standard_args.rpc.validity_max_expiry_secs, DEFAULT_MAX_VALIDITY_EXPIRY_SECS);
-        assert!(!config.enabled);
-        assert!(config.builder_urls.is_empty());
-    }
-
-    #[test]
-    fn validity_args_parse_with_forwarding() {
-        let args = CommandParser::<StandardNodeArgs>::parse_from([
-            "base-reth",
-            "--enable-tx-forwarding",
-            "--builder-rpc-urls",
-            "http://localhost:8545",
-            "--validity-max-predicates",
-            "8",
-            "--validity-max-expiry-secs",
-            "45",
-            "--validity-signature-mode",
-            "verify-if-present",
-        ])
-        .args;
-
-        assert!(args.rpc.enable_tx_forwarding);
-        assert_eq!(args.rpc.validity_max_predicates, 8);
-        assert_eq!(args.rpc.validity_max_expiry_secs, 45);
-        assert_eq!(args.rpc.validity_signature_mode, ValiditySignatureMode::VerifyIfPresent);
-        assert_eq!(args.rpc.builder_rpc_urls.len(), 1);
-    }
-
-    #[test]
-    fn validity_max_predicates_rejects_values_above_the_wire_ceiling() {
-        // The request deserializer bounds batches at DEFAULT_MAX_VALIDITY_PREDICATES,
-        // so a larger configured maximum could never be honored. Reject it at
-        // startup instead of silently accepting an unenforceable limit.
-        let error = CommandParser::<StandardNodeArgs>::try_parse_from([
-            "base-reth",
-            "--validity-max-predicates",
-            &(DEFAULT_MAX_VALIDITY_PREDICATES + 1).to_string(),
-        ])
-        .expect_err("a maximum above the wire ceiling should be rejected");
-
-        assert!(error.to_string().contains("--validity-max-predicates"));
-    }
-
-    #[test]
-    fn validity_max_predicates_rejects_zero() {
-        let error = CommandParser::<StandardNodeArgs>::try_parse_from([
-            "base-reth",
-            "--validity-max-predicates",
-            "0",
-        ])
-        .expect_err("a maximum of zero should be rejected");
-
-        assert!(error.to_string().contains("--validity-max-predicates"));
-    }
-
-    #[test]
-    fn forwarding_lane_flags_reach_the_config() {
-        let defaults = TxForwardingConfig::from(
-            &CommandParser::<StandardNodeArgs>::parse_from([
-                "base-reth",
-                "--enable-tx-forwarding",
-                "--builder-rpc-urls",
-                "http://localhost:8545",
-            ])
-            .args,
-        );
-        let configured = TxForwardingConfig::from(
-            &CommandParser::<StandardNodeArgs>::parse_from([
-                "base-reth",
-                "--enable-tx-forwarding",
-                "--builder-rpc-urls",
-                "http://localhost:8545",
-                "--tx-forwarding-fifo-percent",
-                "35",
-                "--tx-forwarding-queue-capacity",
-                "64",
-            ])
-            .args,
-        );
-
-        assert_eq!(defaults.fifo_percent, DEFAULT_FIFO_PERCENT);
-        assert_eq!(defaults.queue_capacity, None);
-        assert_eq!(configured.fifo_percent, 35);
-        assert_eq!(configured.queue_capacity, Some(64));
-    }
-
-    #[test]
-    fn deprecated_batched_insert_flag_remains_accepted() {
-        let args = CommandParser::<StandardNodeArgs>::parse_from([
-            "base-reth",
-            "--enable-tx-forwarding",
-            "--builder-rpc-urls",
-            "http://localhost:8545",
-            "--tx-forwarding-batched-insert",
-        ])
-        .args;
-
-        assert!(args.rpc.tx_forwarding_batched_insert);
-        assert_eq!(
-            TxForwardingConfig::from(&args).builder_urls,
-            vec![Url::parse("http://localhost:8545").unwrap()]
-        );
-    }
-
-    #[test]
-    fn forwarding_lane_flags_reject_out_of_range_values() {
-        for (flag, value) in
-            [("--tx-forwarding-fifo-percent", "101"), ("--tx-forwarding-queue-capacity", "0")]
-        {
-            let result = CommandParser::<StandardNodeArgs>::try_parse_from([
-                "base-reth",
-                "--enable-tx-forwarding",
-                "--builder-rpc-urls",
-                "http://localhost:8545",
-                flag,
-                value,
-            ]);
-
-            assert!(result.is_err(), "{flag} {value} must be rejected");
-        }
     }
 
     #[test]

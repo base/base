@@ -703,19 +703,12 @@ sequencing.
 
 ### Transaction forwarding
 
-For non-sequencer nodes, transactions received in the mempool need to be forwarded to the sequencer
-for inclusion. This is handled by the reader/forwarder pipeline in the tx-forwarding crate.
-
-The
-[`DestinationReader`](https://github.com/base/base/blob/main/crates/execution/tx-forwarding/src/reader/task.rs)
-polls the transaction pool for new pending transactions and queues them through a bounded
-`tokio::mpsc` channel. The
-[`DestinationForwarder`](https://github.com/base/base/blob/main/crates/execution/tx-forwarding/src/forwarder/task.rs)
-receives queued transactions and forwards them via a custom JSON-RPC method
-(`base_insertValidatedTransaction`, or one `base_insertValidatedTransactions` call per batch with
-`--tx-forwarding-batched-insert`) to configured builder endpoints. One forwarder task is spawned
-per builder URL, so multiple downstream builders can receive transactions simultaneously. This
-pipeline runs as background tasks on the node's task executor.
+Non-sequencer nodes do not keep the transactions users send them: with `--rollup.sequencer` set,
+an RPC node proxies `eth_sendRawTransaction` and `base_sendRawTransactionValidity` to that
+endpoint. In front of the sequencers runs the stateless
+[ingress](https://github.com/base/base/tree/main/crates/execution/mempool-ingress) (`base ingress`).
+It sends each transaction to the mempool of every sequencer, so the one that leads next already
+holds it, and answers with the verdict of the one that leads now.
 
 
 ### EL P2P configuration flags
@@ -725,7 +718,7 @@ rollup flags defined in
 [`args.rs`](https://github.com/base/base/blob/main/crates/execution/node/src/args.rs). The key flags
 are:
 
-`--rollup.sequencer` sets the sequencer endpoint for transaction forwarding.
+`--rollup.sequencer` sets the endpoint that submitted transactions are proxied to.
 Transaction gossip on the DevP2P network is disabled. `--rollup.discovery.v4` enables the legacy
 discv4 discovery protocol (disabled by default since Base uses discv5).
 `--rollup.txpool-ordering` selects between `coinbase-tip` and `timestamp` ordering strategies.
@@ -750,8 +743,8 @@ the new state root, and reports the result back.
 
 For transaction submission, the flow goes the other direction. A user submits a transaction to an EL
 node's RPC endpoint. If transaction pool gossip is enabled, the transaction gets broadcast to other
-EL peers via the DevP2P `eth/68` protocol. If a sequencer endpoint is configured, the transaction
-forwarder sends it directly to the sequencer via JSON-RPC. The sequencer includes it in the next
+EL peers via the DevP2P `eth/68` protocol. If a sequencer endpoint is configured, the node proxies
+it to that endpoint via JSON-RPC. The sequencer includes it in the next
 block, which then propagates through the CL gossip network as described above.
 
 Discovery on each layer is independent. The CL uses discv5 on a UDP port (default 9223) to find
@@ -831,11 +824,8 @@ networks are completely separate and serve different purposes.
   [`crates/execution/txpool/src/ordering.rs`](https://github.com/base/base/blob/main/crates/execution/txpool/src/ordering.rs)
   — BaseOrdering (fee-based vs FIFO)
 -
-  [`crates/execution/tx-forwarding/src/reader/`](https://github.com/base/base/tree/main/crates/execution/tx-forwarding/src/reader)
-  — Transaction pool reader
--
-  [`crates/execution/tx-forwarding/src/forwarder/`](https://github.com/base/base/tree/main/crates/execution/tx-forwarding/src/forwarder)
-  — Transaction forwarder to sequencer
+  [`crates/execution/mempool-ingress/`](https://github.com/base/base/tree/main/crates/execution/mempool-ingress)
+  — Stateless ingress that sends transactions to every sequencer
 
 
 ## Glossary
