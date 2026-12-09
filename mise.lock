@@ -17,13 +17,18 @@ checksum = "sha256:73640b01bd9ed29fdb4965085099371f8cf0dbbec3e2086cf54564efc4dcf
 url = "https://github.com/foundry-rs/foundry/releases/download/v1.5.1/foundry_v1.5.1_linux_amd64.tar.gz"
 url_api = "https://api.github.com/repos/foundry-rs/foundry/releases/assets/330667427"
 
+[tools.foundry."platforms.macos-arm64"]
+checksum = "sha256:b3bf1752be066e0877911721e0624058171c88fc5616e228937fe4620b41c40d"
+url = "https://github.com/foundry-rs/foundry/releases/download/v1.5.1/foundry_v1.5.1_darwin_arm64.tar.gz"
+url_api = "https://api.github.com/repos/foundry-rs/foundry/releases/assets/330675455"
+
 [[tools."github:EmbarkStudios/cargo-deny"]]
 version = "0.20.2"
 backend = "github:EmbarkStudios/cargo-deny"
 specifiers = ["0.20.2"]
 
 [tools."github:EmbarkStudios/cargo-deny".options]
-matching = "linux-musl.tar.gz"
+matching_regex = '(linux-musl|apple-darwin)\.tar\.gz$'
 
 [tools."github:EmbarkStudios/cargo-deny"."platforms.linux-arm64"]
 checksum = "sha256:995c82be0defc7a025cae49a2aa2644ce8245c9a3318fc4103907c6a285e8c7d"
@@ -35,13 +40,18 @@ checksum = "sha256:9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8
 url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz"
 url_api = "https://api.github.com/repos/EmbarkStudios/cargo-deny/releases/assets/471598214"
 
+[tools."github:EmbarkStudios/cargo-deny"."platforms.macos-arm64"]
+checksum = "sha256:fe67d82a10d8597a3549364cb733a3f9cc1bfff9031b7ae46384a9f2a72090c3"
+url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-aarch64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/EmbarkStudios/cargo-deny/releases/assets/471597689"
+
 [[tools."github:est31/cargo-udeps"]]
 version = "0.1.61"
 backend = "github:est31/cargo-udeps"
 specifiers = ["0.1.61"]
 
 [tools."github:est31/cargo-udeps".options]
-matching = "linux-musl.tar.gz"
+matching_regex = '(linux-musl|apple-darwin)\.tar\.gz$'
 
 [tools."github:est31/cargo-udeps"."platforms.linux-arm64"]
 checksum = "sha256:d257553c03b36d2ee7e8028d622c80b1244fc512fabb2de058c1e0ceeb92169b"
@@ -52,6 +62,11 @@ url_api = "https://api.github.com/repos/est31/cargo-udeps/releases/assets/407801
 checksum = "sha256:27031ca3902390a1d793901d17ec073ac85297ab3477b13faea984e4c97de479"
 url = "https://github.com/est31/cargo-udeps/releases/download/v0.1.61/cargo-udeps-v0.1.61-x86_64-unknown-linux-musl.tar.gz"
 url_api = "https://api.github.com/repos/est31/cargo-udeps/releases/assets/407802602"
+
+[tools."github:est31/cargo-udeps"."platforms.macos-arm64"]
+checksum = "sha256:0ca49f226c268ff3f7d65e82dd471900b962e4dcb3e75793558e5f4287be2011"
+url = "https://github.com/est31/cargo-udeps/releases/download/v0.1.61/cargo-udeps-v0.1.61-aarch64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/est31/cargo-udeps/releases/assets/407800985"
 
 [[tools."github:ggwpez/zepter"]]
 version = "1.88.1"
@@ -68,13 +83,18 @@ checksum = "sha256:62cb27297fca9ccf554346ddbfa4c753969e1fad4e4afd6fafdf1e3971731
 url = "https://github.com/ggwpez/zepter/releases/download/v1.88.1/zepter-x86_64-unknown-linux-gnu.tar.xz"
 url_api = "https://api.github.com/repos/ggwpez/zepter/releases/assets/434719346"
 
+[tools."github:ggwpez/zepter"."platforms.macos-arm64"]
+checksum = "sha256:8b447ce9cad3834b9b827d3fe793e59924dca4e2bed1b311fc2c1c10fecf069a"
+url = "https://github.com/ggwpez/zepter/releases/download/v1.88.1/zepter-aarch64-apple-darwin.tar.xz"
+url_api = "https://api.github.com/repos/ggwpez/zepter/releases/assets/434719332"
+
 [[tools."github:lycheeverse/lychee"]]
 version = "0.24.2"
 backend = "github:lycheeverse/lychee"
 specifiers = ["0.24.2"]
 
 [tools."github:lycheeverse/lychee".options]
-matching = "linux-musl.tar.gz"
+matching_regex = '(linux-musl|apple-darwin)\.tar\.gz$'
 version_prefix = "lychee-v"
 
 [tools."github:lycheeverse/lychee"."platforms.linux-arm64"]
@@ -87,13 +107,18 @@ checksum = "sha256:73657a111819a30c47c08352896796f23d64e4eb2b3ed39b6d32149241566
 url = "https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/lychee-x86_64-unknown-linux-musl.tar.gz"
 url_api = "https://api.github.com/repos/lycheeverse/lychee/releases/assets/409959271"
 
+[tools."github:lycheeverse/lychee"."platforms.macos-arm64"]
+checksum = "sha256:c9d3740ea2d891854d37116c9fba840f37b6e7c89d330e7db84ac333631c4977"
+url = "https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/lychee-aarch64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/lycheeverse/lychee/releases/assets/409957951"
+
 [[tools."github:mozilla/sccache"]]
 version = "0.18.0"
 backend = "github:mozilla/sccache"
 specifiers = ["0.18.0"]
 
 [tools."github:mozilla/sccache".options]
-matching = "linux-musl.tar.gz"
+matching_regex = '(linux-musl|apple-darwin)\.tar\.gz$'
 
 [tools."github:mozilla/sccache"."platforms.linux-arm64"]
 checksum = "sha256:2b3284d5da3b46a47dc4229e75bb7b88ac4aa99c8d754fb7d2f84997e5a4354a"
@@ -105,13 +130,18 @@ checksum = "sha256:45f1447fbe231e3037bde351ef70677dd212216c8d62ae7ca409fecc4d6ac
 url = "https://github.com/mozilla/sccache/releases/download/v0.18.0/sccache-v0.18.0-x86_64-unknown-linux-musl.tar.gz"
 url_api = "https://api.github.com/repos/mozilla/sccache/releases/assets/563130201"
 
+[tools."github:mozilla/sccache"."platforms.macos-arm64"]
+checksum = "sha256:308184519b646f5125289e8515b36f6ca65a13a041923994aebe702348674e8e"
+url = "https://github.com/mozilla/sccache/releases/download/v0.18.0/sccache-v0.18.0-aarch64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/mozilla/sccache/releases/assets/563129740"
+
 [[tools."github:nextest-rs/nextest"]]
 version = "0.9.148"
 backend = "github:nextest-rs/nextest"
 specifiers = ["0.9.148"]
 
 [tools."github:nextest-rs/nextest".options]
-matching = "linux-musl.tar.gz"
+matching_regex = '(linux-musl|apple-darwin)\.tar\.gz$'
 version_prefix = "cargo-nextest-"
 
 [tools."github:nextest-rs/nextest"."platforms.linux-arm64"]
@@ -124,6 +154,12 @@ provenance = "github-attestations"
 checksum = "sha256:bf92cb81450872d960ffa13857a83084d557ec0cdc141663d263bb23ef756f97"
 url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.148/cargo-nextest-0.9.148-x86_64-unknown-linux-musl.tar.gz"
 url_api = "https://api.github.com/repos/nextest-rs/nextest/releases/assets/620598791"
+provenance = "github-attestations"
+
+[tools."github:nextest-rs/nextest"."platforms.macos-arm64"]
+checksum = "sha256:6c23b7fb4ca82c571fc8dfedbab45bfa773d45918f933170c85d21cd7f4b852b"
+url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.148/cargo-nextest-0.9.148-universal-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/nextest-rs/nextest/releases/assets/620608067"
 provenance = "github-attestations"
 
 [[tools.go]]
@@ -139,6 +175,10 @@ url = "https://dl.google.com/go/go1.24.13.linux-arm64.tar.gz"
 checksum = "sha256:1fc94b57134d51669c72173ad5d49fd62afb0f1db9bf3f798fd98ee423f8d730"
 url = "https://dl.google.com/go/go1.24.13.linux-amd64.tar.gz"
 
+[tools.go."platforms.macos-arm64"]
+checksum = "sha256:f282d882c3353485e2fc6c634606d85caf36e855167d59b996dbeae19fa7629a"
+url = "https://dl.google.com/go/go1.24.13.darwin-arm64.tar.gz"
+
 [[tools.just]]
 version = "1.58.0"
 backend = "aqua:casey/just"
@@ -153,6 +193,11 @@ url_api = "https://api.github.com/repos/casey/just/releases/assets/500510099"
 checksum = "sha256:4a5cc2f53e6f0f8c59092a6cc38291eb729d46a7dd95d3ae582008881b84931d"
 url = "https://github.com/casey/just/releases/download/1.58.0/just-1.58.0-x86_64-unknown-linux-musl.tar.gz"
 url_api = "https://api.github.com/repos/casey/just/releases/assets/500509978"
+
+[tools.just."platforms.macos-arm64"]
+checksum = "sha256:50ae3e996c974a0bf32ea7d10f495070df33f1b43e0616b2769e3d4821ed8f48"
+url = "https://github.com/casey/just/releases/download/1.58.0/just-1.58.0-aarch64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/casey/just/releases/assets/500509965"
 
 [[tools.rust]]
 version = "1.96.0"
@@ -179,6 +224,19 @@ backend = "github:ethereum/solidity"
 specifiers = ["0.8.33"]
 
 [tools.solidity.options]
+asset_pattern = "solc-static-linux-arm"
+
+[tools.solidity."platforms.linux-arm64"]
+checksum = "sha256:9e34cfb916a75bdd641b1e706d538afe9fb4471ae6105a9077e7908a058df959"
+url = "https://github.com/ethereum/solidity/releases/download/v0.8.33/solc-static-linux-arm"
+url_api = "https://api.github.com/repos/ethereum/solidity/releases/assets/330320937"
+
+[[tools.solidity]]
+version = "0.8.33"
+backend = "github:ethereum/solidity"
+specifiers = ["0.8.33"]
+
+[tools.solidity.options]
 asset_pattern = "solc-static-linux"
 
 [tools.solidity."platforms.linux-x64"]
@@ -192,9 +250,9 @@ backend = "github:ethereum/solidity"
 specifiers = ["0.8.33"]
 
 [tools.solidity.options]
-asset_pattern = "solc-static-linux-arm"
+asset_pattern = "solc-macos"
 
-[tools.solidity."platforms.linux-arm64"]
-checksum = "sha256:9e34cfb916a75bdd641b1e706d538afe9fb4471ae6105a9077e7908a058df959"
-url = "https://github.com/ethereum/solidity/releases/download/v0.8.33/solc-static-linux-arm"
-url_api = "https://api.github.com/repos/ethereum/solidity/releases/assets/330320937"
+[tools.solidity."platforms.macos-arm64"]
+checksum = "sha256:8324280591ce398d7e2722846bc10ecf1779b13a328ef97b687c92cd9c70801a"
+url = "https://github.com/ethereum/solidity/releases/download/v0.8.33/solc-macos"
+url_api = "https://api.github.com/repos/ethereum/solidity/releases/assets/330320979"
