@@ -43,7 +43,6 @@ pub enum Walk {
 #[derive(Debug)]
 pub struct Actor {
     shared: Arc<Shared>,
-    max_build_txs: usize,
     pool: Pool<PooledTx>,
     /// The last applied blocks, oldest first, the pool's head last: the node drops abandoned
     /// blocks, so a reorg rewinds from these.
@@ -57,15 +56,10 @@ impl Actor {
     pub const REORG_DEPTH: usize = 64;
 
     /// An empty pool at `head`.
-    pub fn new(
-        shared: Arc<Shared>,
-        config: Config,
-        max_build_txs: usize,
-        head: Arc<ChainBlock>,
-    ) -> Self {
+    pub fn new(shared: Arc<Shared>, config: Config, head: Arc<ChainBlock>) -> Self {
         let pool = Pool::new(config, head.block().id, *head.env());
         let ring = VecDeque::from([Applied { block: head, consumed: Vec::new() }]);
-        Self { shared, max_build_txs, pool, ring, rechecks: Vec::new() }
+        Self { shared, pool, ring, rechecks: Vec::new() }
     }
 
     /// Handles messages until told to stop.
@@ -113,7 +107,6 @@ impl Actor {
         let txs: Vec<Candidate> = self
             .pool
             .ready()
-            .take(self.max_build_txs)
             .map(|ranked| Candidate {
                 tx: Arc::clone(ranked.tx),
                 standing: ranked.standing,
@@ -121,9 +114,7 @@ impl Actor {
                 preds: ranked.preds,
             })
             .collect();
-        let cut = txs.len() < self.pool.ready_len();
-        let floor = txs.last().filter(|_| cut).map(|last| last.standing);
-        let view = BuildView { parent: self.pool.head(), env: *self.pool.env(), txs, floor };
+        let view = BuildView { parent: self.pool.head(), env: *self.pool.env(), txs };
         let _ = request.reply.send(view);
     }
 

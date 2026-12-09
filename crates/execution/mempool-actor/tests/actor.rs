@@ -447,23 +447,6 @@ async fn a_build_pulls_its_parent_and_lists_ready_txs_best_first() {
     let hashes: Vec<_> = view.txs.iter().map(|candidate| candidate.tx.hash()).collect();
     assert_eq!(hashes, vec![hash_of(&txs[2]), hash_of(&txs[1]), hash_of(&txs[0])]);
     assert!(view.txs.windows(2).all(|pair| pair[0].standing > pair[1].standing));
-    assert_eq!(view.floor, None, "the view holds every Ready transaction");
-    stop(mempool, threads);
-}
-
-/// A view cut at `max_build_txs` carries the standing of its last transaction as its floor.
-#[tokio::test]
-async fn a_view_cut_short_carries_its_floor() {
-    let chain = chain(BaseUpgrade::Jovian);
-    let config = MempoolConfig { max_build_txs: 2, ..config() };
-    let (mempool, threads) = start_on(Arc::clone(&chain) as Arc<dyn ChainSource>, config);
-    let txs: Vec<Submission> =
-        (0..3).map(|n| transfer(&signer(n), 0, 10 * GWEI, (n as u128 + 1) * GWEI)).collect();
-    mempool.submit(txs).await;
-
-    let view = view(&mempool, &chain, chain.tip_hash());
-    assert_eq!(view.txs.len(), 2);
-    assert_eq!(view.floor, Some(view.txs[1].standing));
     stop(mempool, threads);
 }
 

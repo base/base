@@ -31,8 +31,6 @@ pub struct MempoolConfig {
     /// Number of check workers. The default takes every core; on a sequencer the node sets it
     /// to leave cores to block execution.
     pub workers: NonZeroUsize,
-    /// Most Ready transactions handed to one build.
-    pub max_build_txs: usize,
 }
 
 impl MempoolConfig {
@@ -42,7 +40,6 @@ impl MempoolConfig {
             pool: Config::default(),
             check: CheckConfig::new(chain_id),
             workers: thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
-            max_build_txs: 20_000,
         }
     }
 }
@@ -157,7 +154,7 @@ impl Mempool {
             reload: Notify::new(),
         });
         MempoolMetrics::loaded().set(0.0);
-        let actor = Actor::new(Arc::clone(&shared), config.pool, config.max_build_txs, head);
+        let actor = Actor::new(Arc::clone(&shared), config.pool, head);
         let mut threads = Threads { handles: Vec::with_capacity(config.workers.get() + 1) };
         let spawned =
             Self::spawn(&shared, "mempool-actor".into(), move || actor.run()).and_then(|handle| {
