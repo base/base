@@ -27,11 +27,6 @@ pub struct BuildView {
     pub env: Env,
     /// The Ready transactions, best first. Every lane appears in nonce order.
     pub txs: Vec<Candidate>,
-    /// The standing of the last transaction offered, when the view leaves Ready transactions
-    /// out. A woken transaction ranks below its lane's Ready transactions, so one that ranks
-    /// below the floor may follow one left out and fail on its nonce: the build does not wake
-    /// it.
-    pub floor: Option<Standing>,
 }
 
 /// A transaction offered to a build, with its standing in the pool's order and its conditions

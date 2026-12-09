@@ -50,9 +50,7 @@ the change that replaced it.
   every pool input waits on, for a one-block delay in a rare event.
 - **Build.** `Mempool::build(parent, attributes)` blocks until the pool is at `parent`, then
   returns a `BuildView`: the Ready transactions there, best first, with their standing, their
-  lane, and their conditions on state, which a write earlier in the block can falsify. A view
-  cut at `max_build_txs` carries the standing of its last transaction as a floor, below which
-  the builder wakes nothing: a woken transaction there may follow one the view left out. A lane
+  lane, and their conditions on state, which a write earlier in the block can falsify. A lane
   one of whose transactions is left out of a block cannot follow in that block. The block's
   environment is the builder's `BuildAttributes` (timestamp, per-transaction gas limit) over
   the parent's (number, base fee, rollup fee prices, rules). While the block executes, the
