@@ -30,7 +30,10 @@ use reth_node_core::{
 };
 use reth_provider::providers::BlockchainProvider;
 use reth_tasks::{Runtime, RuntimeBuilder, RuntimeConfig};
-use reth_transaction_pool::{AllTransactionsEvents, TransactionPool};
+use reth_transaction_pool::{
+    AddedTransactionOutcome, AllTransactionsEvents, PoolResult, PoolSize, TransactionOrigin,
+    TransactionPool,
+};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -91,6 +94,16 @@ impl<P: core::fmt::Debug> core::fmt::Debug for PoolHandle<P> {
 pub trait ExternalTransactionPool: Send + Sync + core::fmt::Debug {
     /// Submits a pooled transaction as if it arrived from an external peer.
     async fn add_external_transaction(&self, tx: BasePooledTransaction) -> eyre::Result<()>;
+
+    /// Submits a batch of pooled transactions as if they arrived from an external peer, the
+    /// pool's one batch entry: one result each, in order.
+    async fn add_external_transactions(
+        &self,
+        txs: Vec<BasePooledTransaction>,
+    ) -> Vec<PoolResult<AddedTransactionOutcome>>;
+
+    /// The number and size of the pooled transactions, by subpool.
+    fn pool_size(&self) -> PoolSize;
 }
 
 #[async_trait]
@@ -103,6 +116,17 @@ where
             .await
             .map(|_| ())
             .map_err(|err| eyre::eyre!("pool rejected transaction: {err}"))
+    }
+
+    async fn add_external_transactions(
+        &self,
+        txs: Vec<BasePooledTransaction>,
+    ) -> Vec<PoolResult<AddedTransactionOutcome>> {
+        TransactionPool::add_transactions(&self.pool, TransactionOrigin::External, txs).await
+    }
+
+    fn pool_size(&self) -> PoolSize {
+        TransactionPool::pool_size(&self.pool)
     }
 }
 
