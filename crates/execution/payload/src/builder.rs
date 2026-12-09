@@ -594,13 +594,11 @@ impl<Txs> Builder<'_, Txs> {
             let cancelled = if let MempoolMode::On(mempool) = &mempool {
                 // The system calls and deposits, a few accounts, may make Parked transactions
                 // Ready.
-                let system_writes = builder.evm_mut().db_mut().transition_state.clone();
-                ctx.execute_mempool_transactions(
-                    &mut info,
-                    &mut builder,
-                    mempool,
-                    system_writes.as_ref(),
-                )?
+                let system_writes =
+                    builder.evm_mut().db_mut().transition_state.clone().ok_or_else(|| {
+                        PayloadBuilderError::other(BasePayloadBuilderError::MissingTransitions)
+                    })?;
+                ctx.execute_mempool_transactions(&mut info, &mut builder, mempool, &system_writes)?
             } else {
                 // Parked transactions stay dormant in the pool across blocks, from Denim on, when
                 // the pool runs dormancy and no other build owns its index. The transitions hold
