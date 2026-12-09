@@ -8641,16 +8641,12 @@ mod tests {
         let mined = add(&pool, validity_1559(&mined_signer, 0, 10_000)).await;
         let resident = add(&pool, validity_1559(&funded_signer(&client), 0, 1_000)).await;
 
-        // Stall canonical maintenance on the sidecar store, which a protocol-nonce validity
-        // admission never touches, then admit a newcomer while it waits. The newcomer must
-        // only be weighed against the validity store once the mined transaction is gone.
-        let fenced_before_head = || {
-            pool.protocol_admission_lock.is_locked() && pool.block_info().last_seen_block_number < 1
-        };
+        // Stall canonical maintenance inside reth's own pool update by holding its pool lock.
+        // Whatever maintenance does before that update is then observable as a stable state.
         let newcomer_tx = validity_1559(&funded_signer(&client), 0, 5_000);
         let newcomer = *newcomer_tx.hash();
         let admission = {
-            let sidecar_store = pool.sidecar.pool.write();
+            let reth_pool = pool.protocol_pool.inner().get_pool_data();
             let maintenance = {
                 let pool = pool.clone();
                 let address = mined_signer.address();
@@ -8658,12 +8654,14 @@ mod tests {
                     commit_block(&pool, 1, vec![account_at(address, 1)], vec![mined]);
                 })
             };
-            // Admit once maintenance has either fenced admission off or published the new head.
+            // The mined transaction must leave the validity store before reth's update, which
+            // cannot run while the lock above is held. Admission starts only after that.
             let deadline = Instant::now() + Duration::from_secs(10);
-            while !pool.protocol_admission_lock.is_locked()
-                && pool.block_info().last_seen_block_number < 1
-            {
-                assert!(Instant::now() < deadline, "canonical maintenance never started");
+            while pool.validity.pool.read().contains(&mined) {
+                assert!(
+                    Instant::now() < deadline,
+                    "mined capacity was not freed before reth's pool update"
+                );
                 std::thread::yield_now();
             }
             let admission = {
@@ -8672,13 +8670,13 @@ mod tests {
                     pool.add_transaction(TransactionOrigin::External, newcomer_tx).await
                 })
             };
-            // Release the sidecar store only once the admission has either completed or is
-            // parked behind maintenance that has not yet published the new head.
-            while !(admission.is_finished() || fenced_before_head()) {
-                assert!(Instant::now() < deadline, "admission never settled");
+            // Maintenance does not take the admission lock again until reth's update is done,
+            // so a holder now is the admission, running inside the stalled maintenance window.
+            while !(admission.is_finished() || pool.protocol_admission_lock.is_locked()) {
+                assert!(Instant::now() < deadline, "admission never reached the admission lock");
                 std::thread::yield_now();
             }
-            drop(sidecar_store);
+            drop(reth_pool);
             maintenance.join().unwrap();
             admission
         };
