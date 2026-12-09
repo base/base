@@ -479,29 +479,6 @@ async fn a_build_on_a_parent_the_node_dropped_gets_nothing_and_leaves_the_pool()
     stop(mempool, threads);
 }
 
-#[tokio::test]
-async fn a_report_parks_the_transaction_until_its_state_changes() {
-    let chain = chain(BaseUpgrade::Jovian);
-    let (mempool, threads) = start(&chain);
-    let alice = signer(0);
-    let tx = transfer(&alice, 0, 2 * GWEI, GWEI);
-    mempool.submit(vec![tx.clone()]).await;
-    let parent = chain.tip_hash();
-    assert_eq!(view(&mempool, &chain, parent).txs.len(), 1);
-
-    mempool.report(parent, hash_of(&tx));
-    wait_for("the report to park it", || status(&mempool, &tx) == Some(Status::Parked));
-    assert!(view(&mempool, &chain, parent).txs.is_empty());
-
-    let address = alice.address();
-    let funded = chain.child(parent, Vec::new(), move |state| {
-        state.fund(address, U256::from(RICH * 2));
-    });
-    advance(&mempool, &chain, funded);
-    assert_eq!(status(&mempool, &tx), Some(Status::Ready));
-    stop(mempool, threads);
-}
-
 /// A write to a key wakes the waiting transactions filed under it whose condition it makes
 /// true, each once per copy however often the key moves. A transaction with two unmet
 /// conditions is filed under its first.

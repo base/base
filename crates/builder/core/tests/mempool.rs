@@ -677,11 +677,10 @@ async fn once_on_a_transaction_over_the_da_limit_waits_for_it_to_rise() -> eyre:
     Ok(())
 }
 
-/// A transaction whose nonce a deposit of the same block used fails and is reported, with the
-/// rest of its lane left out. The block explains the failure: the pool drops the transaction and
-/// the next one of its lane joins the next block.
+/// A transaction whose nonce a deposit of the same block used fails and leaves the pool, with
+/// the rest of its lane left out of that block; the next one of its lane joins the next block.
 #[tokio::test]
-async fn once_on_a_failure_the_block_explains_releases_its_lane() -> eyre::Result<()> {
+async fn once_on_a_transaction_the_evm_refuses_leaves_the_pool() -> eyre::Result<()> {
     let (instance, mempool, _) = instance(MempoolFlag::On).await?;
     let driver = instance.driver().await?;
     let signer = &driver.fund_accounts(1, ONE_ETH).await?[0];

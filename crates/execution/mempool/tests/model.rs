@@ -11,9 +11,9 @@ use std::{cmp::Reverse, collections::BTreeMap, sync::Arc};
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, TxHash, U256};
 use base_mempool::{
-    AccountState, Admission, Alert, Block, BudgetLimits, COND_BYTES, CodeHash, Cond, Config,
-    Effects, Env, FactsError, Field, Final, Key, NotNow, Op, Pool, Prices, Ratio, Removal, Status,
-    StorageSlot, Subject, Wait, Waits, Wakeable, Window,
+    AccountState, Admission, Block, BudgetLimits, COND_BYTES, CodeHash, Cond, Config, Effects, Env,
+    FactsError, Field, Final, Key, NotNow, Op, Pool, Prices, Ratio, Removal, Status, StorageSlot,
+    Subject, Wait, Waits, Wakeable, Window,
     test_utils::{Edits, TestTx, World},
 };
 use proptest::prelude::*;
@@ -213,7 +213,6 @@ fn is_validity(tx: &TestTx) -> bool {
 struct ModelTx {
     tx: TestTx,
     seq: u64,
-    unexplained: bool,
     /// Whether it waits for a check again.
     recheck: bool,
     /// Whether a build woke it and left it out since it was last Ready.
@@ -317,9 +316,6 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
                 };
                 waits[i].insert(wait);
             }
-        }
-        if tx.unexplained {
-            waits[i].insert(Wait::Unexplained);
         }
         if tx.recheck {
             waits[i].insert(Wait::Recheck);
@@ -435,8 +431,6 @@ struct Model {
     next_seq: u64,
     /// Transactions marked for a check again, ever.
     marked: usize,
-    /// Transactions reported since the last block, in order.
-    reported: Vec<TxHash>,
 }
 
 type Removed = Vec<(TxHash, Removal)>;
@@ -480,8 +474,7 @@ impl Model {
             return refuse(Admission::NotNow(NotNow::Underpriced));
         }
 
-        let newcomer =
-            ModelTx { tx: tx.clone(), seq, unexplained: false, recheck: false, left_out: false };
+        let newcomer = ModelTx { tx: tx.clone(), seq, recheck: false, left_out: false };
         let current = derive(&self.txs, world);
         let mut hypothetical: Vec<ModelTx> = self
             .txs
@@ -638,36 +631,16 @@ impl Model {
     }
 
     fn env_stage(&mut self, world: &World, old: &Env, removed: &mut Removed) {
-        // Only the user conditions on time and block number release an unexplained failure:
-        // the base fee, the gas limit, the window and the prices have their own waits.
-        let new = &world.env;
-        for tx in &mut self.txs {
-            let reads = |subject: Subject| {
-                tx.tx.conds.iter().any(|cond| cond.subject == subject && !always(cond))
-            };
-            if old.timestamp_ms != new.timestamp_ms && reads(Subject::Timestamp)
-                || old.number != new.number && reads(Subject::Number)
-            {
-                tx.unexplained = false;
-            }
-        }
         self.remove_where(removed, |tx| {
             tx.checks().iter().any(|check| check.expired(world)).then_some(Removal::Expired)
         });
-        if old.rules != new.rules {
+        if old.rules != world.env.rules {
             self.mark(|_| true);
         }
     }
 
-    /// Moves across `block`; returns what it removed, and, when it extends, an alert for each
-    /// transaction reported on its parent that it leaves unexplained.
-    fn step(
-        &mut self,
-        world: &World,
-        old: &Env,
-        block: &Block,
-        extend: bool,
-    ) -> (Removed, Vec<Alert>) {
+    /// Moves across `block`; returns what it removed.
+    fn step(&mut self, world: &World, old: &Env, block: &Block, extend: bool) -> Removed {
         let mut removed = Vec::new();
 
         let reason = |hash: TxHash| {
@@ -694,48 +667,8 @@ impl Model {
             .collect();
         self.mark(|tx| accounts(&tx.tx).iter().any(|account| code_changed.contains(account)));
 
-        let changed_accounts: Vec<Address> = block
-            .changes
-            .accounts
-            .iter()
-            .filter(|(_, change)| change.before != change.after)
-            .map(|(address, _)| *address)
-            .collect();
-        let mut changed_keys: Vec<Key> = changed_accounts
-            .iter()
-            .flat_map(|address| [Key::Balance(*address), Key::Nonce(*address)])
-            .collect();
-        changed_keys.extend(
-            block
-                .changes
-                .storage
-                .iter()
-                .filter(|(_, change)| change.before != change.after)
-                .map(|(slot, _)| Key::Storage(*slot)),
-        );
-        for tx in &mut self.txs {
-            let released =
-                accounts(&tx.tx).iter().any(|account| changed_accounts.contains(account))
-                    || tx
-                        .tx
-                        .conds
-                        .iter()
-                        .any(|cond| !always(cond) && changed_keys.contains(&cond.subject.key()));
-            if released {
-                tx.unexplained = false;
-            }
-        }
-
         self.env_stage(world, old, &mut removed);
-        let mut alerts = Vec::new();
-        for hash in core::mem::take(&mut self.reported) {
-            let alert = Alert::Unexplained(hash);
-            let unexplained = self.txs.iter().any(|tx| tx.tx.hash() == hash && tx.unexplained);
-            if extend && unexplained && !alerts.contains(&alert) {
-                alerts.push(alert);
-            }
-        }
-        (removed, alerts)
+        removed
     }
 
     /// A build on `parent` woke `hash` and left it out: unless it is Ready, it is not wakeable
@@ -757,22 +690,6 @@ impl Model {
         let derived = derive(&self.txs, world);
         for (tx, status) in self.txs.iter_mut().zip(derived.status) {
             tx.left_out &= status == Status::Parked;
-        }
-    }
-
-    /// Parks a reported transaction, Ready or wakeable; the next block decides whether it
-    /// alerts.
-    fn report(&mut self, world: &World, parent: B256, hash: TxHash) {
-        if parent != world.head.hash {
-            return;
-        }
-        let derived = derive(&self.txs, world);
-        match self.txs.iter().position(|tx| tx.tx.hash() == hash) {
-            Some(i) if derived.status[i] == Status::Ready || derived.wakeable[i].is_some() => {
-                self.txs[i].unexplained = true;
-                self.reported.push(hash);
-            }
-            _ => {}
         }
     }
 }
@@ -860,10 +777,6 @@ enum Action {
     Block(BlockSpec),
     Rewind,
     Env(EnvSpec),
-    Report {
-        pick: usize,
-        stale: bool,
-    },
     /// A build woke a transaction and left it out.
     LeftOut {
         pick: usize,
@@ -992,8 +905,6 @@ fn action() -> impl Strategy<Value = Action> {
         3 => block_spec().prop_map(Action::Block),
         1 => Just(Action::Rewind),
         1 => env_spec().prop_map(Action::Env),
-        1 => (any::<usize>(), prop::bool::weighted(0.2))
-            .prop_map(|(pick, stale)| Action::Report { pick, stale }),
         1 => (any::<usize>(), prop::bool::weighted(0.2))
             .prop_map(|(pick, stale)| Action::LeftOut { pick, stale }),
         2 => (any::<usize>(), prop::bool::weighted(0.8), prop::bool::weighted(0.1))
@@ -1243,8 +1154,7 @@ fn pick_tx(model: &Model, history: &[TestTx], pick: usize, marked: bool) -> Opti
 fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
     let mut world = World::new();
     let mut pool = Pool::new(config(), world.head, world.env);
-    let mut model =
-        Model { config: config(), txs: Vec::new(), next_seq: 0, marked: 0, reported: Vec::new() };
+    let mut model = Model { config: config(), txs: Vec::new(), next_seq: 0, marked: 0 };
     let funded = AccountState { balance: U256::from(10_000_000u64), ..Default::default() };
     let funding = Edits {
         accounts: ADDRESSES.iter().map(|address| (*address, funded)).collect(),
@@ -1261,7 +1171,7 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
         let before = statuses(&model, &world);
         let marked = model.marked;
         let stale_at = BlockNumHash { number: world.head.number, hash: B256::repeat_byte(5) };
-        let (fx, admission, removed, alerts) = match action {
+        let (fx, admission, removed) = match action {
             Action::Admit(spec) => {
                 let tx = test_tx(next_id, &spec, &world);
                 next_id += 1;
@@ -1277,20 +1187,20 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 prop_assert_eq!(answer, admission, "admission of tx {}", tx.id);
                 let added = answer == Admission::Held && !before.contains_key(&tx.hash());
                 prop_assert_eq!(fx.added.is_some(), added, "added tx {}", tx.id);
-                (fx, admission, removed, Vec::new())
+                (fx, admission, removed)
             }
             Action::Block(spec) => {
                 let edits = edits(&spec, &world, &model);
                 let old = world.env;
                 let block = world.extend(edits);
-                let (removed, alerts) = model.step(&world, &old, &block, true);
-                (pool.extend(&block, world.env), Admission::Held, removed, alerts)
+                let removed = model.step(&world, &old, &block, true);
+                (pool.extend(&block, world.env), Admission::Held, removed)
             }
             Action::Rewind => {
                 let old = world.env;
                 let Some(block) = world.rewind() else { continue };
-                let (removed, alerts) = model.step(&world, &old, &block, false);
-                (pool.rewind(&block, world.env), Admission::Held, removed, alerts)
+                let removed = model.step(&world, &old, &block, false);
+                (pool.rewind(&block, world.env), Admission::Held, removed)
             }
             Action::Env(spec) => {
                 let prices = Prices {
@@ -1312,16 +1222,7 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 };
                 let mut removed = Vec::new();
                 model.env_stage(&world, &old, &mut removed);
-                (pool.set_env(world.env), Admission::Held, removed, Vec::new())
-            }
-            Action::Report { pick, stale } => {
-                if model.txs.is_empty() {
-                    continue;
-                }
-                let hash = model.txs[pick % model.txs.len()].tx.hash();
-                let parent = if stale { B256::repeat_byte(5) } else { world.head.hash };
-                model.report(&world, parent, hash);
-                (pool.report(parent, hash), Admission::Held, Vec::new(), Vec::new())
+                (pool.set_env(world.env), Admission::Held, removed)
             }
             Action::LeftOut { pick, stale } => {
                 if model.txs.is_empty() {
@@ -1330,7 +1231,7 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 let hash = model.txs[pick % model.txs.len()].tx.hash();
                 let parent = if stale { B256::repeat_byte(5) } else { world.head.hash };
                 model.left_out(&world, parent, hash);
-                (pool.left_out(parent, hash), Admission::Held, Vec::new(), Vec::new())
+                (pool.left_out(parent, hash), Admission::Held, Vec::new())
             }
             Action::Recheck { pick, marked, stale } => {
                 let Some(tx) = pick_tx(&model, &history, pick, marked) else { continue };
@@ -1338,19 +1239,19 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 let (admission, removed) = model.recheck(&world, &tx, stale);
                 let (answer, fx) = pool.rechecked(checked);
                 prop_assert_eq!(answer, admission, "check again of tx {}", tx.id);
-                (fx, admission, removed, Vec::new())
+                (fx, admission, removed)
             }
             Action::Refuse { pick, marked, build } => {
                 let Some(tx) = pick_tx(&model, &history, pick, marked) else { continue };
                 let removed = model.refuse(tx.hash(), build);
                 let fx = if build { pool.refuse(tx.hash()) } else { pool.refused(tx.hash()) };
-                (fx, Admission::Held, removed, Vec::new())
+                (fx, Admission::Held, removed)
             }
         };
         model.settle(&world);
         prop_assert_eq!(fx.rechecks.len(), model.marked - marked, "marked after {:?}", admission);
         prop_assert_eq!(removed_of(&fx), sorted(removed));
-        prop_assert_eq!(&fx.alerts, &alerts);
+        prop_assert!(fx.alerts.is_empty(), "alerts: {:?}", fx.alerts);
         let after = statuses(&model, &world);
         // A new transaction is listed only once Ready; until then it counts as Parked.
         let expected_moved: Vec<(TxHash, Status)> = after

@@ -237,17 +237,9 @@ impl Mempool {
         view
     }
 
-    /// Reports a transaction that failed in a build on `parent`; the pool parks it. The
-    /// builder reports every failure: if the next block does not explain it, by a change to
-    /// the transaction's lane, an account it charges or a key its conditions read, the pool
-    /// raises an alert.
-    pub fn report(&self, parent: B256, tx: TxHash) {
-        self.shared.mailbox.report(Report::Failed { parent, tx });
-    }
-
-    /// Removes a transaction no block can include, whatever the state: one the builder's
-    /// resource limits exclude for good. Every build would skip it otherwise, and it would hold
-    /// a place among the Ready transactions a build is offered.
+    /// Removes a transaction the builder refused: the EVM refused it, or its resource limits
+    /// exclude it for good. Every build would try it again otherwise, and it would hold a place
+    /// among the Ready transactions a build is offered.
     pub fn refuse(&self, tx: TxHash) {
         self.shared.mailbox.report(Report::Refused(tx));
     }

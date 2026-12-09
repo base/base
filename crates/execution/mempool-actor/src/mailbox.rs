@@ -28,14 +28,7 @@ pub struct BuildRequest {
 /// What the builder says of a transaction it did not include.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Report {
-    /// It failed in a build on `parent`.
-    Failed {
-        /// The parent block of the build.
-        parent: B256,
-        /// The transaction.
-        tx: TxHash,
-    },
-    /// No block can include it.
+    /// The builder refused it: the EVM refused it, or no block can include it.
     Refused(TxHash),
     /// A build on `parent` woke it and left it out.
     LeftOut {
