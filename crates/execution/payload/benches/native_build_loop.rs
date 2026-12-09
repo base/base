@@ -146,7 +146,7 @@ fn run_mempool_blocks(ctx: &Ctx, mempool: &Mempool, db: &InMemoryDB) {
                 &mut info,
                 &mut builder,
                 mempool,
-                Some(&TransitionState::default()),
+                &TransitionState::default(),
             )
             .expect("in-memory execution cannot fail"),
         );

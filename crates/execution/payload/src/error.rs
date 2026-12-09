@@ -29,6 +29,11 @@ pub enum BasePayloadBuilderError {
     /// executor.
     #[error("sequencer transaction commit was refused")]
     SequencerTransactionCommitRefused,
+    /// Thrown when a mempool build runs on a state that does not record its transitions: the
+    /// writes of the system calls and deposits must be known, since they can make Parked
+    /// transactions Ready and falsify the conditions of Ready ones.
+    #[error("the block state does not record its transitions")]
+    MissingTransitions,
     /// Thrown when the job was cancelled, e.g. because the requesting client went away.
     #[error("payload job cancelled")]
     Cancelled,

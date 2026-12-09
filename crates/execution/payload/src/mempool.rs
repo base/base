@@ -53,6 +53,10 @@ use crate::{
 /// condition a later write falsified before it came up is left out, and waits for the next
 /// block. Nothing behind it in its lane is in the selection, so leaving its lane out costs
 /// nothing.
+///
+/// A candidate's conditions are read from state only on the keys the block wrote, hits in the
+/// block's cache; every other condition keeps its truth at the parent. So a build reads no state
+/// for conditions beyond its own writes.
 #[derive(Debug)]
 pub struct MempoolSelection<'a> {
     mempool: &'a Mempool,
@@ -61,6 +65,7 @@ pub struct MempoolSelection<'a> {
     ready: Peekable<vec::IntoIter<Candidate>>,
     woken: BinaryHeap<(Standing, usize)>,
     wakeables: Vec<Arc<Wakeable<PooledTx>>>,
+    /// Every key the block changed so far, with what is left of its waiters.
     waiters: HashMap<Key, Waiters>,
     skipped: HashSet<LaneKey>,
 }
@@ -162,20 +167,32 @@ impl<'a> MempoolSelection<'a> {
         }
     }
 
-    /// Whether every condition in `preds` holds on the block's state so far.
+    /// Whether every condition in `preds`, each with its truth at the parent, holds on the
+    /// block's state so far. Only a condition on a key the block wrote is read from `db`; the
+    /// others keep their truth at the parent.
     pub fn conditions_hold<DB: Database>(
+        &self,
         preds: &[(Predicate, bool)],
         db: &mut DB,
     ) -> Result<bool, DB::Error> {
-        for (pred, _) in preds {
-            let value = match pred.key {
-                Key::Balance(address) => db.basic(address)?.map_or(U256::ZERO, |info| info.balance),
-                Key::Nonce(address) => U256::from(db.basic(address)?.map_or(0, |info| info.nonce)),
-                Key::Storage(slot) => db.storage(slot.address, slot.slot)?,
-                // Candidates carry conditions on state keys only.
-                Key::Timestamp | Key::Number | Key::BaseFee | Key::TxGasLimit => continue,
+        for (pred, at_parent) in preds {
+            let holds = if self.waiters.contains_key(&pred.key) {
+                let value = match pred.key {
+                    Key::Balance(address) => {
+                        db.basic(address)?.map_or(U256::ZERO, |info| info.balance)
+                    }
+                    Key::Nonce(address) => {
+                        U256::from(db.basic(address)?.map_or(0, |info| info.nonce))
+                    }
+                    Key::Storage(slot) => db.storage(slot.address, slot.slot)?,
+                    // Candidates carry conditions on state keys only.
+                    Key::Timestamp | Key::Number | Key::BaseFee | Key::TxGasLimit => continue,
+                };
+                pred.holds(value)
+            } else {
+                *at_parent
             };
-            if !pred.holds(value) {
+            if !holds {
                 return Ok(false);
             }
         }
@@ -227,7 +244,9 @@ where
     /// Executes the mempool's transactions on `parent` and updates the execution info. The block
     /// gets no pool transaction if the pool does not hold the parent or has stopped.
     ///
-    /// `system_writes` holds the writes made before: the system calls and the deposits.
+    /// `system_writes` holds the writes made before: the system calls and the deposits. A
+    /// condition on a key nothing in the block wrote keeps its truth at the parent, so these
+    /// writes must all be in it.
     ///
     /// A transaction left out takes the rest of its lane with it. One whose condition a write of
     /// this block falsified is left out silently; one that fails execution, Ready or woken, is
@@ -241,7 +260,7 @@ where
         info: &mut ExecutionInfo,
         builder: &mut Builder,
         mempool: &Mempool,
-        system_writes: Option<&TransitionState>,
+        system_writes: &TransitionState,
     ) -> Result<Option<()>, PayloadBuilderError>
     where
         Builder: BlockBuilder<Primitives = Evm::Primitives>,
@@ -262,9 +281,7 @@ where
             return Ok(None);
         };
         let mut selection = MempoolSelection::new(mempool, view, base_fee);
-        if let Some(transitions) = system_writes {
-            selection.wake_by_transitions(transitions);
-        }
+        selection.wake_by_transitions(system_writes);
 
         let mut affordability = CoinbaseTipAffordability::load(
             builder.evm_mut().db_mut(),
@@ -317,7 +334,7 @@ where
                 selection.skip(lane);
             };
 
-            match MempoolSelection::conditions_hold(&candidate.preds, builder.evm_mut().db_mut()) {
+            match selection.conditions_hold(&candidate.preds, builder.evm_mut().db_mut()) {
                 Ok(true) => {}
                 Ok(false) => {
                     trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping transaction whose condition this block falsified");
