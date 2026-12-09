@@ -30,7 +30,7 @@ use base_common_consensus::{
 use base_common_evm::BaseUpgrade;
 use base_common_rpc_types::Transaction;
 use base_execution_chainspec::BaseChainSpec;
-use base_mempool::Status;
+use base_mempool::{Key, Status};
 use base_mempool_actor::{ChainSource, Mempool, MempoolMode};
 use base_mempool_check::{Head, ValiditySignatureMode};
 use base_mempool_reth::RethChain;
@@ -558,6 +558,47 @@ async fn once_on_a_transaction_waiting_on_two_keys_one_write_meets_joins_after_i
 
     let block = driver.build_new_block().await?;
     assert_eq!(included(&block, &hashes), [hashes[1], hashes[0], hashes[2]]);
+    Ok(())
+}
+
+/// A transaction a write wakes and a build leaves out is not woken again until it has been
+/// Ready: after the block, it is filed under no key, while a transaction that was not woken
+/// stays filed.
+#[tokio::test]
+async fn once_on_a_woken_transaction_left_out_is_not_filed_again() -> eyre::Result<()> {
+    let (instance, mempool, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let accounts = driver.fund_accounts(4, ONE_ETH).await?;
+    let (target, other) = (Address::random(), Address::random());
+    let balance = |address, value: u64| ValidityPredicate::Balance {
+        address,
+        op: ValidityOperator::Equal,
+        value: U256::from(value),
+    };
+    let expiry = validity_expiry(driver.provider().get_block_number().await?);
+    let left_out = transfer(&driver, &accounts[0], 10, Address::random(), 1).await;
+    let filed = transfer(&driver, &accounts[1], 9, Address::random(), 1).await;
+    let to_other = transfer(&driver, &accounts[2], 5, other, 1).await;
+    let to_target = transfer(&driver, &accounts[3], 3, target, 1).await;
+    let hashes = submit(
+        &driver,
+        vec![
+            (&left_out, vec![balance(target, 1), balance(other, 0), expiry.clone()]),
+            (&filed, vec![balance(other, 5), expiry]),
+            (&to_other, Vec::new()),
+            (&to_target, Vec::new()),
+        ],
+    )
+    .await?;
+
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), [hashes[2], hashes[3]]);
+    let id = BlockNumHash::new(block.header.number, block.header.hash);
+    assert!(reaches(&mempool, id).await);
+    let record = mempool.get(&hashes[0]).expect("the pool keeps it");
+    assert_eq!(record.status, Status::Parked);
+    let waiters = mempool.waiters(Key::Balance(other), id.hash);
+    assert_eq!(waiters.len(), 1, "only the transaction no write woke is filed");
     Ok(())
 }
 

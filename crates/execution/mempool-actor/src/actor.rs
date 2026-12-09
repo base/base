@@ -127,11 +127,13 @@ impl Actor {
         }
     }
 
-    /// Parks a transaction that failed in a build, or removes one no block can include.
+    /// Parks a transaction that failed in a build, removes one no block can include, or stops
+    /// waking one a build left out.
     fn report(&mut self, report: Report) {
         let fx = match report {
             Report::Failed { parent, tx } => self.pool.report(parent, tx),
             Report::Refused(tx) => self.pool.refuse(tx),
+            Report::LeftOut { parent, tx } => self.pool.left_out(parent, tx),
         };
         self.absorb(fx);
     }

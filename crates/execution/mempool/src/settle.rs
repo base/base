@@ -125,6 +125,7 @@ impl<T> Pool<T> {
         for (index, id) in state.txs.iter().enumerate() {
             let status = if index < ready { Status::Ready } else { Status::Parked };
             let entry = &mut self.entries[*id];
+            entry.left_out &= status == Status::Parked;
             let place = self.order.place(entry.budget, status, entry.terms, entry.nonce, *id);
             if entry.place != place {
                 self.order.remove(entry.place);

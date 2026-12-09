@@ -97,6 +97,25 @@ impl<T> Pool<T> {
         fx
     }
 
+    /// Records that a build on `parent` woke a Parked transaction and left it out, whatever
+    /// the reason. It is not woken again until it has been Ready at a head, so a build
+    /// evaluates a woken transaction at most once until then, however its keys move. A report
+    /// on another parent, or about a transaction that is not Parked, is ignored.
+    pub fn left_out(&mut self, parent: B256, hash: TxHash) -> Effects<T> {
+        let mut fx = Effects::default();
+        if parent == self.head.hash
+            && let Some(&id) = self.by_hash.get(&hash)
+            && self.entries[id].status() == Status::Parked
+        {
+            let entry = &mut self.entries[id];
+            entry.left_out = true;
+            let lane = entry.lane;
+            self.touch_lane(lane);
+        }
+        self.settle(&mut fx);
+        fx
+    }
+
     /// Moves across `block` in `direction`, then sets the environment of the next block.
     fn step(&mut self, block: &Block, direction: Direction, env: Env) -> Effects<T> {
         let mut fx = Effects::default();

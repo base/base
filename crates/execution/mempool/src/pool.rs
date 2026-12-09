@@ -89,6 +89,9 @@ pub struct Entry<T> {
     pub(crate) unexplained: bool,
     /// Whether it waits for a check again ([`Wait::Recheck`]).
     pub(crate) recheck: bool,
+    /// Whether a build on the head woke it and left it out. It is not wakeable again until it
+    /// has been Ready, so a write that toggles its key does not make every build evaluate it.
+    pub(crate) left_out: bool,
     pub(crate) terms: Terms,
     /// Where it is filed, which holds its status. A new entry is filed Parked until settled.
     pub(crate) place: Place,
@@ -132,9 +135,11 @@ impl<T> Entry<T> {
     }
 
     /// Its unmet conditions, if it waits on nothing but conditions a block's own writes can
-    /// meet: user conditions on state keys. It is filed for waking under the first alone.
+    /// meet: user conditions on state keys, and no build left it out since it was last Ready.
+    /// It is filed for waking under the first alone.
     pub fn waits_only_on(&self) -> Option<Unmet> {
-        if self.waits() != Waits::from(Wait::Condition)
+        if self.left_out
+            || self.waits() != Waits::from(Wait::Condition)
             || !self.conds.iter().all(|live| live.holds || live.on_state())
         {
             return None;
@@ -212,8 +217,9 @@ pub struct Ranked<'a, T> {
 
 /// The pool: every transaction either Ready for the next block or Parked with its reasons.
 ///
-/// Only [`Pool::admit`], [`Pool::rechecked`], [`Pool::refused`], [`Pool::extend`],
-/// [`Pool::rewind`], [`Pool::set_env`], [`Pool::report`] and [`Pool::restart`] change it. They
+/// Only [`Pool::admit`], [`Pool::rechecked`], [`Pool::refused`], [`Pool::refuse`],
+/// [`Pool::extend`], [`Pool::rewind`], [`Pool::set_env`], [`Pool::report`],
+/// [`Pool::left_out`] and [`Pool::restart`] change it. They
 /// do no I/O, read no clock and take no lock; the pool is a function of the inputs it applied.
 #[derive(Debug)]
 pub struct Pool<T> {
@@ -458,6 +464,7 @@ impl<T> Pool<T> {
             short: 0,
             unexplained: false,
             recheck: false,
+            left_out: false,
             terms,
             place: order.place(budget, Status::Parked, terms, nonce, id),
         });
@@ -1314,6 +1321,45 @@ mod tests {
         assert_eq!(listed, vec![tx_hash(4)]);
         let waits_on = pool.wakeable().map(|wakeable| wakeable.waits_on.key).collect::<Vec<_>>();
         assert_eq!(waits_on, vec![Key::Storage(other)]);
+    }
+
+    /// A woken transaction a build left out is not wakeable again until it has been Ready at a
+    /// head, however its key moves; once Ready and Parked again, it is wakeable again. A report
+    /// on another parent changes nothing.
+    #[test]
+    fn a_transaction_left_out_waits_to_be_ready_before_it_wakes_again() {
+        let (mut world, mut pool) = setup(Config::default(), &[ALICE]);
+        let slot = StorageSlot { address: BOB, slot: U256::from(7) };
+        let set = |world: &mut World, pool: &mut Pool<()>, value: u64| {
+            let edits = Edits { storage: vec![(slot, U256::from(value))], ..Default::default() };
+            extend(world, pool, edits)
+        };
+        let mut tx = TestTx::new(0, ALICE, 0);
+        tx.conds = vec![Cond {
+            subject: Subject::Storage(slot, Field::FULL),
+            op: Op::Eq,
+            value: U256::ONE,
+        }];
+        admit(&world, &mut pool, &tx);
+        assert_eq!(pool.wakeable().count(), 1);
+
+        pool.left_out(B256::repeat_byte(5), tx_hash(0));
+        assert_eq!(pool.wakeable().count(), 1, "a report on another parent is ignored");
+        let fx = pool.left_out(world.head.hash, tx_hash(0));
+        pool.audit().unwrap();
+        assert_eq!(fx.wake.len(), 1);
+        assert!(fx.wake[0].1.is_none(), "it leaves the wake index");
+        for value in [2, 0, 3, 0] {
+            assert!(set(&mut world, &mut pool, value).wake.is_empty());
+            assert_eq!(pool.wakeable().count(), 0);
+        }
+
+        set(&mut world, &mut pool, 1);
+        assert_eq!(status(&pool, 0).unwrap().0, Status::Ready);
+        let fx = set(&mut world, &mut pool, 0);
+        assert_eq!(status(&pool, 0).unwrap().0, Status::Parked);
+        assert!(fx.wake.iter().any(|(hash, record)| *hash == tx_hash(0) && record.is_some()));
+        assert_eq!(pool.wakeable().count(), 1);
     }
 
     /// A wake record carries the truth of each condition at the head, so a block that makes one

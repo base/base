@@ -252,6 +252,13 @@ impl Mempool {
         self.shared.mailbox.report(Report::Refused(tx));
     }
 
+    /// Tells the pool that a build on `parent` woke `tx` and left it out, for any reason. The
+    /// pool does not wake it again until it has been Ready at a head, so no build evaluates it
+    /// again on writes alone.
+    pub fn left_out(&self, parent: B256, tx: TxHash) {
+        self.shared.mailbox.report(Report::LeftOut { parent, tx });
+    }
+
     /// Tells the pool the node's canonical head may have moved. It carries nothing: the pool
     /// reads the head and pulls the blocks it misses, so a lost or late call loses nothing.
     ///
