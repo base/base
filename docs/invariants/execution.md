@@ -1,44 +1,47 @@
 # Execution Invariants
 
-Core security and soundness invariants for Base's L2 block validation, fee accounting, deposit execution, and transaction processing.
+These rules define which L2 blocks Base accepts, how it accounts for gas and ETH, and how it executes deposits, ordinary signed transactions, and native Base transactions.
 
-## Block, header, and receipt validity
+## Block validity
 
-1. **Canonical parent linkage**: Every non-genesis block must point to its immediate parent by hash and have a height equal to its parent's height plus one.
-2. **Monotonic block time**: When monotonic timestamp rules apply, a child's whole-second timestamp must be strictly greater than its parent's, unless both blocks use subsecond scheduling, in which case it may equal but never be less than its parent's.
-3. **Deterministic state commitment**: A non-genesis block header's state root must equal the state root produced from its parent by running all required block-level transitions and executing its ordered transactions.
-4. **Canonical block identity**: A block is identified by the hash of its canonical header. A caller-supplied block hash can never override that identity.
-5. **Canonical transaction encoding**: The raw bytes of an included transaction must match the exact canonical encoding of the decoded transaction under its type's active rules.
-6. **Committed transaction, receipt, and log structures**: The block header must commit to the ordered transactions and ordered receipts in their consensus encoding for that block, and its logs bloom must match the aggregate bloom of those receipts.
-7. **Message-passer storage commitment**: Once active, the header withdrawals root must equal the post-execution storage root of the L2-to-L1 message passer.
-8. **Subsecond block timestamps**: Under subsecond scheduling, each scheduled non-genesis block header holds the whole-second part of its assigned time, and the protocol time update sets the millisecond part before any user transactions run.
+1. **Parent linkage**: Every non-genesis block names its immediate parent by hash and has a height exactly one greater than its parent's.
+2. **Scheduled block time**: Protocol time strictly increases from parent to child. Whole-second header timestamps may be equal only when both blocks use subsecond scheduling. In every non-genesis subsecond block, the height fixes both the header timestamp and the millisecond component applied before any user deposit or sequenced transaction runs.
+3. **State commitment**: A non-genesis block's state root must match the state obtained from its parent by applying all required block transitions and executing the transactions in block order.
+4. **Block identity**: A block's hash is the hash of its canonical header. A caller-supplied hash cannot override it.
+5. **Transaction encoding**: Each included transaction must use a type active for that block. Its raw bytes must exactly match the canonical encoding of the decoded transaction.
+6. **Transaction and receipt commitments**: The header must commit to the transactions in block order and to their corresponding receipts in the consensus encoding for that block. Its logs bloom must match the aggregate bloom of those receipts.
+7. **Message-passer storage commitment**: When the message-passer commitment is active, the header's withdrawals root must equal the storage root of the L2-to-L1 message passer in the state committed by that block.
+8. **Consensus inclusion validity**: A consensus violation invalidates the submitted block as a whole. An included transaction can report an execution failure without invalidating the block. Local pool policy cannot invalidate a block, and missing local state is not evidence that a block is invalid or that a call failed.
+9. **Execution parity**: Given the same chain history, block, and active rules, all consensus execution paths must agree on block validity and, for a valid block, on the resulting state and receipts. A path that cannot execute the active rules must not substitute a different result.
 
-## Gas, data availability, and fee accounting
+## Gas, data availability, and fees
 
-9. **Block gas ceiling**: Total block gas used cannot exceed the block gas limit, and each transaction subject to reservation must fit its full chargeable gas reservation, including separately charged payer authentication, within the remaining block gas.
-10. **Block data-availability footprint ceiling**: When data-availability footprint accounting is active, the sum of non-deposit transaction footprints cannot exceed the block gas limit. Deposits consume zero footprint.
-11. **Accurate block resource accounting**: Header gas used must equal the cumulative gas recorded in the block's receipts. When data-availability footprint accounting is active, the header must record the sum of included transaction footprints.
-12. **Deterministic base fee**: A child block's base fee is fixed by the active fee rules and its validated parent header, including any minimum fee and taking the greater of execution gas and data footprint where active.
-13. **Effective gas price and fee caps**: In consensus execution, a non-deposit transaction's effective gas price must be at least the block base fee. For a fee-capped transaction, its max fee per gas must be at least the base fee and at least its priority fee cap, and its effective price is the lesser of its max fee and the base fee plus priority cap.
-14. **Upfront fee reservation**: Before a non-deposit transaction executes user code, its payer must be able to cover the required fees, and the payer cannot spend prepaid fees during execution. Deposits pay no L2 transaction fees.
-15. **ETH supply conservation**: Across any transaction executed on Base, total ETH supply across L2 accounts changes only through deposit mints and protocol-allowed EVM self-destruct burns.
-16. **Fee accounting conservation**: Net non-deposit fees taken from the payer must equal the fees credited to the designated fee recipients.
-17. **Gas-limit billing**: When gas-limit billing is active, a non-deposit transaction is billed and counted in block and receipt gas for its full chargeable gas reservation with no unused-gas or execution refunds, whether execution succeeds, reverts, or halts.
+10. **Gas limits**: Block gas used must not exceed the block gas limit. Each transaction subject to reservation must fit its gas limit and any separately charged payer-authentication gas within the remaining block gas. An included non-deposit transaction must cover its intrinsic gas from its gas limit, and its full reservation must fit any active per-transaction cap. Deposits are exempt from that cap.
+11. **Data-availability footprint**: When footprint accounting is active, the sum of transaction footprints must not exceed the block gas limit. This budget is separate from execution gas, and deposits consume no footprint.
+12. **Block resource totals**: Header gas used must equal the final receipt's cumulative gas used, or zero if there are no receipts. When footprint accounting is active, the header must record the total footprint of the included transactions.
+13. **Base fee**: The child's base fee must be the fee prescribed for that block by the active fee rules and the validated parent header. Neither the producer nor the child's transactions can set it.
+14. **Execution gas price**: An included non-deposit transaction pays the effective gas price prescribed for its type, at least the block base fee. The effective price must not exceed the signed price cap. Where a priority fee cap applies, it must not exceed the price cap, and the tip per gas must not exceed the priority fee cap.
+15. **Upfront fee reservation**: Before an included non-deposit transaction executes user code, the payer must be able to cover its full gas reservation at the signed price cap. The required prepayments for execution, L1 data, and applicable operator fees must be unavailable for spending during execution. Deposits pay no transaction fees on L2.
+16. **ETH supply conservation**: Starting from the genesis allocation, executing any block or transaction changes the sum of ETH balances across L2 accounts only through deposit mints and burns permitted by the EVM's self-destruct rules.
+17. **Fee settlement**: For each included non-deposit transaction, each designated recipient must receive its prescribed share of the execution, L1 data, and applicable operator fees. Those credits must sum to the payer's fee debit after refunds.
+18. **Gas-limit billing**: When gas-limit billing is active, an included non-deposit transaction pays for its full gas reservation and contributes that amount to receipt and block gas. Neither unused gas nor execution refunds reduce it, whether execution succeeds, reverts, or halts.
 
 ## Deposits
 
-18. **Deposit failure isolation**: If an included deposit fails, its call or contract creation leaves no effects. The failure does not undo the deposit mint or the sender nonce update, and a normal revert does not by itself use the full gas limit.
+19. **Protocol-only deposit origin**: Deposits enter a block only through consensus payload attributes prescribed by the protocol. User transaction submission, P2P transaction gossip, and the transaction pool cannot supply deposits.
+20. **Deposit failure isolation**: A transaction-level failure while processing an included deposit settles as a failed deposit rather than invalidating the block. Its call or contract creation leaves no state changes or logs, but the sender retains the deposit mint and the nonce update.
 
-## Transaction authorization and replay protection
+## Ordinary signed transactions
 
-19. **Ordinary transaction authorization and replay**: An ordinary signed transaction must use its recovered sender's current nonce. Inclusion consumes that nonce and charges fees to the sender even if execution reverts, while any top-level value transfer comes from the sender and is undone if execution fails. If the signature binds a chain ID, it must match the executing chain.
-20. **Message-call-only native transactions**: Every call in a native Base transaction targets an address and runs as a message call rather than top-level contract creation. A native transaction may contain zero calls.
-21. **Native signature domains and chain binding**: Sender signatures, payer signatures, and nonce-free replay identifiers use separate domains specific to native transactions. Both signatures bind the chain ID, and a block can include the transaction only if that ID matches the executing chain.
-22. **Authenticated native sender and payer**: Native sender and payer signatures must follow the canonical signature rules of their active scheme and authorize the exact accounts charged or used.
-23. **Native payer and sender accounting separation**: In a native transaction, execution, L1 data, and operator fees come from the authenticated fee payer (or the sender in self-pay mode), while top-level call value comes from the authenticated sender. Both roles may resolve to the same account.
-24. **Millisecond validity windows**: Native transaction validity bounds are checked against block time in milliseconds. A set lower bound is inclusive, a sequenced transaction's set upper bound is inclusive, and a nonce-free transaction needs a strictly future expiry within the allowed horizon.
-25. **Sequenced native replay protection**: A sequenced native transaction must use the next unused sequence on the sender's chosen channel. Inclusion consumes that sequence before calls run, even if a call later fails, and an exhausted channel cannot accept another transaction.
-26. **Nonce-free replay protection**: Before its expiry, the same nonce-free intent can be included at most once on a chain, even if it is signed again or its gas limit or fee caps change. Accepting another intent must not shorten that protection.
-27. **Narrow sender-bound native code delegation**: A native transaction's account-change delegation may set or clear only its sender's delegation, requires consuming the sender's protocol nonce, makes at most one change per transaction, and never overwrites normal contract code.
-28. **Consensus inclusion validity**: A block that fails a consensus inclusion check is invalid as a whole so none of its effects become canonical. Local pool policy cannot invalidate a block, and an included transaction may report a call failure without invalidating the block.
-29. **Native call phases and receipts**: Native calls run in ordered phases. If a listed call fails or there is not enough gas to start it, the whole phase rolls back and later phases do not run, while earlier phases, delegation changes, replay protection, and fees remain in effect. The receipt records how many leading phases committed, reports success only when every phase committed, and keeps logs from committed phases even if a later phase fails. If required execution state is unavailable, there is no valid transaction result.
+21. **Sender authorization and replay**: An ordinary signed transaction must use its recovered sender's current nonce and, if chain-bound, the executing chain's ID. The sender funds its fees and top-level value. Inclusion consumes the nonce and charges fees even if the top-level call or contract creation fails. On failure, that execution's state changes and value transfer roll back.
+
+## Native Base transactions
+
+22. **Authorization domains**: Sender signatures, payer signatures, and nonce-free replay identifiers use distinct domains. Each required signature binds the transaction body and its chain ID. That ID must match the executing chain.
+23. **Sender and payer authentication**: A native transaction must authenticate its sender under the canonical signature rules. Self-pay mode forbids a payer signature. Sponsored mode requires a canonical payer signature bound to the resolved sender, even if both accounts are the same. The signer must match the named payer or, in open sponsorship, is the payer to charge.
+24. **Call authority and payment**: Every top-level call uses the authenticated sender as caller and transaction origin and takes its value from that sender. The authenticated payer funds execution, L1 data, and applicable operator fees. Sponsorship grants no authority to act as the payer.
+25. **Validity windows**: Inclusion uses consensus block time, with signed time bounds normalized to milliseconds. A set lower bound is inclusive. A sequenced transaction remains eligible at its upper bound. A nonce-free transaction requires an expiry strictly after block time and no farther away than the permitted horizon.
+26. **Sequenced replay protection**: A sequenced transaction must use the next unused sequence on the sender's chosen channel. Inclusion consumes that sequence before calls run, even if a call later fails. An exhausted channel cannot accept another transaction.
+27. **Nonce-free replay protection**: Along one chain history, a nonce-free intent may be included at most once before expiry. Its identity binds the chain, resolved sender, signed time bounds, account changes, calls, metadata, and payer selection. Changing signatures, gas limit, or fee caps alone does not create a new intent. Accepting another intent must not shorten existing replay protection.
+28. **Sender-bound code delegation**: A delegation change may set or clear only the authenticated sender's delegation. It must consume that sender's protocol nonce and must not overwrite ordinary contract code.
+29. **Call phases and receipts**: Phases and their listed calls execute in signed order. If a listed call fails or lacks gas to start, its whole phase rolls back and later phases do not run. Earlier committed phases, delegation changes, replay protection, and fee settlement survive. The receipt reports success exactly when every phase commits. It records the committed phase count and preserves the logs of those phases in order, with none from discarded phases.
