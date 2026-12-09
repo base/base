@@ -5,7 +5,9 @@ mod metrics;
 pub use metrics::{BuilderApiMetrics, ValiditySignatureMetrics};
 
 mod rpc;
-pub use rpc::{BuilderApiImpl, BuilderApiServer, MAX_MESSAGE_BYTES, REQUEST_TIMEOUT};
+pub use rpc::{
+    BuilderApiImpl, BuilderApiServer, LEADER_POLL_INTERVAL, MAX_MESSAGE_BYTES, REQUEST_TIMEOUT,
+};
 
 mod validity;
 pub use validity::{

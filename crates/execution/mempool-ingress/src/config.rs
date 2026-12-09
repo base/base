@@ -4,7 +4,7 @@ use core::time::Duration;
 use std::net::SocketAddr;
 
 use base_mempool_check::ValiditySignatureMode;
-use base_mempool_rpc::REQUEST_TIMEOUT;
+use base_mempool_rpc::{LEADER_POLL_INTERVAL, REQUEST_TIMEOUT};
 use url::Url;
 
 /// What an ingress is started with.
@@ -34,8 +34,7 @@ pub struct Limits {
     pub request: Duration,
     /// How long a copy may go without a call: an idle copy gets an empty batch, which keeps the
     /// leader known, and a batch whose connection failed is tried again after it. In production,
-    /// the pace at which a copy learns whether its sequencer leads, the builder's leadership poll
-    /// interval (`SequencerLeadershipConfig::DEFAULT_POLL_INTERVAL`).
+    /// [`LEADER_POLL_INTERVAL`], the pace at which a copy learns whether its sequencer leads.
     pub ping: Duration,
     /// Bytes of transactions waiting for one copy. A transaction that would go over is dropped
     /// for that copy, which then reloads its peers' pools.
@@ -46,7 +45,7 @@ impl Limits {
     /// The production limits.
     pub const DEFAULT: Self = Self {
         request: REQUEST_TIMEOUT,
-        ping: Duration::from_millis(500),
+        ping: LEADER_POLL_INTERVAL,
         outbox_bytes: 64 * 1024 * 1024,
     };
 }

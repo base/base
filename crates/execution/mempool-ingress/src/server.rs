@@ -13,8 +13,10 @@ use jsonrpsee::{
 
 use crate::{FORWARDED_READS, Ingress, Method, RawParams, SYNC_REFUSAL};
 
-/// Most open connections. A submission holds its connection until the leader answers, so
-/// connections are the ingress's concurrency.
+/// Most open connections. A submission holds its connection until a copy that may lead answers
+/// or every such copy has let it go, and a forwarded read until the leader answers it, so this
+/// bounds the requests in flight. The value is not derived from anything yet: it waits for the
+/// load benchmark to measure it.
 pub const MAX_CONNECTIONS: u32 = 4_096;
 
 /// The ingress's JSON-RPC server.
