@@ -987,8 +987,8 @@ mod tests {
 
     #[test]
     fn account_cap_eviction_takes_the_victim_lane_suffix() {
-        let config = Config { max_account_txs: NonZeroUsize::new(2).unwrap(), ..Config::default() };
-        let (world, mut pool) = setup(config, &[ALICE, BOB]);
+        let config = Config { max_sponsor_txs: NonZeroUsize::new(1).unwrap(), ..Config::default() };
+        let (world, mut pool) = setup(config, &[ALICE, BOB, CAROL]);
         // Alice sponsors Bob's nonce 0, which waits below the base fee; Bob's nonce 1 waits
         // behind it.
         let mut sponsored = TestTx::new(0, BOB, 0);
@@ -997,8 +997,9 @@ mod tests {
         sponsored.tip = 0;
         admit(&world, &mut pool, &sponsored);
         admit(&world, &mut pool, &TestTx::new(1, BOB, 1));
-        admit(&world, &mut pool, &TestTx::new(2, ALICE, 0));
-        let (admission, fx) = admit_fx(&world, &mut pool, &TestTx::new(3, ALICE, 1));
+        let mut newcomer = TestTx::new(2, CAROL, 0);
+        newcomer.sponsor = Some(ALICE);
+        let (admission, fx) = admit_fx(&world, &mut pool, &newcomer);
         assert_eq!(admission, Admission::Held);
         assert_eq!(
             sorted_removed(&fx),
@@ -1021,18 +1022,39 @@ mod tests {
         assert_eq!(removed(&fx), vec![(tx_hash(0), Removal::Expired)]);
     }
 
+    /// A sponsor has a cap of its own: its 17th sponsored transaction is admitted where a
+    /// sender's 17th is not.
+    #[test]
+    fn a_sponsor_has_its_own_cap() {
+        let senders: Vec<Address> = (1..=17).map(Address::repeat_byte).collect();
+        let (world, mut pool) = setup(Config::default(), &[&senders[..], &[ALICE]].concat());
+        for (id, sender) in senders.iter().enumerate() {
+            let mut tx = TestTx::new(id as u64, *sender, 0);
+            tx.sponsor = Some(ALICE);
+            assert_eq!(admit(&world, &mut pool, &tx), Admission::Held, "sponsored {id}");
+        }
+        for nonce in 0..16 {
+            let tx = TestTx::new(100 + nonce, ALICE, nonce);
+            assert_eq!(admit(&world, &mut pool, &tx), Admission::Held, "sent {nonce}");
+        }
+        let seventeenth = TestTx::new(116, ALICE, 16);
+        assert_eq!(admit(&world, &mut pool, &seventeenth), Admission::NotNow(NotNow::AccountFull));
+    }
+
     #[test]
     fn account_cap_eviction_spares_the_newcomer_lane() {
         let config = Config { max_account_txs: NonZeroUsize::new(3).unwrap(), ..Config::default() };
-        let (world, mut pool) = setup(config, &[ALICE, BOB]);
+        let (world, mut pool) = setup(config, &[ALICE]);
         admit(&world, &mut pool, &TestTx::new(0, ALICE, 0));
         // Alice's nonce 2 waits on the gap that the newcomer fills.
         admit(&world, &mut pool, &TestTx::new(2, ALICE, 2));
-        // A sponsored transaction that waits on its condition but ranks above Alice's nonce 2.
-        let mut sponsored = validity(TestTx::new(3, BOB, 0), false);
-        sponsored.sponsor = Some(ALICE);
-        sponsored.tip = 50;
-        admit(&world, &mut pool, &sponsored);
+        // A one-time transaction of hers, in a lane of its own, that waits on its condition but
+        // ranks above her nonce 2.
+        let mut once = validity(TestTx::new(3, ALICE, 0), false);
+        once.once = Some(B256::repeat_byte(3));
+        once.window = Window { first_ms: 0, last_ms: world.env.timestamp_ms + 10_000 };
+        once.tip = 50;
+        admit(&world, &mut pool, &once);
         let (admission, fx) = admit_fx(&world, &mut pool, &TestTx::new(1, ALICE, 1));
         assert_eq!(admission, Admission::Held);
         assert_eq!(removed(&fx), vec![(tx_hash(3), Removal::Evicted)]);

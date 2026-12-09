@@ -160,15 +160,16 @@ impl<T> Pool<T> {
 
         let standing = self.newcomer_standing(&facts, lane, next, &room, &newcomer);
 
-        // At the account cap, a Ready newcomer evicts the lowest Parked transaction naming the
-        // account, with its whole lane suffix in any budget. A victim outside the newcomer's
-        // lane comes first, so the newcomer prefers not to evict a transaction it would make
-        // Ready; its own lane is taken only when nothing else is Parked, so filling a gap stays
-        // possible.
-        for charge in facts.charges() {
+        // At the cap of an account's role, sender or sponsor, a Ready newcomer evicts the
+        // lowest Parked transaction naming the account in that role, with its whole lane suffix
+        // in any budget. A victim outside the newcomer's lane comes first, so the newcomer
+        // prefers not to evict a transaction it would make Ready; its own lane is taken only
+        // when nothing else is Parked, so filling a gap stays possible.
+        for (role, charge) in facts.charges().iter().enumerate() {
             let Some(account) = self.account(charge.account) else { continue };
-            let held = account.charged.iter().filter(|(id, _)| !room.frees(*id)).count();
-            if held < self.config.max_account_txs.get() {
+            let in_role =
+                |(id, index): &&(EntryId, u8)| usize::from(*index) == role && !room.frees(*id);
+            if account.charged.iter().filter(in_role).count() < self.config.role_cap(role) {
                 continue;
             }
             if !standing.ready {
@@ -177,8 +178,8 @@ impl<T> Pool<T> {
             let victim = account
                 .charged
                 .iter()
+                .filter(in_role)
                 .map(|(id, _)| *id)
-                .filter(|id| !room.frees(*id))
                 .filter_map(|id| {
                     let entry = &self.entries[id];
                     let own = Some(entry.lane) == lane;

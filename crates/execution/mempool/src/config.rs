@@ -20,12 +20,14 @@ pub struct Config {
     pub regular: BudgetLimits,
     /// Limits of the validity budget.
     pub validity: BudgetLimits,
-    /// Most transactions naming one account, as sender or sponsor.
-    /// The default, 16, is reth's per sender (`--txpool.max-account-slots`) and also the
-    /// node's default per paying account (`--rollup.mempool-payer-limit`), which counts
-    /// sponsors. One cap for every role, because admission and every funding change walk all
-    /// of an account's charges, whatever its role in them.
+    /// Most transactions one account sends. The default, 16, is reth's per sender
+    /// (`--txpool.max-account-slots`); it is also the depth of the account's nonce lane.
     pub max_account_txs: NonZeroUsize,
+    /// Most transactions one account sponsors. A count cap bounds the work of one account
+    /// event: admission and every funding change sort and walk all of an account's charges. A
+    /// sponsor serves many senders at once, so the sender cap would bound its throughput
+    /// instead. The default, 1,024, is a working value until that work is measured.
+    pub max_sponsor_txs: NonZeroUsize,
     /// Percentage by which a replacement must raise both the fee cap and the tip cap.
     pub replacement_bump_percent: u32,
     /// Most entries an eviction looks at before refusing the newcomer.
@@ -38,6 +40,7 @@ impl Default for Config {
             regular: BudgetLimits { max_count: 100_000, max_bytes: 256 << 20 },
             validity: BudgetLimits { max_count: 40_000, max_bytes: 128 << 20 },
             max_account_txs: NonZeroUsize::new(16).unwrap(),
+            max_sponsor_txs: NonZeroUsize::new(1024).unwrap(),
             replacement_bump_percent: 10,
             max_eviction_scan: 1024,
         }
@@ -51,6 +54,11 @@ impl Config {
             Budget::Regular => self.regular,
             Budget::Validity => self.validity,
         }
+    }
+
+    /// The cap of the charge at `index` of a transaction: its sender's, then its sponsor's.
+    pub const fn role_cap(&self, index: usize) -> usize {
+        if index == 0 { self.max_account_txs.get() } else { self.max_sponsor_txs.get() }
     }
 
     /// Whether a transaction with fees `new` may take the slot of one with fees `old`: it
