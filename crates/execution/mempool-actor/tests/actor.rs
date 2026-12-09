@@ -838,10 +838,8 @@ async fn a_failed_state_read_at_the_head_refuses_the_transaction_checked_again()
         state.set_code(alice_address, delegation.into());
     });
     advance(&mempool, &chain.inner, block);
-    wait_for("the delegated account's transaction to leave", || {
-        status(&mempool, &delegated).is_none()
-    });
-    assert_eq!(chain.failures.load(Ordering::Relaxed), 1);
+    wait_for("the failed check again", || chain.failures.load(Ordering::Relaxed) == 1);
+    assert_eq!(status(&mempool, &delegated), None);
     stop(mempool, threads);
 }
 

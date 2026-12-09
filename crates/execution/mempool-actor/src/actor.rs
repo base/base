@@ -187,8 +187,8 @@ impl Actor {
     /// Files the results of checks again: each transaction left the pool to be checked, and
     /// comes back as a new arrival unless its check refuses it. A batch checked at a head the
     /// pool has left is checked again whatever its results, since they say nothing of the
-    /// pool's head. A failed state read loses the batch: the node serves state at its head, so
-    /// the failure is a node fault. Each batch logs its refusals and failed reads in one line
+    /// pool's head. A failed state read loses the transactions it concerns, journaled as such:
+    /// the node serves state at its head, so the failure is a node fault. Each batch logs its refusals and failed reads in one line
     /// each.
     fn rechecked(&mut self, batch: Rechecked) {
         if batch.at != self.pool.head() {
@@ -213,7 +213,7 @@ impl Actor {
                                 }
                                 Admission::NotNow(_) | Admission::Final(_) => {
                                     refused += 1;
-                                    PoolEvents::refused(tx.hash());
+                                    PoolEvents::dropped(tx.hash(), "refused");
                                 }
                             }
                             fxs.push(fx);
@@ -221,10 +221,11 @@ impl Actor {
                         Err(CheckError::State(error)) => {
                             failed_reads += 1;
                             read_error.get_or_insert(error);
+                            PoolEvents::dropped(tx.hash(), "state_unavailable");
                         }
                         Err(_) => {
                             refused += 1;
-                            PoolEvents::refused(tx.hash());
+                            PoolEvents::dropped(tx.hash(), "refused");
                         }
                     }
                 }
@@ -232,6 +233,9 @@ impl Actor {
             Err(error) => {
                 failed_reads = batch.txs.len();
                 read_error = Some(error);
+                for tx in &batch.txs {
+                    PoolEvents::dropped(tx.hash(), "state_unavailable");
+                }
             }
         }
         if let Some(error) = read_error {
