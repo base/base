@@ -334,3 +334,45 @@ fn concurrent_calls_acquire_one_tx_per_request() {
         );
     }
 }
+
+/// `try_new_in_window` acquires one transaction for window validation and reuses that same pinned
+/// snapshot across subsequent state, proof, root, and witness calls.
+#[test]
+fn try_new_in_window_pins_one_tx_across_window_check_and_reads() {
+    let (_dir, storage) = setup();
+    let (address, slots) = seed_layout().into_iter().next().expect("seed");
+    let hashed_storage = HashedStorage::from_iter(
+        slots.iter().enumerate().map(|(i, slot)| (keccak256(slot), U256::from(42 + i as u64))),
+    );
+    let mut targets_v2 = MultiProofTargetsV2::default();
+    let hashed_address = keccak256(address);
+    targets_v2.account_targets.push(hashed_address.into());
+    targets_v2
+        .storage_targets
+        .insert(hashed_address, slots.iter().map(|slot| keccak256(slot).into()).collect());
+
+    assert_tx_acquisitions(&storage, 1, "try_new_in_window + reads", || {
+        let provider = BaseProofsStateProviderRef::try_new_in_window(
+            Box::<NoopProvider>::default(),
+            &storage,
+            0,
+        )
+        .expect("block 0 in window");
+        provider.basic_account(&address).expect("account");
+        provider.storage(address, slots[0]).expect("storage");
+        provider.proof(TrieInput::default(), address, &slots).expect("proof");
+        provider.multiproof(TrieInput::default(), full_targets()).expect("multiproof");
+        provider.multiproof_v2(targets_v2, false).expect("multiproof_v2");
+        provider.state_root(full_post_state()).expect("state_root");
+        provider.storage_root(address, hashed_storage.clone()).expect("storage_root");
+        provider.storage_proof(address, slots[0], hashed_storage.clone()).expect("storage_proof");
+        provider.storage_multiproof(address, &slots, hashed_storage).expect("storage_multiproof");
+        provider
+            .witness(
+                TrieInput::from_state(full_post_state()),
+                full_post_state(),
+                ExecutionWitnessMode::default(),
+            )
+            .expect("witness");
+    });
+}

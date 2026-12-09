@@ -103,8 +103,24 @@ pub trait BaseProofsStore: Send + Sync + Debug {
     /// All earliest block numbers are stored in 0 to reduce updates required to prune trie nodes.
     fn get_earliest_block_number(&self) -> BaseProofsStorageResult<Option<(u64, B256)>>;
 
+    /// Get the earliest block number and hash that has been stored, reusing `tx`.
+    fn get_earliest_block_number_with_tx<'db>(
+        &self,
+        tx: &Self::Tx<'db>,
+    ) -> BaseProofsStorageResult<Option<(u64, B256)>>
+    where
+        Self: 'db;
+
     /// Get the latest block number and hash that has been stored
     fn get_latest_block_number(&self) -> BaseProofsStorageResult<Option<(u64, B256)>>;
+
+    /// Get the latest block number and hash that has been stored, reusing `tx`.
+    fn get_latest_block_number_with_tx<'db>(
+        &self,
+        tx: &Self::Tx<'db>,
+    ) -> BaseProofsStorageResult<Option<(u64, B256)>>
+    where
+        Self: 'db;
 
     /// Get a trie cursor for the storage backend
     fn storage_trie_cursor<'tx>(

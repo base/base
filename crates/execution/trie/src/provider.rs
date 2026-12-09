@@ -46,7 +46,14 @@ pub struct BaseProofsStateProviderRef<'a, Storage: BaseProofsStore> {
     /// Max block number that can be used for state lookups.
     block_number: BlockNumber,
 
-    /// Lazily-acquired read-only transaction shared across all EVM state reads.
+    /// Optional read-only transaction pinned at provider construction time.
+    ///
+    /// When set (via [`Self::new_with_tx`] or [`Self::try_new_in_window`]), every state, proof,
+    /// root, and witness read executes inside this snapshot so retention-window validation and
+    /// subsequent reads observe the same atomic database view.
+    pinned_tx: Option<Storage::Tx<'a>>,
+
+    /// Lazily acquired read-only transaction shared across all EVM state reads.
     ///
     /// Acquired once on the first [`basic_account`](AccountReader::basic_account) or
     /// [`storage`](StateProvider::storage) call and reused for the lifetime of this provider,
@@ -62,7 +69,50 @@ impl<'a, Storage: BaseProofsStore> BaseProofsStateProviderRef<'a, Storage> {
         storage: &'a BaseProofsStorage<Storage>,
         block_number: BlockNumber,
     ) -> Self {
-        Self { latest, storage, block_number, lazy_tx: Mutex::new(None) }
+        Self { latest, storage, block_number, pinned_tx: None, lazy_tx: Mutex::new(None) }
+    }
+
+    /// Creates a new state provider pinned to an already-opened read-only transaction.
+    ///
+    /// All state, proof, root, and witness reads on the returned provider reuse `tx`.
+    pub fn new_with_tx(
+        latest: Box<dyn StateProvider + Send + 'a>,
+        storage: &'a BaseProofsStorage<Storage>,
+        block_number: BlockNumber,
+        tx: Storage::Tx<'a>,
+    ) -> Self {
+        Self { latest, storage, block_number, pinned_tx: Some(tx), lazy_tx: Mutex::new(None) }
+    }
+
+    /// Creates a new state provider pinned to a fresh read-only transaction after checking that
+    /// `block_number` lies within the storage's retained `[earliest, latest]` window in that
+    /// same transaction.
+    ///
+    /// Returns [`ProviderError::StateForNumberNotFound`] when storage has no retained blocks or
+    /// `block_number` is outside the retained window visible in the pinned snapshot.
+    pub fn try_new_in_window(
+        latest: Box<dyn StateProvider + Send + 'a>,
+        storage: &'a BaseProofsStorage<Storage>,
+        block_number: BlockNumber,
+    ) -> ProviderResult<Self> {
+        let tx = storage.ro_tx().map_err(|e| ProviderError::Database(e.into()))?;
+
+        let (Some((latest_block_number, _)), Some((earliest_block_number, _))) = (
+            storage
+                .get_latest_block_number_with_tx(&tx)
+                .map_err(|e| ProviderError::Database(e.into()))?,
+            storage
+                .get_earliest_block_number_with_tx(&tx)
+                .map_err(|e| ProviderError::Database(e.into()))?,
+        ) else {
+            return Err(ProviderError::StateForNumberNotFound(block_number));
+        };
+
+        if block_number < earliest_block_number || block_number > latest_block_number {
+            return Err(ProviderError::StateForNumberNotFound(block_number));
+        }
+
+        Ok(Self::new_with_tx(latest, storage, block_number, tx))
     }
 
     fn ensure_tx(&self) -> ProviderResult<MappedMutexGuard<'_, Storage::Tx<'a>>> {
@@ -72,6 +122,19 @@ impl<'a, Storage: BaseProofsStore> BaseProofsStateProviderRef<'a, Storage> {
         }
 
         Ok(MutexGuard::map(guard, |tx| tx.as_mut().expect("read-only transaction initialized")))
+    }
+
+    fn with_state_tx<R>(
+        &self,
+        f: impl FnOnce(&Storage::Tx<'a>) -> ProviderResult<R>,
+    ) -> ProviderResult<R> {
+        match &self.pinned_tx {
+            Some(tx) => f(tx),
+            None => {
+                let tx = self.ensure_tx()?;
+                f(&tx)
+            }
+        }
     }
 }
 
@@ -93,20 +156,21 @@ impl<'a, Storage: BaseProofsStore + Clone> BaseProofsStateProviderRef<'a, Storag
         address: Address,
         hashed_key: B256,
     ) -> ProviderResult<Option<StorageValue>> {
-        let tx = self.ensure_tx()?;
-        let hashed_address = keccak256(address.0);
-        Ok(StateMetrics::record_seek(
-            StateSeekKind::Storage,
-            || {
-                self.storage.hashed_storage_with_tx(
-                    &tx,
-                    hashed_address,
-                    hashed_key,
-                    self.block_number,
-                )
-            },
-            Option::is_some,
-        )?)
+        self.with_state_tx(|tx| {
+            let hashed_address = keccak256(address.0);
+            Ok(StateMetrics::record_seek(
+                StateSeekKind::Storage,
+                || {
+                    self.storage.hashed_storage_with_tx(
+                        tx,
+                        hashed_address,
+                        hashed_key,
+                        self.block_number,
+                    )
+                },
+                Option::is_some,
+            )?)
+        })
     }
 }
 
@@ -134,25 +198,58 @@ impl<'a, Storage: BaseProofsStore + Clone> StateRootProvider
     for BaseProofsStateProviderRef<'a, Storage>
 {
     fn state_root(&self, state: HashedPostState) -> ProviderResult<B256> {
-        Ok(StateRoot::overlay_root(self.storage, self.block_number, state)?)
+        Ok(match &self.pinned_tx {
+            Some(tx) => {
+                StateRoot::overlay_root_with_tx(self.storage, tx, self.block_number, state)?
+            }
+            None => StateRoot::overlay_root(self.storage, self.block_number, state)?,
+        })
     }
 
     fn state_root_from_nodes(&self, input: TrieInput) -> ProviderResult<B256> {
-        Ok(StateRoot::overlay_root_from_nodes(self.storage, self.block_number, input)?)
+        Ok(match &self.pinned_tx {
+            Some(tx) => StateRoot::overlay_root_from_nodes_with_tx(
+                self.storage,
+                tx,
+                self.block_number,
+                input,
+            )?,
+            None => StateRoot::overlay_root_from_nodes(self.storage, self.block_number, input)?,
+        })
     }
 
     fn state_root_with_updates(
         &self,
         state: HashedPostState,
     ) -> ProviderResult<(B256, TrieUpdates)> {
-        Ok(StateRoot::overlay_root_with_updates(self.storage, self.block_number, state)?)
+        Ok(match &self.pinned_tx {
+            Some(tx) => StateRoot::overlay_root_with_updates_with_tx(
+                self.storage,
+                tx,
+                self.block_number,
+                state,
+            )?,
+            None => StateRoot::overlay_root_with_updates(self.storage, self.block_number, state)?,
+        })
     }
 
     fn state_root_from_nodes_with_updates(
         &self,
         input: TrieInput,
     ) -> ProviderResult<(B256, TrieUpdates)> {
-        Ok(StateRoot::overlay_root_from_nodes_with_updates(self.storage, self.block_number, input)?)
+        Ok(match &self.pinned_tx {
+            Some(tx) => StateRoot::overlay_root_from_nodes_with_updates_with_tx(
+                self.storage,
+                tx,
+                self.block_number,
+                input,
+            )?,
+            None => StateRoot::overlay_root_from_nodes_with_updates(
+                self.storage,
+                self.block_number,
+                input,
+            )?,
+        })
     }
 }
 
@@ -160,8 +257,17 @@ impl<'a, Storage: BaseProofsStore + Clone> StorageRootProvider
     for BaseProofsStateProviderRef<'a, Storage>
 {
     fn storage_root(&self, address: Address, storage: HashedStorage) -> ProviderResult<B256> {
-        StorageRoot::overlay_root(self.storage, self.block_number, address, storage)
-            .map_err(|err| ProviderError::Database(err.into()))
+        match &self.pinned_tx {
+            Some(tx) => StorageRoot::overlay_root_with_tx(
+                self.storage,
+                tx,
+                self.block_number,
+                address,
+                storage,
+            ),
+            None => StorageRoot::overlay_root(self.storage, self.block_number, address, storage),
+        }
+        .map_err(|err| ProviderError::Database(err.into()))
     }
 
     fn storage_proof(
@@ -170,13 +276,23 @@ impl<'a, Storage: BaseProofsStore + Clone> StorageRootProvider
         slot: B256,
         storage: HashedStorage,
     ) -> ProviderResult<StorageProof> {
-        proof::StorageProof::overlay_storage_proof(
-            self.storage,
-            self.block_number,
-            address,
-            slot,
-            storage,
-        )
+        match &self.pinned_tx {
+            Some(tx) => proof::StorageProof::overlay_storage_proof_with_tx(
+                self.storage,
+                tx,
+                self.block_number,
+                address,
+                slot,
+                storage,
+            ),
+            None => proof::StorageProof::overlay_storage_proof(
+                self.storage,
+                self.block_number,
+                address,
+                slot,
+                storage,
+            ),
+        }
         .map_err(ProviderError::from)
     }
 
@@ -186,13 +302,23 @@ impl<'a, Storage: BaseProofsStore + Clone> StorageRootProvider
         slots: &[B256],
         storage: HashedStorage,
     ) -> ProviderResult<StorageMultiProof> {
-        proof::StorageProof::overlay_storage_multiproof(
-            self.storage,
-            self.block_number,
-            address,
-            slots,
-            storage,
-        )
+        match &self.pinned_tx {
+            Some(tx) => proof::StorageProof::overlay_storage_multiproof_with_tx(
+                self.storage,
+                tx,
+                self.block_number,
+                address,
+                slots,
+                storage,
+            ),
+            None => proof::StorageProof::overlay_storage_multiproof(
+                self.storage,
+                self.block_number,
+                address,
+                slots,
+                storage,
+            ),
+        }
         .map_err(ProviderError::from)
     }
 }
@@ -206,8 +332,20 @@ impl<'a, Storage: BaseProofsStore + Clone> StateProofProvider
         address: Address,
         slots: &[B256],
     ) -> ProviderResult<AccountProof> {
-        Proof::overlay_account_proof(self.storage, self.block_number, input, address, slots)
-            .map_err(ProviderError::from)
+        match &self.pinned_tx {
+            Some(tx) => Proof::overlay_account_proof_with_tx(
+                self.storage,
+                tx,
+                self.block_number,
+                input,
+                address,
+                slots,
+            ),
+            None => {
+                Proof::overlay_account_proof(self.storage, self.block_number, input, address, slots)
+            }
+        }
+        .map_err(ProviderError::from)
     }
 
     fn multiproof(
@@ -215,8 +353,17 @@ impl<'a, Storage: BaseProofsStore + Clone> StateProofProvider
         input: TrieInput,
         targets: MultiProofTargets,
     ) -> ProviderResult<MultiProof> {
-        Proof::overlay_multiproof(self.storage, self.block_number, input, targets)
-            .map_err(ProviderError::from)
+        match &self.pinned_tx {
+            Some(tx) => Proof::overlay_multiproof_with_tx(
+                self.storage,
+                tx,
+                self.block_number,
+                input,
+                targets,
+            ),
+            None => Proof::overlay_multiproof(self.storage, self.block_number, input, targets),
+        }
+        .map_err(ProviderError::from)
     }
 
     fn witness(
@@ -225,9 +372,21 @@ impl<'a, Storage: BaseProofsStore + Clone> StateProofProvider
         target: HashedPostState,
         mode: ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {
-        TrieWitness::overlay_witness(self.storage, self.block_number, input, target, mode)
-            .map_err(ProviderError::from)
-            .map(|hm| hm.into_values().collect())
+        match &self.pinned_tx {
+            Some(tx) => TrieWitness::overlay_witness_with_tx(
+                self.storage,
+                tx,
+                self.block_number,
+                input,
+                target,
+                mode,
+            ),
+            None => {
+                TrieWitness::overlay_witness(self.storage, self.block_number, input, target, mode)
+            }
+        }
+        .map_err(ProviderError::from)
+        .map(|hm| hm.into_values().collect())
     }
 
     fn multiproof_v2(
@@ -236,7 +395,11 @@ impl<'a, Storage: BaseProofsStore + Clone> StateProofProvider
         _requires_masks: bool,
     ) -> ProviderResult<DecodedMultiProofV2> {
         // The stored trie at `block_number` matches its hashed state, so masks are exact.
-        Proof::multiproof_v2(self.storage, self.block_number, targets).map_err(ProviderError::from)
+        match &self.pinned_tx {
+            Some(tx) => Proof::multiproof_v2_with_tx(self.storage, tx, self.block_number, targets),
+            None => Proof::multiproof_v2(self.storage, self.block_number, targets),
+        }
+        .map_err(ProviderError::from)
     }
 }
 
@@ -246,12 +409,14 @@ impl<'a, Storage: BaseProofsStore> HashedPostStateProvider
     fn hashed_post_state(&self, bundle_state: &BundleState) -> ProviderResult<HashedPostState> {
         let mut hashed_state =
             HashedPostState::from_bundle_state::<KeccakKeyHasher>(bundle_state.state());
-        let tx = self.ensure_tx()?;
-        zero_destroyed_account_storage(
-            &BaseProofsHashedAccountCursorFactory::new(self.storage, &tx, self.block_number),
-            bundle_state.state(),
-            &mut hashed_state,
-        )?;
+        self.with_state_tx(|tx| {
+            zero_destroyed_account_storage(
+                &BaseProofsHashedAccountCursorFactory::new(self.storage, tx, self.block_number),
+                bundle_state.state(),
+                &mut hashed_state,
+            )?;
+            Ok(())
+        })?;
         Ok(hashed_state)
     }
 }
@@ -259,12 +424,13 @@ impl<'a, Storage: BaseProofsStore> HashedPostStateProvider
 impl<'a, Storage: BaseProofsStore> AccountReader for BaseProofsStateProviderRef<'a, Storage> {
     fn basic_account(&self, address: &Address) -> ProviderResult<Option<Account>> {
         let hashed_key = keccak256(address.0);
-        let tx = self.ensure_tx()?;
-        Ok(StateMetrics::record_seek(
-            StateSeekKind::Account,
-            || self.storage.hashed_account_with_tx(&tx, hashed_key, self.block_number),
-            Option::is_some,
-        )?)
+        self.with_state_tx(|tx| {
+            Ok(StateMetrics::record_seek(
+                StateSeekKind::Account,
+                || self.storage.hashed_account_with_tx(tx, hashed_key, self.block_number),
+                Option::is_some,
+            )?)
+        })
     }
 }
 
