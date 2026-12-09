@@ -61,7 +61,7 @@ what the builder needs computed once here: its sender, the account that pays its
 sponsor, or else its sender), and its estimated compressed size.
 
 Validity predicates (balance, nonce, masked storage, block number) become pool conditions. A
-storage mask must be one run of bits. Predicates must expire (`Validity::check_expiry`): one
+storage mask must be one run of whole bytes, as compilers lay out storage. Predicates must expire (`Validity::check_expiry`): one
 bounds the block number from above, and the tightest bound is neither before the next block
 nor more than `Validity::MAX_EXPIRY_SECS` (60 s) of blocks after it; any other bound is final.
 How many predicates a transaction carries is the builder RPC's bound. The sender's EIP-712 signature over the predicates is
