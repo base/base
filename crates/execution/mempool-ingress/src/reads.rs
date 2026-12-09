@@ -15,6 +15,12 @@ use crate::{Ingress, Refusal};
 pub const FORWARDED_READS: [&str; 3] =
     ["eth_getTransactionCount", "eth_getTransactionByHash", "base_transactionStatus"];
 
+/// Most forwarded reads one ingress has in flight to the leader; more wait for a slot. Each holds
+/// one of the leader's connections, of which a reth node accepts 500 by default
+/// (`--rpc.max-connections`), and the leader needs some for the batches and the loads: at 64,
+/// seven ingresses' reads leave it more than 50.
+pub const MAX_READS: usize = 64;
+
 /// Why `eth_sendRawTransactionSync` is refused.
 pub const SYNC_REFUSAL: &str = "not served here: send through eth_sendRawTransaction, or through \
                                 an RPC node, which forwards and waits for the receipt";
