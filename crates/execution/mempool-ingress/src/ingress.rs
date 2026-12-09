@@ -8,11 +8,11 @@ use std::{
 
 use base_mempool_check::{Check, CheckConfig};
 use jsonrpsee::server::ServerHandle;
-use tokio::{sync::Semaphore, task::JoinHandle, time::Instant};
+use tokio::{task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::{Copy, CopyTask, IngressConfig, Limits, MAX_READS, Server};
+use crate::{Copy, CopyTask, IngressConfig, Limits, Server};
 
 /// The stateless ingress. It refuses what needs no state to refuse, sends every other
 /// transaction to every copy of the mempool, and answers the user with the verdict of the copy
@@ -28,8 +28,6 @@ pub struct Ingress {
     pub leader: Arc<AtomicUsize>,
     /// Timeouts and the outbox bound.
     pub limits: Limits,
-    /// Room for the forwarded reads in flight, [`MAX_READS`].
-    pub reads: Semaphore,
 }
 
 impl Ingress {
@@ -51,13 +49,8 @@ impl Ingress {
             signature_mode: config.signature_mode,
             ..CheckConfig::new(config.chain_id)
         };
-        let ingress = Self {
-            check: Check::new(check_config),
-            copies,
-            leader,
-            limits: config.limits,
-            reads: Semaphore::new(MAX_READS),
-        };
+        let ingress =
+            Self { check: Check::new(check_config), copies, leader, limits: config.limits };
         let (server, local_addr) = match Server::start(config.listen, Arc::new(ingress)).await {
             Ok(server) => server,
             Err(error) => {

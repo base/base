@@ -36,9 +36,6 @@ static BUILDER_HOST: LazyLock<String> = LazyLock::new(|| {
     hostname::get().ok().and_then(|name| name.into_string().ok()).unwrap_or_default()
 });
 
-/// Most transactions one `base_insertValidatedTransactionsV2` call may carry.
-pub const MAX_VALIDATED_INSERT_BATCH: usize = 1024;
-
 /// Most bytes of one message the copies and the ingress send each other: jsonrpsee's default
 /// bound on a request or response body, under the caps a reth node puts on a request (15 MB)
 /// and a response (160 MB).
@@ -53,15 +50,15 @@ const RESOURCE_UNAVAILABLE: i32 = -32002;
 /// RPC interface through which the ingress and the other copies reach this copy's mempool.
 #[rpc(server, namespace = "base")]
 pub trait BuilderApi {
-    /// Answers up to [`MAX_VALIDATED_INSERT_BATCH`] pre-validated transactions from the mempool:
-    /// one verdict per transaction, in order, and whether this copy's sequencer leads. An empty
-    /// batch answers only whether it leads.
+    /// Answers pre-validated transactions from the mempool: one verdict per transaction, in
+    /// order, and whether this copy's sequencer leads. An empty batch answers only whether it
+    /// leads.
     ///
     /// `gap` says the caller lost transactions for this copy since its last delivered batch.
     /// The copy then loads its peers' pools again.
     ///
-    /// Only in `--mempool.mode on`. Fails as a whole otherwise, for an oversized batch, or when
-    /// any entry does not deserialize as a `ValidatedTransaction`.
+    /// Only in `--mempool.mode on`. Fails as a whole otherwise, or when any entry does not
+    /// deserialize as a `ValidatedTransaction`.
     #[method(name = "insertValidatedTransactionsV2")]
     async fn insert_validated_transactions_v2(
         &self,
@@ -136,7 +133,6 @@ impl BuilderApiServer for BuilderApiImpl {
         gap: bool,
     ) -> RpcResult<InsertResponse> {
         debug!(txs = txs.len(), gap, "rpc::insert_validated_transactions_v2");
-        Self::check_batch_size(txs.len())?;
         let MempoolMode::On(mempool) = &self.mempool else {
             return Err(ErrorObjectOwned::owned(
                 RESOURCE_UNAVAILABLE,
@@ -176,21 +172,6 @@ impl BuilderApiServer for BuilderApiImpl {
 }
 
 impl BuilderApiImpl {
-    /// Rejects a call carrying more than [`MAX_VALIDATED_INSERT_BATCH`] transactions, before
-    /// any of them is processed.
-    fn check_batch_size(len: usize) -> RpcResult<()> {
-        if len > MAX_VALIDATED_INSERT_BATCH {
-            return Err(ErrorObjectOwned::owned(
-                ErrorCode::InvalidParams.code(),
-                format!(
-                    "batch of {len} transactions exceeds the limit of {MAX_VALIDATED_INSERT_BATCH}"
-                ),
-                None::<()>,
-            ));
-        }
-        Ok(())
-    }
-
     /// Answers `txs` from the mempool, in order, and records each answer: the mempool's verdict,
     /// or the error of a transaction this RPC refuses before the mempool sees it.
     async fn submit(
@@ -312,7 +293,7 @@ impl BuilderApiImpl {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::{Address, Bytes, Signature, U256};
+    use alloy_primitives::{Address, Signature, U256};
     use alloy_signer::SignerSync;
     use base_common_genesis::BaseUpgrade;
     use base_mempool_actor::{
@@ -361,21 +342,6 @@ mod tests {
 
     fn reached_the_mempool(verdict: &WireVerdict) -> bool {
         matches!(verdict, WireVerdict::NotNow(why) if why.contains("insufficient funds"))
-    }
-
-    #[tokio::test]
-    async fn a_batch_over_the_limit_is_refused_whole() {
-        let tx = ValidatedTransaction {
-            sender: Address::ZERO,
-            raw: Bytes::from_static(&[0x02]),
-            validity: TransactionValidity::default(),
-        };
-        let handler = BuilderApiImpl::new(MempoolMode::Off);
-        let error = handler
-            .insert_validated_transactions_v2(vec![tx; MAX_VALIDATED_INSERT_BATCH + 1], false)
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), ErrorCode::InvalidParams.code());
     }
 
     #[tokio::test]

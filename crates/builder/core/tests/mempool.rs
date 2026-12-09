@@ -35,8 +35,8 @@ use base_mempool_actor::{ChainSource, Mempool, MempoolMode};
 use base_mempool_check::{Head, ValiditySignatureMode};
 use base_mempool_reth::RethChain;
 use base_mempool_rpc::{
-    InsertResponse, MAX_VALIDATED_INSERT_BATCH, TransactionValidity, ValidatedTransaction,
-    ValidityOperator, ValidityPredicate, WireVerdict,
+    InsertResponse, TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate,
+    WireVerdict,
 };
 use base_node_runner::{BaseNodeExtension, NodeHooks};
 use base_txpool_rpc::{TxPoolRpcConfig, TxPoolRpcExtension};
@@ -289,9 +289,6 @@ async fn once_on_the_mempool_answers_inserts() -> eyre::Result<()> {
     let verdicts = insert(&driver, vec![tx.clone(), foreign]).await?;
     assert_eq!(verdicts[0], WireVerdict::Held, "a transaction the mempool holds is held again");
     assert!(reason(&verdicts[1]).contains("chain"), "a refusal gives its reason: {verdicts:?}");
-
-    let oversized = insert(&driver, vec![tx.clone(); MAX_VALIDATED_INSERT_BATCH + 1]).await;
-    assert!(oversized.is_err(), "a batch over the limit fails as a whole");
 
     let local = driver.provider().send_raw_transaction(&tx.raw).await;
     let error = local.expect_err("the node's own pool is closed").to_string();

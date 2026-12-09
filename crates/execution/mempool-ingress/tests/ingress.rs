@@ -2,8 +2,8 @@
 //!
 //! A fake copy is a JSON-RPC server that answers `base_insertValidatedTransactionsV2` from a
 //! script the test changes while calls are in flight: whether it leads, a verdict per hash
-//! (held by default), whether it refuses calls or never answers them, and a delay. It logs each
-//! call it answers, and answers the forwarded reads with its name, after a delay of their own.
+//! (held by default), whether it refuses calls, holds them or never answers them, and a delay.
+//! It logs each call it answers, and answers the forwarded reads with its name.
 //! A hand-rolled fake, because the ingress reaches copies over HTTP only.
 
 use core::time::Duration;
@@ -20,7 +20,7 @@ use alloy_primitives::{Address, Bytes, Signature, TxHash, U256, keccak256};
 use base_mempool_actor::test_utils::{CHAIN_ID, GWEI, signer, transfer, transfer_with_gas};
 use base_mempool_check::ValiditySignatureMode;
 use base_mempool_ingress::{
-    FORWARDED_READS, Ingress, IngressConfig, IngressHandle, Limits, MAX_READS, Refusal,
+    FORWARDED_READS, Ingress, IngressConfig, IngressHandle, Limits, Refusal,
 };
 use base_mempool_rpc::{
     InsertResponse, SendRawTransactionValidityOptions, ValidatedTransaction, ValidityOperator,
@@ -54,7 +54,6 @@ use url::Url;
 const LIMITS: Limits = Limits {
     request: Duration::from_millis(400),
     ping: Duration::from_millis(50),
-    retry: Duration::from_millis(20),
     outbox_bytes: 64 * 1024 * 1024,
 };
 
@@ -67,10 +66,10 @@ struct Script {
     fail: AtomicBool,
     /// Never answer.
     hang: AtomicBool,
+    /// Hold each call until cleared.
+    hold: AtomicBool,
     /// Milliseconds to wait before answering.
     delay_ms: AtomicU64,
-    /// Milliseconds to wait before answering a read.
-    read_delay_ms: AtomicU64,
     verdicts: Mutex<HashMap<TxHash, WireVerdict>>,
     /// Each call answered: its transactions and its gap bit.
     calls: Mutex<Vec<(Vec<TxHash>, bool)>>,
@@ -106,6 +105,9 @@ impl Script {
         }
         if self.hang.load(Ordering::Relaxed) {
             std::future::pending::<()>().await;
+        }
+        while self.hold.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         if self.fail.load(Ordering::Relaxed) {
             return Err(ErrorObjectOwned::owned(-32002, "busy", None::<()>));
@@ -152,10 +154,6 @@ impl Fake {
         for read in FORWARDED_READS {
             module
                 .register_async_method(read, |params, script, _| async move {
-                    tokio::time::sleep(Duration::from_millis(
-                        script.read_delay_ms.load(Ordering::Relaxed),
-                    ))
-                    .await;
                     Value::from(format!("{} {}", script.name, params.as_str().unwrap_or_default()))
                 })
                 .unwrap();
@@ -428,9 +426,10 @@ async fn submissions_reach_every_copy_once_in_the_same_order_in_bounded_batches(
     const COUNT: u64 = 3_000;
     let leader = Fake::start("a", true).await;
     let observer = Fake::start("o", false).await;
-    // Each call takes a second, so what comes in meanwhile waits in the outbox.
-    observer.script.delay_ms.store(1_000, Ordering::Relaxed);
-    let limits = Limits { request: Duration::from_secs(5), ..LIMITS };
+    // The observer holds its first call until every submission is answered, so the rest waits
+    // in its outbox. The call outlasts any submission.
+    observer.script.hold.store(true, Ordering::Relaxed);
+    let limits = Limits { request: Duration::from_secs(600), ..LIMITS };
     let ingress = ingress(&[&leader], &[&observer], limits).await;
     let client = connect(&ingress);
     let txs: Vec<Bytes> = (0..COUNT).map(tx).collect();
@@ -449,6 +448,7 @@ async fn submissions_reach_every_copy_once_in_the_same_order_in_bounded_batches(
     for request in requests {
         request.await.unwrap();
     }
+    observer.script.hold.store(false, Ordering::Relaxed);
 
     for _ in 0..10 {
         if observer.script.received().len() == COUNT as usize {
@@ -460,8 +460,8 @@ async fn submissions_reach_every_copy_once_in_the_same_order_in_bounded_batches(
     assert_eq!(received, leader.script.received(), "both copies get the same order");
     let distinct: HashSet<_> = received.iter().collect();
     assert_eq!(distinct.len(), COUNT as usize, "each transaction once");
-    assert!(observer.script.batches().iter().all(|(txs, _)| txs.len() <= 1024));
-    assert!(observer.script.batches().len() <= 6, "a slow copy gets full batches");
+    // What waited fits in one call: it comes in one batch after the held one.
+    assert!(observer.script.batches().len() <= 2, "a slow copy gets full batches");
 }
 
 #[tokio::test]
@@ -590,11 +590,6 @@ async fn reads_go_to_the_last_leader_and_nothing_else_is_served() {
     batch.insert("eth_chainId", rpc_params![]).unwrap();
     let answers: BatchResponse<'_, Value> = client.batch_request(batch).await.unwrap();
     assert_eq!((answers.num_successful_calls(), answers.num_failed_calls()), (1, 1));
-    let mut batch = BatchRequestBuilder::new();
-    for _ in 0..101 {
-        batch.insert("eth_getTransactionCount", rpc_params![]).unwrap();
-    }
-    assert!(client.batch_request::<Value>(batch).await.is_err(), "over 100 calls a batch");
 }
 
 #[tokio::test]
@@ -664,40 +659,15 @@ async fn a_copy_answering_an_http_error_loses_the_batch_rather_than_retrying_it(
 }
 
 #[tokio::test]
-async fn forwarded_reads_are_bounded() {
-    let leader = Fake::start("a", true).await;
-    let ingress = ingress(&[&leader], &[], LIMITS).await;
-    let client = connect(&ingress);
-    assert!(until(|| !leader.script.calls().is_empty()).await, "pings learn the leader");
-    tokio::time::sleep(LIMITS.ping * 2).await;
-    leader.script.read_delay_ms.store(300, Ordering::Relaxed);
-
-    let reads = (0..2 * MAX_READS).map(|_| {
-        let client = client.clone();
-        tokio::spawn(async move {
-            client.request::<String, _>("eth_getTransactionCount", rpc_params![]).await
-        })
-    });
-    let mut busy = 0;
-    for read in reads.collect::<Vec<_>>() {
-        if let Err(error) = read.await.unwrap() {
-            assert_eq!(call_error(error).code(), Refusal::LATER);
-            busy += 1;
-        }
-    }
-    assert!(busy > 0, "over the bound, reads are told to retry");
-    assert!(busy <= MAX_READS, "up to the bound, they are served");
-}
-
-#[tokio::test]
 async fn large_transactions_leave_in_batches_a_copy_accepts() {
     const COUNT: u64 = 600;
     let leader = Fake::start("a", true).await;
     let observer = Fake::start("o", false).await;
-    // The copy's first call, a ping, takes 4 s: everything waits in its outbox meanwhile, about
-    // 12 megabytes, and then leaves in batches as large as the bounds allow.
-    observer.script.delay_ms.store(4_000, Ordering::Relaxed);
-    let limits = Limits { request: Duration::from_secs(5), ..LIMITS };
+    // The copy holds its first call, a ping, until every submission is answered: everything
+    // waits in its outbox meanwhile, about 12 megabytes, and then leaves in batches as large as
+    // the copy's server accepts.
+    observer.script.hold.store(true, Ordering::Relaxed);
+    let limits = Limits { request: Duration::from_secs(600), ..LIMITS };
     let ingress = ingress(&[&leader], &[&observer], limits).await;
     let client = connect(&ingress);
     let predicates: Vec<ValidityPredicate> = (0..64)
@@ -730,8 +700,8 @@ async fn large_transactions_leave_in_batches_a_copy_accepts() {
     for request in requests {
         request.await.unwrap();
     }
-    observer.script.delay_ms.store(0, Ordering::Relaxed);
     assert!(observer.script.calls().is_empty(), "all of it waited for the first call");
+    observer.script.hold.store(false, Ordering::Relaxed);
 
     assert!(until(|| observer.script.received().len() == COUNT as usize).await);
     assert!(observer.script.calls().iter().all(|(_, gap)| !gap), "no batch was refused");

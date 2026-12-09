@@ -11,13 +11,13 @@ mod submit;
 pub use submit::{FEE_CAP, Method, Refusal};
 
 mod copy;
-pub use copy::{BATCH_BYTES, Copy, CopyTask, Item, MAX_REQUEST_BYTES};
+pub use copy::{Copy, CopyTask, Item};
 
 mod reads;
-pub use reads::{FORWARDED_READS, MAX_READS, RawParams, SYNC_REFUSAL};
+pub use reads::{FORWARDED_READS, RawParams, SYNC_REFUSAL};
 
 mod server;
-pub use server::{MAX_BATCH, MAX_BODY_BYTES, MAX_CONNECTIONS, Server};
+pub use server::{MAX_CONNECTIONS, Server};
 
 mod events;
 pub use events::IngressEvents;
