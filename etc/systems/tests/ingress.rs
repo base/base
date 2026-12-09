@@ -3,6 +3,10 @@
 //! The builder runs the new mempool `on`, with an in-process ingress in front of it. The client
 //! proxies the transactions it is sent to the ingress, which sends them to the builder's mempool
 //! and answers with its verdict: a returned hash means the mempool holds the transaction.
+//!
+//! One test runs without the ingress: the builder's mempool is `off`, and the client proxies a
+//! validity transaction to the builder's own `base_sendRawTransactionValidity`, which checks it
+//! and puts it in the node's pool.
 
 use std::time::Duration;
 
@@ -42,16 +46,21 @@ const TRANSFER_VALUE: u64 = 1_000_000_000;
 /// The recipient of the plain transfers.
 const RECIPIENT: Address = address!("0x000000000000000000000000000000000000dEaD");
 
-/// A stack with the ingress, Denim and Everest active from genesis, so validity transactions
-/// and Base transactions are built by the native payload builder.
-fn validity_stack() -> SystemTestStackBuilder {
+/// A stack with Denim and Everest active from genesis, so validity transactions and Base
+/// transactions are built by the native payload builder. Without the ingress, the builder's
+/// mempool is `off`.
+fn native_stack() -> SystemTestStackBuilder {
     SystemTestStackBuilder::new()
         .with_l1_chain_id(L1_CHAIN_ID)
         .with_l2_chain_id(L2_CHAIN_ID)
         .with_base_cobalt_activation_block(0)
         .with_base_denim_activation_block(0)
         .with_base_everest_activation_block(0)
-        .with_ingress()
+}
+
+/// [`native_stack`] with the ingress.
+fn validity_stack() -> SystemTestStackBuilder {
+    native_stack().with_ingress()
 }
 
 /// Starts `builder` and waits until both nodes are past block 3.
@@ -167,6 +176,39 @@ async fn a_transaction_sent_to_the_client_is_included() -> Result<()> {
     assert!(receipt.inner.block_number.is_some());
     assert_eq!(receipt.inner.from, signer.address());
     assert_eq!(receipt.inner.to, Some(RECIPIENT));
+
+    system.shutdown().await?;
+    Ok(())
+}
+
+/// With the mempool `off`, a validity transaction sent to the client reaches the builder's own
+/// validity endpoint, waits in the node's pool and is included.
+#[tokio::test]
+async fn without_the_ingress_a_validity_transaction_is_included() -> Result<()> {
+    let system = start(native_stack()).await?;
+    let builder = system.l2_builder_provider()?;
+    let signer = signer(&ANVIL_ACCOUNT_3)?;
+    let sender = signer.address();
+    builder.wait_for_balance(sender, SYNC_TIMEOUT).await?;
+
+    let nonce = builder.get_transaction_count(sender).await?;
+    let balance_before = builder.get_balance(RECIPIENT).await?;
+    let (raw, tx_hash) = create_signed_eip1559_tx(&signer, nonce, RECIPIENT)?;
+    let current_block = builder.get_block_number().await?;
+    let validity = vec![
+        ValidityPredicate::Balance {
+            address: sender,
+            op: ValidityOperator::GreaterThan,
+            value: U256::ZERO,
+        },
+        block_expiry_bound(current_block),
+    ];
+    assert_eq!(send_validity(&system, raw, validity).await?, tx_hash);
+
+    let receipt = builder.wait_for_receipt(tx_hash, TX_RECEIPT_TIMEOUT).await?;
+    assert_eq!(receipt.inner.from, sender);
+    assert_eq!(receipt.inner.to, Some(RECIPIENT));
+    assert_eq!(builder.get_balance(RECIPIENT).await?, balance_before + U256::from(TRANSFER_VALUE));
 
     system.shutdown().await?;
     Ok(())
@@ -455,7 +497,8 @@ async fn validity_transaction_lands_after_nonce_predicate_becomes_true() -> Resu
     Ok(())
 }
 
-/// Malformed predicate batches are refused, and neither node keeps the transaction.
+/// Malformed predicate batches, and predicates that never expire, are refused for their reason,
+/// and neither node keeps the transaction.
 #[tokio::test]
 async fn invalid_validity_batches_are_refused() -> Result<()> {
     let system = start(validity_stack()).await?;
@@ -471,20 +514,28 @@ async fn invalid_validity_batches_are_refused() -> Result<()> {
         value: U256::ZERO,
     };
     let invalid_batches = [
-        Vec::new(),
-        vec![repeated; DEFAULT_MAX_VALIDITY_PREDICATES + 1],
-        vec![ValidityPredicate::Storage {
-            address: RECIPIENT,
-            slot: U256::ZERO,
-            mask: U256::from(0xff),
-            op: ValidityOperator::Equal,
-            value: U256::from(0x100),
-        }],
+        (Vec::new(), "must not be empty"),
+        (
+            vec![repeated.clone(); DEFAULT_MAX_VALIDITY_PREDICATES + 1],
+            "too many validity predicates",
+        ),
+        (
+            vec![ValidityPredicate::Storage {
+                address: RECIPIENT,
+                slot: U256::ZERO,
+                mask: U256::from(0xff),
+                op: ValidityOperator::Equal,
+                value: U256::from(0x100),
+            }],
+            "outside its mask",
+        ),
+        (vec![repeated], "block-number upper bound"),
     ];
 
-    for validity in invalid_batches {
+    for (validity, reason) in invalid_batches {
         let refused = send_validity(&system, raw.clone(), validity.clone()).await;
-        assert!(refused.is_err(), "{validity:?} was accepted");
+        let error = refused.expect_err(&format!("{validity:?} was accepted"));
+        assert!(error.to_string().contains(reason), "{validity:?}: {error}");
     }
     assert!(client.get_transaction_by_hash(tx_hash).await?.is_none());
     assert!(builder.get_transaction_by_hash(tx_hash).await?.is_none());
