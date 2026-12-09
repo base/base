@@ -1315,12 +1315,14 @@ async fn pruned_node_parity(scenario: Scenario) {
         ("debug_traceBlockByNumber", json!(["0x2", {}])),
         ("debug_traceTransaction", json!([tx_hashes[1], {}])),
     ];
+    let mut served = Vec::new();
     for (method, params) in &down_requests {
         let value = call(&client, method, params.clone()).await;
         assert!(
             value.get("code").is_none() && !value.is_null(),
             "{method} {params} is served from the archive before the store goes down, got {value}"
         );
+        served.push(value);
     }
     // These corrupt archive rows, so they run after the store-down controls above.
     check_failure_mid_execution(&client, &store, contract, &tx_hashes).await;
@@ -1329,8 +1331,17 @@ async fn pruned_node_parity(scenario: Scenario) {
     simulator.abort();
     let _ = simulator.await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    for (method, params) in down_requests {
+    for ((method, params), before) in down_requests.into_iter().zip(served) {
         let value = call(&client, method, params.clone()).await;
+        // A full block read before the outage needs no store call afterwards: the node caches
+        // the verified block and its deposit metadata, so it answers exactly as before.
+        if matches!(method, "eth_getBlockByNumber" | "eth_getBlockByHash") {
+            assert_eq!(
+                value, before,
+                "{method} {params} is served from the node's caches with the store down"
+            );
+            continue;
+        }
         assert_eq!(value["code"], json!(PRUNED_HISTORY), "{method} {params} is 4444, got {value}");
         assert!(
             value["message"]

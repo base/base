@@ -4339,7 +4339,6 @@ dependencies = [
  "jsonrpsee",
  "libp2p",
  "mockall",
- "rstest",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -4832,8 +4831,10 @@ dependencies = [
  "reth-basic-payload-builder",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-db-api",
  "reth-errors",
  "reth-evm",
+ "reth-execution-types",
  "reth-network-api",
  "reth-node-api",
  "reth-node-builder",
@@ -4854,6 +4855,7 @@ dependencies = [
  "reth-trie-common",
  "revm",
  "revm-inspectors",
+ "rstest",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
@@ -5404,6 +5406,7 @@ dependencies = [
  "reth-rpc-server-types",
  "reth-tasks",
  "reth-tracing",
+ "rstest",
  "serde_json",
  "tempfile",
  "tokio",
@@ -6315,32 +6318,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "base-roxy"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "axum 0.8.9",
- "base-health",
- "clap",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "base-roxy-bin"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "base-cli-utils",
- "base-roxy",
- "clap",
- "dotenvy",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
 name = "base-runtime"
 version = "0.0.0"
 dependencies = [
@@ -6822,12 +6799,14 @@ dependencies = [
  "alloy-consensus 2.5.0",
  "alloy-eips 2.5.0",
  "alloy-primitives",
+ "alloy-rpc-types-eth 2.5.0",
  "alloy-signer 2.5.0",
  "alloy-signer-local 2.5.0",
  "base-common-chains",
  "base-common-consensus",
  "base-common-genesis",
  "base-execution-chainspec",
+ "base-execution-evm",
  "base-execution-rpc",
  "base-execution-txpool",
  "base-node-runner",
@@ -6843,6 +6822,7 @@ dependencies = [
  "reth-rpc-eth-types",
  "reth-rpc-server-types",
  "reth-storage-api",
+ "reth-tasks",
  "reth-transaction-pool",
  "rstest",
  "serde",
@@ -21273,10 +21253,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap 2.14.0",
  "itoa",
  "memchr",
@@ -22112,9 +22093,9 @@ checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "snow"
-version = "0.9.6"
+version = "0.9.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "850948bee068e713b8ab860fe1adc4d109676ab4c3b621fd8147f06b261f2f85"
+checksum = "5009f31bf053078fec5741f014e5ab0dfc17fb474a105a7bc3ff3a41b1481444"
 dependencies = [
  "aes-gcm",
  "blake2",

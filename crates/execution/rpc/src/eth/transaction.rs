@@ -1,15 +1,17 @@
 //! Loads and formats Base transaction RPC response.
 
 use std::{
+    collections::HashMap,
     fmt::{Debug, Formatter},
     future::Future,
-    sync::Arc,
+    num::NonZeroUsize,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
 use alloy_consensus::{BlockHeader, Typed2718};
 use alloy_eips::BlockId;
-use alloy_primitives::{B256, Bytes};
+use alloy_primitives::{B256, BlockHash, Bytes};
 use alloy_rpc_types_eth::TransactionInfo;
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{
@@ -19,6 +21,7 @@ use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
 };
 use futures::StreamExt;
+use lru::LruCache;
 use reth_chain_state::CanonStateSubscriptions;
 use reth_chainspec::ChainSpecProvider;
 use reth_primitives_traits::{RecoveredBlock, SignedTransaction, SignerRecoverable, WithEncoded};
@@ -383,14 +386,24 @@ where
     }
 }
 
+/// Number of blocks whose deposit metadata is retained by [`BaseTxInfoMapper`].
+const DEPOSIT_INFO_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+
+/// Deposit metadata of mined blocks keyed by block hash, then by transaction index.
+pub type DepositInfoCache = Arc<Mutex<LruCache<BlockHash, Arc<HashMap<u64, DepositInfo>>>>>;
+
 /// Base implementation of [`TxInfoMapper`].
 ///
-/// For deposits, receipt is fetched to extract `deposit_nonce` and `deposit_receipt_version`.
-/// Otherwise, it works like regular Ethereum implementation, i.e. uses [`TransactionInfo`].
+/// For deposits, `deposit_nonce` and `deposit_receipt_version` are read from the receipt at the
+/// transaction's index in the block it is formatted for, including the engine's pending block.
+/// Deposit metadata of mined blocks is cached by block hash, so a block's receipts are read once.
+/// Transactions without block context fall back to the receipt looked up by hash. Otherwise, it
+/// works like regular Ethereum implementation, i.e. uses [`TransactionInfo`].
 #[derive(Clone)]
 pub struct BaseTxInfoMapper<Provider> {
     provider: Provider,
     base_time: BaseTimeCache,
+    deposit_infos: DepositInfoCache,
 }
 
 impl<Provider> Debug for BaseTxInfoMapper<Provider> {
@@ -401,8 +414,75 @@ impl<Provider> Debug for BaseTxInfoMapper<Provider> {
 
 impl<Provider> BaseTxInfoMapper<Provider> {
     /// Creates a mapper backed by the given provider and `BaseTime` cache.
-    pub const fn new(provider: Provider, base_time: BaseTimeCache) -> Self {
-        Self { provider, base_time }
+    pub fn new(provider: Provider, base_time: BaseTimeCache) -> Self {
+        Self {
+            provider,
+            base_time,
+            deposit_infos: Arc::new(Mutex::new(LruCache::new(DEPOSIT_INFO_CACHE_CAPACITY))),
+        }
+    }
+}
+
+impl<Provider> BaseTxInfoMapper<Provider>
+where
+    Provider: BlockReader<Receipt: DepositReceiptExt>,
+{
+    /// Returns the deposit metadata of transaction `tx_hash` from the block snapshot `tx_info`
+    /// refers to.
+    ///
+    /// A mined transaction whose block is neither the pending block nor known to the provider
+    /// yields `None` rather than metadata from whichever block holds the transaction now.
+    pub fn deposit_info(
+        &self,
+        tx_hash: B256,
+        tx_info: &TransactionInfo,
+    ) -> Result<Option<DepositInfo>, ProviderError> {
+        let deposit_info = |receipt: &Provider::Receipt| {
+            receipt.as_deposit_receipt().map(|receipt| DepositInfo {
+                deposit_receipt_version: receipt.deposit_receipt_version,
+                deposit_nonce: receipt.deposit_nonce,
+            })
+        };
+
+        let (Some(block_hash), Some(index)) = (tx_info.block_hash, tx_info.index) else {
+            return Ok(self.provider.receipt_by_hash(tx_hash)?.as_ref().and_then(deposit_info));
+        };
+
+        if let Some(pending) = self
+            .provider
+            .pending_block_and_receipts()?
+            .filter(|pending| pending.block().hash() == block_hash)
+        {
+            return Ok(pending
+                .execution_output()
+                .receipts
+                .get(index as usize)
+                .and_then(deposit_info));
+        }
+
+        if let Some(deposits) = self
+            .deposit_infos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&block_hash)
+            .cloned()
+        {
+            return Ok(deposits.get(&index).copied());
+        }
+
+        let Some(receipts) = self.provider.receipts_by_block(block_hash.into())? else {
+            return Ok(None);
+        };
+        let deposits: Arc<HashMap<u64, DepositInfo>> = Arc::new(
+            receipts
+                .iter()
+                .enumerate()
+                .filter_map(|(i, receipt)| deposit_info(receipt).map(|info| (i as u64, info)))
+                .collect(),
+        );
+        let info = deposits.get(&index).copied();
+        self.deposit_infos.lock().unwrap_or_else(PoisonError::into_inner).put(block_hash, deposits);
+        Ok(info)
     }
 }
 
@@ -415,17 +495,9 @@ where
     type Err = ProviderError;
 
     fn try_map(&self, tx: &T, tx_info: TransactionInfo) -> Result<Self::Out, ProviderError> {
-        let deposit_meta = if tx.is_deposit() {
-            self.provider.receipt_by_hash(*tx.tx_hash())?.and_then(|receipt| {
-                receipt.as_deposit_receipt().map(|receipt| DepositInfo {
-                    deposit_receipt_version: receipt.deposit_receipt_version,
-                    deposit_nonce: receipt.deposit_nonce,
-                })
-            })
-        } else {
-            None
-        }
-        .unwrap_or_default();
+        let deposit_meta =
+            if tx.is_deposit() { self.deposit_info(*tx.tx_hash(), &tx_info)? } else { None }
+                .unwrap_or_default();
 
         let block_timestamp_ms =
             match (tx_info.block_hash, tx_info.block_number, tx_info.block_timestamp) {
@@ -436,5 +508,99 @@ where
             };
 
         Ok(BaseTransactionInfo { inner: tx_info, deposit_meta, block_timestamp_ms })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_consensus::{Header, Receipt, Sealable};
+    use base_common_consensus::{
+        BaseBlock, BasePrimitives, BaseReceipt, BaseTxEnvelope, DepositReceipt, TxDeposit,
+    };
+    use reth_provider::test_utils::MockEthProvider;
+    use rstest::rstest;
+
+    use super::*;
+
+    const BLOCK_HASH: B256 = B256::repeat_byte(0xbb);
+    const BLOCK_NUMBER: u64 = 5;
+
+    fn mapper(
+        deposit_nonce: Option<u64>,
+        deposit_receipt_version: Option<u64>,
+    ) -> BaseTxInfoMapper<MockEthProvider<BasePrimitives>> {
+        let provider = MockEthProvider::<BasePrimitives>::new();
+        provider.add_block(
+            BLOCK_HASH,
+            BaseBlock {
+                header: Header { number: BLOCK_NUMBER, ..Default::default() },
+                body: Default::default(),
+            },
+        );
+        provider.add_receipts(
+            BLOCK_NUMBER,
+            vec![
+                BaseReceipt::Legacy(Receipt::default()),
+                BaseReceipt::Deposit(DepositReceipt {
+                    inner: Receipt::default(),
+                    deposit_nonce,
+                    deposit_receipt_version,
+                }),
+            ],
+        );
+        BaseTxInfoMapper::new(provider, BaseTimeCache::default())
+    }
+
+    fn deposit_meta(
+        mapper: &BaseTxInfoMapper<MockEthProvider<BasePrimitives>>,
+        block_hash: B256,
+        index: u64,
+    ) -> DepositInfo {
+        let tx: BaseTxEnvelope = TxDeposit::default().seal_slow().into();
+        let tx_info = TransactionInfo {
+            block_hash: Some(block_hash),
+            index: Some(index),
+            ..Default::default()
+        };
+        mapper.try_map(&tx, tx_info).unwrap().deposit_meta
+    }
+
+    #[rstest]
+    #[case::post_canyon(Some(7), Some(1))]
+    #[case::pre_canyon(Some(7), None)]
+    #[case::pre_regolith(None, None)]
+    fn deposit_meta_comes_from_receipt_at_index_in_transaction_block(
+        #[case] deposit_nonce: Option<u64>,
+        #[case] deposit_receipt_version: Option<u64>,
+    ) {
+        assert_eq!(
+            deposit_meta(&mapper(deposit_nonce, deposit_receipt_version), BLOCK_HASH, 1),
+            DepositInfo { deposit_nonce, deposit_receipt_version }
+        );
+    }
+
+    #[rstest]
+    #[case::unknown_block(B256::repeat_byte(0xcc), 1)]
+    #[case::non_deposit_receipt(BLOCK_HASH, 0)]
+    #[case::index_out_of_range(BLOCK_HASH, 2)]
+    fn deposit_meta_is_absent_without_deposit_receipt_in_transaction_block(
+        #[case] block_hash: B256,
+        #[case] index: u64,
+    ) {
+        assert_eq!(
+            deposit_meta(&mapper(Some(7), Some(1)), block_hash, index),
+            DepositInfo::default()
+        );
+    }
+
+    #[test]
+    fn deposit_meta_is_reused_for_a_block_once_its_receipts_are_read() {
+        let mapper = mapper(Some(7), Some(1));
+        let expected = DepositInfo { deposit_nonce: Some(7), deposit_receipt_version: Some(1) };
+        assert_eq!(deposit_meta(&mapper, BLOCK_HASH, 1), expected);
+
+        mapper.provider.receipts.lock().clear();
+        assert_eq!(deposit_meta(&mapper, BLOCK_HASH, 1), expected);
+        assert_eq!(deposit_meta(&mapper, BLOCK_HASH, 0), DepositInfo::default());
     }
 }

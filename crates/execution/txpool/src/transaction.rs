@@ -85,6 +85,9 @@ pub struct BasePooledTransaction<
 > {
     #[deref]
     inner: EthPooledTransaction<Cons>,
+    /// Worst-case cost including the L1 data and operator fees reserved at validation; see
+    /// [`BasePooledTx::set_l1_operator_fee_reservation`].
+    cost: U256,
     /// The estimated size of this transaction, lazily computed.
     estimated_tx_compressed_size: OnceLock<u64>,
     /// The pooled transaction type.
@@ -97,6 +100,9 @@ pub struct BasePooledTransaction<
     validity_conditions: Option<Arc<crate::ValidityConditions>>,
     /// Sender authorization retained for builder forwarding.
     validity_signature: Option<Signature>,
+    /// Whether a pool-full rejection of this transaction carries its diagnosed
+    /// [`crate::ValidityPoolFullReason`]; set by raw validity ingress only.
+    pool_full_diagnosis: bool,
     /// The set of on-chain state surfaces whose change invalidates this
     /// transaction, computed once during validation and consumed by the pool's
     /// invalidation index. Empty until set; see [`crate::WatchSet`].
@@ -145,14 +151,17 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
         encoded_length: usize,
         received_at: u128,
     ) -> Self {
+        let inner = EthPooledTransaction::new(transaction, encoded_length);
         Self {
-            inner: EthPooledTransaction::new(transaction, encoded_length),
+            cost: inner.cost,
+            inner,
             estimated_tx_compressed_size: Default::default(),
             _pd: core::marker::PhantomData,
             encoded_2718: Default::default(),
             received_at,
             validity_conditions: None,
             validity_signature: None,
+            pool_full_diagnosis: false,
             watch_set: OnceLock::new(),
             limit_class: OnceLock::new(),
             sender_cost: OnceLock::new(),
@@ -207,6 +216,23 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
     pub fn with_validity(mut self, validity: crate::TransactionValidity) -> Self {
         self = self.with_validity_predicates(validity.validity);
         self.validity_signature = validity.validity_signature;
+        self
+    }
+
+    /// Asks the pool to explain a pool-full rejection of this transaction with a
+    /// [`crate::ValidityPoolFullReason`] instead of the bare capacity error.
+    ///
+    /// The diagnosis runs after the node's admission lock is released, under the validity pool's
+    /// read lock, so it blocks writers of the validity pool but not readers or other admissions.
+    /// Only raw validity ingress on nodes that enable it opts in, because it reports the reason to
+    /// the submitter. Builder inserts do not.
+    ///
+    /// The reason arrives as a [`reth_transaction_pool::error::PoolErrorKind::Other`], which
+    /// reth's RPC error conversion reports as an internal error. A caller that opts in must
+    /// recover it with [`crate::ValidityPoolFullReason::from_pool_error`] first.
+    #[must_use]
+    pub const fn with_pool_full_diagnosis(mut self) -> Self {
+        self.pool_full_diagnosis = true;
         self
     }
 
@@ -350,7 +376,7 @@ where
     /// is pooled.
     fn cost(&self) -> &U256 {
         let Some(class) = self.limit_class.get() else {
-            return &self.inner.cost;
+            return &self.cost;
         };
         self.sender_cost.get_or_init(|| {
             let tip = self.coinbase_tip().unwrap_or_default();
@@ -520,6 +546,14 @@ pub trait BasePooledTx: PoolTransaction + DataAvailabilitySized {
     /// Returns the EIP-2718 encoded bytes of the transaction.
     fn encoded_2718(&self) -> Cow<'_, Bytes>;
 
+    /// Adds the L1 data and operator fees the payer must also cover to
+    /// [`PoolTransaction::cost`], replacing any previous reservation.
+    ///
+    /// The pool sums `cost()` over a sender's consecutive nonces to decide which are executable.
+    /// Without the reservation, it marks later transactions pending even when execution would
+    /// reject them for insufficient funds.
+    fn set_l1_operator_fee_reservation(&mut self, fee: U256);
+
     /// Returns the compiled conditions used for pool and builder enforcement.
     ///
     /// Implementations must supply their ingested metadata, or explicitly return
@@ -527,6 +561,12 @@ pub trait BasePooledTx: PoolTransaction + DataAvailabilitySized {
     /// This required source prevents legacy implementations from silently forwarding
     /// predicates that are not enforced.
     fn validity_conditions(&self) -> &crate::ValidityConditions;
+
+    /// Returns whether a pool-full rejection of this transaction must carry its diagnosed
+    /// [`crate::ValidityPoolFullReason`]. Defaults to `false`.
+    fn pool_full_diagnosis(&self) -> bool {
+        false
+    }
 
     /// Returns the signed Base transaction payload when this transaction carries one.
     ///
@@ -629,8 +669,16 @@ where
         Cow::Borrowed(self.encoded_2718())
     }
 
+    fn set_l1_operator_fee_reservation(&mut self, fee: U256) {
+        self.cost = self.inner.cost.saturating_add(fee);
+    }
+
     fn validity_conditions(&self) -> &crate::ValidityConditions {
         self.validity_conditions.as_deref().unwrap_or_else(|| crate::ValidityConditions::empty())
+    }
+
+    fn pool_full_diagnosis(&self) -> bool {
+        self.pool_full_diagnosis
     }
 
     fn as_base_tx(&self) -> Option<&TxBaseSigned> {
@@ -1077,6 +1125,19 @@ mod tests {
         let truncated = encoded.slice(..encoded.len() - 1);
 
         assert!(<BasePooledTransaction>::decode_2718_with_sender(truncated, sender).is_err());
+    }
+
+    #[test]
+    fn l1_operator_fee_reservation_replaces_previous_reservation() {
+        let mut transaction = eip1559_pooled_with_fees(0, 1_000);
+        let l2_cost = U256::from(21_000u64 * 1_000);
+        assert_eq!(*transaction.cost(), l2_cost);
+
+        transaction.set_l1_operator_fee_reservation(U256::from(5));
+        assert_eq!(*transaction.cost(), l2_cost + U256::from(5));
+
+        transaction.set_l1_operator_fee_reservation(U256::from(7));
+        assert_eq!(*transaction.cost(), l2_cost + U256::from(7));
     }
 
     #[test]

@@ -15,10 +15,10 @@ mod config;
 pub use config::ProposerConfig;
 
 mod output_proposer;
-pub use output_proposer::{DryRunProposer, OutputProposer, ProposalSubmitter};
+pub use output_proposer::{DryRunProposer, OutputProposer, ProposalOutcome, ProposalSubmitter};
 
 mod proof_adapter;
-pub use proof_adapter::ProposerProofAdapter;
+pub use proof_adapter::{ProposerProofAdapter, TeeSessionKey};
 
 mod proposal_intervals;
 pub use proposal_intervals::{IntervalResolver, Intervals};
@@ -30,7 +30,7 @@ mod proof_recovery;
 pub use proof_recovery::{ProofRecovery, ProofRecoveryCache, ProofRecoveryConfig};
 
 mod proof_collector;
-pub use proof_collector::ProofCollector;
+pub use proof_collector::{CollectorOutcome, CollectorTick, ProofCollector, SubmitOutcome};
 
 mod proof_dispatcher;
 pub use proof_dispatcher::ProofDispatcher;
@@ -42,7 +42,7 @@ mod driver;
 pub use driver::{DriverConfig, PipelineHandle, ProposerDriverControl, RecoveredState};
 
 mod pipeline;
-pub use pipeline::ProvingPipeline;
+pub use pipeline::{ProvingPipeline, RecoverySnapshot};
 
 mod error;
 pub use error::ProposerError;

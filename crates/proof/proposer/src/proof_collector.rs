@@ -14,15 +14,46 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{
-    IntervalResolver, Metrics, ProofSubmitter, ProposerError, ProposerProofAdapter, RecoveredState,
-    SubmitAction,
+    IntervalResolver, Metrics, ProofSubmitter, ProposalOutcome, ProposerError,
+    ProposerProofAdapter, RecoveredState, SubmitAction, TeeSessionKey,
 };
 
+/// Outcome of a single proof submission attempt inside [`ProofCollector`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SubmitOutcome {
-    Advanced(RecoveredState),
+pub enum SubmitOutcome {
+    /// Proof was submitted (or attached) and the collector cursor can advance
+    /// immediately to the returned state.
+    Advanced(RecoveredState, ProposalOutcome),
+    /// Chain or prover state diverged; restart the pipeline session from a
+    /// fresh recovery walk.
     Restart,
+    /// Proof submission or cleanup failed with a retryable error; back off
+    /// before retrying.
+    Failed,
+    /// No submission took place (e.g. cancelled); wait for the next poll.
     Idle,
+}
+
+/// Result of one [`ProofCollector::tick`] execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectorOutcome {
+    /// No further proofs are ready yet; wait for the next poll snapshot.
+    Idle,
+    /// A retryable submission or cleanup error occurred; wait a full poll
+    /// interval before retrying.
+    Backoff,
+    /// Onchain or prover state diverged; restart the pipeline session from a
+    /// fresh recovery walk.
+    Restart,
+}
+
+/// Result of one [`ProofCollector::tick`] execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollectorTick {
+    /// How the pipeline should proceed after this tick.
+    pub outcome: CollectorOutcome,
+    /// Outcome of the last proposal that advanced the cursor during this tick, if any.
+    pub last_proposal: Option<ProposalOutcome>,
 }
 
 /// Polls the next expected proof and submits it when ready.
@@ -35,6 +66,7 @@ where
     submitter: ProofSubmitter,
     intervals: Arc<IntervalResolver>,
     submit_timeout: Option<Duration>,
+    proposer_address: Address,
 }
 
 impl<R> std::fmt::Debug for ProofCollector<R>
@@ -44,6 +76,7 @@ where
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProofCollector")
             .field("submit_timeout", &self.submit_timeout)
+            .field("proposer_address", &self.proposer_address)
             .finish_non_exhaustive()
     }
 }
@@ -59,14 +92,28 @@ where
         submitter: ProofSubmitter,
         intervals: Arc<IntervalResolver>,
         submit_timeout: Option<Duration>,
+        proposer_address: Address,
     ) -> Self {
-        Self { proof_requester, rollup_client, submitter, intervals, submit_timeout }
+        Self {
+            proof_requester,
+            rollup_client,
+            submitter,
+            intervals,
+            submit_timeout,
+            proposer_address,
+        }
     }
 
     /// Runs one collector tick.
     ///
-    /// Returns `true` when the pipeline should drop stale recovery caches and
-    /// reload state from chain immediately.
+    /// Returns a [`CollectorTick`] whose `outcome` is
+    /// [`CollectorOutcome::Restart`] when the pipeline should drop stale
+    /// recovery caches and reload state from chain,
+    /// [`CollectorOutcome::Backoff`] when a retryable submission or cleanup
+    /// error requires waiting a full poll interval, or
+    /// [`CollectorOutcome::Idle`] when no further proof is ready yet, and
+    /// whose `last_proposal` records the [`ProposalOutcome`] of the last
+    /// proposal that advanced `current` during this tick.
     ///
     /// `dispatched_through` is the highest target block accepted by the
     /// dispatcher in the current pipeline session.
@@ -76,14 +123,15 @@ where
         finalized_head: u64,
         dispatched_through: u64,
         cancel: &CancellationToken,
-    ) -> bool {
+    ) -> CollectorTick {
         if cancel.is_cancelled() {
-            return false;
+            return CollectorTick { outcome: CollectorOutcome::Idle, last_proposal: None };
         }
 
-        loop {
+        let mut last_proposal = None;
+        let outcome = loop {
             if cancel.is_cancelled() {
-                return false;
+                break CollectorOutcome::Idle;
             }
 
             // Resolved per target: the interval changes at the Denim activation
@@ -97,7 +145,7 @@ where
                         finalized_head,
                         "Finalized head below collection target, waiting for L2 head to advance"
                     );
-                    return false;
+                    break CollectorOutcome::Idle;
                 }
                 Err(error) => {
                     Metrics::errors_total(error.metric_label()).increment(1);
@@ -106,7 +154,7 @@ where
                         error = %error,
                         "Failed to resolve proposal intervals, retrying next tick"
                     );
-                    return false;
+                    break CollectorOutcome::Idle;
                 }
             };
             let target_block = target.block;
@@ -114,10 +162,15 @@ where
             let Some(claimed_l2_output_root) =
                 target.canonical_output_root(self.rollup_client.as_ref()).await
             else {
-                return false;
+                break CollectorOutcome::Idle;
             };
 
-            let session_id = ProposerProofAdapter::tee_session_id_for_root(claimed_l2_output_root);
+            let session_id = ProposerProofAdapter::tee_session_id(&TeeSessionKey {
+                agreed_l2_output_root: current.output_root,
+                claimed_l2_output_root,
+                proposer: self.proposer_address,
+                intermediate_block_interval: target.intervals.intermediate_block_interval,
+            });
             let proof = match Self::poll_proof(
                 self.proof_requester.as_ref(),
                 target_block,
@@ -127,7 +180,7 @@ where
             .await
             {
                 Ok(Some(proof)) => proof,
-                Ok(None) => return false,
+                Ok(None) => break CollectorOutcome::Idle,
                 Err(error) => {
                     warn!(
                         target_block,
@@ -135,7 +188,11 @@ where
                         error = %error,
                         "Deleting proof request after proof collection failure"
                     );
-                    return self.delete_proof_request(&session_id, target_block).await;
+                    break if self.delete_proof_request(&session_id, target_block).await {
+                        CollectorOutcome::Restart
+                    } else {
+                        CollectorOutcome::Backoff
+                    };
                 }
             };
 
@@ -150,11 +207,17 @@ where
                 )
                 .await
             {
-                SubmitOutcome::Advanced(next) => *current = next,
-                SubmitOutcome::Restart => return true,
-                SubmitOutcome::Idle => return false,
+                SubmitOutcome::Advanced(next, outcome) => {
+                    *current = next;
+                    last_proposal = Some(outcome);
+                }
+                SubmitOutcome::Restart => break CollectorOutcome::Restart,
+                SubmitOutcome::Failed => break CollectorOutcome::Backoff,
+                SubmitOutcome::Idle => break CollectorOutcome::Idle,
             }
-        }
+        };
+
+        CollectorTick { outcome, last_proposal }
     }
 
     async fn poll_proof(
@@ -295,7 +358,7 @@ where
         parent_address: Address,
         cancel: &CancellationToken,
     ) -> SubmitOutcome {
-        info!(target_block, parent_address = %parent_address, "Submitting proof");
+        info!(target_block, parent_address = %parent_address, "Processing completed proof");
 
         // Bind up front (the field is `Copy`) so the later discard-path match does
         // not read `proof` after it has been borrowed for submission below.
@@ -341,21 +404,27 @@ where
         }
 
         match result {
-            Ok(next) => {
+            Ok((next, ProposalOutcome::DryRun)) => {
+                submit_timer.disarm();
+                info!(target_block, "Dry-run proof validated; skipping submission");
+                SubmitOutcome::Advanced(next, ProposalOutcome::DryRun)
+            }
+            Ok((next, ProposalOutcome::Submitted)) => {
                 drop(submit_timer);
                 info!(target_block, "Submission successful");
                 Metrics::last_proposed_block().set(target_block as f64);
-                return SubmitOutcome::Advanced(next);
+                SubmitOutcome::Advanced(next, ProposalOutcome::Submitted)
             }
             Err(SubmitAction::RootMismatch) => {
                 Metrics::root_mismatch_total().increment(1);
                 warn!(target_block, "Output root mismatch at submit time");
                 self.delete_proof_request(session_id, target_block).await;
-                return SubmitOutcome::Restart;
+                SubmitOutcome::Restart
             }
             Err(SubmitAction::GameAlreadyExists) => {
                 info!(target_block, "Game already exists onchain");
                 Metrics::last_proposed_block().set(target_block as f64);
+                SubmitOutcome::Restart
             }
             Err(SubmitAction::Failed(error)) => {
                 // Persistent submit failures intentionally keep the proof request
@@ -364,6 +433,7 @@ where
                 // repeats.
                 Metrics::errors_total(error.metric_label()).increment(1);
                 warn!(target_block, error = %error, "Submission failed");
+                SubmitOutcome::Failed
             }
             Err(SubmitAction::Discard(error)) => {
                 Metrics::errors_total(error.metric_label()).increment(1);
@@ -384,14 +454,13 @@ where
                         }
                     })
                     .await;
-                return match deleted {
+                match deleted {
                     Some(true) => SubmitOutcome::Restart,
-                    Some(false) | None => SubmitOutcome::Idle,
-                };
+                    Some(false) => SubmitOutcome::Failed,
+                    None => SubmitOutcome::Idle,
+                }
             }
         }
-
-        SubmitOutcome::Restart
     }
 
     async fn delete_proof_request(&self, session_id: &str, target_block: u64) -> bool {
@@ -454,7 +523,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{num::NonZeroU64, sync::Arc};
 
     use alloy_primitives::{Address, B256};
     use base_proof_contracts::{
@@ -463,11 +532,16 @@ mod tests {
     use base_proof_primitives::ProofRequest;
     use base_proof_submission::ProofSubmissionError;
     use base_prover_service_protocol::TeeKind;
+    #[cfg(feature = "metrics")]
+    use metrics_util::{
+        MetricKind,
+        debugging::{DebugValue, DebuggingRecorder},
+    };
     use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::{
-        DriverConfig, OutputProposer,
+        DriverConfig, DryRunProposer, OutputProposer,
         test_utils::{
             MockAggregateVerifier, MockDisputeGameFactory, MockOutputProposer, MockProofRequester,
             MockRollupClient, test_fixed_interval_resolver, test_proof_request, test_proposal,
@@ -529,6 +603,7 @@ mod tests {
             submitter,
             intervals,
             Some(std::time::Duration::from_secs(60)),
+            Address::ZERO,
         )
     }
 
@@ -543,11 +618,12 @@ mod tests {
 
         let mut current = recovered(100);
         let dispatched_through = current.l2_block_number;
-        let restart = collector
+        let tick = collector
             .tick(&mut current, target_block, dispatched_through, &CancellationToken::new())
             .await;
 
-        assert!(!restart);
+        assert_eq!(tick.outcome, CollectorOutcome::Idle);
+        assert_eq!(tick.last_proposal, None);
     }
 
     #[tokio::test]
@@ -560,11 +636,11 @@ mod tests {
         );
 
         let mut current = recovered(100);
-        let restart = collector
+        let tick = collector
             .tick(&mut current, target_block, target_block, &CancellationToken::new())
             .await;
 
-        assert!(restart);
+        assert_eq!(tick.outcome, CollectorOutcome::Restart);
     }
 
     #[tokio::test]
@@ -589,11 +665,11 @@ mod tests {
         );
 
         let mut current = recovered(100);
-        let restart = collector
+        let tick = collector
             .tick(&mut current, target_block, target_block, &CancellationToken::new())
             .await;
 
-        assert!(restart);
+        assert_eq!(tick.outcome, CollectorOutcome::Restart);
     }
 
     #[tokio::test]
@@ -606,10 +682,11 @@ mod tests {
         let first_game = Address::repeat_byte(0x20);
         let second_game = Address::repeat_byte(0x30);
 
-        for (target_block, claimed_root) in
-            [(first_target, first_root), (second_target, second_root)]
+        for (agreed_root, target_block, claimed_root) in
+            [(B256::ZERO, first_target, first_root), (first_root, second_target, second_root)]
         {
             let proof_request = ProofRequest {
+                agreed_l2_output_root: agreed_root,
                 claimed_l2_output_root: claimed_root,
                 claimed_l2_block_number: target_block,
                 l1_head_number: 1000,
@@ -659,9 +736,10 @@ mod tests {
         );
         let mut current = recovered(100);
 
-        let restart = collector.tick(&mut current, 400, 400, &CancellationToken::new()).await;
+        let tick = collector.tick(&mut current, 400, 400, &CancellationToken::new()).await;
 
-        assert!(restart);
+        assert_eq!(tick.outcome, CollectorOutcome::Restart);
+        assert_eq!(tick.last_proposal, Some(ProposalOutcome::Submitted));
         assert_eq!(current.l2_block_number, second_target);
         assert_eq!(current.parent_address, second_game);
     }
@@ -671,26 +749,31 @@ mod tests {
         let requester = Arc::new(MockProofRequester::default());
         let target_block = 200;
         let claimed_root = B256::repeat_byte(target_block as u8);
-        let session_id = ProposerProofAdapter::tee_session_id_for_root(claimed_root);
         let proof_request = ProofRequest {
             claimed_l2_output_root: claimed_root,
             claimed_l2_block_number: target_block,
             l1_head_number: 1000,
             ..test_proof_request()
         };
+        let session_id = ProposerProofAdapter::tee_session_id(&TeeSessionKey::from_proof_request(
+            &proof_request,
+        ));
         requester
             .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(proof_request))
             .await
             .expect("test setup should dispatch root session");
         let later_root = B256::repeat_byte(0xcc);
-        let later_session_id = ProposerProofAdapter::tee_session_id_for_root(later_root);
+        let later_request = ProofRequest {
+            claimed_l2_output_root: later_root,
+            claimed_l2_block_number: target_block + BLOCK_INTERVAL,
+            l1_head_number: 1000,
+            ..test_proof_request()
+        };
+        let later_session_id = ProposerProofAdapter::tee_session_id(
+            &TeeSessionKey::from_proof_request(&later_request),
+        );
         requester
-            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(ProofRequest {
-                claimed_l2_output_root: later_root,
-                claimed_l2_block_number: target_block + BLOCK_INTERVAL,
-                l1_head_number: 1000,
-                ..test_proof_request()
-            }))
+            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(later_request))
             .await
             .expect("test setup should dispatch later root session");
         let collector = make_collector(
@@ -702,11 +785,11 @@ mod tests {
         );
 
         let mut current = recovered(100);
-        let restart = collector
+        let tick = collector
             .tick(&mut current, target_block, target_block, &CancellationToken::new())
             .await;
 
-        assert!(restart);
+        assert_eq!(tick.outcome, CollectorOutcome::Restart);
         assert!(!requester.requests.lock().unwrap().contains_key(&session_id));
         assert!(!requester.requests.lock().unwrap().contains_key(&later_session_id));
         assert_eq!(
@@ -716,17 +799,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tick_waits_when_delete_after_discard_fails() {
-        let requester = Arc::new(MockProofRequester { reject_delete: true, ..Default::default() });
+    async fn tick_deletes_single_session_on_invalid_proof() {
+        let requester = Arc::new(MockProofRequester::default());
         let target_block = 200;
         let claimed_root = B256::repeat_byte(target_block as u8);
-        let session_id = ProposerProofAdapter::tee_session_id_for_root(claimed_root);
         let proof_request = ProofRequest {
             claimed_l2_output_root: claimed_root,
             claimed_l2_block_number: target_block,
             l1_head_number: 1000,
             ..test_proof_request()
         };
+        let session_id = ProposerProofAdapter::tee_session_id(&TeeSessionKey::from_proof_request(
+            &proof_request,
+        ));
+        requester
+            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(proof_request))
+            .await
+            .expect("test setup should dispatch root session");
+        let later_root = B256::repeat_byte(0xcc);
+        let later_request = ProofRequest {
+            claimed_l2_output_root: later_root,
+            claimed_l2_block_number: target_block + BLOCK_INTERVAL,
+            l1_head_number: 1000,
+            ..test_proof_request()
+        };
+        let later_session_id = ProposerProofAdapter::tee_session_id(
+            &TeeSessionKey::from_proof_request(&later_request),
+        );
+        requester
+            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(later_request))
+            .await
+            .expect("test setup should dispatch later root session");
+        let collector = make_collector(
+            Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
+            rollup_client(target_block, Some(claimed_root)),
+            Arc::new(MockOutputProposer::with_create_error(ProposerError::Submission(
+                ProofSubmissionError::InvalidProof,
+            ))),
+        );
+
+        let mut current = recovered(100);
+        let tick = collector
+            .tick(&mut current, target_block, target_block, &CancellationToken::new())
+            .await;
+
+        assert_eq!(tick.outcome, CollectorOutcome::Restart);
+        assert_eq!(tick.last_proposal, None);
+        assert!(!requester.requests.lock().unwrap().contains_key(&session_id));
+        assert!(requester.requests.lock().unwrap().contains_key(&later_session_id));
+        assert!(requester.deleted_tee_signers.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tick_waits_when_delete_after_discard_fails() {
+        let requester = Arc::new(MockProofRequester { reject_delete: true, ..Default::default() });
+        let target_block = 200;
+        let claimed_root = B256::repeat_byte(target_block as u8);
+        let proof_request = ProofRequest {
+            claimed_l2_output_root: claimed_root,
+            claimed_l2_block_number: target_block,
+            l1_head_number: 1000,
+            ..test_proof_request()
+        };
+        let session_id = ProposerProofAdapter::tee_session_id(&TeeSessionKey::from_proof_request(
+            &proof_request,
+        ));
         requester
             .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(proof_request))
             .await
@@ -740,11 +877,11 @@ mod tests {
         );
 
         let mut current = recovered(100);
-        let restart = collector
+        let tick = collector
             .tick(&mut current, target_block, target_block, &CancellationToken::new())
             .await;
 
-        assert!(!restart);
+        assert_eq!(tick.outcome, CollectorOutcome::Backoff);
         assert!(requester.requests.lock().unwrap().contains_key(&session_id));
     }
 
@@ -754,13 +891,15 @@ mod tests {
         let target_block = 200;
         let stale_root = B256::repeat_byte(0xaa);
         let fresh_root = B256::repeat_byte(0xbb);
-        let session_id = ProposerProofAdapter::tee_session_id_for_root(stale_root);
         let proof_request = ProofRequest {
             claimed_l2_output_root: stale_root,
             claimed_l2_block_number: target_block,
             l1_head_number: 1000,
             ..test_proof_request()
         };
+        let session_id = ProposerProofAdapter::tee_session_id(&TeeSessionKey::from_proof_request(
+            &proof_request,
+        ));
         requester
             .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(proof_request))
             .await
@@ -798,7 +937,12 @@ mod tests {
         let requester = Arc::new(MockProofRequester::default());
         let target_block = 200;
         let claimed_root = B256::repeat_byte(0xaa);
-        let session_id = ProposerProofAdapter::tee_session_id_for_root(claimed_root);
+        let session_id = ProposerProofAdapter::tee_session_id(&TeeSessionKey {
+            agreed_l2_output_root: B256::ZERO,
+            claimed_l2_output_root: claimed_root,
+            proposer: Address::ZERO,
+            intermediate_block_interval: NonZeroU64::new(BLOCK_INTERVAL).unwrap(),
+        });
         requester
             .failed_sessions
             .lock()
@@ -811,11 +955,160 @@ mod tests {
         );
 
         let mut current = recovered(100);
-        let restart = collector
+        let tick = collector
             .tick(&mut current, target_block, target_block, &CancellationToken::new())
             .await;
 
-        assert!(restart);
+        assert_eq!(tick.outcome, CollectorOutcome::Restart);
         assert!(!requester.failed_sessions.lock().unwrap().contains_key(&session_id));
+    }
+
+    #[tokio::test]
+    async fn tick_backs_off_on_retryable_submit_failure() {
+        let requester = Arc::new(MockProofRequester::default());
+        let target_block = 200;
+        let claimed_root = B256::repeat_byte(target_block as u8);
+        let proof_request = ProofRequest {
+            claimed_l2_output_root: claimed_root,
+            claimed_l2_block_number: target_block,
+            l1_head_number: 1000,
+            ..test_proof_request()
+        };
+        requester
+            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(proof_request))
+            .await
+            .expect("test setup should dispatch root session");
+        let collector = make_collector(
+            Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
+            rollup_client(target_block, Some(claimed_root)),
+            Arc::new(MockOutputProposer::with_create_error(ProposerError::Contract(
+                "simulated out of eth".into(),
+            ))),
+        );
+
+        let mut current = recovered(100);
+        let tick = collector
+            .tick(&mut current, target_block, target_block, &CancellationToken::new())
+            .await;
+
+        assert_eq!(tick.outcome, CollectorOutcome::Backoff);
+        assert_eq!(current.l2_block_number, 100);
+    }
+
+    #[tokio::test]
+    async fn tick_dry_run_advances_cursor() {
+        let requester = Arc::new(MockProofRequester::default());
+        let target_block = 200;
+        let claimed_root = B256::repeat_byte(target_block as u8);
+        let proof_request = ProofRequest {
+            claimed_l2_output_root: claimed_root,
+            claimed_l2_block_number: target_block,
+            l1_head_number: 1000,
+            ..test_proof_request()
+        };
+        requester
+            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(proof_request))
+            .await
+            .expect("test setup should dispatch dry-run session");
+        let rollup = rollup_client(target_block, Some(claimed_root));
+        let intervals = test_fixed_interval_resolver(BLOCK_INTERVAL, BLOCK_INTERVAL);
+        let submitter = ProofSubmitter::new(
+            Arc::new(DryRunProposer),
+            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::new(MockDisputeGameFactory::default()),
+            Arc::new(MockAggregateVerifier::default()),
+            Arc::clone(&intervals),
+            &DriverConfig { recovery_scan_concurrency: 1, ..Default::default() },
+        );
+        let collector = ProofCollector::new(
+            Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
+            rollup,
+            submitter,
+            intervals,
+            Some(std::time::Duration::from_secs(60)),
+            Address::ZERO,
+        );
+
+        let mut current = recovered(100);
+        let tick = collector
+            .tick(&mut current, target_block, target_block, &CancellationToken::new())
+            .await;
+
+        assert_eq!(tick.outcome, CollectorOutcome::Idle);
+        assert_eq!(tick.last_proposal, Some(ProposalOutcome::DryRun));
+        assert_eq!(current.l2_block_number, target_block);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn tick_dry_run_does_not_record_proposal_metrics() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+
+        ::metrics::with_local_recorder(&recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let requester = Arc::new(MockProofRequester::default());
+                let target_block = 200;
+                let claimed_root = B256::repeat_byte(target_block as u8);
+                let proof_request = ProofRequest {
+                    claimed_l2_output_root: claimed_root,
+                    claimed_l2_block_number: target_block,
+                    l1_head_number: 1000,
+                    ..test_proof_request()
+                };
+                requester
+                    .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(
+                        proof_request,
+                    ))
+                    .await
+                    .expect("test setup should dispatch dry-run session");
+                let rollup = rollup_client(target_block, Some(claimed_root));
+                let intervals = test_fixed_interval_resolver(BLOCK_INTERVAL, BLOCK_INTERVAL);
+                let submitter = ProofSubmitter::new(
+                    Arc::new(DryRunProposer),
+                    Arc::<MockRollupClient>::clone(&rollup),
+                    Arc::new(MockDisputeGameFactory::default()),
+                    Arc::new(MockAggregateVerifier::default()),
+                    Arc::clone(&intervals),
+                    &DriverConfig { recovery_scan_concurrency: 1, ..Default::default() },
+                );
+                let collector = ProofCollector::new(
+                    Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
+                    rollup,
+                    submitter,
+                    intervals,
+                    Some(std::time::Duration::from_secs(60)),
+                    Address::ZERO,
+                );
+
+                let mut current = recovered(100);
+                let tick = collector
+                    .tick(&mut current, target_block, target_block, &CancellationToken::new())
+                    .await;
+                assert_eq!(tick.outcome, CollectorOutcome::Idle);
+                assert_eq!(tick.last_proposal, Some(ProposalOutcome::DryRun));
+                assert_eq!(current.l2_block_number, target_block);
+            });
+        });
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert!(snapshot.iter().all(|(ck, _, _, value)| {
+            match (ck.kind(), ck.key().name(), value) {
+                (MetricKind::Gauge, "base_proposer.last_proposed_block", _) => false,
+                (
+                    MetricKind::Counter,
+                    "base_proposer.l2_output_proposals_total",
+                    DebugValue::Counter(v),
+                ) => *v == 0,
+                (
+                    MetricKind::Histogram,
+                    "base_proposer.proposal_total_duration_seconds"
+                    | "base_proposer.proposal_l1_tx_duration_seconds",
+                    DebugValue::Histogram(samples),
+                ) => samples.is_empty(),
+                _ => true,
+            }
+        }));
     }
 }

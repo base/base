@@ -1,15 +1,16 @@
 //! RPC implementation for transaction submission, status queries, and pool management.
 
 use alloy_consensus::{BlockHeader, Typed2718};
-use alloy_primitives::{Address, Bytes, Signature, TxHash};
+use alloy_primitives::{Address, Bytes, Signature, TxHash, U64, U128, U256};
+use alloy_rpc_types_eth::error::EthRpcErrorCode;
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::BASE_TX_TYPE_ID;
 use base_common_genesis::RollupConfig;
 use base_execution_rpc::SequencerClient;
 use base_execution_txpool::{
     BasePooledTransaction, DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES,
-    TransactionValidity, ValidityAuthorization, ValidityPredicate, ValiditySignatureMetrics,
-    ValiditySignatureMode, deserialize_bounded_predicates,
+    TransactionValidity, ValidityAuthorization, ValidityPoolFullReason, ValidityPredicate,
+    ValiditySignatureMetrics, ValiditySignatureMode, deserialize_bounded_predicates,
 };
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -24,7 +25,9 @@ use jsonrpsee::{
 use reth_chainspec::ChainSpecProvider;
 use reth_rpc_eth_types::EthApiError;
 use reth_storage_api::BlockReaderIdExt;
-use reth_transaction_pool::{BatchTxRequest, PoolTransaction, TransactionOrigin, TransactionPool};
+use reth_transaction_pool::{
+    BatchTxRequest, PoolTransaction, TransactionOrigin, TransactionPool, error::PoolError,
+};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
@@ -119,6 +122,152 @@ pub struct TransactionStatusApiImpl<Pool: TransactionPool> {
     pool: Pool,
 }
 
+/// Structured JSON-RPC `error.data` payload returned with `-32003` when
+/// `base_sendRawTransactionValidity` rejects a submission because the validity pool is full.
+///
+/// The `reason` tag and every field name are camelCase on the wire, and every quantity is a
+/// `0x`-prefixed hex string, as in the Ethereum JSON-RPC API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum ValidityPoolFullData {
+    /// Raising `maxPriorityFeePerGas` to at least `min_priority_fee_per_gas` (with a covering
+    /// `maxFeePerGas`) would have admitted the transaction.
+    PriorityFeeTooLow {
+        /// Minimum effective priority fee per gas, in wei, required to outrank the displaced pool
+        /// entry (`0x`-prefixed hex quantity).
+        min_priority_fee_per_gas: U128,
+    },
+    /// The transaction's priority fee already met the admission floor, or no priority fee was
+    /// needed, but `maxFeePerGas` was too low to pay it above `base_fee_per_gas`.
+    FeeCapTooLow {
+        /// Minimum `maxFeePerGas`, in wei, required at the current pending base fee.
+        min_max_fee_per_gas: U128,
+        /// Pending block base fee per gas, in wei.
+        base_fee_per_gas: U64,
+        /// Effective priority fee per gas, in wei, needed above `base_fee_per_gas`.
+        required_priority_fee_per_gas: U128,
+    },
+    /// The transaction carries a backed coinbase payment whose per-gas value falls below the
+    /// pool's admission floor (`maxPriorityFeePerGas` is ignored while a backed coinbase tip is
+    /// present).
+    CoinbaseTipTooLow {
+        /// Minimum coinbase payment, in wei, required at `gas_limit`.
+        min_coinbase_tip: U256,
+        /// Transaction gas limit over which `min_coinbase_tip` is amortized.
+        gas_limit: U64,
+        /// Minimum `maxFeePerGas`, in wei, alongside that coinbase payment: the pending base fee.
+        min_max_fee_per_gas: U128,
+        /// Equivalent priority fee per gas, in wei, if submitted without a coinbase payment.
+        required_priority_fee_per_gas: U128,
+    },
+    /// The sender already occupies `max_account_slots` slots in the validity pool.
+    SenderSlotLimitReached {
+        /// Configured per-sender transaction slot cap.
+        max_account_slots: U64,
+    },
+    /// The transaction sits behind a missing nonce in its lane and unexecutable transactions are
+    /// evicted first.
+    NonceGap {
+        /// Next missing nonce expected by the sender's lane.
+        expected_nonce: U64,
+        /// Nonce carried by the rejected transaction.
+        tx_nonce: U64,
+    },
+    /// An earlier transaction in the sender's lane has `maxFeePerGas` below the pending base fee,
+    /// keeping the lane unexecutable.
+    AncestorFeeCapBelowBaseFee {
+        /// Lowest `maxFeePerGas`, in wei, among earlier transactions in the lane.
+        ancestor_max_fee_per_gas: U128,
+        /// Pending block base fee per gas, in wei.
+        base_fee_per_gas: U64,
+    },
+    /// An earlier transaction in the sender's lane caps the lane's effective priority fee below
+    /// the pool's admission floor.
+    AncestorUnderpriced {
+        /// Effective priority fee per gas, in wei, of the bottleneck ancestor run.
+        ancestor_priority_fee_per_gas: U128,
+        /// Minimum effective priority fee per gas, in wei, required by the pool.
+        required_priority_fee_per_gas: U128,
+    },
+    /// Evicting every lower-ranked candidate in the pool still would not free enough capacity for
+    /// this transaction.
+    InsufficientCapacity,
+}
+
+impl From<ValidityPoolFullReason> for ValidityPoolFullData {
+    fn from(reason: ValidityPoolFullReason) -> Self {
+        match reason {
+            ValidityPoolFullReason::PriorityFeeTooLow { min_priority_fee_per_gas } => {
+                Self::PriorityFeeTooLow {
+                    min_priority_fee_per_gas: U128::from(min_priority_fee_per_gas),
+                }
+            }
+            ValidityPoolFullReason::FeeCapTooLow {
+                min_max_fee_per_gas,
+                base_fee_per_gas,
+                required_priority_fee_per_gas,
+            } => Self::FeeCapTooLow {
+                min_max_fee_per_gas: U128::from(min_max_fee_per_gas),
+                base_fee_per_gas: U64::from(base_fee_per_gas),
+                required_priority_fee_per_gas: U128::from(required_priority_fee_per_gas),
+            },
+            ValidityPoolFullReason::CoinbaseTipTooLow {
+                min_coinbase_tip,
+                gas_limit,
+                min_max_fee_per_gas,
+                required_priority_fee_per_gas,
+            } => Self::CoinbaseTipTooLow {
+                min_coinbase_tip,
+                gas_limit: U64::from(gas_limit),
+                min_max_fee_per_gas: U128::from(min_max_fee_per_gas),
+                required_priority_fee_per_gas: U128::from(required_priority_fee_per_gas),
+            },
+            ValidityPoolFullReason::SenderSlotLimitReached { max_account_slots, .. } => {
+                Self::SenderSlotLimitReached { max_account_slots: U64::from(max_account_slots) }
+            }
+            ValidityPoolFullReason::NonceGap { expected_nonce, tx_nonce } => Self::NonceGap {
+                expected_nonce: U64::from(expected_nonce),
+                tx_nonce: U64::from(tx_nonce),
+            },
+            ValidityPoolFullReason::AncestorFeeCapBelowBaseFee {
+                ancestor_max_fee_per_gas,
+                base_fee_per_gas,
+            } => Self::AncestorFeeCapBelowBaseFee {
+                ancestor_max_fee_per_gas: U128::from(ancestor_max_fee_per_gas),
+                base_fee_per_gas: U64::from(base_fee_per_gas),
+            },
+            ValidityPoolFullReason::AncestorUnderpriced {
+                ancestor_priority_fee_per_gas,
+                required_priority_fee_per_gas,
+            } => Self::AncestorUnderpriced {
+                ancestor_priority_fee_per_gas: U128::from(ancestor_priority_fee_per_gas),
+                required_priority_fee_per_gas: U128::from(required_priority_fee_per_gas),
+            },
+            ValidityPoolFullReason::InsufficientCapacity => Self::InsufficientCapacity,
+        }
+    }
+}
+
+impl ValidityPoolFullData {
+    /// Maps the pool's rejection of a validity submission to its JSON-RPC error.
+    ///
+    /// A diagnosed pool-full rejection keeps the `-32003` code and `txpool is full` message
+    /// prefix of the undiagnosed one, and adds the reason to the message and as structured
+    /// `error.data`. Every other rejection keeps reth's mapping.
+    pub fn rpc_error(error: PoolError) -> ErrorObjectOwned {
+        ValidityPoolFullReason::from_pool_error(&error).map_or_else(
+            || EthApiError::from(error).into(),
+            |reason| {
+                ErrorObjectOwned::owned(
+                    EthRpcErrorCode::TransactionRejected.code(),
+                    reason.to_string(),
+                    Some(Self::from(reason)),
+                )
+            },
+        )
+    }
+}
+
 /// Local mempool-ingress implementation for validity-bearing transactions.
 #[derive(Debug, Clone)]
 pub struct SendRawTransactionValidityApiImpl<Provider> {
@@ -126,6 +275,7 @@ pub struct SendRawTransactionValidityApiImpl<Provider> {
     max_validity_predicates: usize,
     max_validity_expiry_secs: u64,
     validity_signature_mode: ValiditySignatureMode,
+    pool_full_diagnosis: bool,
     sequencer_client: Option<SequencerClient>,
     transaction_sender: tokio::sync::mpsc::UnboundedSender<BatchTxRequest<BasePooledTransaction>>,
 }
@@ -176,6 +326,7 @@ impl<Provider> SendRawTransactionValidityApiImpl<Provider> {
             max_validity_predicates,
             max_validity_expiry_secs,
             validity_signature_mode: ValiditySignatureMode::Off,
+            pool_full_diagnosis: false,
             sequencer_client: None,
             transaction_sender,
         }
@@ -185,6 +336,17 @@ impl<Provider> SendRawTransactionValidityApiImpl<Provider> {
     #[must_use]
     pub const fn with_validity_signature_mode(mut self, mode: ValiditySignatureMode) -> Self {
         self.validity_signature_mode = mode;
+        self
+    }
+
+    /// Asks the pool to explain why a submission it rejects as full was rejected (default: off).
+    ///
+    /// The explanation walks the pool's eviction order under the validity pool's read lock, so
+    /// writers of that pool wait for it. Only nodes that do not build blocks, such as forwarding
+    /// mempool nodes, should enable it.
+    #[must_use]
+    pub const fn with_pool_full_diagnosis(mut self, enabled: bool) -> Self {
+        self.pool_full_diagnosis = enabled;
         self
     }
 
@@ -402,17 +564,21 @@ where
             },
         );
 
-        // Retain predicates and their authorization for canonical forwarding to builders.
-        let transaction = transaction.with_validity(validity);
+        // Retain predicates and their authorization for canonical forwarding to builders, and,
+        // where enabled, ask the pool to explain a pool-full rejection so the submitter learns
+        // what would admit it.
+        let mut transaction = transaction.with_validity(validity);
+        if self.pool_full_diagnosis {
+            transaction = transaction.with_pool_full_diagnosis();
+        }
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         self.transaction_sender
             .send(BatchTxRequest::new(TransactionOrigin::Private, transaction, response_tx))
             .map_err(|_| ErrorObjectOwned::from(EthApiError::BatchTxSendError))?;
         response_rx
             .await
-            .map_err(EthApiError::from)
-            .and_then(|result| result.map_err(EthApiError::from))
-            .map_err(ErrorObjectOwned::from)?;
+            .map_err(|error| ErrorObjectOwned::from(EthApiError::from(error)))?
+            .map_err(ValidityPoolFullData::rpc_error)?;
 
         Ok(tx_hash)
     }
@@ -464,6 +630,11 @@ mod tests {
     };
     use base_common_genesis::BaseUpgrade;
     use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
+    use base_execution_evm::BaseEvmConfig;
+    use base_execution_txpool::{
+        BaseL1BlockInfo, BaseOrdering, BaseTransactionPool, BaseTransactionValidator,
+        ValidityPoolLimits,
+    };
     use base_observability_events::{
         TransactionEventBuilder, TransactionEventCapture, TransactionEventProducer,
         TransactionEventType,
@@ -471,11 +642,15 @@ mod tests {
     use base_test_utils::build_test_genesis_everest;
     use httpmock::prelude::*;
     use reth_chainspec::ForkCondition;
-    use reth_provider::test_utils::MockEthProvider;
+    use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+    use reth_tasks::Runtime;
     use reth_transaction_pool::{
-        PoolTransaction, TransactionOrigin,
+        BatchTxProcessor, Pool, PoolConfig, PoolTransaction, TransactionOrigin,
+        blobstore::InMemoryBlobStore,
+        error::PoolErrorKind,
         noop::NoopTransactionPool,
         test_utils::{MockTransaction, testing_pool},
+        validate::EthTransactionValidatorBuilder,
     };
     use serde_json::{self, json};
 
@@ -1629,5 +1804,269 @@ mod tests {
         // Second removal should return false
         let second = rpc.drop_transaction(hash).await.expect("should succeed");
         assert!(!second);
+    }
+
+    #[rstest::rstest]
+    #[case::priority_fee_too_low(
+        ValidityPoolFullReason::PriorityFeeTooLow { min_priority_fee_per_gas: 1_000_000_001 },
+        "txpool is full: minimum priority fee per gas to admit is 1000000001 wei",
+        json!({
+            "reason": "priorityFeeTooLow",
+            "minPriorityFeePerGas": "0x3b9aca01",
+        }),
+    )]
+    #[case::fee_cap_too_low(
+        ValidityPoolFullReason::FeeCapTooLow {
+            min_max_fee_per_gas: 2_501,
+            base_fee_per_gas: 1_500,
+            required_priority_fee_per_gas: 1_001,
+        },
+        "txpool is full: max fee per gas must be at least 2501 wei to pay 1001 wei priority fee at base fee 1500 wei",
+        json!({
+            "reason": "feeCapTooLow",
+            "minMaxFeePerGas": "0x9c5",
+            "baseFeePerGas": "0x5dc",
+            "requiredPriorityFeePerGas": "0x3e9",
+        }),
+    )]
+    #[case::coinbase_tip_too_low(
+        ValidityPoolFullReason::CoinbaseTipTooLow {
+            min_coinbase_tip: U256::from(5_000_001u64),
+            gas_limit: 50_000,
+            min_max_fee_per_gas: 1_500,
+            required_priority_fee_per_gas: 101,
+        },
+        "txpool is full: coinbase tip must be at least 5000001 wei for gas limit 50000, with max fee per gas of at least 1500 wei (or remove coinbase tip and set priority fee per gas to at least 101 wei)",
+        json!({
+            "reason": "coinbaseTipTooLow",
+            "minCoinbaseTip": "0x4c4b41",
+            "minMaxFeePerGas": "0x5dc",
+            "gasLimit": "0xc350",
+            "requiredPriorityFeePerGas": "0x65",
+        }),
+    )]
+    #[case::sender_slot_limit_reached(
+        ValidityPoolFullReason::SenderSlotLimitReached {
+            sender: Address::repeat_byte(0x22),
+            max_account_slots: 16,
+        },
+        "txpool is full: sender 0x2222222222222222222222222222222222222222 reached the per-account slot limit of 16",
+        json!({
+            "reason": "senderSlotLimitReached",
+            "maxAccountSlots": "0x10",
+        }),
+    )]
+    #[case::nonce_gap(
+        ValidityPoolFullReason::NonceGap { expected_nonce: 3, tx_nonce: 5 },
+        "txpool is full: transaction has a nonce gap (expected nonce 3, got 5)",
+        json!({
+            "reason": "nonceGap",
+            "expectedNonce": "0x3",
+            "txNonce": "0x5",
+        }),
+    )]
+    #[case::ancestor_below_base_fee(
+        ValidityPoolFullReason::AncestorFeeCapBelowBaseFee {
+            ancestor_max_fee_per_gas: 900,
+            base_fee_per_gas: 1_000,
+        },
+        "txpool is full: earlier transaction in sender lane has max fee per gas (900 wei) below pending base fee (1000 wei)",
+        json!({
+            "reason": "ancestorFeeCapBelowBaseFee",
+            "ancestorMaxFeePerGas": "0x384",
+            "baseFeePerGas": "0x3e8",
+        }),
+    )]
+    #[case::ancestor_underpriced(
+        ValidityPoolFullReason::AncestorUnderpriced {
+            ancestor_priority_fee_per_gas: 500_000_000,
+            required_priority_fee_per_gas: 1_000_000_001,
+        },
+        "txpool is full: earlier transaction in sender lane caps effective priority fee at 500000000 wei (minimum to admit is 1000000001 wei)",
+        json!({
+            "reason": "ancestorUnderpriced",
+            "ancestorPriorityFeePerGas": "0x1dcd6500",
+            "requiredPriorityFeePerGas": "0x3b9aca01",
+        }),
+    )]
+    #[case::insufficient_capacity(
+        ValidityPoolFullReason::InsufficientCapacity,
+        "txpool is full: transaction exceeds available evictable pool capacity",
+        json!({
+            "reason": "insufficientCapacity",
+        }),
+    )]
+    fn pool_full_rejection_formats_message_and_structured_data(
+        #[case] reason: ValidityPoolFullReason,
+        #[case] expected_message: &str,
+        #[case] expected_data: serde_json::Value,
+    ) {
+        let error = ValidityPoolFullData::rpc_error(reason.into_pool_error(TxHash::ZERO));
+
+        assert_eq!(error.code(), -32003);
+        assert_eq!(error.message(), expected_message);
+        let raw_data = error.data().expect("structured -32003 data should be attached").get();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(raw_data).unwrap(), expected_data);
+        assert_eq!(
+            serde_json::from_str::<ValidityPoolFullData>(raw_data).unwrap(),
+            ValidityPoolFullData::from(reason)
+        );
+    }
+
+    #[test]
+    fn undiagnosed_pool_rejections_keep_the_standard_rpc_error() {
+        let overflow = ValidityPoolFullData::rpc_error(PoolError::new(
+            TxHash::ZERO,
+            PoolErrorKind::DiscardedOnInsert,
+        ));
+        assert_eq!(overflow.code(), -32003);
+        assert_eq!(overflow.message(), "txpool is full");
+        assert!(overflow.data().is_none());
+
+        let known = ValidityPoolFullData::rpc_error(PoolError::new(
+            TxHash::ZERO,
+            PoolErrorKind::AlreadyImported,
+        ));
+        assert_eq!(known.code(), EthRpcErrorCode::InvalidInput.code());
+        assert_eq!(known.message(), "already known");
+        assert!(known.data().is_none());
+    }
+
+    #[tokio::test]
+    async fn proxy_preserves_sequencer_pool_full_error_and_data() {
+        let sequencer = MockServer::start();
+        let signer = PrivateKeySigner::random();
+        let (raw, options) = validity_request(signed_eip1559(&signer, 0, 1));
+        let expected_data = json!({
+            "reason": "priorityFeeTooLow",
+            "minPriorityFeePerGas": "0x3b9aca01",
+        });
+        let mock = sequencer.mock(|when, then| {
+            when.method(POST).path("/");
+            then.status(200).header("content-type", "application/json").json_body(json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "error": {
+                    "code": -32003,
+                    "message": "txpool is full: minimum priority fee per gas to admit is 1000000001 wei",
+                    "data": expected_data,
+                }
+            }));
+        });
+        let client = SequencerClient::new_http_with_headers(sequencer.base_url(), vec![]).unwrap();
+        let rpc = SendRawTransactionValidityApiImpl::new(
+            pre_everest_provider(),
+            test_transaction_sender(),
+        )
+        .with_sequencer_client(client);
+
+        let error = rpc.send_raw_transaction_validity(raw, options).await.unwrap_err();
+        assert_eq!(error.code(), -32003);
+        assert_eq!(
+            error.message(),
+            "txpool is full: minimum priority fee per gas to admit is 1000000001 wei"
+        );
+        let data: serde_json::Value =
+            serde_json::from_str(error.data().expect("proxied data").get()).unwrap();
+        assert_eq!(data, expected_data);
+        mock.assert();
+    }
+
+    type IngressClient = MockEthProvider<BasePrimitives, Arc<BaseChainSpec>>;
+    type IngressPool = BaseTransactionPool<IngressClient, InMemoryBlobStore, BaseEvmConfig>;
+
+    /// A real Base pool whose validity store holds one transaction, over mock Everest state.
+    fn single_slot_validity_pool() -> (IngressPool, IngressClient) {
+        let client = everest_provider();
+        let blob_store = InMemoryBlobStore::default();
+        let evm_config = BaseEvmConfig::base(Arc::unwrap_or_clone(client.chain_spec()));
+        let validator = EthTransactionValidatorBuilder::new(client.clone(), evm_config)
+            .no_shanghai()
+            .no_cancun()
+            .build_with_tasks(Runtime::test(), blob_store.clone())
+            .map(|inner| {
+                let validator =
+                    BaseTransactionValidator::with_block_info(inner, BaseL1BlockInfo::default());
+                let header = Header { timestamp: 1_700_000_000, ..Default::default() };
+                validator.update_l1_block_info::<_, TxEip1559>(&header, &[]);
+                validator
+            });
+        let ordering = BaseOrdering::default();
+        let pool = Pool::new(validator, ordering.clone(), blob_store, PoolConfig::default());
+        let pool = BaseTransactionPool::new(pool, ordering)
+            .with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1));
+        (pool, client)
+    }
+
+    /// Sends `base_sendRawTransactionValidity` for `raw` through `module` and returns the
+    /// JSON-RPC response.
+    async fn submit_validity(
+        module: &jsonrpsee::RpcModule<SendRawTransactionValidityApiImpl<IngressClient>>,
+        raw: Bytes,
+    ) -> serde_json::Value {
+        let (raw, options) = validity_request(raw);
+        let request = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "base_sendRawTransactionValidity",
+            "params": [raw, options],
+        }))
+        .unwrap();
+        let (response, _) = module.raw_json_request(&request, 1).await.unwrap();
+        serde_json::from_str(response.get()).unwrap()
+    }
+
+    /// Submits through `base_sendRawTransactionValidity`, backed by the shared insertion sender,
+    /// a validity transaction a full single-slot pool rejects, and returns its JSON-RPC error.
+    /// The rejection leaves the incumbent pooled, and the fee in the explanation, when there is
+    /// one, admits the same submitter.
+    async fn reject_at_full_validity_pool(pool_full_diagnosis: bool) -> serde_json::Value {
+        let (pool, client) = single_slot_validity_pool();
+        let (processor, transaction_sender) = BatchTxProcessor::new(pool.clone(), 8);
+        tokio::spawn(processor);
+        let module = SendRawTransactionValidityApiServer::into_rpc(
+            SendRawTransactionValidityApiImpl::new(client.clone(), transaction_sender)
+                .with_pool_full_diagnosis(pool_full_diagnosis),
+        );
+        let (incumbent, challenger) = (PrivateKeySigner::random(), PrivateKeySigner::random());
+        for signer in [&incumbent, &challenger] {
+            client.add_account(
+                signer.address(),
+                ExtendedAccount::new(0, U256::from(1_000_000_000_000_000_000u64)),
+            );
+        }
+
+        let admitted = submit_validity(&module, signed_eip1559(&incumbent, 0, 1_000)).await;
+        let incumbent_hash: TxHash = serde_json::from_value(admitted["result"].clone()).unwrap();
+        assert!(pool.contains(&incumbent_hash));
+
+        let rejected = submit_validity(&module, signed_eip1559(&challenger, 0, 5)).await;
+        assert!(pool.contains(&incumbent_hash));
+
+        let outbid = submit_validity(&module, signed_eip1559(&challenger, 0, 1_001)).await;
+        let challenger_hash: TxHash = serde_json::from_value(outbid["result"].clone()).unwrap();
+        assert!(pool.contains(&challenger_hash));
+        assert!(!pool.contains(&incumbent_hash));
+        rejected["error"].clone()
+    }
+
+    #[tokio::test]
+    async fn full_validity_pool_reports_the_admitting_fee_through_the_shared_insertion_sender() {
+        assert_eq!(
+            reject_at_full_validity_pool(true).await,
+            json!({
+                "code": -32003,
+                "message": "txpool is full: minimum priority fee per gas to admit is 1001 wei",
+                "data": { "reason": "priorityFeeTooLow", "minPriorityFeePerGas": "0x3e9" },
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn full_validity_pool_without_diagnosis_returns_the_bare_error() {
+        assert_eq!(
+            reject_at_full_validity_pool(false).await,
+            json!({ "code": -32003, "message": "txpool is full" })
+        );
     }
 }

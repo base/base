@@ -12,7 +12,7 @@ use std::{
 
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{
-    Address, B256, TxHash, U256, U512,
+    Address, B256, TxHash, U64, U256, U512, Uint,
     map::{AddressMap, B256Map, HashMap, IndexSet},
 };
 use base_common_consensus::TxBaseConstants;
@@ -27,8 +27,8 @@ use reth_transaction_pool::{
 use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
-    BasePooledTx, BestTransactionPriority, BuildParks, UnifiedTipPriority, ValidityPoolMetrics,
-    ValidityPredicate,
+    BasePooledTx, BestTransactionPriority, BuildParks, UnifiedTipPriority, ValidityPoolFullReason,
+    ValidityPoolMetrics, ValidityPredicate,
     best::MergeSource,
     dormancy::{Dormancy, DormantSlot},
 };
@@ -478,9 +478,12 @@ pub(crate) struct Bid {
 
 impl Bid {
     pub(crate) fn of<T: BasePooledTx>(transaction: &T) -> Self {
+        Self::with_tip_backing(transaction, transaction.coinbase_tip_backed())
+    }
+
+    fn with_tip_backing<T: BasePooledTx>(transaction: &T, tip_backed: bool) -> Self {
         let fee_cap = transaction.max_fee_per_gas();
-        if let Some(tip) = transaction.coinbase_tip().filter(|_| transaction.coinbase_tip_backed())
-        {
+        if let Some(tip) = transaction.coinbase_tip().filter(|_| tip_backed) {
             return Self {
                 fee_cap,
                 tip: UnifiedTipPriority::new(tip, transaction.gas_limit(), 0),
@@ -557,6 +560,68 @@ enum EvictionGroup {
     /// Executable, bidding what `tip_fee_cap` leaves over the base fee: ranked
     /// by `tip_fee_cap`.
     FeeCap,
+}
+
+/// A candidate [`SimulatedCandidates`] holds, as the set of its [`EvictionGroup`]
+/// orders it.
+#[derive(Debug, Clone, Copy)]
+enum SimulatedCandidate {
+    /// Ranked by fee cap, as [`EvictionOrder`] ranks its unexecutable set.
+    Unexecutable((bool, u128, Reverse<Instant>, TxHash)),
+    /// Ranked by the tip the candidate bids at the pending base fee.
+    Executable((bool, UnifiedTipPriority, Reverse<Instant>, TxHash)),
+}
+
+/// The candidates a simulated eviction walk exposes or re-ranks, which rank
+/// alongside the pool's own [`EvictionOrder`] without changing it.
+#[derive(Debug, Default)]
+struct SimulatedCandidates {
+    unexecutable: BTreeSet<(bool, u128, Reverse<Instant>, TxHash)>,
+    executable: BTreeSet<(bool, UnifiedTipPriority, Reverse<Instant>, TxHash)>,
+    /// Where each pushed transaction ranks, so re-ranking one replaces its
+    /// entry without scanning the sets.
+    ranked: HashMap<TxHash, SimulatedCandidate>,
+}
+
+impl SimulatedCandidates {
+    /// Ranks `key` at `base_fee`, replacing any earlier ranking of the same
+    /// transaction.
+    fn push(&mut self, key: &EvictionKey, base_fee: u64) {
+        let candidate = match key.group(base_fee) {
+            EvictionGroup::Unexecutable => SimulatedCandidate::Unexecutable((
+                key.local,
+                key.bid.fee_cap,
+                key.received,
+                key.hash,
+            )),
+            EvictionGroup::Tip => {
+                SimulatedCandidate::Executable((key.local, key.bid.tip, key.received, key.hash))
+            }
+            EvictionGroup::FeeCap => SimulatedCandidate::Executable((
+                key.local,
+                Bid::tip_left(key.bid.tip_fee_cap, base_fee),
+                key.received,
+                key.hash,
+            )),
+        };
+        match self.ranked.insert(key.hash, candidate) {
+            Some(SimulatedCandidate::Unexecutable(previous)) => {
+                self.unexecutable.remove(&previous);
+            }
+            Some(SimulatedCandidate::Executable(previous)) => {
+                self.executable.remove(&previous);
+            }
+            None => {}
+        }
+        match candidate {
+            SimulatedCandidate::Unexecutable(candidate) => {
+                self.unexecutable.insert(candidate);
+            }
+            SimulatedCandidate::Executable(candidate) => {
+                self.executable.insert(candidate);
+            }
+        }
+    }
 }
 
 /// Every eviction candidate, in the set of its [`EvictionGroup`] at the pending
@@ -725,6 +790,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.hashes.len()
     }
 
+    /// Returns the configured per-sender transaction slot cap.
+    pub(crate) const fn max_account_slots(&self) -> usize {
+        self.limits.max_account_slots
+    }
+
     /// Rejects a new transaction the protocol pool would refuse: a fee cap below
     /// the protocol floor, or a transaction from a non-local sender that already
     /// fills its slots. Replacements never add a slot.
@@ -778,6 +848,350 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             evicted.push(transaction);
         }
         evicted
+    }
+
+    /// Diagnoses why `discarded`, which [`Self::evict_over_capacity`] just removed, could not fit
+    /// in the pool, returning either the exact minimum priority fee per gas that would have kept
+    /// it or the structural blocker that prevented priority fee alone from admitting it.
+    pub(crate) fn diagnose_discard(
+        &self,
+        discarded: &ValidPoolTransaction<T>,
+        cursor: LaneCursor,
+    ) -> ValidityPoolFullReason {
+        let lane_id =
+            self.lane_key(&discarded.transaction).map(|nonce_key| (discarded.sender(), nonce_key));
+        if let Some(lane_id) = lane_id {
+            let (fully_pending, expected_nonce) =
+                self.lanes.get(&lane_id).map_or((true, cursor.next_nonce), |lane| {
+                    (lane.is_fully_pending(), lane.pending_end().unwrap_or(lane.next_nonce))
+                });
+            let tx_nonce = discarded.nonce();
+            if !fully_pending || tx_nonce != expected_nonce {
+                return ValidityPoolFullReason::NonceGap { expected_nonce, tx_nonce };
+            }
+        }
+
+        let initial_predecessor_bid =
+            lane_id.and_then(|id| self.lanes.get(&id).and_then(NonceLane::bid).or(cursor.run_bid));
+        if let Some(pred) = initial_predecessor_bid
+            && pred.fee_cap < u128::from(self.base_fee)
+        {
+            return ValidityPoolFullReason::AncestorFeeCapBelowBaseFee {
+                ancestor_max_fee_per_gas: pred.fee_cap,
+                base_fee_per_gas: self.base_fee,
+            };
+        }
+
+        let mut sim_len = self.hashes.len() + 1;
+        let mut sim_size = self.usage.size + discarded.transaction.size();
+        let inserted_is_local =
+            self.limits.local_transactions.is_local(discarded.origin, &discarded.sender());
+        let own_lane_tail =
+            lane_id.and_then(|id| self.lane_candidates.get(&id).map(|key| key.hash));
+
+        let mut unexec_iter = self.eviction_order.unexecutable.iter().peekable();
+        let mut tip_iter = self.eviction_order.by_tip.iter().peekable();
+        let mut feecap_iter = self.eviction_order.by_fee_cap.iter().peekable();
+        let mut extra = SimulatedCandidates::default();
+        let mut lane_remaining: HashMap<LaneId, usize> = HashMap::default();
+        let mut evicted_hashes: HashSet<TxHash> = HashSet::default();
+        let mut sim_sender_costs: HashMap<Address, U512> = HashMap::default();
+        let mut flipped_backed_senders: HashSet<Address> = HashSet::default();
+        let mut superseded_hashes: HashSet<TxHash> = HashSet::default();
+        let mut displaced_exec_tip: Option<UnifiedTipPriority> = None;
+
+        while self.limits.capacity.is_exceeded(sim_len, sim_size) {
+            while unexec_iter.peek().is_some_and(|&&(.., hash)| {
+                Some(hash) == own_lane_tail || superseded_hashes.contains(&hash)
+            }) {
+                unexec_iter.next();
+            }
+            while tip_iter.peek().is_some_and(|&&(.., hash)| {
+                Some(hash) == own_lane_tail || superseded_hashes.contains(&hash)
+            }) {
+                tip_iter.next();
+            }
+            while feecap_iter.peek().is_some_and(|&&(.., hash)| {
+                Some(hash) == own_lane_tail || superseded_hashes.contains(&hash)
+            }) {
+                feecap_iter.next();
+            }
+
+            let next_hash = if let Some(unexec_key) = unexec_iter
+                .peek()
+                .copied()
+                .copied()
+                .into_iter()
+                .chain(extra.unexecutable.first().copied())
+                .min()
+            {
+                if unexec_iter.peek().is_some_and(|&&key| key == unexec_key) {
+                    unexec_iter.next();
+                } else {
+                    extra.unexecutable.pop_first();
+                }
+                unexec_key.3
+            } else {
+                let from_tip = tip_iter.peek().copied().copied();
+                let from_feecap = feecap_iter.peek().map(|&&(local, fee_cap, received, hash)| {
+                    (local, Bid::tip_left(fee_cap, self.base_fee), received, hash)
+                });
+                let from_extra = extra.executable.first().copied();
+                let Some(exec_key) =
+                    from_tip.into_iter().chain(from_feecap).chain(from_extra).min()
+                else {
+                    return ValidityPoolFullReason::InsufficientCapacity;
+                };
+                let (candidate_local, candidate_tip, _, hash) = exec_key;
+                if candidate_local && !inserted_is_local {
+                    return ValidityPoolFullReason::InsufficientCapacity;
+                }
+                if tip_iter.peek().is_some_and(|&&(.., h)| h == hash) {
+                    tip_iter.next();
+                } else if feecap_iter.peek().is_some_and(|&&(.., h)| h == hash) {
+                    feecap_iter.next();
+                } else {
+                    extra.executable.pop_first();
+                }
+                if candidate_local == inserted_is_local {
+                    displaced_exec_tip = Some(
+                        displaced_exec_tip.map_or(candidate_tip, |prev| prev.max(candidate_tip)),
+                    );
+                }
+                hash
+            };
+
+            let Some(evicted_tx) = self.hashes.get(&next_hash) else {
+                continue;
+            };
+            sim_len -= 1;
+            sim_size = sim_size.saturating_sub(evicted_tx.transaction.size());
+            if !self.limits.capacity.is_exceeded(sim_len, sim_size) {
+                break;
+            }
+            evicted_hashes.insert(next_hash);
+            let evicted_sender = evicted_tx.sender();
+            let evicted_lane_id =
+                self.lane_key(&evicted_tx.transaction).map(|nonce_key| (evicted_sender, nonce_key));
+            if let Some(evicted_lane_id) = evicted_lane_id
+                && let Some(lane) = self.lanes.get(&evicted_lane_id)
+            {
+                let remaining = lane_remaining
+                    .entry(evicted_lane_id)
+                    .or_insert_with(|| lane.transactions.len());
+                *remaining = remaining.saturating_sub(1);
+            }
+            let mut sender_just_flipped = false;
+            if self.usage.applied_backing.get(&evicted_sender) == Some(&false)
+                && !flipped_backed_senders.contains(&evicted_sender)
+            {
+                let cost_entry = sim_sender_costs.entry(evicted_sender).or_insert_with(|| {
+                    self.usage.sender_costs.get(&evicted_sender).copied().unwrap_or_default()
+                });
+                *cost_entry -= U512::from(*evicted_tx.transaction.cost());
+                if self
+                    .usage
+                    .sender_balances
+                    .get(&evicted_sender)
+                    .and_then(|(balance, _)| *balance)
+                    .is_some_and(|balance| *cost_entry <= U512::from(balance))
+                {
+                    flipped_backed_senders.insert(evicted_sender);
+                    sender_just_flipped = true;
+                    let mut touched_lanes: HashSet<LaneId> = HashSet::default();
+                    for &hash in self.usage.sender_hashes.get(&evicted_sender).into_iter().flatten()
+                    {
+                        if evicted_hashes.contains(&hash) {
+                            continue;
+                        }
+                        let Some(tx) = self.hashes.get(&hash) else { continue };
+                        if tx.transaction.base_tx_replay_id().is_some() {
+                            superseded_hashes.insert(hash);
+                            let key = self.eviction_key(
+                                tx,
+                                Bid::with_tip_backing(&tx.transaction, true),
+                                true,
+                            );
+                            extra.push(&key, self.base_fee);
+                        } else if let Some(nonce_key) = self.lane_key(&tx.transaction) {
+                            let id = (evicted_sender, nonce_key);
+                            if Some(id) != lane_id {
+                                touched_lanes.insert(id);
+                            }
+                        }
+                    }
+                    for id in touched_lanes {
+                        let Some(lane) = self.lanes.get(&id) else { continue };
+                        let remaining =
+                            lane_remaining.get(&id).copied().unwrap_or(lane.transactions.len());
+                        if remaining > 0
+                            && let Some(tail) = lane.transactions.values().nth(remaining - 1)
+                            && let Some(prefix_bid) = lane
+                                .transactions
+                                .values()
+                                .take(remaining)
+                                .map(|tx| Bid::with_tip_backing(&tx.transaction, true))
+                                .chain(lane.run_bid)
+                                .reduce(Bid::min)
+                        {
+                            if let Some(orig) = self.lane_candidates.get(&id) {
+                                superseded_hashes.insert(orig.hash);
+                            }
+                            let gapless = remaining <= lane.consecutive_pending_len();
+                            let key = self.eviction_key(tail, prefix_bid, gapless);
+                            extra.push(&key, self.base_fee);
+                        }
+                    }
+                }
+            }
+            if !sender_just_flipped
+                && let Some(evicted_lane_id) = evicted_lane_id
+                && let Some(lane) = self.lanes.get(&evicted_lane_id)
+            {
+                let remaining = lane_remaining
+                    .get(&evicted_lane_id)
+                    .copied()
+                    .unwrap_or(lane.transactions.len());
+                let sender_backed = flipped_backed_senders.contains(&evicted_sender);
+                if remaining > 0
+                    && let Some(prev_tx) = lane.transactions.values().nth(remaining - 1)
+                    && let Some(prefix_bid) = lane
+                        .transactions
+                        .values()
+                        .take(remaining)
+                        .map(|tx| {
+                            Bid::with_tip_backing(
+                                &tx.transaction,
+                                tx.transaction.coinbase_tip_backed() || sender_backed,
+                            )
+                        })
+                        .chain(lane.run_bid)
+                        .reduce(Bid::min)
+                {
+                    let prefix_gapless = remaining <= lane.consecutive_pending_len();
+                    let prev_key = self.eviction_key(prev_tx, prefix_bid, prefix_gapless);
+                    extra.push(&prev_key, self.base_fee);
+                }
+            }
+        }
+
+        let required_priority_fee = match displaced_exec_tip {
+            Some(displaced) => {
+                let Some(min_wei) =
+                    (displaced.tip / U256::from(displaced.gas.max(1))).checked_add(U256::from(1))
+                else {
+                    return ValidityPoolFullReason::InsufficientCapacity;
+                };
+                let Ok(min_wei) = u128::try_from(min_wei) else {
+                    return ValidityPoolFullReason::InsufficientCapacity;
+                };
+                min_wei
+            }
+            None => 0,
+        };
+
+        let discarded_sender = discarded.sender();
+        let discarded_would_be_backed = if self.usage.per_sender.contains_key(&discarded_sender) {
+            let rem_cost = sim_sender_costs.get(&discarded_sender).copied().unwrap_or_else(|| {
+                self.usage.sender_costs.get(&discarded_sender).copied().unwrap_or_default()
+            });
+            self.usage
+                .sender_balances
+                .get(&discarded_sender)
+                .and_then(|(balance, _)| *balance)
+                .is_some_and(|balance| {
+                    rem_cost + U512::from(*discarded.transaction.cost()) <= U512::from(balance)
+                })
+        } else {
+            discarded.transaction.coinbase_tip_backed()
+        };
+
+        let predecessor_bid = lane_id.and_then(|id| {
+            let lane_bid = self.lanes.get(&id).and_then(|lane| {
+                lane.transactions
+                    .values()
+                    .map(|tx| Bid::with_tip_backing(&tx.transaction, discarded_would_be_backed))
+                    .chain(lane.run_bid)
+                    .reduce(Bid::min)
+            });
+            lane_bid.or(cursor.run_bid)
+        });
+        if let Some(pred) = predecessor_bid {
+            let pred_effective = pred.tip.min(Bid::tip_left(pred.tip_fee_cap, self.base_fee));
+            if let Some(displaced) = displaced_exec_tip
+                && pred_effective <= displaced
+            {
+                let ancestor_wei =
+                    u128::try_from(pred_effective.tip / U256::from(pred_effective.gas.max(1)))
+                        .unwrap_or(u128::MAX);
+                return ValidityPoolFullReason::AncestorUnderpriced {
+                    ancestor_priority_fee_per_gas: ancestor_wei,
+                    required_priority_fee_per_gas: required_priority_fee,
+                };
+            }
+        }
+
+        let tx = &discarded.transaction;
+        let fee_cap = tx.max_fee_per_gas();
+        let base_fee_u128 = u128::from(self.base_fee);
+        let Some(min_max_fee_per_gas) = base_fee_u128.checked_add(required_priority_fee) else {
+            return ValidityPoolFullReason::InsufficientCapacity;
+        };
+
+        if fee_cap < base_fee_u128 && required_priority_fee == 0 {
+            return ValidityPoolFullReason::FeeCapTooLow {
+                min_max_fee_per_gas,
+                base_fee_per_gas: self.base_fee,
+                required_priority_fee_per_gas: 0,
+            };
+        }
+
+        if let Some(tip) = tx.coinbase_tip().filter(|_| discarded_would_be_backed) {
+            let coinbase_priority = UnifiedTipPriority::new(tip, tx.gas_limit(), 0);
+            if fee_cap < base_fee_u128
+                && displaced_exec_tip.is_none_or(|displaced| coinbase_priority > displaced)
+            {
+                return ValidityPoolFullReason::FeeCapTooLow {
+                    min_max_fee_per_gas: base_fee_u128,
+                    base_fee_per_gas: self.base_fee,
+                    required_priority_fee_per_gas: 0,
+                };
+            }
+            let Some(displaced) = displaced_exec_tip else {
+                return ValidityPoolFullReason::InsufficientCapacity;
+            };
+            let gas_limit = tx.gas_limit();
+            let min_product: Uint<320, 5> = displaced.tip.widening_mul(U64::from(gas_limit.max(1)));
+            let min_tip_320 = (min_product / Uint::<320, 5>::from(displaced.gas.max(1)))
+                + Uint::<320, 5>::from(1u64);
+            let limbs = min_tip_320.as_limbs();
+            if limbs[4] != 0 {
+                return ValidityPoolFullReason::InsufficientCapacity;
+            }
+            let min_coinbase_tip = U256::from_limbs([limbs[0], limbs[1], limbs[2], limbs[3]]);
+            return ValidityPoolFullReason::CoinbaseTipTooLow {
+                min_coinbase_tip,
+                gas_limit,
+                min_max_fee_per_gas: base_fee_u128,
+                required_priority_fee_per_gas: required_priority_fee,
+            };
+        }
+
+        if tx
+            .max_priority_fee_per_gas()
+            .is_none_or(|priority_fee| priority_fee >= required_priority_fee)
+            && fee_cap < min_max_fee_per_gas
+        {
+            return ValidityPoolFullReason::FeeCapTooLow {
+                min_max_fee_per_gas,
+                base_fee_per_gas: self.base_fee,
+                required_priority_fee_per_gas: required_priority_fee,
+            };
+        }
+
+        ValidityPoolFullReason::PriorityFeeTooLow {
+            min_priority_fee_per_gas: required_priority_fee,
+        }
     }
 
     fn eviction_candidate(&self) -> Option<TxHash> {
