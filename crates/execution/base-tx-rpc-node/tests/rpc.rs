@@ -304,6 +304,46 @@ async fn estimate_gas_for_plain_request_delegates() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A plain EIP-1559 `eth_estimateGas` request is bounded by the gas the sender can reserve at
+/// its fee cap, as the transaction pool requires, not at the lower effective gas price.
+#[tokio::test]
+async fn estimate_gas_for_plain_request_is_bounded_by_the_fee_cap() -> eyre::Result<()> {
+    const GWEI: u128 = 1_000_000_000;
+    let sender = address!("0x00000000000000000000000000000000000000b1");
+    // A contract recipient, so the estimate runs the gas search rather than the transfer
+    // shortcut. Its code is a single `STOP`, so the call needs exactly 21000 gas.
+    let recipient = address!("0x00000000000000000000000000000000000000b2");
+    let mut genesis = genesis_with_code(recipient, bytes!("00"));
+    let base_fee = genesis.base_fee_per_gas.expect("genesis base fee");
+    let tip = GWEI;
+    // Covers the call's 21000 gas at the effective price several times over, but exactly at
+    // a 10x higher fee cap.
+    let fee_cap = 10 * (base_fee + tip);
+    let balance = U256::from(21_000 * fee_cap);
+    genesis.alloc.insert(sender, GenesisAccount { balance, ..Default::default() });
+    let (_harness, client) = setup_with(genesis).await?;
+
+    let estimate = async |max_fee_per_gas: u128| {
+        let request = json!({
+            "from": sender,
+            "to": recipient,
+            "maxFeePerGas": U256::from(max_fee_per_gas),
+            "maxPriorityFeePerGas": U256::from(tip),
+        });
+        client.request::<_, U256>("eth_estimateGas", (request, "latest")).await
+    };
+
+    // The sender can reserve exactly 21000 gas at this cap.
+    assert_eq!(estimate(fee_cap).await?, U256::from(21_000u64));
+    // At a higher cap it can reserve less than the call needs.
+    let err = estimate(2 * fee_cap).await.expect_err("unaffordable fee cap must not estimate");
+    assert!(
+        err.to_string().contains("gas required exceeds allowance (10500)"),
+        "expected the allowance at the fee cap, got: {err}"
+    );
+    Ok(())
+}
+
 /// A Base transaction `eth_estimateGas` request before the Everest fork must be
 /// rejected, matching the `nonce_key` read gate.
 #[tokio::test]
