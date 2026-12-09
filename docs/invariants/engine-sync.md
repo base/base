@@ -15,8 +15,8 @@ Core security and soundness invariants for Base's consensus-execution boundary, 
 
 ## Safety, finality, and L1 reorganization recovery
 
-6. **Safety comes from L1**: After genesis, canonical L2 safety is established only by derivation from canonical L1 under the chain rules. Gossip, local execution, and local overrides of chain rules do not establish canonical safety.
+6. **Safety comes from L1**: After genesis, canonical L2 safety is established only by derivation from canonical L1 under the chain rules. Gossip, local execution, and local overrides of chain rules do not establish canonical safety, and an unsafe payload must never replace or roll back a safe block.
 7. **Finality comes from L1**: After genesis, a safe L2 block is canonically final only when every L1 block needed to derive it belongs to the finalized L1 chain. Finalizing the L1 origin is not enough when derivation depended on a later L1 block. Gossip, local execution, and local overrides of chain rules do not establish canonical finality.
 8. **Trusted-source label adoption**: A node following a trusted source may adopt a safe or finalized label only for an execution-validated block on its own canonical chain with the same hash. Adopting a remote label is not local L1 derivation and must not be reported as local L1 derivation progress.
 9. **Irreversible L2 finality**: Once an L2 block is finalized, every later finalized head must be that block or one of its descendants.
-10. **L1 reorg recovery**: Recovery from an L1 reorg must preserve finalized L2 history. A block whose safety depended on displaced L1 data may be treated as safe only if its derivation is supported by the new canonical L1 chain. A recovered unsafe chain must not depend on an L1 origin known to have been displaced.
+10. **L1 reorg recovery**: Recovery from an L1 reorg must preserve finalized L2 history and may lower, but never raise, the safe head. A block whose safety depended on displaced L1 data may be treated as safe only if its derivation is supported by the new canonical L1 chain. A recovered unsafe chain must not depend on an L1 origin known to have been displaced.
