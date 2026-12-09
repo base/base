@@ -39,10 +39,7 @@ rules read nothing else.
   taken outside the newcomer's lane when possible. A base-fee move re-files only the
   transactions whose rank formula changes.
 - **Conditions.** Every condition is indexed by the value it reads and the threshold where its
-  truth flips, so a block visits only the conditions its changes flip. The ordered conditions
-  a transaction puts on one field merge into one interval (the highest lower bound, the lowest
-  upper bound), and an empty interval is refused, so a value change visits at most two ordered
-  conditions per field.
+  truth flips, so a block visits only the conditions its changes flip.
 - **Checks again.** When a block changes the code of a transaction's sender, or the rules
   (`Env::rules`) change, the transaction's check may answer differently. The pool removes it
   with `Removal::Resync`; the caller checks it again at the head and admits it, as a new

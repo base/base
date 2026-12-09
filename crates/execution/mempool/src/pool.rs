@@ -998,22 +998,18 @@ mod tests {
         );
     }
 
-    /// `Ge 10`, `Lt 20` and `Eq 15` on the block number merge into `[15, 16)`: the merge drops
-    /// the `Ge 10` threshold, so crossing it flips nothing.
+    /// Contradictory bounds on one value are not refused: the transaction parks and leaves at
+    /// its block bound, like any other that never becomes Ready.
     #[test]
-    fn ordered_conditions_on_one_field_merge_into_one_interval() {
+    fn contradictory_bounds_park_until_the_block_bound() {
         let (world, mut pool) = setup(Config::default(), &[ALICE]);
-        let at = |op, value: u64| Cond { subject: Subject::Number, op, value: U256::from(value) };
+        let x = Subject::Storage(StorageSlot { address: BOB, slot: U256::ZERO }, Field::FULL);
+        let cond = |subject, op, value: u64| Cond { subject, op, value: U256::from(value) };
         let mut tx = TestTx::new(0, ALICE, 0);
-        tx.conds = vec![at(Op::Ge, 10), at(Op::Lt, 20), at(Op::Eq, 15)];
-        admit(&world, &mut pool, &tx);
-        for number in [9, 10, 14] {
-            let fx = set_env(&mut pool, Env { number, ..world.env });
-            assert!(fx.moved.is_empty() && fx.removed.is_empty(), "number {number}");
-        }
-        let fx = set_env(&mut pool, Env { number: 15, ..world.env });
-        assert_eq!(fx.moved, vec![(tx_hash(0), Status::Ready)]);
-        let fx = set_env(&mut pool, Env { number: 16, ..world.env });
+        tx.conds = vec![cond(x, Op::Ge, 5), cond(x, Op::Le, 3), cond(Subject::Number, Op::Le, 20)];
+        assert_eq!(admit(&world, &mut pool, &tx), Admission::Held);
+        assert_eq!(status(&pool, 0).unwrap().0, Status::Parked);
+        let fx = set_env(&mut pool, Env { number: 21, ..world.env });
         assert_eq!(removed(&fx), vec![(tx_hash(0), Removal::Expired)]);
     }
 

@@ -2,7 +2,7 @@
 
 use alloy_primitives::{Address, B256, TxHash, U256};
 
-use crate::{Cond, CondRef, Key, LiveCond, Predicate, Prices, Test};
+use crate::{Cond, CondRef, Key, LiveCond, Predicate, Prices};
 
 /// Most user conditions one transaction may carry, after normalization: the pool numbers a
 /// transaction's conditions with a `u8`, its four built-in ones (base fee, gas, window start and
@@ -211,8 +211,7 @@ impl Facts {
     /// consistent.
     ///
     /// User conditions are stored in normal form (see [`Cond::predicates`]): one that holds for
-    /// every value is dropped and one that never holds is refused. The ordered tests on one field
-    /// are merged into one interval, refused if empty. The budget follows from the
+    /// every value is dropped and one that never holds is refused. The budget follows from the
     /// remaining conditions, so the caller cannot place a transaction in the wrong budget. The
     /// protocol window is not a user condition: it leaves the transaction in its budget.
     pub fn new(
@@ -249,49 +248,9 @@ impl Facts {
         if preds.len() > MAX_CONDITIONS {
             return Err(FactsError::TooManyConditions);
         }
-        let preds = Self::merge_intervals(preds)?;
         let budget = if preds.is_empty() { Budget::Regular } else { Budget::Validity };
         let size = size.saturating_add(preds.len() as u32 * COND_BYTES);
         Ok(Self { hash, size, slot, fees, charges, sponsored, window, preds, budget })
-    }
-
-    /// Merges the ordered tests on each field into one interval `[max NotBelow, min Below)`, so
-    /// a change of one value visits at most two ordered conditions per field it reads. Each
-    /// interval keeps the position of the first test it merges. An empty interval never holds.
-    fn merge_intervals(preds: Vec<Predicate>) -> Result<Vec<Predicate>, FactsError> {
-        let mut merged: Vec<Predicate> = Vec::with_capacity(preds.len());
-        for pred in preds {
-            let same = |other: &&mut Predicate| {
-                other.key == pred.key
-                    && other.field == pred.field
-                    && core::mem::discriminant(&other.test) == core::mem::discriminant(&pred.test)
-            };
-            match (merged.iter_mut().find(same), pred.test) {
-                (Some(other), Test::NotBelow(t)) => {
-                    if let Test::NotBelow(old) = other.test {
-                        other.test = Test::NotBelow(old.max(t));
-                    }
-                }
-                (Some(other), Test::Below(t)) => {
-                    if let Test::Below(old) = other.test {
-                        other.test = Test::Below(old.min(t));
-                    }
-                }
-                _ => merged.push(pred),
-            }
-        }
-        for low in &merged {
-            let Test::NotBelow(from) = low.test else { continue };
-            let empty = merged.iter().any(|high| {
-                high.key == low.key
-                    && high.field == low.field
-                    && matches!(high.test, Test::Below(to) if from >= to)
-            });
-            if empty {
-                return Err(FactsError::NeverHolds);
-            }
-        }
-        Ok(merged)
     }
 
     /// Transaction hash.
@@ -439,31 +398,6 @@ mod tests {
                 Test::Equal(U256::ONE)
             ]
         );
-    }
-
-    #[test]
-    fn ordered_tests_on_one_field_merge_into_one_interval() {
-        let sender = || Accounts::sender(ALICE, U256::ZERO);
-        let slot = StorageSlot { address: BOB, slot: U256::ZERO };
-        let subject = Subject::Storage(slot, Field::FULL);
-        let cond = |op, value: u64| Cond { subject, op, value: U256::from(value) };
-        let conds: Vec<Cond> = (0..MAX_CONDITIONS as u64 / 2)
-            .flat_map(|i| [cond(Op::Ge, i), cond(Op::Lt, 1_000 - i)])
-            .collect();
-        let last = MAX_CONDITIONS as u64 / 2 - 1;
-        let facts = facts_of(sender(), Window::ANY, &conds).unwrap();
-        let tests: Vec<Test> = facts.preds().iter().map(|pred| pred.test).collect();
-        let interval =
-            vec![Test::Below(U256::from(1_000 - last)), Test::NotBelow(U256::from(last))];
-        assert_eq!(tests, interval);
-
-        let other = Subject::Storage(slot, Field::new(0, 8).unwrap());
-        let other_field = Cond { subject: other, op: Op::Ge, value: U256::from(20) };
-        let facts = facts_of(sender(), Window::ANY, &[cond(Op::Lt, 10), other_field]).unwrap();
-        assert_eq!(facts.preds().len(), 2, "fields merge separately");
-
-        let empty = [cond(Op::Ge, 10), cond(Op::Lt, 10)];
-        assert_eq!(facts_of(sender(), Window::ANY, &empty), Err(FactsError::NeverHolds));
     }
 
     #[test]

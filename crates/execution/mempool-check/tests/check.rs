@@ -876,9 +876,14 @@ fn malformed_predicates_are_refused() {
     let validity = Validity { predicates: vec![predicates()[0], flashblock], signature: None };
     let submission = Submission { validity, ..submit(sign(&alice(), eip1559())) };
     assert_eq!(refuse(submission), Invalid::Validity(ValidityError::FlashblockIndex { index: 1 }));
-    let expiry = predicates()[3];
-    let never = Predicate::BlockNumber { op: Op::Gt, value: U256::from(20) };
-    let validity = Validity { predicates: vec![expiry, never], signature: None };
+    let never = Predicate::Storage {
+        address: BOB,
+        slot: U256::ZERO,
+        mask: U256::from(0xff),
+        op: Op::Gt,
+        value: U256::from(0xff),
+    };
+    let validity = Validity { predicates: vec![predicates()[3], never], signature: None };
     let submission = Submission { validity, ..submit(sign(&alice(), eip1559())) };
     assert_eq!(refuse(submission), Invalid::Facts(FactsError::NeverHolds));
 }
