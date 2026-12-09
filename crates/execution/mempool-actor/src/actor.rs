@@ -164,11 +164,12 @@ impl Actor {
         }
     }
 
-    /// Files the results of checks again. A batch checked at a head the pool has left is
-    /// checked again whatever its results, since they say nothing of the pool's head. At the
-    /// pool's head, a refusal removes the transaction if the pool still holds it waiting for
-    /// this check, and so does a failed state read: the node serves state at its head, so the
-    /// failure is a node fault. Each batch logs its refusals and failed reads in one line each.
+    /// Files the results of checks again: each transaction left the pool to be checked, and
+    /// comes back as a new arrival unless its check refuses it. A batch checked at a head the
+    /// pool has left is checked again whatever its results, since they say nothing of the
+    /// pool's head. A failed state read loses the batch: the node serves state at its head, so
+    /// the failure is a node fault. Each batch logs its refusals and failed reads in one line
+    /// each.
     fn rechecked(&mut self, batch: Rechecked) {
         if batch.at != self.pool.head() {
             self.rechecks.extend(batch.txs);
@@ -181,24 +182,26 @@ impl Actor {
                 for (tx, result) in batch.txs.iter().zip(results) {
                     match result {
                         Ok(checked) => {
-                            let (admission, fx) = self.pool.rechecked(checked);
+                            let (admission, fx) = self.pool.admit(checked);
                             match admission {
                                 Admission::Held => {}
                                 Admission::Stale => {
                                     unreachable!("the batch was checked at the pool's head")
                                 }
-                                Admission::NotNow(_) | Admission::Final(_) => refused += 1,
+                                Admission::NotNow(_) | Admission::Final(_) => {
+                                    refused += 1;
+                                    PoolEvents::refused(tx.hash());
+                                }
                             }
                             fxs.push(fx);
                         }
-                        Err(error) => {
-                            if let CheckError::State(error) = error {
-                                failed_reads += 1;
-                                read_error.get_or_insert(error);
-                            } else {
-                                refused += 1;
-                            }
-                            fxs.push(self.pool.refused(tx.hash()));
+                        Err(CheckError::State(error)) => {
+                            failed_reads += 1;
+                            read_error.get_or_insert(error);
+                        }
+                        Err(_) => {
+                            refused += 1;
+                            PoolEvents::refused(tx.hash());
                         }
                     }
                 }
@@ -206,11 +209,10 @@ impl Actor {
             Err(error) => {
                 failed_reads = batch.txs.len();
                 read_error = Some(error);
-                fxs.extend(batch.txs.iter().map(|tx| self.pool.refused(tx.hash())));
             }
         }
         if let Some(error) = read_error {
-            warn!(error = %error, txs = failed_reads, "state read failed at the pool's head: transactions checked again are refused");
+            warn!(error = %error, txs = failed_reads, "state read failed at the pool's head: transactions checked again are lost");
         }
         if refused > 0 {
             info!(txs = refused, "transactions refused when checked again");
@@ -303,7 +305,7 @@ impl Actor {
     }
 
     /// Acts on what a pool input did, once the read table has it: logs its alerts, queues the
-    /// transactions to check again, and returns the pooled transactions it consumed (included,
+    /// transactions it dropped to check again, and returns the pooled transactions it consumed (included,
     /// or whose slot another transaction took).
     fn react(&mut self, fx: Effects<PooledTx>) -> Vec<Arc<PooledTx>> {
         for alert in &fx.alerts {
@@ -319,7 +321,6 @@ impl Actor {
             };
             MempoolMetrics::alerts(kind).increment(1);
         }
-        self.rechecks.extend(fx.rechecks);
         let mut consumed = Vec::new();
         for removed in fx.removed {
             match removed.reason {

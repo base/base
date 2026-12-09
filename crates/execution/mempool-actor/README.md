@@ -13,7 +13,7 @@ its own. It starts an empty pool at the canonical head, one actor thread and the
 workers.
 
 The node serves state at every block it holds; a failed read is a node fault, logged once per
-batch, and the transactions whose check needed it are refused. A build on a parent the node no
+batch, and the transactions whose check needed it are refused or, checked again, lost. A build on a parent the node no
 longer holds in memory (reth starts one on any canonical ancestor a forkchoice update names)
 gets no pool transactions, and the pool stays where it is. A canonical head a reorg replaced before the pool read it is skipped: the pool follows
 the change that replaced it.
@@ -39,8 +39,8 @@ the change that replaced it.
   the pooled transactions an abandoned block included or whose slot it consumed.
 - **Check again.** A transaction is checked again, on the workers, when code lands on its
   sender's account, when a fork activation changes the rules, or when a reorg or a resync takes
-  it out of the pool. A pooled one stays pooled and Parked until its result is back, keeping
-  its place; a refusal removes it. A walk longer than 64 blocks, or through a block the node no
+  it out of the pool. The pool drops it meanwhile, and it returns as a new arrival unless its
+  check refuses it. A walk longer than 64 blocks, or through a block the node no
   longer holds, resyncs: the pool drops everything, restarts at the new head, and checks again
   every transaction it held or that an applied block consumed. A batch checked at a head the
   pool has left is checked again at once, whatever its results: a refusal counts only at the
