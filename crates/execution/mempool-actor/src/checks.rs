@@ -36,7 +36,8 @@ pub struct Jobs {
 
 /// The queue in front of the check workers, rechecks first. It has no bound of its own: each
 /// caller waits for its verdicts before it submits more (one call in flight per ingress, one
-/// page at a time per loading peer), and rechecks are bounded by the pool.
+/// page at a time per loading peer), a worker skips the job of a caller that stopped waiting,
+/// and rechecks are bounded by the pool.
 #[derive(Debug, Default)]
 pub struct CheckQueue {
     jobs: Mutex<Jobs>,
@@ -114,6 +115,10 @@ impl Worker {
     pub fn run(self) {
         while let Some(job) = self.shared.checks.next() {
             match job {
+                // Its caller gave up, at its timeout or on a disconnect: nobody would use the
+                // verdicts, and the caller's own recovery (a gap, a reload) sends the
+                // transactions again if still wanted.
+                CheckJob::Submit { reply, .. } if reply.is_closed() => {}
                 CheckJob::Submit { txs, received, reply } => {
                     let _ = reply.send(self.check(txs, received));
                 }
