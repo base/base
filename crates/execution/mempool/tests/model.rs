@@ -26,8 +26,6 @@ const LIMIT: u128 = 1 << 120;
 enum Check {
     /// The fee cap covers the base fee.
     BaseFee(u128),
-    /// The gas limit fits in a block.
-    Gas(u64),
     /// The block is at or after this time.
     After(u64),
     /// The block is at or before this time.
@@ -56,7 +54,6 @@ impl Check {
         let env = &world.env;
         match *self {
             Self::BaseFee(cap) => u128::from(env.base_fee) <= cap,
-            Self::Gas(gas) => env.tx_gas_limit >= gas,
             Self::After(time) => env.timestamp_ms >= time,
             Self::Until(time) => env.timestamp_ms <= time,
             Self::User(cond) => compare(read(cond.subject, world), cond.op, cond.value),
@@ -147,7 +144,7 @@ impl ModelTx {
 
 fn checks(tx: &TestTx) -> Vec<Check> {
     let until = tx.window.last_ms;
-    [Check::BaseFee(tx.max_fee), Check::Gas(tx.gas), Check::After(tx.window.first_ms)]
+    [Check::BaseFee(tx.max_fee), Check::After(tx.window.first_ms)]
         .into_iter()
         .chain((until != u64::MAX).then_some(Check::Until(until)))
         .chain(tx.conds.iter().filter(|cond| !always(cond)).copied().map(Check::User))
@@ -565,7 +562,6 @@ const ADDRESSES: [Address; 4] = [
 ];
 const CONTRACT: Address = Address::repeat_byte(0xee);
 const BALANCES: [u64; 5] = [0, 1_000_000, 3_000_000, 10_000_000, 1_000_000_000_000];
-const GAS_LIMITS: [u64; 3] = [30_000_000, 21_000, 20_000];
 
 fn slot(index: u64) -> StorageSlot {
     StorageSlot { address: CONTRACT, slot: U256::from(index) }
@@ -629,7 +625,6 @@ struct EnvSpec {
     time_ms: u64,
     l1: u64,
     operator: u64,
-    gas_limit: usize,
     rules: bool,
 }
 
@@ -741,15 +736,13 @@ fn env_spec() -> impl Strategy<Value = EnvSpec> {
         0..5_000u64,
         0..2_000u64,
         prop_oneof![3 => Just(0u64), 1 => 1..20u64],
-        prop_oneof![4 => Just(0usize), 1 => 1..GAS_LIMITS.len()],
         prop::bool::weighted(0.2),
     )
-        .prop_map(|(base_fee, time_ms, l1, operator, gas_limit, rules)| EnvSpec {
+        .prop_map(|(base_fee, time_ms, l1, operator, rules)| EnvSpec {
             base_fee,
             time_ms,
             l1,
             operator,
-            gas_limit,
             rules,
         })
 }
@@ -1048,7 +1041,6 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 world.env = Env {
                     base_fee: spec.base_fee,
                     timestamp_ms: world.env.timestamp_ms + spec.time_ms,
-                    tx_gas_limit: GAS_LIMITS[spec.gas_limit],
                     prices,
                     rules: world.env.rules + u64::from(spec.rules),
                     ..world.env

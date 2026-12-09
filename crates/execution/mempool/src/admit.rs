@@ -28,8 +28,8 @@ pub struct Newcomer {
 }
 
 impl Newcomer {
-    /// The conditions the pool adds to a transaction: its fee cap against the base fee, its gas
-    /// against the block, and its protocol window. A validity transaction's end is its
+    /// The conditions the pool adds to a transaction: its fee cap against the base fee, and its
+    /// protocol window. A validity transaction's end is its
     /// block-number bound, a user condition the check requires.
     pub fn builtins(facts: &Facts) -> impl Iterator<Item = (Predicate, CondKind)> + use<> {
         let pred = |key, test| Predicate { key, field: Field::FULL, test };
@@ -37,12 +37,10 @@ impl Newcomer {
         let fees = facts.fees();
         let window = facts.window();
         let base_fee = pred(Key::BaseFee, Test::Below(U256::from(fees.max_fee_per_gas) + one));
-        let gas = pred(Key::TxGasLimit, Test::NotBelow(U256::from(fees.gas_limit)));
         let first = pred(Key::Timestamp, Test::NotBelow(U256::from(window.first_ms)));
         let last = pred(Key::Timestamp, Test::Below(U256::from(window.last_ms) + one));
         [
             Some((base_fee, CondKind::BaseFee)),
-            Some((gas, CondKind::Builtin)),
             (window.first_ms > 0).then_some((first, CondKind::Builtin)),
             (window.last_ms != u64::MAX).then_some((last, CondKind::Builtin)),
         ]

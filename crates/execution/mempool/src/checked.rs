@@ -69,7 +69,7 @@ impl Reads {
             Key::Storage(slot) => {
                 self.storage.iter().find(|(read, _)| *read == slot).map(|(_, value)| *value)
             }
-            Key::Timestamp | Key::Number | Key::BaseFee | Key::TxGasLimit => None,
+            Key::Timestamp | Key::Number | Key::BaseFee => None,
         }
     }
 }

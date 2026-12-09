@@ -155,14 +155,8 @@ pub struct World {
 impl World {
     /// A chain at block zero, with no rollup fees.
     pub fn new() -> Self {
-        let env = Env {
-            number: 1,
-            timestamp_ms: 2_000,
-            base_fee: 10,
-            tx_gas_limit: 30_000_000,
-            prices: Prices::ZERO,
-            rules: 0,
-        };
+        let env =
+            Env { number: 1, timestamp_ms: 2_000, base_fee: 10, prices: Prices::ZERO, rules: 0 };
         Self {
             head: BlockNumHash { number: 0, hash: B256::ZERO },
             env,

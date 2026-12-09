@@ -13,8 +13,6 @@ use base_mempool_check::PooledTx;
 pub struct BuildAttributes {
     /// The block's timestamp, in milliseconds.
     pub timestamp_ms: u64,
-    /// Most gas one transaction can use: the block gas limit less the system transactions.
-    pub tx_gas_limit: u64,
 }
 
 /// The Ready transactions at a parent block. The Parked transactions the block's own writes can

@@ -55,8 +55,6 @@ pub struct Env {
     pub timestamp_ms: u64,
     /// Its base fee per gas.
     pub base_fee: u64,
-    /// Most gas one transaction can use: the block gas limit less the system transactions.
-    pub tx_gas_limit: u64,
     /// Rollup fee prices.
     pub prices: Prices,
     /// Which rules the block runs under, as an opaque id (its network upgrade). A check reads
@@ -71,11 +69,10 @@ impl Env {
             Key::Timestamp => Some(U256::from(self.timestamp_ms)),
             Key::Number => Some(U256::from(self.number)),
             Key::BaseFee => Some(U256::from(self.base_fee)),
-            Key::TxGasLimit => Some(U256::from(self.tx_gas_limit)),
             Key::Balance(_) | Key::Nonce(_) | Key::Storage(_) => None,
         }
     }
 
     /// The environment keys, for applying a change of environment.
-    pub const KEYS: [Key; 4] = [Key::Timestamp, Key::Number, Key::BaseFee, Key::TxGasLimit];
+    pub const KEYS: [Key; 3] = [Key::Timestamp, Key::Number, Key::BaseFee];
 }

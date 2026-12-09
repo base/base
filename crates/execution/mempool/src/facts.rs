@@ -5,9 +5,9 @@ use alloy_primitives::{Address, B256, TxHash, U256};
 use crate::{Cond, CondRef, Key, LiveCond, Predicate, Prices};
 
 /// Most user conditions one transaction may carry, after normalization: the pool numbers a
-/// transaction's conditions with a `u8`, its four built-in ones (base fee, gas, window start and
+/// transaction's conditions with a `u8`, its three built-in ones (base fee, window start and
 /// end) first. The builder RPC sets the bound users meet, well below this one.
-pub const MAX_CONDITIONS: usize = u8::MAX as usize + 1 - 4;
+pub const MAX_CONDITIONS: usize = u8::MAX as usize + 1 - 3;
 
 /// Bytes one user condition holds in the pool beyond the transaction's encoding: its live state
 /// and its entry in the condition index. A transaction's size counts them, so the validity byte

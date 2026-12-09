@@ -99,8 +99,6 @@ pub enum Key {
     Number,
     /// Base fee of the next block.
     BaseFee,
-    /// Most gas one transaction of the next block can use.
-    TxGasLimit,
 }
 
 impl Key {

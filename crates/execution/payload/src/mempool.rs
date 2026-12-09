@@ -192,7 +192,7 @@ impl<'a> MempoolSelection<'a> {
                     }
                     Key::Storage(slot) => db.storage(slot.address, slot.slot)?,
                     // Candidates carry conditions on state keys only.
-                    Key::Timestamp | Key::Number | Key::BaseFee | Key::TxGasLimit => continue,
+                    Key::Timestamp | Key::Number | Key::BaseFee => continue,
                 };
                 pred.holds(value)
             } else {
@@ -219,14 +219,8 @@ where
     ChainSpec: reth_chainspec::EthChainSpec + Upgrades,
     Attrs: Attributes<Transaction = TxTy<Evm::Primitives>>,
 {
-    /// What a mempool build of this block sets once `info` is in it: the block's timestamp in
-    /// milliseconds, and the gas `block_gas_limit` leaves for pool transactions.
-    pub fn mempool_attributes<Builder>(
-        &self,
-        info: &ExecutionInfo,
-        block_gas_limit: u64,
-        builder: &mut Builder,
-    ) -> BuildAttributes
+    /// What a mempool build of this block sets: the block's timestamp in milliseconds.
+    pub fn mempool_attributes<Builder>(&self, builder: &mut Builder) -> BuildAttributes
     where
         Builder: BlockBuilder<Primitives = Evm::Primitives>,
         <<Builder::Executor as BlockExecutor>::Evm as AlloyEvm>::DB: Database,
@@ -243,7 +237,6 @@ where
         BuildAttributes {
             timestamp_ms: BaseTime { timestamp_millis_part }
                 .timestamp_ms(self.attributes().timestamp()),
-            tx_gas_limit: block_gas_limit.saturating_sub(info.cumulative_gas_used),
         }
     }
 
@@ -282,7 +275,7 @@ where
         let block_timestamp = self.attributes().timestamp();
 
         let parent = self.parent().hash();
-        let attributes = self.mempool_attributes(info, block_gas_limit, builder);
+        let attributes = self.mempool_attributes(builder);
         let Some(view) = mempool.build(parent, attributes) else {
             return Ok(None);
         };
