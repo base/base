@@ -8,7 +8,7 @@ use base_execution_payload_builder::MempoolSelection;
 use base_mempool::{Key, Op, StorageSlot};
 use base_mempool_actor::{
     ChainSource, Mempool, MempoolConfig, Verdict,
-    test_utils::{CHAIN_ID, GWEI, MemoryChain, hash_of, signer, transfer, with_predicates},
+    test_utils::{CHAIN_ID, EXPIRY, GWEI, MemoryChain, hash_of, signer, transfer, with_predicates},
 };
 use base_mempool_check::{Predicate, test_utils::MemoryState};
 use revm::database::{CacheDB, EmptyDB};
@@ -40,11 +40,13 @@ fn toggling_a_key_wakes_each_waiting_transaction_once() {
         value: U256::from(1),
     };
     let mut txs: Vec<_> = (0..WAITING)
-        .map(|n| with_predicates(transfer(&signer(n), 0, 2 * GWEI, GWEI), vec![equals_one(7)]))
+        .map(|n| {
+            with_predicates(transfer(&signer(n), 0, 2 * GWEI, GWEI), vec![equals_one(7), EXPIRY])
+        })
         .collect();
     let two_unmet = with_predicates(
         transfer(&signer(WAITING), 0, 2 * GWEI, GWEI),
-        vec![equals_one(7), equals_one(8)],
+        vec![equals_one(7), equals_one(8), EXPIRY],
     );
     txs.push(two_unmet.clone());
     let verdicts = Runtime::new().unwrap().block_on(mempool.submit(txs));
