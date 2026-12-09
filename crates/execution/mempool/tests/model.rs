@@ -376,11 +376,14 @@ impl Model {
 
         let mut victims: Vec<usize> = Vec::new();
         let frees = |victims: &[usize], i: usize| Some(i) == replaced || victims.contains(&i);
-        for account in accounts(tx) {
+        for (role, account) in accounts(tx).into_iter().enumerate() {
             let named: Vec<usize> = (0..self.txs.len())
-                .filter(|i| accounts(&self.txs[*i].tx).contains(&account) && !frees(&victims, *i))
+                .filter(|i| accounts(&self.txs[*i].tx).get(role) == Some(&account))
+                .filter(|i| !frees(&victims, *i))
                 .collect();
-            if named.len() < self.config.max_account_txs.get() {
+            let cap =
+                if role == 0 { self.config.max_account_txs } else { self.config.max_sponsor_txs };
+            if named.len() < cap.get() {
                 continue;
             }
             if !standing.0 {
@@ -805,6 +808,7 @@ fn config() -> Config {
         regular: BudgetLimits { max_count: 6, max_bytes: 1_000 },
         validity: BudgetLimits { max_count: 4, max_bytes: 700 + 8 * COND_BYTES as usize },
         max_account_txs: 3.try_into().unwrap(),
+        max_sponsor_txs: 4.try_into().unwrap(),
         replacement_bump_percent: 10,
         max_eviction_scan: 6,
     }
