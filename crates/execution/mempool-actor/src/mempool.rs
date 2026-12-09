@@ -18,7 +18,7 @@ use tokio::sync::{Notify, oneshot};
 
 use crate::{
     Actor, BuildAttributes, BuildView, ChainSource, CheckJob, CheckQueue, Later, Mailbox,
-    MempoolMetrics, PoolEvents, ReadTable, Report, TxRecord, Verdict, Waiters, Worker,
+    MempoolMetrics, ReadTable, Report, TxRecord, Verdict, Waiters, Worker,
 };
 
 /// Configuration of the mempool.
@@ -101,8 +101,6 @@ pub struct Shared {
     pub(crate) loaded: AtomicBool,
     /// Asks for a reload of the peers' pools: see [`Mempool::ask_reload`].
     pub(crate) reload: Notify,
-    /// The pool's journal.
-    pub(crate) events: PoolEvents,
 }
 
 impl fmt::Debug for Shared {
@@ -185,7 +183,6 @@ impl Mempool {
             check: Check::new(config.check),
             loaded: AtomicBool::new(false),
             reload: Notify::new(),
-            events: PoolEvents,
         });
         MempoolMetrics::loaded().set(0.0);
         let actor = Actor::new(Arc::clone(&shared), config.pool, config.max_build_txs, head);

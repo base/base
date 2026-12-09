@@ -8,7 +8,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     AdmitRequest, BuildRequest, BuildView, Candidate, ChainBlock, Mempool, MempoolMetrics, Message,
-    Rechecked, Report, Shared,
+    PoolEvents, Rechecked, Report, Shared,
 };
 
 /// A block the pool applied, with the pooled transactions it removed by consuming their slot,
@@ -168,7 +168,7 @@ impl Actor {
         }
         let _ = request.reply.send(admissions);
         for fx in fxs {
-            self.shared.events.record(&fx, true);
+            PoolEvents::record(&fx, true);
             self.react(fx);
         }
     }
@@ -226,7 +226,7 @@ impl Actor {
         }
         self.shared.table.apply(&fxs);
         for fx in fxs {
-            self.shared.events.record(&fx, false);
+            PoolEvents::record(&fx, false);
             self.react(fx);
         }
     }
@@ -307,7 +307,7 @@ impl Actor {
     /// Returns the pooled transactions it consumed.
     fn absorb(&mut self, fx: Effects<PooledTx>) -> Vec<Arc<PooledTx>> {
         self.shared.table.apply(slice::from_ref(&fx));
-        self.shared.events.record(&fx, false);
+        PoolEvents::record(&fx, false);
         self.react(fx)
     }
 
