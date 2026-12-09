@@ -199,15 +199,20 @@ pub fn create_test_db(config: NodeConfig<BaseChainSpec>) -> Arc<TempDatabase<Dat
     Arc::new(TempDatabase::new(db, path))
 }
 
+/// The most a test node's database grows by default: enough for short tests.
+pub const TEST_DB_MAX_SIZE: usize = 4 * MEGABYTE;
+
 /// Creates a persistent MDBX [`DatabaseEnv`] in a fresh temporary directory.
 ///
 /// Unlike [`create_test_db`], this returns the concrete `DatabaseEnv` (not wrapped in
 /// [`TempDatabase`]) so the resulting node matches the production database type used by the node
 /// builder's type bounds. This is required when applying node extensions whose hooks are typed
 /// against the concrete node types. The returned [`PathBuf`] is the temporary directory backing the
-/// database; the caller is responsible for removing it once the database has been dropped.
+/// database; the caller is responsible for removing it once the database has been dropped. The
+/// database may grow up to `max_size` bytes, such as [`TEST_DB_MAX_SIZE`].
 pub fn create_test_db_env(
     config: NodeConfig<BaseChainSpec>,
+    max_size: usize,
 ) -> eyre::Result<(DatabaseEnv, PathBuf)> {
     let root = reth_db::test_utils::tempdir_path();
     let path = reth_node_core::dirs::MaybePlatformPath::<DataDirPath>::from(root.clone());
@@ -218,8 +223,8 @@ pub fn create_test_db_env(
         data_dir.db().as_path(),
         DatabaseArguments::new(ClientVersion::default())
             .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Unbounded))
-            .with_geometry_max_size(Some(4 * MEGABYTE))
-            .with_growth_step(Some(4 * KILOBYTE)),
+            .with_geometry_max_size(Some(max_size))
+            .with_growth_step(Some((max_size / 1024).max(4 * KILOBYTE))),
     )?;
     Ok((db, root))
 }
