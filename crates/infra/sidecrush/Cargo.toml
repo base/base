@@ -18,10 +18,10 @@ tracing = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 alloy-pubsub = { workspace = true }
-alloy-provider = { workspace = true, features = ["pubsub", "ws"] }
 alloy-rpc-types-eth = { workspace = true, features = ["std"] }
 alloy-transport = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time", "macros"] }
+alloy-provider = { workspace = true, features = ["pubsub", "reqwest-default-tls", "ws"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }

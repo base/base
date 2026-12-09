@@ -5,7 +5,9 @@
 
 use std::time::Instant;
 
+use alloy_rpc_types_engine::PayloadStatusEnum;
 use base_common_rpc_types_engine::BaseExecutionPayloadEnvelope;
+use base_consensus_engine::{InsertTaskError, SynchronizeTaskError};
 use base_protocol::L2BlockInfo;
 use tracing::Instrument;
 
@@ -124,6 +126,23 @@ impl PayloadSealer {
     pub fn matches_inserted_head(&self, head: L2BlockInfo) -> bool {
         self.envelope.execution_payload.block_number() == head.block_info.number
             && self.envelope.execution_payload.block_hash() == head.block_info.hash
+    }
+
+    /// Returns whether a failed insert of this payload can never succeed: `engine_newPayload`
+    /// returned `INVALID`, the forkchoice update returned `InvalidForkchoiceState` or a
+    /// status other than `VALID` or `SYNCING`, or `unsafe_head` is neither this payload nor its
+    /// parent.
+    pub fn is_uninsertable(&self, error: &InsertTaskError, unsafe_head: L2BlockInfo) -> bool {
+        let payload = &self.envelope.execution_payload;
+        let head = unsafe_head.block_info.hash;
+        matches!(
+            error,
+            InsertTaskError::UnexpectedPayloadStatus(PayloadStatusEnum::Invalid { .. })
+                | InsertTaskError::ForkchoiceUpdateFailed(
+                    SynchronizeTaskError::InvalidForkchoiceState
+                        | SynchronizeTaskError::UnexpectedPayloadStatus(_)
+                )
+        ) || (head != payload.parent_hash() && head != payload.block_hash())
     }
 
     /// Performs one step of the seal pipeline.

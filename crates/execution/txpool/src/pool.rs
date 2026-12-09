@@ -1425,20 +1425,25 @@ where
                 }
                 // An incumbent from another store stays pooled there until the
                 // newcomer survives eviction below, so its reservation is only
-                // released then; until that point both are reserved, which
-                // `insert_forced` allows.
+                // released then. Defer the newcomer's forced admission to the
+                // same point so the released reservation frees its balance-book
+                // headroom before `insert_forced` reserves the newcomer.
                 let cross_store_incumbent = tracked_replaced.filter(|_| outcome.replaced.is_none());
-                match (tracked_replaced, admission) {
+                let deferred_cross_store_admission = match (tracked_replaced, admission) {
                     (Some(replaced), Some(admission)) => {
-                        if cross_store_incumbent.is_none() {
+                        if cross_store_incumbent.is_some() {
+                            Some(admission)
+                        } else {
                             guard.release(&replaced);
+                            guard.insert_forced(admission);
+                            None
                         }
-                        guard.insert_forced(admission);
                     }
                     (Some(replaced), None) => {
                         if cross_store_incumbent.is_none() {
                             guard.release(&replaced);
                         }
+                        None
                     }
                     (None, Some(admission)) => {
                         if let Err(rejection) = guard.try_admit(admission) {
@@ -1450,9 +1455,10 @@ where
                             );
                             return Err(Self::limit_rejection_error(hash, rejection));
                         }
+                        None
                     }
-                    (None, None) => {}
-                }
+                    (None, None) => None,
+                };
                 let mut evicted = pool.evict_over_capacity();
                 for transaction in &evicted {
                     guard.release(transaction.hash());
@@ -1465,6 +1471,9 @@ where
                 let discarded_on_insert = discarded_tx.is_some();
                 if !discarded_on_insert && let Some(incumbent) = cross_store_incumbent {
                     guard.release(&incumbent);
+                    if let Some(admission) = deferred_cross_store_admission {
+                        guard.insert_forced(admission);
+                    }
                 }
                 drop(guard);
                 let survived = |moved: &Arc<ValidPoolTransaction<T>>| {
@@ -3279,6 +3288,7 @@ mod tests {
         max_tx_gas_limit: Option<u64>,
         minimum_priority_fee: Option<u128>,
         tx_fee_cap: u128,
+        allowlisted_payers: Vec<Address>,
     }
 
     impl Default for PoolPolicies {
@@ -3289,6 +3299,7 @@ mod tests {
                 max_tx_gas_limit: None,
                 minimum_priority_fee: None,
                 tx_fee_cap: 1_000_000_000_000_000_000,
+                allowlisted_payers: Vec::new(),
             }
         }
     }
@@ -3339,7 +3350,8 @@ mod tests {
                 let validator =
                     BaseTransactionValidator::with_block_info(inner, BaseL1BlockInfo::default())
                         .require_l1_data_gas_fee(l1_fees)
-                        .with_max_tx_gas_limit(policies.max_tx_gas_limit);
+                        .with_max_tx_gas_limit(policies.max_tx_gas_limit)
+                        .with_allowlisted_payers(policies.allowlisted_payers.iter().copied());
                 let header = alloy_consensus::Header {
                     timestamp: INTEGRATION_POOL_NOW_SECS,
                     ..Default::default()
@@ -6383,6 +6395,38 @@ mod tests {
         assert_gone(&pool, incumbent);
         assert!(pool.guard.read().contains(&replacement));
         assert!(!pool.guard.read().contains(&incumbent));
+    }
+
+    #[tokio::test]
+    async fn cross_store_same_payer_replacement_stays_booked_in_payer_balance_book() {
+        let signer = signer();
+        let (pool, client) = build_integration_pool_with_policies(PoolPolicies {
+            allowlisted_payers: vec![signer.address()],
+            ..Default::default()
+        });
+        let channel = U256::from(3);
+        let incumbent_tx = self_paid_eoa_base_tx(&signer, channel, 0, 0, 1_000);
+        let replacement_tx = validity_base_tx(&signer, channel, 0, 1_200);
+        let over_budget_tx = self_paid_eoa_base_tx(&signer, U256::from(4), 0, 0, 1_000);
+        // Balance fits either incumbent (1.0B) or replacement (1.2B), but not both together, and
+        // not replacement plus a second 1.0B transaction on another channel.
+        let balance = *replacement_tx.cost() + U256::from(300_000_000u64);
+        client.add_account(signer.address(), ExtendedAccount::new(0, balance));
+
+        let incumbent = add(&pool, incumbent_tx).await;
+        assert_store(&pool, incumbent, PoolStore::Sidecar);
+
+        let replacement = add(&pool, replacement_tx).await;
+        assert_store(&pool, replacement, PoolStore::Validity);
+        assert_gone(&pool, incumbent);
+
+        let error = add_err(&pool, over_budget_tx).await;
+        assert!(
+            matches!(error, PoolErrorKind::Other(_))
+                && error.to_string().contains("payer cannot fund another Base transaction"),
+            "{error:?}"
+        );
+        assert!(pool.guard.read().contains(&replacement));
     }
 
     #[tokio::test]

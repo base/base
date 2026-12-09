@@ -9,7 +9,9 @@ use base_proof_rpc::{RollupProvider, RpcError};
 use futures::{StreamExt, TryStreamExt, stream};
 use tracing::{debug, info, warn};
 
-use crate::{driver::RecoveredState, error::ProposerError, proposal_intervals::IntervalResolver};
+use crate::{
+    Metrics, driver::RecoveredState, error::ProposerError, proposal_intervals::IntervalResolver,
+};
 
 /// Runtime settings for proposer recovery.
 #[derive(Debug, Clone, Copy)]
@@ -70,6 +72,7 @@ impl ProofRecovery {
             Ok(status) => status,
             Err(e) => {
                 warn!(error = %e, "Failed to fetch sync status, retrying next tick");
+                Metrics::errors_total(ProposerError::Rpc(e).metric_label()).increment(1);
                 return None;
             }
         };
@@ -79,6 +82,7 @@ impl ProofRecovery {
             Ok(s) => s,
             Err(e) => {
                 warn!(error = %e, "Failed to recover onchain state, retrying next tick");
+                Metrics::errors_total(e.metric_label()).increment(1);
                 return None;
             }
         };
@@ -327,9 +331,21 @@ mod tests {
     };
 
     use alloy_primitives::{Address, B256};
+    #[cfg(feature = "metrics")]
+    use async_trait::async_trait;
+    #[cfg(feature = "metrics")]
+    use base_common_genesis::RollupConfig;
+    #[cfg(feature = "metrics")]
+    use base_optimism_rpc::{OutputAtBlock, SyncStatus};
     use base_proof_contracts::AnchorRoot;
+    #[cfg(feature = "metrics")]
+    use base_proof_rpc::RpcResult;
+    #[cfg(feature = "metrics")]
+    use metrics_util::debugging::DebuggingRecorder;
 
     use super::*;
+    #[cfg(feature = "metrics")]
+    use crate::test_utils::recorded_error_counts;
     use crate::{
         proposal_intervals::Intervals,
         test_utils::{
@@ -1037,5 +1053,94 @@ mod tests {
         assert_eq!(state.l2_block_number, TEST_BLOCK_INTERVAL);
         assert_eq!(state.parent_address, alt_anchor_game);
         assert_eq!(state.output_root, alt_anchor_root.root);
+    }
+
+    #[cfg(feature = "metrics")]
+    struct FailingSyncStatusRollup;
+
+    #[cfg(feature = "metrics")]
+    #[async_trait]
+    impl RollupProvider for FailingSyncStatusRollup {
+        async fn rollup_config(&self) -> RpcResult<RollupConfig> {
+            unimplemented!()
+        }
+        async fn sync_status(&self) -> RpcResult<SyncStatus> {
+            Err(RpcError::Connection("mock sync_status failure".into()))
+        }
+        async fn output_at_block(&self, _: u64) -> RpcResult<OutputAtBlock> {
+            unimplemented!()
+        }
+        async fn fresh_output_at_block(&self, _: u64) -> RpcResult<OutputAtBlock> {
+            unimplemented!()
+        }
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn try_recover_and_plan_records_error_metrics() {
+        let recorder = DebuggingRecorder::new();
+
+        ::metrics::with_local_recorder(&recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                // 1. sync_status failure -> "rpc"
+                let sync_fail = ProofRecovery::new(
+                    ProofRecoveryConfig {
+                        game_type: TEST_GAME_TYPE,
+                        anchor_state_registry_address: Address::ZERO,
+                        scan_concurrency: 8,
+                    },
+                    Arc::new(FailingSyncStatusRollup),
+                    Arc::new(MockAnchorStateRegistry {
+                        anchor_root: test_anchor_root(TEST_ANCHOR_BLOCK),
+                        anchor_game: Address::ZERO,
+                    }),
+                    Arc::new(MockDisputeGameFactory::default()),
+                    test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
+                );
+                let mut cache_none = None;
+                assert!(sync_fail.try_recover_and_plan(&mut cache_none).await.is_none());
+
+                // 2. interval resolution failure inside forward_walk -> "contract"
+                let interval_fail = recovery_with_intervals(
+                    MockDisputeGameFactory::default(),
+                    HashMap::new(),
+                    test_anchor_root(TEST_ANCHOR_BLOCK),
+                    Address::ZERO,
+                    test_fixed_interval_resolver(0, 50),
+                    None,
+                );
+                let mut cache_none = None;
+                assert!(interval_fail.try_recover_and_plan(&mut cache_none).await.is_none());
+
+                // 3. recover_latest_state failure -> "contract"
+                let (mut factory, output_roots) = game_chain(1);
+                factory.games_should_fail = true;
+                let recover_fail = ProofRecovery::new(
+                    ProofRecoveryConfig {
+                        game_type: TEST_GAME_TYPE,
+                        anchor_state_registry_address: Address::ZERO,
+                        scan_concurrency: 8,
+                    },
+                    Arc::new(MockRollupClient {
+                        sync_status: test_sync_status(TEST_BLOCK_INTERVAL, B256::ZERO),
+                        output_roots,
+                        max_safe_block: None,
+                    }),
+                    Arc::new(MockAnchorStateRegistry {
+                        anchor_root: test_anchor_root(TEST_ANCHOR_BLOCK),
+                        anchor_game: Address::ZERO,
+                    }),
+                    Arc::new(factory),
+                    test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
+                );
+                let mut cache_none = None;
+                assert!(recover_fail.try_recover_and_plan(&mut cache_none).await.is_none());
+            });
+        });
+
+        let errors = recorded_error_counts(&recorder);
+        assert_eq!(errors.get("rpc").copied().unwrap_or(0), 1);
+        assert_eq!(errors.get("contract").copied().unwrap_or(0), 2);
     }
 }

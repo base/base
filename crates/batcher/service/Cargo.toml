@@ -16,7 +16,6 @@ url.workspace = true
 eyre.workspace = true
 backon.workspace = true
 futures.workspace = true
-reqwest.workspace = true
 tokio-util.workspace = true
 async-trait.workspace = true
 base-retry.workspace = true
@@ -32,6 +31,7 @@ base-batcher-source.workspace = true
 base-batcher-encoder.workspace = true
 metrics = { workspace = true, optional = true }
 tracing = { workspace = true, features = ["std"] }
+reqwest = { workspace = true, default-features = true }
 derive_more = { workspace = true, features = ["debug"] }
 base-runtime = { workspace = true, features = ["tokio"] }
 alloy-rpc-types-eth = { workspace = true, features = ["std"] }

@@ -171,6 +171,8 @@ pub enum ResetReason {
     Admin,
     /// A shadow sequencer is beginning a new private production cycle.
     ShadowCycle,
+    /// Inserting a sealed payload failed with an invalid or unexpected forkchoice state.
+    InsertForkchoiceInvalid,
 }
 
 impl ResetReason {
@@ -185,6 +187,7 @@ impl ResetReason {
             Self::SequencerStartup => "sequencer_startup",
             Self::Admin => "admin",
             Self::ShadowCycle => "shadow_cycle",
+            Self::InsertForkchoiceInvalid => "insert_forkchoice_invalid",
         }
     }
 }

@@ -362,7 +362,7 @@ async fn searcher_reactions(early_broadcast: bool) -> Result<Vec<Reaction>> {
         SequencerEngineRequestCoordinator::new(
             processor,
             NodeOperatingMode::Sequencer,
-            None,
+            false,
             false,
             unsafe_head_tx,
         ),

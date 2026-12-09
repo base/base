@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use alloy_primitives::bytes;
+use alloy_primitives::{B256, Bytes, bytes, keccak256};
+use base_common_consensus::Predeploys;
+use base_common_evm::L1BlockInfo;
 use base_execution_chainspec::BaseChainSpec;
 use base_node_runner::test_utils::TestHarness;
 use base_test_utils::{Account, build_test_genesis};
@@ -126,5 +128,54 @@ async fn simulation_runs_on_the_state_of_the_reported_parent() -> eyre::Result<(
         assert_eq!(simulated["calls"][0]["status"], "0x1");
         assert_eq!(simulated["calls"][0]["returnData"], json!(return_data));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn simulation_da_footprint_scales_with_calldata() -> eyre::Result<()> {
+    const DA_FOOTPRINT_GAS_SCALAR: u16 = 400;
+    let harness = TestHarness::builder()
+        .with_chain_spec(Arc::new(BaseChainSpec::from_genesis(build_test_genesis())))
+        .build()
+        .await?;
+    let client = harness.rpc_client()?;
+    let mut scalars = [0u8; 32];
+    scalars[L1BlockInfo::DA_FOOTPRINT_GAS_SCALAR_OFFSET..][..2]
+        .copy_from_slice(&DA_FOOTPRINT_GAS_SCALAR.to_be_bytes());
+    let large_input: Bytes = (0..64u8).flat_map(|i| keccak256([i]).0).collect();
+    let call = |input: Bytes| {
+        json!({
+            "from": Account::Alice.address(),
+            "to": Account::Bob.address(),
+            "gas": "0x30d40",
+            "input": input,
+        })
+    };
+    let response: Value = client
+        .request(
+            "eth_simulateV1",
+            json!([{
+        "blockStateCalls": [
+            {
+                "stateOverrides": { (Predeploys::L1_BLOCK_INFO.to_string()): { "stateDiff": {
+                    (B256::from(L1BlockInfo::DA_FOOTPRINT_GAS_SCALAR_SLOT).to_string()): B256::from(scalars)
+                } } },
+                "calls": [call(Bytes::new())]
+            },
+            { "calls": [call(large_input)] }
+        ]
+    }, "latest"]),
+        )
+        .await?;
+    let blocks = response.as_array().unwrap();
+    assert_eq!(blocks.len(), 2);
+    let blob_gas_used = |block: &Value| {
+        u64::from_str_radix(block["blobGasUsed"].as_str().unwrap().trim_start_matches("0x"), 16)
+            .unwrap()
+    };
+    let small = blob_gas_used(&blocks[0]);
+    let large = blob_gas_used(&blocks[1]);
+    assert!(small > 0);
+    assert!(large > small, "large calldata blobGasUsed {large} must exceed {small}");
     Ok(())
 }
