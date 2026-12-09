@@ -113,7 +113,7 @@ harness = false
 default = [ "metrics" ]
 client = [
 	"jsonrpsee/async-client",
-	"jsonrpsee/client",
+	"jsonrpsee/client-core",
 	"reth-rpc-eth-api/client",
 ]
 metrics = [
