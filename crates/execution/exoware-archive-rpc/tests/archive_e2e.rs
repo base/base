@@ -791,6 +791,9 @@ async fn execution_paused_across_an_archive_prune_is_refused() {
             trace_budget: Duration::from_secs(120),
             prefetch_bytes: base_exoware_archive::DEFAULT_PREFETCH_BYTES,
             speculative_passes: base_exoware_archive_rpc::DEFAULT_SPECULATIVE_PASSES,
+            speculative_reads: Arc::new(tokio::sync::Semaphore::new(
+                base_exoware_archive_rpc::DEFAULT_SPECULATIVE_READS,
+            )),
             blocks: Arc::new(std::sync::Mutex::new(lru::LruCache::new(
                 base_exoware_archive_rpc::RECENT_BLOCKS,
             ))),

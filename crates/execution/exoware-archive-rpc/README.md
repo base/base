@@ -30,6 +30,7 @@ Without `--archive.exoware.url` it is a no-op and the node is unchanged.
 | `--archive.exoware.export-batch-blocks` | 256 | Blocks the exporter loads, encodes and writes at a time, 1..=65536; bounds its block memory |
 | `--archive.exoware.min-retention-margin` | 4096 | Blocks of history a reader-only node must keep beyond one segment (see below) |
 | `--archive.exoware.prefetch-blocks` | 8 | Blocks after an execution's base block whose changesets it prefetches, within the prefetch byte budget |
+| `--archive.exoware.speculative-reads` | 32 | Most speculative store reads in flight across the node; further ones wait, and the execution's own reads never do; 0 starts none |
 | `--archive.exoware.speculative-passes` | 4 | Most speculative passes of one execution over archived state (see "Execution reads" below); 0 runs none |
 | `--archive.exoware.prefetch-bytes` | 4194304 | Bytes of changesets one execution over archived state prefetches; 0 reads every key of an execution by the point path, without the reader cache or speculative passes (see "Execution reads" below) |
 | `--archive.exoware.cache-bytes` | 268435456 | Bytes of the reader's cache shared by all requests: decoded changeset rows, state postings, verified header hashes, verified blocks and hash locators; 0 turns it off (see "Execution reads" below) |
@@ -317,12 +318,17 @@ put them in flight together, an execution also runs as speculative passes alongs
 Speculative reads never decide an answer: a pass's result is thrown away, and its failures
 are not the execution's. They are reads of the same immutable rows the execution would read.
 Passes can read keys the execution never reaches, where the latest state sends them down
-another path. With `--archive.exoware.speculative-passes 0` or
-`--archive.exoware.prefetch-bytes 0` no pass runs.
+another path. So that this extra load never saturates the store, at most
+`--archive.exoware.speculative-reads` (32 by default) speculative reads are in flight across
+the whole node. The reads executions wait on take no permit; a speculative read waits for one,
+and is dropped if its execution resolved the key meanwhile. With
+`--archive.exoware.speculative-passes 0`, `--archive.exoware.speculative-reads 0` or
+`--archive.exoware.prefetch-bytes 0` no speculative read starts.
 
 The `request_store_reads` metric is a histogram of the store calls of each archive request,
 recorded when it concludes; `posting_cache_hits` counts lookups the cached postings answered
-with no store call.
+with no store call; `speculative_reads` and `speculative_reads_skipped` count speculative reads
+started, and those dropped because the execution resolved the key while they waited.
 `eth_estimateGas` is not covered: Base's estimate override opens state directly and does not
 use this hook.
 

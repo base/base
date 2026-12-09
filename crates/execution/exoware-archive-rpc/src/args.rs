@@ -11,7 +11,7 @@ use base_exoware_archive::{
 };
 use reth_prune_types::{PruneMode, PruneModes, PruneSegment};
 
-use crate::DEFAULT_SPECULATIVE_PASSES;
+use crate::{DEFAULT_SPECULATIVE_PASSES, DEFAULT_SPECULATIVE_READS};
 
 /// Default blocks per segment.
 pub const DEFAULT_SEGMENT_BLOCKS: u64 = 8_192;
@@ -195,6 +195,17 @@ pub struct ExowareArchiveArgs {
     )]
     pub archive_exoware_speculative_passes: usize,
 
+    /// Most speculative store reads in flight across the whole node, which bounds the extra
+    /// store load of speculative passes. Further speculative reads wait; the reads
+    /// executions wait on are never held back. 0 starts none.
+    #[arg(
+        long = "archive.exoware.speculative-reads",
+        id = "archive_exoware_speculative_reads",
+        default_value_t = DEFAULT_SPECULATIVE_READS,
+        requires = "archive_exoware_url"
+    )]
+    pub archive_exoware_speculative_reads: usize,
+
     /// Bytes of the reader's cache shared by every request: decoded changeset rows, state
     /// postings, verified header hashes, verified blocks and hash locators, all of immutable
     /// published segments; 0 turns it off.
@@ -236,6 +247,7 @@ impl Default for ExowareArchiveArgs {
             archive_exoware_prefetch_bytes: DEFAULT_PREFETCH_BYTES,
             archive_exoware_prefetch_blocks: DEFAULT_PREFETCH_BLOCKS,
             archive_exoware_speculative_passes: DEFAULT_SPECULATIVE_PASSES,
+            archive_exoware_speculative_reads: DEFAULT_SPECULATIVE_READS,
             archive_exoware_cache_bytes: DEFAULT_CACHE_BYTES,
             archive_exoware_connections: 0,
         }
@@ -421,6 +433,8 @@ mod tests {
             "32",
             "--archive.exoware.speculative-passes",
             "2",
+            "--archive.exoware.speculative-reads",
+            "8",
             "--archive.exoware.cache-bytes",
             "2048",
             "--archive.exoware.connections",
@@ -446,6 +460,7 @@ mod tests {
                 archive_exoware_prefetch_bytes: 1024,
                 archive_exoware_prefetch_blocks: 32,
                 archive_exoware_speculative_passes: 2,
+                archive_exoware_speculative_reads: 8,
                 archive_exoware_cache_bytes: 2048,
                 archive_exoware_connections: 8,
             },

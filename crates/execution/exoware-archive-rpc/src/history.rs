@@ -24,6 +24,7 @@ use reth_primitives_traits::{Block as _, RecoveredBlock};
 use reth_revm::{database::StateProviderDatabase, db::State};
 use reth_storage_api::{StateProvider, TransactionVariant};
 use revm::DatabaseCommit;
+use tokio::sync::Semaphore;
 use tracing::debug;
 
 use crate::{
@@ -54,6 +55,8 @@ pub struct ExowareHistory<P> {
     pub prefetch_bytes: usize,
     /// Most speculative passes of one execution; 0 runs none.
     pub speculative_passes: usize,
+    /// Node-wide permits for speculative store reads in flight (see [`Speculation::permits`]).
+    pub speculative_reads: Arc<Semaphore>,
     /// The archived blocks loaded last, by number, which a trace that loaded one replays
     /// speculatively (see [`Self::replay_ahead`]).
     pub blocks: Arc<Mutex<LruCache<u64, Arc<RecoveredBlock<BaseBlock>>>>>,
@@ -280,8 +283,13 @@ impl<P: ArchiveProvider> PrunedHistory<BaseBlock> for ExowareHistory<P> {
             // Speculative passes start the execution's reads ahead of it: an `eth_call` runs
             // the call again (driven by the node), and a trace replays the block it traces
             // here (see `Self::replay_ahead`).
-            let speculator = (self.prefetch_bytes > 0 && self.speculative_passes > 0)
-                .then(|| Arc::new(ArchiveSpeculator::new(&state, self.speculative_passes)));
+            let speculator = (self.prefetch_bytes > 0 && self.speculative_passes > 0).then(|| {
+                Arc::new(ArchiveSpeculator::new(
+                    &state,
+                    self.speculative_passes,
+                    Arc::clone(&self.speculative_reads),
+                ))
+            });
             if let (ExecutionKind::Trace, Some(speculator)) = (kind, &speculator)
                 && let Some(block) = self.replayed_block(number + 1, budget, deadline).await
             {

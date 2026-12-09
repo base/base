@@ -551,6 +551,9 @@ impl<P: base_exoware_archive_rpc::ArchiveProvider> Bench<P> {
             trace_budget: setup.budget,
             prefetch_bytes: setup.prefetch_bytes,
             speculative_passes: base_exoware_archive_rpc::DEFAULT_SPECULATIVE_PASSES,
+            speculative_reads: Arc::new(tokio::sync::Semaphore::new(
+                base_exoware_archive_rpc::DEFAULT_SPECULATIVE_READS,
+            )),
             blocks: Arc::new(std::sync::Mutex::new(lru::LruCache::new(RECENT_BLOCKS))),
             evm_config: BaseEvmConfig::base(Arc::clone(&self.chain_spec)),
         };

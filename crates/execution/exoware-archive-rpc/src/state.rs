@@ -14,7 +14,7 @@ use alloy_consensus::constants::KECCAK_EMPTY;
 use alloy_primitives::{Address, B256, BlockNumber, Bytes, StorageKey, StorageValue};
 use base_execution_rpc::Speculator;
 use base_exoware_archive::{
-    AccountInfo, ArchiveError, ArchiveRequest, ExecutionState, ExowareSession,
+    AccountInfo, ArchiveError, ArchiveMetrics, ArchiveRequest, ExecutionState, ExowareSession,
 };
 use reth_primitives_traits::{Account, Bytecode};
 use reth_storage_api::{
@@ -28,7 +28,7 @@ use reth_trie_common::{
     StorageProof, TrieInput, updates::TrieUpdates,
 };
 use revm::database::BundleState;
-use tokio::task::AbortHandle;
+use tokio::{sync::Semaphore, task::AbortHandle};
 
 use crate::{ArchiveExecutor, ArchiveHandle, ArchiveProvider};
 
@@ -53,9 +53,17 @@ impl ExecutionFailure {
     }
 }
 
+/// Default of the node-wide cap on speculative store reads in flight.
+pub const DEFAULT_SPECULATIVE_READS: usize = 32;
+
 /// The archive reads one execution's speculative passes started (see [`Guess`]).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Speculation {
+    /// Node-wide permits for speculative reads in flight, shared by every execution, so their
+    /// extra store load stays bounded however many executions run. Reads the executions wait
+    /// on take no permit; a speculative read waits for one and is dropped if its execution
+    /// resolved the key meanwhile.
+    pub permits: Arc<Semaphore>,
     /// Keys whose read a pass started: an account (no slot) or a slot.
     pub started: Mutex<HashSet<(Address, Option<B256>)>>,
     /// Reads still running.
@@ -69,6 +77,18 @@ pub struct Speculation {
 }
 
 impl Speculation {
+    /// Speculation drawing on the node-wide `permits`.
+    pub fn new(permits: Arc<Semaphore>) -> Self {
+        Self {
+            permits,
+            started: Mutex::default(),
+            in_flight: AtomicUsize::new(0),
+            idle: tokio::sync::Notify::new(),
+            stopped: AtomicBool::new(false),
+            tasks: Mutex::default(),
+        }
+    }
+
     /// Ends speculation for a concluded execution: no read starts and running ones stop.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
@@ -164,11 +184,12 @@ pub struct ArchiveSpeculator<P> {
 }
 
 impl<P: ArchiveProvider> ArchiveSpeculator<P> {
-    /// A speculator for the execution over `state`, running at most `passes` passes.
-    pub fn new(state: &ArchiveStateProvider<P>, passes: usize) -> Self {
+    /// A speculator for the execution over `state`, running at most `passes` passes, its
+    /// reads drawing on the node-wide `permits`.
+    pub fn new(state: &ArchiveStateProvider<P>, passes: usize, permits: Arc<Semaphore>) -> Self {
         Self {
             template: state.detached(),
-            speculation: Arc::default(),
+            speculation: Arc::new(Speculation::new(permits)),
             passes,
             progress: Mutex::default(),
         }
@@ -277,21 +298,34 @@ impl<P: ArchiveProvider> ArchiveStateProvider<P> {
     }
 
     /// Starts, in the background, the archive read of an account (`slot` `None`) or slot a
-    /// speculative pass met, unless a pass already started it.
+    /// speculative pass met, unless a pass already started it. The read waits for one of the
+    /// node-wide permits (see [`Speculation::permits`]) and is dropped if the execution
+    /// resolved the key meanwhile.
     pub fn read_ahead(&self, guess: &Guess, address: Address, slot: Option<B256>) {
         if !guess.speculation.claim((address, slot)) {
             return;
         }
         let running = SpeculativeRead::new(Arc::clone(&guess.speculation));
+        let permits = Arc::clone(&guess.speculation.permits);
         let (archive, request) = (Arc::clone(&self.archive), Arc::clone(&self.request));
         let prefetched = Arc::clone(&self.prefetched);
         let (number, budget) = (self.number, self.prefetch_bytes);
         let task = self.executor.spawn_until(
             async move {
                 let _running = running;
+                let Ok(_permit) = permits.acquire_owned().await else { return };
                 let Ok(reader) = archive.reader().await else { return };
                 let state =
                     prefetched.get_or_init(|| reader.prefetch_in(&request, number, budget)).await;
+                let known = slot.map_or_else(
+                    || state.known_account(address).is_some(),
+                    |slot| state.known_storage(address, slot).is_some(),
+                );
+                if known {
+                    ArchiveMetrics::speculative_reads_unneeded().increment(1);
+                    return;
+                }
+                ArchiveMetrics::speculative_reads().increment(1);
                 let _ = match slot {
                     None => reader.account_at_cached(&request, state, address).await.map(drop),
                     Some(slot) => {

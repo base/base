@@ -39,6 +39,10 @@ base_metrics::define_metrics! {
     node_head_checks: counter,
     #[describe("State lookups whose first change after the block was answered by cached postings, with no store call")]
     posting_cache_hits: counter,
+    #[describe("Speculative store reads started ahead of an execution")]
+    speculative_reads: counter,
+    #[describe("Speculative reads dropped because their execution resolved the key while they waited for a permit")]
+    speculative_reads_unneeded: counter,
     #[describe("Store calls of one archive read request, recorded when it concludes")]
     request_store_reads: histogram,
     #[describe("Segments committed by archive backfill")]

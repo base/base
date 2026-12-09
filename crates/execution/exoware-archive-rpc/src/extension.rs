@@ -20,7 +20,7 @@ use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_provider::{StaticFileProviderFactory, StaticFileSegment};
 use reth_rpc_eth_api::QueryLimits;
 use reth_storage_api::DatabaseProviderFactory;
-use tokio::sync::{OnceCell, watch};
+use tokio::sync::{OnceCell, Semaphore, watch};
 use tracing::{error, info, warn};
 
 use crate::{
@@ -252,7 +252,13 @@ impl BaseNodeExtension for ExowareArchiveExtension {
                 call_budget: args.archive_exoware_call_budget,
                 trace_budget: args.archive_exoware_trace_budget,
                 prefetch_bytes: args.archive_exoware_prefetch_bytes,
-                speculative_passes: args.archive_exoware_speculative_passes,
+                // Without permits a pass's reads could never start.
+                speculative_passes: if args.archive_exoware_speculative_reads == 0 {
+                    0
+                } else {
+                    args.archive_exoware_speculative_passes
+                },
+                speculative_reads: Arc::new(Semaphore::new(args.archive_exoware_speculative_reads)),
                 blocks: Arc::new(Mutex::new(LruCache::new(RECENT_BLOCKS))),
                 evm_config: BaseEvmConfig::base(Arc::clone(&chain_spec)),
             };

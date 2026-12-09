@@ -37,8 +37,8 @@ pub use executor::ArchiveExecutor;
 
 mod state;
 pub use state::{
-    ArchiveSpeculator, ArchiveStateProvider, DEFAULT_SPECULATIVE_PASSES, ExecutionFailure, Guess,
-    Speculation, SpeculativeRead,
+    ArchiveSpeculator, ArchiveStateProvider, DEFAULT_SPECULATIVE_PASSES, DEFAULT_SPECULATIVE_READS,
+    ExecutionFailure, Guess, Speculation, SpeculativeRead,
 };
 
 mod history;
