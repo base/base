@@ -266,7 +266,8 @@ where
         Builder: BlockBuilder<Primitives = Evm::Primitives>,
         <<Builder::Executor as BlockExecutor>::Evm as AlloyEvm>::DB: Database,
     {
-        let block_gas_limit = self.block_gas_limit(builder.evm_mut().block().gas_limit());
+        let chain_gas_limit = builder.evm_mut().block().gas_limit();
+        let block_gas_limit = self.block_gas_limit(chain_gas_limit);
         let block_da_limit = self.builder_config.da_config.max_da_block_size();
         let tx_da_limit = self.builder_config.da_config.max_da_tx_size();
         let block_uncompressed_limit = self.builder_config.max_uncompressed_block_size;
@@ -374,6 +375,54 @@ where
                 _ => None,
             };
             let payer_auth = base_tx.map_or(0, IntrinsicGas::payer_auth_cost_of);
+            let tx_da_size = pooled.da_size();
+            let tx_reserved_gas = tx.gas_limit().saturating_add(payer_auth);
+            // No block of this chain can hold a transaction that reserves more gas than the
+            // chain's block gas limit, so it leaves the pool. The DA limits and the builder's own
+            // gas limit are set at run time, so going over them is not final.
+            if tx_reserved_gas > chain_gas_limit {
+                leave_out(
+                    &mut selection,
+                    Some((
+                        "block_gas_limit_exceeded",
+                        "transaction reserves more gas than the block gas limit",
+                        true,
+                    )),
+                );
+                continue;
+            }
+            // Integer tests before the tip, whose price needs the transaction's compressed size.
+            if info.is_tx_over_limits(
+                tx_da_size,
+                block_gas_limit,
+                tx_da_limit,
+                block_da_limit,
+                tx_reserved_gas,
+                da_footprint_gas_scalar,
+            ) {
+                leave_out(
+                    &mut selection,
+                    Some((
+                        "block_limits_exceeded",
+                        "transaction does not fit the remaining block gas or DA budget",
+                        false,
+                    )),
+                );
+                continue;
+            }
+            let tx_uncompressed_size = pooled.raw().len() as u64;
+            if info.is_tx_over_uncompressed_limit(tx_uncompressed_size, block_uncompressed_limit) {
+                leave_out(
+                    &mut selection,
+                    Some((
+                        "block_uncompressed_size_exceeded",
+                        "transaction does not fit the remaining uncompressed block size budget",
+                        false,
+                    )),
+                );
+                continue;
+            }
+
             let coinbase_tip = base_tx.and_then(|signed| CoinbaseTip::decode(signed.tx()));
             if let Some(tip) = coinbase_tip {
                 let prepay = affordability.prepay(
@@ -417,38 +466,6 @@ where
                         "resource_metering_excluded",
                         "simulated resource usage exceeds the resource metering budget",
                         admission.is_permanent(),
-                    )),
-                );
-                continue;
-            }
-
-            let tx_da_size = pooled.da_size();
-            if info.is_tx_over_limits(
-                tx_da_size,
-                block_gas_limit,
-                tx_da_limit,
-                block_da_limit,
-                tx.gas_limit().saturating_add(payer_auth),
-                da_footprint_gas_scalar,
-            ) {
-                leave_out(
-                    &mut selection,
-                    Some((
-                        "block_limits_exceeded",
-                        "transaction does not fit the remaining block gas or DA budget",
-                        false,
-                    )),
-                );
-                continue;
-            }
-            let tx_uncompressed_size = pooled.raw().len() as u64;
-            if info.is_tx_over_uncompressed_limit(tx_uncompressed_size, block_uncompressed_limit) {
-                leave_out(
-                    &mut selection,
-                    Some((
-                        "block_uncompressed_size_exceeded",
-                        "transaction does not fit the remaining uncompressed block size budget",
-                        false,
                     )),
                 );
                 continue;

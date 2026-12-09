@@ -653,6 +653,30 @@ async fn once_on_a_transaction_no_block_can_include_leaves_the_pool() -> eyre::R
     panic!("the pool still holds the refused transaction");
 }
 
+/// A transaction over the DA limit per transaction is left out and stays pooled: the limit is
+/// set at run time, and once it is raised the transaction joins the next block.
+#[tokio::test]
+async fn once_on_a_transaction_over_the_da_limit_waits_for_it_to_rise() -> eyre::Result<()> {
+    let (instance, mempool, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let signer = &driver.fund_accounts(1, ONE_ETH).await?[0];
+    let tx = transfer(&driver, signer, 1, Address::random(), 1).await;
+    let hashes = submit(&driver, vec![(&tx, Vec::new())]).await?;
+
+    let da = &instance.builder_config().da_config;
+    da.set_max_da_size(1, 0);
+    let block = driver.build_new_block().await?;
+    assert!(included(&block, &hashes).is_empty());
+    let id = BlockNumHash::new(block.header.number, block.header.hash);
+    assert!(reaches(&mempool, id).await);
+    assert!(mempool.get(&hashes[0]).is_some(), "the pool keeps it");
+
+    da.set_max_da_size(0, 0);
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), hashes);
+    Ok(())
+}
+
 /// A transaction whose nonce a deposit of the same block used fails and is reported, with the
 /// rest of its lane left out. The block explains the failure: the pool drops the transaction and
 /// the next one of its lane joins the next block.
