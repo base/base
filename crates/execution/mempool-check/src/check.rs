@@ -16,7 +16,7 @@ use base_execution_base_tx::{
     TransactionAuthorizer,
 };
 use base_mempool::{
-    Accounts, Charge, Checked, Cond, Facts, Fees, MAX_ACCOUNTS, Slot, Subject, Window,
+    Accounts, Charge, Checked, Cond, Facts, FactsError, Fees, MAX_ACCOUNTS, Slot, Subject, Window,
 };
 use revm::{
     context_interface::cfg::gas::calculate_initial_tx_gas,
@@ -79,7 +79,7 @@ impl Check {
     }
 
     /// The rules of the check that need neither a head nor state: the size bound, the
-    /// predicates' shape, the decoding, the fee cap floor, the chain id, and the signatures of
+    /// predicates' shape, the decoding, the fee caps, the chain id, and the signatures of
     /// the sender, the payer and the predicates. A trusted submission skips recovering a
     /// classic sender and verifying the predicates' signature; a Base transaction is still
     /// authorized.
@@ -226,6 +226,9 @@ impl Check {
         }
         if tx.nonce() == u64::MAX {
             return Err(Invalid::NonceSaturated);
+        }
+        if tx.max_priority_fee_per_gas().is_some_and(|tip| tip > tx.max_fee_per_gas()) {
+            return Err(FactsError::TipAboveFeeCap.into());
         }
         if let Some(authorizations) = tx.authorization_list() {
             if authorizations.is_empty() {

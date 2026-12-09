@@ -4,8 +4,10 @@ use alloy_primitives::{Address, B256, TxHash, U256};
 
 use crate::{Cond, Key, Predicate, Prices, Test};
 
-/// Most user conditions one transaction may carry, after normalization.
-pub const MAX_CONDITIONS: usize = 64;
+/// Most user conditions one transaction may carry, after normalization: the pool numbers a
+/// transaction's conditions with a `u8`, its four built-in ones (base fee, gas, window start and
+/// end) first. The builder RPC sets the bound users meet, well below this one.
+pub const MAX_CONDITIONS: usize = u8::MAX as usize + 1 - 4;
 
 /// Most accounts one transaction may name. Each named account is charged and counts toward
 /// that account's transaction cap, and funding walks each one.
@@ -460,9 +462,12 @@ mod tests {
         let conds: Vec<Cond> = (0..MAX_CONDITIONS as u64 / 2)
             .flat_map(|i| [cond(Op::Ge, i), cond(Op::Lt, 1_000 - i)])
             .collect();
+        let last = MAX_CONDITIONS as u64 / 2 - 1;
         let facts = facts_of(sender(), Window::ANY, &conds).unwrap();
         let tests: Vec<Test> = facts.preds().iter().map(|pred| pred.test).collect();
-        assert_eq!(tests, vec![Test::Below(U256::from(969)), Test::NotBelow(U256::from(31))]);
+        let interval =
+            vec![Test::Below(U256::from(1_000 - last)), Test::NotBelow(U256::from(last))];
+        assert_eq!(tests, interval);
 
         let other = Subject::Storage(slot, Field::new(0, 8).unwrap());
         let other_field = Cond { subject: other, op: Op::Ge, value: U256::from(20) };

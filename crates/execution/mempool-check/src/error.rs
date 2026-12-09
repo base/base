@@ -141,16 +141,6 @@ pub enum Retryable {
     /// manager records one-time ids for.
     #[error("nonce-free transaction window ends too far ahead")]
     NonceFreeExpiryTooFar,
-    /// Validity predicates whose block-number upper bound is further after the next block than
-    /// [`Validity::MAX_EXPIRY_SECS`](crate::Validity::MAX_EXPIRY_SECS) of blocks.
-    #[error(
-        "block-number predicate {index} expires more than {} seconds ahead",
-        crate::Validity::MAX_EXPIRY_SECS
-    )]
-    ValidityExpiryTooFar {
-        /// Position of the predicate.
-        index: usize,
-    },
     /// An account the transaction charges cannot pay for it alone at the head.
     #[error("insufficient funds: account {account} cannot pay {needed}, it holds {available}")]
     InsufficientFunds {
