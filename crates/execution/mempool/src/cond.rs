@@ -53,16 +53,6 @@ impl Field {
         (field.mask() == mask).then_some(field)
     }
 
-    /// First bit.
-    pub const fn offset(self) -> u8 {
-        self.offset
-    }
-
-    /// Number of bits.
-    pub const fn width(self) -> u16 {
-        self.width
-    }
-
     /// The mask selecting this field in place.
     pub fn mask(self) -> U256 {
         let ones = if self.width == 256 {

@@ -161,11 +161,6 @@ impl Order {
         self.thresholds.remove(&(place.threshold, place.key.id));
     }
 
-    /// Current base fee.
-    pub const fn base_fee(&self) -> u64 {
-        self.base_fee
-    }
-
     /// Sets the base fee and returns the transactions that must be re-filed: those whose
     /// threshold lies between the old and the new base fee.
     pub fn set_base_fee(&mut self, base_fee: u64) -> Vec<EntryId> {

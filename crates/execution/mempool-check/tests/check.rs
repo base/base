@@ -553,7 +553,7 @@ fn base_transaction_reduces_to_its_facts_and_reads() {
         "seconds and milliseconds normalize, and a sequenced window ends inclusive"
     );
     assert_eq!(checked.reads().account(alice().address()).map(|state| state.nonce), Some(4));
-    assert_eq!(checked.tx().ty(), 0x79);
+    assert!(matches!(checked.tx().tx(), BasePooledTransaction::Base(_)));
 }
 
 /// A sponsored transaction charges the payer every fee on the gas limit plus the payer

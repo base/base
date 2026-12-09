@@ -59,9 +59,6 @@ pub enum Budget {
 }
 
 impl Budget {
-    /// Both budgets, in index order.
-    pub const ALL: [Self; 2] = [Self::Regular, Self::Validity];
-
     /// Dense index, for per-budget arrays.
     pub const fn index(self) -> usize {
         match self {
