@@ -2552,10 +2552,32 @@ where
             .map(|account| (account.address, account.nonce))
             .collect();
         // Free mined capacity atomically with admission before the heavier pool
-        // maintenance. The transaction is already canonical, so it no longer
-        // consumes an admission slot even until its pool entry is pruned below.
+        // maintenance. A mined transaction is already canonical, so it must not
+        // hold an admission slot or lane-store capacity that a concurrent
+        // admission could count when deciding what to evict.
+        let mut touched_lanes = Vec::new();
         {
             let _admission_guard = self.protocol_admission_lock.lock();
+            for store in self.lane_stores() {
+                let mut pool = store.pool.write();
+                let pruned = pool.prune_mined(&mined_transactions);
+                let mut listeners = store.listeners.write();
+                if !pruned.removed.is_empty() {
+                    listeners.on_mined(&pruned.removed, block_hash);
+                }
+                listeners.on_lane_update(&pruned.lanes);
+                // Lane-store maintenance lock order is pool -> listeners -> guard.
+                let mut guard = self.guard.write();
+                for transaction in pruned.removed.iter().chain(&pruned.lanes.discarded) {
+                    guard.release(transaction.hash());
+                }
+                // Mined lane transactions moved their channel's canonical nonce past
+                // them; a validity lane on the same channel follows that move.
+                touched_lanes.extend(pruned.removed.iter().filter_map(|transaction| {
+                    Self::lane_id_of(&transaction.transaction)
+                        .map(|lane_id| (lane_id, Some(transaction.nonce().saturating_add(1))))
+                }));
+            }
             let mut guard = self.guard.write();
             for hash in &mined_transactions {
                 guard.release(hash);
@@ -2576,31 +2598,18 @@ where
         // `protocol_pool.on_canonical_state_change` has already advanced the
         // validator's head clock to this block.
         let now_ms = self.validator().validator().block_timestamp_ms();
-        let mut touched_lanes = Vec::new();
         for store in self.lane_stores() {
             let mut pool = store.pool.write();
-            let pruned = pool.prune_mined(&mined_transactions);
             let expired = pool.remove_expired_nonce_free(now_ms);
-            let mut listeners = store.listeners.write();
-            if !pruned.removed.is_empty() {
-                listeners.on_mined(&pruned.removed, block_hash);
+            if expired.is_empty() {
+                continue;
             }
-            listeners.on_lane_update(&pruned.lanes);
-            if !expired.is_empty() {
-                listeners.on_discarded(&expired);
-            }
+            store.listeners.write().on_discarded(&expired);
             // Lane-store maintenance lock order is pool -> listeners -> guard.
             let mut guard = self.guard.write();
-            for transaction in pruned.removed.iter().chain(&pruned.lanes.discarded).chain(&expired)
-            {
+            for transaction in &expired {
                 guard.release(transaction.hash());
             }
-            // Mined lane transactions moved their channel's canonical nonce past
-            // them; a validity lane on the same channel follows that move.
-            touched_lanes.extend(pruned.removed.iter().filter_map(|transaction| {
-                Self::lane_id_of(&transaction.transaction)
-                    .map(|lane_id| (lane_id, Some(transaction.nonce().saturating_add(1))))
-            }));
         }
         {
             // Re-anchor protocol-nonce validity lanes to the new account nonces,
@@ -8622,6 +8631,62 @@ mod tests {
             ValidityPoolFullReason::PriorityFeeTooLow { min_priority_fee_per_gas: 10_001 }
         );
         assert_store(&pool, incumbent, PoolStore::Validity);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canonical_prune_frees_validity_capacity_before_a_concurrent_admission() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(2));
+        let mined_signer = funded_signer(&client);
+        let mined = add(&pool, validity_1559(&mined_signer, 0, 10_000)).await;
+        let resident = add(&pool, validity_1559(&funded_signer(&client), 0, 1_000)).await;
+
+        // Stall canonical maintenance on the sidecar store, which a protocol-nonce validity
+        // admission never touches, then admit a newcomer while it waits. The newcomer must
+        // only be weighed against the validity store once the mined transaction is gone.
+        let fenced_before_head = || {
+            pool.protocol_admission_lock.is_locked() && pool.block_info().last_seen_block_number < 1
+        };
+        let newcomer_tx = validity_1559(&funded_signer(&client), 0, 5_000);
+        let newcomer = *newcomer_tx.hash();
+        let admission = {
+            let sidecar_store = pool.sidecar.pool.write();
+            let maintenance = {
+                let pool = pool.clone();
+                let address = mined_signer.address();
+                std::thread::spawn(move || {
+                    commit_block(&pool, 1, vec![account_at(address, 1)], vec![mined]);
+                })
+            };
+            // Admit once maintenance has either fenced admission off or published the new head.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !pool.protocol_admission_lock.is_locked()
+                && pool.block_info().last_seen_block_number < 1
+            {
+                assert!(Instant::now() < deadline, "canonical maintenance never started");
+                std::thread::yield_now();
+            }
+            let admission = {
+                let pool = pool.clone();
+                tokio::spawn(async move {
+                    pool.add_transaction(TransactionOrigin::External, newcomer_tx).await
+                })
+            };
+            // Release the sidecar store only once the admission has either completed or is
+            // parked behind maintenance that has not yet published the new head.
+            while !(admission.is_finished() || fenced_before_head()) {
+                assert!(Instant::now() < deadline, "admission never settled");
+                std::thread::yield_now();
+            }
+            drop(sidecar_store);
+            maintenance.join().unwrap();
+            admission
+        };
+        admission.await.unwrap().unwrap();
+
+        assert_gone(&pool, mined);
+        assert_store(&pool, resident, PoolStore::Validity);
+        assert_store(&pool, newcomer, PoolStore::Validity);
     }
 
     #[tokio::test]
