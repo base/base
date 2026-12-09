@@ -1,0 +1,116 @@
+{
+ "source": "Base mainnet, public RPC https://mainnet.base.org",
+ "taken_at": "Dec 09 2026 22:07 UTC",
+ "head_height": 68318338,
+ "block_range": [
+  68316838,
+  68318337
+ ],
+ "blocks": 1500,
+ "user_txs": 35279,
+ "gas_used_note": "block gasUsed includes deposits; per-tx buckets exclude them",
+ "deposits_excluded": 3000,
+ "type_shares": {
+  "legacy": 0.0429,
+  "eip2930": 0.0,
+  "eip1559": 0.955,
+  "eip7702": 0.0021,
+  "base_0x79": 0.0
+ },
+ "other_types": {},
+ "base_0x79": {
+  "count": 0,
+  "with_payer_share": null,
+  "nonce_free_share": null
+ },
+ "eip7702_auth_count_histogram": {
+  "1": 56,
+  "2": 6,
+  "3": 1,
+  "4": 1,
+  "5": 2,
+  "6": 1,
+  "8": 3,
+  "9": 1,
+  "10": 2,
+  "15": 1,
+  "21": 1
+ },
+ "calldata_bytes_buckets": {
+  "0-1": 0.0513,
+  "1-69": 0.2553,
+  "69-260": 0.3336,
+  "260-1024": 0.2556,
+  "1024-4096": 0.081,
+  "4096-16384": 0.019,
+  ">=16384": 0.0041
+ },
+ "gas_used_buckets": {
+  "source": "receipts (eth_getBlockReceipts)",
+  "0-21001": 0.0426,
+  "21001-50000": 0.406,
+  "50000-100000": 0.1446,
+  "100000-200000": 0.1651,
+  "200000-500000": 0.1498,
+  "500000-1000000": 0.0644,
+  "1000000-5000000": 0.0267,
+  ">=5000000": 0.0008
+ },
+ "calls": {
+  "contract_creation_share": 0.0009,
+  "top300_to_coverage": 0.901,
+  "to_code_share_within_top300": 0.9874,
+  "nonempty_input_share_outside_top300": 0.6432,
+  "plain_transfer_share_estimate": 0.0464
+ },
+ "senders": {
+  "distinct": 6276,
+  "zipf_exponent_top1000": 0.687,
+  "top1_share": 0.0303,
+  "top10_share": 0.1135
+ },
+ "blocks_stats": {
+  "gas_limit": {
+   "min": 40000000,
+   "p50": 40000000,
+   "p90": 40000000,
+   "max": 40000000,
+   "mean": 40000000.0
+  },
+  "gas_used": {
+   "min": 402527,
+   "p50": 3966272,
+   "p90": 8839785,
+   "max": 27795533,
+   "mean": 4827830.2
+  },
+  "user_tx_per_block": {
+   "min": 3,
+   "p50": 19,
+   "p90": 40,
+   "max": 228,
+   "mean": 23.52
+  },
+  "interval_ms": {
+   "min": 200,
+   "p50": 200,
+   "p90": 200,
+   "max": 200,
+   "mean": 200.0
+  }
+ },
+ "rates": {
+  "avg_tx_per_s": 117.68,
+  "avg_gas_per_s": 24155254,
+  "peak_tx_per_s_block": 1140.0,
+  "peak_gas_per_s_block": 138977665,
+  "peak_tx_per_s_1s_window": 479.0,
+  "peak_gas_per_s_1s_window": 78468083,
+  "sample_span_s": 299.8,
+  "tx_per_s_at_gas_limit": 990.9
+ },
+ "validity_share": {
+  "value": 0.1,
+  "note": "not observable on chain; parameter, v1 default"
+ }
+}
