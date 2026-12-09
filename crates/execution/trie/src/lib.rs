@@ -65,7 +65,8 @@ pub use cursor::{
 pub mod cursor_factory;
 pub use cursor_factory::{
     BaseProofsBatchHashedAccountCursorFactory, BaseProofsBatchTrieCursorFactory,
-    BaseProofsHashedAccountCursorFactory, BaseProofsTrieCursorFactory,
+    BaseProofsHashedAccountCursorFactory, BaseProofsTrieCursorFactory, OptionalHashedCursor,
+    OptionalHashedPostStateCursorFactory,
 };
 
 mod cursor_cache;

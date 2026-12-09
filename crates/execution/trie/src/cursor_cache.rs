@@ -382,6 +382,15 @@ where
             self.memo.hits += 1;
             return Ok(*empty);
         }
+        if let Some(first) =
+            self.memo.cache.hashed_storages.get(&(Some(hashed_address), CursorOp::Seek(B256::ZERO)))
+        {
+            let empty = first.is_none();
+            drop(first);
+            self.memo.hits += 1;
+            self.memo.cache.empty_storages.insert(hashed_address, empty);
+            return Ok(empty);
+        }
         let empty = self.inner.is_storage_empty()?;
         // Some backends move the wrapped cursor here; re-seek the logical position before the
         // next read-through `next`.

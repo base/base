@@ -9,7 +9,6 @@ use reth_db::DatabaseError;
 use reth_execution_errors::{StateProofError, StateRootError, StorageRootError, TrieWitnessError};
 use reth_trie::{
     StateRoot, StorageRoot, TrieType,
-    hashed_cursor::HashedPostStateCursorFactory,
     metrics::TrieRootMetrics,
     proof::{self, Proof},
     proof_v2::MultiProofCalculator,
@@ -25,7 +24,7 @@ use reth_trie_common::{
 use crate::{
     BaseProofsHashedAccountCursorFactory, BaseProofsStorage, BaseProofsStore,
     BaseProofsTrieCursorFactory, CachedHashedCursorFactory, CachedTrieCursorFactory,
-    CursorResultCache,
+    CursorResultCache, OptionalHashedPostStateCursorFactory,
 };
 
 /// Witness prewarm jobs per rayon thread. More than one keeps work stealing effective when a few
@@ -96,7 +95,7 @@ where
         let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
         Proof::new(
             InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            OptionalHashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
         )
         .with_prefix_sets_mut(input.prefix_sets)
         .account_proof(address, slots)
@@ -114,7 +113,7 @@ where
         let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
         Proof::new(
             InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            OptionalHashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
         )
         .with_prefix_sets_mut(input.prefix_sets)
         .multiproof(targets)
@@ -183,7 +182,7 @@ where
         let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
         proof::StorageProof::new(
             trie_factory,
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            OptionalHashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
             address,
         )
         .with_prefix_set_mut(prefix_set)
@@ -208,7 +207,7 @@ where
         let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
         proof::StorageProof::new(
             trie_factory,
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            OptionalHashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
             address,
         )
         .with_prefix_set_mut(prefix_set)
@@ -274,7 +273,7 @@ where
         let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
         StateRoot::new(
             trie_factory,
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            OptionalHashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
         )
         .with_prefix_sets(prefix_sets)
         .root()
@@ -291,7 +290,7 @@ where
         let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
         StateRoot::new(
             trie_factory,
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            OptionalHashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
         )
         .with_prefix_sets(prefix_sets)
         .root_with_updates()
@@ -308,7 +307,7 @@ where
         let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
         StateRoot::new(
             InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            OptionalHashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
         )
         .with_prefix_sets(input.prefix_sets.freeze())
         .root()
@@ -325,7 +324,7 @@ where
         let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
         StateRoot::new(
             InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            OptionalHashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
         )
         .with_prefix_sets(input.prefix_sets.freeze())
         .root_with_updates()
@@ -364,7 +363,7 @@ where
         let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
         StorageRoot::new(
             trie_factory,
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            OptionalHashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
             address,
             prefix_set,
             TrieRootMetrics::new(TrieType::Custom("base_historical_proofs_storage")),
@@ -441,7 +440,7 @@ where
         let overlay_trie_factory =
             InMemoryTrieCursorFactory::new(trie_factory.clone(), &nodes_sorted);
         let overlay_hashed_factory =
-            HashedPostStateCursorFactory::new(hashed_factory.clone(), &state_sorted);
+            OptionalHashedPostStateCursorFactory::new(hashed_factory.clone(), &state_sorted);
         // The witness walk below reads the trie serially. Compute its initial multiproof in
         // parallel first, with the same proof algorithm, overlay, and prefix sets, so the serial
         // walk issues the same cursor operations and replays cached results; proofs are discarded

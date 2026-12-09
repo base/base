@@ -19,7 +19,7 @@ use reth_revm::{
 };
 use reth_trie::{
     StateRoot, StorageRoot, TrieType,
-    hashed_cursor::{HashedCursor, HashedPostStateCursorFactory, zero_destroyed_account_storage},
+    hashed_cursor::{HashedCursor, zero_destroyed_account_storage},
     metrics::TrieRootMetrics,
     proof,
     proof_v2::MultiProofCalculator,
@@ -34,6 +34,7 @@ use reth_trie_common::{
 
 use crate::{
     BaseProofsBatchHashedAccountCursorFactory, BaseProofsBatchTrieCursorFactory,
+    OptionalHashedPostStateCursorFactory,
     api::BaseProofsBatchSession,
     metrics::{StateMetrics, StateSeekKind},
 };
@@ -91,7 +92,7 @@ impl<S: BaseProofsBatchSession> StateRootProvider for BaseProofsBatchStateProvid
         let (trie_factory, hashed_factory) = self.factories();
         StateRoot::new(
             trie_factory,
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            OptionalHashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
         )
         .with_prefix_sets(prefix_sets)
         .root()
@@ -104,7 +105,7 @@ impl<S: BaseProofsBatchSession> StateRootProvider for BaseProofsBatchStateProvid
         let (trie_factory, hashed_factory) = self.factories();
         StateRoot::new(
             InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            OptionalHashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
         )
         .with_prefix_sets(input.prefix_sets.freeze())
         .root()
@@ -120,7 +121,7 @@ impl<S: BaseProofsBatchSession> StateRootProvider for BaseProofsBatchStateProvid
         let (trie_factory, hashed_factory) = self.factories();
         StateRoot::new(
             trie_factory,
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            OptionalHashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
         )
         .with_prefix_sets(prefix_sets)
         .root_with_updates()
@@ -136,7 +137,7 @@ impl<S: BaseProofsBatchSession> StateRootProvider for BaseProofsBatchStateProvid
         let (trie_factory, hashed_factory) = self.factories();
         StateRoot::new(
             InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            OptionalHashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
         )
         .with_prefix_sets(input.prefix_sets.freeze())
         .root_with_updates()
@@ -152,7 +153,7 @@ impl<S: BaseProofsBatchSession> StorageRootProvider for BaseProofsBatchStateProv
         let (trie_factory, hashed_factory) = self.factories();
         StorageRoot::new(
             trie_factory,
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            OptionalHashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
             address,
             prefix_set,
             TrieRootMetrics::new(TrieType::Custom("base_historical_proofs_storage_batch")),
@@ -176,7 +177,7 @@ impl<S: BaseProofsBatchSession> StorageRootProvider for BaseProofsBatchStateProv
         let (trie_factory, hashed_factory) = self.factories();
         proof::StorageProof::new(
             trie_factory,
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            OptionalHashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
             address,
         )
         .with_prefix_set_mut(prefix_set)
@@ -200,7 +201,7 @@ impl<S: BaseProofsBatchSession> StorageRootProvider for BaseProofsBatchStateProv
         let (trie_factory, hashed_factory) = self.factories();
         proof::StorageProof::new(
             trie_factory,
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            OptionalHashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
             address,
         )
         .with_prefix_set_mut(prefix_set)
@@ -221,7 +222,7 @@ impl<S: BaseProofsBatchSession> StateProofProvider for BaseProofsBatchStateProvi
         let (trie_factory, hashed_factory) = self.factories();
         proof::Proof::new(
             InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            OptionalHashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
         )
         .with_prefix_sets_mut(input.prefix_sets)
         .account_proof(address, slots)
@@ -238,7 +239,7 @@ impl<S: BaseProofsBatchSession> StateProofProvider for BaseProofsBatchStateProvi
         let (trie_factory, hashed_factory) = self.factories();
         proof::Proof::new(
             InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            OptionalHashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
         )
         .with_prefix_sets_mut(input.prefix_sets)
         .multiproof(targets)
@@ -256,7 +257,7 @@ impl<S: BaseProofsBatchSession> StateProofProvider for BaseProofsBatchStateProvi
         let (trie_factory, hashed_factory) = self.factories();
         let result: B256Map<Bytes> = TrieWitness::new(
             InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
-            HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
+            OptionalHashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
         )
         .with_prefix_sets_mut(input.prefix_sets)
         .always_include_root_node()
