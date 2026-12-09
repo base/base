@@ -736,10 +736,9 @@ mod tests {
 
     use crate::{
         BuildRequest, EngineActorRequest, EngineClientError, EngineProcessor,
-        EngineRequestReceiver, MockConductor, NodeMode, NodeOperatingMode, NoopCheckpointWriter,
-        ResetRequest, SequencerEngineRequestCoordinator, SequencerEngineState,
-        ShadowReconciliationGate, ValidatorEngineRequestHandler,
-        actors::engine::client::MockEngineDerivationClient,
+        EngineRequestReceiver, NodeMode, NodeOperatingMode, NoopCheckpointWriter, ResetRequest,
+        SequencerEngineRequestCoordinator, SequencerEngineState, ShadowReconciliationGate,
+        ValidatorEngineRequestHandler, actors::engine::client::MockEngineDerivationClient,
     };
 
     /// Test-only [`ForkchoiceCheckpointReader`] that returns pre-seeded safe/finalized heads.
@@ -973,7 +972,7 @@ mod tests {
             } else {
                 NodeOperatingMode::Sequencer
             },
-            None,
+            false,
             shadow,
             unsafe_head_tx,
         );
@@ -1258,7 +1257,7 @@ mod tests {
         let handle = SequencerEngineRequestCoordinator::new(
             processor,
             NodeOperatingMode::Sequencer,
-            None,
+            false,
             false,
             unsafe_head_tx,
         )
@@ -1325,7 +1324,7 @@ mod tests {
         let handle = SequencerEngineRequestCoordinator::new(
             processor,
             NodeOperatingMode::Sequencer,
-            None,
+            false,
             false,
             unsafe_head_tx,
         )
@@ -1360,8 +1359,8 @@ mod tests {
         let _ = handle.await;
     }
 
-    /// Verifies that a conductor follower sequencer (conductor reports `leader() = false`)
-    /// probes reth and sets `el_sync_finished` so it is ready for leadership transfer.
+    /// Verifies that a conductor-managed sequencer probes reth and sets `el_sync_finished` so it
+    /// is ready for leadership transfer.
     ///
     /// Unlike pure validators, conductor followers must have derivation running to be
     /// eligible for leadership transfer.  They probe with zeroed safe/finalized (not
@@ -1388,9 +1387,6 @@ mod tests {
         mock_derivation.expect_notify_sync_completed().returning(|_| Ok(()));
         mock_derivation.expect_send_signal().returning(|_| Ok(()));
 
-        let mut mock_conductor = MockConductor::new();
-        mock_conductor.expect_leader().returning(|| Ok(false));
-
         let (state_tx, state_rx) = watch::channel(EngineState::default());
         let (queue_tx, _) = watch::channel(0usize);
         let engine = Engine::new(EngineState::default(), state_tx, queue_tx);
@@ -1408,7 +1404,7 @@ mod tests {
         let handle = SequencerEngineRequestCoordinator::new(
             processor,
             NodeOperatingMode::Sequencer,
-            Some(Arc::new(mock_conductor)),
+            true,
             false,
             unsafe_head_tx,
         )
@@ -1463,9 +1459,6 @@ mod tests {
         mock_derivation.expect_notify_sync_completed().returning(|_| Ok(()));
         mock_derivation.expect_send_signal().returning(|_| Ok(()));
 
-        let mut mock_conductor = MockConductor::new();
-        mock_conductor.expect_leader().returning(|| Ok(false));
-
         let (state_tx, _state_rx) = watch::channel(EngineState::default());
         let (queue_tx, _) = watch::channel(0usize);
         let engine = Engine::new(EngineState::default(), state_tx, queue_tx);
@@ -1483,7 +1476,7 @@ mod tests {
         let handle = SequencerEngineRequestCoordinator::new(
             processor,
             NodeOperatingMode::ShadowSequencer { blocks_per_cycle: std::num::NonZeroU64::MIN },
-            Some(Arc::new(mock_conductor)),
+            true,
             false,
             unsafe_head_tx,
         )
@@ -1546,7 +1539,7 @@ mod tests {
         let mut handler = SequencerEngineRequestCoordinator::new(
             processor,
             NodeOperatingMode::ShadowSequencer { blocks_per_cycle: std::num::NonZeroU64::MIN },
-            None,
+            false,
             false,
             unsafe_head_tx,
         );
@@ -1646,7 +1639,7 @@ mod tests {
         let mut coordinator = SequencerEngineRequestCoordinator::new(
             processor,
             NodeOperatingMode::ShadowSequencer { blocks_per_cycle: std::num::NonZeroU64::MIN },
-            None,
+            false,
             false,
             unsafe_head_tx,
         );

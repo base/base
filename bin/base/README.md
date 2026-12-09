@@ -94,6 +94,8 @@ base --chain ./chain.toml sequencer --l1-eth-rpc <url> --l1-beacon <url> --p2p.s
 Useful sequencer-specific flags include:
 
 - `--sequencer.stopped` starts the process with sequencing disabled until the admin API starts it.
+  It is implied by `--conductor.rpc`: a conductor-managed sequencer always starts stopped and
+  waits for the conductor to start it.
 - `--sequencer.recover` enables recovery mode and forces empty block production.
 - `--conductor.rpc` enables conductor-backed leader checks.
 - `--conductor.binary-commit` uses the conductor binary commit endpoint.

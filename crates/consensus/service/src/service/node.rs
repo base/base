@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     AlloyL1BlockFetcher, CheckpointActor, CheckpointClient, CheckpointDB, CheckpointWriter,
-    Conductor, ConductorClient, DelayedL1OriginSelectorProvider, DerivationActor, EngineActor,
+    ConductorClient, DelayedL1OriginSelectorProvider, DerivationActor, EngineActor,
     EngineActorRequest, EngineConfig, EngineProcessor, EngineRequestReceiver, EngineRpcProcessor,
     L1OriginSelector, L1WatcherActor, L1WatcherQueryExecutor, L1WatcherQueryProcessor,
     NetworkActor, NetworkBuilder, NetworkConfig, NodeActor, NodeOperatingMode, PayloadBuilder,
@@ -232,7 +232,7 @@ impl RollupNode {
         engine_request_rx: mpsc::Receiver<EngineActorRequest>,
         derivation_client: QueuedEngineDerivationClient,
         unsafe_head_tx: watch::Sender<L2BlockInfo>,
-        conductor: Option<Arc<dyn Conductor>>,
+        conductor_enabled: bool,
         checkpoint_client: CheckpointClient,
     ) -> (
         EngineActor<ConfiguredEngineReceiver<E>>,
@@ -273,7 +273,7 @@ impl RollupNode {
             ConfiguredEngineReceiver::Sequencer(SequencerEngineRequestCoordinator::new(
                 engine_processor,
                 node_mode,
-                conductor,
+                conductor_enabled,
                 self.sequencer_config.sequencer_stopped,
                 unsafe_head_tx,
             ))
@@ -361,8 +361,9 @@ impl RollupNode {
         let checkpoint_actor = CheckpointActor::new(checkpoint_db, checkpoint_request_rx);
         let checkpoint_client = CheckpointClient::new(checkpoint_request_tx);
 
-        // Create the conductor client early — the engine processor needs it for the
-        // bootstrap leadership check and the sequencer actor needs it for block building.
+        // Create the conductor client early: a conductor-managed sequencer bootstraps the engine
+        // as a follower and starts stopped, and the sequencer actor uses the client for
+        // leadership checks and block commits.
         // When `conductor_binary_commit` is set, commit_unsafe_payload uses the
         // SSZ-binary endpoint; the other RPCs (leader, active, override_leader)
         // continue to use JSON-RPC.
@@ -382,9 +383,6 @@ impl RollupNode {
             .transpose()
             .map_err(|e| format!("Failed to create conductor client: {e}"))?;
 
-        let engine_conductor: Option<Arc<dyn Conductor>> =
-            conductor.clone().map(|c| Arc::new(c) as Arc<dyn Conductor>);
-
         let engine_derivation_client =
             QueuedEngineDerivationClient::new(derivation_actor_request_tx.clone());
         let (engine_actor, engine_rpc_processor, sequencer_engine_state_rx) = self
@@ -394,7 +392,7 @@ impl RollupNode {
                 engine_actor_request_rx,
                 engine_derivation_client,
                 unsafe_head_tx,
-                engine_conductor,
+                conductor.is_some(),
                 checkpoint_client,
             );
 
