@@ -18,8 +18,8 @@ use std::{
 
 use alloy_primitives::{Address, Bytes, Signature, TxHash, U256, keccak256};
 use base_execution_txpool::{
-    InsertResponse, SendRawTransactionValidityOptions, TransactionValidity, ValidatedTransaction,
-    ValidityOperator, ValidityPredicate, WireVerdict,
+    InsertResponse, SendRawTransactionValidityOptions, ValidatedTransaction, ValidityOperator,
+    ValidityPredicate, WireVerdict,
 };
 use base_mempool_actor::test_utils::{CHAIN_ID, GWEI, signer, transfer, transfer_with_gas};
 use base_mempool_check::SignatureMode;
@@ -49,8 +49,6 @@ use tokio::{
     time::Instant,
 };
 use url::Url;
-
-type Wire = ValidatedTransaction<TransactionValidity>;
 
 /// Limits short enough for tests: a verdict is awaited 200 ms, a call 400 ms.
 const LIMITS: Limits = Limits {
@@ -98,7 +96,11 @@ impl Script {
         self.calls().into_iter().filter(|(txs, _)| !txs.is_empty()).collect()
     }
 
-    async fn insert(&self, txs: Vec<Wire>, gap: bool) -> Result<InsertResponse, ErrorObjectOwned> {
+    async fn insert(
+        &self,
+        txs: Vec<ValidatedTransaction>,
+        gap: bool,
+    ) -> Result<InsertResponse, ErrorObjectOwned> {
         let delay = self.delay_ms.load(Ordering::Relaxed);
         if delay > 0 {
             tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -143,7 +145,7 @@ impl Fake {
             .register_async_method(
                 "base_insertValidatedTransactionsV2",
                 |params, script, _| async move {
-                    let (txs, gap): (Vec<Wire>, bool) = params.parse()?;
+                    let (txs, gap): (Vec<ValidatedTransaction>, bool) = params.parse()?;
                     script.insert(txs, gap).await
                 },
             )
@@ -206,7 +208,7 @@ fn tx(nonce: u64) -> Bytes {
 /// What `raw` from signer 0 counts for in an outbox: its length as the copies get it.
 fn encoded_len(raw: Bytes) -> usize {
     let wire =
-        Wire { sender: signer(0).address(), raw, metering: None, extensions: Default::default() };
+        ValidatedTransaction { sender: signer(0).address(), raw, validity: Default::default() };
     serde_json::to_string(&wire).unwrap().len()
 }
 

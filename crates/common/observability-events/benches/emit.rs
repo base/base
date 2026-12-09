@@ -39,7 +39,7 @@ fn bench(c: &mut Criterion) {
                 event_type: TransactionEventType::TxpoolValidatedInsertAccepted,
                 tx_hash: tx_hash,
                 id: { "builder_host" => "builder-0", "tx_hash" => format!("{tx_hash:#x}") },
-                data: { "rpc_method" => "base_insertValidatedTransaction", "encoded_len" => 110 },
+                data: { "rpc_method" => "base_insertValidatedTransactionsV2", "encoded_len" => 110 },
             )
         })
     });

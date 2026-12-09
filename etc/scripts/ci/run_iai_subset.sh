@@ -32,7 +32,6 @@ run cargo bench -p base-execution-payload-builder --bench native_candidate_scan_
 run cargo bench -p base-execution-payload-builder --bench validity_conditions_iai
 run cargo bench -p base-execution-evm --bench block_execution_iai
 run cargo bench -p base-execution-evm --bench block_assembly_iai
-run cargo bench -p base-execution-txpool --bench builder_insert_iai
 run cargo bench -p base-execution-txpool --bench pool_validation_iai
 
 gated_status=0

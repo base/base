@@ -18,7 +18,8 @@ use alloy_rpc_client::RpcClient;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_transport::{TransportErrorKind, TransportResult};
 use base_builder_core::{
-    BuilderApiExtension, BuilderApiExtensionConfig, BuilderConfig, MempoolFlag,
+    BuilderApiExtension, BuilderApiExtensionArgs, BuilderApiExtensionConfig, BuilderConfig,
+    MempoolFlag,
     test_utils::{
         ChainDriver, Ipc, LocalInstance, LocalInstanceBuilder, builder_signer, default_node_config,
         funded_signer, get_available_port,
@@ -65,8 +66,7 @@ impl Node {
         let config =
             BuilderConfig::for_tests().with_mempool_flag(MempoolFlag::On).with_mempool_peers(peers);
         let leader = Arc::new(AtomicBool::new(leader));
-        let api = BuilderApiExtensionConfig::default()
-            .with_noop_metering()
+        let api = BuilderApiExtensionArgs::from(BuilderApiExtensionConfig::default())
             .with_mempool(Arc::clone(&config.mempool))
             .with_leader(Arc::clone(&leader));
         let reads = TxPoolRpcConfig { mempool: Arc::clone(&config.mempool), ..Default::default() };
@@ -349,8 +349,7 @@ async fn a_cut_copy_reloads_what_it_missed() -> eyre::Result<()> {
     let wire = ValidatedTransaction {
         sender: alice.address(),
         raw: txs[0].clone(),
-        metering: None,
-        extensions: TransactionValidity::default(),
+        validity: TransactionValidity::default(),
     };
     let outbox_bytes = 8 * serde_json::to_string(&wire)?.len();
     let (ingress, client) =

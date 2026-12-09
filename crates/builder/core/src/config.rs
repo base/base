@@ -81,7 +81,7 @@ impl BuilderConfig {
     /// Native payload builder settings derived from this configuration.
     ///
     /// The rejection cache and metering provider are shared by reference so the build loop and
-    /// the `meterBundle` and `insertValidatedTransaction` RPC paths observe the same state.
+    /// the `meterBundle` RPC path observe the same state.
     pub fn payload_builder_config(&self) -> BaseBuilderConfig {
         BaseBuilderConfig {
             da_config: self.da_config.clone(),

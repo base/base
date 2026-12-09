@@ -11,7 +11,8 @@ use alloy_primitives::{Address, TxHash, U256, keccak256};
 use alloy_provider::Provider;
 use alloy_signer_local::PrivateKeySigner;
 use base_builder_core::{
-    BuilderApiExtension, BuilderApiExtensionConfig, BuilderConfig, MempoolFlag, MempoolLoader,
+    BuilderApiExtension, BuilderApiExtensionArgs, BuilderApiExtensionConfig, BuilderConfig,
+    MempoolFlag, MempoolLoader,
     test_utils::{
         ChainDriver, Ipc, LocalInstance, LocalInstanceBuilder, builder_signer, default_node_config,
         funded_signer, get_available_port,
@@ -19,11 +20,10 @@ use base_builder_core::{
 };
 use base_execution_txpool::{
     InsertResponse, MempoolSnapshot, TransactionValidity, ValidatedTransaction, ValidityOperator,
-    ValidityPredicate,
+    ValidityPredicate, WireVerdict,
 };
 use base_mempool::Status;
 use base_mempool_actor::{Mempool, MempoolMode};
-use serde_json::Value;
 use url::Url;
 
 /// A node whose new mempool is on and loads from `peers`, with its builder RPC also on HTTP at
@@ -37,8 +37,7 @@ async fn copy(peers: Vec<Url>, http_port: Option<u16>) -> eyre::Result<(LocalIns
     }
     let config =
         BuilderConfig::for_tests().with_mempool_flag(MempoolFlag::On).with_mempool_peers(peers);
-    let rpc = BuilderApiExtensionConfig::default()
-        .with_noop_metering()
+    let rpc = BuilderApiExtensionArgs::from(BuilderApiExtensionConfig::default())
         .with_mempool(Arc::clone(&config.mempool));
     let instance = LocalInstanceBuilder::new(config)
         .with_node_config(node)
@@ -58,13 +57,12 @@ async fn wire(
     signer: &PrivateKeySigner,
     nonce: u64,
     validity: Vec<ValidityPredicate>,
-) -> ValidatedTransaction<TransactionValidity> {
+) -> ValidatedTransaction {
     let tx = driver.create_transaction().with_signer(signer).with_nonce(nonce).build().await;
     ValidatedTransaction {
         sender: tx.signer(),
         raw: tx.encoded_2718().into(),
-        metering: None,
-        extensions: TransactionValidity { validity, validity_signature: None },
+        validity: TransactionValidity { validity, validity_signature: None },
     }
 }
 
@@ -74,10 +72,7 @@ fn peer(port: u16) -> eyre::Result<Url> {
 }
 
 /// The status in `pool` of each of `txs`, `None` where the pool does not hold it.
-fn statuses(
-    pool: &Mempool,
-    txs: &[ValidatedTransaction<TransactionValidity>],
-) -> Vec<Option<Status>> {
+fn statuses(pool: &Mempool, txs: &[ValidatedTransaction]) -> Vec<Option<Status>> {
     txs.iter().map(|tx| pool.get(&keccak256(&tx.raw)).map(|record| record.status)).collect()
 }
 
@@ -85,11 +80,13 @@ async fn snapshot(driver: &ChainDriver<Ipc>) -> eyre::Result<MempoolSnapshot> {
     Ok(driver.provider().raw_request("base_mempoolSnapshot".into(), (None::<Address>, 10)).await?)
 }
 
-async fn insert(
-    driver: &ChainDriver<Ipc>,
-    txs: &[ValidatedTransaction<TransactionValidity>],
-) -> eyre::Result<Vec<Value>> {
-    Ok(driver.provider().raw_request("base_insertValidatedTransactions".into(), (txs,)).await?)
+/// Inserts `txs` as one batch, and returns whether the mempool holds each.
+async fn holds(driver: &ChainDriver<Ipc>, txs: &[ValidatedTransaction]) -> eyre::Result<bool> {
+    let response: InsertResponse = driver
+        .provider()
+        .raw_request("base_insertValidatedTransactionsV2".into(), (txs, false))
+        .await?;
+    Ok(response.verdicts.iter().all(|verdict| *verdict == WireVerdict::Held))
 }
 
 /// Waits up to 10 seconds for `pool` to be loaded.
@@ -124,7 +121,7 @@ async fn a_starting_copy_loads_its_peers_once_caught_up() -> eyre::Result<()> {
         wire(&a_driver, &alice, 3, Vec::new()).await,
         wire(&a_driver, &bob, 0, vec![unmet]).await,
     ];
-    assert!(insert(&a_driver, &txs).await?.iter().all(Value::is_null), "A holds each");
+    assert!(holds(&a_driver, &txs).await?, "A holds each");
     let hashes: Vec<TxHash> = txs.iter().map(|tx| keccak256(&tx.raw)).collect();
     let held =
         vec![Some(Status::Ready), Some(Status::Ready), Some(Status::Parked), Some(Status::Parked)];
@@ -143,7 +140,7 @@ async fn a_starting_copy_loads_its_peers_once_caught_up() -> eyre::Result<()> {
     assert_eq!(statuses(&b_pool, &txs), held, "B holds what A holds, as A holds it");
     assert_eq!(b_pool.len(), txs.len());
     assert_eq!(snapshot(&b_driver).await?.txs.len(), txs.len(), "B now serves its pool");
-    assert!(insert(&b_driver, &txs[..1]).await?[0].is_null(), "live traffic: a duplicate is held");
+    assert!(holds(&b_driver, &txs[..1]).await?, "live traffic: a duplicate is held");
 
     let block = b_driver.build_new_block().await?;
     let included: Vec<TxHash> = block.transactions.hashes().collect();
@@ -174,8 +171,8 @@ async fn a_loader_pages_every_peer_that_serves() -> eyre::Result<()> {
         wire(&a_driver, &bob, 0, Vec::new()).await,
     ];
     let on_d = vec![wire(&d_driver, &alice, 2, Vec::new()).await];
-    assert!(insert(&a_driver, &on_a).await?.iter().all(Value::is_null), "A holds each");
-    assert!(insert(&d_driver, &on_d).await?.iter().all(Value::is_null), "D holds it");
+    assert!(holds(&a_driver, &on_a).await?, "A holds each");
+    assert!(holds(&d_driver, &on_d).await?, "D holds it");
     assert!(!d_pool.is_loaded());
     let load = |peers: Vec<Url>| {
         let checks = BuilderApiExtensionConfig::default();
@@ -210,7 +207,7 @@ async fn a_reported_gap_reloads_the_peers_pools_once_per_cooldown() -> eyre::Res
     b_driver.build_new_block().await?;
     wait_loaded(&b_pool).await;
     let gap = || async {
-        let txs: Vec<ValidatedTransaction<TransactionValidity>> = Vec::new();
+        let txs: Vec<ValidatedTransaction> = Vec::new();
         b_driver
             .provider()
             .raw_request::<_, InsertResponse>(
@@ -221,7 +218,7 @@ async fn a_reported_gap_reloads_the_peers_pools_once_per_cooldown() -> eyre::Res
     };
 
     let missed = vec![wire(&a_driver, &funded_signer(), 0, Vec::new()).await];
-    assert!(insert(&a_driver, &missed).await?[0].is_null(), "A holds it");
+    assert!(holds(&a_driver, &missed).await?, "A holds it");
     assert_eq!(statuses(&b_pool, &missed), vec![None]);
     gap().await?;
     for _ in 0..100 {
@@ -233,7 +230,7 @@ async fn a_reported_gap_reloads_the_peers_pools_once_per_cooldown() -> eyre::Res
     assert_eq!(statuses(&b_pool, &missed), vec![Some(Status::Ready)], "B reloaded from A");
 
     let later = vec![wire(&a_driver, &builder_signer(), 0, Vec::new()).await];
-    assert!(insert(&a_driver, &later).await?[0].is_null());
+    assert!(holds(&a_driver, &later).await?);
     gap().await?;
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(statuses(&b_pool, &later), vec![None], "the next reload waits for the cooldown");

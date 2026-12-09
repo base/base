@@ -17,8 +17,7 @@ use alloy_rpc_types_engine::JwtSecret;
 use base_builder_core::{BuilderConfig, MempoolFlag, NativePayloadServiceBuilder};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_txpool::{
-    BasePooledTransaction, BuilderApiImpl, BuilderApiServer, DEFAULT_MAX_VALIDITY_PREDICATES,
-    ValiditySignatureMode,
+    BasePooledTransaction, BuilderApiImpl, BuilderApiServer, ValiditySignatureMode,
 };
 use base_node_core::{args::RollupArgs, node::BasePoolBuilder};
 use base_node_runner::{BaseNode, BaseNodeExtension, BaseProvider, FromExtensionConfig, NodeHooks};
@@ -211,14 +210,8 @@ impl InProcessBuilder {
                 .get()
                 .cloned()
                 .expect("the payload service sets the mempool before the RPC modules are built");
-            let api =
-                BuilderApiImpl::<_, base_execution_txpool::TransactionValidity>::with_extensions(
-                    ctx.pool().clone(),
-                    true,
-                    DEFAULT_MAX_VALIDITY_PREDICATES,
-                )
+            let api = BuilderApiImpl::new(mempool)
                 .with_validity_signature_mode(config.validity_signature_mode)
-                .with_mempool(mempool)
                 .with_leader(Arc::new(AtomicBool::new(true)));
             ctx.modules.merge_configured(api.into_rpc())?;
             Ok(())

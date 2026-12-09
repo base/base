@@ -3,26 +3,38 @@
 use alloy_eips::eip2718::Encodable2718;
 use alloy_network::TransactionResponse;
 use alloy_primitives::{Address, U256};
-use alloy_provider::Provider;
 use base_builder_core::{
-    BuilderApiExtension, BuilderApiExtensionConfig, BuilderConfig, DEFAULT_MAX_VALIDITY_PREDICATES,
+    BuilderConfig,
     test_utils::{
-        ChainDriverExt, LocalInstanceBuilder, ONE_ETH, chain_spec_with_upgrade,
+        ChainDriverExt, LocalInstance, LocalInstanceBuilder, ONE_ETH, chain_spec_with_upgrade,
         default_node_config, node_config_with_chain_spec,
     },
 };
+use base_common_consensus::BaseTxEnvelope;
 use base_common_evm::BaseUpgrade;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_txpool::{
-    TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate,
+    BasePooledTransaction, TransactionValidity, ValidityOperator, ValidityPredicate,
 };
 use base_observability_events::{TransactionEventCapture, TransactionEventType};
 use reth_node_builder::NodeConfig;
+use reth_primitives_traits::Recovered;
 
 fn validity_instance() -> LocalInstanceBuilder {
-    LocalInstanceBuilder::new(BuilderConfig::for_tests()).install_ext::<BuilderApiExtension>(
-        BuilderApiExtensionConfig::new(DEFAULT_MAX_VALIDITY_PREDICATES).with_noop_metering(),
-    )
+    LocalInstanceBuilder::new(BuilderConfig::for_tests())
+}
+
+/// Adds `tx` to the node's pool carrying `validity`, as the builder's validity ingress does once
+/// it checked them.
+async fn pool_with_validity(
+    instance: &LocalInstance,
+    tx: &Recovered<BaseTxEnvelope>,
+    validity: Vec<ValidityPredicate>,
+) -> eyre::Result<()> {
+    let pooled: BasePooledTransaction =
+        BasePooledTransaction::new(tx.clone(), tx.encode_2718_len())
+            .with_validity(TransactionValidity { validity, validity_signature: None });
+    instance.pool_handle().add_external_transaction(pooled).await
 }
 
 #[tokio::test]
@@ -42,24 +54,11 @@ async fn expired_position_predicate_emits_builder_expired() -> eyre::Result<()> 
         .build()
         .await;
     let expired_hash = expired.tx_hash();
-    driver
-        .provider()
-        .raw_request::<_, ()>(
-            "base_insertValidatedTransaction".into(),
-            (ValidatedTransaction {
-                sender: accounts[0].address(),
-                raw: expired.encoded_2718().into(),
-                metering: None,
-                extensions: TransactionValidity {
-                    validity: vec![ValidityPredicate::BlockNumber {
-                        op: ValidityOperator::LessThanOrEqual,
-                        value: U256::from(latest.header.number),
-                    }],
-                    validity_signature: None,
-                },
-            },),
-        )
-        .await?;
+    let bound = ValidityPredicate::BlockNumber {
+        op: ValidityOperator::LessThanOrEqual,
+        value: U256::from(latest.header.number),
+    };
+    pool_with_validity(&instance, &expired, vec![bound]).await?;
 
     let block = driver.build_new_block().await?;
     assert!(
@@ -113,25 +112,12 @@ async fn accepted_transfer_gas(
         .build()
         .await;
     let tx_hash = tx.tx_hash();
-    driver
-        .provider()
-        .raw_request::<_, ()>(
-            "base_insertValidatedTransaction".into(),
-            (ValidatedTransaction {
-                sender: accounts[0].address(),
-                raw: tx.encoded_2718().into(),
-                metering: None,
-                extensions: TransactionValidity {
-                    validity: vec![ValidityPredicate::Balance {
-                        address: accounts[0].address(),
-                        op: ValidityOperator::GreaterThanOrEqual,
-                        value: U256::ZERO,
-                    }],
-                    validity_signature: None,
-                },
-            },),
-        )
-        .await?;
+    let satisfied = ValidityPredicate::Balance {
+        address: accounts[0].address(),
+        op: ValidityOperator::GreaterThanOrEqual,
+        value: U256::ZERO,
+    };
+    pool_with_validity(&instance, &tx, vec![satisfied]).await?;
 
     let block = driver.build_new_block_with_current_timestamp(None).await?;
     assert!(block.transactions.hashes().any(|hash| hash == tx_hash), "transfer must be included");
@@ -185,11 +171,9 @@ async fn builder_accepted_reports_metered_gas_below_billed_gas_under_gas_limit_b
     Ok(())
 }
 
-/// A builder whose gate is closed, as a sequencer that is not the active leader, journals
-/// neither insert verdict it gives nor its build decisions; reopening the gate resumes all of
-/// them. Each transaction is inserted twice, so the builder gives an accepted and a rejected
-/// (already imported) verdict, and carries a satisfied predicate, since the native builder
-/// journals only validity-gated candidates.
+/// A builder whose gate is closed, as a sequencer that is not the active leader, journals none
+/// of its build decisions; reopening the gate resumes them. Each transaction carries a satisfied
+/// predicate, since the native builder journals only validity-gated candidates.
 #[tokio::test]
 async fn closed_gate_withholds_every_builder_event() -> eyre::Result<()> {
     let capture = TransactionEventCapture::install();
@@ -208,28 +192,12 @@ async fn closed_gate_withholds_every_builder_event() -> eyre::Result<()> {
             .build()
             .await;
         hashes.push(tx.tx_hash());
-        let insert = ValidatedTransaction {
-            sender: accounts[account].address(),
-            raw: tx.encoded_2718().into(),
-            metering: None,
-            extensions: TransactionValidity {
-                validity: vec![ValidityPredicate::Balance {
-                    address: accounts[account].address(),
-                    op: ValidityOperator::NotEqual,
-                    value: U256::ZERO,
-                }],
-                validity_signature: None,
-            },
+        let funded = ValidityPredicate::Balance {
+            address: accounts[account].address(),
+            op: ValidityOperator::NotEqual,
+            value: U256::ZERO,
         };
-        driver
-            .provider()
-            .raw_request::<_, ()>("base_insertValidatedTransaction".into(), (insert.clone(),))
-            .await?;
-        let duplicate = driver
-            .provider()
-            .raw_request::<_, ()>("base_insertValidatedTransaction".into(), (insert,))
-            .await;
-        assert!(duplicate.is_err(), "the second insert must be rejected as already imported");
+        pool_with_validity(&instance, &tx, vec![funded]).await?;
         driver.build_new_block().await?;
     }
     let [withheld, journaled] = [hashes[0], hashes[1]];
@@ -245,15 +213,9 @@ async fn closed_gate_withholds_every_builder_event() -> eyre::Result<()> {
         .filter(|event| event.tx_hash == Some(journaled))
         .map(|event| event.event_type)
         .collect();
-    for expected in [
-        TransactionEventType::TxpoolValidatedInsertAccepted,
-        TransactionEventType::TxpoolValidatedInsertRejected,
-        TransactionEventType::BuilderAccepted,
-    ] {
-        assert!(
-            journaled_types.contains(&expected),
-            "an open gate must journal {expected} again, got {journaled_types:?}"
-        );
-    }
+    assert!(
+        journaled_types.contains(&TransactionEventType::BuilderAccepted),
+        "an open gate must journal BUILDER_ACCEPTED again, got {journaled_types:?}"
+    );
     Ok(())
 }

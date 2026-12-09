@@ -93,19 +93,15 @@ pub use state_diff_maintain::{
     InvalidationCause, StateDiffInvalidation, maintain_state_diff_invalidation,
 };
 
-mod pool_error_label;
-pub use pool_error_label::PoolRejectionLabel;
-
 mod builder;
 pub use builder::{
-    BuilderApiImpl, BuilderApiMetrics, BuilderApiServer, InsertMetering, MAX_SNAPSHOT_PAGE,
-    MAX_SNAPSHOT_PAGE_BYTES, MAX_VALIDATED_INSERT_BATCH, is_already_imported_rejection,
+    BuilderApiImpl, BuilderApiMetrics, BuilderApiServer, MAX_SNAPSHOT_PAGE,
+    MAX_SNAPSHOT_PAGE_BYTES, MAX_VALIDATED_INSERT_BATCH,
 };
 
 mod wire;
 pub use wire::{
-    ExtensionError, InsertResponse, MempoolSnapshot, NoExtensions,
-    SendRawTransactionValidityOptions, ValidatedTransaction, ValidatedTransactionExtensions,
+    InsertResponse, MempoolSnapshot, SendRawTransactionValidityOptions, ValidatedTransaction,
     WireVerdict,
 };
 

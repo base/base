@@ -5,11 +5,8 @@ use std::fmt;
 use alloy_primitives::{Address, Signature, U256};
 use base_mempool::Op;
 use base_mempool_check::{Predicate, Validity};
-use reth_transaction_pool::ValidPoolTransaction;
 use revm::Database;
 use serde::{Deserializer, de};
-
-use crate::{BasePooledTransaction, ExtensionError, ValidatedTransactionExtensions};
 
 /// Default maximum number of experimental validity predicates carried by one transaction.
 pub const DEFAULT_MAX_VALIDITY_PREDICATES: usize = 64;
@@ -638,56 +635,13 @@ impl From<&TransactionValidity> for Validity {
     }
 }
 
-/// The wire form of what the mempool holds: the inverse of
-/// [`ValidatedTransactionExtensions::mempool_validity`].
+/// The wire form of what the mempool holds: the inverse of `Validity::from(&TransactionValidity)`.
 impl From<&Validity> for TransactionValidity {
     fn from(validity: &Validity) -> Self {
         Self {
             validity: validity.predicates.iter().copied().map(ValidityPredicate::from).collect(),
             validity_signature: validity.signature,
         }
-    }
-}
-
-impl ValidatedTransactionExtensions<BasePooledTransaction> for TransactionValidity {
-    fn is_empty(&self) -> bool {
-        self.validity.is_empty() && self.validity_signature.is_none()
-    }
-
-    fn validate(&self, max_items: usize) -> Result<(), ExtensionError> {
-        if self.validity.len() > max_items {
-            return Err(ExtensionError(format!(
-                "too many validity predicates: {} (maximum {max_items})",
-                self.validity.len()
-            )));
-        }
-        Ok(())
-    }
-
-    fn extract(tx: &ValidPoolTransaction<BasePooledTransaction>) -> Self {
-        Self {
-            validity: tx.transaction.validity_predicates().cloned().collect(),
-            validity_signature: tx.transaction.validity_signature(),
-        }
-    }
-
-    fn mempool_validity(&self) -> Validity {
-        self.into()
-    }
-
-    /// Applies the predicates to the builder-inbound transaction.
-    ///
-    /// This is the builder RPC ingress path, distinct from the mempool node's
-    /// `base_sendRawTransactionValidity`. The count bound is enforced separately
-    /// by [`Self::validate`]; here each predicate's parameters are re-checked as
-    /// defense-in-depth against a misbehaving upstream. Unlike the mempool
-    /// ingress, an empty predicate set is not rejected: the builder legitimately
-    /// receives ordinary transactions that carry no predicates.
-    fn apply(self, tx: BasePooledTransaction) -> Result<BasePooledTransaction, ExtensionError> {
-        for (index, predicate) in self.validity.iter().enumerate() {
-            predicate.validate_params(index).map_err(|e| ExtensionError(e.to_string()))?;
-        }
-        Ok(tx.with_validity(self))
     }
 }
 
@@ -701,7 +655,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::ValidityAuthorization;
+    use crate::{BasePooledTransaction, ValidityAuthorization};
 
     /// A predicate context at an arbitrary block.
     fn test_context() -> PredicateContext {
@@ -1013,7 +967,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_attaches_validity_predicates_to_pooled_transaction() {
+    fn with_validity_attaches_predicates_to_pooled_transaction() {
         let signed: BaseTransactionSigned = TxDeposit {
             source_hash: Default::default(),
             from: Address::ZERO,
@@ -1026,7 +980,7 @@ mod tests {
         }
         .into();
         let encoded_length = signed.encode_2718_len();
-        let transaction = BasePooledTransaction::new(
+        let transaction = BasePooledTransaction::<BaseTransactionSigned>::new(
             Recovered::new_unchecked(signed, Address::ZERO),
             encoded_length,
         );
@@ -1040,13 +994,13 @@ mod tests {
         let extension =
             TransactionValidity { validity: expected.clone(), validity_signature: None };
 
-        let transaction = extension.apply(transaction).unwrap();
+        let transaction = transaction.with_validity(extension);
 
         assert_eq!(transaction.validity_predicates().cloned().collect::<Vec<_>>(), expected);
     }
 
     #[test]
-    fn apply_compiles_timing_before_state_and_forwards_timing_first() {
+    fn with_validity_compiles_timing_before_state_and_lists_timing_first() {
         let signed: BaseTransactionSigned = TxDeposit {
             source_hash: Default::default(),
             from: Address::ZERO,
@@ -1059,7 +1013,7 @@ mod tests {
         }
         .into();
         let encoded_length = signed.encode_2718_len();
-        let transaction = BasePooledTransaction::new(
+        let transaction = BasePooledTransaction::<BaseTransactionSigned>::new(
             Recovered::new_unchecked(signed, Address::ZERO),
             encoded_length,
         );
@@ -1072,13 +1026,13 @@ mod tests {
             op: ValidityOperator::GreaterThanOrEqual,
             value: U256::from(100),
         };
-        // Submitted state-first; stored and forwarded timing-first.
+        // Submitted state-first; stored timing-first.
         let extension = TransactionValidity {
             validity: vec![state_predicate.clone(), timing_predicate.clone()],
             validity_signature: None,
         };
 
-        let transaction = extension.apply(transaction).unwrap();
+        let transaction = transaction.with_validity(extension);
 
         assert_eq!(
             transaction.validity_predicates().cloned().collect::<Vec<_>>(),
@@ -1092,22 +1046,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [timing_predicate, state_predicate]
         );
-    }
-
-    #[test]
-    fn validate_rejects_configured_maximum() {
-        let predicate = ValidityPredicate::Balance {
-            address: Address::ZERO,
-            op: ValidityOperator::Equal,
-            value: U256::ZERO,
-        };
-        let extension =
-            TransactionValidity { validity: vec![predicate; 3], validity_signature: None };
-
-        let error = extension.validate(2).unwrap_err();
-
-        assert!(error.to_string().contains("too many validity predicates"));
-        assert!(error.to_string().contains("maximum 2"));
     }
 
     #[test]
@@ -1215,98 +1153,6 @@ mod tests {
                 .unwrap(),
             predicate
         );
-    }
-
-    #[test]
-    fn apply_rejects_storage_value_outside_mask() {
-        let signed: BaseTransactionSigned = TxDeposit {
-            source_hash: Default::default(),
-            from: Address::ZERO,
-            to: TxKind::Create,
-            mint: 0,
-            value: U256::ZERO,
-            gas_limit: 21_000,
-            is_system_transaction: false,
-            input: Default::default(),
-        }
-        .into();
-        let encoded_length = signed.encode_2718_len();
-        let transaction = BasePooledTransaction::new(
-            Recovered::new_unchecked(signed, Address::ZERO),
-            encoded_length,
-        );
-        let extension = TransactionValidity {
-            validity: vec![ValidityPredicate::Storage {
-                address: Address::repeat_byte(0x22),
-                slot: U256::from(7),
-                mask: U256::from(0xff),
-                op: ValidityOperator::Equal,
-                value: U256::from(0x100),
-            }],
-            validity_signature: None,
-        };
-
-        let error = extension.apply(transaction).unwrap_err();
-
-        assert!(error.to_string().contains("outside its mask"));
-    }
-
-    #[test]
-    fn apply_rejects_flashblock_index() {
-        let signed: BaseTransactionSigned = TxDeposit {
-            source_hash: Default::default(),
-            from: Address::ZERO,
-            to: TxKind::Create,
-            mint: 0,
-            value: U256::ZERO,
-            gas_limit: 21_000,
-            is_system_transaction: false,
-            input: Default::default(),
-        }
-        .into();
-        let encoded_length = signed.encode_2718_len();
-        let transaction = BasePooledTransaction::new(
-            Recovered::new_unchecked(signed, Address::ZERO),
-            encoded_length,
-        );
-        let extension = TransactionValidity {
-            validity: vec![ValidityPredicate::FlashblockIndex {
-                op: ValidityOperator::GreaterThanOrEqual,
-                value: U256::from(1),
-            }],
-            validity_signature: None,
-        };
-
-        let error = extension.apply(transaction).unwrap_err();
-
-        assert!(error.to_string().contains("Base no longer builds flashblocks"));
-    }
-
-    #[test]
-    fn apply_accepts_empty_predicates() {
-        let signed: BaseTransactionSigned = TxDeposit {
-            source_hash: Default::default(),
-            from: Address::ZERO,
-            to: TxKind::Create,
-            mint: 0,
-            value: U256::ZERO,
-            gas_limit: 21_000,
-            is_system_transaction: false,
-            input: Default::default(),
-        }
-        .into();
-        let encoded_length = signed.encode_2718_len();
-        let transaction = BasePooledTransaction::new(
-            Recovered::new_unchecked(signed, Address::ZERO),
-            encoded_length,
-        );
-
-        // The builder path legitimately receives ordinary transactions with no
-        // predicates; unlike the mempool ingress, `apply` must not reject them.
-        let transaction = TransactionValidity::default().apply(transaction).unwrap();
-
-        assert!(transaction.validity_conditions().is_empty());
-        assert_eq!(transaction.validity_predicates().count(), 0);
     }
 
     #[test]
@@ -1721,7 +1567,7 @@ mod tests {
         let signature = Signature::test_signature();
         let wire = TransactionValidity { validity, validity_signature: Some(signature) };
 
-        let mempool = wire.mempool_validity();
+        let mempool = Validity::from(&wire);
         assert_eq!(mempool.signature, Some(signature));
         assert_eq!(TransactionValidity::from(&mempool), wire, "the wire form round trips");
         let hash = B256::repeat_byte(0x22);

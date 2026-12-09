@@ -7,60 +7,32 @@ Transaction pool for Base.
 Extends Reth's transaction pool with Base-specific validation and ordering for the Base node.
 `BaseTransactionValidator` enforces L1 data fee checks and Base-specific validity rules.
 `BaseOrdering` and `TimestampOrdering` provide customizable transaction prioritization strategies.
-Also includes a `BuilderApiImpl` for builder-specific pool management.
+Also includes the builder RPC (`BuilderApiImpl`), through which the ingress and the other copies
+reach this copy's new mempool.
 
-### Pluggable builder wire format
+### Builder wire format
 
-`ValidatedTransaction<E>` is the payload of the builder's insert endpoints, which take the
-transactions the ingress sends. `E` carries additional wire fields and defaults to
-`NoExtensions`, which encodes to exactly the same bytes as a struct without the field at all — so
-the default is wire-compatible in both directions with peers that predate the parameter.
+`ValidatedTransaction` is the payload of the builder's insert endpoint, which takes the
+transactions the ingress sends: the sender the ingress recovered, the EIP-2718 bytes, and the
+validity predicates with their signature (`TransactionValidity`), flattened into the same JSON
+object. Without predicates it encodes as `{"sender", "raw"}` alone.
 `SendRawTransactionValidityOptions` is the user-facing form of the predicates, the second
 parameter of `base_sendRawTransactionValidity`, shared by every server of that method.
 
-Downstream node builds substitute their own payload by implementing
-`ValidatedTransactionExtensions<T>`, then registering the generic monomorphizations:
-
-```rust,ignore
-use base_execution_txpool::{
-    BuilderApiImpl, BuilderApiServer, DEFAULT_MAX_VALIDITY_PREDICATES, ExtensionError,
-    ValidatedTransactionExtensions,
-};
-
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-struct MyExtensions {
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    my_field: Option<u64>,
-}
-
-impl ValidatedTransactionExtensions<MyPooledTx> for MyExtensions {
-    fn extract(tx: &ValidPoolTransaction<MyPooledTx>) -> Self { /* ... */ }
-    fn apply(self, tx: MyPooledTx) -> Result<MyPooledTx, ExtensionError> { /* ... */ }
-}
-
-// Builder (ingress) side, in place of the stock `BuilderApiExtension`:
-let api = BuilderApiImpl::<_, MyExtensions>::with_extensions(pool, true, DEFAULT_MAX_VALIDITY_PREDICATES);
-modules.merge_configured(api.into_rpc())?;
-```
-
-Extension payloads must serialize as a JSON map (a braced struct, not a unit struct) and must avoid
-`u128`/`i128` fields, which `serde_json` cannot represent through `#[serde(flatten)]`.
-
 ### The new mempool on the builder RPC
 
-`BuilderApiImpl::with_mempool` takes the new mempool (`base-mempool-actor`) in its mode. In
-`Off` this pool answers every insert. In `On` the mempool answers instead: `null`
-for a transaction it holds, a duplicate included, otherwise an error with its reason; metering,
-transaction events and metrics stay as they are. `ValidatedTransactionExtensions::mempool_validity`
-gives the mempool the predicates and signature a payload carries.
+`BuilderApiImpl::new` takes the new mempool (`base-mempool-actor`) in its mode. The RPC holds
+each transaction's predicates to `with_max_validity_predicates` and to its signature rollout
+policy (`with_validity_signature_mode`), then hands it to the mempool with the predicates and
+signature it carries (`Validity::from(&TransactionValidity)`).
 
 `base_insertValidatedTransactionsV2(txs, gap)` answers only in `On`, with an `InsertResponse`:
 `leader`, whether this copy's sequencer leads as the leadership probe last read it
 (`with_leader`), and one `WireVerdict` per transaction, `{"status": "held"}`, or `notNow` or
 `final` with its `reason`. What the RPC's own checks refuse is `final`. It waits for room in
 the mempool's checks instead of answering busy, so its caller's requests in flight are the
-back-pressure. An empty batch answers only `leader`. In `Off` it answers `-32002`:
-this pool has no verdict classes. `gap: true` says the caller lost transactions for this copy
+back-pressure. An empty batch answers only `leader`. In `Off` it answers `-32002`.
+`gap: true` says the caller lost transactions for this copy
 since its last delivered batch; the copy then asks for a reload of its peers' pools
 (`Mempool::ask_reload`), and so it does when it answers a transaction `notNow` for a reason of
 its own (busy, a failed state read, a head that kept moving), which no caller resends to a copy
@@ -69,8 +41,8 @@ that does not lead.
 `base_mempoolSnapshot(after, limit)` serves a page of the mempool, in `On`, once
 it is loaded (`Mempool::is_loaded`), to a starting copy that loads it: the transactions of the
 senders above `after`, by sender, each sender's in admission order, as
-`ValidatedTransaction<TransactionValidity>` (`TransactionValidity::from(&Validity)` is the
-inverse of `mempool_validity`), whole senders until at least `limit` transactions (at most
+`ValidatedTransaction` (`TransactionValidity::from(&Validity)` is the inverse of
+`Validity::from(&TransactionValidity)`), whole senders until at least `limit` transactions (at most
 `MAX_SNAPSHOT_PAGE`) or `MAX_SNAPSHOT_PAGE_BYTES` of encodings (far below the cap reth
 puts on a response), and `next`, where the next page starts. Off or not loaded yet, it answers
 `-32002`, so a starting copy never loads another starting one, itself included. It hands out
@@ -93,7 +65,7 @@ on the ingress and builders. It defaults to `off` (the ingress: `verify-if-prese
 predicates are accepted without signature verification. Supplied signatures, even invalid
 ones, are passed on to the builders; malformed wire encodings and invalid predicate
 parameters are still rejected. On builders the mode covers both
-`base_sendRawTransactionValidity` and `base_insertValidatedTransaction`.
+`base_sendRawTransactionValidity` and `base_insertValidatedTransactionsV2`.
 
 In `off` mode, nodes accept signed clients during rollout, but do not authenticate them.
 Deploy `verify-if-present` to **every** ingress and builder so raw ingress verifies supplied signatures
@@ -108,7 +80,7 @@ Query nodes proxy sidecars unchanged and leave policy to the upstream sequencer.
 As long as unsigned predicates are accepted, an intermediary can remove a
 signature and submit different unsigned predicates. Do not claim protection
 until **every ingress** and each builder's raw ingress runs `required`,
-each builder's insert policy requires signatures, and `base_insertValidatedTransaction`
+each builder's insert policy requires signatures, and `base_insertValidatedTransactionsV2`
 is reachable only by the ingress. A `required` builder alone is not protection:
 an `off` ingress can pass through a dummy signature and modified predicates, which
 the builder's presence-only check will accept. Mixed-mode deployments are rollout
@@ -156,16 +128,14 @@ This feature prevents unauthorized predicate attachment, not all sandwich attack
 
 `ValidityAuthorization::validate_recovered` reuses the sender already recovered at raw
 ingress, including the builder's own `base_sendRawTransactionValidity` endpoint.
-`base_insertValidatedTransaction` trusts the ingress to verify signatures
+`base_insertValidatedTransactionsV2` trusts the ingress to verify signatures
 and only checks the local mode against signature presence. It does not recover either
 the envelope sender or the sidecar signer again; restrict this endpoint to the ingress.
-Generic extension attachment does not take a validity-specific mode or enforce signature policy.
-`with_validity(TransactionValidity)` attaches the sidecar without signature verification.
-Raw ingress calls `validate_recovered` before attachment; the trusted builder insert
-path attaches directly, then checks the local signature-presence policy.
+`with_validity(TransactionValidity)` attaches the sidecar without signature verification;
+raw ingress calls `validate_recovered` before attachment.
 
 `txpool.validity_signature.rejected{site,reason}` records bounded rejection reasons
-at `ingress` and `builder`, independently of generic extension errors.
+at `ingress` and `builder`, independently of the builder's predicate-count refusals.
 `txpool.validity_signature.accepted{site,signature}` separates signed and unsigned
 sidecars to help operators assess migration readiness. RPC signature errors carry
 the same stable rejection reason in their `data` field.

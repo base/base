@@ -2964,10 +2964,8 @@ mod tests {
     use base_common_evm::BaseSpecId;
     use base_execution_chainspec::BaseChainSpec;
     use base_execution_evm::BaseEvmConfig;
-    use base_observability_events::{TransactionEventCapture, TransactionEventType};
     use base_test_utils::build_test_genesis_everest;
     use futures::{FutureExt, StreamExt, future::join_all};
-    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use reth_primitives_traits::{
         InMemorySize, SealedBlock, transaction::error::InvalidTransactionError,
     };
@@ -2985,10 +2983,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, BuilderApiImpl, BuilderApiServer,
-        DEFAULT_MAX_VALIDITY_PREDICATES, LimitClass, NoExtensions, TransactionValidity,
-        ValidatedTransaction, ValidityOperator, ValidityPredicate, WatchSet,
-        is_already_imported_rejection,
+        BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, LimitClass, ValidityOperator,
+        ValidityPredicate, WatchSet,
     };
 
     fn test_chain_id() -> u64 {
@@ -3622,187 +3618,6 @@ mod tests {
         let size = |pool: &IntegrationPool| (pool.pool_size().pending, pool.pool_size().queued);
         assert_eq!(size(&batch_pool), size(&sequential_pool));
         (batched, batch_pool)
-    }
-
-    #[tokio::test]
-    async fn rpc_batch_insert_matches_single_inserts() {
-        let (funded, unfunded) = (signer(), signer());
-        let wire = |tx: BasePooledTransaction| {
-            let recovered = tx.clone_into_consensus();
-            ValidatedTransaction {
-                sender: recovered.signer(),
-                raw: recovered.inner().encoded_2718().into(),
-                metering: None,
-                extensions: NoExtensions::default(),
-            }
-        };
-        let mut undecodable = wire(signed_1559(&funded, 4));
-        undecodable.raw = Bytes::from_static(&[0x02, 0xff]);
-        let batch = vec![
-            wire(signed_1559(&funded, 0)),
-            wire(signed_1559(&funded, 1)),
-            wire(signed_1559(&funded, 0)),
-            undecodable,
-            wire(signed_1559(&unfunded, 0)),
-            wire(signed_1559(&funded, 2)),
-        ];
-
-        let (single_pool, client) = build_integration_pool();
-        fund(&client, funded.address());
-        let single = BuilderApiImpl::new(single_pool.clone());
-        let mut expected = Vec::new();
-        for tx in batch.clone() {
-            expected.push(single.insert_validated_transaction(tx).await.err());
-        }
-
-        let (batch_pool, client) = build_integration_pool();
-        fund(&client, funded.address());
-        let batched =
-            BuilderApiImpl::new(batch_pool.clone()).insert_validated_transactions(batch).await;
-
-        assert_eq!(batched.unwrap(), expected);
-        assert_eq!(
-            expected.iter().map(Option::is_none).collect::<Vec<_>>(),
-            [true, true, false, false, false, true]
-        );
-        let size = |pool: &IntegrationPool| (pool.pool_size().pending, pool.pool_size().queued);
-        assert_eq!(size(&batch_pool), size(&single_pool));
-        assert_eq!(size(&batch_pool), (3, 0));
-    }
-
-    #[tokio::test]
-    async fn rpc_insert_reports_pooled_duplicates_as_already_imported() {
-        let (pool, client) = build_integration_pool();
-        let sender = signer();
-        fund(&client, sender.address());
-        let tx = signed_1559(&sender, 0);
-        let recovered = tx.clone_into_consensus();
-        let wire = ValidatedTransaction {
-            sender: recovered.signer(),
-            raw: recovered.inner().encoded_2718().into(),
-            metering: None,
-            extensions: NoExtensions::default(),
-        };
-        let handler = BuilderApiImpl::new(pool.clone());
-        assert_eq!(handler.insert_validated_transaction(wire.clone()).await, Ok(()));
-
-        // Validating the duplicate now would fail for lack of funds.
-        client.add_account(sender.address(), ExtendedAccount::new(0, U256::ZERO));
-        let expected = format!(
-            "pool rejected transaction: {}",
-            reth_transaction_pool::error::PoolError::new(
-                *tx.hash(),
-                PoolErrorKind::AlreadyImported
-            )
-        );
-        let single = handler.insert_validated_transaction(wire.clone()).await.unwrap_err();
-        let batched = handler.insert_validated_transactions(vec![wire]).await.unwrap();
-
-        assert_eq!(single.message(), expected);
-        assert_eq!(batched, vec![Some(single)]);
-        assert_eq!(pool.pool_size().pending, 1);
-    }
-
-    /// A pool whose stores hold one transaction each, with a transaction that fills `store`,
-    /// a cheaper one `store` then discards on arrival, and the predicates both are forwarded
-    /// with.
-    fn pool_with_full_store(
-        store: PoolStore,
-    ) -> (IntegrationPool, [BasePooledTransaction; 2], Vec<ValidityPredicate>) {
-        let one_pending =
-            PoolConfig { pending_limit: SubPoolLimit::new(1, usize::MAX), ..PoolConfig::default() };
-        let (pool, client) = build_integration_pool_with_config(one_pending);
-        let transaction = |max_fee_per_gas: u128| {
-            let signer = funded_signer(&client);
-            match store {
-                PoolStore::Protocol | PoolStore::Validity => {
-                    signed_1559_with_fees(&signer, 0, max_fee_per_gas, 0)
-                }
-                PoolStore::Sidecar => {
-                    self_paid_eoa_base_tx(&signer, U256::from(1), 0, 0, max_fee_per_gas)
-                }
-            }
-        };
-        let predicates =
-            if store == PoolStore::Validity { resting_predicates() } else { Vec::new() };
-        (pool, [transaction(2_000), transaction(1_000)], predicates)
-    }
-
-    /// The builder counts a capacity discard without journaling it, whichever store is full.
-    /// The duplicate the same handler rejects next is still journaled.
-    #[rstest::rstest]
-    #[case::standard(PoolStore::Protocol)]
-    #[case::base_tx_sidecar(PoolStore::Sidecar)]
-    #[case::validity(PoolStore::Validity)]
-    #[tokio::test]
-    async fn rpc_insert_journals_every_rejection_except_a_capacity_discard(
-        #[case] store: PoolStore,
-    ) {
-        let (pool, [incumbent, newcomer], predicates) = pool_with_full_store(store);
-        let (incumbent_hash, newcomer_hash) = (*incumbent.hash(), *newcomer.hash());
-        let wire = |tx: BasePooledTransaction| {
-            let recovered = tx.clone_into_consensus();
-            ValidatedTransaction {
-                sender: recovered.signer(),
-                raw: recovered.inner().encoded_2718().into(),
-                metering: None,
-                extensions: TransactionValidity {
-                    validity: predicates.clone(),
-                    validity_signature: None,
-                },
-            }
-        };
-        let capture = TransactionEventCapture::install();
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-        let _guard = metrics::set_default_local_recorder(&recorder);
-        let handler = BuilderApiImpl::<_, TransactionValidity>::with_extensions(
-            pool.clone(),
-            true,
-            DEFAULT_MAX_VALIDITY_PREDICATES,
-        );
-
-        assert_eq!(handler.insert_validated_transaction(wire(incumbent.clone())).await, Ok(()));
-        let discarded = handler.insert_validated_transaction(wire(newcomer)).await.unwrap_err();
-        let duplicate = handler.insert_validated_transaction(wire(incumbent)).await.unwrap_err();
-
-        assert_eq!(
-            discarded.message(),
-            format!(
-                "pool rejected transaction: {}",
-                PoolError::new(newcomer_hash, PoolErrorKind::DiscardedOnInsert)
-            )
-        );
-        assert!(is_already_imported_rejection(&duplicate), "{duplicate}");
-        assert_store(&pool, incumbent_hash, store);
-
-        let journal = |hash: TxHash| {
-            capture
-                .events()
-                .into_iter()
-                .filter(|event| event.tx_hash == Some(hash))
-                .map(|event| event.event_type)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            journal(incumbent_hash),
-            [
-                TransactionEventType::TxpoolValidatedInsertAccepted,
-                TransactionEventType::TxpoolValidatedInsertRejected,
-            ]
-        );
-        assert_eq!(journal(newcomer_hash), []);
-
-        let snapshot = snapshotter.snapshot().into_vec();
-        let rejected = |reason: &str| {
-            snapshot.iter().find_map(|(key, _, _, value)| {
-                (key.key().name() == "txpool.builder_rpc.txs_rejected"
-                    && key.key().labels().any(|l| l.key() == "reason" && l.value() == reason))
-                .then_some(value)
-            })
-        };
-        assert_eq!(rejected("discarded_on_insert"), Some(&DebugValue::Counter(1)));
-        assert_eq!(rejected("already_imported"), Some(&DebugValue::Counter(1)));
     }
 
     #[tokio::test]

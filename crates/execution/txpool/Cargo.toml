@@ -29,7 +29,6 @@ reth-storage-api.workspace = true
 reth-transaction-pool.workspace = true
 reth-primitives-traits.workspace = true
 
-base-bundles.workspace = true
 base-common-flz.workspace = true
 base-common-chains.workspace = true
 base-common-evm.workspace = true
@@ -82,18 +81,6 @@ base-mempool-check = { workspace = true, features = ["test-utils"] }
 base-mempool-actor = { workspace = true, features = ["test-utils"] }
 base-observability-events = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["time", "rt-multi-thread", "macros"] }
-
-[[bench]]
-name = "ingest_codec"
-harness = false
-
-[[bench]]
-name = "builder_insert"
-harness = false
-
-[[bench]]
-name = "builder_insert_iai"
-harness = false
 
 [[bench]]
 name = "pool_validation_iai"

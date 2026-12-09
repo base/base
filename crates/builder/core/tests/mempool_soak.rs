@@ -17,20 +17,21 @@ use alloy_primitives::{Address, TxHash, TxKind, U256, keccak256};
 use alloy_provider::Provider;
 use alloy_signer_local::PrivateKeySigner;
 use base_builder_core::{
-    BuilderApiExtension, BuilderApiExtensionConfig, BuilderConfig, MempoolFlag,
+    BuilderApiExtension, BuilderApiExtensionArgs, BuilderApiExtensionConfig, BuilderConfig,
+    MempoolFlag,
     test_utils::{
         ChainDriverExt, LocalInstanceBuilder, ONE_ETH, generate_signer_from_seed, sign_base_tx,
     },
 };
 use base_common_consensus::BaseTypedTransaction;
 use base_execution_txpool::{
-    TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate,
+    InsertResponse, TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate,
+    WireVerdict,
 };
 use base_mempool::Status;
 use base_mempool_actor::MempoolMode;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use reth_node_metrics::recorder::install_prometheus_recorder;
-use serde_json::Value;
 
 const GWEI: u128 = 1_000_000_000;
 const SEED: u64 = 0x50a4;
@@ -44,7 +45,7 @@ const PAIRS: usize = 4;
 /// Blocks after the last round for the pool to drain.
 const DRAIN: usize = 10;
 
-type Wire = ValidatedTransaction<TransactionValidity>;
+type Wire = ValidatedTransaction;
 
 /// A transfer of one wei to `to`, tipping `tip` gwei, with `validity`.
 fn transfer(
@@ -69,8 +70,7 @@ fn transfer(
     ValidatedTransaction {
         sender: signer.address(),
         raw: tx.encoded_2718().into(),
-        metering: None,
-        extensions: TransactionValidity { validity, validity_signature: None },
+        validity: TransactionValidity { validity, validity_signature: None },
     }
 }
 
@@ -94,8 +94,7 @@ fn percentile(samples: &[Duration], p: usize) -> Duration {
 #[tokio::test(flavor = "multi_thread")]
 async fn once_on_a_bounded_soak_includes_every_valid_transaction_and_drains() -> eyre::Result<()> {
     let config = BuilderConfig::for_tests().with_mempool_flag(MempoolFlag::On);
-    let rpc = BuilderApiExtensionConfig::default()
-        .with_noop_metering()
+    let rpc = BuilderApiExtensionArgs::from(BuilderApiExtensionConfig::default())
         .with_mempool(Arc::clone(&config.mempool));
     let instance =
         LocalInstanceBuilder::new(config).install_ext::<BuilderApiExtension>(rpc).build().await?;
@@ -125,7 +124,7 @@ async fn once_on_a_bounded_soak_includes_every_valid_transaction_and_drains() ->
     let mut included = HashMap::<TxHash, (u64, usize)>::new();
     let mut inserts = Vec::new();
     // Each submission's round, sender and answer, to explain a failure.
-    let mut submitted = HashMap::<TxHash, (usize, Address, Value)>::new();
+    let mut submitted = HashMap::<TxHash, (usize, Address, WireVerdict)>::new();
     let (mut sent, mut refused) = (0, 0);
     let started = Instant::now();
     let before = series("reth_mempool_");
@@ -200,14 +199,15 @@ async fn once_on_a_bounded_soak_includes_every_valid_transaction_and_drains() ->
             let hashes: Vec<_> = batch.iter().map(|tx| keccak256(&tx.raw)).collect();
             let senders: Vec<_> = batch.iter().map(|tx| tx.sender).collect();
             let start = Instant::now();
-            let answers: Vec<Value> = driver
+            let response: InsertResponse = driver
                 .provider()
-                .raw_request("base_insertValidatedTransactions".into(), (batch,))
+                .raw_request("base_insertValidatedTransactionsV2".into(), (batch, false))
                 .await?;
             inserts.push(start.elapsed());
-            refused += answers.iter().filter(|answer| !answer.is_null()).count();
-            for ((hash, sender), answer) in hashes.into_iter().zip(senders).zip(answers) {
-                submitted.insert(hash, (round, sender, answer));
+            let verdicts = response.verdicts;
+            refused += verdicts.iter().filter(|verdict| **verdict != WireVerdict::Held).count();
+            for ((hash, sender), verdict) in hashes.into_iter().zip(senders).zip(verdicts) {
+                submitted.insert(hash, (round, sender, verdict));
             }
         }
 

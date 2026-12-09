@@ -19,7 +19,7 @@ signature verification and preserving supplied signatures. Deploy `verify-if-pre
 to accept unsigned submissions while checking all supplied signatures at raw ingress, migrate clients,
 then enable `required` to reject unsigned predicates. Neither `off` nor optional verification
 protects against signature stripping and unsigned resubmission.
-The trusted `base_insertValidatedTransaction` endpoint checks signature presence only;
+The trusted `base_insertValidatedTransactionsV2` endpoint checks signature presence only;
 it does not re-verify signatures. Protection requires every ingress and each builder's raw
 ingress to run `required`, builders to require signatures on insert, and the insert endpoint
 to be restricted to the ingress. A `required` builder receiving from an `off` ingress still

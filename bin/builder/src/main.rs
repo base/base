@@ -7,7 +7,8 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use base_builder_cli::Args;
 use base_builder_core::{
-    BuilderApiExtension, NativePayloadServiceBuilder, SequencerLeadershipProbe,
+    BuilderApiExtension, BuilderApiExtensionArgs, NativePayloadServiceBuilder,
+    SequencerLeadershipProbe,
 };
 use base_builder_metering::MeteringStoreExtension;
 use base_execution_cli::{Cli, StandardBaseRethNode};
@@ -75,14 +76,13 @@ fn main() {
             .with_gas_limit_config(gas_limit_config)
             .with_manifest_precheck_enabled(manifest_precheck_enabled)
             .with_service_builder(NativePayloadServiceBuilder::new(builder_config));
-        runner.install_ext::<MeteringStoreExtension>(Arc::clone(&metering_provider));
+        runner.install_ext::<MeteringStoreExtension>(metering_provider);
         runner.install_ext::<TxPoolRpcExtension>(TxPoolRpcConfig {
             mempool: Arc::clone(&mempool),
             ..Default::default()
         });
         runner.install_ext::<BuilderApiExtension>(
-            builder_api_config
-                .with_metering_provider(metering_provider)
+            BuilderApiExtensionArgs::from(builder_api_config)
                 .with_mempool(mempool)
                 .with_leader(leader),
         );

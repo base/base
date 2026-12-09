@@ -1,6 +1,5 @@
-use core::{fmt::Display, num::NonZeroUsize};
+use core::num::NonZeroUsize;
 use std::{
-    marker::PhantomData,
     sync::{
         Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
@@ -9,7 +8,6 @@ use std::{
 };
 
 use alloy_primitives::{Address, Signature, TxHash, keccak256};
-use base_bundles::MeterBundleResponse;
 use base_mempool_actor::{Mempool, MempoolMode, ReloadCause, Verdict};
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -19,33 +17,25 @@ use jsonrpsee::{
     proc_macros::rpc,
     types::{ErrorCode, ErrorObjectOwned},
 };
-use reth_transaction_pool::{
-    AddedTransactionOutcome, PoolResult, PoolTransaction, TransactionOrigin, TransactionPool,
-    error::{PoolError, PoolErrorKind},
-};
 use serde_json::{Map, json};
 use tracing::debug;
 
 use super::metrics::Metrics as BuilderApiMetrics;
 use crate::{
-    BasePooledTransaction, InsertResponse, MempoolSnapshot, NoExtensions, PoolRejectionLabel,
-    ValidatedTransaction, ValidatedTransactionExtensions, ValiditySignatureMetrics,
-    ValiditySignatureMode, WireVerdict,
+    DEFAULT_MAX_VALIDITY_PREDICATES, InsertResponse, MempoolSnapshot, TransactionValidity,
+    ValidatedTransaction, ValiditySignatureMetrics, ValiditySignatureMode, WireVerdict,
 };
 
 /// Host name of this builder, part of the validated-insert event ID.
 ///
-/// Every mempool node forwards each transaction to all builders, so without it the events from
-/// different builders share an ID and the archive keeps only one of them. Empty if the host name
-/// cannot be read.
+/// The ingress sends each transaction to every copy, so without it the events from different
+/// builders share an ID and the archive keeps only one of them. Empty if the host name cannot be
+/// read.
 static BUILDER_HOST: LazyLock<String> = LazyLock::new(|| {
     hostname::get().ok().and_then(|name| name.into_string().ok()).unwrap_or_default()
 });
 
-/// Most transactions one `base_insertValidatedTransactions` call may carry.
-///
-/// Equal to the forwarder's cap on an unlimited batch size; forwarders send larger batches as
-/// individual calls.
+/// Most transactions one `base_insertValidatedTransactionsV2` call may carry.
 pub const MAX_VALIDATED_INSERT_BATCH: usize = 1024;
 
 /// Most transactions a `base_mempoolSnapshot` page holds, but for one sender's beyond it (a
@@ -61,39 +51,9 @@ pub const MAX_SNAPSHOT_PAGE_BYTES: usize = 8 * 1024 * 1024;
 /// EIP-1474's "resource unavailable": what this node's mempool cannot serve in its state.
 const RESOURCE_UNAVAILABLE: i32 = -32002;
 
-/// Writes inbound `insertValidatedTransaction` metering into the builder cache.
-pub trait InsertMetering: core::fmt::Debug + Send + Sync + 'static {
-    /// Stores metering for `tx_hash`.
-    fn insert_metering(&self, tx_hash: TxHash, metering: MeterBundleResponse);
-}
-
-/// RPC interface for submitting pre-validated transactions to a block builder.
-///
-/// `E` is the wire extension payload; see [`ValidatedTransactionExtensions`].
+/// RPC interface through which the ingress and the other copies reach this copy's mempool.
 #[rpc(server, namespace = "base")]
-pub trait BuilderApi<E> {
-    /// Inserts a single pre-validated transaction into the builder's pool.
-    ///
-    /// The transaction is EIP-2718 encoded with its sender address pre-recovered,
-    /// allowing the builder to skip signature verification.
-    ///
-    /// Returns an error if decoding or pool insertion fails.
-    #[method(name = "insertValidatedTransaction")]
-    async fn insert_validated_transaction(&self, tx: ValidatedTransaction<E>) -> RpcResult<()>;
-
-    /// Inserts up to [`MAX_VALIDATED_INSERT_BATCH`] pre-validated transactions in order, as one
-    /// pool batch.
-    ///
-    /// Returns one entry per transaction, in order: `null` where
-    /// `base_insertValidatedTransaction` would have succeeded, otherwise the error it would have
-    /// returned. Fails as a whole for an oversized batch, or when any entry does not deserialize
-    /// as a `ValidatedTransaction`.
-    #[method(name = "insertValidatedTransactions")]
-    async fn insert_validated_transactions(
-        &self,
-        txs: Vec<ValidatedTransaction<E>>,
-    ) -> RpcResult<Vec<Option<ErrorObjectOwned>>>;
-
+pub trait BuilderApi {
     /// Answers up to [`MAX_VALIDATED_INSERT_BATCH`] pre-validated transactions from the mempool:
     /// one verdict per transaction, in order, and whether this copy's sequencer leads. Waits for
     /// room in the mempool's checks rather than answering busy, so a caller keeps few batches in
@@ -109,7 +69,7 @@ pub trait BuilderApi<E> {
     #[method(name = "insertValidatedTransactionsV2")]
     async fn insert_validated_transactions_v2(
         &self,
-        txs: Vec<ValidatedTransaction<E>>,
+        txs: Vec<ValidatedTransaction>,
         gap: bool,
     ) -> RpcResult<InsertResponse>;
 
@@ -120,7 +80,7 @@ pub trait BuilderApi<E> {
     /// the mempool is off or not loaded yet.
     ///
     /// It hands out the whole pool, like the inserts it trusts: serve this API to the other
-    /// copies and their forwarders only, never to the public.
+    /// copies and the ingress only, never to the public.
     #[method(name = "mempoolSnapshot")]
     async fn mempool_snapshot(
         &self,
@@ -129,84 +89,42 @@ pub trait BuilderApi<E> {
     ) -> RpcResult<MempoolSnapshot>;
 }
 
-/// Server implementation of [`BuilderApi`] backed by a transaction pool.
+/// Server implementation of [`BuilderApi`] backed by the new mempool.
 ///
-/// This handler decodes incoming pre-validated transactions and inserts them
-/// directly into the pool without re-validating signatures, since the sender
-/// addresses are trusted from the forwarding mempool node.
-///
-/// In [`MempoolMode::On`] the mempool answers instead of the pool.
+/// It trusts the sender each transaction carries, which the ingress recovered, and holds the
+/// validity predicates to this copy's count limit and signature rollout policy before the
+/// mempool checks the transaction. In [`MempoolMode::Off`] it refuses every call.
 #[derive(Debug)]
-pub struct BuilderApiImpl<P, E = NoExtensions> {
-    pool: P,
-    accept_extensions: bool,
-    max_extension_items: usize,
-    validity_signature_mode: ValiditySignatureMode,
-    metering_cache: Option<Arc<dyn InsertMetering>>,
+pub struct BuilderApiImpl {
     mempool: MempoolMode,
+    max_validity_predicates: usize,
+    validity_signature_mode: ValiditySignatureMode,
     leader: Arc<AtomicBool>,
-    _extensions: PhantomData<E>,
 }
 
-impl<P> BuilderApiImpl<P, NoExtensions> {
-    /// Creates a new handler backed by the given transaction pool.
-    ///
-    /// This constructor is defined only for [`NoExtensions`] so that
-    /// `BuilderApiImpl::new(pool)` resolves without a type annotation. A single
-    /// constructor on the generic impl would leave `E` unconstrained at every
-    /// call site (`E0282`), because type-parameter defaults do not participate
-    /// in inference for associated-function calls.
-    pub fn new(pool: P) -> Self {
+impl BuilderApiImpl {
+    /// Creates a handler answering from `mempool`, with the default predicate limit, no
+    /// signature policy and a sequencer that never leads.
+    pub fn new(mempool: MempoolMode) -> Self {
         Self {
-            pool,
-            accept_extensions: false,
-            max_extension_items: 0,
+            mempool,
+            max_validity_predicates: DEFAULT_MAX_VALIDITY_PREDICATES,
             validity_signature_mode: ValiditySignatureMode::Off,
-            metering_cache: None,
-            mempool: MempoolMode::Off,
             leader: Arc::default(),
-            _extensions: PhantomData,
         }
     }
-}
 
-impl<P, E> BuilderApiImpl<P, E> {
-    /// Creates a new handler carrying the wire extension payload `E`.
-    ///
-    /// Non-empty extension payloads are rejected unless `accept_extensions` is
-    /// explicitly enabled. Extension payloads validate `max_extension_items`
-    /// according to their own item semantics.
-    pub fn with_extensions(pool: P, accept_extensions: bool, max_extension_items: usize) -> Self {
-        Self {
-            pool,
-            accept_extensions,
-            max_extension_items,
-            validity_signature_mode: ValiditySignatureMode::Off,
-            metering_cache: None,
-            mempool: MempoolMode::Off,
-            leader: Arc::default(),
-            _extensions: PhantomData,
-        }
+    /// Sets the most validity predicates one transaction may carry.
+    #[must_use]
+    pub const fn with_max_validity_predicates(mut self, max: usize) -> Self {
+        self.max_validity_predicates = max;
+        self
     }
 
     /// Sets the shared staged validity-signature rollout policy (default: off).
     #[must_use]
     pub const fn with_validity_signature_mode(mut self, mode: ValiditySignatureMode) -> Self {
         self.validity_signature_mode = mode;
-        self
-    }
-
-    /// Writes inbound metering into the builder cache after the pool accepts the tx.
-    #[must_use]
-    pub fn with_metering_cache(mut self, cache: Arc<dyn InsertMetering>) -> Self {
-        self.metering_cache = Some(cache);
-        self
-    }
-
-    /// Sets how the new mempool takes part in inserts (default: off).
-    #[must_use]
-    pub fn with_mempool(mut self, mempool: MempoolMode) -> Self {
-        self.mempool = mempool;
         self
     }
 
@@ -220,36 +138,10 @@ impl<P, E> BuilderApiImpl<P, E> {
 }
 
 #[async_trait::async_trait]
-impl<P, E> BuilderApiServer<E> for BuilderApiImpl<P, E>
-where
-    P: TransactionPool<Transaction = BasePooledTransaction> + Send + Sync + 'static,
-    E: ValidatedTransactionExtensions<BasePooledTransaction>,
-{
-    async fn insert_validated_transaction(&self, tx: ValidatedTransaction<E>) -> RpcResult<()> {
-        debug!(sender = %tx.sender, "rpc::insert_validated_transaction");
-        if let MempoolMode::On(mempool) = &self.mempool {
-            let answer = self.submit(mempool, vec![tx], false).await.pop();
-            return answer.and_then(Self::v1_answer).map_or(Ok(()), Err);
-        }
-        self.insert_one(tx).await
-    }
-
-    async fn insert_validated_transactions(
-        &self,
-        txs: Vec<ValidatedTransaction<E>>,
-    ) -> RpcResult<Vec<Option<ErrorObjectOwned>>> {
-        debug!(txs = txs.len(), "rpc::insert_validated_transactions");
-        Self::check_batch_size(txs.len())?;
-        if let MempoolMode::On(mempool) = &self.mempool {
-            let answers = self.submit(mempool, txs, false).await;
-            return Ok(answers.into_iter().map(Self::v1_answer).collect());
-        }
-        Ok(self.insert_many(txs).await)
-    }
-
+impl BuilderApiServer for BuilderApiImpl {
     async fn insert_validated_transactions_v2(
         &self,
-        txs: Vec<ValidatedTransaction<E>>,
+        txs: Vec<ValidatedTransaction>,
         gap: bool,
     ) -> RpcResult<InsertResponse> {
         debug!(txs = txs.len(), gap, "rpc::insert_validated_transactions_v2");
@@ -261,7 +153,7 @@ where
                 None::<()>,
             ));
         };
-        let answers = self.submit(mempool, txs, true).await;
+        let answers = self.submit(mempool, txs).await;
         let shed = answers
             .iter()
             .any(|answer| matches!(answer, Ok(Verdict::NotNow(why)) if why.is_local()));
@@ -304,145 +196,9 @@ where
     }
 }
 
-impl<P, E> BuilderApiImpl<P, E>
-where
-    P: TransactionPool<Transaction = BasePooledTransaction> + Send + Sync + 'static,
-    E: ValidatedTransactionExtensions<BasePooledTransaction>,
-{
-    /// Inserts one transaction into the pool.
-    async fn insert_one(&self, tx: ValidatedTransaction<E>) -> RpcResult<()> {
-        let (origin, pool_tx, metering) = self.prepare_insert(tx)?;
-        let (tx_hash, encoded_len) = (*pool_tx.hash(), pool_tx.encoded_length());
-        if let Some(result) = self.already_pooled(tx_hash) {
-            return self.finish_insert(tx_hash, encoded_len, metering, result);
-        }
-        let start = Instant::now();
-        let result = self.pool.add_transaction(origin, pool_tx).await;
-        BuilderApiMetrics::insert_duration().record(start.elapsed().as_secs_f64());
-        self.finish_insert(tx_hash, encoded_len, metering, result)
-    }
-
-    /// Inserts `txs` into the pool as one batch.
-    async fn insert_many(
-        &self,
-        txs: Vec<ValidatedTransaction<E>>,
-    ) -> Vec<Option<ErrorObjectOwned>> {
-        let mut results = vec![None; txs.len()];
-        let mut admitted = Vec::with_capacity(txs.len());
-        let mut batch = Vec::with_capacity(txs.len());
-        for (index, tx) in txs.into_iter().enumerate() {
-            match self.prepare_insert(tx) {
-                Ok((origin, pool_tx, metering)) => {
-                    let (tx_hash, encoded_len) = (*pool_tx.hash(), pool_tx.encoded_length());
-                    if let Some(result) = self.already_pooled(tx_hash) {
-                        results[index] =
-                            self.finish_insert(tx_hash, encoded_len, metering, result).err();
-                        continue;
-                    }
-                    admitted.push((index, tx_hash, encoded_len, metering));
-                    batch.push((origin, pool_tx));
-                }
-                Err(error) => results[index] = Some(error),
-            }
-        }
-        let start = Instant::now();
-        let outcomes = self.pool.add_transactions_with_origins(batch).await;
-        // Each transaction waited for the whole pool batch, as a single insert waits for its own.
-        let elapsed = start.elapsed().as_secs_f64();
-        for ((index, tx_hash, encoded_len, metering), result) in admitted.into_iter().zip(outcomes)
-        {
-            BuilderApiMetrics::insert_duration().record(elapsed);
-            results[index] = self.finish_insert(tx_hash, encoded_len, metering, result).err();
-        }
-        results
-    }
-
-    /// Answers `txs` from the mempool, in order, and records each answer: the mempool's verdict,
-    /// or the error of a transaction this RPC refuses before the mempool sees it. With `wait`, it
-    /// waits for room in the mempool's checks instead of answering busy.
-    async fn submit(
-        &self,
-        mempool: &Mempool,
-        txs: Vec<ValidatedTransaction<E>>,
-        wait: bool,
-    ) -> Vec<Result<Verdict, ErrorObjectOwned>> {
-        let mut results = vec![Ok(Verdict::Held); txs.len()];
-        let mut admitted = Vec::with_capacity(txs.len());
-        let mut submissions = Vec::with_capacity(txs.len());
-        for (index, tx) in txs.into_iter().enumerate() {
-            let submission = tx.submission();
-            let validity = &submission.validity;
-            let checked = self.check_extensions(&tx.extensions).and_then(|()| {
-                self.check_signature(!validity.predicates.is_empty(), validity.signature.as_ref())
-            });
-            match checked {
-                Ok(()) => {
-                    admitted.push((index, keccak256(&tx.raw), tx.raw.len(), tx.metering));
-                    submissions.push(submission);
-                }
-                Err(error) => results[index] = Err(error),
-            }
-        }
-        let start = Instant::now();
-        let verdicts = if wait {
-            mempool.submit_waiting(submissions).await
-        } else {
-            mempool.submit(submissions).await
-        };
-        let elapsed = start.elapsed().as_secs_f64();
-        for ((index, tx_hash, encoded_len, metering), verdict) in admitted.into_iter().zip(verdicts)
-        {
-            BuilderApiMetrics::insert_duration().record(elapsed);
-            match &verdict {
-                Verdict::Held => self.accepted(tx_hash, encoded_len, metering),
-                Verdict::NotNow(why) => {
-                    self.record_rejection(tx_hash, encoded_len, "mempool_not_now", why, true);
-                }
-                Verdict::Final(why) => {
-                    self.record_rejection(tx_hash, encoded_len, "mempool_final", why, true);
-                }
-            }
-            results[index] = Ok(verdict);
-        }
-        results
-    }
-
-    /// v1's answer to one transaction: `None` where the mempool holds it, a new one or one it
-    /// already held, otherwise the error that gives its reason.
-    fn v1_answer(answer: Result<Verdict, ErrorObjectOwned>) -> Option<ErrorObjectOwned> {
-        match answer {
-            Ok(Verdict::Held) => None,
-            Ok(Verdict::NotNow(why)) => Some(Self::pool_rejection(&why)),
-            Ok(Verdict::Final(why)) => Some(Self::pool_rejection(&why)),
-            Err(error) => Some(error),
-        }
-    }
-}
-
-impl<P, E> BuilderApiImpl<P, E>
-where
-    P: TransactionPool<Transaction = BasePooledTransaction>,
-{
-    /// Returns the pool's already-imported verdict for a transaction it already holds.
-    ///
-    /// Every mempool node forwards each transaction to every builder, so most inserts a builder
-    /// receives are duplicates. The pool validates a transaction against state before it checks
-    /// whether it holds the hash, so answering duplicates here skips that validation and the pool
-    /// write lock. A pooled duplicate is reported as already imported even when validation would
-    /// now reject it.
-    fn already_pooled(&self, tx_hash: TxHash) -> Option<PoolResult<AddedTransactionOutcome>> {
-        self.pool
-            .contains(&tx_hash)
-            .then(|| Err(PoolError::new(tx_hash, PoolErrorKind::AlreadyImported)))
-    }
-}
-
-impl<P, E> BuilderApiImpl<P, E>
-where
-    E: ValidatedTransactionExtensions<BasePooledTransaction>,
-{
-    /// Rejects a `base_insertValidatedTransactions` call carrying more than
-    /// [`MAX_VALIDATED_INSERT_BATCH`] transactions, before any of them is processed.
+impl BuilderApiImpl {
+    /// Rejects a call carrying more than [`MAX_VALIDATED_INSERT_BATCH`] transactions, before
+    /// any of them is processed.
     pub fn check_batch_size(len: usize) -> RpcResult<()> {
         if len > MAX_VALIDATED_INSERT_BATCH {
             return Err(ErrorObjectOwned::owned(
@@ -456,21 +212,59 @@ where
         Ok(())
     }
 
-    /// Refuses extension data this builder does not take: any while extensions are disabled, or
-    /// more items than allowed.
-    fn check_extensions(&self, extensions: &E) -> RpcResult<()> {
-        if !extensions.is_empty() && !self.accept_extensions {
+    /// Answers `txs` from the mempool, in order, and records each answer: the mempool's verdict,
+    /// or the error of a transaction this RPC refuses before the mempool sees it. It waits for
+    /// room in the mempool's checks instead of answering busy.
+    async fn submit(
+        &self,
+        mempool: &Mempool,
+        txs: Vec<ValidatedTransaction>,
+    ) -> Vec<Result<Verdict, ErrorObjectOwned>> {
+        let mut results = vec![Ok(Verdict::Held); txs.len()];
+        let mut admitted = Vec::with_capacity(txs.len());
+        let mut submissions = Vec::with_capacity(txs.len());
+        for (index, tx) in txs.into_iter().enumerate() {
+            match self.check_validity(&tx.validity) {
+                Ok(()) => {
+                    admitted.push((index, keccak256(&tx.raw), tx.raw.len()));
+                    submissions.push(tx.submission());
+                }
+                Err(error) => results[index] = Err(error),
+            }
+        }
+        let start = Instant::now();
+        let verdicts = mempool.submit_waiting(submissions).await;
+        let elapsed = start.elapsed().as_secs_f64();
+        for ((index, tx_hash, encoded_len), verdict) in admitted.into_iter().zip(verdicts) {
+            BuilderApiMetrics::insert_duration().record(elapsed);
+            match &verdict {
+                Verdict::Held => Self::accepted(tx_hash, encoded_len),
+                Verdict::NotNow(why) => {
+                    Self::rejected(tx_hash, encoded_len, "mempool_not_now", why);
+                }
+                Verdict::Final(why) => Self::rejected(tx_hash, encoded_len, "mempool_final", why),
+            }
+            results[index] = Ok(verdict);
+        }
+        results
+    }
+
+    /// Holds a transaction's validity predicates to this copy's count limit and signature
+    /// rollout policy, and counts the predicates it accepts.
+    fn check_validity(&self, validity: &TransactionValidity) -> RpcResult<()> {
+        if validity.validity.len() > self.max_validity_predicates {
             BuilderApiMetrics::extension_errors().increment(1);
             return Err(ErrorObjectOwned::owned(
                 ErrorCode::InvalidParams.code(),
-                "transaction extensions are disabled",
+                format!(
+                    "too many validity predicates: {} (maximum {})",
+                    validity.validity.len(),
+                    self.max_validity_predicates
+                ),
                 None::<()>,
             ));
         }
-        extensions.validate(self.max_extension_items).map_err(|e| {
-            BuilderApiMetrics::extension_errors().increment(1);
-            ErrorObjectOwned::owned(ErrorCode::InvalidParams.code(), e.to_string(), None::<()>)
-        })
+        self.check_signature(!validity.validity.is_empty(), validity.validity_signature.as_ref())
     }
 
     /// Holds validity predicates and their signature to this builder's signature rollout
@@ -495,84 +289,9 @@ where
         Ok(())
     }
 
-    /// Checks and decodes one wire transaction into the pool transaction and origin it is
-    /// inserted with, plus its metering for [`Self::finish_insert`].
-    fn prepare_insert(
-        &self,
-        tx: ValidatedTransaction<E>,
-    ) -> RpcResult<(TransactionOrigin, BasePooledTransaction, Option<MeterBundleResponse>)> {
-        let sender = tx.sender;
-        let has_extensions = !tx.extensions.is_empty();
-        self.check_extensions(&tx.extensions)?;
-
-        // Decode the EIP-2718 bytes, keeping them as the pool transaction's cached encoding so
-        // validation and block building do not re-encode the transaction.
-        let mut pool_tx =
-            BasePooledTransaction::decode_2718_with_sender(tx.raw, sender).map_err(|e| {
-                BuilderApiMetrics::decode_errors().increment(1);
-                ErrorObjectOwned::owned(
-                    ErrorCode::InvalidParams.code(),
-                    format!("failed to decode transaction: {e}"),
-                    None::<()>,
-                )
-            })?;
-        let metering = tx.metering;
-        if let Some(ref metering) = metering {
-            pool_tx = pool_tx.with_metering(metering.clone());
-        }
-        // Attach any extension data carried on the wire. This is a no-op for
-        // `NoExtensions`, the default payload.
-        // Forwarding mempool nodes are trusted to authorize sidecars at raw ingress.
-        let pool_tx = tx.extensions.apply(pool_tx).map_err(|error| {
-            BuilderApiMetrics::extension_errors().increment(1);
-            ErrorObjectOwned::owned(ErrorCode::InvalidParams.code(), error.to_string(), None::<()>)
-        })?;
-        // Every extension implementation must obey this builder's local rollout policy.
-        self.check_signature(
-            !pool_tx.validity_conditions().is_empty(),
-            pool_tx.validity_signature().as_ref(),
-        )?;
-
-        // Extension-bearing transactions remain private so normal P2P gossip
-        // cannot propagate the raw transaction without its extension metadata.
-        let origin =
-            if has_extensions { TransactionOrigin::Private } else { TransactionOrigin::External };
-        Ok((origin, pool_tx, metering))
-    }
-
-    /// Records the pool's verdict on one prepared transaction and maps it to the RPC result.
-    ///
-    /// A capacity discard ([`PoolErrorKind::DiscardedOnInsert`]) is counted in `txs_rejected` but
-    /// not journaled: a full pool discards on most inserts, and pool occupancy is read from the
-    /// aggregate metrics, not from a row per transaction.
-    fn finish_insert(
-        &self,
-        tx_hash: TxHash,
-        encoded_len: usize,
-        metering: Option<MeterBundleResponse>,
-        result: PoolResult<AddedTransactionOutcome>,
-    ) -> RpcResult<()> {
-        match result {
-            Ok(_) => {
-                self.accepted(tx_hash, encoded_len, metering);
-                Ok(())
-            }
-            Err(e) => {
-                let journal = !matches!(e.kind, PoolErrorKind::DiscardedOnInsert);
-                let label = PoolRejectionLabel::from_error(&e);
-                Err(self.rejected(tx_hash, encoded_len, label, &e, journal))
-            }
-        }
-    }
-
-    /// Records an accepted transaction: its metering, its event and its count.
-    fn accepted(&self, tx_hash: TxHash, encoded_len: usize, metering: Option<MeterBundleResponse>) {
-        if let Some(metering) = metering
-            && let Some(cache) = &self.metering_cache
-        {
-            cache.insert_metering(tx_hash, metering);
-        }
-        self.emit_validated_insert_event(
+    /// Records a transaction the mempool holds: its event and its count.
+    fn accepted(tx_hash: TxHash, encoded_len: usize) {
+        Self::emit_validated_insert_event(
             TransactionEventType::TxpoolValidatedInsertAccepted,
             tx_hash,
             || Map::from_iter([("encoded_len".to_string(), json!(encoded_len))]),
@@ -581,76 +300,32 @@ where
         BuilderApiMetrics::txs_inserted().increment(1);
     }
 
-    /// Records a rejected transaction, as [`Self::record_rejection`] does, and returns the error
-    /// that answers it.
+    /// Records a transaction the mempool refused: its count under `label` and its event.
     fn rejected(
-        &self,
         tx_hash: TxHash,
         encoded_len: usize,
         label: &'static str,
-        error: &dyn Display,
-        journal: bool,
-    ) -> ErrorObjectOwned {
-        self.record_rejection(tx_hash, encoded_len, label, error, journal);
-        Self::pool_rejection(error)
-    }
-
-    /// Records a rejected transaction: its count under `label` and, when `journal`, its event.
-    fn record_rejection(
-        &self,
-        tx_hash: TxHash,
-        encoded_len: usize,
-        label: &'static str,
-        error: &dyn Display,
-        journal: bool,
+        error: &dyn core::fmt::Display,
     ) {
-        if journal {
-            self.emit_validated_insert_event(
-                TransactionEventType::TxpoolValidatedInsertRejected,
-                tx_hash,
-                || {
-                    Map::from_iter([
-                        ("rejection_stage".to_string(), json!("pool_insert")),
-                        ("encoded_len".to_string(), json!(encoded_len)),
-                        ("error".to_string(), json!(error.to_string())),
-                    ])
-                },
-            );
-        }
-        debug!(tx_hash = %tx_hash, error = %error, "pool rejected transaction");
+        Self::emit_validated_insert_event(
+            TransactionEventType::TxpoolValidatedInsertRejected,
+            tx_hash,
+            || {
+                Map::from_iter([
+                    ("rejection_stage".to_string(), json!("pool_insert")),
+                    ("encoded_len".to_string(), json!(encoded_len)),
+                    ("error".to_string(), json!(error.to_string())),
+                ])
+            },
+        );
+        debug!(tx_hash = %tx_hash, error = %error, "mempool refused transaction");
         BuilderApiMetrics::txs_rejected(label).increment(1);
     }
 
-    /// The error that answers a transaction the pool rejected for `error`.
-    fn pool_rejection(error: &dyn Display) -> ErrorObjectOwned {
-        ErrorObjectOwned::owned(
-            ErrorCode::InternalError.code(),
-            format!("pool rejected transaction: {error}"),
-            None::<()>,
-        )
-    }
-}
-
-/// End of the message a builder's insert RPC returns for a transaction its pool already holds:
-/// the `Display` of [`PoolErrorKind::AlreadyImported`], which the rejection message ends with.
-const ALREADY_IMPORTED: &str = "already imported";
-
-/// Returns `true` if `error` is a builder insert rejection for a transaction the builder's pool
-/// already holds, which delivered it as surely as an accepted insert.
-///
-/// The insert RPC reports every pool rejection with the same code, so this matches the end of the
-/// message. Tests pin [`ALREADY_IMPORTED`] to the pool error's `Display` and run a real rejection
-/// through this check, so a change on either side fails them.
-pub fn is_already_imported_rejection(error: &ErrorObjectOwned) -> bool {
-    error.message().ends_with(ALREADY_IMPORTED)
-}
-
-impl<P, E> BuilderApiImpl<P, E> {
     /// Emits a validated-insert event, calling `data` for its fields only when an event writer is
-    /// configured. Every forwarded transaction reaches here, most of them as rejected duplicates,
-    /// and builders with transaction events disabled have no writer.
+    /// configured: every transaction the ingress sends reaches here, and builders with
+    /// transaction events disabled have no writer.
     fn emit_validated_insert_event(
-        &self,
         event_type: TransactionEventType,
         tx_hash: TxHash,
         data: impl FnOnce() -> Map<String, serde_json::Value>,
@@ -665,8 +340,7 @@ impl<P, E> BuilderApiImpl<P, E> {
             },
             data: {
                 let mut data = data();
-                data.entry("rpc_method".to_string())
-                    .or_insert_with(|| json!("base_insertValidatedTransaction"));
+                data.insert("rpc_method".to_string(), json!("base_insertValidatedTransactionsV2"));
                 data
             },
         );
@@ -676,84 +350,79 @@ impl<P, E> BuilderApiImpl<P, E> {
 #[cfg(test)]
 mod tests {
     use core::time::Duration;
-    use std::sync::{Arc, Mutex};
 
-    use alloy_consensus::{SignableTransaction, TxEip1559};
-    use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::{Address, Bytes, Signature, TxHash, TxKind, U256};
+    use alloy_primitives::{Bytes, U256};
     use alloy_signer::SignerSync;
-    use alloy_signer_local::PrivateKeySigner;
-    use base_bundles::MeterBundleResponse;
-    use base_common_consensus::{BaseTransactionSigned, BaseTypedTransaction, TxDeposit};
     use base_common_genesis::BaseUpgrade;
     use base_mempool_actor::{
-        MempoolConfig,
+        MempoolConfig, Threads,
         test_utils::{CHAIN_ID, GWEI, MemoryChain, signer, transfer},
     };
     use base_mempool_check::test_utils::MemoryState;
-    use reth_transaction_pool::noop::NoopTransactionPool;
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
     use super::*;
-    use crate::{
-        BasePooledTransaction, DEFAULT_MAX_VALIDITY_PREDICATES, NoExtensions, TransactionValidity,
-        ValidatedTransaction, ValidityAuthorization, ValidityOperator, ValidityPredicate,
-    };
+    use crate::{ValidityAuthorization, ValidityOperator, ValidityPredicate};
 
-    fn signed_validity_transaction() -> ValidatedTransaction<TransactionValidity> {
-        let signer = PrivateKeySigner::random();
-        let tx = TxEip1559 { chain_id: 8453, gas_limit: 21_000, ..Default::default() };
-        let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
-        let signed =
-            BaseTransactionSigned::new_unhashed(BaseTypedTransaction::Eip1559(tx), signature);
+    /// A handler over a started mempool on an empty chain, where every sender is unfunded: a
+    /// transaction this RPC lets through comes back `notNow` for its funds.
+    fn on(mode: ValiditySignatureMode) -> (BuilderApiImpl, Mempool, Threads) {
+        let chain = Arc::new(MemoryChain::new(MemoryState::default(), BaseUpgrade::Jovian, &[]));
+        let (mempool, threads) = Mempool::start(MempoolConfig::new(CHAIN_ID), chain).unwrap();
+        let handler = BuilderApiImpl::new(MempoolMode::On(mempool.clone()))
+            .with_max_validity_predicates(2)
+            .with_validity_signature_mode(mode);
+        (handler, mempool, threads)
+    }
+
+    /// A transfer from an unfunded sender, with one predicate its sender signed.
+    fn signed_validity_transaction() -> ValidatedTransaction {
+        let alice = signer(0);
+        let raw = transfer(&alice, 0, 2 * GWEI, GWEI).raw;
         let validity = vec![ValidityPredicate::BlockNumber {
             op: ValidityOperator::LessThanOrEqual,
-            value: U256::from(31),
+            value: U256::from(1_000_000),
         }];
-        let signature = signer
-            .sign_hash_sync(&ValidityAuthorization::signing_hash(8453, *signed.hash(), &validity))
-            .unwrap();
+        let hash = ValidityAuthorization::signing_hash(CHAIN_ID, keccak256(&raw), &validity);
+        let signature = alice.sign_hash_sync(&hash).unwrap();
         ValidatedTransaction {
-            sender: signer.address(),
-            raw: signed.encoded_2718().into(),
-            metering: None,
-            extensions: TransactionValidity { validity, validity_signature: Some(signature) },
+            sender: alice.address(),
+            raw,
+            validity: TransactionValidity { validity, validity_signature: Some(signature) },
         }
     }
 
+    async fn verdict(handler: &BuilderApiImpl, tx: ValidatedTransaction) -> WireVerdict {
+        let response = handler.insert_validated_transactions_v2(vec![tx], false).await.unwrap();
+        let [verdict] = &response.verdicts[..] else { panic!("one verdict: {response:?}") };
+        verdict.clone()
+    }
+
+    fn reached_the_mempool(verdict: &WireVerdict) -> bool {
+        matches!(verdict, WireVerdict::NotNow(why) if why.contains("insufficient funds"))
+    }
+
     #[tokio::test]
-    async fn batch_insert_rejects_more_than_the_batch_limit() {
-        let handler = BuilderApiImpl::new(NoopTransactionPool::<BasePooledTransaction>::new());
+    async fn a_batch_over_the_limit_is_refused_whole() {
         let tx = ValidatedTransaction {
             sender: Address::ZERO,
             raw: Bytes::from_static(&[0x02]),
-            metering: None,
-            extensions: NoExtensions::default(),
+            validity: TransactionValidity::default(),
         };
-
+        let handler = BuilderApiImpl::new(MempoolMode::Off);
         let error = handler
-            .insert_validated_transactions(vec![tx.clone(); MAX_VALIDATED_INSERT_BATCH + 1])
+            .insert_validated_transactions_v2(vec![tx; MAX_VALIDATED_INSERT_BATCH + 1], false)
             .await
             .unwrap_err();
         assert_eq!(error.code(), ErrorCode::InvalidParams.code());
-        let error = handler
-            .insert_validated_transactions_v2(
-                vec![tx.clone(); MAX_VALIDATED_INSERT_BATCH + 1],
-                false,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), ErrorCode::InvalidParams.code());
-
-        let results =
-            handler.insert_validated_transactions(vec![tx; MAX_VALIDATED_INSERT_BATCH]).await;
-        assert_eq!(results.unwrap().len(), MAX_VALIDATED_INSERT_BATCH);
     }
 
     #[tokio::test]
     async fn the_snapshot_and_v2_are_refused_while_the_mempool_is_off() {
-        let error = handler().mempool_snapshot(None, 10).await.unwrap_err();
+        let handler = BuilderApiImpl::new(MempoolMode::Off);
+        let error = handler.mempool_snapshot(None, 10).await.unwrap_err();
         assert_eq!(error.code(), RESOURCE_UNAVAILABLE);
-        let error = handler().insert_validated_transactions_v2(vec![], false).await.unwrap_err();
+        let error = handler.insert_validated_transactions_v2(vec![], false).await.unwrap_err();
         assert_eq!(error.code(), RESOURCE_UNAVAILABLE);
     }
 
@@ -763,107 +432,86 @@ mod tests {
     #[tokio::test]
     async fn v2_asks_for_a_reload_on_a_gap_or_what_a_follower_sheds() {
         let leader = Arc::new(AtomicBool::new(false));
-        let chain = Arc::new(MemoryChain::new(MemoryState::default(), BaseUpgrade::Jovian, &[]));
-        let (mempool, threads) = Mempool::start(MempoolConfig::new(CHAIN_ID), chain).unwrap();
-        let handler = BuilderApiImpl::<_, TransactionValidity>::with_extensions(
-            NoopTransactionPool::<BasePooledTransaction>::new(),
-            true,
-            DEFAULT_MAX_VALIDITY_PREDICATES,
-        )
-        .with_mempool(MempoolMode::On(mempool.clone()))
-        .with_leader(Arc::clone(&leader));
+        let (handler, mempool, threads) = on(ValiditySignatureMode::Off);
+        let handler = handler.with_leader(Arc::clone(&leader));
         let asked = || tokio::time::timeout(Duration::from_millis(100), mempool.reload_asked());
         let alice = signer(0);
         let unfunded = ValidatedTransaction {
             sender: alice.address(),
             raw: transfer(&alice, 0, 2 * GWEI, GWEI).raw,
-            metering: None,
-            extensions: TransactionValidity::default(),
+            validity: TransactionValidity::default(),
         };
-        let not_now = |response: InsertResponse| {
-            let [WireVerdict::NotNow(why)] = &response.verdicts[..] else {
-                panic!("one notNow verdict: {response:?}");
-            };
-            why.clone()
+        let not_now = |verdict: WireVerdict| {
+            let WireVerdict::NotNow(why) = verdict else { panic!("notNow: {verdict:?}") };
+            why
         };
 
-        let response = handler.insert_validated_transactions_v2(vec![unfunded.clone()], false);
-        assert!(not_now(response.await.unwrap()).contains("insufficient funds"));
+        assert!(not_now(verdict(&handler, unfunded.clone()).await).contains("insufficient funds"));
         assert!(asked().await.is_err(), "every copy refuses it alike");
         handler.insert_validated_transactions_v2(Vec::new(), true).await.unwrap();
         assert!(asked().await.is_ok(), "a gap asks");
 
         mempool.stop();
         threads.join().unwrap();
-        let response = handler.insert_validated_transactions_v2(vec![unfunded.clone()], false);
-        assert!(not_now(response.await.unwrap()).contains("busy"));
+        assert!(not_now(verdict(&handler, unfunded.clone()).await).contains("busy"));
         assert!(asked().await.is_ok(), "a stopped mempool sheds what it gets");
         leader.store(true, Ordering::Relaxed);
-        let response = handler.insert_validated_transactions_v2(vec![unfunded], false);
-        assert!(not_now(response.await.unwrap()).contains("busy"));
+        assert!(not_now(verdict(&handler, unfunded).await).contains("busy"));
         assert!(asked().await.is_err(), "the leader's users retry what it sheds");
     }
 
     #[tokio::test]
-    async fn signed_validity_builder_enforces_flag_and_preserves_ordinary_transactions() {
-        let handler = BuilderApiImpl::<_, TransactionValidity>::with_extensions(
-            NoopTransactionPool::<BasePooledTransaction>::new(),
-            true,
-            DEFAULT_MAX_VALIDITY_PREDICATES,
-        )
-        .with_validity_signature_mode(ValiditySignatureMode::Required);
+    async fn required_signatures_refuse_unsigned_predicates_and_let_the_rest_through() {
+        let (handler, _mempool, _threads) = on(ValiditySignatureMode::Required);
         let tx = signed_validity_transaction();
-        let error = handler.insert_validated_transaction(tx.clone()).await.unwrap_err();
-        assert!(
-            error.message().starts_with("pool rejected transaction:"),
-            "authorized predicates should reach pool insertion: {error}"
-        );
+        assert!(reached_the_mempool(&verdict(&handler, tx.clone()).await));
+
         let mut unsigned = tx.clone();
-        unsigned.extensions.validity_signature = None;
-        let error = handler.insert_validated_transaction(unsigned).await.unwrap_err();
-        assert_eq!(error.code(), ErrorCode::InvalidParams.code());
-        assert_eq!(error.data().unwrap().get(), r#""missing""#);
+        unsigned.validity.validity_signature = None;
+        let refused = verdict(&handler, unsigned).await;
+        assert!(matches!(&refused, WireVerdict::Final(why) if why.contains("signature")));
+
         let mut ordinary = tx;
-        ordinary.extensions = TransactionValidity::default();
-        let error = handler.insert_validated_transaction(ordinary).await.unwrap_err();
-        assert!(error.message().starts_with("pool rejected transaction:"));
+        ordinary.validity = TransactionValidity::default();
+        assert!(reached_the_mempool(&verdict(&handler, ordinary).await));
     }
 
+    #[tokio::test]
+    async fn more_predicates_than_the_limit_are_final() {
+        let (handler, _mempool, _threads) = on(ValiditySignatureMode::Off);
+        let mut tx = signed_validity_transaction();
+        tx.validity.validity_signature = None;
+        tx.validity.validity = vec![tx.validity.validity[0].clone(); 3];
+        let refused = verdict(&handler, tx).await;
+        assert!(matches!(&refused, WireVerdict::Final(why) if why.contains("too many")));
+    }
+
+    /// The ingress verifies signatures; a copy only applies its rollout policy to their
+    /// presence, so what was altered after signing still reaches the mempool.
     #[rstest::rstest]
     #[case::off(ValiditySignatureMode::Off)]
     #[case::optional(ValiditySignatureMode::VerifyIfPresent)]
     #[case::required(ValiditySignatureMode::Required)]
     #[tokio::test]
-    async fn signed_validity_builder_trusts_forwarded_authorization(
+    async fn a_copy_trusts_the_ingress_with_signature_verification(
         #[case] mode: ValiditySignatureMode,
-        #[values("predicates", "sender", "transaction", "signature")] altered_field: &str,
+        #[values("predicates", "signature")] altered_field: &str,
     ) {
-        let handler = BuilderApiImpl::<_, TransactionValidity>::with_extensions(
-            NoopTransactionPool::<BasePooledTransaction>::new(),
-            true,
-            DEFAULT_MAX_VALIDITY_PREDICATES,
-        )
-        .with_validity_signature_mode(mode);
+        let (handler, _mempool, _threads) = on(mode);
         let mut tx = signed_validity_transaction();
         match altered_field {
-            "predicates" => tx.extensions.validity.push(ValidityPredicate::Balance {
+            "predicates" => tx.validity.validity.push(ValidityPredicate::Balance {
                 address: Address::repeat_byte(0x11),
                 op: ValidityOperator::Equal,
                 value: U256::ZERO,
             }),
-            "sender" => tx.sender = Address::ZERO,
-            "transaction" => tx.raw = signed_validity_transaction().raw,
             "signature" => {
-                tx.extensions.validity_signature =
+                tx.validity.validity_signature =
                     Some(Signature::new(U256::ZERO, U256::ZERO, false));
             }
             _ => unreachable!(),
         }
-        let error = handler.insert_validated_transaction(tx).await.unwrap_err();
-        assert!(
-            error.message().starts_with("pool rejected transaction:"),
-            "trusted insert must not re-verify envelope or sidecar signatures: {error}"
-        );
+        assert!(reached_the_mempool(&verdict(&handler, tx).await));
     }
 
     #[rstest::rstest]
@@ -875,395 +523,27 @@ mod tests {
         #[case] mode: ValiditySignatureMode,
         #[case] reason: &str,
     ) {
-        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
         let _guard = metrics::set_default_local_recorder(&recorder);
-        let handler = BuilderApiImpl::<_, TransactionValidity>::with_extensions(
-            NoopTransactionPool::<BasePooledTransaction>::new(),
-            true,
-            DEFAULT_MAX_VALIDITY_PREDICATES,
-        )
-        .with_validity_signature_mode(mode);
+        let (handler, _mempool, _threads) = on(mode);
         let mut tx = signed_validity_transaction();
         match reason {
-            "missing" => tx.extensions.validity_signature = None,
-            "unexpected" => tx.extensions.validity.clear(),
+            "missing" => tx.validity.validity_signature = None,
+            "unexpected" => tx.validity.validity.clear(),
             _ => unreachable!(),
         }
-        let error = handler.insert_validated_transaction(tx).await.unwrap_err();
-        assert_eq!(serde_json::from_str::<String>(error.data().unwrap().get()).unwrap(), reason);
+        assert!(matches!(verdict(&handler, tx).await, WireVerdict::Final(_)));
         let snapshot = snapshotter.snapshot().into_vec();
         assert!(snapshot.iter().any(|(key, _, _, value)| {
             key.key().name() == "txpool.validity_signature.rejected"
                 && key.key().labels().any(|l| l.key() == "site" && l.value() == "builder")
                 && key.key().labels().any(|l| l.key() == "reason" && l.value() == reason)
-                && matches!(value, metrics_util::debugging::DebugValue::Counter(1))
+                && matches!(value, DebugValue::Counter(1))
         }));
         assert!(!snapshot.iter().any(|(key, _, _, value)| {
             key.key().name() == "txpool.builder_rpc.extension_errors"
-                && matches!(value, metrics_util::debugging::DebugValue::Counter(n) if *n > 0)
+                && matches!(value, DebugValue::Counter(n) if *n > 0)
         }));
-    }
-
-    // ==========================================================================
-    // Helper functions for creating test transactions
-    // ==========================================================================
-
-    /// Creates a valid EIP-2718 encoded deposit transaction.
-    fn create_deposit_tx() -> (Address, Bytes) {
-        let sender = Address::repeat_byte(0x42);
-        let deposit_tx = TxDeposit {
-            source_hash: Default::default(),
-            from: sender,
-            to: TxKind::Create,
-            mint: 0,
-            value: U256::ZERO,
-            gas_limit: 21000,
-            is_system_transaction: false,
-            input: Default::default(),
-        };
-        let signed_tx: BaseTransactionSigned = deposit_tx.into();
-        let encoded = signed_tx.encoded_2718();
-        (sender, Bytes::from(encoded))
-    }
-
-    /// Creates a valid EIP-1559 transaction with a fake signature.
-    fn create_eip1559_tx() -> (Address, Bytes) {
-        let sender = Address::repeat_byte(0xAB);
-        let tx = TxEip1559 {
-            chain_id: 1,
-            nonce: 0,
-            gas_limit: 21000,
-            max_fee_per_gas: 100,
-            max_priority_fee_per_gas: 10,
-            to: TxKind::Call(Address::repeat_byte(0x01)),
-            value: U256::from(1000),
-            access_list: Default::default(),
-            input: Default::default(),
-        };
-        let sig = Signature::new(U256::from(1), U256::from(2), false);
-        let signed = BaseTransactionSigned::new_unhashed(BaseTypedTransaction::Eip1559(tx), sig);
-        let encoded = signed.encoded_2718();
-        (sender, Bytes::from(encoded))
-    }
-
-    fn handler() -> BuilderApiImpl<NoopTransactionPool<BasePooledTransaction>> {
-        BuilderApiImpl::new(NoopTransactionPool::<BasePooledTransaction>::new())
-    }
-
-    fn validated_transaction<E>(
-        sender: Address,
-        raw: Bytes,
-        extensions: E,
-    ) -> ValidatedTransaction<E> {
-        ValidatedTransaction { sender, raw, metering: None, extensions }
-    }
-
-    // ==========================================================================
-    // Wire extension tests
-    // ==========================================================================
-
-    /// Extension payload that records whether `apply` ran, and can be told to
-    /// fail so the handler's error mapping is observable.
-    #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-    struct TestExtensions {
-        #[serde(skip_serializing_if = "Option::is_none", default)]
-        reject: Option<bool>,
-    }
-
-    impl ValidatedTransactionExtensions<BasePooledTransaction> for TestExtensions {
-        fn is_empty(&self) -> bool {
-            self.reject.is_none()
-        }
-
-        fn extract(
-            _tx: &reth_transaction_pool::ValidPoolTransaction<BasePooledTransaction>,
-        ) -> Self {
-            Self::default()
-        }
-
-        fn apply(
-            self,
-            tx: BasePooledTransaction,
-        ) -> Result<BasePooledTransaction, crate::ExtensionError> {
-            if self.reject == Some(true) {
-                return Err(crate::ExtensionError("rejected by test extension".to_string()));
-            }
-            Ok(tx)
-        }
-    }
-
-    fn extension_handler(
-        accept_extensions: bool,
-    ) -> BuilderApiImpl<NoopTransactionPool<BasePooledTransaction>, TestExtensions> {
-        BuilderApiImpl::<_, TestExtensions>::with_extensions(
-            NoopTransactionPool::<BasePooledTransaction>::new(),
-            accept_extensions,
-            usize::MAX,
-        )
-    }
-
-    #[tokio::test]
-    async fn extension_apply_failure_returns_invalid_params() {
-        let handler = extension_handler(true);
-        let (sender, raw) = create_eip1559_tx();
-
-        let tx = validated_transaction(sender, raw, TestExtensions { reject: Some(true) });
-
-        let err = handler.insert_validated_transaction(tx).await.unwrap_err();
-        assert_eq!(
-            err.code(),
-            ErrorCode::InvalidParams.code(),
-            "a failing extension must surface as InvalidParams, not reach the pool"
-        );
-        assert!(
-            err.message().contains("rejected by test extension"),
-            "extension error should be propagated: {}",
-            err.message()
-        );
-    }
-
-    #[tokio::test]
-    async fn extension_apply_success_reaches_the_pool() {
-        let handler = extension_handler(true);
-        let (sender, raw) = create_eip1559_tx();
-
-        let tx = validated_transaction(sender, raw, TestExtensions { reject: None });
-
-        let err = handler.insert_validated_transaction(tx).await.unwrap_err();
-        // The extension passed, so the request got as far as the noop pool,
-        // which rejects everything with an internal error.
-        assert_eq!(
-            err.code(),
-            ErrorCode::InternalError.code(),
-            "a passing extension must fall through to pool insertion"
-        );
-    }
-
-    #[tokio::test]
-    async fn disabled_extensions_reject_non_empty_payloads() {
-        let handler = extension_handler(false);
-        let (sender, raw) = create_eip1559_tx();
-        let tx = validated_transaction(sender, raw, TestExtensions { reject: Some(false) });
-
-        let err = handler.insert_validated_transaction(tx).await.unwrap_err();
-
-        assert_eq!(err.code(), ErrorCode::InvalidParams.code());
-        assert_eq!(err.message(), "transaction extensions are disabled");
-    }
-
-    #[tokio::test]
-    async fn disabled_extensions_allow_empty_payloads() {
-        let handler = extension_handler(false);
-        let (sender, raw) = create_eip1559_tx();
-        let tx = validated_transaction(sender, raw, TestExtensions::default());
-
-        let err = handler.insert_validated_transaction(tx).await.unwrap_err();
-
-        assert_eq!(err.code(), ErrorCode::InternalError.code());
-    }
-
-    #[tokio::test]
-    async fn metering_does_not_require_extension_opt_in() {
-        let handler = handler();
-        let (sender, raw) = create_eip1559_tx();
-        let mut tx = validated_transaction(sender, raw, NoExtensions {});
-        tx.metering = Some(MeterBundleResponse::default());
-
-        let err = handler.insert_validated_transaction(tx).await.unwrap_err();
-
-        assert_eq!(
-            err.code(),
-            ErrorCode::InternalError.code(),
-            "metering must not be gated on experimental validity extensions"
-        );
-    }
-
-    #[derive(Debug, Default)]
-    struct RecordingMetering {
-        inserted: Mutex<Vec<(TxHash, MeterBundleResponse)>>,
-    }
-
-    impl InsertMetering for RecordingMetering {
-        fn insert_metering(&self, tx_hash: TxHash, metering: MeterBundleResponse) {
-            self.inserted.lock().expect("recording lock").push((tx_hash, metering));
-        }
-    }
-
-    #[tokio::test]
-    async fn rejected_insert_does_not_write_metering_to_the_builder_cache() {
-        let cache = Arc::new(RecordingMetering::default());
-        let handler = handler().with_metering_cache(Arc::clone(&cache) as Arc<dyn InsertMetering>);
-        let (sender, raw) = create_eip1559_tx();
-        let mut tx = validated_transaction(sender, raw, NoExtensions {});
-        tx.metering = Some(MeterBundleResponse {
-            total_gas_used: 21_000,
-            total_execution_time_us: 500,
-            ..MeterBundleResponse::default()
-        });
-
-        let err = handler.insert_validated_transaction(tx).await.unwrap_err();
-
-        assert_eq!(err.code(), ErrorCode::InternalError.code());
-        assert!(
-            cache.inserted.lock().expect("recording lock").is_empty(),
-            "rejected pool inserts must not pollute the builder metering cache"
-        );
-    }
-
-    #[test]
-    fn both_monomorphizations_build_rpc_modules() {
-        // The stock call-site shape must keep working untouched...
-        let _stock = handler().into_rpc();
-        // ...and a custom extension payload must also produce a module.
-        let _custom = extension_handler(true).into_rpc();
-    }
-
-    // ==========================================================================
-    // Decode error tests
-    // ==========================================================================
-
-    #[tokio::test]
-    async fn decode_invalid_bytes_returns_invalid_params() {
-        let handler = handler();
-
-        let tx = validated_transaction(
-            Address::repeat_byte(0x01),
-            Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
-            NoExtensions {},
-        );
-
-        let result = handler.insert_validated_transaction(tx).await;
-        assert!(result.is_err(), "expected decode error for invalid bytes");
-
-        let err = result.unwrap_err();
-        assert_eq!(
-            err.code(),
-            ErrorCode::InvalidParams.code(),
-            "expected InvalidParams error code (-32602)"
-        );
-        assert!(
-            err.message().contains("failed to decode"),
-            "error message should mention decode failure: {}",
-            err.message()
-        );
-    }
-
-    #[tokio::test]
-    async fn decode_empty_bytes_returns_invalid_params() {
-        let handler = handler();
-
-        let tx = validated_transaction(Address::ZERO, Bytes::new(), NoExtensions {});
-
-        let result = handler.insert_validated_transaction(tx).await;
-        assert!(result.is_err(), "expected decode error for empty bytes");
-
-        let err = result.unwrap_err();
-        assert_eq!(
-            err.code(),
-            ErrorCode::InvalidParams.code(),
-            "expected InvalidParams for empty input"
-        );
-    }
-
-    #[tokio::test]
-    async fn decode_truncated_tx_returns_invalid_params() {
-        let handler = handler();
-
-        // Create valid tx then truncate it
-        let (sender, full_raw) = create_deposit_tx();
-        let truncated = Bytes::from(full_raw[..full_raw.len() / 2].to_vec());
-
-        let tx = validated_transaction(sender, truncated, NoExtensions {});
-
-        let result = handler.insert_validated_transaction(tx).await;
-        assert!(result.is_err(), "expected decode error for truncated tx");
-
-        let err = result.unwrap_err();
-        assert_eq!(
-            err.code(),
-            ErrorCode::InvalidParams.code(),
-            "truncated tx should fail decoding"
-        );
-    }
-
-    #[tokio::test]
-    async fn decode_invalid_type_byte_returns_invalid_params() {
-        let handler = handler();
-
-        // Type byte 0xFF is not a valid EIP-2718 tx type
-        let tx = validated_transaction(
-            Address::repeat_byte(0x01),
-            Bytes::from_static(&[0xFF, 0x01, 0x02, 0x03]),
-            NoExtensions {},
-        );
-
-        let result = handler.insert_validated_transaction(tx).await;
-        assert!(result.is_err(), "expected decode error for invalid type byte");
-
-        let err = result.unwrap_err();
-        assert_eq!(err.code(), ErrorCode::InvalidParams.code());
-    }
-
-    #[tokio::test]
-    async fn decode_single_byte_returns_invalid_params() {
-        let handler = handler();
-
-        // Just the type byte, without a payload.
-        let tx = validated_transaction(Address::ZERO, Bytes::from_static(&[0x02]), NoExtensions {});
-
-        let result = handler.insert_validated_transaction(tx).await;
-        assert!(result.is_err());
-
-        let err = result.unwrap_err();
-        assert_eq!(err.code(), ErrorCode::InvalidParams.code());
-    }
-
-    #[tokio::test]
-    async fn decode_legacy_tx_type_byte_returns_invalid_params() {
-        let handler = handler();
-
-        // Legacy tx (type 0x00) followed by invalid RLP
-        let tx = validated_transaction(
-            Address::ZERO,
-            Bytes::from_static(&[0x00, 0x01, 0x02]),
-            NoExtensions {},
-        );
-
-        let result = handler.insert_validated_transaction(tx).await;
-        let err = result.unwrap_err();
-        assert_eq!(err.code(), ErrorCode::InvalidParams.code());
-    }
-
-    #[tokio::test]
-    async fn decode_valid_eip1559_tx() {
-        let handler = handler();
-
-        let (sender, raw) = create_eip1559_tx();
-        let tx = validated_transaction(sender, raw, NoExtensions {});
-
-        let result = handler.insert_validated_transaction(tx).await;
-        let err = result.unwrap_err();
-        // Decode should succeed, but the txpool is a noop so it will reject the tx
-        // This error code should be InternalError
-        assert_eq!(err.code(), ErrorCode::InternalError.code());
-    }
-
-    #[test]
-    fn already_imported_matches_the_pool_error_display() {
-        assert_eq!(ALREADY_IMPORTED, PoolErrorKind::AlreadyImported.to_string());
-    }
-
-    /// A duplicate's rejection is recognised as already imported; any other rejection is not.
-    #[test]
-    fn insert_rejections_are_classified_by_is_already_imported_rejection() {
-        let handler = BuilderApiImpl::new(NoopTransactionPool::<BasePooledTransaction>::new());
-        let hash = TxHash::repeat_byte(0x11);
-        let reject = |kind| handler.finish_insert(hash, 0, None, Err(PoolError::new(hash, kind)));
-
-        let duplicate = reject(PoolErrorKind::AlreadyImported).unwrap_err();
-        assert!(is_already_imported_rejection(&duplicate), "{duplicate:?}");
-        let underpriced = reject(PoolErrorKind::ReplacementUnderpriced).unwrap_err();
-        assert!(!is_already_imported_rejection(&underpriced), "{underpriced:?}");
     }
 }
