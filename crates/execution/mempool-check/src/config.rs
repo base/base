@@ -1,6 +1,6 @@
 //! Node policy for the check, as plain values.
 
-use crate::SignatureMode;
+use crate::ValiditySignatureMode;
 
 /// What a node accepts beyond the protocol rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,7 +14,7 @@ pub struct CheckConfig {
     /// Smallest tip per gas; the gas price for legacy and EIP-2930 transactions.
     pub min_priority_fee: u128,
     /// How the signature over validity predicates is enforced.
-    pub signature_mode: SignatureMode,
+    pub signature_mode: ValiditySignatureMode,
 }
 
 impl CheckConfig {
@@ -28,7 +28,7 @@ impl CheckConfig {
             max_tx_bytes: Self::DEFAULT_MAX_TX_BYTES,
             max_tx_gas: None,
             min_priority_fee: 0,
-            signature_mode: SignatureMode::Off,
+            signature_mode: ValiditySignatureMode::Off,
         }
     }
 }

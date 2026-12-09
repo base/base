@@ -179,15 +179,10 @@ impl MempoolLoader {
         }
     }
 
-    /// Whether the builder RPC would pass `tx` on to the pool: at most as many validity
-    /// predicates as it takes, signed as its rollout policy requires.
-    const fn admissible(&self, tx: &ValidatedTransaction) -> bool {
-        let validity = &tx.validity;
-        validity.validity.len() <= self.checks.max_validity_predicates
-            && self
-                .checks
-                .validity_signature_mode
-                .check(!validity.validity.is_empty(), validity.validity_signature.as_ref())
-                .is_ok()
+    /// Whether the builder RPC would pass `tx` on to the pool.
+    fn admissible(&self, tx: &ValidatedTransaction) -> bool {
+        tx.validity
+            .admit(self.checks.max_validity_predicates, self.checks.validity_signature_mode)
+            .is_ok()
     }
 }

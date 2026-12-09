@@ -21,7 +21,7 @@ use alloy_signer_local::PrivateKeySigner;
 #[cfg(feature = "upgrade-signal")]
 use base_common_genesis::{BaseUpgrade, RollupConfig, RuntimeUpgradeRegistry, UpgradeActivation};
 use base_common_network::Base;
-use base_mempool_rpc::ValiditySignatureMode;
+use base_mempool_check::ValiditySignatureMode;
 use base_node_runner::BaseNodeExtension;
 #[cfg(feature = "upgrade-signal")]
 use eyre::ensure;

@@ -5,9 +5,7 @@ base_metrics::define_metrics! {
     struct = BuilderApiMetrics,
     #[describe("Transactions the mempool holds after an insert")]
     txs_inserted: counter,
-    #[describe("Transactions refused for carrying more validity predicates than allowed")]
-    extension_errors: counter,
-    #[describe("Transactions the mempool refused, by verdict")]
+    #[describe("Transactions refused, by reason: more validity predicates than allowed, or the mempool's verdict")]
     #[label(reason)]
     txs_rejected: counter,
     #[describe("Time the mempool takes to answer an insert batch")]

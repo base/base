@@ -13,7 +13,7 @@ use crate::Validity;
 pub struct Submission {
     /// The EIP-2718 encoding.
     pub raw: Bytes,
-    /// The sender, when a trusted node forwarding the transaction already recovered it. The
+    /// The sender, when a trusted caller (the ingress or a peer) already recovered it. The
     /// check then skips recovering a classic transaction's signature and verifying the
     /// predicates' signature; a Base transaction is still authorized, and must name this
     /// sender.
@@ -23,7 +23,7 @@ pub struct Submission {
 }
 
 /// A transaction the check accepted: decoded, with its sender, its encoding and its
-/// predicates, which is what the builder executes and the forwarder sends on.
+/// predicates, which is what the builder executes and a peer loads.
 #[derive(Debug, Clone)]
 pub struct PooledTx {
     tx: BasePooledTransaction,

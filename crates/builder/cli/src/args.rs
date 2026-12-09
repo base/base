@@ -4,12 +4,13 @@ use core::{num::NonZeroUsize, time::Duration};
 use std::{path::PathBuf, sync::Arc};
 
 use base_builder_core::{
-    BuilderApiExtensionConfig, BuilderConfig, DEFAULT_MAX_VALIDITY_PREDICATES, MempoolFlag,
-    RejectionCache, ResourceMeteringConfig, SequencerLeadershipConfig, SharedMeteringProvider,
-    ValiditySignatureMode,
+    BuilderApiExtensionConfig, BuilderConfig, MempoolFlag, RejectionCache, ResourceMeteringConfig,
+    SequencerLeadershipConfig, SharedMeteringProvider,
 };
 use base_builder_metering::MeteringStore;
 use base_execution_cli::ShadowIndexerArgs;
+use base_mempool_check::ValiditySignatureMode;
+use base_mempool_rpc::DEFAULT_MAX_VALIDITY_PREDICATES;
 use base_node_core::{HasRollupArgs, RollupArgs};
 use base_observability_events::{
     DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILES, DEFAULT_QUEUE_CAPACITY, TransactionEventProducer,
@@ -236,7 +237,7 @@ pub struct Args {
     #[arg(long = "mempool.workers", default_value_t = MempoolFlag::DEFAULT_WORKERS)]
     pub mempool_workers: NonZeroUsize,
 
-    /// Builder RPC URLs of the other sequencers and shadow builders, separated by commas. Once
+    /// Builder RPC URLs of the other copies (sequencers and builders that only follow), separated by commas. Once
     /// the node has caught up with the chain, a starting `base-mempool` loads the pool of the
     /// first that serves it; unset, it starts empty.
     #[arg(long = "mempool.peers", value_delimiter = ',')]

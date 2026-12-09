@@ -51,7 +51,7 @@ async fn copy(peers: Vec<Url>, http_port: Option<u16>) -> eyre::Result<(LocalIns
     Ok((instance, mempool))
 }
 
-/// A transfer from `signer` with `nonce` and `validity`, as a forwarding node sends it.
+/// A transfer from `signer` with `nonce` and `validity`, as the ingress sends it.
 async fn wire(
     driver: &ChainDriver<Ipc>,
     signer: &PrivateKeySigner,

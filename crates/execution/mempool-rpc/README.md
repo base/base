@@ -52,8 +52,8 @@ inclusion until their front-run has changed a pool's reserves. This can aid a sa
 within the user's on-chain slippage limit; it does not change their signed calldata.
 
 Use the shared `--validity-signature-mode off|verify-if-present|required` option
-on the ingress and builders. It defaults to `off` (the ingress: `verify-if-present`): unsigned and signed
-predicates are accepted without signature verification. Supplied signatures, even invalid
+on the ingress and builders. Builders default to `off`, the ingress to `verify-if-present`.
+In `off`, unsigned and signed predicates are accepted without signature verification. Supplied signatures, even invalid
 ones, are passed on to the builders; malformed wire encodings and invalid predicate
 parameters are still rejected. On builders the mode covers both
 `base_sendRawTransactionValidity` and `base_insertValidatedTransactionsV2`.
@@ -101,8 +101,7 @@ Nonce predicates read the account's protocol nonce, not a Base transaction chann
 Unused fields are zero; omitted storage masks become `U256::MAX`.
 `ValidityPredicateKind` and `ValidityOperator` define these explicit wire IDs.
 All fields participate in each predicate's EIP-712 struct hash. Sort the typed
-predicates by their struct hashes in ascending byte order before signing;
-`ValidityAuthorization::canonical_predicates` builds this wallet-facing array.
+predicates by their struct hashes in ascending byte order before signing.
 Retain duplicates. Conjunction permutations produce the same digest; adding,
 removing, or changing a predicate changes it. Evaluation uses its independent
 cheap-first ordering and does not affect the signing contract.
@@ -112,7 +111,6 @@ and rejects high-s signatures. Only sender-address secp256k1
 authorization is supported; contract wallets without that key cannot use
 signed sidecars. Deposits and unprotected legacy transactions
 have no chain-bound signing domain and cannot authorize signed predicates.
-Shadow-only predicate injection is incompatible with signature enforcement.
 Predicates remain builder-side metadata, not on-chain consensus rules: a holder
 can still strip the entire sidecar and submit the underlying plain transaction.
 This feature prevents unauthorized predicate attachment, not all sandwich attacks.
@@ -122,12 +120,13 @@ This feature prevents unauthorized predicate attachment, not all sandwich attack
 so the sender, chain ID and hash it checks come from one transaction.
 `base_insertValidatedTransactionsV2` trusts the ingress to verify signatures
 and only checks the local mode against signature presence. It does not recover either
-the envelope sender or the sidecar signer again; restrict this endpoint to the ingress.
-The old pool's `BasePooledTransaction::with_validity` attaches the sidecar without signature verification;
-raw ingress calls `validate_recovered` before attachment.
+the envelope sender or the sidecar signer again; restrict this endpoint to the ingress. The builder RPC and the peer loader admit a
+sidecar by one rule, `TransactionValidity::admit`: the predicate count limit, then the
+mode against signature presence.
 
 `txpool.validity_signature.rejected{site,reason}` records bounded rejection reasons
-at `ingress` and `builder`, independently of the builder's predicate-count refusals.
+at `ingress` and `builder`; the builder counts its predicate-count refusals in
+`txpool.builder_rpc.txs_rejected{reason="too_many_predicates"}`.
 `txpool.validity_signature.accepted{site,signature}` separates signed and unsigned
 sidecars to help operators assess migration readiness. RPC signature errors carry
 the same stable rejection reason in their `data` field.

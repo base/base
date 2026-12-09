@@ -12,22 +12,13 @@ pub use rpc::{
 
 mod validity;
 pub use validity::{
-    DEFAULT_MAX_VALIDITY_PREDICATES, PredicateContext, TransactionValidity, ValidityOperator,
-    ValidityPredicate, ValidityPredicateError, ValidityPredicateKind,
+    DEFAULT_MAX_VALIDITY_PREDICATES, InadmissibleValidity, PredicateContext, TransactionValidity,
+    ValidityOperator, ValidityPredicate, ValidityPredicateError, ValidityPredicateKind,
     deserialize_bounded_predicates,
 };
 
 mod validity_authorization;
 pub use validity_authorization::{ValidityAuthorization, ValidityAuthorizationError};
-
-mod validity_signature_mode;
-pub use validity_signature_mode::ValiditySignatureMode;
-
-mod validity_signing;
-pub use validity_signing::{
-    ValidityAuthorization as Eip712ValidityAuthorization,
-    ValidityPredicate as Eip712ValidityPredicate,
-};
 
 mod wire;
 pub use wire::{

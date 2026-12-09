@@ -20,7 +20,6 @@ pub use mempool::{MempoolEthApiServer, MempoolReads};
 
 mod extension;
 pub use extension::{
-    DEFAULT_MAX_VALIDITY_PREDICATES, SendRawTransactionValidityConfig,
-    SendRawTransactionValidityExtension, TxPoolRpcConfig, TxPoolRpcExtension,
-    ValiditySignatureMode,
+    SendRawTransactionValidityConfig, SendRawTransactionValidityExtension, TxPoolRpcConfig,
+    TxPoolRpcExtension,
 };

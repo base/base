@@ -8,7 +8,8 @@ pub use head::{Head, HeadError, StateDatabase};
 
 mod validity;
 pub use validity::{
-    Predicate, SignatureMode, Validity, ValidityAuthorization, ValidityError, ValidityPredicate,
+    Predicate, Validity, ValidityAuthorization, ValidityError, ValidityPredicate,
+    ValiditySignatureMode,
 };
 
 mod config;

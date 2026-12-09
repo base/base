@@ -3,7 +3,7 @@
 use core::time::Duration;
 use std::net::SocketAddr;
 
-use base_mempool_check::SignatureMode;
+use base_mempool_check::ValiditySignatureMode;
 use url::Url;
 
 /// What an ingress is started with.
@@ -16,12 +16,12 @@ pub struct IngressConfig {
     /// The builder RPCs of the copies that may lead: the sequencers. The first one to answer a
     /// batch as the leader gives the user its verdict.
     pub sequencers: Vec<Url>,
-    /// The builder RPCs of the copies that only follow, such as shadow builders: they get every
+    /// The builder RPCs of the copies that only follow (builders that never lead): they get every
     /// transaction, and their verdicts and leader bit are ignored.
     pub observers: Vec<Url>,
     /// How the signature over validity predicates is checked. The copies trust what the ingress
     /// sends, so this is the only place it is verified.
-    pub signature_mode: SignatureMode,
+    pub signature_mode: ValiditySignatureMode,
     /// Timeouts and the outbox bound.
     pub limits: Limits,
 }

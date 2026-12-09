@@ -22,8 +22,9 @@ use base_mempool::{
     AccountState, Budget, Charge, Checked, CodeHash, FactsError, Op, Slot, StorageSlot, Window,
 };
 use base_mempool_check::{
-    Check, CheckConfig, CheckError, Head, Invalid, PooledTx, Predicate, Retryable, SignatureMode,
-    State, StateError, Submission, Validity, ValidityError, test_utils::MemoryState,
+    Check, CheckConfig, CheckError, Head, Invalid, PooledTx, Predicate, Retryable, State,
+    StateError, Submission, Validity, ValidityError, ValiditySignatureMode,
+    test_utils::MemoryState,
 };
 
 const CHAIN_ID: u64 = 8453;
@@ -500,7 +501,7 @@ fn malleable_signatures_are_refused() {
     assert_eq!(refuse(submit(pooled.encoded_2718().into())), Invalid::Signature);
 }
 
-/// A sender recovered by a trusted forwarding node is taken as is: the sequencer does not
+/// A sender recovered by a trusted caller (the ingress or a peer) is taken as is: the sequencer does not
 /// recover classic signatures again.
 #[test]
 fn trusted_senders_are_not_recovered_again() {
@@ -876,11 +877,11 @@ fn malformed_predicates_are_refused() {
 }
 
 /// A node requiring signed predicates verifies the sender's signature over them and the
-/// transaction hash, except from a trusted forwarding node.
+/// transaction hash, except from a trusted caller (the ingress or a peer).
 #[test]
 fn signed_predicates() {
     let node = Check::new(CheckConfig {
-        signature_mode: SignatureMode::Required,
+        signature_mode: ValiditySignatureMode::Required,
         ..CheckConfig::new(CHAIN_ID)
     });
     let state = funded();
@@ -962,7 +963,7 @@ fn funds_come_before_predicate_reads() {
 #[test]
 fn predicate_signatures_are_verified_before_state() {
     let node = Check::new(CheckConfig {
-        signature_mode: SignatureMode::Required,
+        signature_mode: ValiditySignatureMode::Required,
         ..CheckConfig::new(CHAIN_ID)
     });
     for raw in [sign(&alice(), eip1559()), encode(eoa(base_tx()))] {
@@ -1002,7 +1003,7 @@ fn stateless_rules_come_before_the_head() {
         Invalid::EmptyAuthorizationList
     );
     let node = Check::new(CheckConfig {
-        signature_mode: SignatureMode::Required,
+        signature_mode: ValiditySignatureMode::Required,
         ..CheckConfig::new(CHAIN_ID)
     });
     let raw = sign(&alice(), TxEip1559 { gas_limit: BLOCK_GAS + 1, ..eip1559() });

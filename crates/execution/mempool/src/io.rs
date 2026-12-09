@@ -162,7 +162,7 @@ pub enum Alert {
     CodeDiverged(Address),
 }
 
-/// Everything an input changed, for the read table, listeners, the forwarder and metrics.
+/// Everything an input changed, for the read table, listeners and metrics.
 #[derive(Debug)]
 pub struct Effects<T> {
     /// The transaction the input added, filed Parked until [`Self::moved`] lists it Ready. A

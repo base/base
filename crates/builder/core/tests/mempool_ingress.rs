@@ -27,7 +27,7 @@ use base_builder_core::{
 };
 use base_mempool::Status;
 use base_mempool_actor::{Mempool, MempoolMode};
-use base_mempool_check::SignatureMode;
+use base_mempool_check::ValiditySignatureMode;
 use base_mempool_ingress::{Ingress, IngressConfig, IngressHandle, Limits, Refusal};
 use base_mempool_rpc::{
     TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate,
@@ -162,7 +162,7 @@ async fn ingress(
         listen: (Ipv4Addr::LOCALHOST, 0).into(),
         sequencers,
         observers: Vec::new(),
-        signature_mode: SignatureMode::VerifyIfPresent,
+        signature_mode: ValiditySignatureMode::VerifyIfPresent,
         limits: Limits {
             verdict: Duration::from_secs(2),
             request: Duration::from_secs(1),
