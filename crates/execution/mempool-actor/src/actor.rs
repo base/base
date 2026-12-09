@@ -2,6 +2,7 @@
 
 use std::{collections::VecDeque, slice, sync::Arc};
 
+use alloy_primitives::{TxHash, map::HashSet};
 use base_mempool::{Admission, Alert, AuditError, Config, Effects, Env, Pool, Removal, Status};
 use base_mempool_check::{CheckError, PooledTx};
 use tracing::{error, info, warn};
@@ -49,6 +50,10 @@ pub struct Actor {
     ring: VecDeque<Applied>,
     /// Transactions to check again at the end of the current message.
     rechecks: Vec<Arc<PooledTx>>,
+    /// Transactions out of the pool while they are checked again. Their own check decides
+    /// whether they return, with the conditions they were accepted with, so a submission of
+    /// the same transaction is answered held meanwhile.
+    rechecking: HashSet<TxHash>,
 }
 
 impl Actor {
@@ -59,7 +64,7 @@ impl Actor {
     pub fn new(shared: Arc<Shared>, config: Config, head: Arc<ChainBlock>) -> Self {
         let pool = Pool::new(config, head.block().id, *head.env());
         let ring = VecDeque::from([Applied { block: head, consumed: Vec::new() }]);
-        Self { shared, pool, ring, rechecks: Vec::new() }
+        Self { shared, pool, ring, rechecks: Vec::new(), rechecking: HashSet::default() }
     }
 
     /// Handles messages until told to stop.
@@ -133,12 +138,17 @@ impl Actor {
     }
 
     /// Admits a batch of checked transactions, recording them in the read table, under one
-    /// write lock, before answering.
+    /// write lock, before answering. A transaction being checked again is answered held,
+    /// unadmitted.
     fn admit(&mut self, request: AdmitRequest) {
         let mut admissions = Vec::with_capacity(request.txs.len());
         let mut fxs = Vec::with_capacity(request.txs.len());
         for checked in request.txs {
-            let (admission, fx) = self.pool.admit(checked);
+            let (admission, fx) = if self.rechecking.contains(&checked.facts().hash()) {
+                (Admission::Held, Effects::default())
+            } else {
+                self.pool.admit(checked)
+            };
             admissions.push(admission);
             fxs.push(fx);
         }
@@ -170,6 +180,9 @@ impl Actor {
         if batch.at != self.pool.head() {
             self.rechecks.extend(batch.txs);
             return;
+        }
+        for tx in &batch.txs {
+            self.rechecking.remove(&tx.hash());
         }
         let mut fxs = Vec::with_capacity(batch.txs.len());
         let (mut refused, mut failed_reads, mut read_error) = (0, 0, None);
@@ -329,6 +342,7 @@ impl Actor {
     }
 
     fn flush_rechecks(&mut self) {
+        self.rechecking.extend(self.rechecks.iter().map(|tx| tx.hash()));
         for txs in self.rechecks.chunks(Mempool::ADMIT_BATCH) {
             self.shared.checks.recheck(txs.to_vec());
         }
