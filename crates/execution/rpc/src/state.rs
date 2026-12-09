@@ -109,7 +109,7 @@ where
             return Err(ProviderError::StateForNumberNotFound(block_number));
         }
 
-        let external_overlay_provider = BaseProofsStateProviderRef::new_with_tx(
+        let external_overlay_provider = BaseProofsStateProviderRef::new(
             historical_provider,
             &self.preimage_store,
             block_number,

@@ -151,12 +151,14 @@ fn validate_fixture(fixture: &DeepHistoryFixture) {
         Box::<NoopProvider>::default(),
         &fixture.storage,
         VERSIONS_PER_KEY,
+        fixture.storage.ro_tx().expect("ro tx"),
     );
     let mid_block = VERSIONS_PER_KEY / 2;
     let mid_provider = BaseProofsStateProviderRef::new(
         Box::<NoopProvider>::default(),
         &fixture.storage,
         mid_block,
+        fixture.storage.ro_tx().expect("ro tx"),
     );
 
     for (index, target) in fixture.accounts.iter().enumerate().take(8) {
@@ -179,6 +181,7 @@ fn read_accounts_at_block(fixture: &DeepHistoryFixture, max_block: u64) -> usize
         Box::<NoopProvider>::default(),
         &fixture.storage,
         max_block,
+        fixture.storage.ro_tx().expect("ro tx"),
     );
     let mut state = State::builder()
         .with_database(StateProviderDatabase::new((&provider).into_evm_state_provider()))

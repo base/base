@@ -124,10 +124,14 @@ fn build_history<S>(
 
     for number in 1..=BLOCKS {
         let post_state = keys.random_state(rng, 0.3);
-        let (_, trie_updates) =
-            BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), storage, number - 1)
-                .state_root_with_updates(post_state.clone())
-                .expect("state root");
+        let (_, trie_updates) = BaseProofsStateProviderRef::new(
+            Box::<NoopProvider>::default(),
+            storage,
+            number - 1,
+            storage.ro_tx().expect("ro tx"),
+        )
+        .state_root_with_updates(post_state.clone())
+        .expect("state root");
         let block_ref =
             BlockWithParent::new(block_hash(number - 1), NumHash::new(number, block_hash(number)));
         let diff = BlockStateDiff {
@@ -192,9 +196,11 @@ where
             let expected =
                 reference_witness(&storage, block_number, input.clone(), target.clone(), mode)
                     .map(BTreeMap::from_iter);
-            let actual = TrieWitness::overlay_witness(&storage, block_number, input, target, mode)
-                .map(BTreeMap::from_iter)
-                .map_err(|error| error.to_string());
+            let tx = storage.ro_tx().expect("read tx");
+            let actual =
+                TrieWitness::overlay_witness(&storage, &tx, block_number, input, target, mode)
+                    .map(BTreeMap::from_iter)
+                    .map_err(|error| error.to_string());
             assert!(expected.as_ref().is_ok_and(|nodes| !nodes.is_empty()), "seed {seed}");
             assert_eq!(actual, expected, "seed {seed} request {request} block {block_number}");
         }

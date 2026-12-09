@@ -1,5 +1,5 @@
-//! Verifies that retention-window validation and historical reads share one atomic snapshot so a
-//! concurrent prune commit cannot produce a hybrid or unverifiable proof.
+//! Verifies that a state provider keeps reading the snapshot it was built with while a concurrent
+//! prune commits, so pruning cannot produce a hybrid or unverifiable proof.
 
 use std::sync::Arc;
 
@@ -11,8 +11,8 @@ use base_execution_trie::{
 };
 use reth_primitives_traits::Account;
 use reth_provider::{
-    AccountReader, HashedPostStateProvider, ProviderError, StateProofProvider, StateProvider,
-    StateRootProvider, noop::NoopProvider,
+    AccountReader, HashedPostStateProvider, StateProofProvider, StateProvider, StateRootProvider,
+    noop::NoopProvider,
 };
 use reth_revm::{
     db::{AccountStatus, BundleAccount, BundleState, states::StorageSlot},
@@ -115,8 +115,12 @@ fn persist_block<S: BaseProofsStore + Clone>(
     bundle: &BundleState,
     expected_root: B256,
 ) {
-    let parent_provider =
-        BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), storage, block_number - 1);
+    let parent_provider = BaseProofsStateProviderRef::new(
+        Box::<NoopProvider>::default(),
+        storage,
+        block_number - 1,
+        storage.ro_tx().expect("ro tx"),
+    );
     let hashed_state = parent_provider.hashed_post_state(bundle).unwrap();
     let (root, trie_updates) =
         parent_provider.state_root_with_updates(hashed_state.clone()).unwrap();
@@ -137,15 +141,6 @@ fn persist_block<S: BaseProofsStore + Clone>(
 fn run_prune_window_race<S: BaseProofsStore + BaseProofsInitialStateStore + 'static>(store: S) {
     let storage: BaseProofsStorage<Arc<S>> = BaseProofsStorage::from(Arc::new(store));
 
-    // Empty storage must reject requests with StateForNumberNotFound.
-    let empty_err = BaseProofsStateProviderRef::try_new_in_window(
-        Box::<NoopProvider>::default(),
-        &storage,
-        100,
-    )
-    .expect_err("empty storage must reject window check");
-    assert!(matches!(empty_err, ProviderError::StateForNumberNotFound(100)));
-
     // Seed an empty anchor at block 100, then write blocks 101 and 102.
     storage.set_initial_state_anchor(BlockNumHash::new(100, block_hash(100))).unwrap();
     storage.commit_initial_state().unwrap();
@@ -155,22 +150,13 @@ fn run_prune_window_race<S: BaseProofsStore + BaseProofsInitialStateStore + 'sta
     persist_block(&storage, 101, &bundle_101(), root_101);
     persist_block(&storage, 102, &bundle_102(), root_102);
 
-    // Out-of-window block above latest must be rejected.
-    let future_err = BaseProofsStateProviderRef::try_new_in_window(
-        Box::<NoopProvider>::default(),
-        &storage,
-        103,
-    )
-    .expect_err("block above latest must be rejected");
-    assert!(matches!(future_err, ProviderError::StateForNumberNotFound(103)));
-
-    // Acquire a window-validated provider at block 101 BEFORE pruning advances earliest to 102.
-    let provider_101 = BaseProofsStateProviderRef::try_new_in_window(
+    // Open a provider at block 101 BEFORE pruning advances earliest to 102.
+    let provider_101 = BaseProofsStateProviderRef::new(
         Box::<NoopProvider>::default(),
         &storage,
         101,
-    )
-    .expect("block 101 is inside the retained window before pruning");
+        storage.ro_tx().unwrap(),
+    );
 
     // Run the pruner on a separate thread while `provider_101` is open, simulating the RPC vs
     // pruner race. Pruning to 102 deletes block 101's superseded versions of TARGET_ADDRESS and
@@ -185,7 +171,7 @@ fn run_prune_window_race<S: BaseProofsStore + BaseProofsInitialStateStore + 'sta
     });
     assert_eq!(storage.get_earliest_block_number().unwrap(), Some((102, block_hash(102))));
 
-    // Because `provider_101` pinned its snapshot during the window check, all proof and state reads
+    // Because `provider_101` pinned its snapshot before the prune, all proof and state reads
     // must still observe the consistent pre-prune view at block 101 rather than a hybrid state.
     let proof_101 =
         provider_101.proof(TrieInput::default(), TARGET_ADDRESS, &[TARGET_SLOT]).unwrap();
@@ -207,23 +193,13 @@ fn run_prune_window_race<S: BaseProofsStore + BaseProofsInitialStateStore + 'sta
 
     drop(provider_101);
 
-    // Any new request for block 101 after the prune commit must see the updated earliest floor in
-    // its snapshot and fail closed with StateForNumberNotFound.
-    let pruned_err = BaseProofsStateProviderRef::try_new_in_window(
-        Box::<NoopProvider>::default(),
-        &storage,
-        101,
-    )
-    .expect_err("pruned block 101 must be rejected after prune commit");
-    assert!(matches!(pruned_err, ProviderError::StateForNumberNotFound(101)));
-
     // Block 102 remains in the retained window and produces a valid proof for its canonical state.
-    let provider_102 = BaseProofsStateProviderRef::try_new_in_window(
+    let provider_102 = BaseProofsStateProviderRef::new(
         Box::<NoopProvider>::default(),
         &storage,
         102,
-    )
-    .expect("block 102 remains inside the retained window");
+        storage.ro_tx().unwrap(),
+    );
     let proof_102 =
         provider_102.proof(TrieInput::default(), TARGET_ADDRESS, &[TARGET_SLOT]).unwrap();
     proof_102

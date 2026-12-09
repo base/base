@@ -1004,7 +1004,12 @@ fn destroyed_storage_materializes_parent_slots<
         )
         .unwrap();
     let storage: BaseProofsStorage<Arc<S>> = BaseProofsStorage::from(Arc::new(storage));
-    let provider = BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), &storage, 0);
+    let provider = BaseProofsStateProviderRef::new(
+        Box::<NoopProvider>::default(),
+        &storage,
+        0,
+        storage.ro_tx().expect("ro tx"),
+    );
     let mut bundle = BundleState::default();
     let account = BundleAccount::new(
         Some(AccountInfo::default()),
