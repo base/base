@@ -7,14 +7,12 @@
 
 use core::time::Duration;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::Instant,
 };
 
-use alloy_consensus::TxEip1559;
-use alloy_eips::eip2718::Encodable2718;
-use alloy_primitives::{Address, TxHash, TxKind, U256, keccak256};
+use alloy_primitives::{Address, TxHash, U256, keccak256};
 use alloy_provider::Provider;
 use alloy_signer_local::PrivateKeySigner;
 use base_builder_core::{
@@ -22,20 +20,19 @@ use base_builder_core::{
     MempoolFlag,
     test_utils::{
         ChainDriverExt, LocalInstanceBuilder, ONE_ETH, VALIDITY_EXPIRY_BLOCKS,
-        generate_signer_from_seed, sign_base_tx, validity_expiry,
+        generate_signer_from_seed, validity_expiry,
     },
 };
-use base_common_consensus::BaseTypedTransaction;
 use base_mempool::Status;
 use base_mempool_actor::MempoolMode;
 use base_mempool_rpc::{
-    InsertResponse, TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate,
-    WireVerdict,
+    InsertResponse, ValidatedTransaction, ValidityOperator, ValidityPredicate, WireVerdict,
 };
+use common::{percentile, series, transfer};
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use reth_node_metrics::recorder::install_prometheus_recorder;
 
-const GWEI: u128 = 1_000_000_000;
+mod common;
+
 const SEED: u64 = 0x50a4;
 const ROUNDS: usize = 40;
 /// Senders of plain transfers, each sending `PER_LANE` a round in nonce order.
@@ -48,50 +45,6 @@ const PAIRS: usize = 4;
 const DRAIN: usize = 10;
 
 type Wire = ValidatedTransaction;
-
-/// A transfer of one wei to `to`, tipping `tip` gwei, with `validity`.
-fn transfer(
-    signer: &PrivateKeySigner,
-    chain_id: u64,
-    nonce: u64,
-    tip: u128,
-    to: Address,
-    validity: Vec<ValidityPredicate>,
-) -> Wire {
-    let tx = TxEip1559 {
-        chain_id,
-        nonce,
-        gas_limit: 21_000,
-        max_fee_per_gas: GWEI + tip * GWEI,
-        max_priority_fee_per_gas: tip * GWEI,
-        to: TxKind::Call(to),
-        value: U256::from(1),
-        ..Default::default()
-    };
-    let tx = sign_base_tx(signer, BaseTypedTransaction::Eip1559(tx)).expect("signs");
-    ValidatedTransaction {
-        sender: signer.address(),
-        raw: tx.encoded_2718().into(),
-        validity: TransactionValidity { validity, validity_signature: None },
-    }
-}
-
-/// The node's metric series starting with `prefix`.
-fn series(prefix: &str) -> BTreeMap<String, f64> {
-    let text = install_prometheus_recorder().handle().render();
-    text.lines()
-        .filter(|line| line.starts_with(prefix))
-        .filter_map(|line| {
-            let (series, value) = line.rsplit_once(' ')?;
-            Some((series.to_owned(), value.parse().ok()?))
-        })
-        .collect()
-}
-
-/// The `p`th percentile of `samples`, sorted.
-fn percentile(samples: &[Duration], p: usize) -> Duration {
-    samples[(samples.len() - 1) * p / 100]
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn once_on_a_bounded_soak_includes_every_valid_transaction_and_drains() -> eyre::Result<()> {
