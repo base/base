@@ -4,7 +4,10 @@ use std::{net::SocketAddr, sync::Arc};
 
 use alloy_primitives::Bytes;
 use base_health::EthHealthCheckLayer;
-use base_mempool_rpc::{SendRawTransactionValidityOptions, TransactionValidity};
+use base_mempool_check::CheckConfig;
+use base_mempool_rpc::{
+    DEFAULT_MAX_VALIDITY_PREDICATES, SendRawTransactionValidityOptions, TransactionValidity,
+};
 use jsonrpsee::{
     RpcModule,
     server::{ServerBuilder, ServerConfig, ServerHandle},
@@ -19,6 +22,22 @@ use crate::{FORWARDED_READS, Ingress, Method, RawParams, SYNC_REFUSAL};
 /// load benchmark to measure it.
 pub const MAX_CONNECTIONS: u32 = 4_096;
 
+/// Most bytes of one predicate in JSON: a storage predicate with every field at its longest is
+/// about 330.
+pub const MAX_PREDICATE_JSON_BYTES: usize = 512;
+
+/// Most bytes of a request around its transaction and predicates: the JSON-RPC envelope, the
+/// method name and the predicates' signature.
+pub const ENVELOPE_BYTES: usize = 1024;
+
+/// Most bytes of one request: the largest submission, a transaction of
+/// [`CheckConfig::DEFAULT_MAX_TX_BYTES`] in hex with the most predicates, plus its envelope.
+/// It assumes one submission per request, which is what the proxy in front of the ingress sends.
+/// The server's default, 10 megabytes, let each of [`MAX_CONNECTIONS`] hold far more than that.
+pub const MAX_REQUEST_BYTES: u32 = (2 * CheckConfig::DEFAULT_MAX_TX_BYTES
+    + DEFAULT_MAX_VALIDITY_PREDICATES * MAX_PREDICATE_JSON_BYTES
+    + ENVELOPE_BYTES) as u32;
+
 /// The ingress's JSON-RPC server.
 #[derive(Debug, Clone, Copy)]
 pub struct Server;
@@ -30,7 +49,10 @@ impl Server {
         listen: SocketAddr,
         ingress: Arc<Ingress>,
     ) -> std::io::Result<(ServerHandle, SocketAddr)> {
-        let config = ServerConfig::builder().max_connections(MAX_CONNECTIONS).build();
+        let config = ServerConfig::builder()
+            .max_connections(MAX_CONNECTIONS)
+            .max_request_body_size(MAX_REQUEST_BYTES)
+            .build();
         let server = ServerBuilder::default()
             .set_config(config)
             .set_http_middleware(tower::ServiceBuilder::new().layer(EthHealthCheckLayer))
