@@ -265,7 +265,6 @@ fn cost(tx: &TestTx, account: Address, prices: &Prices) -> U256 {
 fn accounts(tx: &TestTx) -> Vec<Address> {
     let mut accounts = vec![tx.sender];
     accounts.extend(tx.sponsor);
-    accounts.extend(&tx.named);
     accounts
 }
 
@@ -734,7 +733,6 @@ fn scale(subject: Subject, value: u64) -> U256 {
 struct AdmitSpec {
     sender: usize,
     sponsor: Option<usize>,
-    named: Vec<usize>,
     nonce: u64,
     once: Option<u8>,
     /// Start and length of the window, in blocks from the next one; no end if `None`.
@@ -807,7 +805,6 @@ fn admit_spec() -> impl Strategy<Value = AdmitSpec> {
         (
             0..4usize,
             prop::option::weighted(0.2, 0..4usize),
-            prop::collection::vec(0..4usize, 0..2),
             0..5u64,
         ),
         (
@@ -833,7 +830,7 @@ fn admit_spec() -> impl Strategy<Value = AdmitSpec> {
     )
         .prop_map(
             |(
-                (sender, sponsor, named, nonce),
+                (sender, sponsor, nonce),
                 (once, window),
                 (max_fee, tip, gas, value, coinbase),
                 (size, l1),
@@ -842,7 +839,6 @@ fn admit_spec() -> impl Strategy<Value = AdmitSpec> {
             )| AdmitSpec {
                 sender,
                 sponsor,
-                named,
                 nonce,
                 once,
                 window,
@@ -942,12 +938,6 @@ fn test_tx(id: u64, spec: &AdmitSpec, world: &World) -> TestTx {
     tx.value = U256::from(spec.value);
     tx.coinbase_tip = U256::from(spec.coinbase);
     tx.sponsor = spec.sponsor.map(|sponsor| ADDRESSES[sponsor]).filter(|s| *s != tx.sender);
-    for named in &spec.named {
-        let named = ADDRESSES[*named];
-        if !accounts(&tx).contains(&named) {
-            tx.named.push(named);
-        }
-    }
     tx.size = spec.size;
     tx.l1_units = spec.l1;
     tx.conds = spec
@@ -1290,7 +1280,6 @@ fn eviction_scan_counts_lane_suffixes() {
         Action::Admit(AdmitSpec {
             sender,
             sponsor: None,
-            named: Vec::new(),
             nonce,
             once: None,
             window: None,

@@ -26,9 +26,8 @@ sender's account nonce is refused for good (`Invalid::NonceTooLow`) as soon as t
 read, as the pool would, so a flood of used nonces costs the check workers, not the pool's
 single writer. An account the
 transaction charges that cannot pay for it alone at the head is refused for now
-(`Retryable::InsufficientFunds`), before the transaction reaches the pool, before the
-subjects of its predicates are read and before the authorities of an EIP-7702 transaction are
-recovered, so one nobody pays for costs its accounts' reads only. An
+(`Retryable::InsufficientFunds`), before the transaction reaches the pool and before the
+subjects of its predicates are read, so one nobody pays for costs its accounts' reads only. An
 unfunded transaction with an expired predicate is therefore refused for now, not for good. The
 result carries
 the head it read at and every value it read, so the pool decides readiness, funding, base fee
@@ -39,15 +38,15 @@ Each transaction type reduces to the pool's five properties:
 | | Legacy, EIP-2930, EIP-1559, EIP-7702 | Base transaction (`0x79`) |
 | --- | --- | --- |
 | Slot | account nonce | account nonce (key zero), or the one-time id of a nonce-free transaction (maximum key); any other key is refused |
-| Charges | sender: fees and value; EIP-7702 authorities named | payer: fees on gas plus payer authentication; sender: coinbase tip |
+| Charges | sender: fees and value | payer: fees on gas plus payer authentication; sender: coinbase tip |
 | Window | none | `valid_after` to `valid_before`, inclusive, exclusive when nonce-free |
 | Conditions | validity predicates | validity predicates |
 
 Each account is charged what execution takes from it before running the transaction. A
 classic transaction's value is part of that (the protocol checks it up front); the calls of a
 Base transaction are not, since a call the sender cannot fund reverts and the transaction is
-still included. An EIP-7702 authority is named only when execution would apply its
-authorization at the head: on its current nonce, over no code but a delegation.
+still included. An EIP-7702 authority is not named: the transaction only touches it, and the
+block that lands the transaction updates the authority's own transactions.
 
 Fees are the gas limit times the fee cap, plus the L1 data fee and the operator fee. `Head`
 reads their parameters from the L1 block predeploy the way execution does (`Head::read`), or

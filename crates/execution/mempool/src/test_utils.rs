@@ -39,8 +39,6 @@ pub struct TestTx {
     pub value: U256,
     /// Sponsor paying the fees instead of the sender.
     pub sponsor: Option<Address>,
-    /// Other named accounts, which pay nothing.
-    pub named: Vec<Address>,
     /// Coinbase tip, paid by the sender.
     pub coinbase_tip: U256,
     /// Encoded size.
@@ -65,7 +63,6 @@ impl TestTx {
             gas: 21_000,
             value: U256::ZERO,
             sponsor: None,
-            named: Vec::new(),
             coinbase_tip: U256::ZERO,
             size: 100,
             l1_units: 0,
@@ -103,7 +100,6 @@ impl TestTx {
         Accounts {
             sender: Charge { account: self.sender, value: self.value },
             sponsor: self.sponsor.map(zero),
-            others: self.named.iter().copied().map(zero).collect(),
         }
     }
 
