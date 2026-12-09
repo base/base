@@ -17,6 +17,7 @@ use std::{
 };
 
 use alloy_primitives::{Address, Bytes, Signature, TxHash, U256, keccak256};
+use alloy_signer::SignerSync;
 use base_mempool_actor::test_utils::{
     CHAIN_ID, GWEI, signer, transfer, transfer_with_gas, transfer_with_input,
 };
@@ -25,8 +26,8 @@ use base_mempool_ingress::{
     FORWARDED_READS, Ingress, IngressConfig, IngressHandle, Limits, MAX_REQUEST_BYTES, Refusal,
 };
 use base_mempool_rpc::{
-    InsertResponse, SendRawTransactionValidityOptions, ValidatedTransaction, ValidityOperator,
-    ValidityPredicate, WireVerdict,
+    InsertResponse, SendRawTransactionValidityOptions, ValidatedTransaction, ValidityAuthorization,
+    ValidityOperator, ValidityPredicate, WireVerdict,
 };
 use jsonrpsee::{
     RpcModule,
@@ -727,8 +728,9 @@ async fn large_transactions_leave_in_batches_a_copy_accepts() {
 }
 
 /// A request holds at most the largest submission: a transaction of the largest size with the
-/// most predicates, each at its longest, goes through, and a body one byte over the bound is
-/// refused before it is parsed.
+/// most predicates, storage ones at their longest and an expiry, signed by its sender, is
+/// accepted and reaches the copy, and a body one byte over the bound is refused before it is
+/// parsed.
 #[tokio::test]
 async fn a_request_holds_at_most_the_largest_submission() {
     let leader = Fake::start("a", true).await;
@@ -743,7 +745,7 @@ async fn a_request_holds_at_most_the_largest_submission() {
     let input = max - sized(0).len();
     let raw = sized(input - (sized(input).len() - max));
     assert_eq!(raw.len(), max);
-    let predicates: Vec<ValidityPredicate> = (0..64)
+    let mut predicates: Vec<ValidityPredicate> = (0..63)
         .map(|slot| ValidityPredicate::Storage {
             address: Address::repeat_byte(0x33),
             slot: U256::MAX - U256::from(slot),
@@ -752,14 +754,21 @@ async fn a_request_holds_at_most_the_largest_submission() {
             value: U256::MAX,
         })
         .collect();
+    predicates.push(ValidityPredicate::BlockNumber {
+        op: ValidityOperator::LessThanOrEqual,
+        value: U256::from(30),
+    });
+    let hash = keccak256(&raw);
+    let digest = ValidityAuthorization::signing_hash(CHAIN_ID, hash, &predicates);
     let options = SendRawTransactionValidityOptions {
         validity: predicates,
-        validity_signature: Some(Signature::test_signature()),
+        validity_signature: Some(signer(0).sign_hash_sync(&digest).unwrap()),
     };
     let sent = client
         .request::<TxHash, _>("base_sendRawTransactionValidity", rpc_params![raw, options])
         .await;
-    assert!(!matches!(sent, Err(ClientError::Transport(_))), "the server took it: {sent:?}");
+    assert_eq!(sent.unwrap(), hash);
+    assert!(until(|| leader.script.received() == [hash]).await, "the copy received it");
 
     // Asks for `100 Continue` first, so the server can refuse a body it will not read before
     // the body is sent.

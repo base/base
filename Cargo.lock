@@ -4973,6 +4973,7 @@ name = "base-mempool-ingress"
 version = "0.0.0"
 dependencies = [
  "alloy-primitives",
+ "alloy-signer 2.5.0",
  "base-health",
  "base-mempool-actor",
  "base-mempool-check",
