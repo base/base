@@ -1,23 +1,27 @@
 //! An end-to-end load test of the node's own transaction pool (`--mempool.mode off`) against the
 //! new mempool (`--mempool.mode on`) behind the ingress. A node builds a block every interval
 //! while an open-loop generator sends signed raw transactions over HTTP JSON-RPC at a fixed rate,
-//! whatever the answers, in steps of rising rate until the side saturates. The old side takes
-//! them on the node's own RPC, the new side on an ingress in front of the node; each recovers
-//! every signature and answers each transaction with a verdict.
+//! whatever the answers, in steps of rising rate. The old side takes them on the node's own RPC,
+//! the new side on an ingress in front of the node; each recovers every signature and answers
+//! each transaction with a verdict.
 //!
-//! Each test runs one side and one workload and reads the process's metrics and usage, so run
-//! each in its own process, in an optimized build. `LOADTEST_*` variables set the run (see
-//! [`Params`]); the CSV files go to `LOADTEST_OUT`:
+//! Two ramps measure two limits:
+//! - burst: how fast a pool admits. Each step is a burst well under both pools' caps, and the
+//!   pool drains between steps, so blocks do not limit it. The ramp stops at the first step
+//!   the side cannot keep up with.
+//! - sustained: how much the chain includes, end to end, at rates up to and past what the blocks
+//!   hold, and how each side pushes back once its pool fills. Every step runs.
+//!
+//! Each test runs one side and reads the process's metrics and usage, so run each in its own
+//! process, in an optimized build. `LOADTEST_*` variables set the run (see [`Params`]); the CSV
+//! files go to `LOADTEST_OUT`:
 //!
 //! ```sh
-//! for side in old new; do
+//! for test in burst_old burst_new sustained_old sustained_new; do
 //!   LOADTEST_OUT=$PWD/out cargo test --profile profiling -p base-builder-core \
-//!     --test mempool_loadtest -- --ignored --exact --nocapture "mix_${side}"
+//!     --test mempool_loadtest -- --ignored --exact --nocapture "$test"
 //! done
 //! ```
-//!
-//! Validity transactions expire 30 blocks after the step that signs them, so keep a step shorter
-//! than 30 block intervals.
 
 use core::{
     net::Ipv4Addr,
@@ -26,7 +30,7 @@ use core::{
     time::Duration,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Instant,
@@ -63,7 +67,7 @@ use builds::{BUILD_SECONDS, EXECUTION_SECONDS, histogram, usage};
 use common::{percentile, transfer};
 use dashmap::DashMap;
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use tokio::sync::Semaphore;
+use tokio::{runtime::Runtime, sync::Semaphore};
 use url::Url;
 
 #[path = "common/builds.rs"]
@@ -82,20 +86,39 @@ const FUNDING_GAS: u64 = 60_000;
 const OVERSIZED: usize = 132 * 1024;
 /// Longest the generator waits for an answer.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// A step's pool has drained once it holds no more than this.
+/// A step's pool has drained once it holds no more than this, or stops shrinking for
+/// [`STALLED`]: transactions that wait on a nonce gap or a fee never leave it.
 const DRAINED: usize = 2_000;
+const STALLED: Duration = Duration::from_secs(5);
+/// How long after its original a replacement is due: long enough that the original is held
+/// first though the two travel on different connections, short enough that no block includes
+/// the original in between.
+const REPLACE_AFTER: Duration = Duration::from_millis(50);
+/// Most HTTP connections each side's server accepts: the ingress's own limit.
+const MAX_CONNECTIONS: u32 = 4_096;
 /// How often the process's memory is sampled for its peak.
 const SAMPLE_EVERY: Duration = Duration::from_millis(250);
 
-/// What a run does, read from `LOADTEST_*` environment variables, with defaults for a full run.
+/// Which limit a ramp measures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// How fast a pool admits: bursts under its cap, stopping at the first step it cannot keep up
+    /// with.
+    Burst,
+    /// How much the chain includes, at rates up to and past what the blocks hold; every step runs.
+    Sustained,
+}
+
+/// What a run does, read from `LOADTEST_*` environment variables, with defaults for a full run of
+/// its [`Mode`].
 #[derive(Debug, Clone)]
 struct Params {
     /// Offered rates of the steps, in tx/s (`LOADTEST_RATES`, comma-separated).
     rates: Vec<u64>,
     /// Longest a step sends (`LOADTEST_STEP_SECS`).
     step: Duration,
-    /// Most transactions a step sends (`LOADTEST_STEP_MAX_TXS`). A step faster than the blocks
-    /// include is then a burst, short enough that neither pool reaches its cap.
+    /// Most transactions a step sends (`LOADTEST_STEP_MAX_TXS`). A burst stays under both pools'
+    /// caps: 100k transactions, 40k of them with validity predicates on the new side apart.
     step_max_txs: u64,
     /// Most transactions a run sends (`LOADTEST_MAX_TXS`).
     max_txs: u64,
@@ -112,28 +135,36 @@ struct Params {
     generator_threads: usize,
     /// Longest the pool may take to drain after a step (`LOADTEST_DRAIN_SECS`).
     drain: Duration,
+    /// Most the node's database may grow, in gibibytes (`LOADTEST_DB_GB`). It holds the state and
+    /// the recent history; blocks go to static files beside it. Both are deleted after the run.
+    db_gib: usize,
     /// Where the CSV files go (`LOADTEST_OUT`).
     out: PathBuf,
 }
 
 impl Params {
-    fn from_env() -> Self {
+    fn from_env(mode: Mode) -> Self {
         fn var<T: FromStr>(name: &str, default: T) -> T {
             std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
         }
-        let rates = std::env::var("LOADTEST_RATES")
-            .unwrap_or_else(|_| "1000,2000,5000,10000,20000,40000,80000,120000,160000".into());
+        // A block of 300M gas holds about 7k transfers, and takes more than a second to make.
+        let (rates, step, step_max_txs) = match mode {
+            Mode::Burst => ("5000,10000,20000,40000,80000,120000,160000,240000,320000", 20, 80_000),
+            Mode::Sustained => ("1000,2000,3000,4000,5000,6000,8000,10000", 30, u64::MAX),
+        };
+        let rates = std::env::var("LOADTEST_RATES").unwrap_or_else(|_| rates.into());
         Self {
             rates: rates.split(',').map(|rate| rate.trim().parse().expect("a rate")).collect(),
-            step: Duration::from_secs(var("LOADTEST_STEP_SECS", 20)),
-            step_max_txs: var("LOADTEST_STEP_MAX_TXS", 120_000),
+            step: Duration::from_secs(var("LOADTEST_STEP_SECS", step)),
+            step_max_txs: var("LOADTEST_STEP_MAX_TXS", step_max_txs),
             max_txs: var("LOADTEST_MAX_TXS", 2_000_000),
             block_time: Duration::from_millis(var("LOADTEST_BLOCK_MS", 1_000)),
             gas_limit: var("LOADTEST_GAS_LIMIT", 300_000_000),
             senders: var("LOADTEST_SENDERS", 20_000),
-            connections: var("LOADTEST_CONNECTIONS", 256),
+            connections: var("LOADTEST_CONNECTIONS", 1_024),
             generator_threads: var("LOADTEST_GENERATOR_THREADS", 4),
-            drain: Duration::from_secs(var("LOADTEST_DRAIN_SECS", 30)),
+            drain: Duration::from_secs(var("LOADTEST_DRAIN_SECS", 60)),
+            db_gib: var("LOADTEST_DB_GB", 16),
             out: var("LOADTEST_OUT", std::env::temp_dir()),
         }
     }
@@ -149,7 +180,7 @@ enum Workload {
 }
 
 /// How a planned transaction is made.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     Valid,
     /// Its signature is altered, so it recovers to some unfunded address.
@@ -178,7 +209,7 @@ struct Plan {
 struct Tx {
     raw: Bytes,
     validity: Option<Vec<ValidityPredicate>>,
-    valid: bool,
+    kind: Kind,
 }
 
 impl Plan {
@@ -215,7 +246,7 @@ impl Plan {
             }
         };
         let validity = (!self.validity.is_empty()).then(|| self.validity.clone());
-        Tx { raw, validity, valid: self.kind == Kind::Valid }
+        Tx { raw, validity, kind: self.kind }
     }
 
     /// Signs `plans` on every core.
@@ -273,11 +304,25 @@ impl Accounts {
         })
     }
 
-    /// At least `count` transactions of `workload`, with the chain at `head`: the senders in
-    /// turn, each in nonce order but for its gaps.
-    fn plan(&mut self, count: usize, workload: Workload, head: u64) -> Vec<Plan> {
+    /// At least `count` transactions of `workload`, to send at `rate` from when the chain is at
+    /// `head` with a block every `block_time`: the senders in turn, each in nonce order but for
+    /// its gaps. Each pays to a sender, so the state does not grow with the transactions.
+    fn plan(
+        &mut self,
+        count: usize,
+        workload: Workload,
+        head: u64,
+        rate: u64,
+        block_time: Duration,
+    ) -> Vec<Plan> {
         let mut plans = Vec::with_capacity(count + 1);
+        let mut replacements = VecDeque::new();
+        let replace_after = ((rate as f64 * REPLACE_AFTER.as_secs_f64()) as usize).max(1);
+        let blocks_per_tx = 1.0 / (rate as f64 * block_time.as_secs_f64());
         while plans.len() < count {
+            while replacements.front().is_some_and(|(due, _)| *due <= plans.len()) {
+                plans.push(replacements.pop_front().expect("one is due").1);
+            }
             if workload == Workload::Spam && plans.len() % 2 == 1 {
                 plans.push(self.bad());
                 continue;
@@ -291,7 +336,9 @@ impl Accounts {
                     op: ValidityOperator::GreaterThanOrEqual,
                     value: U256::ONE,
                 };
-                vec![balance, validity_expiry(head)]
+                // As far ahead as the check allows from when it is due.
+                let due = head + (plans.len() as f64 * blocks_per_tx) as u64;
+                vec![balance, validity_expiry(due)]
             } else {
                 vec![]
             };
@@ -314,11 +361,13 @@ impl Accounts {
                 Workload::Mix if roll >= 0.95 => {
                     let replacement =
                         Plan { tip: plan.tip * 2, to: self.address(), ..plan.clone() };
-                    plans.extend([plan, replacement]);
+                    replacements.push_back((plans.len() + replace_after, replacement));
+                    plans.push(plan);
                 }
                 _ => plans.push(plan),
             }
         }
+        plans.extend(replacements.into_iter().map(|(_, replacement)| replacement));
         plans
     }
 
@@ -354,8 +403,9 @@ impl Accounts {
         self.nonces[sender] - 1
     }
 
+    /// A recipient: some sender.
     fn address(&mut self) -> Address {
-        Address::from(self.rng.random::<[u8; 20]>())
+        self.senders[self.rng.random_range(0..self.senders.len())].address()
     }
 }
 
@@ -374,6 +424,16 @@ impl Pool {
             Self::New(mempool) => mempool.len(),
         }
     }
+
+    /// What the pool does with the held transaction `hash`, if it tells.
+    fn status(&self, hash: &TxHash) -> String {
+        match self {
+            Self::Old(_) => "held".into(),
+            Self::New(mempool) => mempool
+                .get(hash)
+                .map_or_else(|| "held, gone since".into(), |record| format!("{:?}", record.status)),
+        }
+    }
 }
 
 /// One side: a node, and on the new side the ingress in front of it.
@@ -388,14 +448,16 @@ struct Side {
 }
 
 impl Side {
-    /// Starts the side `flag` runs, and a driver of its chain.
+    /// Starts the side `flag` runs, and a driver of its chain. Both sides' pools have the same
+    /// caps, as far as the old pool's subpools allow.
     async fn start(flag: MempoolFlag, params: &Params) -> eyre::Result<(Self, ChainDriver<Ipc>)> {
         let port = get_available_port();
         let mut node = default_node_config();
         node.rpc.http = true;
         node.rpc.http_addr = Ipv4Addr::LOCALHOST.into();
         node.rpc.http_port = port;
-        // The old pool's caps, as the new pool's own: 100k transactions, validity ones apart.
+        node.rpc.rpc_max_connections = MAX_CONNECTIONS.into();
+        // The new pool's caps: 100k transactions, validity ones apart, 64 per sender.
         node.txpool.pending_max_count = 100_000;
         node.txpool.basefee_max_count = 20_000;
         node.txpool.queued_max_count = 20_000;
@@ -408,6 +470,7 @@ impl Side {
             .with_leader(Arc::new(AtomicBool::new(true)));
         let instance = LocalInstanceBuilder::new(config)
             .with_node_config(node)
+            .with_db_max_size(params.db_gib << 30)
             .install_ext::<BuilderApiExtension>(api)
             .install_ext::<SendRawTransactionValidityExtension>(
                 SendRawTransactionValidityConfig::default(),
@@ -441,6 +504,23 @@ impl Side {
             }
         };
         Ok((side, driver))
+    }
+
+    /// Waits until the pool holds at most [`DRAINED`] transactions, stops shrinking for
+    /// [`STALLED`], or `timeout` passes.
+    async fn drain(&self, timeout: Duration) {
+        let started = Instant::now();
+        let (mut least, mut shrunk) = (usize::MAX, Instant::now());
+        loop {
+            let len = self.pool.len();
+            if len < least {
+                (least, shrunk) = (len, Instant::now());
+            }
+            if len <= DRAINED || shrunk.elapsed() > STALLED || started.elapsed() > timeout {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 }
 
@@ -540,11 +620,26 @@ impl Shared {
 /// An answer to one transaction.
 #[derive(Debug)]
 struct Outcome {
+    hash: TxHash,
+    kind: Kind,
+    /// From when it was due to be sent to when its request went out: the generator's lag,
+    /// waiting for a connection included.
+    lag: Duration,
     /// From when it was due to be sent to its answer.
     latency: Duration,
-    valid: bool,
     /// Why it was refused, or `None` if it was held.
     refusal: Option<String>,
+}
+
+impl Outcome {
+    fn held_valid(&self) -> bool {
+        self.kind == Kind::Valid && self.refusal.is_none()
+    }
+
+    /// Whether no verdict came: a timeout or a transport error.
+    fn lost(&self) -> bool {
+        self.refusal.as_deref().is_some_and(|why| why == "timeout" || why.starts_with("transport"))
+    }
 }
 
 /// Sends `txs` at `rate`, each when it is due whatever the answers to the earlier ones, with at
@@ -567,13 +662,14 @@ async fn send_all(
         let (client, shared) = (client.clone(), Arc::clone(&shared));
         answers.push(tokio::spawn(async move {
             let hash = keccak256(&tx.raw);
+            let lag = due.elapsed();
             shared.sent.insert(hash, (step, due));
             let refusal = submit(&client, &tx).await.err();
             drop(slot);
             if refusal.is_some() {
                 shared.sent.remove(&hash);
             }
-            Outcome { latency: due.elapsed(), valid: tx.valid, refusal }
+            Outcome { hash, kind: tx.kind, lag, latency: due.elapsed(), refusal }
         }));
     }
     let sending = start.elapsed();
@@ -605,23 +701,35 @@ async fn submit(client: &RpcClient, tx: &Tx) -> Result<(), String> {
     }
 }
 
-/// A refusal's code and message up to its details, digits masked, so refusals group by reason.
+/// A refusal's code and message, numbers masked, so refusals group by reason.
 fn reason(error: &RpcError<TransportErrorKind>) -> String {
-    let text = match error {
-        RpcError::ErrorResp(payload) => {
-            let message = payload.message.split(':').next().unwrap_or_default();
-            format!("{} {message}", payload.code)
-        }
-        other => format!("transport: {other}"),
+    let (code, message) = match error {
+        RpcError::ErrorResp(payload) => (payload.code.to_string(), payload.message.to_string()),
+        other => ("transport:".into(), other.to_string()),
     };
-    text.chars()
-        .take(64)
+    let message: String = message
+        .chars()
+        .take(120)
         .map(|char| match char {
             '0'..='9' => '#',
             ',' => ';',
             char => char,
         })
-        .collect()
+        .collect();
+    format!("{code} {message}")
+}
+
+/// The generator's runtime, shut down without blocking when dropped, as the test's own runtime
+/// does not allow blocking.
+#[derive(Debug)]
+struct Generator(Option<Runtime>);
+
+impl Drop for Generator {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 fn ms(duration: Duration) -> f64 {
@@ -638,9 +746,13 @@ struct Step {
     held: usize,
     held_valid: usize,
     errors: usize,
+    lags: Vec<Duration>,
     latencies: Vec<Duration>,
-    refusals: BTreeMap<String, usize>,
+    /// The bad transactions held and the transactions refused, by kind and reason.
+    reasons: BTreeMap<(Kind, String), usize>,
     inclusions: Vec<Duration>,
+    /// Transactions the blocks included while the step sent, per second.
+    included_per_s: f64,
     blocks: Vec<(usize, u64, Duration, Duration, usize)>,
     rss_peak: u64,
     rss_end: u64,
@@ -648,10 +760,11 @@ struct Step {
 }
 
 impl Step {
-    const HEADER: &str = "side,workload,step,target_tx_s,sent,valid,send_s,offered_tx_s,\
-        accepted_tx_s,accepted_valid_pct,lat_p50_ms,lat_p99_ms,lat_p999_ms,lat_max_ms,refused,\
-        errors,included,incl_p50_ms,incl_p99_ms,blocks,txs_per_block,gas_per_block,build_p50_ms,\
-        build_p99_ms,exec_p50_ms,pool_max,pool_end,rss_peak_mb,rss_end_mb,cpu_pct,saturated";
+    const HEADER: &str = "side,mode,workload,step,target_tx_s,sent,valid,send_s,offered_tx_s,\
+        accepted_tx_s,accepted_valid_pct,lag_p99_ms,lat_p50_ms,lat_p99_ms,lat_p999_ms,lat_max_ms,\
+        refused,errors,included,included_tx_s,incl_p50_ms,incl_p99_ms,blocks,txs_per_block,\
+        gas_per_block,build_p50_ms,build_p99_ms,exec_p50_ms,pool_max,pool_end,rss_peak_mb,\
+        rss_end_mb,cpu_pct,saturated";
 
     /// Whether the side could not keep up: under 90% of the valid transactions held, a p99
     /// answer over a second, or over 5% of the transactions lost or valid ones refused.
@@ -661,7 +774,7 @@ impl Step {
             || (self.errors + self.valid - self.held_valid) * 20 > self.sent
     }
 
-    fn csv(&self, side: &str, workload: Workload, step: usize) -> String {
+    fn csv(&self, side: &str, mode: Mode, workload: Workload, step: usize) -> String {
         let blocks = self.blocks.len().max(1);
         let mut builds: Vec<_> = self.blocks.iter().map(|block| block.2).collect();
         let mut executions: Vec<_> = self.blocks.iter().map(|block| block.3).collect();
@@ -669,21 +782,24 @@ impl Step {
         executions.sort();
         let seconds = self.sending.as_secs_f64();
         format!(
-            "{side},{workload:?},{step},{},{},{},{seconds:.2},{:.0},{:.0},{:.1},{:.2},{:.2},{:.2},\
-             {:.2},{},{},{},{:.0},{:.0},{},{},{},{:.1},{:.1},{:.1},{},{},{},{},{:.0},{}",
+            "{side},{mode:?},{workload:?},{step},{},{},{},{seconds:.2},{:.0},{:.0},{:.1},{:.2},\
+             {:.2},{:.2},{:.2},{:.2},{},{},{},{:.0},{:.0},{:.0},{},{},{},{:.1},{:.1},{:.1},{},{},{},\
+             {},{:.0},{}",
             self.rate,
             self.sent,
             self.valid,
             self.sent as f64 / seconds,
             self.held as f64 / seconds,
             100.0 * self.held_valid as f64 / self.valid.max(1) as f64,
+            ms(percentile(&self.lags, 99.0)),
             ms(percentile(&self.latencies, 50.0)),
             ms(percentile(&self.latencies, 99.0)),
             ms(percentile(&self.latencies, 99.9)),
             ms(self.latencies.last().copied().unwrap_or_default()),
-            self.refusals.values().sum::<usize>(),
+            self.sent - self.held,
             self.errors,
             self.inclusions.len(),
+            self.included_per_s,
             ms(percentile(&self.inclusions, 50.0)),
             ms(percentile(&self.inclusions, 99.0)),
             self.blocks.len(),
@@ -702,29 +818,31 @@ impl Step {
     }
 }
 
-/// Runs the ramp of `workload` on the side `flag` runs, prints a row per step and writes the
-/// steps, the refusals and the blocks as CSV.
-async fn ramp(flag: MempoolFlag, workload: Workload) -> eyre::Result<()> {
-    let params = Params::from_env();
-    println!("{params:?}");
+/// Runs the ramp of `mode` and `workload` on the side `flag` runs, prints a row per step and
+/// writes the steps, the reasons and the blocks as CSV.
+async fn ramp(flag: MempoolFlag, mode: Mode, workload: Workload) -> eyre::Result<()> {
+    let params = Params::from_env(mode);
+    println!("{mode:?} {workload:?} {params:?}");
     let (mut side, driver) = Side::start(flag, &params).await?;
     let provider: RootProvider<Base> = driver.provider().clone();
     let mut accounts = Accounts::fund(&driver, &params, workload).await?;
-    let label = format!("{workload:?}_{}", side.name).to_lowercase();
-    let blocks_csv = params.out.join(format!("{label}_blocks.csv"));
+    let label = format!("{mode:?}_{workload:?}_{}", side.name).to_lowercase();
+    let csv = |name: &str| params.out.join(format!("{label}_{name}.csv"));
     let shared = Arc::new(Shared::default());
     let started = Instant::now();
     let producer = tokio::spawn(Arc::clone(&shared).produce(driver, side.pool.clone(), started));
     let sampler = tokio::spawn(Arc::clone(&shared).sample());
-    let generator = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(params.generator_threads)
-        .thread_name("load-generator")
-        .enable_all()
-        .build()?;
+    let generator = Generator(Some(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(params.generator_threads)
+            .thread_name("load-generator")
+            .enable_all()
+            .build()?,
+    ));
     let client = RpcClient::builder().http(side.url.clone());
 
-    let (mut steps, mut refusals) =
-        (String::from(Step::HEADER), String::from("side,workload,step,reason,count"));
+    let mut steps = format!("{}\n", Step::HEADER);
+    let mut reasons = String::from("side,mode,workload,step,kind,reason,count\n");
     println!("{}", Step::HEADER);
     let mut total = 0;
     for (step, &rate) in params.rates.iter().enumerate() {
@@ -734,10 +852,11 @@ async fn ramp(flag: MempoolFlag, workload: Workload) -> eyre::Result<()> {
             break;
         }
         let head = provider.get_block_number().await?;
-        let plans = accounts.plan(count as usize, workload, head);
+        let plans = accounts.plan(count as usize, workload, head, rate, params.block_time);
         let txs = tokio::task::block_in_place(|| Plan::sign_all(&plans));
         drop(plans);
-        let (sent, valid) = (txs.len(), txs.iter().filter(|tx| tx.valid).count());
+        let sent = txs.len();
+        let valid = txs.iter().filter(|tx| tx.kind == Kind::Valid).count();
         total += sent as u64;
 
         let (rss, cpu) = usage();
@@ -745,32 +864,30 @@ async fn ramp(flag: MempoolFlag, workload: Workload) -> eyre::Result<()> {
         let (begin, window) = (started.elapsed(), Instant::now());
         let send =
             send_all(client.clone(), txs, rate, params.connections, Arc::clone(&shared), step);
-        let (outcomes, sending) = generator.spawn(send).await?;
-        let drain = Instant::now();
-        while side.pool.len() > DRAINED && drain.elapsed() < params.drain {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
+        let runtime = generator.0.as_ref().expect("running");
+        let (outcomes, sending) = runtime.spawn(send).await?;
+        side.drain(params.drain).await;
         let (rss_end, cpu_end) = usage();
         let end = started.elapsed();
 
+        let blocks = shared.blocks.lock().expect("unpoisoned");
+        let sending_until = begin + sending;
+        let included_while_sending: usize = blocks
+            .iter()
+            .filter(|block| block.at >= begin && block.at <= sending_until)
+            .map(|block| block.txs)
+            .sum();
         let mut result = Step {
             rate,
             sent,
             valid,
             sending,
             held: outcomes.iter().filter(|outcome| outcome.refusal.is_none()).count(),
-            held_valid: outcomes.iter().filter(|o| o.valid && o.refusal.is_none()).count(),
-            errors: outcomes
-                .iter()
-                .filter(|outcome| {
-                    outcome
-                        .refusal
-                        .as_deref()
-                        .is_some_and(|why| why == "timeout" || why.starts_with("transport"))
-                })
-                .count(),
+            held_valid: outcomes.iter().filter(|outcome| outcome.held_valid()).count(),
+            errors: outcomes.iter().filter(|outcome| outcome.lost()).count(),
+            lags: outcomes.iter().map(|outcome| outcome.lag).collect(),
             latencies: outcomes.iter().map(|outcome| outcome.latency).collect(),
-            refusals: BTreeMap::new(),
+            reasons: BTreeMap::new(),
             inclusions: shared
                 .inclusions
                 .lock()
@@ -779,10 +896,8 @@ async fn ramp(flag: MempoolFlag, workload: Workload) -> eyre::Result<()> {
                 .filter(|(of, _)| *of == step)
                 .map(|(_, latency)| *latency)
                 .collect(),
-            blocks: shared
-                .blocks
-                .lock()
-                .expect("unpoisoned")
+            included_per_s: included_while_sending as f64 / sending.as_secs_f64(),
+            blocks: blocks
                 .iter()
                 .filter(|block| block.at >= begin && block.at <= end)
                 .map(|block| (block.txs, block.gas, block.build, block.execution, block.pool))
@@ -791,59 +906,85 @@ async fn ramp(flag: MempoolFlag, workload: Workload) -> eyre::Result<()> {
             rss_end,
             cpu: 100.0 * (cpu_end - cpu) / window.elapsed().as_secs_f64(),
         };
-        for why in outcomes.iter().filter_map(|outcome| outcome.refusal.clone()) {
-            *result.refusals.entry(why).or_default() += 1;
+        drop(blocks);
+        for outcome in &outcomes {
+            let why = match &outcome.refusal {
+                Some(why) => why.clone(),
+                None if outcome.kind == Kind::Valid => continue,
+                None => format!("held: {}", side.pool.status(&outcome.hash)),
+            };
+            *result.reasons.entry((outcome.kind, why)).or_default() += 1;
         }
+        result.lags.sort();
         result.latencies.sort();
         result.inclusions.sort();
-        let row = result.csv(side.name, workload, step);
+        let row = result.csv(side.name, mode, workload, step);
         println!("{row}");
-        for (why, count) in &result.refusals {
-            println!("  refused {count}: {why}");
-            refusals.push_str(&format!("\n{},{workload:?},{step},{why},{count}", side.name));
+        for ((kind, why), count) in &result.reasons {
+            println!("  {kind:?} {count}: {why}");
+            reasons.push_str(&format!(
+                "{},{mode:?},{workload:?},{step},{kind:?},{why},{count}\n",
+                side.name
+            ));
         }
-        steps.push('\n');
         steps.push_str(&row);
-        std::fs::write(params.out.join(format!("{label}_steps.csv")), &steps)?;
-        std::fs::write(params.out.join(format!("{label}_refusals.csv")), &refusals)?;
-        std::fs::write(&blocks_csv, shared.blocks_csv(side.name, workload))?;
-        if result.saturated() {
+        steps.push('\n');
+        std::fs::write(csv("steps"), &steps)?;
+        std::fs::write(csv("reasons"), &reasons)?;
+        std::fs::write(csv("blocks"), shared.blocks_csv(side.name, workload))?;
+        if producer.is_finished() {
+            println!("stopping: the node stopped building blocks");
+            break;
+        }
+        if mode == Mode::Burst && result.saturated() {
             println!("saturated at {rate} tx/s offered");
             break;
         }
     }
 
     shared.stop.store(true, Ordering::Relaxed);
-    producer.await??;
+    drop(generator);
     sampler.await?;
-    generator.shutdown_background();
-    std::fs::write(&blocks_csv, shared.blocks_csv(side.name, workload))?;
+    let produced = producer.await?;
+    std::fs::write(csv("blocks"), shared.blocks_csv(side.name, workload))?;
     if let Some(ingress) = side.ingress.take() {
         ingress.stop().await;
     }
-    Ok(())
+    produced
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "load test: run by hand, one per process, in an optimized build"]
-async fn mix_old() -> eyre::Result<()> {
-    ramp(MempoolFlag::Off, Workload::Mix).await
+async fn burst_old() -> eyre::Result<()> {
+    ramp(MempoolFlag::Off, Mode::Burst, Workload::Mix).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "load test: run by hand, one per process, in an optimized build"]
-async fn mix_new() -> eyre::Result<()> {
-    ramp(MempoolFlag::On, Workload::Mix).await
+async fn burst_new() -> eyre::Result<()> {
+    ramp(MempoolFlag::On, Mode::Burst, Workload::Mix).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "load test: run by hand, one per process, in an optimized build"]
+async fn sustained_old() -> eyre::Result<()> {
+    ramp(MempoolFlag::Off, Mode::Sustained, Workload::Mix).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "load test: run by hand, one per process, in an optimized build"]
+async fn sustained_new() -> eyre::Result<()> {
+    ramp(MempoolFlag::On, Mode::Sustained, Workload::Mix).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "load test: run by hand, one per process, in an optimized build"]
 async fn spam_old() -> eyre::Result<()> {
-    ramp(MempoolFlag::Off, Workload::Spam).await
+    ramp(MempoolFlag::Off, Mode::Burst, Workload::Spam).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "load test: run by hand, one per process, in an optimized build"]
 async fn spam_new() -> eyre::Result<()> {
-    ramp(MempoolFlag::On, Workload::Spam).await
+    ramp(MempoolFlag::On, Mode::Burst, Workload::Spam).await
 }
