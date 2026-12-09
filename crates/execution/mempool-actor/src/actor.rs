@@ -127,11 +127,9 @@ impl Actor {
         }
     }
 
-    /// Parks a transaction that failed in a build, removes one no block can include, or stops
-    /// waking one a build left out.
+    /// Removes a transaction the builder refused, or stops waking one a build left out.
     fn report(&mut self, report: Report) {
         let fx = match report {
-            Report::Failed { parent, tx } => self.pool.report(parent, tx),
             Report::Refused(tx) => self.pool.refuse(tx),
             Report::LeftOut { parent, tx } => self.pool.left_out(parent, tx),
         };
@@ -310,10 +308,6 @@ impl Actor {
     fn react(&mut self, fx: Effects<PooledTx>) -> Vec<Arc<PooledTx>> {
         for alert in &fx.alerts {
             let kind = match alert {
-                Alert::Unexplained(tx) => {
-                    error!(tx = %tx, "builder failed a transaction the next block does not explain");
-                    "unexplained"
-                }
                 Alert::Diverged(key) => {
                     warn!(key = ?key, "pool value differs from the chain");
                     "diverged"

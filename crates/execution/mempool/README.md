@@ -6,14 +6,17 @@ transaction is either Ready for the next block or Parked with its reasons.
 ## Overview
 
 Nine methods change the pool: `admit` a checked transaction; `rechecked` and `refused` to answer a
-check again; `extend` or `rewind` across a block; `set_env` for the next block; `report` a
-transaction that failed in a build; `refuse` one no block can include whatever the state; and
-`restart` at a block that does not follow the pool's blocks. Each returns exactly what it produced. None does I/O, reads a clock or takes a lock, so the
-pool is a deterministic function of the inputs it applied. The actor that owns it, the check that
+check again; `extend` or `rewind` across a block; `set_env` for the next block; `refuse` a
+transaction the builder refused; `left_out` for a woken transaction a build left out; and
+`restart` at a block that does not follow the pool's blocks. Each returns exactly what it
+produced. None does I/O, reads a clock or takes a lock, so the pool is a deterministic function
+of the inputs it applied. The actor that owns it, the check that
 builds `Checked` transactions, and the reth adapter live elsewhere. A build reads the Ready
 transactions best first with their standing (`Pool::ready`). Each lane's first Parked transaction,
 when user conditions on state keys are all that hold it, is `Wakeable`: the block's own writes
-can make it Ready. It is filed under its first unmet condition, so a write to that key wakes it.
+can make it Ready. It is filed under its first unmet condition, so a write to that key wakes it,
+and its record carries whether each of its conditions holds at the head. One a build woke and
+left out is not wakeable again until it has been Ready.
 The pool derives that set when it settles a lane and reports every change to it in
 `Effects::wake`, which is the only source of the wake index the actor keeps. A Ready or
 `Wakeable` transaction carries its lane's key, so a builder that leaves one out can leave out
@@ -41,12 +44,7 @@ rules read nothing else.
   truth flips, so a block visits only the conditions its changes flip. The ordered conditions
   a transaction puts on one field merge into one interval (the highest lower bound, the lowest
   upper bound), and an empty interval is refused, so a value change visits at most two ordered
-  conditions per field. A transaction the builder reported, Ready or woken by the block's writes, waits,
-  Unexplained, until the state of an account it charges, its sender's nonce included, or a key
-  one of its conditions reads changes; the base fee, the gas limit, its window and the prices have
-  their own waits and do not release it. The builder reports every failure, and the next block
-  decides: if it leaves the transaction Unexplained, the pool raises `Alert::Unexplained`. A
-  rewind of the block the failure was reported on raises nothing.
+  conditions per field.
 - **Checks again.** When a block changes the code of an account a transaction names, or the
   rules (`Env::rules`) change, the transaction's check may answer differently. The pool marks
   it (`Wait::Recheck`: Parked, in its place) and lists it in `Effects::rechecks`; the caller
@@ -64,7 +62,7 @@ rules read nothing else.
 `Pool::audit` recomputes every derived value (lane prefixes, terms, funding sums, waits, order
 positions, condition truths, budget usage) from the stored transactions and reports the first
 mismatch. `tests/model.rs` drives the pool and a naive model through random admissions, blocks,
-rewinds, environment changes, reports and checks again, and compares every answer and the full state
+rewinds, environment changes, left-out transactions and checks again, and compares every answer and the full state
 after each step. Raise the number of cases with `PROPTEST_CASES`.
 
 `cargo bench -p base-mempool --features test-utils` measures admission, block application and

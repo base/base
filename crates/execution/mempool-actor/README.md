@@ -54,18 +54,18 @@ the change that replaced it.
   one of whose transactions is left out of a block cannot follow in that block. The block's
   environment is the builder's `BuildAttributes` (timestamp, per-transaction gas limit) over
   the parent's (number, base fee, rollup fee prices, rules). While the block executes, the
-  builder takes `Mempool::waiters(key)` on its first write to `key`: the Parked transactions
+  builder takes `Mempool::waiters(key, parent)` on its first write to `key`: the Parked transactions
   that wait only on user conditions on state and whose first unmet one is on `key`, by
   threshold. `Waiters::wake(old, new)` removes and
   returns those the write makes true, so a build wakes each at most once, and its waking work
   is bounded by the number of wakeable transactions whatever its writes do. A woken
   transaction whose other conditions do not hold yet when it comes up waits for the next
-  block. The actor keeps that index in the read table,
-  from the pool's `Effects::wake`.
-  `Mempool::report` parks a transaction that failed in a build, Ready or woken; the builder
-  reports every failure, and the pool alerts if the next block does not explain it.
-  `Mempool::refuse` removes one no block can include whatever the state, such as one the
-  builder's resource limits exclude for good, so it does not stay Ready for ever.
+  block. The actor keeps that index in the read table, from the pool's `Effects::wake`, and
+  serves it only to a build on the pool's head, since each record holds the truth of its
+  conditions there. `Mempool::left_out` tells the pool a build woke a transaction and left
+  it out; it is not woken again until it has been Ready at a head.
+  `Mempool::refuse` removes a transaction the builder refused: the EVM refused it, or its
+  resource limits exclude it for good, so it does not stay Ready for ever.
 - **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a
   table only the actor writes, from the pool's effects, before it answers an admission.
   `Mempool::page` reads it for a peer that loads this pool: transactions by hash, until a
@@ -81,7 +81,7 @@ returns it so the node stops.
 ## Metrics
 
 Under the `mempool` scope, with the `metrics` feature (on by default): `alerts` by kind
-(`unexplained`, `diverged`, `code_diverged`), `resyncs`, `rewinds` (blocks),
+(`diverged`, `code_diverged`), `resyncs`, `rewinds` (blocks),
 `build_parent_unknown`, `txs` by status (`ready`, `parked`), `loaded` (1 once the pool is
 loaded), `reload_requests`, and `ready_latency`: the
 seconds from a submission to its admission as Ready, the delay the pool adds before a build
@@ -101,7 +101,7 @@ cannot take, and counts it, so the pool never waits.
 
 ## API
 
-The node uses `Mempool` (`start`, `submit`, `build`, `report`, `chain_changed`, the reads,
+The node uses `Mempool` (`start`, `submit`, `build`, `refuse`, `left_out`, `chain_changed`, the reads,
 `stop`) with `MempoolConfig`, `Threads` and `StartError`; it implements `ChainSource` and
 builds `ChainBlock`s; it gets `Verdict`s, `TxRecord`s, and `BuildView`s of `Candidate`s for
 its `BuildAttributes`. The node keeps the pool in a `MempoolMode` (`Off`, or `On`, building
@@ -113,7 +113,7 @@ the blocks), set once in a `SharedMempool` after the pool started. The other pub
 admission and the read table, new blocks, missed notifications, reorgs of every shape with
 re-admission, the walk bound, deep gaps, forgotten blocks, fork activation (also during a
 reorg), blocks during checks, failed state reads, builds (also on a parent the node dropped),
-reports and the wake index. A stress test races them all and audits the read table against the
+left-out transactions and the wake index. A stress test races them all and audits the read table against the
 pool after every chain move. `tests/journal.rs`, its own binary since the journal is
 process-global, checks the events while the journal is open and their absence while it is
 closed.

@@ -3,8 +3,8 @@
 base_metrics::define_metrics! {
     mempool,
     struct = MempoolMetrics,
-    #[describe("Alerts to look at: a builder failure the next block did not explain, or a value or code hash the pool tracks that differs from the chain")]
-    #[label(name = "kind", default = ["unexplained", "diverged", "code_diverged"])]
+    #[describe("Alerts to look at: a value or code hash the pool tracks that differs from the chain")]
+    #[label(name = "kind", default = ["diverged", "code_diverged"])]
     alerts: counter,
     #[describe("Times the pool lost track of the chain and restarted at the new head")]
     resyncs: counter,

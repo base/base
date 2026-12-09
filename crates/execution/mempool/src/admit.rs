@@ -99,9 +99,7 @@ impl<T> Pool<T> {
     /// Answers a check again of a transaction, made at the head. A pooled transaction waiting
     /// for it is filed again as it now checks, keeping its arrival order; refused, it leaves
     /// with [`Removal::Refused`]. A pooled transaction not waiting for it is already settled,
-    /// and one the pool does not hold comes in as a new arrival. An unexplained failure is not
-    /// carried over: the check is a fresh look at the head, which is what releasing it waits
-    /// for.
+    /// and one the pool does not hold comes in as a new arrival.
     pub fn rechecked(&mut self, checked: Checked<T>) -> (Admission, Effects<T>) {
         let mut fx = Effects::default();
         if checked.at() != self.head {
@@ -133,9 +131,9 @@ impl<T> Pool<T> {
         Effects::default()
     }
 
-    /// Removes a pooled transaction no block can include, whatever the state: the builder
-    /// refuses one its resource limits exclude for good. Otherwise every build would skip it,
-    /// and it would stay Ready, holding a place among the transactions a build is offered.
+    /// Removes a pooled transaction the builder refused: the EVM refused it, or its resource
+    /// limits exclude it for good. Otherwise every build would try it again, and it would stay
+    /// Ready, holding a place among the transactions a build is offered.
     pub fn refuse(&mut self, hash: TxHash) -> Effects<T> {
         let mut fx = Effects::default();
         if let Some(&id) = self.by_hash.get(&hash) {

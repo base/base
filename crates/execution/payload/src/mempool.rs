@@ -13,7 +13,7 @@ use alloy_evm::{
     Evm as AlloyEvm,
     block::{CommitChanges, TxResult},
 };
-use alloy_primitives::{B256, U256, map::HashMap};
+use alloy_primitives::{Address, B256, U256, map::HashMap};
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{BasePooledTransaction, CoinbaseTip, DepositReceiptExt};
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
@@ -167,6 +167,12 @@ impl<'a> MempoolSelection<'a> {
         }
     }
 
+    /// Whether the block wrote the balance or the nonce of `address` so far.
+    pub fn wrote(&self, address: Address) -> bool {
+        self.waiters.contains_key(&Key::Balance(address))
+            || self.waiters.contains_key(&Key::Nonce(address))
+    }
+
     /// Whether every condition in `preds`, each with its truth at the parent, holds on the
     /// block's state so far. Only a condition on a key the block wrote is read from `db`; the
     /// others keep their truth at the parent.
@@ -249,9 +255,8 @@ where
     /// writes must all be in it.
     ///
     /// A transaction left out takes the rest of its lane with it. One whose condition a write of
-    /// this block falsified is left out silently; one that fails execution, Ready or woken, is
-    /// reported to the pool, which decides from the next block whether an earlier transaction
-    /// explains it.
+    /// this block falsified is left out silently; one the EVM refuses, Ready or woken, leaves
+    /// the pool.
     ///
     /// Returns `Ok(Some(()))` if the job was cancelled.
     #[instrument(skip_all, fields(phase = "mempool_txs"))]
@@ -518,11 +523,25 @@ where
                     error,
                     ..
                 })) => {
-                    trace!(target: "payload_builder", tx_hash = %tx_hash, %error, "reporting invalid transaction");
-                    mempool.report(parent, tx_hash);
+                    // The check passed it at the parent: an earlier write of the block explains
+                    // the refusal, or the check and the EVM disagree. Either way it leaves the
+                    // pool, so no build tries it again; its sender can send it again.
+                    let block_wrote =
+                        selection.wrote(pooled.sender()) || selection.wrote(pooled.payer());
+                    if block_wrote {
+                        trace!(target: "payload_builder", tx_hash = %tx_hash, %error, "refusing a transaction the EVM refused after a write of its block");
+                    } else {
+                        warn!(target: "payload_builder", tx_hash = %tx_hash, %error, "refusing a transaction the EVM refused although the mempool check passed it");
+                    }
+                    BuilderMetrics::mempool_evm_refusals_total(if block_wrote {
+                        "true"
+                    } else {
+                        "false"
+                    })
+                    .increment(1);
                     leave_out(
                         &mut selection,
-                        Some(("invalid_transaction", "transaction failed EVM validation", false)),
+                        Some(("invalid_transaction", "transaction failed EVM validation", true)),
                     );
                     continue;
                 }

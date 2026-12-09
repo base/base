@@ -41,8 +41,6 @@ impl<T> Pool<T> {
     /// Replaces the environment of the next block, for example with a build's real attributes.
     pub fn set_env(&mut self, env: Env) -> Effects<T> {
         let mut fx = Effects::default();
-        let changed = self.env.changed_keys(&env).collect();
-        self.release_unexplained(&changed);
         self.apply_env(env, &mut fx);
         self.settle(&mut fx);
         fx
@@ -73,30 +71,6 @@ impl<T> Pool<T> {
         fx
     }
 
-    /// Parks a transaction the builder failed to include on `parent`: a Ready one, or a
-    /// wakeable one the block's writes woke. The builder reports every failure: whether an
-    /// earlier transaction of its block explains it, the next block says. If that block leaves
-    /// it unexplained, [`Alert::Unexplained`] is raised then. A report about any other
-    /// transaction is late: the pool already parked it for a reason it knows, so the report is
-    /// ignored.
-    pub fn report(&mut self, parent: B256, hash: TxHash) -> Effects<T> {
-        let mut fx = Effects::default();
-        if parent == self.head.hash
-            && let Some(&id) = self.by_hash.get(&hash)
-            && (self.entries[id].status() == Status::Ready
-                || self.lanes[self.entries[id].lane].wakeable.is_some_and(|(h, ..)| h == hash))
-        {
-            let entry = &mut self.entries[id];
-            entry.unexplained = true;
-            let lane = entry.lane;
-            self.unexplained.insert(id);
-            self.reported.push(hash);
-            self.touch_lane(lane);
-        }
-        self.settle(&mut fx);
-        fx
-    }
-
     /// Records that a build on `parent` woke a Parked transaction and left it out, whatever
     /// the reason. It is not woken again until it has been Ready at a head, so a build
     /// evaluates a woken transaction at most once until then, however its keys move. A report
@@ -119,9 +93,6 @@ impl<T> Pool<T> {
     /// Moves across `block` in `direction`, then sets the environment of the next block.
     fn step(&mut self, block: &Block, direction: Direction, env: Env) -> Effects<T> {
         let mut fx = Effects::default();
-        // Balance and nonce of every account whose state changed, code included, and every
-        // storage slot that changed.
-        let mut changed_keys = HashSet::<Key>::default();
         // The lanes whose sender's nonce moved.
         let mut moved_lanes = Vec::new();
         let mut doomed = Vec::new();
@@ -129,9 +100,6 @@ impl<T> Pool<T> {
 
         for (address, change) in &block.changes.accounts {
             let (expected, value) = change.toward(direction);
-            if expected != value {
-                changed_keys.extend([Key::Balance(*address), Key::Nonce(*address)]);
-            }
             if let Some(&id) = self.account_ids.get(address) {
                 let account = &mut self.accounts[id];
                 if account.state.balance != expected.balance {
@@ -164,9 +132,6 @@ impl<T> Pool<T> {
         }
         for (slot, change) in &block.changes.storage {
             let (expected, value) = change.toward(direction);
-            if expected != value {
-                changed_keys.insert(Key::Storage(*slot));
-            }
             self.set_value(Key::Storage(*slot), (expected, value), &mut doomed, &mut fx);
         }
 
@@ -210,52 +175,10 @@ impl<T> Pool<T> {
             }
         }
 
-        changed_keys.extend(self.env.changed_keys(&env));
-        self.release_unexplained(&changed_keys);
         self.bury(doomed, &mut fx);
         self.apply_env(env, &mut fx);
-        // A failure reported on this block's parent that the block did not explain. A rewind
-        // leaves the block the failure was reported on: it parks, but does not alert.
-        for hash in core::mem::take(&mut self.reported) {
-            if direction == Direction::Extend
-                && self.by_hash.get(&hash).is_some_and(|id| self.entries[*id].unexplained)
-            {
-                fx.alert(Alert::Unexplained(hash));
-            }
-        }
         self.settle(&mut fx);
         fx
-    }
-
-    /// Clears [`crate::Wait::Unexplained`] on the transactions whose failure a change may
-    /// explain: the state of an account they charge changed, their sender's nonce included
-    /// (`changed` then holds its balance and nonce keys), or a key one of their user conditions
-    /// reads changed. The base fee, the gas limit, the window and the prices do not release
-    /// them: each has its own wait, so a change of it explains no failure.
-    fn release_unexplained(&mut self, changed: &HashSet<Key>) {
-        if self.unexplained.is_empty() {
-            return;
-        }
-        let released: Vec<EntryId> = self
-            .unexplained
-            .iter()
-            .copied()
-            .filter(|id| {
-                let entry = &self.entries[*id];
-                entry.charges.iter().any(|live| {
-                    changed.contains(&Key::Balance(self.accounts[live.account].address))
-                }) || entry
-                    .conds
-                    .iter()
-                    .any(|live| live.kind == CondKind::User && changed.contains(&live.pred.key))
-            })
-            .collect();
-        for id in released {
-            self.unexplained.remove(&id);
-            self.entries[id].unexplained = false;
-            let lane = self.entries[id].lane;
-            self.touch_lane(lane);
-        }
     }
 
     /// Sets a watched value and updates the conditions it flips. `values` holds the value the

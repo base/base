@@ -30,10 +30,6 @@ impl<T> Pool<T> {
             let used = &mut usage[entry.budget.index()];
             used.count += 1;
             used.bytes += entry.size as usize;
-            ensure!(
-                entry.unexplained == self.unexplained.contains(&id),
-                "unexplained set of {id:?}"
-            );
             ensure!(!entry.left_out || entry.status() == Status::Parked, "left out of {id:?}");
 
             let (mut below_base_fee, mut unmet) = (false, 0);

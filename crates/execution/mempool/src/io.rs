@@ -47,8 +47,7 @@ pub enum Final {
     Expired,
 }
 
-/// Why a transaction left the pool. There is no variant for a builder failure: a report parks
-/// a transaction, it never removes one.
+/// Why a transaction left the pool.
 ///
 /// When one input gives a transaction several reasons, the first in declaration order is
 /// reported.
@@ -65,7 +64,8 @@ pub enum Removal {
     /// A better transaction needed its room.
     Evicted,
     /// Checked again, after the code of an account it names or the rules changed, and refused,
-    /// or the check could not finish.
+    /// or the check could not finish; or refused by the builder: the EVM refused it, or no block
+    /// can include it.
     Refused,
     /// The pool lost track of the chain and dropped every transaction; each is checked again
     /// at the new head and returns as a new arrival.
@@ -102,10 +102,8 @@ pub enum Wait {
     Funds = 2,
     /// A condition does not hold.
     Condition = 4,
-    /// The builder failed to include it without a reason its block explains.
-    Unexplained = 8,
     /// It is being checked again: the code of an account it names, or the rules, changed.
-    Recheck = 16,
+    Recheck = 8,
 }
 
 /// A set of [`Wait`] reasons.
@@ -149,8 +147,6 @@ impl core::ops::BitOr<Wait> for Waits {
 /// Something an operator must look at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Alert {
-    /// The builder reported a failure that the next block did not explain.
-    Unexplained(TxHash),
     /// A value the pool tracks differed from what a block or a check said it was.
     Diverged(Key),
     /// The code hash the pool tracks for an account differed from what a block said it was.

@@ -78,10 +78,4 @@ impl Env {
 
     /// The environment keys, for applying a change of environment.
     pub const KEYS: [Key; 4] = [Key::Timestamp, Key::Number, Key::BaseFee, Key::TxGasLimit];
-
-    /// The keys whose value differs in `next`.
-    pub fn changed_keys(&self, next: &Self) -> impl Iterator<Item = Key> + '_ {
-        let next = *next;
-        Self::KEYS.into_iter().filter(move |key| self.value(*key) != next.value(*key))
-    }
 }
