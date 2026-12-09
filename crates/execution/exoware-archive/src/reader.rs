@@ -265,6 +265,8 @@ pub enum CacheKey {
     HeaderHash(u64),
     /// Locator row of a hash in a locator family, as stored; callers verify what it points at.
     Locator(Family, B256),
+    /// A block read and verified by [`ArchiveReader::block_in`].
+    Block(u64),
 }
 
 /// Value of a reader cache entry.
@@ -280,6 +282,8 @@ pub enum CacheEntry {
     HeaderHash(B256),
     /// See [`CacheKey::Locator`]: the locator's segment and value.
     Locator(u64, Bytes),
+    /// See [`CacheKey::Block`].
+    Block(Arc<ArchivedBlock>),
 }
 
 /// A state key's postings over segments `from..=to`: the key changed in exactly the blocks of
@@ -945,13 +949,17 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         Ok((header, hash))
     }
 
-    /// Reads and verifies header and body of block `number`.
+    /// Reads and verifies header and body of block `number`, or takes them from a block
+    /// [`Self::block_in`] cached.
     pub async fn body_in(
         &self,
         request: &ArchiveRequest<S::Session>,
         number: u64,
     ) -> Result<(Header, B256, BlockBody), ArchiveError> {
         self.check_range(request, number)?;
+        if let Some(CacheEntry::Block(block)) = self.cache.get(&CacheKey::Block(number)) {
+            return Ok((block.header.clone(), block.hash, block.body.clone()));
+        }
         let mut values = request
             .session
             .get_many(&[
@@ -996,13 +1004,18 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         self.verifier.verify_deposit_nonces(header, senders, receipts, &changes)
     }
 
-    /// Reads and verifies every block family of block `number` except the changesets.
+    /// Reads and verifies every block family of block `number` except the changesets, through
+    /// the reader cache: a cached block skips both the reads and the verification.
     pub async fn block_in(
         &self,
         request: &ArchiveRequest<S::Session>,
         number: u64,
     ) -> Result<ArchivedBlock, ArchiveError> {
         self.check_range(request, number)?;
+        let cache_key = CacheKey::Block(number);
+        if let Some(CacheEntry::Block(block)) = self.cache.get(&cache_key) {
+            return Ok(ArchivedBlock::clone(&block));
+        }
         let families = [Family::Header, Family::Body, Family::Receipts, Family::Senders];
         let keys: Vec<Bytes> = families.iter().map(|f| ArchiveKey::block(*f, number)).collect();
         let values = request.session.get_many(&keys).await?;
@@ -1020,7 +1033,11 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         self.verifier.verify_receipts(&header, body.transactions.len(), &receipts)?;
         self.verifier.verify_senders(number, &body.transactions, &senders)?;
         self.verify_deposit_nonces_in(request, &header, &senders, &receipts).await?;
-        Ok(ArchivedBlock { hash, header, body, receipts, senders })
+        let block = ArchivedBlock { hash, header, body, receipts, senders };
+        // Decoded, the block takes about twice its stored bytes.
+        let bytes = CACHE_ENTRY_OVERHEAD + 2 * rows.iter().map(Bytes::len).sum::<usize>();
+        self.cache.insert(cache_key, CacheEntry::Block(Arc::new(block.clone())), bytes);
+        Ok(block)
     }
 
     /// Reads and verifies the header, body and receipts of blocks `first..=last`, with one
@@ -2534,8 +2551,9 @@ mod tests {
                 ArchiveError::Pruned { block: 9, earliest: 24 },
                 "successful answer discarded"
             );
+            // The rows are gone; the reader may still hold the block it read, but either answer
+            // is refused.
             let result = r.block_in(&late, 9).await;
-            assert!(result.is_err(), "rows are gone");
             assert_eq!(
                 r.conclude(&late, result).await.unwrap_err(),
                 ArchiveError::Pruned { block: 9, earliest: 24 },
@@ -2816,6 +2834,8 @@ mod tests {
                 )])
                 .await
                 .unwrap();
+            // A fresh reader: `r` has the intact block cached.
+            let r = reader(archive.clone(), FixtureNode::new(Arc::clone(&fixture))).await;
             assert!(
                 matches!(
                     r.block(5).await,
@@ -3137,6 +3157,41 @@ mod tests {
                 r.blocks_with_receipts_in(&request, 30, 32).await.unwrap_err(),
                 ArchiveError::NotArchived { block: 32, highest: Some(31) },
                 "past the head"
+            );
+        })
+        .await;
+    }
+
+    /// A block read once is served again, and its header and body to `body_in`, from the
+    /// reader cache without a store call; the cache never widens the request's range.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn verified_blocks_are_cached() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let (fixture, archive) = published(&sim, "t-block-cache/").await;
+            let faulty = Arc::new(FaultyStore::new(Arc::clone(&archive.store), vec![]));
+            let r = reader(
+                ExowareArchive::new(Arc::clone(&faulty)),
+                FixtureNode::new(Arc::clone(&fixture)),
+            )
+            .await;
+            let request = r.begin().await.unwrap();
+            let first = r.block_in(&request, 9).await.unwrap();
+            assert_eq!(first.body, fixture.blocks[9].body, "the published body");
+            assert_eq!(first.senders, fixture.blocks[9].senders, "the published senders");
+            let calls = || (faulty.take_gets(), faulty.take_get_many(), faulty.take_ranges());
+            assert_ne!(calls(), (vec![], vec![], vec![]), "the first read reads the store");
+            // A later request (its marker read aside) reads nothing.
+            let request = r.begin().await.unwrap();
+            calls();
+            assert_eq!(r.block_in(&request, 9).await.unwrap(), first, "the same block");
+            let (header, hash, body) = r.body_in(&request, 9).await.unwrap();
+            assert_eq!((header, hash, body), (first.header, first.hash, first.body), "body_in");
+            assert_eq!(calls(), (vec![], vec![], vec![]), "repeats read nothing");
+            assert_eq!(
+                r.block_in(&request, 32).await.unwrap_err(),
+                ArchiveError::NotArchived { block: 32, highest: Some(31) },
+                "the range still holds"
             );
         })
         .await;

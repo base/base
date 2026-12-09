@@ -17,6 +17,7 @@ use base_execution_chainspec::BaseChainSpec;
 use base_execution_consensus::{
     calculate_receipt_root_no_memo, validation::validate_body_against_header_base,
 };
+use rayon::prelude::*;
 
 use crate::{AccountChange, ArchiveError, BlockBody, BlockData, Family};
 
@@ -96,14 +97,19 @@ impl BlockVerifier {
                 ),
             ));
         }
-        for (index, (tx, sender)) in transactions.iter().zip(senders).enumerate() {
+        // Recovery costs tens of microseconds a transaction, so a large block is checked
+        // across threads.
+        let mismatch = transactions
+            .par_iter()
+            .zip(senders)
+            .enumerate()
+            .find_first(|(_, (tx, sender))| tx.recover_signer().ok() != Some(**sender));
+        if let Some((index, (tx, sender))) = mismatch {
             let recovered = tx.recover_signer().ok();
-            if recovered != Some(*sender) {
-                return Err(ArchiveError::unavailable(
-                    Family::Senders,
-                    format!("block {number} tx {index} sender {sender} recovers as {recovered:?}"),
-                ));
-            }
+            return Err(ArchiveError::unavailable(
+                Family::Senders,
+                format!("block {number} tx {index} sender {sender} recovers as {recovered:?}"),
+            ));
         }
         Ok(())
     }
@@ -114,7 +120,7 @@ impl BlockVerifier {
         transactions: &[BaseTxEnvelope],
     ) -> Result<Vec<Address>, ArchiveError> {
         transactions
-            .iter()
+            .par_iter()
             .enumerate()
             .map(|(index, tx)| {
                 tx.recover_signer().map_err(|e| ArchiveError::InvalidBlock {

@@ -2396,7 +2396,7 @@ mod tests {
             }
 
             let faulty = Arc::new(FaultyStore::new(Arc::clone(&archive.store), vec![]));
-            let r = reader(ExowareArchive::new(Arc::clone(&faulty)), node).await;
+            let r = reader(ExowareArchive::new(Arc::clone(&faulty)), node.clone()).await;
             assert_eq!(faulty.take_gets(), vec![ArchiveKey::config()], "open reads the config");
             let archived = r.block(BIG).await.expect("the oversized block reads");
             assert_eq!(archived.body, fixture.blocks[BIG as usize].body, "body decodes identically");
@@ -2442,6 +2442,8 @@ mod tests {
                 stored.len() - 1,
                 "exactly the continuation row is deleted"
             );
+            // A fresh reader: `r` has the intact block cached.
+            let r = reader(ExowareArchive::new(Arc::clone(&faulty)), node.clone()).await;
             assert_eq!(
                 r.block(BIG).await.unwrap_err(),
                 ArchiveError::unavailable(

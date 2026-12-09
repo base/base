@@ -5,7 +5,7 @@
 //! These builders take the same inputs from the archive and call the same Base response
 //! constructors, so archive answers match what the node served before it pruned.
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use alloy_consensus::{
     TxReceipt,
@@ -203,16 +203,14 @@ impl ArchiveConverter {
         if prepared.receipts.is_empty() {
             return Ok(Vec::new());
         }
-        (0..prepared.receipts.len())
-            .map(|index| {
-                self.receipt(prepared, index)?.ok_or_else(|| {
-                    ArchiveError::unavailable(
-                        Family::Receipts,
-                        format!("receipt {index} has no transaction"),
-                    )
-                })
-            })
-            .collect()
+        let receipts = self.receipts_in(prepared, 0..prepared.receipts.len())?;
+        if receipts.len() < prepared.receipts.len() {
+            return Err(ArchiveError::unavailable(
+                Family::Receipts,
+                format!("receipt {} has no transaction", receipts.len()),
+            ));
+        }
+        Ok(receipts)
     }
 
     /// `eth_getTransactionReceipt` response for transaction `index` of the block.
@@ -221,49 +219,66 @@ impl ArchiveConverter {
         prepared: &PreparedBlock,
         index: usize,
     ) -> Result<Option<BaseTransactionReceipt>, ArchiveError> {
-        let block = &prepared.block;
         if index >= prepared.receipts.len() {
             return Ok(None);
         }
+        Ok(self.receipts_in(prepared, index..index + 1)?.pop())
+    }
+
+    /// The receipt responses of transactions `wanted` of the block, built in one pass over
+    /// the receipts before them (gas and log index are running totals) with one decode of the
+    /// block's L1 info. Stops early where the block has no transaction for a receipt.
+    pub fn receipts_in(
+        &self,
+        prepared: &PreparedBlock,
+        wanted: Range<usize>,
+    ) -> Result<Vec<BaseTransactionReceipt>, ArchiveError> {
+        let block = &prepared.block;
         let mut l1_block_info = extract_l1_info(block.body()).map_err(|err| {
             ArchiveError::unavailable(Family::Body, format!("L1 block info: {err}"))
         })?;
         let header = block.header();
-        let mut gas_before = 0;
-        let mut logs_before = 0;
-        for receipt in &prepared.receipts[..index] {
+        let (mut gas_before, mut logs_before) = (0, 0);
+        let mut out = Vec::with_capacity(wanted.len());
+        let pairs = prepared.receipts.iter().zip(block.transactions_recovered()).enumerate();
+        for (index, (receipt, tx)) in pairs.take(wanted.end) {
+            if index >= wanted.start {
+                let meta = TransactionMeta {
+                    tx_hash: tx.inner().tx_hash(),
+                    index: index as u64,
+                    block_hash: block.hash(),
+                    block_number: header.number,
+                    base_fee: header.base_fee_per_gas,
+                    excess_blob_gas: header.excess_blob_gas,
+                    timestamp: header.timestamp,
+                };
+                let input = ConvertReceiptInput::<BasePrimitives> {
+                    receipt: receipt.clone(),
+                    tx,
+                    gas_used: receipt.cumulative_gas_used().saturating_sub(gas_before),
+                    next_log_index: logs_before,
+                    meta,
+                };
+                // The cost cache is per transaction, as in the node's own receipts.
+                l1_block_info.clear_tx_l1_cost();
+                let mut built =
+                    BaseReceiptBuilder::new(self.chain_spec.as_ref(), input, &mut l1_block_info)
+                        .map_err(|err| {
+                            ArchiveError::unavailable(
+                                Family::Receipts,
+                                format!("receipt fields: {err}"),
+                            )
+                        })?
+                        .build();
+                for log in &mut built.inner.inner.receipt.as_receipt_mut().logs {
+                    log.block_timestamp_ms = prepared.timestamp_ms;
+                }
+                out.push(built);
+            }
             gas_before = receipt.cumulative_gas_used();
             logs_before += receipt.logs().len();
         }
-        let receipt = prepared.receipts[index].clone();
-        let gas_used = receipt.cumulative_gas_used().saturating_sub(gas_before);
-        let Some(tx) = block.transactions_recovered().nth(index) else { return Ok(None) };
-        let meta = TransactionMeta {
-            tx_hash: tx.inner().tx_hash(),
-            index: index as u64,
-            block_hash: block.hash(),
-            block_number: header.number,
-            base_fee: header.base_fee_per_gas,
-            excess_blob_gas: header.excess_blob_gas,
-            timestamp: header.timestamp,
-        };
-        let input = ConvertReceiptInput::<BasePrimitives> {
-            receipt,
-            tx,
-            gas_used,
-            next_log_index: logs_before,
-            meta,
-        };
-        let mut receipt =
-            BaseReceiptBuilder::new(self.chain_spec.as_ref(), input, &mut l1_block_info)
-                .map_err(|err| {
-                    ArchiveError::unavailable(Family::Receipts, format!("receipt fields: {err}"))
-                })?
-                .build();
-        for log in &mut receipt.inner.inner.receipt.as_receipt_mut().logs {
-            log.block_timestamp_ms = prepared.timestamp_ms;
-        }
-        Ok(Some(receipt))
+        Ok(out)
     }
 
     /// `eth_getLogs` entry for one archived log.

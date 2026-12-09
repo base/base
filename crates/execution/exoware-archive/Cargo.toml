@@ -39,6 +39,7 @@ tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 # misc
 rustls = { workspace = true, features = ["ring"] }
 bytes.workspace = true
+rayon.workspace = true
 metrics = { workspace = true, optional = true }
 tracing.workspace = true
 sha2 = { workspace = true, features = ["std"] }

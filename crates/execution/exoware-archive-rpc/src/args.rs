@@ -196,8 +196,8 @@ pub struct ExowareArchiveArgs {
     pub archive_exoware_speculative_passes: usize,
 
     /// Bytes of the reader's cache shared by every request: decoded changeset rows, state
-    /// postings, verified header hashes and hash locators, all of immutable published
-    /// segments; 0 turns it off.
+    /// postings, verified header hashes, verified blocks and hash locators, all of immutable
+    /// published segments; 0 turns it off.
     #[arg(
         long = "archive.exoware.cache-bytes",
         id = "archive_exoware_cache_bytes",

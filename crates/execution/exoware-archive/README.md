@@ -54,10 +54,11 @@ builds them.
 
 The reader's cross-request cache (`ReadCache`, `ReaderLimits::cache_bytes`) holds decoded
 changeset rows, what each state lookup learned about a key's postings over the segments it
-scanned, verified header hashes, and the block- and transaction-hash locator rows found
-(still checked against the block they point at on every use). Published segments are immutable, so these never go stale;
-a request whose archive head is below what an entry covers uses it only up to its head, and every
-cached read still holds its block to the request's range and retention. Entries are only ever
+scanned, verified header hashes, verified blocks, and the block- and transaction-hash locator
+rows found (still checked against the block they point at on every use). Published segments are
+immutable, so these never go stale; a request whose archive head is below what an entry covers
+uses it only up to its head, and every cached read still holds its block to the request's range
+and retention. Entries are only ever
 filled from rows a request read and checked, so the cache answers what the point path would have
 answered from the published rows. It lives in memory in one reader, so a restart or another store
 starts empty. A row rewritten in the store after the reader cached it is not seen until the entry
