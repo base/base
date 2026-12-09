@@ -3,8 +3,7 @@
 use core::fmt;
 use std::{sync::Arc, time::Instant};
 
-use alloy_consensus::Transaction;
-use alloy_primitives::{Bytes, TxHash, U256};
+use alloy_primitives::{Bytes, TxHash};
 use base_mempool_check::Submission;
 use base_mempool_rpc::{
     TransactionValidity, ValidatedTransaction, ValidityPredicateError, WireVerdict,
@@ -17,10 +16,6 @@ use serde_json::{
 use tokio::sync::mpsc;
 
 use crate::{Ingress, IngressEvents, IngressMetrics};
-
-/// Most a transaction may cost in fees, its gas limit times its fee cap: 1 ETH. Above it a
-/// submission is refused here, as a node refuses a local one.
-pub const FEE_CAP: U256 = U256::from_limbs([1_000_000_000_000_000_000, 0, 0, 0]);
 
 /// The method a transaction was submitted through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +39,7 @@ impl Method {
 /// Why a submission was not held, as the user is told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// The stateless check refused it, or it pays over [`FEE_CAP`]; no copy saw it.
+    /// The stateless check refused it; no copy saw it.
     Invalid(String),
     /// The leader refused it for good.
     Final(String),
@@ -134,11 +129,6 @@ impl Ingress {
         let submission = Submission { raw, sender: None, validity: (&validity).into() };
         let shaped =
             self.check.shape(&submission).map_err(|why| Refusal::Invalid(why.to_string()))?;
-        let fee = U256::from(shaped.tx.gas_limit())
-            .saturating_mul(U256::from(shaped.tx.max_fee_per_gas()));
-        if fee > FEE_CAP {
-            return Err(Refusal::Invalid(format!("fee {fee} exceeds the cap of {FEE_CAP}")));
-        }
         let hash = *shaped.tx.hash();
         IngressEvents::received(hash, method, &validity.validity);
 

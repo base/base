@@ -13,7 +13,6 @@ workspace = true
 
 [dependencies]
 # ethereum
-alloy-consensus.workspace = true
 alloy-primitives.workspace = true
 
 # base
