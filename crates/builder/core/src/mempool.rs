@@ -166,7 +166,7 @@ impl MempoolLoader {
                 page.txs.iter().partition(|tx| self.admissible(tx));
             refused += refusing.len();
             let txs = admissible.into_iter().map(ValidatedTransaction::submission).collect();
-            for verdict in self.mempool.submit_waiting(txs).await {
+            for verdict in self.mempool.submit(txs).await {
                 if verdict == Verdict::Held {
                     held += 1;
                 } else {

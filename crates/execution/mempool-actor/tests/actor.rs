@@ -141,10 +141,10 @@ async fn batches_beyond_one_admission_are_split_and_answered_in_order() {
     stop(mempool, threads);
 }
 
-/// With room for one job in the check queue, a batch of several jobs gets busy answers, and a
-/// waiting one waits for room instead.
+/// With room for one job in the check queue, a batch of several jobs waits for room instead of
+/// being answered busy.
 #[tokio::test]
-async fn a_waiting_submission_waits_for_room_instead_of_busy() {
+async fn a_batch_waits_for_room_in_a_full_check_queue() {
     let chain = Arc::new(MemoryChain::new(funded(1000), BaseUpgrade::Jovian, &[]));
     let config = MempoolConfig {
         workers: NonZeroUsize::MIN,
@@ -157,8 +157,6 @@ async fn a_waiting_submission_waits_for_room_instead_of_busy() {
     };
 
     let verdicts = mempool.submit(batch(0..500)).await;
-    assert!(verdicts.contains(&Verdict::NotNow(Later::Busy)), "a full queue answers busy");
-    let verdicts = mempool.submit_waiting(batch(500..1000)).await;
     assert!(verdicts.iter().all(|verdict| *verdict == Verdict::Held), "{verdicts:?}");
     stop(mempool, threads);
 }
@@ -780,7 +778,7 @@ async fn a_held_transaction_resubmitted_is_held_without_a_check() {
 
     chain.failing.store(true, Ordering::Relaxed);
     let new = transfer(&signer(1), 0, 2 * GWEI, GWEI);
-    let verdicts = mempool.submit_waiting(vec![held.clone(), new, held]).await;
+    let verdicts = mempool.submit(vec![held.clone(), new, held]).await;
     assert_eq!(
         verdicts,
         vec![Verdict::Held, Verdict::NotNow(Later::State), Verdict::Held],

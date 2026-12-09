@@ -32,7 +32,8 @@ pub struct MempoolConfig {
     /// to leave cores to block execution.
     pub workers: NonZeroUsize,
     /// Most submission jobs, of up to [`Mempool::ADMIT_BATCH`] transactions, waiting for a
-    /// worker; beyond it submissions are answered [`Later::Busy`].
+    /// worker; beyond it submissions wait for room up to [`Mempool::MAX_WAIT`], then are
+    /// answered [`Later::Busy`].
     pub max_queued_checks: NonZeroUsize,
     /// Most Ready transactions handed to one build.
     pub max_build_txs: usize,
@@ -164,7 +165,7 @@ impl Mempool {
     /// Most transactions the actor admits between two looks at its mailbox: one check job.
     pub const ADMIT_BATCH: usize = 100;
 
-    /// Longest [`Self::submit_waiting`] waits for room in the check queue.
+    /// Longest [`Self::submit`] waits for room in the check queue.
     pub const MAX_WAIT: Duration = Duration::from_secs(2);
 
     /// Starts an empty pool at the node's canonical head, its actor thread and its check
@@ -222,20 +223,10 @@ impl Mempool {
     /// Checks and admits `txs`; one verdict each, in order. One the pool already holds is
     /// answered [`Verdict::Held`] at once from the read table, so a resubmission, a reload from
     /// a peer or a replay costs a hash lookup, not a check. Batches beyond
-    /// [`Self::ADMIT_BATCH`] are split, and a batch the check queue has no room for is
-    /// answered [`Later::Busy`].
+    /// [`Self::ADMIT_BATCH`] are split, and each waits for room in the check queue, up to
+    /// [`Self::MAX_WAIT`] from the call, before it is answered [`Later::Busy`]. The callers keep
+    /// a bounded number of requests in flight, so the wait is their back-pressure.
     pub async fn submit(&self, txs: Vec<Submission>) -> Vec<Verdict> {
-        self.submit_with(txs, false).await
-    }
-
-    /// Checks and admits `txs` as [`Self::submit`] does, but waits for room in the check queue,
-    /// up to [`Self::MAX_WAIT`] from the call, before answering [`Later::Busy`]. For a trusted
-    /// caller that keeps a bounded number of requests in flight: the wait is its back-pressure.
-    pub async fn submit_waiting(&self, txs: Vec<Submission>) -> Vec<Verdict> {
-        self.submit_with(txs, true).await
-    }
-
-    async fn submit_with(&self, txs: Vec<Submission>, wait: bool) -> Vec<Verdict> {
         let received = Instant::now();
         let deadline = received + Self::MAX_WAIT;
         let mut verdicts: Vec<Option<Verdict>> = Vec::with_capacity(txs.len());
@@ -255,11 +246,7 @@ impl Mempool {
                 unknown.by_ref().take(Self::ADMIT_BATCH).unzip();
             let (reply, answer) = oneshot::channel();
             let job = CheckJob::Submit { txs: chunk, received, reply };
-            let queued = if wait {
-                self.shared.checks.submit_waiting(job, deadline).await
-            } else {
-                self.shared.checks.submit(job)
-            };
+            let queued = self.shared.checks.submit(job, deadline).await;
             answers.push((indices, queued.ok().map(|()| answer)));
         }
         for (indices, answer) in answers {

@@ -233,7 +233,7 @@ impl BuilderApiImpl {
             }
         }
         let start = Instant::now();
-        let verdicts = mempool.submit_waiting(submissions).await;
+        let verdicts = mempool.submit(submissions).await;
         let elapsed = start.elapsed().as_secs_f64();
         for ((index, tx_hash, encoded_len), verdict) in admitted.into_iter().zip(verdicts) {
             BuilderApiMetrics::insert_duration().record(elapsed);

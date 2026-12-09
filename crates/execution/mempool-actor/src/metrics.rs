@@ -15,7 +15,7 @@ base_metrics::define_metrics! {
     #[describe("Pooled transactions, by status")]
     #[label(name = "status", default = ["ready", "parked"])]
     txs: gauge,
-    #[describe("Submitted transactions answered busy because the check queue was full")]
+    #[describe("Submitted transactions answered busy because the check queue stayed full for the longest wait")]
     busy: counter,
     #[describe("1 once the pool loaded a peer's pool at start, or found none to load from; 0 before")]
     loaded: gauge,
