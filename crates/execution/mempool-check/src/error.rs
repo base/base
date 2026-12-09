@@ -59,16 +59,6 @@ pub enum Invalid {
     /// The tip is below the node's minimum.
     #[error("priority fee below the minimum")]
     PriorityFeeBelowMinimum,
-    /// The fee cap is below the lowest base fee the protocol allows, so no block can include
-    /// the transaction.
-    #[error(
-        "max fee per gas {fee_cap} is below the minimum base fee {}",
-        alloy_eips::eip1559::MIN_PROTOCOL_BASE_FEE
-    )]
-    FeeCapBelowMinimumBaseFee {
-        /// The fee cap per gas: the gas price of a legacy or EIP-2930 transaction.
-        fee_cap: u128,
-    },
     /// The sender's signature does not recover.
     #[error("invalid signature")]
     Signature,
