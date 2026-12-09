@@ -70,6 +70,18 @@ pub fn transfer_with_gas(
     tip: u128,
     gas: u64,
 ) -> Submission {
+    transfer_with_input(signer, nonce, max_fee, tip, gas, Bytes::new())
+}
+
+/// [`transfer_with_gas`] carrying `input` as calldata.
+pub fn transfer_with_input(
+    signer: &PrivateKeySigner,
+    nonce: u64,
+    max_fee: u128,
+    tip: u128,
+    gas: u64,
+    input: Bytes,
+) -> Submission {
     let tx = TxEip1559 {
         chain_id: CHAIN_ID,
         nonce,
@@ -78,6 +90,7 @@ pub fn transfer_with_gas(
         max_priority_fee_per_gas: tip,
         to: TxKind::Call(Address::repeat_byte(0xee)),
         value: U256::from(1),
+        input,
         ..TxEip1559::default()
     };
     let signature: Signature =

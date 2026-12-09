@@ -17,10 +17,12 @@ use std::{
 };
 
 use alloy_primitives::{Address, Bytes, Signature, TxHash, U256, keccak256};
-use base_mempool_actor::test_utils::{CHAIN_ID, GWEI, signer, transfer, transfer_with_gas};
-use base_mempool_check::ValiditySignatureMode;
+use base_mempool_actor::test_utils::{
+    CHAIN_ID, GWEI, signer, transfer, transfer_with_gas, transfer_with_input,
+};
+use base_mempool_check::{CheckConfig, ValiditySignatureMode};
 use base_mempool_ingress::{
-    FORWARDED_READS, Ingress, IngressConfig, IngressHandle, Limits, Refusal,
+    FORWARDED_READS, Ingress, IngressConfig, IngressHandle, Limits, MAX_REQUEST_BYTES, Refusal,
 };
 use base_mempool_rpc::{
     InsertResponse, SendRawTransactionValidityOptions, ValidatedTransaction, ValidityOperator,
@@ -681,24 +683,25 @@ async fn large_transactions_leave_in_batches_a_copy_accepts() {
         .collect();
     let txs: Vec<Bytes> = (0..COUNT).map(tx).collect();
 
-    let mut requests = Vec::new();
-    for chunk in txs.chunks(100) {
-        let mut batch = BatchRequestBuilder::new();
+    // One submission per request, as the proxy in front sends them, a few at a time.
+    for chunk in txs.chunks(32) {
+        let mut requests = Vec::new();
         for raw in chunk {
+            let (client, raw) = (client.clone(), raw.clone());
             let options = SendRawTransactionValidityOptions {
                 validity: predicates.clone(),
                 validity_signature: None,
             };
-            batch.insert("base_sendRawTransactionValidity", rpc_params![raw, options]).unwrap();
+            requests.push(tokio::spawn(async move {
+                let _: TxHash = client
+                    .request("base_sendRawTransactionValidity", rpc_params![raw, options])
+                    .await
+                    .unwrap();
+            }));
         }
-        let client = client.clone();
-        requests.push(tokio::spawn(async move {
-            let answers: BatchResponse<'_, TxHash> = client.batch_request(batch).await.unwrap();
-            assert_eq!(answers.num_failed_calls(), 0);
-        }));
-    }
-    for request in requests {
-        request.await.unwrap();
+        for request in requests {
+            request.await.unwrap();
+        }
     }
     assert!(observer.script.calls().is_empty(), "all of it waited for the first call");
     observer.script.hold.store(false, Ordering::Relaxed);
@@ -706,4 +709,75 @@ async fn large_transactions_leave_in_batches_a_copy_accepts() {
     assert!(until(|| observer.script.received().len() == COUNT as usize).await);
     assert!(observer.script.calls().iter().all(|(_, gap)| !gap), "no batch was refused");
     assert!(observer.script.batches().len() > 1);
+}
+
+/// A request holds at most the largest submission: a transaction of the largest size with the
+/// most predicates, each at its longest, goes through, and a body one byte over the bound is
+/// refused before it is parsed.
+#[tokio::test]
+async fn a_request_holds_at_most_the_largest_submission() {
+    let leader = Fake::start("a", true).await;
+    let ingress = ingress(&[&leader], &[], LIMITS).await;
+    let client = connect(&ingress);
+    let sized = |input: usize| {
+        let input = Bytes::from(vec![1u8; input]);
+        transfer_with_input(&signer(0), 0, 2 * GWEI, GWEI, 5_000_000, input).raw
+    };
+    // The input's length prefixes grow with it, so the first guess is corrected once.
+    let max = CheckConfig::DEFAULT_MAX_TX_BYTES;
+    let input = max - sized(0).len();
+    let raw = sized(input - (sized(input).len() - max));
+    assert_eq!(raw.len(), max);
+    let predicates: Vec<ValidityPredicate> = (0..64)
+        .map(|slot| ValidityPredicate::Storage {
+            address: Address::repeat_byte(0x33),
+            slot: U256::MAX - U256::from(slot),
+            mask: U256::MAX,
+            op: ValidityOperator::NotEqual,
+            value: U256::MAX,
+        })
+        .collect();
+    let options = SendRawTransactionValidityOptions {
+        validity: predicates,
+        validity_signature: Some(Signature::test_signature()),
+    };
+    let sent = client
+        .request::<TxHash, _>("base_sendRawTransactionValidity", rpc_params![raw, options])
+        .await;
+    assert!(!matches!(sent, Err(ClientError::Transport(_))), "the server took it: {sent:?}");
+
+    // Asks for `100 Continue` first, so the server can refuse a body it will not read before
+    // the body is sent.
+    let addr = ingress.local_addr();
+    let http_status = |size: usize| async move {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST / HTTP/1.1\r\nHost: ingress\r\nContent-Type: application/json\r\nContent-Length: {size}\r\nExpect: 100-continue\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let mut status = read_status(&mut stream).await;
+        if status == "100" {
+            let mut body =
+                r#"{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x"]}"#
+                    .to_owned();
+            body.push_str(&" ".repeat(size - body.len()));
+            stream.write_all(body.as_bytes()).await.unwrap();
+            status = read_status(&mut stream).await;
+        }
+        status
+    };
+    let limit = MAX_REQUEST_BYTES as usize;
+    assert_eq!(http_status(limit).await, "200");
+    assert_eq!(http_status(limit + 1).await, "413");
+}
+
+/// The status code of the next response head on `stream`.
+async fn read_status(stream: &mut tokio::net::TcpStream) -> String {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte).await.unwrap();
+        head.push(byte[0]);
+    }
+    String::from_utf8(head).unwrap().split(' ').nth(1).unwrap().to_owned()
 }
