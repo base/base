@@ -842,6 +842,25 @@ fn predicates_become_conditions_with_their_reads() {
     }
 }
 
+/// Predicates must expire within the window, measured from the next block: one with no block
+/// bound would wait in the pool until evicted.
+#[test]
+fn predicates_without_a_near_block_bound_are_refused() {
+    let funds = Predicate::Balance { address: Address::ZERO, op: Op::Ge, value: U256::from(1) };
+    let with = |predicates| Submission {
+        validity: Validity { predicates, signature: None },
+        ..submit(sign(&alice(), eip1559()))
+    };
+    assert_eq!(refuse(with(vec![funds])), Invalid::Validity(ValidityError::MissingExpiry));
+    let window = Validity::MAX_EXPIRY_SECS * 1_000 / head().block_interval_ms();
+    let late = HEAD.number + 1 + window + 1;
+    let late = Predicate::BlockNumber { op: Op::Le, value: U256::from(late) };
+    assert_eq!(
+        retry_with(&head(), &funded(), with(vec![funds, late])),
+        Retryable::ValidityExpiryTooFar { index: 1 }
+    );
+}
+
 /// Malformed predicates are refused at their position.
 #[test]
 fn malformed_predicates_are_refused() {
@@ -849,8 +868,9 @@ fn malformed_predicates_are_refused() {
     let validity = Validity { predicates: vec![predicates()[0], flashblock], signature: None };
     let submission = Submission { validity, ..submit(sign(&alice(), eip1559())) };
     assert_eq!(refuse(submission), Invalid::Validity(ValidityError::FlashblockIndex { index: 1 }));
-    let never = Predicate::BlockNumber { op: Op::Lt, value: U256::ZERO };
-    let validity = Validity { predicates: vec![never], signature: None };
+    let expiry = predicates()[3];
+    let never = Predicate::BlockNumber { op: Op::Gt, value: U256::from(20) };
+    let validity = Validity { predicates: vec![expiry, never], signature: None };
     let submission = Submission { validity, ..submit(sign(&alice(), eip1559())) };
     assert_eq!(refuse(submission), Invalid::Facts(FactsError::NeverHolds));
 }

@@ -6616,6 +6616,7 @@ dependencies = [
  "base-execution-rpc",
  "base-execution-txpool",
  "base-mempool-actor",
+ "base-mempool-check",
  "base-mempool-rpc",
  "base-node-runner",
  "base-observability-events",

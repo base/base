@@ -16,7 +16,7 @@ use base_common_genesis::BaseUpgrade;
 use base_mempool::{Key, Op, Status, StorageSlot};
 use base_mempool_actor::{
     ChainSource, Mempool, MempoolConfig, Threads, Verdict,
-    test_utils::{CHAIN_ID, GWEI, MemoryChain, hash_of, signer, transfer, with_predicates},
+    test_utils::{CHAIN_ID, EXPIRY, GWEI, MemoryChain, hash_of, signer, transfer, with_predicates},
 };
 use base_mempool_check::{Predicate, Submission, test_utils::MemoryState};
 use criterion::{
@@ -72,7 +72,8 @@ fn waiting(count: u64, one_slot: bool) -> Vec<Submission> {
                 op: Op::Eq,
                 value: U256::from(value),
             };
-            with_predicates(transfer(&signer(SENDERS + n), 0, 10 * GWEI, GWEI), vec![predicate])
+            let predicates = vec![predicate, EXPIRY];
+            with_predicates(transfer(&signer(SENDERS + n), 0, 10 * GWEI, GWEI), predicates)
         })
         .collect()
 }

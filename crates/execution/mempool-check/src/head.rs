@@ -7,7 +7,7 @@ use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 use base_common_evm::{BaseSpecId, L1BlockInfo};
 use base_common_flz::{NON_ZERO_BYTE_COST, tx_estimated_size_fjord};
-use base_common_genesis::{BaseFeature, BaseUpgrade};
+use base_common_genesis::{BaseFeature, BaseUpgrade, RollupConfig};
 use base_common_l1_fees::{
     L1FeeParams, OPERATOR_FEE_JOVIAN_MULTIPLIER, OPERATOR_FEE_SCALAR_DECIMAL,
 };
@@ -90,6 +90,9 @@ impl Head {
     /// Divisor of the operator fee scalar before Jovian.
     const OPERATOR_DIVISOR: NonZeroU64 = NonZeroU64::new(OPERATOR_FEE_SCALAR_DECIMAL).unwrap();
 
+    /// The full-block interval before subsecond blocks, in milliseconds.
+    pub const LEGACY_BLOCK_INTERVAL_MS: u64 = 2_000;
+
     /// Builds a head from the rollup fee parameters `fees` of its state, refusing one whose
     /// rollup fees cannot be priced.
     pub const fn new(
@@ -169,6 +172,15 @@ impl Head {
     /// Whether `feature` is active in the next block.
     pub const fn has(&self, feature: BaseFeature) -> bool {
         self.upgrade.is_feature_enabled(feature)
+    }
+
+    /// The full-block interval of the next block, in milliseconds.
+    pub const fn block_interval_ms(&self) -> u64 {
+        if self.has(BaseFeature::SubsecondBlocks) {
+            RollupConfig::NATIVE_SUBSECOND_BLOCK_INTERVAL_MILLIS
+        } else {
+            Self::LEGACY_BLOCK_INTERVAL_MS
+        }
     }
 
     /// The rollup fee prices at the head, in the form the pool applies to every transaction.

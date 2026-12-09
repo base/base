@@ -4,8 +4,8 @@ The check of the Base mempool: transaction validation that turns a submitted tra
 the facts the pool admits (`Checked`), or refuses it, by reading state at one head. A refusal
 is final (`Invalid`) when no later head accepts the same bytes, and retryable (`Retryable`)
 when only this head refuses them: a fork not active yet, gas or a DA footprint above the head's
-block gas limit, a nonce-free window that ends too far after the head, or an account that
-cannot pay.
+block gas limit, a nonce-free window or a predicates' block bound that ends too far after the
+head, or an account that cannot pay.
 
 ## Overview
 
@@ -19,7 +19,7 @@ The work is ordered from cheap to expensive. `Check::shape` is the part that nee
 head nor state: the encoded size is bounded before decoding, the predicate count before
 converting them, then the chain id and the other stateless rules of the type, and last the
 signatures of the sender, the payer and the predicates. `check` runs it first, then the rules
-of the head (forks, gas, DA footprint), then reads state. A node in front of the pool calls
+of the head (the predicates' expiry, forks, gas, DA footprint), then reads state. A node in front of the pool calls
 `shape` alone to refuse what every pool would refuse, without a head. An account the
 transaction charges that cannot pay for it alone at the head is refused for now
 (`Retryable::InsufficientFunds`), before the transaction reaches the pool and before the
@@ -56,7 +56,10 @@ what the builder needs computed once here: its sender, the account that pays its
 sponsor, or else its sender), and its estimated compressed size.
 
 Validity predicates (balance, nonce, masked storage, block number) become pool conditions. A
-storage mask must be one run of bits. The sender's EIP-712 signature over the predicates is
+storage mask must be one run of bits. Predicates must expire (`Validity::check_expiry`): one
+bounds the block number from above, and the tightest bound is neither before the next block
+nor more than `Validity::MAX_EXPIRY_SECS` (60 s) of blocks after it. A missing or passed bound
+is final, a bound too far ahead retryable. The sender's EIP-712 signature over the predicates is
 enforced per `SignatureMode`.
 
 ## Testing

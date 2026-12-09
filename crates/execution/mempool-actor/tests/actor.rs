@@ -17,7 +17,8 @@ use base_mempool_actor::{
     Actor, BuildView, ChainBlock, ChainSource, Later, Mempool, MempoolConfig, Refused, Threads,
     Verdict,
     test_utils::{
-        CHAIN_ID, GWEI, MemoryChain, hash_of, signer, transfer, transfer_with_gas, with_predicates,
+        CHAIN_ID, EXPIRY, GWEI, MemoryChain, hash_of, signer, transfer, transfer_with_gas,
+        with_predicates,
     },
 };
 use base_mempool_check::{
@@ -495,25 +496,31 @@ async fn a_candidate_carries_its_conditions_on_state() {
     let slot = StorageSlot { address: CONTRACT, slot: U256::from(3) };
     let guarded = with_predicates(
         transfer(&signer(0), 0, 2 * GWEI, 2 * GWEI),
-        vec![Predicate::Storage {
-            address: CONTRACT,
-            slot: slot.slot,
-            mask: U256::MAX,
-            op: Op::Eq,
-            value: U256::ZERO,
-        }],
+        vec![
+            Predicate::Storage {
+                address: CONTRACT,
+                slot: slot.slot,
+                mask: U256::MAX,
+                op: Op::Eq,
+                value: U256::ZERO,
+            },
+            EXPIRY,
+        ],
     );
     let plain = transfer(&signer(1), 0, 2 * GWEI, GWEI);
     assert_eq!(mempool.submit(vec![guarded.clone(), plain]).await, vec![Verdict::Held; 2]);
 
     let view = view(&mempool, &chain, chain.tip_hash());
     assert_eq!(view.txs.len(), 2);
-    let preds = &view.txs[0].preds;
     assert_eq!(view.txs[0].tx.hash(), hash_of(&guarded));
-    assert_eq!(preds.len(), 1);
-    assert_eq!(preds[0].key, Key::Storage(slot));
-    assert!(preds[0].holds(U256::ZERO));
-    assert!(!preds[0].holds(U256::from(1)));
+    let [storage] =
+        &view.txs[0].preds.iter().filter(|pred| pred.key != Key::Number).collect::<Vec<_>>()[..]
+    else {
+        panic!("one condition on state: {:?}", view.txs[0].preds);
+    };
+    assert_eq!(storage.key, Key::Storage(slot));
+    assert!(storage.holds(U256::ZERO));
+    assert!(!storage.holds(U256::from(1)));
     assert!(view.txs[1].preds.is_empty());
     stop(mempool, threads);
 }
@@ -575,7 +582,8 @@ async fn the_wake_index_files_each_tx_under_its_first_unmet_state_condition() {
         op: Op::Eq,
         value: U256::from(value),
     };
-    let waits_for = |n: u64, preds: Vec<Predicate>| {
+    let waits_for = |n: u64, mut preds: Vec<Predicate>| {
+        preds.push(EXPIRY);
         with_predicates(transfer(&signer(n), 0, 2 * GWEI, GWEI), preds)
     };
     let backrun = waits_for(0, vec![storage(slot.slot, 1)]);
@@ -1037,7 +1045,7 @@ async fn the_read_table_matches_the_pool_under_racing_inputs() {
                                 op: Op::Eq,
                                 value: U256::from(1),
                             };
-                            with_predicates(tx, vec![waits])
+                            with_predicates(tx, vec![waits, EXPIRY])
                         })
                         .collect();
                     mempool.submit(txs).await;
