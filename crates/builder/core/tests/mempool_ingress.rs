@@ -339,7 +339,8 @@ async fn a_cut_copy_reloads_what_it_missed() -> eyre::Result<()> {
     let alice = funded_signer();
     let txs: Vec<Bytes> = {
         let mut txs = Vec::new();
-        for nonce in 0..20 {
+        // As many as one sender may have pooled, the node's default.
+        for nonce in 0..16 {
             txs.push(transfer(&a.driver, &alice, nonce).await);
         }
         txs
@@ -363,7 +364,7 @@ async fn a_cut_copy_reloads_what_it_missed() -> eyre::Result<()> {
 
     // At most 8 reach B from its outbox; the rest only through a reload from A.
     relay.cut.send_replace(false);
-    eventually("B holds all 20", || {
+    eventually("B holds all 16", || {
         txs.iter().all(|raw| b.status(&hash(raw)) == Some(Status::Ready))
     })
     .await;
