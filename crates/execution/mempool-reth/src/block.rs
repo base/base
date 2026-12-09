@@ -33,14 +33,7 @@ pub struct RethBlock;
 
 impl RethBlock {
     /// Converts `block`, executed into `bundle`, the state changes of that block alone. Pure: it
-    /// reads nothing but its arguments.
-    ///
-    /// The head's rollup fees come from the block's L1 info transaction, which is what its state
-    /// holds once it executed; genesis has none and prices them at zero. Until a build gives the
-    /// next block's timestamp, the pool takes it at its parent's time: the earliest it can be, so
-    /// no window closes early. The next block's rules are read at that time too, so at a fork
-    /// the first block's transactions are checked by the rules before it, and those rules alone
-    /// refuse or allow are caught by the build or wait one block.
+    /// reads nothing but its arguments. The crate's README says where each value comes from.
     pub fn convert(
         block: &RecoveredBlock<BaseBlock>,
         bundle: &BundleState,

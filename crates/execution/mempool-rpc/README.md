@@ -31,50 +31,22 @@ back-pressure. An empty batch answers only `leader`. In `Off` it answers `-32002
 since its last delivered batch; the copy then asks for a reload of its peers' pools
 (`Mempool::ask_reload`).
 
-`base_mempoolSnapshot(after)` serves a page of the mempool, in `On`, once
-it is loaded (`Mempool::is_loaded`), to a starting copy that loads it: the transactions whose
-hash is above `after`, by hash, as `ValidatedTransaction` (`TransactionValidity::from(&Validity)`
-is the inverse of `Validity::from(&TransactionValidity)`), until their JSON reaches
-`MAX_MESSAGE_BYTES`, and `next`, where the next page starts. A page holds at least one
-transaction, so it stays under the 160 MB response a reth node answers. A sender's
-transactions may span pages: the loading copy parks a later nonce until the page with the
-earlier one lands. Off or not loaded yet, it answers
-`-32002`, so a starting copy never loads another starting one, itself included. It hands out
-the whole pool: this API must only be reachable by the other copies and the ingress.
+`base_mempoolSnapshot(after)` serves a starting copy a page of a loaded mempool: the
+transactions whose hash is above `after`, by hash, until their JSON reaches
+`MAX_MESSAGE_BYTES`, and `next`, where the next page starts. Off or not loaded yet, it answers
+`-32002`, so a starting copy never loads another starting one. It hands out the whole pool:
+this API must only be reachable by the other copies and the ingress.
 
 ## Signed validity predicates
 
-`TransactionValidity` carries off-chain predicates separately from the signed Ethereum
-transaction. The transaction signature alone does **not** authorize those predicates.
-Anyone holding the raw transaction can otherwise add a state predicate that delays
-inclusion until their front-run has changed a pool's reserves. This can aid a sandwich
-within the user's on-chain slippage limit; it does not change their signed calldata.
-
-Use the shared `--validity-signature-mode off|verify-if-present|required` option
-on the ingress and builders. Builders default to `off`, the ingress to `verify-if-present`.
-In `off`, unsigned and signed predicates are accepted without signature verification. Supplied signatures, even invalid
-ones, are passed on to the builders; malformed wire encodings and invalid predicate
-parameters are still rejected. On builders the mode covers both
-`base_sendRawTransactionValidity` and `base_insertValidatedTransactionsV2`.
-
-In `off` mode, nodes accept signed clients during rollout, but do not authenticate them.
-Deploy `verify-if-present` to **every** ingress and builder so raw ingress verifies supplied signatures
-while continuing to accept unsigned predicates. Migrate wallets and load clients to
-signing, observe signed/unsigned admission counters, then switch the fleet to `required`.
-At raw ingress, `required` rejects any non-empty predicate batch without valid sender
-authorization. Builder insertion checks signature presence only and trusts the ingress
-to have verified it. Plain transactions need no extra signature.
-Query nodes proxy sidecars unchanged and leave policy to the upstream sequencer.
-
-**Off and optional verification modes are compatibility stages, not sandwich protection.**
-As long as unsigned predicates are accepted, an intermediary can remove a
-signature and submit different unsigned predicates. Do not claim protection
-until **every ingress** and each builder's raw ingress runs `required`,
-each builder's insert policy requires signatures, and `base_insertValidatedTransactionsV2`
-is reachable only by the ingress. A `required` builder alone is not protection:
-an `off` ingress can pass through a dummy signature and modified predicates, which
-the builder's presence-only check will accept. Mixed-mode deployments are rollout
-stages, not an authorization guarantee.
+The transaction signature does not cover its predicates: anyone holding the raw transaction
+could add one that delays inclusion until a front-run lands. The sender signs them separately
+(`validity_signature`), and `--validity-signature-mode off|verify-if-present|required` sets
+what a node accepts. The ingress verifies a supplied signature; builders trust the ingress and
+check only that a signature is present when the mode requires one, so
+`base_insertValidatedTransactionsV2` must be reachable only by the ingress. Predicates are
+protected only once every ingress and builder runs `required`: until then an intermediary can
+strip a signature and send other, unsigned predicates.
 
 ### Wallet signing contract
 
@@ -105,23 +77,9 @@ Retain duplicates. Conjunction permutations produce the same digest; adding,
 removing, or changing a predicate changes it. Evaluation uses its independent
 cheap-first ordering and does not affect the signing contract.
 
-Raw ingress reuses the recovered envelope sender to verify sidecar signatures
-and rejects high-s signatures. Only sender-address secp256k1
-authorization is supported; contract wallets without that key cannot use
-signed sidecars. Deposits and unprotected legacy transactions
-have no chain-bound signing domain and cannot authorize signed predicates.
-Predicates remain builder-side metadata, not on-chain consensus rules: a holder
-can still strip the entire sidecar and submit the underlying plain transaction.
-This feature prevents unauthorized predicate attachment, not all sandwich attacks.
-
-`ValidityAuthorization::validate_recovered` takes the transaction recovered at raw ingress
-(`Recovered<T>`), including at the builder's own `base_sendRawTransactionValidity` endpoint,
-so the sender, chain ID and hash it checks come from one transaction.
-`base_insertValidatedTransactionsV2` trusts the ingress to verify signatures
-and only checks the local mode against signature presence. It does not recover either
-the envelope sender or the sidecar signer again; restrict this endpoint to the ingress. The builder RPC and the peer loader admit a
-sidecar by one rule, `TransactionValidity::admit`: the predicate count limit, then the
-mode against signature presence.
+Only sender-address secp256k1 authorization is supported; deposits and unprotected legacy
+transactions have no chain-bound domain and cannot sign predicates. A holder can still strip
+the whole sidecar and submit the plain transaction.
 
 `txpool.validity_signature.rejected{site,reason}` records bounded rejection reasons
 at `ingress` and `builder`; the builder counts its predicate-count refusals in
