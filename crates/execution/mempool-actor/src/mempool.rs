@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use alloy_primitives::{Address, B256, TxHash, keccak256};
@@ -31,10 +31,6 @@ pub struct MempoolConfig {
     /// Number of check workers. The default takes every core; on a sequencer the node sets it
     /// to leave cores to block execution.
     pub workers: NonZeroUsize,
-    /// Most submission jobs, of up to [`Mempool::ADMIT_BATCH`] transactions, waiting for a
-    /// worker; beyond it submissions wait for room up to [`Mempool::MAX_WAIT`], then are
-    /// answered [`Later::Busy`].
-    pub max_queued_checks: NonZeroUsize,
     /// Most Ready transactions handed to one build.
     pub max_build_txs: usize,
 }
@@ -46,28 +42,7 @@ impl MempoolConfig {
             pool: Config::default(),
             check: CheckConfig::new(chain_id),
             workers: thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
-            max_queued_checks: NonZeroUsize::new(64).expect("nonzero"),
             max_build_txs: 20_000,
-        }
-    }
-}
-
-/// Why a pool may lack transactions its peers hold: see [`Mempool::ask_reload`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReloadCause {
-    /// The node sending transactions lost some for this pool since its last delivered batch.
-    Gap,
-    /// This pool refused transactions for reasons of its own ([`Later::is_local`]), which
-    /// nobody sends again.
-    Shed,
-}
-
-impl ReloadCause {
-    /// Its metric label.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Gap => "gap",
-            Self::Shed => "shed",
         }
     }
 }
@@ -163,9 +138,6 @@ impl Mempool {
     /// Most transactions the actor admits between two looks at its mailbox: one check job.
     pub const ADMIT_BATCH: usize = 100;
 
-    /// Longest [`Self::submit`] waits for room in the check queue.
-    pub const MAX_WAIT: Duration = Duration::from_secs(2);
-
     /// Starts an empty pool at the node's canonical head, its actor thread and its check
     /// workers.
     pub fn start(
@@ -176,7 +148,7 @@ impl Mempool {
         let head = chain.block(tip).ok_or(StartError::TipUnavailable(tip))?;
         let shared = Arc::new(Shared {
             mailbox: Mailbox::default(),
-            checks: CheckQueue::new(config.max_queued_checks),
+            checks: CheckQueue::default(),
             head: Mutex::new(*head.head()),
             table: ReadTable::default(),
             chain,
@@ -220,12 +192,10 @@ impl Mempool {
     /// Checks and admits `txs`; one verdict each, in order. One the pool already holds is
     /// answered [`Verdict::Held`] at once from the read table, so a resubmission, a reload from
     /// a peer or a replay costs a hash lookup, not a check. Batches beyond
-    /// [`Self::ADMIT_BATCH`] are split, and each waits for room in the check queue, up to
-    /// [`Self::MAX_WAIT`] from the call, before it is answered [`Later::Busy`]. The callers keep
-    /// a bounded number of requests in flight, so the wait is their back-pressure.
+    /// [`Self::ADMIT_BATCH`] are split into jobs the workers take in parallel. The callers wait
+    /// for the verdicts before they submit more, so that wait is their back-pressure.
     pub async fn submit(&self, txs: Vec<Submission>) -> Vec<Verdict> {
         let received = Instant::now();
-        let deadline = received + Self::MAX_WAIT;
         let mut verdicts: Vec<Option<Verdict>> = Vec::with_capacity(txs.len());
         let mut unknown = Vec::with_capacity(txs.len());
         for tx in txs {
@@ -243,25 +213,19 @@ impl Mempool {
                 unknown.by_ref().take(Self::ADMIT_BATCH).unzip();
             let (reply, answer) = oneshot::channel();
             let job = CheckJob::Submit { txs: chunk, received, reply };
-            let queued = self.shared.checks.submit(job, deadline).await;
+            let queued = self.shared.checks.submit(job);
             answers.push((indices, queued.ok().map(|()| answer)));
         }
         for (indices, answer) in answers {
-            let chunk = match answer {
-                Some(answer) => answer.await.unwrap_or_default(),
-                None => {
-                    MempoolMetrics::busy().increment(indices.len() as u64);
-                    Vec::new()
-                }
-            };
-            for (index, verdict) in indices.into_iter().zip(chunk) {
+            let Some(answer) = answer else { continue };
+            for (index, verdict) in indices.into_iter().zip(answer.await.unwrap_or_default()) {
                 verdicts[index] = Some(verdict);
             }
         }
-        // What the queue had no room for, or the stopping pool dropped, is busy.
+        // What the stopping pool dropped.
         verdicts
             .into_iter()
-            .map(|verdict| verdict.unwrap_or(Verdict::NotNow(Later::Busy)))
+            .map(|verdict| verdict.unwrap_or(Verdict::NotNow(Later::Stopping)))
             .collect()
     }
 
@@ -352,11 +316,11 @@ impl Mempool {
         MempoolMetrics::loaded().set(1.0);
     }
 
-    /// Asks the node to load its peers' pools again, because this pool may lack transactions
-    /// they hold, for `cause`. Asks nobody waits for yet are kept as one, so a flood of them is
-    /// one reload: see [`Self::reload_asked`].
-    pub fn ask_reload(&self, cause: ReloadCause) {
-        MempoolMetrics::reload_requests(cause.label()).increment(1);
+    /// Asks the node to load its peers' pools again, because the node sending transactions lost
+    /// some for this pool since its last delivered batch. Asks nobody waits for yet are kept as
+    /// one, so a flood of them is one reload: see [`Self::reload_asked`].
+    pub fn ask_reload(&self) {
+        MempoolMetrics::reload_requests().increment(1);
         self.shared.reload.notify_one();
     }
 
@@ -387,7 +351,7 @@ impl Mempool {
         self.shared.mailbox.audit()
     }
 
-    /// Stops the actor and the workers; queued requests are answered as if busy.
+    /// Stops the actor and the workers; queued requests are answered [`Later::Stopping`].
     pub fn stop(&self) {
         self.shared.stop();
     }

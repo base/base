@@ -213,7 +213,7 @@ async fn once_on_a_bounded_soak_includes_every_valid_transaction_and_drains() ->
         assert_eq!(mempool.get(hash).map(|record| record.status), Some(Status::Parked));
     }
     assert!(mempool.audit().expect("the pool runs").is_ok());
-    let health = ["alerts", "resyncs", "rewinds", "busy", "build_parent_unknown"];
+    let health = ["alerts", "resyncs", "rewinds", "build_parent_unknown"];
     for (series, value) in series("reth_mempool_") {
         if health.iter().any(|name| series.starts_with(&format!("reth_mempool_{name}"))) {
             let grown = value - before.get(&series).copied().unwrap_or_default();

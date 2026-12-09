@@ -15,12 +15,9 @@ base_metrics::define_metrics! {
     #[describe("Pooled transactions, by status")]
     #[label(name = "status", default = ["ready", "parked"])]
     txs: gauge,
-    #[describe("Submitted transactions answered busy because the check queue stayed full for the longest wait")]
-    busy: counter,
     #[describe("1 once the pool loaded a peer's pool at start, or found none to load from; 0 before")]
     loaded: gauge,
-    #[describe("Reloads of the peers' pools this pool asked for, by cause: a gap the sending node reported, or transactions it shed itself (busy, state, head moving). Asks during a reload or its cooldown make one more reload")]
-    #[label(name = "cause", default = ["gap", "shed"])]
+    #[describe("Reloads of the peers' pools this pool asked for, after the sending node reported a gap. Asks during a reload or its cooldown make one more reload")]
     reload_requests: counter,
     #[describe("Seconds the pool takes to offer a transaction to builds: from its submission to its admission as Ready. Parked transactions are left out: they wait on the chain")]
     ready_latency: histogram,

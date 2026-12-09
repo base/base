@@ -29,9 +29,7 @@ pub struct IngressConfig {
 /// Timeouts and the outbox bound. Constants in production; tests shorten them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Longest a user waits for the leader's verdict.
-    pub verdict: Duration,
-    /// Longest one call to a copy may take; above the copy's own 2 s wait for room.
+    /// Longest one call to a copy may take.
     pub request: Duration,
     /// How long a copy may go without a call: an idle copy gets an empty batch, which keeps the
     /// leader known.
@@ -46,7 +44,6 @@ pub struct Limits {
 impl Limits {
     /// The production limits.
     pub const DEFAULT: Self = Self {
-        verdict: Duration::from_secs(3),
         request: Duration::from_secs(5),
         ping: Duration::from_millis(500),
         retry: Duration::from_millis(200),

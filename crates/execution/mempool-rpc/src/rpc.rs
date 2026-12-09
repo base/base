@@ -8,7 +8,7 @@ use std::{
 };
 
 use alloy_primitives::{Address, TxHash, keccak256};
-use base_mempool_actor::{Mempool, MempoolMode, ReloadCause, Verdict};
+use base_mempool_actor::{Mempool, MempoolMode, Verdict};
 use base_mempool_check::ValiditySignatureMode;
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -56,14 +56,11 @@ const RESOURCE_UNAVAILABLE: i32 = -32002;
 #[rpc(server, namespace = "base")]
 pub trait BuilderApi {
     /// Answers up to [`MAX_VALIDATED_INSERT_BATCH`] pre-validated transactions from the mempool:
-    /// one verdict per transaction, in order, and whether this copy's sequencer leads. Waits for
-    /// room in the mempool's checks rather than answering busy, so a caller keeps few batches in
-    /// flight. An empty batch answers only whether it leads.
+    /// one verdict per transaction, in order, and whether this copy's sequencer leads. An empty
+    /// batch answers only whether it leads.
     ///
     /// `gap` says the caller lost transactions for this copy since its last delivered batch.
-    /// The copy then loads its peers' pools again, and so it does when it answers a transaction
-    /// `notNow` for a reason of its own (busy, state, head moving), since no caller resends
-    /// those to a copy that does not lead.
+    /// The copy then loads its peers' pools again.
     ///
     /// Only in `--mempool.mode on`. Fails as a whole otherwise, for an oversized batch, or when
     /// any entry does not deserialize as a `ValidatedTransaction`.
@@ -154,17 +151,10 @@ impl BuilderApiServer for BuilderApiImpl {
                 None::<()>,
             ));
         };
-        let answers = self.submit(mempool, txs).await;
-        let shed = answers
-            .iter()
-            .any(|answer| matches!(answer, Ok(Verdict::NotNow(why)) if why.is_local()));
         if gap {
-            mempool.ask_reload(ReloadCause::Gap);
-        } else if shed && !self.leader.load(Ordering::Relaxed) {
-            // A follower's verdicts reach nobody, so what it sheds is lost unless it reloads.
-            // The leader's reach users, who retry; a reload would only load it more.
-            mempool.ask_reload(ReloadCause::Shed);
+            mempool.ask_reload();
         }
+        let answers = self.submit(mempool, txs).await;
         let verdicts = answers
             .into_iter()
             .map(|answer| match answer {
@@ -214,8 +204,7 @@ impl BuilderApiImpl {
     }
 
     /// Answers `txs` from the mempool, in order, and records each answer: the mempool's verdict,
-    /// or the error of a transaction this RPC refuses before the mempool sees it. It waits for
-    /// room in the mempool's checks instead of answering busy.
+    /// or the error of a transaction this RPC refuses before the mempool sees it.
     async fn submit(
         &self,
         mempool: &Mempool,
@@ -412,14 +401,11 @@ mod tests {
         assert_eq!(error.code(), RESOURCE_UNAVAILABLE);
     }
 
-    /// v2 asks the mempool to reload its peers' pools on a reported gap, or when a follower
-    /// sheds a transaction for a reason of its own; not for a refusal every copy gives alike,
-    /// nor for what the leader sheds.
+    /// v2 asks the mempool to reload its peers' pools on a reported gap, not for a refusal
+    /// every copy gives alike.
     #[tokio::test]
-    async fn v2_asks_for_a_reload_on_a_gap_or_what_a_follower_sheds() {
-        let leader = Arc::new(AtomicBool::new(false));
-        let (handler, mempool, threads) = on(ValiditySignatureMode::Off);
-        let handler = handler.with_leader(Arc::clone(&leader));
+    async fn v2_asks_for_a_reload_on_a_gap() {
+        let (handler, mempool, _threads) = on(ValiditySignatureMode::Off);
         let asked = || tokio::time::timeout(Duration::from_millis(100), mempool.reload_asked());
         let alice = signer(0);
         let unfunded = ValidatedTransaction {
@@ -427,23 +413,11 @@ mod tests {
             raw: transfer(&alice, 0, 2 * GWEI, GWEI).raw,
             validity: TransactionValidity::default(),
         };
-        let not_now = |verdict: WireVerdict| {
-            let WireVerdict::NotNow(why) = verdict else { panic!("notNow: {verdict:?}") };
-            why
-        };
 
-        assert!(not_now(verdict(&handler, unfunded.clone()).await).contains("insufficient funds"));
+        assert!(reached_the_mempool(&verdict(&handler, unfunded).await));
         assert!(asked().await.is_err(), "every copy refuses it alike");
         handler.insert_validated_transactions_v2(Vec::new(), true).await.unwrap();
         assert!(asked().await.is_ok(), "a gap asks");
-
-        mempool.stop();
-        threads.join().unwrap();
-        assert!(not_now(verdict(&handler, unfunded.clone()).await).contains("busy"));
-        assert!(asked().await.is_ok(), "a stopped mempool sheds what it gets");
-        leader.store(true, Ordering::Relaxed);
-        assert!(not_now(verdict(&handler, unfunded).await).contains("busy"));
-        assert!(asked().await.is_err(), "the leader's users retry what it sheds");
     }
 
     #[tokio::test]

@@ -50,9 +50,8 @@ use tokio::{
 };
 use url::Url;
 
-/// Limits short enough for tests: a verdict is awaited 200 ms, a call 400 ms.
+/// Limits short enough for tests: a call takes at most 400 ms.
 const LIMITS: Limits = Limits {
-    verdict: Duration::from_millis(200),
     request: Duration::from_millis(400),
     ping: Duration::from_millis(50),
     retry: Duration::from_millis(20),
@@ -305,7 +304,7 @@ async fn without_a_leader_the_user_hears_unknown_at_once() {
     let error = send(&connect(&ingress), &tx(0)).await.unwrap_err();
     assert_eq!((error.code(), status(&error).as_str()), (-32002, "unknown"));
     assert_eq!(reason(&error), "no_leader");
-    assert!(started.elapsed() < LIMITS.verdict, "the follower's answer says it does not lead");
+    assert!(started.elapsed() < LIMITS.request, "the follower's answer says it does not lead");
     assert!(until(|| follower.script.received().len() == 1).await, "the follower holds it");
 }
 
@@ -314,7 +313,7 @@ async fn every_leader_over_its_bytes_is_no_leader_at_once() {
     let leader = Fake::start("a", true).await;
     leader.script.hang.store(true, Ordering::Relaxed);
     let size = encoded_len(tx(0));
-    let limits = Limits { outbox_bytes: size, verdict: Duration::from_secs(2), ..LIMITS };
+    let limits = Limits { outbox_bytes: size, ..LIMITS };
     let ingress = ingress(&[&leader], &[], limits).await;
     let client = connect(&ingress);
 
@@ -326,7 +325,7 @@ async fn every_leader_over_its_bytes_is_no_leader_at_once() {
     let started = Instant::now();
     let error = send(&client, &tx(1)).await.unwrap_err();
     assert_eq!(reason(&error), "no_leader");
-    assert!(started.elapsed() < limits.verdict);
+    assert!(started.elapsed() < limits.request);
     drop(first);
 }
 
@@ -541,21 +540,18 @@ async fn a_full_outbox_drops_for_that_copy_only_and_frees_once_sent() {
 }
 
 #[tokio::test]
-async fn a_leader_too_slow_answers_unknown_and_the_same_bytes_are_safe_to_resend() {
+async fn a_leader_slower_than_a_call_answers_unknown_and_the_same_bytes_are_safe_to_resend() {
     let leader = Fake::start("a", true).await;
-    leader.script.delay_ms.store(300, Ordering::Relaxed);
+    leader.script.delay_ms.store(2 * LIMITS.request.as_millis() as u64, Ordering::Relaxed);
     let ingress = ingress(&[&leader], &[], LIMITS).await;
     let client = connect(&ingress);
     let raw = tx(0);
-    let started = Instant::now();
     let error = send(&client, &raw).await.unwrap_err();
     assert_eq!((error.code(), status(&error).as_str()), (-32002, "unknown"));
-    assert_eq!(reason(&error), "timeout", "the leader answered, too late");
-    assert!(started.elapsed() >= LIMITS.verdict);
+    assert_eq!(reason(&error), "no_leader", "its call timed out");
     assert!(error.message().contains("resubmitting the same bytes is safe"));
 
     leader.script.delay_ms.store(0, Ordering::Relaxed);
-    assert!(until(|| leader.script.received().len() == 1).await);
     assert_eq!(send(&client, &raw).await, Ok(keccak256(&raw)));
 }
 
@@ -627,7 +623,7 @@ async fn stopping_delivers_every_outbox_first() {
 
     let started = Instant::now();
     ingress.stop().await;
-    assert!(started.elapsed() < LIMITS.verdict + LIMITS.request);
+    assert!(started.elapsed() < 2 * LIMITS.request);
     let hashes: Vec<TxHash> = txs.iter().map(keccak256).collect();
     assert_eq!(observer.script.received(), hashes, "every item, in order");
     assert!(tokio::net::TcpStream::connect(addr).await.is_err(), "the server is gone");
@@ -701,8 +697,7 @@ async fn large_transactions_leave_in_batches_a_copy_accepts() {
     // The copy's first call, a ping, takes 4 s: everything waits in its outbox meanwhile, about
     // 12 megabytes, and then leaves in batches as large as the bounds allow.
     observer.script.delay_ms.store(4_000, Ordering::Relaxed);
-    let limits =
-        Limits { verdict: Duration::from_secs(2), request: Duration::from_secs(5), ..LIMITS };
+    let limits = Limits { request: Duration::from_secs(5), ..LIMITS };
     let ingress = ingress(&[&leader], &[&observer], limits).await;
     let client = connect(&ingress);
     let predicates: Vec<ValidityPredicate> = (0..64)

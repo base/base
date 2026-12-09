@@ -76,10 +76,9 @@ impl MempoolFlag {
 /// itself, is skipped. With no peer, or none that serves, the pool starts empty.
 ///
 /// Once loaded, it loads again each time the pool asks for it ([`Mempool::ask_reload`]): when
-/// the node sending transactions reports it lost some for this copy, or this copy shed some
-/// itself. A transaction the pool holds is answered at once, so a reload checks only what the
-/// pool lacks. After each reload it rests for [`Self::RELOAD_COOLDOWN`]; asks meanwhile make one
-/// more reload after it.
+/// the node sending transactions reports it lost some for this copy. A transaction the pool
+/// holds is answered at once, so a reload checks only what the pool lacks. After each reload it
+/// rests for [`Self::RELOAD_COOLDOWN`]; asks meanwhile make one more reload after it.
 ///
 /// A loaded transaction starts its validity lifetime and flips afresh, as a resent one does.
 #[derive(Debug)]

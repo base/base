@@ -50,8 +50,6 @@ pub enum Refusal {
     Final(String),
     /// The leader refused it for now; the same bytes may be accepted later.
     NotNow(String),
-    /// No verdict in time: the leader may still hold it.
-    Timeout,
     /// No copy answered as the leader: none leads at the moment, or none that may lead could
     /// take it.
     NoLeader,
@@ -71,7 +69,6 @@ impl Refusal {
             Self::Invalid(_) => "invalid",
             Self::Final(_) => "final",
             Self::NotNow(_) => "not_now",
-            Self::Timeout => "timeout",
             Self::NoLeader => "no_leader",
         }
     }
@@ -85,7 +82,6 @@ impl fmt::Display for Refusal {
                 write!(f, "transaction rejected: {reason}")
             }
             Self::NotNow(reason) => write!(f, "{reason}; retry later"),
-            Self::Timeout => write!(f, "no verdict in time: {held}"),
             Self::NoLeader => write!(f, "no copy answered as the leader: {held}"),
         }
     }
@@ -99,9 +95,7 @@ impl From<Refusal> for ErrorObjectOwned {
                 (Refusal::REJECTED, "final", reason)
             }
             Refusal::NotNow(reason) => (Refusal::LATER, "notNow", reason),
-            Refusal::Timeout | Refusal::NoLeader => {
-                (Refusal::UNKNOWN, "unknown", refusal.label().to_owned())
-            }
+            Refusal::NoLeader => (Refusal::UNKNOWN, "unknown", refusal.label().to_owned()),
         };
         Self::owned(code, message, Some(json!({ "status": status, "reason": reason })))
     }
@@ -109,7 +103,9 @@ impl From<Refusal> for ErrorObjectOwned {
 
 impl Ingress {
     /// Submits `raw` with `validity`: refuses what needs no state to refuse, sends the rest to
-    /// every copy, and answers with the first verdict of a copy that leads.
+    /// every copy, and answers with the first verdict of a copy that leads, or once every copy
+    /// that may lead has let the transaction go: it answered without leading, or its call
+    /// failed. A copy that cannot be reached keeps the transaction while it retries.
     pub async fn submit(
         &self,
         raw: Bytes,
@@ -154,12 +150,11 @@ impl Ingress {
             copy.send(hash, &tx, &reply);
         }
         drop(reply);
-        match tokio::time::timeout(self.limits.verdict, verdicts.recv()).await {
-            Ok(Some(WireVerdict::Held)) => Ok(hash),
-            Ok(Some(WireVerdict::NotNow(reason))) => Err(Refusal::NotNow(reason)),
-            Ok(Some(WireVerdict::Final(reason))) => Err(Refusal::Final(reason)),
-            Ok(None) => Err(Refusal::NoLeader),
-            Err(_) => Err(Refusal::Timeout),
+        match verdicts.recv().await {
+            Some(WireVerdict::Held) => Ok(hash),
+            Some(WireVerdict::NotNow(reason)) => Err(Refusal::NotNow(reason)),
+            Some(WireVerdict::Final(reason)) => Err(Refusal::Final(reason)),
+            None => Err(Refusal::NoLeader),
         }
     }
 }

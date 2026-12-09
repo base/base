@@ -24,14 +24,12 @@ signature it carries (`Validity::from(&TransactionValidity)`).
 `base_insertValidatedTransactionsV2(txs, gap)` answers only in `On`, with an `InsertResponse`:
 `leader`, whether this copy's sequencer leads as the leadership probe last read it
 (`with_leader`), and one `WireVerdict` per transaction, `{"status": "held"}`, or `notNow` or
-`final` with its `reason`. What the RPC's own checks refuse is `final`. It waits for room in
-the mempool's checks instead of answering busy, so its caller's requests in flight are the
+`final` with its `reason`. What the RPC's own checks refuse is `final`. The call returns once
+the mempool answered every transaction, so its caller's requests in flight are the
 back-pressure. An empty batch answers only `leader`. In `Off` it answers `-32002`.
 `gap: true` says the caller lost transactions for this copy
 since its last delivered batch; the copy then asks for a reload of its peers' pools
-(`Mempool::ask_reload`), and so it does when it answers a transaction `notNow` for a reason of
-its own (busy, a failed state read, a head that kept moving), which no caller resends to a copy
-that does not lead.
+(`Mempool::ask_reload`).
 
 `base_mempoolSnapshot(after, limit)` serves a page of the mempool, in `On`, once
 it is loaded (`Mempool::is_loaded`), to a starting copy that loads it: the transactions of the
