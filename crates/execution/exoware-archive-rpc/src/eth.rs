@@ -15,11 +15,20 @@
 //! is never pruned history (the node keeps every canonical header), so it keeps the node's
 //! answer without a store call.
 
-use std::sync::Arc;
+use std::{
+    num::NonZeroUsize,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
+use alloy_consensus::BlockHeader;
 use alloy_eips::{BlockId, BlockNumberOrTag};
-use alloy_primitives::{Address, B256, Bytes, U256};
-use alloy_rpc_types_eth::{Filter, FilterBlockOption, Index, error::EthRpcErrorCode};
+use alloy_primitives::{Address, B256, Bytes, U64, U256};
+use alloy_rpc_types_eth::{
+    FeeHistory, Filter, FilterBlockOption, FilterId, Index, error::EthRpcErrorCode,
+};
 use alloy_serde::JsonStorageKey;
 use base_common_consensus::BaseTxEnvelope;
 use base_common_rpc_types::{
@@ -27,14 +36,16 @@ use base_common_rpc_types::{
     BaseTransactionRequest, Transaction,
 };
 use base_execution_base_tx_rpc::TxBaseEthApiOverrideServer;
-use base_exoware_archive::{ArchiveError, Family, LogFilter};
+use base_exoware_archive::{ArchiveError, ExecutionState, Family, LogFilter};
+use futures::{StreamExt, TryStreamExt};
 use jsonrpsee::{
     core::{RpcResult, async_trait},
     proc_macros::rpc,
     types::{ErrorObjectOwned, error::INVALID_PARAMS_CODE},
 };
-use reth_rpc_eth_api::{EngineEthFilter, EthApiServer, QueryLimits};
-use reth_rpc_eth_types::EthApiError;
+use lru::LruCache;
+use reth_rpc_eth_api::{EngineEthFilter, EthApiServer, EthFilterApiServer, QueryLimits};
+use reth_rpc_eth_types::{EthApiError, fee_history::calculate_reward_percentiles_for_block};
 use reth_storage_api::errors::provider::ProviderError;
 use tracing::debug;
 
@@ -129,6 +140,27 @@ pub trait ArchiveEthApi {
     /// `eth_getCode`.
     #[method(name = "getCode")]
     async fn code(&self, address: Address, block: Option<BlockId>) -> RpcResult<Bytes>;
+
+    /// `eth_feeHistory`.
+    #[method(name = "feeHistory")]
+    async fn fee_history(
+        &self,
+        block_count: U64,
+        newest_block: BlockNumberOrTag,
+        reward_percentiles: Option<Vec<f64>>,
+    ) -> RpcResult<FeeHistory>;
+
+    /// `eth_newFilter`.
+    #[method(name = "newFilter")]
+    async fn new_filter(&self, filter: Filter) -> RpcResult<FilterId>;
+
+    /// `eth_getFilterLogs`.
+    #[method(name = "getFilterLogs")]
+    async fn filter_logs(&self, id: FilterId) -> RpcResult<Vec<BaseLogResponse>>;
+
+    /// `eth_uninstallFilter`.
+    #[method(name = "uninstallFilter")]
+    async fn uninstall_filter(&self, id: FilterId) -> RpcResult<bool>;
 }
 
 /// The node's `eth_` handler with Base response types.
@@ -320,6 +352,12 @@ impl<T: reth_transaction_pool::TransactionPool + std::fmt::Debug + 'static> Pend
     }
 }
 
+/// Log filters [`ArchiveEth`] remembers for `eth_getFilterLogs`, least recently used first out.
+pub const LOG_FILTERS: NonZeroUsize = NonZeroUsize::new(4_096).expect("non-zero");
+
+/// Blocks an archived `eth_feeHistory` reads per request, and requests it keeps in flight.
+pub const FEE_HISTORY_CHUNK: (u64, usize) = (32, 4);
+
 /// Local-first, archive-on-prune implementation of [`ArchiveEthApiServer`].
 #[derive(Debug)]
 pub struct ArchiveEth<Eth, F, N, P> {
@@ -342,12 +380,16 @@ pub struct ArchiveEth<Eth, F, N, P> {
     pub retention: RetentionCache,
     /// The node's transaction pool.
     pub pool: Arc<dyn PendingPool>,
+    /// The criteria of the log filters installed through this handler, by id, so that
+    /// `eth_getFilterLogs` over pruned blocks can be answered as `eth_getLogs`. The node's
+    /// filter handler keeps the filters themselves and decides whether an id exists.
+    pub log_filters: Mutex<LruCache<FilterId, Filter>>,
 }
 
 impl<Eth, F, N, P> ArchiveEth<Eth, F, N, P>
 where
     Eth: LocalEthApi,
-    F: EngineEthFilter<BaseLogResponse>,
+    F: EngineEthFilter<BaseLogResponse> + EthFilterApiServer<Transaction, BaseLogResponse>,
     N: TxBaseEthApiOverrideServer,
     P: ArchiveProvider,
 {
@@ -426,7 +468,8 @@ where
     /// Runs `read` inside one archive request within the request budget.
     pub async fn archive_request<T>(
         &self,
-        read: impl AsyncFnOnce(
+        read: impl Clone
+        + AsyncFnOnce(
             &crate::NodeArchiveReader<P>,
             &base_exoware_archive::ArchiveRequest<base_exoware_archive::ExowareSession>,
         ) -> Result<T, ArchiveError>,
@@ -462,20 +505,20 @@ where
     /// Resolves a transaction hash the node cannot place in the archive and reads its block.
     /// Resolution is marked as soon as a valid locator decodes.
     pub async fn archived_transaction(&self, hash: B256) -> HashLookup<(PreparedBlock, usize)> {
-        let mut resolved = false;
+        let resolved = AtomicBool::new(false);
         let outcome = self
             .archive_request(async |reader, request| {
                 let Some((number, index)) = reader.locate_transaction_in(request, hash).await?
                 else {
                     return Ok(None);
                 };
-                resolved = true;
+                resolved.store(true, Ordering::Relaxed);
                 reader.transaction_at_in(request, hash, number, index).await?;
                 Ok(Some((reader.block_in(request, number).await?, index as usize)))
             })
             .await
             .map(|found| found.map(|(block, index)| (self.converter.prepare(block), index)));
-        ArchiveHandle::<P>::classify(outcome, resolved)
+        ArchiveHandle::<P>::classify(outcome, resolved.into_inner())
     }
 
     /// Index of transaction `hash` in an archived block.
@@ -712,7 +755,8 @@ where
     /// Runs one state read against the archive, mapping errors to 4444.
     pub async fn archived_state<T>(
         &self,
-        read: impl AsyncFnOnce(
+        read: impl Clone
+        + AsyncFnOnce(
             &crate::NodeArchiveReader<P>,
             &base_exoware_archive::ArchiveRequest<base_exoware_archive::ExowareSession>,
         ) -> Result<T, ArchiveError>,
@@ -791,6 +835,75 @@ where
         };
         let logs = self.archived_log_range(filter, number, number, None).await?;
         check(logs).map_err(ArchiveRpcBoundary::error)
+    }
+
+    /// Serves `eth_feeHistory` with reward `percentiles` after the node refused pruned blocks
+    /// or receipts. The node answers the header part (headers are never pruned) with reth's
+    /// own block-count rules; the rewards of each block it covers are computed as reth does,
+    /// from the node's block and receipts while it holds them and from the archive below that.
+    pub async fn archived_fee_history(
+        &self,
+        block_count: U64,
+        newest_block: BlockNumberOrTag,
+        percentiles: Vec<f64>,
+    ) -> RpcResult<FeeHistory> {
+        let mut history =
+            EthApiServer::fee_history(&self.eth, block_count, newest_block, None).await?;
+        let first = history.oldest_block;
+        let last = first + history.gas_used_ratio.len() as u64;
+        let first_local = self.fresh_retention().first_complete().clamp(first, last);
+        let chunks = (first..first_local).step_by(FEE_HISTORY_CHUNK.0 as usize).map(|from| {
+            let to = (from + FEE_HISTORY_CHUNK.0).min(first_local) - 1;
+            let percentiles = &percentiles;
+            async move {
+                let blocks = self
+                    .archive_request(async |reader, request| {
+                        reader.blocks_with_receipts_in(request, from, to).await
+                    })
+                    .await?;
+                Ok::<_, ArchiveError>(
+                    blocks
+                        .iter()
+                        .map(|(header, body, receipts)| {
+                            calculate_reward_percentiles_for_block(
+                                percentiles,
+                                header.base_fee_per_gas().unwrap_or_default(),
+                                &body.transactions,
+                                receipts,
+                            )
+                            .unwrap_or_default()
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }
+        });
+        let mut rewards: Vec<Vec<u128>> = futures::stream::iter(chunks)
+            .buffered(FEE_HISTORY_CHUNK.1)
+            .map_ok(|chunk| futures::stream::iter(chunk.into_iter().map(Ok)))
+            .try_flatten()
+            .try_collect()
+            .await
+            .map_err(ArchiveRpcBoundary::error)?;
+        for number in first_local..last {
+            let block = self.provider.block_by_number(number);
+            let receipts = self.provider.receipts_by_block(number.into());
+            let (Ok(Some(block)), Ok(Some(receipts))) = (block, receipts) else {
+                return Err(ArchiveRpcBoundary::error(ArchiveError::Local {
+                    reason: format!("block {number} or its receipts are not on the node"),
+                }));
+            };
+            rewards.push(
+                calculate_reward_percentiles_for_block(
+                    &percentiles,
+                    block.header.base_fee_per_gas().unwrap_or_default(),
+                    &block.body.transactions,
+                    &receipts,
+                )
+                .unwrap_or_default(),
+            );
+        }
+        history.reward = Some(rewards);
+        Ok(history)
     }
 
     /// Serves `eth_getLogs` after the node refused pruned receipts. Blocks below the node's
@@ -896,7 +1009,7 @@ where
 impl<Eth, F, N, P> ArchiveEthApiServer for ArchiveEth<Eth, F, N, P>
 where
     Eth: LocalEthApi,
-    F: EngineEthFilter<BaseLogResponse>,
+    F: EngineEthFilter<BaseLogResponse> + EthFilterApiServer<Transaction, BaseLogResponse>,
     N: TxBaseEthApiOverrideServer,
     P: ArchiveProvider,
 {
@@ -1073,7 +1186,7 @@ where
         };
         self.archived_state(async |reader, request| {
             Ok(reader
-                .account_at_in(request, address, number)
+                .account_at_cached(request, &ExecutionState::unprefetched(number), address)
                 .await?
                 .map(|a| a.balance)
                 .unwrap_or_default())
@@ -1098,7 +1211,8 @@ where
         };
         let key = slot.as_b256();
         self.archived_state(async |reader, request| {
-            Ok(B256::from(reader.storage_at_in(request, address, key, number).await?))
+            let state = ExecutionState::unprefetched(number);
+            Ok(B256::from(reader.storage_at_cached(request, &state, address, key).await?))
         })
         .await
     }
@@ -1136,7 +1250,7 @@ where
         self.archived_state(async |reader, request| {
             Ok(U256::from(
                 reader
-                    .account_at_in(request, address, number)
+                    .account_at_cached(request, &ExecutionState::unprefetched(number), address)
                     .await?
                     .map(|a| a.nonce)
                     .unwrap_or_default(),
@@ -1159,6 +1273,55 @@ where
             reader.code_at_in(request, address, number).await
         })
         .await
+    }
+
+    async fn fee_history(
+        &self,
+        block_count: U64,
+        newest_block: BlockNumberOrTag,
+        reward_percentiles: Option<Vec<f64>>,
+    ) -> RpcResult<FeeHistory> {
+        let local = EthApiServer::fee_history(
+            &self.eth,
+            block_count,
+            newest_block,
+            reward_percentiles.clone(),
+        )
+        .await;
+        match (&local, reward_percentiles) {
+            (Err(err), Some(percentiles)) if ArchiveRpcBoundary::is_pruned(err) => {
+                debug!("node refused fee history over pruned blocks; reading the archive");
+                self.archived_fee_history(block_count, newest_block, percentiles).await
+            }
+            _ => local,
+        }
+    }
+
+    async fn new_filter(&self, filter: Filter) -> RpcResult<FilterId> {
+        let id = EthFilterApiServer::new_filter(&self.filter, filter.clone()).await?;
+        self.log_filters.lock().unwrap_or_else(PoisonError::into_inner).put(id.clone(), filter);
+        Ok(id)
+    }
+
+    /// The node's answer, unless it refused pruned receipts for a log filter installed here:
+    /// then the filter's logs are served exactly as `eth_getLogs` serves them.
+    async fn filter_logs(&self, id: FilterId) -> RpcResult<Vec<BaseLogResponse>> {
+        let local = EthFilterApiServer::filter_logs(&self.filter, id.clone()).await;
+        let Err(err) = &local else { return local };
+        if !ArchiveRpcBoundary::is_pruned(err) {
+            return local;
+        }
+        let filter =
+            self.log_filters.lock().unwrap_or_else(PoisonError::into_inner).get(&id).cloned();
+        match filter {
+            Some(filter) => ArchiveEthApiServer::logs(self, filter).await,
+            None => local,
+        }
+    }
+
+    async fn uninstall_filter(&self, id: FilterId) -> RpcResult<bool> {
+        self.log_filters.lock().unwrap_or_else(PoisonError::into_inner).pop(&id);
+        EthFilterApiServer::uninstall_filter(&self.filter, id).await
     }
 }
 

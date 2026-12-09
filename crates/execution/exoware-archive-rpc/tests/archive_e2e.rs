@@ -262,8 +262,10 @@ fn number_requests(
         ));
         out.extend(execution_requests(*number, *hash, contract));
     }
+    let last = format!("0x{:x}", blocks.last().expect("blocks").0);
+    out.push(("eth_feeHistory", json!(["0x4", last, [10.0, 50.0, 90.0]])));
+    out.push(("eth_feeHistory", json!([format!("0x{:x}", blocks.len()), last, [25.0]])));
     if with_range_logs {
-        let last = format!("0x{:x}", blocks.last().expect("blocks").0);
         out.push(("eth_getLogs", json!([{ "fromBlock": "0x1", "toBlock": last }])));
         out.push((
             "eth_getLogs",
@@ -788,9 +790,11 @@ async fn execution_paused_across_an_archive_prune_is_refused() {
             call_budget: Duration::from_secs(120),
             trace_budget: Duration::from_secs(120),
             prefetch_bytes: base_exoware_archive::DEFAULT_PREFETCH_BYTES,
-            recipients: Arc::new(std::sync::Mutex::new(lru::LruCache::new(
+            speculative_passes: base_exoware_archive_rpc::DEFAULT_SPECULATIVE_PASSES,
+            blocks: Arc::new(std::sync::Mutex::new(lru::LruCache::new(
                 base_exoware_archive_rpc::RECENT_BLOCKS,
             ))),
+            evm_config: base_execution_evm::BaseEvmConfig::base(Arc::clone(&chain_spec)),
         };
         let bob_posting = ArchiveKey::state(&StateKey::account(Account::Bob.address()), 0);
         assert!(
@@ -809,7 +813,7 @@ async fn execution_paused_across_an_archive_prune_is_refused() {
             "the node refuses state at block 2, got {local:?}"
         );
         let started = std::time::Instant::now();
-        let PrunedState { state, conclude, deadline } =
+        let PrunedState { state, conclude, deadline, .. } =
             history.state_at(number, hash, ExecutionKind::Call, started).await.expect("archived state opens");
         assert_eq!(
             deadline,
@@ -1197,6 +1201,23 @@ async fn pruned_node_parity(scenario: Scenario) {
     for ((method, params), before) in requests.iter().zip(&expected) {
         let after = call(&client, method, params.clone()).await;
         assert_eq!(&after, before, "{name}: {method} {params} must match the pre-pruning response");
+    }
+
+    // A log filter installed after pruning returns what `eth_getLogs` returned before.
+    if scenario.max_logs.is_none() {
+        let filter = json!([{
+            "fromBlock": "0x1",
+            "toBlock": format!("0x{ACTIVE_BLOCKS:x}"),
+            "address": contract
+        }]);
+        let id = call(&client, "eth_newFilter", filter).await;
+        let logs = call(&client, "eth_getFilterLogs", json!([id])).await;
+        assert_eq!(
+            logs,
+            Value::Array(active_logs.clone()),
+            "{name}: filter logs over pruned blocks"
+        );
+        assert_eq!(call(&client, "eth_uninstallFilter", json!([id])).await, json!(true));
     }
 
     // Split logs: archived and retained matches, in order, with no gap.

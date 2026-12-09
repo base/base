@@ -66,6 +66,8 @@ pub struct PrunedState {
     pub conclude: BoxFuture<'static, Result<(), PrunedHistoryError>>,
     /// When the whole execution, from its start through its conclusion, must be done.
     pub deadline: Instant,
+    /// Guessed state for passes of the same execution run ahead of it, if the hook offers it.
+    pub speculator: Option<Arc<dyn Speculator>>,
 }
 
 impl fmt::Debug for PrunedState {
@@ -74,6 +76,21 @@ impl fmt::Debug for PrunedState {
         f.debug_struct("PrunedState").field("deadline", &self.deadline).finish_non_exhaustive()
     }
 }
+
+/// Guessed state for speculative passes of an execution over pruned state. A pass is the
+/// same execution run over state that answers at once (with guesses where the real value is
+/// not known yet) and starts the real reads it meets in the background, so the real execution,
+/// running at the same time, finds them in flight or done instead of making them one by one.
+/// A pass's result is thrown away; only the reads it starts matter.
+pub trait Speculator: Send + Sync + 'static {
+    /// State for the next pass, after the reads started by the previous one settled; `None`
+    /// once the execution concluded, the previous pass started no new read, or enough passes
+    /// ran. Blocks, so it is called from a blocking thread.
+    fn next_pass(&self) -> Option<StateProviderBox>;
+}
+
+/// An execution run again as a speculative pass (see [`Speculator`]).
+pub type SpeculativePass<Api> = Arc<dyn Fn(Api, StateCacheDb) + Send + Sync>;
 
 /// What an execution over pruned state does, which decides its budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -295,6 +312,23 @@ where
         F: FnOnce(Self, StateCacheDb) -> Result<R, <Self as EthApiTypes>::Error> + Send + 'static,
         R: Send + 'static,
     {
+        self.speculative_execution_task(at, kind, f, None)
+    }
+
+    /// [`Self::execution_task`] that, over the hook's state, also runs `pass` (the same
+    /// execution, its result thrown away) as speculative passes alongside `f` when the hook
+    /// offers a [`Speculator`].
+    pub fn speculative_execution_task<F, R>(
+        &self,
+        at: BlockId,
+        kind: ExecutionKind,
+        f: F,
+        pass: Option<SpeculativePass<Self>>,
+    ) -> impl Future<Output = Result<R, <Self as EthApiTypes>::Error>> + Send
+    where
+        F: FnOnce(Self, StateCacheDb) -> Result<R, <Self as EthApiTypes>::Error> + Send + 'static,
+        R: Send + 'static,
+    {
         let hook = self.pruned_history().filter(|_| !at.is_pending() && !at.is_latest()).cloned();
         let this = self.clone();
         async move {
@@ -308,6 +342,14 @@ where
             };
             let state =
                 hook.state_at(number, hash, kind, started).await.map_err(Self::pruned_error)?;
+            if let (Some(speculator), Some(pass)) = (state.speculator.clone(), pass) {
+                let api = this.clone();
+                drop(tokio::task::spawn_blocking(move || {
+                    while let Some(guessed) = speculator.next_pass() {
+                        pass(api.clone(), Self::execution_db(guessed));
+                    }
+                }));
+            }
             this.archived_task(number, state, f).await
         }
     }
@@ -356,7 +398,7 @@ where
         F: FnOnce(Self, StateCacheDb) -> Result<R, <Self as EthApiTypes>::Error> + Send + 'static,
         R: Send + 'static,
     {
-        let PrunedState { state, conclude, deadline } = state;
+        let PrunedState { state, conclude, deadline, .. } = state;
         let late = || {
             Self::pruned_error(PrunedHistoryError::new(format!(
                 "execution over archived block {number} exceeded its deadline"
@@ -464,6 +506,7 @@ mod tests {
                     state: Box::new(archived_state()),
                     conclude: Box::pin(async move { conclusion }),
                     deadline: started + Duration::from_secs(5),
+                    speculator: None,
                 })
             })
         }
@@ -561,6 +604,7 @@ mod tests {
             state: Box::new(archived_state()),
             conclude: Box::pin(async move { conclusion }),
             deadline,
+            speculator: None,
         };
         api.archived_task(1, state, move |_, mut db| {
             std::thread::sleep(takes);
@@ -710,6 +754,7 @@ mod tests {
                 std::future::pending::<Result<(), PrunedHistoryError>>().await
             }),
             deadline: Instant::now() + Duration::from_millis(50),
+            speculator: None,
         };
         let err = tokio::time::timeout(
             Duration::from_secs(2),

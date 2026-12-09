@@ -29,8 +29,11 @@ Without `--archive.exoware.url` it is a no-op and the node is unchanged.
 | `--archive.exoware.prune-grace-segments` | 2 | Segments kept below the earliest served one before rows are deleted, ≥ 1 |
 | `--archive.exoware.export-batch-blocks` | 256 | Blocks the exporter loads, encodes and writes at a time, 1..=65536; bounds its block memory |
 | `--archive.exoware.min-retention-margin` | 4096 | Blocks of history a reader-only node must keep beyond one segment (see below) |
-| `--archive.exoware.prefetch-bytes` | 4194304 | Bytes of changesets one execution over archived state prefetches; 0 reads every key of an execution by the point path, without the reader cache (see "Execution reads" below) |
-| `--archive.exoware.cache-bytes` | 67108864 | Bytes of the reader's cache shared by all requests: decoded changeset rows, state postings and verified header hashes; 0 turns it off (see "Execution reads" below) |
+| `--archive.exoware.prefetch-blocks` | 8 | Blocks after an execution's base block whose changesets it prefetches, within the prefetch byte budget |
+| `--archive.exoware.speculative-passes` | 4 | Most speculative passes of one execution over archived state (see "Execution reads" below); 0 runs none |
+| `--archive.exoware.prefetch-bytes` | 4194304 | Bytes of changesets one execution over archived state prefetches; 0 reads every key of an execution by the point path, without the reader cache or speculative passes (see "Execution reads" below) |
+| `--archive.exoware.cache-bytes` | 268435456 | Bytes of the reader's cache shared by all requests: decoded changeset rows, state postings, verified header hashes and hash locators; 0 turns it off (see "Execution reads" below) |
+| `--archive.exoware.connections` | 0 | Independent HTTP/2 connections to the store, each request sent on the one with the fewest responses in progress; 0 keeps the store client's default transport (one pooled client). Above 0 the store must speak HTTP/2 (h2c or ALPN `h2`) |
 
 The node refuses to start when the archive cannot cover its retention. The archive's head `H`
 trails the node's head by the finality lag plus up to one segment, blocks above `H` are not
@@ -193,8 +196,10 @@ request is pruned:
 | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getBlockReceipts`, `eth_getTransactionByBlock{Hash,Number}AndIndex` | The node answered 4444, or returned `null` for a pruned number, or its answer is visibly incomplete over pruned data: a deposit lacks a field its fork requires (`depositNonce` from Regolith, `depositReceiptVersion` from Canyon; Base defaults both when the receipt is gone) and a fresh retention read shows its receipts or lookup pruned. A complete answer is served as is, with no retention read. A block hash the node does not know keeps the node's answer with no store call: the node never prunes headers and the archive holds only finalized canonical blocks, so an unknown hash is a block the node has not seen yet or a forked-out one, never pruned history. | The verified block at the node's number for it |
 | `eth_getBlockTransactionCountBy{Number,Hash}` | 4444 or `null` for a pruned number, against the earliest body only | Same |
 | `eth_getTransactionByHash`, `eth_getTransactionReceipt` | As for blocks. A `null` stays local without a store call when the hash is in the local pool or the node's `TransactionLookup` is unpruned and has no entry for it, so pending-transaction polling never reaches the store; a transaction the node still places is read at that block. | Tx locator, then the verified block |
-| `eth_getLogs` | The node answered 4444 (for `blockHash`, only for a block the node knows) | Blocks below the node's first complete block from the archive, the rest from the node's filter, no gap. reth's `--rpc.max-blocks-per-filter` and `--rpc.max-logs-per-response` apply to the combined result with reth's errors; the archive reader stops after the 32-block chunk that crosses the log cap. |
-| `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode` | The block (number, hash, `earliest`; EIP-1898 objects included) is at or below the `AccountHistory` checkpoint, or the node refused the read as pruned | State history seek, else the node's state at the archive head `H` |
+| `eth_getLogs` | The node answered 4444 (for `blockHash`, only for a block the node knows) | Blocks below the node's first complete block from the archive, the rest from the node's filter, no gap. The archive part reads candidate blocks 32 to a request, 4 requests at a time, and takes their logs in block order. reth's `--rpc.max-blocks-per-filter` and `--rpc.max-logs-per-response` apply to the combined result with reth's errors; the archive reader stops once the 32-block chunk that crosses the log cap is reached (chunks already in flight are dropped). |
+| `eth_getFilterLogs` | The node answered 4444 for a log filter installed through `eth_newFilter` on this node | As `eth_getLogs` with the filter's criteria. The node's filter handler still owns the filter, its id and its expiry; the criteria are remembered here (4096 filters, least recently used first out) and forgotten on `eth_uninstallFilter` |
+| `eth_feeHistory` with reward percentiles | The node answered 4444 | The node answers the header part (headers are never pruned) with reth's own block-count rules; each block's rewards are computed with reth's function from the node's block and receipts while it holds them, and below that from the archive (header, body and receipts of 32 blocks per request, one range read per family, 4 requests at a time, each verified against its header) |
+| `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode` | The block (number, hash, `earliest`; EIP-1898 objects included) is at or below the `AccountHistory` checkpoint, or the node refused the read as pruned | State history seek through the reader cache (see "Execution reads"), else the node's state at the archive head `H` |
 | `eth_getStorageAt` | Same, against `StorageHistory` | Same |
 
 `latest`, `pending`, `safe` and `finalized` never reach the archive, and neither does a number
@@ -256,7 +261,8 @@ resolver:
 ### Execution reads
 
 On its first account or storage read, an execution over the state at the end of block B reads
-the account and storage changesets of blocks B + 1 to B + 8 (capped at the archive head H), with
+the account and storage changesets of blocks B + 1 to B + 8 (`--archive.exoware.prefetch-blocks`,
+capped at the archive head H), with
 one range read per family sent together and alongside that first read, so the prefetch adds no
 round trip. A key changed in those blocks takes its value from the earliest of them that
 changes it, with no further store call. Any other key takes the lookup: its first change after
@@ -267,7 +273,7 @@ reads (and once more if the first read needs the node). `--archive.exoware.prefe
 over-budget prefetched row only ends the prefetch, and the keys it might hold take the lookup.
 With the flag at 0 every read takes the point path with no cache.
 
-The reader keeps a cache shared by every request, `--archive.exoware.cache-bytes` (64 mebibytes
+The reader keeps a cache shared by every request, `--archive.exoware.cache-bytes` (256 mebibytes
 by default), evicting the least recently used entries past it. Published segments never change,
 so nothing in it goes stale:
 
@@ -278,13 +284,38 @@ so nothing in it goes stale:
   while the archive head has not moved, so a key that never changes after B (a config slot, a
   proxy implementation slot, token metadata) costs no store call after its first lookup.
 - Verified header hashes, so a repeated execution at the same block skips the header read.
+- Block- and transaction-hash locator rows, so a repeated hash lookup skips its range scan;
+  what a locator points at is still read and checked against the hash.
 
-A repeated execution therefore costs one marker read (plus the marker reread with retention),
-whatever its keys. A trace (`trace_*`, `debug_trace*`, `eth_callMany`) over the state at B
-replays block B + 1: it starts reading the accounts of every sender and recipient of B + 1 at
-once (32 at a time), from the node's body or the archived block it just loaded, instead of one
-at a time as the replay reaches them. Those reads are speculative: a failure is not the
-execution's, and they stop when it concludes.
+A repeated execution therefore costs no marker read within the reader's head TTL (1 s; see
+`base-exoware-archive`, "Archive head"), and one after it (plus the marker reread with
+retention), whatever its keys.
+
+The EVM reads one key at a time, so a cold execution makes its lookups one after another. To
+put them in flight together, an execution also runs as speculative passes alongside itself:
+
+- A pass runs the same execution over a speculative state that never waits on the store. A
+  key the execution already holds (prefetched or resolved) is answered exactly. Any other key
+  starts its lookup in the background, once per execution, and is answered at once from the
+  node's latest state, which most keys still match. The pass therefore walks close to the real
+  execution's path at local speed and starts its reads together.
+- The real execution, running at the same time, finds those reads in flight or done: account
+  and slot lookups of one execution share one lookup per key.
+- Passes repeat after the reads of the previous one settle, each walking further along the real
+  path, until one starts no new read, the execution concludes, or 4 passes ran
+  (`--archive.exoware.speculative-passes`). When the execution concludes, the passes' reads
+  still running are stopped.
+- `eth_call` runs the call again. A trace (`trace_block`, `debug_traceBlockByNumber`,
+  `debug_traceTransaction`) replays the block B + 1 it traces with the node's EVM, with nonce,
+  balance and fee checks off, since the senders' latest state would refuse most of its
+  transactions before they read anything. The block is the copy the trace just loaded from the
+  archive, else the node's, else one read from the archive before the trace starts.
+
+Speculative reads never decide an answer: a pass's result is thrown away, and its failures
+are not the execution's. They are reads of the same immutable rows the execution would read.
+Passes can read keys the execution never reaches, where the latest state sends them down
+another path. With `--archive.exoware.speculative-passes 0` or
+`--archive.exoware.prefetch-bytes 0` no pass runs.
 
 The `request_store_reads` metric is a histogram of the store calls of each archive request,
 recorded when it concludes; `posting_cache_hits` counts lookups the cached postings answered
@@ -294,8 +325,9 @@ use this hook.
 
 Limits: results are only as trustworthy as the archived state rows (there is no state root to
 check them against). The first lookup of a key outside the prefetched blocks is at least 1
-sequential store round trip (2 when its change row is not cached yet), so a cold large trace is
-slow on a remote store. With the hook installed, every execution except `pending`
+store round trip (2 when its change row is not cached yet). Speculative passes overlap them
+where the guessed path matches the real one; a key the guesses miss is still read when the
+execution reaches it. With the hook installed, every execution except `pending`
 pays one extra local account read before it starts (the probe that makes reth decide whether
 the state is pruned). reth resolves `latest`, `safe`, `finalized` and `earliest` to a block hash
 before an execution starts, so `eth_call` at `latest` pays it too; only a caller that passes the
@@ -306,7 +338,8 @@ literal `latest` tag to the execution seam skips it. State roots, proofs and wit
 
 - `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, `trace_filter`,
   `debug_storageRangeAt` and `eth_getProof` over pruned history are not tested and may refuse.
-- Uncle methods, log filters (`eth_newFilter`) and subscriptions are not routed.
+- Uncle methods, `eth_getFilterChanges` and subscriptions are not routed (filter changes and
+  subscriptions only cover new blocks).
 - Retention reads are cached for 2 s (`RETENTION_TTL`), and an answer whose deposit fields
   are present is never rechecked. A visibly incomplete answer always rereads retention, so
   defaulted deposit fields over pruned receipts are never served.

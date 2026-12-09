@@ -2403,8 +2403,8 @@ mod tests {
             assert_eq!(archived.hash, fixture.blocks[BIG as usize].hash(), "block hash");
             assert_eq!(
                 faulty.take_gets(),
-                vec![part.clone(), ArchiveKey::block(Family::AccountChanges, BIG)],
-                "one continuation read, then the Regolith deposit-nonce changeset"
+                vec![ArchiveKey::block(Family::AccountChanges, BIG)],
+                "the continuation comes in a range read, then the Regolith deposit-nonce changeset"
             );
             let (_, _, read_body) = {
                 let request = r.begin().await.unwrap();

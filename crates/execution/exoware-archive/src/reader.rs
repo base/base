@@ -1,10 +1,11 @@
 //! Verified reads from the archive.
 //!
-//! Every request opens one monotonic store session and first reads the highest marker in
-//! it, so later reads see every row sequenced before that marker. After the request's reads,
-//! the marker is read again in the same session; if a prune moved the retention window past
-//! a block the request touched, the request fails with [`ArchiveError::Pruned`] instead of
-//! returning a partial answer.
+//! Every request runs at one highest marker (read in it, or shared from a request begun
+//! shortly before; see [`ArchiveHead`]) in one store session floored at the sequence where
+//! that marker was first seen, so its reads see every row sequenced before the marker. After
+//! the request's reads, the marker is read again in the same session; if a prune moved the
+//! retention window past a block the request touched, the request fails with
+//! [`ArchiveError::Pruned`] instead of returning a partial answer.
 //!
 //! Block, hash and receipt answers are verified per request. State and log answers detect
 //! false positives only; their completeness relies on a non-corrupt store, checked on demand
@@ -16,6 +17,7 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use alloy_consensus::{Header, constants::KECCAK_EMPTY};
@@ -23,6 +25,7 @@ use alloy_primitives::{Address, B256, Bloom, Bytes as AlloyBytes, Log, U256};
 use base_common_consensus::{BaseReceipt, BaseTimeUpdateTx, BaseTxEnvelope};
 use bytes::Bytes;
 use exoware_sdk::RangeMode;
+use futures::StreamExt;
 use lru::LruCache;
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
@@ -30,8 +33,9 @@ use tracing::{debug, error, warn};
 
 use crate::{
     AccountChange, AccountInfo, ArchiveConfig, ArchiveError, ArchiveKey, ArchiveMetrics,
-    ArchiveStore, BlockBody, BlockCodec, BlockVerifier, ExowareArchive, Family, NodeState,
-    OffsetSet, PartAssembly, SegmentMarker, StateKey, StorageChange, StoreSession, ValueParts,
+    ArchiveStore, BlockBody, BlockCodec, BlockVerifier, ExowareArchive, Family, HighestMarker,
+    NodeState, OffsetSet, PartAssembly, SegmentMarker, StateKey, StorageChange, StoreSession,
+    ValueParts,
 };
 
 /// Default maximum address plus topic alternatives in one log query.
@@ -43,21 +47,28 @@ pub const DEFAULT_MAX_LOG_CANDIDATES: usize = 10_000;
 /// Headers read per range page of a wildcard log scan.
 pub const HEADER_PAGE: u64 = 1_024;
 
-/// Blocks after the base block whose changesets one execution prefetches (see
-/// [`ExecutionState`]).
-pub const PREFETCH_BLOCKS: u64 = 8;
+/// Default of [`ReaderLimits::prefetch_blocks`].
+pub const DEFAULT_PREFETCH_BLOCKS: u64 = 8;
 
 /// Default byte budget of one execution's prefetched changesets (see [`ExecutionState`]).
 pub const DEFAULT_PREFETCH_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default byte budget of the reader's cross-request cache (see [`ReadCache`]).
-pub const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Candidate blocks whose header, body and receipts a log query reads per `get_many`. Each
-/// chunk is decoded, verified and filtered, then dropped, so a query holds at most this many
-/// blocks of rows at once whatever its candidate count, and a `max_logs` cap stops reading
-/// after the chunk that crossed it.
+/// chunk is decoded, verified and filtered, then dropped, so a query holds at most
+/// [`LOG_CHUNKS_IN_FLIGHT`] chunks of rows at once whatever its candidate count, and a
+/// `max_logs` cap stops reading once the chunk that crossed it is reached.
 pub const LOG_BLOCKS_PER_READ: usize = 32;
+
+/// Chunks of [`LOG_BLOCKS_PER_READ`] candidate blocks a log query reads at once; their logs are
+/// still taken in block order.
+pub const LOG_CHUNKS_IN_FLIGHT: usize = 4;
+
+/// Default time a request may start from the highest marker an earlier request read (see
+/// [`ReaderLimits::head_ttl`]).
+pub const DEFAULT_HEAD_TTL: Duration = Duration::from_secs(1);
 
 /// Reader limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +79,12 @@ pub struct ReaderLimits {
     pub max_log_candidates: usize,
     /// Byte budget of the cross-request cache ([`ReadCache`]); 0 caches nothing.
     pub cache_bytes: usize,
+    /// How long after one request read the highest marker later requests start from it
+    /// instead of reading it again (see [`ArchiveHead`]); zero reads it in every request.
+    pub head_ttl: Duration,
+    /// Blocks after the base block whose changesets one execution prefetches, within its byte
+    /// budget (see [`ExecutionState`]).
+    pub prefetch_blocks: u64,
 }
 
 impl Default for ReaderLimits {
@@ -76,8 +93,30 @@ impl Default for ReaderLimits {
             max_log_alternatives: DEFAULT_MAX_LOG_ALTERNATIVES,
             max_log_candidates: DEFAULT_MAX_LOG_CANDIDATES,
             cache_bytes: DEFAULT_CACHE_BYTES,
+            head_ttl: DEFAULT_HEAD_TTL,
+            prefetch_blocks: DEFAULT_PREFETCH_BLOCKS,
         }
     }
+}
+
+/// The highest marker as a request last read it, which requests begun within
+/// [`ReaderLimits::head_ttl`] start from without a store call.
+///
+/// Starting from a head up to `head_ttl` old is safe: the head only moves forward by whole
+/// segments, everything at or below it stays published, and a node keeps more than a segment
+/// of history above the archive head, so a block above a slightly old head is still on the
+/// node. A request that needs a block above it fails with [`ArchiveError::NotArchived`]
+/// and is rerun from a fresh head ([`ArchiveReader::begin_fresh`]); a hash locator missing
+/// below it is looked up in the segments published since ([`ArchiveReader::locate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveHead {
+    /// When it was read.
+    pub read_at: Instant,
+    /// The highest marker, `None` when nothing is published.
+    pub highest: Option<HighestMarker>,
+    /// The store sequence at which its segment was first seen: the fixed read floor of every
+    /// session that relies on it (see [`ArchiveStore::fixed_session`]).
+    pub floor: Option<u64>,
 }
 
 /// The archive's extent as resolved at the start of a request.
@@ -91,8 +130,8 @@ pub struct ArchiveSnapshot {
     pub earliest_segment: u64,
 }
 
-/// One read request: a monotonic session, the snapshot resolved in it, and the lowest block
-/// the request touched.
+/// One read request: a session, the snapshot it runs at, and the lowest block the request
+/// touched.
 #[derive(Debug)]
 pub struct ArchiveRequest<Sess> {
     /// Store session shared by every read of the request.
@@ -103,6 +142,8 @@ pub struct ArchiveRequest<Sess> {
     pub lowest_block: AtomicU64,
     /// Header hashes of segments verified by linkage in this request.
     pub segment_hashes: Mutex<HashMap<u64, Arc<Vec<B256>>>>,
+    /// Whether the snapshot came from an earlier request's [`ArchiveHead`].
+    pub cached_head: bool,
 }
 
 impl<Sess> ArchiveRequest<Sess> {
@@ -222,6 +263,8 @@ pub enum CacheKey {
     StorageChanges(u64),
     /// Verified header hash of a block.
     HeaderHash(u64),
+    /// Locator row of a hash in a locator family, as stored; callers verify what it points at.
+    Locator(Family, B256),
 }
 
 /// Value of a reader cache entry.
@@ -235,6 +278,8 @@ pub enum CacheEntry {
     StorageChanges(Arc<Vec<StorageChange>>),
     /// See [`CacheKey::HeaderHash`].
     HeaderHash(B256),
+    /// See [`CacheKey::Locator`]: the locator's segment and value.
+    Locator(u64, Bytes),
 }
 
 /// A state key's postings over segments `from..=to`: the key changed in exactly the blocks of
@@ -357,8 +402,13 @@ pub struct ExecutionState {
     pub node_head: std::sync::OnceLock<u64>,
     /// Accounts read outside the window, so a speculative read and the EVM's read of the same
     /// account share one lookup.
-    pub accounts_read: Mutex<HashMap<Address, Arc<OnceCell<Option<AccountInfo>>>>>,
+    pub accounts_read: ReadMemo<Address, Option<AccountInfo>>,
+    /// Slots read outside the window, shared the same way.
+    pub storage_read: ReadMemo<(Address, B256), U256>,
 }
+
+/// One lookup per key, shared by every reader of the key in an execution.
+pub type ReadMemo<K, V> = Mutex<HashMap<K, Arc<OnceCell<V>>>>;
 
 impl ExecutionState {
     /// State with no prefetched window.
@@ -369,7 +419,27 @@ impl ExecutionState {
             storage: ChangesetWindow::empty(base),
             node_head: std::sync::OnceLock::new(),
             accounts_read: Mutex::default(),
+            storage_read: Mutex::default(),
         }
+    }
+
+    /// The account at `base` if this state already holds it (in the window or resolved),
+    /// without a read.
+    pub fn known_account(&self, address: Address) -> Option<Option<AccountInfo>> {
+        if let Some(change) = self.accounts.find(|c| c.address.cmp(&address)) {
+            return Some(change.before);
+        }
+        let read = self.accounts_read.lock().unwrap_or_else(PoisonError::into_inner);
+        read.get(&address).and_then(|cell| cell.get().copied())
+    }
+
+    /// The slot at `base` if this state already holds it, without a read.
+    pub fn known_storage(&self, address: Address, slot: B256) -> Option<U256> {
+        if let Some(change) = self.storage.find(|c| (c.address, c.slot).cmp(&(address, slot))) {
+            return Some(change.before);
+        }
+        let read = self.storage_read.lock().unwrap_or_else(PoisonError::into_inner);
+        read.get(&(address, slot)).and_then(|cell| cell.get().copied())
     }
 
     /// Estimated resident bytes of both windows' rows.
@@ -482,6 +552,8 @@ pub struct ArchiveReader<S, N: ?Sized> {
     pub limits: ReaderLimits,
     /// Decoded changeset rows, state postings and header hashes shared by every request.
     pub cache: ReadCache,
+    /// The head the last fresh request read.
+    pub head: Mutex<Option<ArchiveHead>>,
 }
 
 impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
@@ -524,25 +596,60 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
             node,
             limits,
             cache: ReadCache::new(limits.cache_bytes),
+            head: Mutex::default(),
         })
     }
 
-    /// Starts a request: opens a session and resolves the highest marker in it.
+    /// Starts a request: from the last head read if it is younger than
+    /// [`ReaderLimits::head_ttl`], else from the highest marker read now
+    /// ([`Self::begin_fresh`]).
     pub async fn begin(&self) -> Result<ArchiveRequest<S::Session>, ArchiveError> {
+        let head = *self.head.lock().unwrap_or_else(PoisonError::into_inner);
+        match head.filter(|head| head.read_at.elapsed() < self.limits.head_ttl) {
+            Some(head) => {
+                ArchiveMetrics::requests().increment(1);
+                Ok(self.request_at(self.archive.store.fixed_session(head.floor), head, true))
+            }
+            None => self.begin_fresh().await,
+        }
+    }
+
+    /// Starts a request from the highest marker read now, in a session floored at the last
+    /// head's sequence, and makes it the reader's head.
+    pub async fn begin_fresh(&self) -> Result<ArchiveRequest<S::Session>, ArchiveError> {
         ArchiveMetrics::requests().increment(1);
-        let session = self.archive.store.session();
-        let snapshot =
-            ExowareArchive::<S>::highest_marker(&session).await?.map(|highest| ArchiveSnapshot {
+        let last = *self.head.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = self.archive.store.fixed_session(last.and_then(|head| head.floor));
+        let highest = ExowareArchive::<S>::highest_marker(&session).await?;
+        let floor = match last {
+            Some(last) if last.highest.map(|h| h.segment) == highest.map(|h| h.segment) => {
+                last.floor
+            }
+            _ => session.observed().max(last.and_then(|head| head.floor)),
+        };
+        let head = ArchiveHead { read_at: Instant::now(), highest, floor };
+        *self.head.lock().unwrap_or_else(PoisonError::into_inner) = Some(head);
+        Ok(self.request_at(session, head, false))
+    }
+
+    /// A request over `session` with `head` as its snapshot.
+    pub fn request_at(
+        &self,
+        session: S::Session,
+        head: ArchiveHead,
+        cached_head: bool,
+    ) -> ArchiveRequest<S::Session> {
+        ArchiveRequest {
+            session,
+            snapshot: head.highest.map(|highest| ArchiveSnapshot {
                 highest_segment: highest.segment,
                 marker: highest.marker,
                 earliest_segment: self.config.earliest_segment(Some(highest.segment)),
-            });
-        Ok(ArchiveRequest {
-            session,
-            snapshot,
+            }),
             lowest_block: AtomicU64::new(u64::MAX),
             segment_hashes: Mutex::default(),
-        })
+            cached_head,
+        }
     }
 
     /// Ends a request: with retention configured, rereads the highest marker in the request's
@@ -638,16 +745,45 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         number: u64,
     ) -> Result<Bytes, ArchiveError> {
         let base = Self::require_row(value, family, number)?;
-        ValueParts::default()
-            .read(family, number, base, |part| {
-                let key = ArchiveKey::block_part(family, number, part);
-                async move { session.get(&key).await }
-            })
-            .await
+        Self::read_parts(session, ValueParts::default().assemble(family, number, base)?).await
+    }
+
+    /// Completes `assembly` with one range read of its remaining continuation parts, so a
+    /// value of many parts costs one store call rather than one per part. Parts past the one
+    /// that ends the value are ignored; a gap is [`ArchiveError::Unavailable`].
+    pub async fn read_parts(
+        session: &S::Session,
+        mut assembly: PartAssembly,
+    ) -> Result<Bytes, ArchiveError> {
+        let Some(next) = assembly.next_part() else { return assembly.finish() };
+        let (family, number) = (assembly.family, assembly.number);
+        let rows = session
+            .range(
+                &ArchiveKey::block_part(family, number, next),
+                &ArchiveKey::block_part(family, number, u16::MAX),
+                usize::from(u16::MAX),
+                RangeMode::Forward,
+            )
+            .await?;
+        for (key, value) in rows {
+            if assembly.next_part().is_none() {
+                break;
+            }
+            let part = ArchiveKey::part(&key)
+                .filter(|_| {
+                    ArchiveKey::family(&key) == Some(family)
+                        && ArchiveKey::number(&key) == Some(number)
+                })
+                .ok_or_else(|| {
+                    ArchiveError::unavailable(family, "part range returned a foreign key")
+                })?;
+            assembly.push(part, &value)?;
+        }
+        assembly.finish()
     }
 
     /// Reads the `family` values of blocks `first..=last` with a range scan, reassembling
-    /// continuation parts from the scan (and, for block `last`, by point reads past the scan's
+    /// continuation parts from the scan (and, for block `last`, by one range read past the scan's
     /// end). Returns `(block, value)` in block order; the caller checks for absent blocks. When
     /// no value continues, this is one range request of `last − first + 1` rows.
     pub async fn block_range_in(
@@ -701,14 +837,7 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         }
         if let Some(assembly) = current {
             let number = assembly.number;
-            let session = &request.session;
-            let value = assembly
-                .read_rest(|part| {
-                    let key = ArchiveKey::block_part(family, number, part);
-                    async move { session.get(&key).await }
-                })
-                .await?;
-            out.push((number, value));
+            out.push((number, Self::read_parts(&request.session, assembly).await?));
         }
         Ok(out)
     }
@@ -832,16 +961,12 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
             .await?
             .into_iter();
         let session = &request.session;
-        let header = BlockCodec::decode_header(
-            &Self::require_block_row(session, values.next().flatten(), Family::Header, number)
-                .await?,
-        )
-        .map_err(Self::integrity)?;
-        let body = BlockCodec::decode_body(
-            &Self::require_block_row(session, values.next().flatten(), Family::Body, number)
-                .await?,
-        )
-        .map_err(Self::integrity)?;
+        let (header, body) = tokio::try_join!(
+            Self::require_block_row(session, values.next().flatten(), Family::Header, number),
+            Self::require_block_row(session, values.next().flatten(), Family::Body, number),
+        )?;
+        let header = BlockCodec::decode_header(&header).map_err(Self::integrity)?;
+        let body = BlockCodec::decode_body(&body).map_err(Self::integrity)?;
         let hash = self.verify_header(request, number, &header).await?;
         self.verifier.verify_body(&header, &body)?;
         Ok((header, hash, body))
@@ -881,10 +1006,11 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         let families = [Family::Header, Family::Body, Family::Receipts, Family::Senders];
         let keys: Vec<Bytes> = families.iter().map(|f| ArchiveKey::block(*f, number)).collect();
         let values = request.session.get_many(&keys).await?;
-        let mut rows = Vec::with_capacity(families.len());
-        for (family, value) in families.iter().zip(values) {
-            rows.push(Self::require_block_row(&request.session, value, *family, number).await?);
-        }
+        let rows =
+            futures::future::try_join_all(families.iter().zip(values).map(|(family, value)| {
+                Self::require_block_row(&request.session, value, *family, number)
+            }))
+            .await?;
         let header = BlockCodec::decode_header(&rows[0]).map_err(Self::integrity)?;
         let body = BlockCodec::decode_body(&rows[1]).map_err(Self::integrity)?;
         let receipts = BlockCodec::decode_receipts(&rows[2]).map_err(Self::integrity)?;
@@ -897,6 +1023,53 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         Ok(ArchivedBlock { hash, header, body, receipts, senders })
     }
 
+    /// Reads and verifies the header, body and receipts of blocks `first..=last`, with one
+    /// range read per family sent together. Senders are neither read nor checked.
+    pub async fn blocks_with_receipts_in(
+        &self,
+        request: &ArchiveRequest<S::Session>,
+        first: u64,
+        last: u64,
+    ) -> Result<Vec<(Header, BlockBody, Vec<BaseReceipt>)>, ArchiveError> {
+        self.check_range(request, first)?;
+        self.check_range(request, last)?;
+        let (headers, bodies, receipts) = tokio::try_join!(
+            self.block_range_in(request, Family::Header, first, last),
+            self.block_range_in(request, Family::Body, first, last),
+            self.block_range_in(request, Family::Receipts, first, last),
+        )?;
+        let mut out = Vec::with_capacity((last - first + 1) as usize);
+        for (number, ((header, body), receipts)) in
+            (first..=last).zip(headers.into_iter().zip(bodies).zip(receipts))
+        {
+            for (family, found) in
+                [(Family::Header, header.0), (Family::Body, body.0), (Family::Receipts, receipts.0)]
+            {
+                if found != number {
+                    return Err(ArchiveError::unavailable(
+                        family,
+                        format!("row for block {number} is missing"),
+                    ));
+                }
+            }
+            let header = BlockCodec::decode_header(&header.1).map_err(Self::integrity)?;
+            let body = BlockCodec::decode_body(&body.1).map_err(Self::integrity)?;
+            let receipts = BlockCodec::decode_receipts(&receipts.1).map_err(Self::integrity)?;
+            self.verify_header(request, number, &header).await?;
+            self.verifier.verify_body(&header, &body)?;
+            self.verifier.verify_receipts(&header, body.transactions.len(), &receipts)?;
+            out.push((header, body, receipts));
+        }
+        if out.len() as u64 != last - first + 1 {
+            let missing = first + out.len() as u64;
+            return Err(ArchiveError::unavailable(
+                Family::Header,
+                format!("rows for block {missing} are missing"),
+            ));
+        }
+        Ok(out)
+    }
+
     /// Finds the locator row for `hash` in `family` within the snapshot's segment window.
     pub async fn locate(
         &self,
@@ -905,6 +1078,16 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         hash: B256,
     ) -> Result<Option<(u64, Bytes)>, ArchiveError> {
         let Some(snapshot) = request.snapshot else { return Ok(None) };
+        // A hash's locator row never changes once published, so a cached one stands while
+        // retention still holds its segment.
+        let cache_key = CacheKey::Locator(family, hash);
+        if let Some(CacheEntry::Locator(segment, value)) = self.cache.get(&cache_key)
+            && segment >= snapshot.earliest_segment
+        {
+            // As on a miss: a prune during the request may have deleted what it points at.
+            request.touch(self.config.first_block(segment));
+            return Ok(Some((segment, value)));
+        }
         let rows = request
             .session
             .range(
@@ -914,7 +1097,12 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
                 RangeMode::Forward,
             )
             .await?;
-        let Some((key, value)) = rows.into_iter().next() else {
+        let found = match rows.into_iter().next() {
+            Some(row) => Some(row),
+            None if request.cached_head => self.locate_past(request, family, hash).await?,
+            None => None,
+        };
+        let Some((key, value)) = found else {
             // A prune after `begin` can delete the locator, turning a hit into a miss. Record
             // the whole searched window as touched so `conclude` rejects the miss if retention
             // advanced over it.
@@ -926,7 +1114,37 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
             .ok_or_else(|| {
                 ArchiveError::unavailable(family, "locator range returned a foreign key")
             })?;
+        let bytes = CACHE_ENTRY_OVERHEAD + value.len();
+        self.cache.insert(cache_key, CacheEntry::Locator(segment, value.clone()), bytes);
         Ok(Some((segment, value)))
+    }
+
+    /// For a request started from a cached head: the locator row for `hash` in `family` in a
+    /// segment published after that head, if any. The caller's read of its block then fails
+    /// with [`ArchiveError::NotArchived`], which reruns the request from a fresh head.
+    pub async fn locate_past(
+        &self,
+        request: &ArchiveRequest<S::Session>,
+        family: Family,
+        hash: B256,
+    ) -> Result<Option<(Bytes, Bytes)>, ArchiveError> {
+        let Some(snapshot) = request.snapshot else { return Ok(None) };
+        let Some(highest) = ExowareArchive::<S>::highest_marker(&request.session)
+            .await?
+            .filter(|highest| highest.segment > snapshot.highest_segment)
+        else {
+            return Ok(None);
+        };
+        let rows = request
+            .session
+            .range(
+                &ArchiveKey::build(family, hash.as_slice(), snapshot.highest_segment + 1),
+                &ArchiveKey::build(family, hash.as_slice(), highest.segment),
+                1,
+                RangeMode::Forward,
+            )
+            .await?;
+        Ok(rows.into_iter().next())
     }
 
     /// Decodes the block-hash locator for `hash` without reading the block: the block number
@@ -1126,7 +1344,13 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         else {
             let highest = self.require_node_at_highest(request).await?;
             ArchiveMetrics::node_state_reads().increment(1);
-            return self.node.account_at(highest, address).await;
+            return match self.node.account_at(highest, address).await {
+                Err(ArchiveError::Local { .. }) if request.cached_head => {
+                    let fresh = self.begin_fresh().await?;
+                    Box::pin(self.account_at_in(&fresh, address, block)).await
+                }
+                result => result,
+            };
         };
         let raw = request.session.get(&ArchiveKey::block(Family::AccountChanges, change)).await?;
         let changes = BlockCodec::decode_account_changes(
@@ -1156,7 +1380,13 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         let Some(change) = self.first_change_in(request, &key, block).await? else {
             let highest = self.require_node_at_highest(request).await?;
             ArchiveMetrics::node_state_reads().increment(1);
-            return self.node.storage_at(highest, address, slot).await;
+            return match self.node.storage_at(highest, address, slot).await {
+                Err(ArchiveError::Local { .. }) if request.cached_head => {
+                    let fresh = self.begin_fresh().await?;
+                    Box::pin(self.storage_at_in(&fresh, address, slot, block)).await
+                }
+                result => result,
+            };
         };
         let raw = request.session.get(&ArchiveKey::block(Family::StorageChanges, change)).await?;
         let changes = BlockCodec::decode_storage_changes(
@@ -1268,7 +1498,7 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
     }
 
     /// Prefetches, for an execution over the state at the end of `base`, the account and
-    /// storage changesets of blocks `base + 1..=min(base + PREFETCH_BLOCKS, H)`. Rows in the
+    /// storage changesets of blocks `base + 1..=min(base + prefetch_blocks, H)`. Rows in the
     /// reader cache are used as they are; the rest of each family's window is one bounded
     /// range read, issued together. Each family's window is the contiguous prefix of rows that
     /// are present, complete in their base row, decodable and within `budget` (both families'
@@ -1283,7 +1513,7 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
     ) -> ExecutionState {
         let mut state = ExecutionState::unprefetched(base);
         let Some(highest) = self.highest_block(request) else { return state };
-        let last = base.saturating_add(PREFETCH_BLOCKS).min(highest);
+        let last = base.saturating_add(self.limits.prefetch_blocks).min(highest);
         if budget == 0 || last <= base || self.check_range(request, base).is_err() {
             return state;
         }
@@ -1412,7 +1642,13 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
             let Some(change) = self.first_change_cached(request, &key, frontier).await? else {
                 let highest = self.node_head(request, state).await?;
                 ArchiveMetrics::node_state_reads().increment(1);
-                return self.node.account_at(highest, address).await;
+                return match self.node.account_at(highest, address).await {
+                    Err(ArchiveError::Local { .. }) if request.cached_head => {
+                        let fresh = self.begin_fresh().await?;
+                        Box::pin(self.account_at_in(&fresh, address, state.base)).await
+                    }
+                    result => result,
+                };
             };
             let changes = self.changes_cached::<AccountChange>(request, change).await?;
             let index = changes.binary_search_by_key(&address, |c| c.address).map_err(|_| {
@@ -1443,26 +1679,44 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         if let Some(change) = state.storage.find(|c| (c.address, c.slot).cmp(&(address, slot))) {
             return Ok(change.before);
         }
-        let key = StateKey::storage(address, slot);
-        let Some(change) = self.first_change_cached(request, &key, state.storage.frontier).await?
-        else {
-            let highest = self.node_head(request, state).await?;
-            ArchiveMetrics::node_state_reads().increment(1);
-            return self.node.storage_at(highest, address, slot).await;
-        };
-        let changes = self.changes_cached::<StorageChange>(request, change).await?;
-        let index = changes
-            .binary_search_by_key(&(address, slot), |c| (c.address, c.slot))
-            .map_err(|_| {
-                ArchiveError::unavailable(
-                    Family::StorageChanges,
-                    format!(
-                        "block {change} is indexed as changing {address} {slot} but its \
-                         changeset lacks it"
-                    ),
-                )
-            })?;
-        Ok(changes[index].before)
+        let cell = Arc::clone(
+            state
+                .storage_read
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry((address, slot))
+                .or_default(),
+        );
+        cell.get_or_try_init(|| async {
+            let key = StateKey::storage(address, slot);
+            let frontier = state.storage.frontier;
+            let Some(change) = self.first_change_cached(request, &key, frontier).await? else {
+                let highest = self.node_head(request, state).await?;
+                ArchiveMetrics::node_state_reads().increment(1);
+                return match self.node.storage_at(highest, address, slot).await {
+                    Err(ArchiveError::Local { .. }) if request.cached_head => {
+                        let fresh = self.begin_fresh().await?;
+                        Box::pin(self.storage_at_in(&fresh, address, slot, state.base)).await
+                    }
+                    result => result,
+                };
+            };
+            let changes = self.changes_cached::<StorageChange>(request, change).await?;
+            let index = changes
+                .binary_search_by_key(&(address, slot), |c| (c.address, c.slot))
+                .map_err(|_| {
+                    ArchiveError::unavailable(
+                        Family::StorageChanges,
+                        format!(
+                            "block {change} is indexed as changing {address} {slot} but its \
+                             changeset lacks it"
+                        ),
+                    )
+                })?;
+            Ok(changes[index].before)
+        })
+        .await
+        .copied()
     }
 
     /// The archive head, checked against the node's hash once per execution.
@@ -1503,7 +1757,8 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         address: Address,
         block: u64,
     ) -> Result<AlloyBytes, ArchiveError> {
-        let Some(account) = self.account_at_in(request, address, block).await? else {
+        let state = ExecutionState::unprefetched(block);
+        let Some(account) = self.account_at_cached(request, &state, address).await? else {
             return Ok(AlloyBytes::new());
         };
         if account.code_hash == KECCAK_EMPTY || account.code_hash == B256::ZERO {
@@ -1705,7 +1960,8 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         self.logs_in_chunks(request, filter, max_logs, LOG_BLOCKS_PER_READ).await
     }
 
-    /// [`Self::logs_in`] with `chunk_blocks` candidate blocks per `get_many` (at least one).
+    /// [`Self::logs_in`] with `chunk_blocks` candidate blocks per `get_many` (at least one),
+    /// [`LOG_CHUNKS_IN_FLIGHT`] chunks at a time.
     pub async fn logs_in_chunks(
         &self,
         request: &ArchiveRequest<S::Session>,
@@ -1714,9 +1970,14 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         chunk_blocks: usize,
     ) -> Result<Vec<ArchivedLog>, ArchiveError> {
         let candidates = self.log_candidates_in(request, filter).await?;
+        let reads: Vec<_> = candidates
+            .chunks(chunk_blocks.max(1))
+            .map(|chunk| self.chunk_logs(request, filter, chunk))
+            .collect();
+        let mut chunks = futures::stream::iter(reads).buffered(LOG_CHUNKS_IN_FLIGHT);
         let mut out = Vec::new();
-        for chunk in candidates.chunks(chunk_blocks.max(1)) {
-            self.chunk_logs(request, filter, chunk, &mut out).await?;
+        while let Some(logs) = chunks.next().await {
+            out.extend(logs?);
             if let Some(max) = max_logs
                 && out.len() > max
             {
@@ -1726,15 +1987,15 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         Ok(out)
     }
 
-    /// Reads, verifies and filters the candidate blocks `chunk` in one `get_many`, appending
-    /// their matching logs to `out`.
+    /// Reads, verifies and filters the candidate blocks `chunk` in one `get_many`, returning
+    /// their matching logs.
     pub async fn chunk_logs(
         &self,
         request: &ArchiveRequest<S::Session>,
         filter: &LogFilter,
         chunk: &[u64],
-        out: &mut Vec<ArchivedLog>,
-    ) -> Result<(), ArchiveError> {
+    ) -> Result<Vec<ArchivedLog>, ArchiveError> {
+        let mut out = Vec::new();
         let families = [Family::Header, Family::Body, Family::Receipts];
         let keys: Vec<Bytes> = chunk
             .iter()
@@ -1785,7 +2046,7 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
                 }
             }
         }
-        Ok(())
+        Ok(out)
     }
 
     /// Reads and verifies block `number` in its own request.
@@ -1865,6 +2126,7 @@ mod tests {
         test_utils::{
             CONTRACT_CODE, ChainFixture, FaultyStore, FixtureNode, SPARSE_BLOCKS, SPARSE_SLOT,
             TEST_N, TEST_TIMEOUT, TestSimulator, dump, publish_through, publisher, reader,
+            reader_with,
         },
     };
 
@@ -1911,14 +2173,7 @@ mod tests {
                 values.iter().map(|(n, parts)| (*n, Bytes::from(parts.concat()))).collect();
             assert_eq!(found.len(), 3, "three blocks");
             assert!(found == expected, "every value reassembled byte for byte");
-            assert_eq!(
-                faulty.take_gets(),
-                vec![
-                    ArchiveKey::block_part(Family::Body, 12, 1),
-                    ArchiveKey::block_part(Family::Body, 12, 2),
-                ],
-                "only the last block's parts are point reads"
-            );
+            assert!(faulty.take_gets().is_empty(), "the last block's parts come in one range read");
             let short = r.block_range_in(&request, Family::Body, 11, 11).await.unwrap();
             assert_eq!(short, vec![(11, Bytes::from_static(b"eleven"))], "a single short value");
             assert!(faulty.take_gets().is_empty(), "a short value needs no part read");
@@ -2315,20 +2570,29 @@ mod tests {
             for segment in 0..2 {
                 p.publish_segment(segment).await.unwrap();
             }
-            let r = reader(archive.clone(), FixtureNode::new(Arc::clone(&fixture))).await;
+            // `r` reads the store on every lookup; `cached` keeps the locators it resolved.
+            let node = || FixtureNode::new(Arc::clone(&fixture));
+            let uncached =
+                ReaderLimits { cache_bytes: 0, head_ttl: Duration::ZERO, ..Default::default() };
+            let r = reader_with(archive.clone(), node(), uncached).await;
+            let cached = reader(archive.clone(), node()).await;
             let block_hash = fixture.blocks[9].hash();
             let tx_hash = fixture.blocks[9].body.transactions[1].tx_hash();
-            assert_eq!(
-                r.block_number_by_hash(block_hash).await,
-                Ok(Some(9)),
-                "the block hash resolves before the prune"
-            );
-            assert!(
-                r.transaction_by_hash(tx_hash).await.is_ok_and(|tx| tx.is_some()),
-                "the transaction hash resolves before the prune"
-            );
+            for r in [&r, &cached] {
+                assert_eq!(
+                    r.block_number_by_hash(block_hash).await,
+                    Ok(Some(9)),
+                    "the block hash resolves before the prune"
+                );
+                assert!(
+                    r.transaction_by_hash(tx_hash).await.is_ok_and(|tx| tx.is_some()),
+                    "the transaction hash resolves before the prune"
+                );
+            }
             let block_request = r.begin().await.unwrap();
             let tx_request = r.begin().await.unwrap();
+            let cached_block_request = cached.begin().await.unwrap();
+            let cached_tx_request = cached.begin().await.unwrap();
             let unknown = r.begin().await.unwrap();
             assert_eq!(
                 r.conclude(
@@ -2367,6 +2631,18 @@ mod tests {
                 r.conclude(&tx_request, tx).await,
                 Err(ArchiveError::Pruned { block: 8, earliest: 24 }),
                 "tx hash miss after prune rejected"
+            );
+            let block = cached.block_number_by_hash_in(&cached_block_request, block_hash).await;
+            assert_eq!(
+                cached.conclude(&cached_block_request, block).await,
+                Err(ArchiveError::Pruned { block: 8, earliest: 24 }),
+                "a cached block locator whose block was pruned is rejected the same way"
+            );
+            let tx = cached.transaction_by_hash_in(&cached_tx_request, tx_hash).await;
+            assert_eq!(
+                cached.conclude(&cached_tx_request, tx).await,
+                Err(ArchiveError::Pruned { block: 8, earliest: 24 }),
+                "a cached tx locator whose block was pruned is rejected the same way"
             );
         })
         .await;
@@ -2453,8 +2729,9 @@ mod tests {
         .await;
     }
 
-    /// M2: with `max_logs`, reading stops after the chunk whose logs crossed the cap and
-    /// reports the block of the first log past it; a cap the query fits in changes nothing.
+    /// M2: with `max_logs`, reading stops once the chunk whose logs crossed the cap is reached
+    /// (only chunks already in flight are read past it) and reports the block of the first log
+    /// past it; a cap the query fits in changes nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn log_cap_stops_after_the_crossing_chunk() {
         bounded(async {
@@ -2487,10 +2764,10 @@ mod tests {
                 Err(ArchiveError::TooManyLogs { max, crossing }),
                 "the cap error names the block of log {max}"
             );
-            assert_eq!(
-                faulty.take_get_many().len(),
-                crossing_chunk + 1,
-                "no get_many after the crossing chunk"
+            let read = faulty.take_get_many().len();
+            assert!(
+                (crossing_chunk + 1..=crossing_chunk + LOG_CHUNKS_IN_FLIGHT).contains(&read),
+                "only chunks already in flight are read after the crossing one ({read})"
             );
             let fits =
                 r.logs_in_chunks(&request, &filter, Some(expected.len()), chunk).await.unwrap();
@@ -2578,7 +2855,7 @@ mod tests {
             for base in 0..=31u64 {
                 let request = r.begin().await.unwrap();
                 let state = r.prefetch_in(&request, base, DEFAULT_PREFETCH_BYTES).await;
-                let frontier = (base + PREFETCH_BLOCKS).min(31);
+                let frontier = (base + DEFAULT_PREFETCH_BLOCKS).min(31);
                 assert_eq!(state.accounts.frontier, frontier, "base {base}: account frontier");
                 assert_eq!(state.storage.frontier, frontier, "base {base}: storage frontier");
                 let expected = &fixture.states[base as usize];
@@ -2829,6 +3106,94 @@ mod tests {
             let (slot, _, calls) = read(33).await;
             assert_eq!(slot, fixture.states[33].storage[&(contract, SPARSE_SLOT)]);
             assert_eq!(calls, (vec![], vec![]), "a later base inside the cached range");
+        })
+        .await;
+    }
+
+    /// The fee-history read returns each block's header, body and receipts as published,
+    /// across a segment boundary, with one range read per family; a range past the head is
+    /// refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blocks_with_receipts_match_the_published_blocks() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let (fixture, archive) = published(&sim, "t-fee/").await;
+            let faulty = Arc::new(FaultyStore::new(Arc::clone(&archive.store), vec![]));
+            let r = reader(
+                ExowareArchive::new(Arc::clone(&faulty)),
+                FixtureNode::new(Arc::clone(&fixture)),
+            )
+            .await;
+            let request = r.begin().await.unwrap();
+            faulty.take_ranges();
+            let blocks = r.blocks_with_receipts_in(&request, 6, 10).await.unwrap();
+            let expected: Vec<_> = fixture.blocks[6..=10]
+                .iter()
+                .map(|b| (b.header.clone(), b.body.clone(), b.receipts.clone()))
+                .collect();
+            assert_eq!(blocks, expected, "blocks 6..=10 as published");
+            assert_eq!(faulty.take_ranges().len(), 3, "one range read per family");
+            assert_eq!(
+                r.blocks_with_receipts_in(&request, 30, 32).await.unwrap_err(),
+                ArchiveError::NotArchived { block: 32, highest: Some(31) },
+                "past the head"
+            );
+        })
+        .await;
+    }
+
+    /// A request begun within the head TTL of a fresh one starts from its head without a store
+    /// call. A block in a segment published since is `NotArchived` in it (the handle reruns
+    /// such a request from a fresh head), and a hash located there is still found; the next
+    /// fresh head is shared again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cached_head_skips_the_marker_read_and_finds_newer_segments() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture.config(TEST_N, 0, None);
+            let archive = sim.archive("t-head/", &config).await;
+            publish_through(&archive, &fixture, config, 3).await;
+            let faulty = Arc::new(FaultyStore::new(Arc::clone(&archive.store), vec![]));
+            let limits = ReaderLimits { head_ttl: Duration::from_secs(3600), ..Default::default() };
+            let r = reader_with(
+                ExowareArchive::new(Arc::clone(&faulty)),
+                FixtureNode::new(Arc::clone(&fixture)),
+                limits,
+            )
+            .await;
+            let first = r.begin().await.unwrap();
+            assert!(!first.cached_head, "the first request reads the head");
+            assert_eq!(faulty.take_ranges(), vec![ArchiveKey::marker(0)], "one marker read");
+            let second = r.begin().await.unwrap();
+            assert!(second.cached_head, "the next request starts from it");
+            assert_eq!(faulty.take_ranges(), Vec::<Bytes>::new(), "without a store call");
+            assert_eq!(second.snapshot, first.snapshot, "at the same head");
+
+            publish_through(&archive, &fixture, config, 4).await;
+            let stale = r.begin().await.unwrap();
+            assert_eq!(
+                r.block_in(&stale, 33).await.unwrap_err(),
+                ArchiveError::NotArchived { block: 33, highest: Some(31) },
+                "a block published since is above the cached head"
+            );
+            let tx_hash = fixture.blocks[33].body.transactions[1].tx_hash();
+            assert_eq!(
+                r.locate_transaction_in(&stale, tx_hash).await,
+                Ok(Some((33, 1))),
+                "a locator published since is found"
+            );
+            let fresh = r.begin_fresh().await.unwrap();
+            assert_eq!(
+                r.block_in(&fresh, 33).await.map(|b| b.hash),
+                Ok(fixture.blocks[33].hash()),
+                "a fresh head serves it"
+            );
+            let next = r.begin().await.unwrap();
+            assert!(
+                next.cached_head && next.snapshot == fresh.snapshot,
+                "the fresh head is shared"
+            );
         })
         .await;
     }

@@ -2,6 +2,7 @@
 
 use std::{
     fmt,
+    num::NonZeroUsize,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -15,6 +16,7 @@ use exoware_sdk::{
     PrefixedStoreClient, RangeMode, ReadSession, StoreClient, StoreKeyPrefix, StoreWriteBatch,
     limits::{MAX_RESPONSE_MESSAGE_BYTES, MAX_VALUE_LEN},
     prune_policy::PrunePolicy,
+    transport::BalancedHttp2Config,
 };
 
 use crate::ArchiveError;
@@ -63,6 +65,9 @@ pub trait StoreSession: Send + Sync {
 
     /// Store calls this session has made.
     fn calls(&self) -> u64;
+
+    /// The highest store sequence number this session's reads observed, if any.
+    fn observed(&self) -> Option<u64>;
 }
 
 /// The store operations the archive needs. Keys are logical: the implementation applies the
@@ -72,8 +77,15 @@ pub trait ArchiveStore: Send + Sync + fmt::Debug + 'static {
     /// Session type.
     type Session: StoreSession;
 
-    /// Opens a monotonic read session.
+    /// Opens a monotonic read session that also sees every write made through this store.
     fn session(&self) -> Self::Session;
+
+    /// Opens a session whose read floor stays at `floor` (none when `None`), for readers of
+    /// published rows. Published rows never change and every row a marker covers was written
+    /// before it, so the sequence at which a reader first saw a marker is all its reads of
+    /// that marker's segments need; a floor that kept rising to the newest sequence seen would
+    /// make reads wait for query replicas to catch up with unrelated writes.
+    fn fixed_session(&self, floor: Option<u64>) -> Self::Session;
 
     /// Writes `rows` in one atomic `Put` and returns its sequence number. On error the write
     /// may or may not have been applied.
@@ -107,11 +119,31 @@ impl ExowareStore {
     /// provider: with both of rustls's backends enabled, as in the node, rustls cannot pick one
     /// and panics. This installs the workspace's `ring` provider unless one is already installed.
     pub fn connect(url: &str, namespace: &str, timeout: Duration) -> Result<Self, ArchiveError> {
+        Self::connect_with(url, namespace, timeout, 0)
+    }
+
+    /// [`Self::connect`] over `connections` independent HTTP/2 connections, each request on
+    /// the one with the fewest responses in progress, so requests spread over the servers
+    /// behind a connection-level load balancer and large responses do not queue behind each
+    /// other on one connection. 0 keeps the SDK's default transport (one pooled client, HTTP/2
+    /// when the server offers it, else HTTP/1.1). The store must accept HTTP/2 (h2c for
+    /// `http`, ALPN `h2` for `https`) for `connections` above 0.
+    pub fn connect_with(
+        url: &str,
+        namespace: &str,
+        timeout: Duration,
+        connections: usize,
+    ) -> Result<Self, ArchiveError> {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = StoreClient::builder()
-            .url(url)
-            .build()
-            .map_err(|e| ArchiveError::store("connect", e))?;
+        let mut builder = StoreClient::builder().url(url);
+        if let Some(connections) = NonZeroUsize::new(connections) {
+            builder = builder.balanced_http2_transport(
+                BalancedHttp2Config::default()
+                    .with_connections_per_origin(connections)
+                    .with_request_timeout(timeout),
+            );
+        }
+        let client = builder.build().map_err(|e| ArchiveError::store("connect", e))?;
         Self::new(client, namespace, timeout)
     }
 
@@ -166,6 +198,14 @@ impl ArchiveStore for ExowareStore {
             |sequence| self.client.create_session_with_sequence(sequence),
         );
         ExowareSession { session, timeout: self.timeout, calls: Arc::default() }
+    }
+
+    fn fixed_session(&self, floor: Option<u64>) -> Self::Session {
+        ExowareSession {
+            session: ReadSession::fixed(self.client.clone(), floor),
+            timeout: self.timeout,
+            calls: Arc::default(),
+        }
     }
 
     async fn put(&self, rows: &[(Bytes, Bytes)]) -> Result<u64, ArchiveError> {
@@ -277,6 +317,10 @@ impl StoreSession for ExowareSession {
 
     fn calls(&self) -> u64 {
         self.calls.load(Ordering::Relaxed)
+    }
+
+    fn observed(&self) -> Option<u64> {
+        self.session.evaluated_sequence()
     }
 }
 

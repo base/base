@@ -337,10 +337,11 @@ impl ArchiveBackfill {
             return Err(BackfillError::GenesisMismatch { datadir, chain });
         }
         let url = archive_args.archive_exoware_url.as_deref().unwrap_or_default();
-        let archive = ExowareArchive::new(Arc::new(ExowareStore::connect(
+        let archive = ExowareArchive::new(Arc::new(ExowareStore::connect_with(
             url,
             &archive_args.archive_exoware_namespace,
             archive_args.archive_exoware_timeout,
+            archive_args.archive_exoware_connections,
         )?));
         let (head, request, next) = {
             let ro = factory.provider().map_err(BackfillError::provider)?;

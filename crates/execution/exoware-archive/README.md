@@ -16,8 +16,9 @@ serves verified reads from it, with no S3 bucket, `NippyJar` files or `SlateDB`.
   becomes visible when its marker is written, after every row is acknowledged and after the
   previous segment's marker exists. Segments are streamed in batches (see
   [Exporter memory](#exporter-memory)).
-- **Reads** (`ArchiveReader`): every request resolves the highest marker in one monotonic
-  session; block, hash and receipt answers are verified against roots and header hashes;
+- **Reads** (`ArchiveReader`): every request runs at one highest marker, in one session
+  floored at the sequence where that marker was first seen (see [Archive head](#archive-head));
+  block, hash and receipt answers are verified against roots and header hashes;
   state reads use the first change after the block and its before-value; logs use posting
   algebra and an exact filter on verified receipts.
 - **Audit** (`SegmentAuditor`): rebuilds a segment from its stored block rows and compares
@@ -53,7 +54,8 @@ builds them.
 
 The reader's cross-request cache (`ReadCache`, `ReaderLimits::cache_bytes`) holds decoded
 changeset rows, what each state lookup learned about a key's postings over the segments it
-scanned, and verified header hashes. Published segments are immutable, so these never go stale;
+scanned, verified header hashes, and the block- and transaction-hash locator rows found
+(still checked against the block they point at on every use). Published segments are immutable, so these never go stale;
 a request whose archive head is below what an entry covers uses it only up to its head, and every
 cached read still holds its block to the request's range and retention. Entries are only ever
 filled from rows a request read and checked, so the cache answers what the point path would have
@@ -80,6 +82,23 @@ a corrupt sender row.
 `SegmentPublisher::archived` holds the highest published segment's last block number and
 hash. It is set from the highest marker on open and after every commit, and never moves down.
 The node extension uses it to hold reth's pruner (see `base-exoware-archive-rpc`).
+
+## Archive head
+
+A request reads the highest marker once and runs at it. A request begun within
+`ReaderLimits::head_ttl` (1 s by default) of the last fresh read starts from that head without
+a store call. The head only moves forward by whole segments, so a slightly old head answers
+every block it covers exactly. A request that needs a block above it gets `NotArchived`, and
+the node's handle reruns it once from a fresh head (`ArchiveReader::begin_fresh`). A hash
+locator missing below the cached head is also looked up in the segments published since. A
+state read that falls through to the node at a cached head the node has already pruned past
+is looked up again from a fresh head.
+
+Reader sessions use a fixed read floor: the store sequence at which the head's segment was
+first seen. Every row a marker covers was written before the marker, so that floor is enough.
+A monotonic floor would keep rising to the newest sequence any read saw, and reads would then
+wait for query replicas to catch up with unrelated writes. The exporter's own sessions also see
+every write it made through the store (`ArchiveStore::session`).
 
 ## Pruning
 
@@ -115,8 +134,9 @@ body or receipt data than that. Every block family (`0x10`–`0x15`) therefore s
 Continuation keys sort after their base key and before block `n + 1`'s key, so block-family
 range scans and the audit see them in order. They are ordinary segment rows: the marker's
 `row_count` and digest cover them, the audit reports a missing part as a missing row, and
-pruning deletes them with their block. A reader reads part 1, 2, … only after a base value of
-exactly `VALUE_PART_LEN` bytes, so a value below the limit costs no extra read; a missing or
+pruning deletes them with their block. A reader reads the parts only after a base value of
+exactly `VALUE_PART_LEN` bytes, all of them in one range read of the block's continuation keys,
+so a value below the limit costs no extra read and a longer one costs one; a missing or
 over-long part is `Unavailable`, never a truncated value.
 
 ## Marker digest

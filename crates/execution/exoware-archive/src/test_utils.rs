@@ -676,6 +676,21 @@ pub struct FaultyStore<S> {
     pub gates: Mutex<Vec<PutGate>>,
 }
 
+impl<S: ArchiveStore> FaultyStore<S> {
+    /// Wraps a session of the inner store with this store's faults and counters.
+    pub fn wrap(&self, inner: S::Session) -> FaultySession<S::Session> {
+        FaultySession {
+            inner,
+            failing_reads: Arc::clone(&self.failing_reads),
+            get_many_keys: Arc::clone(&self.get_many_keys),
+            get_keys: Arc::clone(&self.get_keys),
+            range_starts: Arc::clone(&self.range_starts),
+            bytes_read: Arc::clone(&self.bytes_read),
+            read_delay: Arc::clone(&self.read_delay),
+        }
+    }
+}
+
 impl<S> FaultyStore<S> {
     /// Wraps `inner` with `faults`.
     pub fn new(inner: Arc<S>, faults: Vec<PutFault>) -> Self {
@@ -860,6 +875,10 @@ impl<Sess: StoreSession> StoreSession for FaultySession<Sess> {
     fn calls(&self) -> u64 {
         self.inner.calls()
     }
+
+    fn observed(&self) -> Option<u64> {
+        self.inner.observed()
+    }
 }
 
 #[async_trait]
@@ -867,15 +886,11 @@ impl<S: ArchiveStore> ArchiveStore for FaultyStore<S> {
     type Session = FaultySession<S::Session>;
 
     fn session(&self) -> Self::Session {
-        FaultySession {
-            inner: self.inner.session(),
-            failing_reads: Arc::clone(&self.failing_reads),
-            get_many_keys: Arc::clone(&self.get_many_keys),
-            get_keys: Arc::clone(&self.get_keys),
-            range_starts: Arc::clone(&self.range_starts),
-            bytes_read: Arc::clone(&self.bytes_read),
-            read_delay: Arc::clone(&self.read_delay),
-        }
+        self.wrap(self.inner.session())
+    }
+
+    fn fixed_session(&self, floor: Option<u64>) -> Self::Session {
+        self.wrap(self.inner.fixed_session(floor))
     }
 
     async fn put(&self, rows: &[(Bytes, Bytes)]) -> Result<u64, ArchiveError> {
@@ -1026,6 +1041,20 @@ pub async fn reader<S: ArchiveStore>(
     archive: ExowareArchive<S>,
     node: FixtureNode,
 ) -> crate::ArchiveReader<S, FixtureNode> {
+    reader_with(
+        archive,
+        node,
+        crate::ReaderLimits { head_ttl: Duration::ZERO, ..Default::default() },
+    )
+    .await
+}
+
+/// [`reader`] with `limits`.
+pub async fn reader_with<S: ArchiveStore>(
+    archive: ExowareArchive<S>,
+    node: FixtureNode,
+    limits: crate::ReaderLimits,
+) -> crate::ArchiveReader<S, FixtureNode> {
     let fixture = Arc::clone(&node.fixture);
     crate::ArchiveReader::open(
         archive,
@@ -1033,7 +1062,7 @@ pub async fn reader<S: ArchiveStore>(
         Arc::new(node),
         fixture.chain_spec.chain.id(),
         fixture.blocks[0].hash(),
-        crate::ReaderLimits::default(),
+        limits,
     )
     .await
     .expect("reader opens")

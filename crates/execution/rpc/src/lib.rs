@@ -31,7 +31,7 @@ pub use error::{BaseEthApiError, BaseInvalidTransactionError, SequencerClientErr
 pub use eth::{
     BaseEthApi, BaseEthApiBuilder, BaseReceiptBuilder, BaseTimeCache, CachedBal, ExecutionKind,
     LocatedTransaction, PrunedHistory, PrunedHistoryAlreadySet, PrunedHistoryError,
-    PrunedHistoryFor, PrunedState, TransactionLocation,
+    PrunedHistoryFor, PrunedState, SpeculativePass, Speculator, TransactionLocation,
 };
 pub use metrics::{DebugApiExtMetrics, DebugApis, EthApiExtMetrics, SequencerMetrics};
 #[cfg(feature = "client")]

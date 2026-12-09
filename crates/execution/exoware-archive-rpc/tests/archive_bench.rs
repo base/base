@@ -35,6 +35,7 @@ use base_common_consensus::BaseTxEnvelope;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_execution_base_tx_rpc_node::TxBaseRpcExtension;
 use base_execution_chainspec::BaseChainSpec;
+use base_execution_evm::BaseEvmConfig;
 use base_execution_rpc::{ExecutionKind, PrunedHistory, PrunedState};
 use base_exoware_archive::{
     ArchiveStore, BlockVerifier, DEFAULT_PREFETCH_BYTES, ExowareArchive, ExowareStore, ReaderLimits,
@@ -518,7 +519,9 @@ impl<P: base_exoware_archive_rpc::ArchiveProvider> Bench<P> {
             verifier: BlockVerifier::new(Arc::clone(&self.chain_spec)),
             chain_id: self.chain_spec.chain().id(),
             genesis_hash: self.chain_spec.genesis_hash(),
-            limits: ReaderLimits::default(),
+            // A warm run reuses the cold run's head however long the cold run took, so the
+            // counts do not depend on the round trip.
+            limits: ReaderLimits { head_ttl: Duration::from_secs(3600), ..ReaderLimits::default() },
             budget: Duration::from_secs(60),
             retry_after: RETENTION_TTL,
             reader: OnceCell::new(),
@@ -547,7 +550,9 @@ impl<P: base_exoware_archive_rpc::ArchiveProvider> Bench<P> {
             call_budget: setup.budget,
             trace_budget: setup.budget,
             prefetch_bytes: setup.prefetch_bytes,
-            recipients: Arc::new(std::sync::Mutex::new(lru::LruCache::new(RECENT_BLOCKS))),
+            speculative_passes: base_exoware_archive_rpc::DEFAULT_SPECULATIVE_PASSES,
+            blocks: Arc::new(std::sync::Mutex::new(lru::LruCache::new(RECENT_BLOCKS))),
+            evm_config: BaseEvmConfig::base(Arc::clone(&self.chain_spec)),
         };
         self.transport.calls.lock().expect("calls").clear();
         *self.transport.rtt.lock().expect("rtt") = setup.rtt;
@@ -981,19 +986,20 @@ async fn large_execution_store_calls() {
         // range (241 with the marker), and a get of its change row when it changed after the
         // base (120 hot + 80 warm + the contract, changed at its slot writes), one get for the
         // header; the 40 cold keys plus the caller read the node at the head, each checking the
-        // node's hash there. Only the header hash is cached, so a repeat skips its get.
+        // node's hash there. Only the header hash and the head are cached, so a repeat skips
+        // their get and range.
         let point = Calls { get: 1 + 201, range: 1 + 242, get_many: 0, node_state: 41, node_head: 41 };
         assert_eq!(
             calls(0, 0),
-            (point, Calls { get: 201, ..point }),
-            "large call, point path: exact calls; a repeat skips the cached header hash"
+            (point, Calls { get: 201, range: 242, ..point }),
+            "large call, point path: exact calls; a repeat skips the cached header hash and head"
         );
         // Cached, cold: two prefetch ranges; window hits (120 + the contract) are free; the 80
         // warm keys read their posting and share the ten rows of five blocks; the 41 cold keys
         // read their posting and the node, checking the node's hash once. The first key read
         // changed in the window and is looked up alongside the prefetch: one posting range and
-        // one row get, with no node read. Warm: only the marker; the header hash, window rows,
-        // postings and change rows are cached, and the node answers the 41 cold keys.
+        // one row get, with no node read. Warm: no store call; the head, header hash, window
+        // rows, postings and change rows are cached, and the node answers the 41 cold keys.
         assert_eq!(
             calls(0, 1),
             (
@@ -1004,24 +1010,24 @@ async fn large_execution_store_calls() {
                     node_state: 41,
                     node_head: 1
                 },
-                Calls { get: 0, range: 1, get_many: 0, node_state: 41, node_head: 1 }
+                Calls { get: 0, range: 0, get_many: 0, node_state: 41, node_head: 1 }
             ),
             "large call, cached: exact calls, cold then warm"
         );
         let small_point = Calls { get: 1, range: 1 + 4, get_many: 0, node_state: 4, node_head: 4 };
         assert_eq!(
             calls(1, 0),
-            (small_point, Calls { get: 0, ..small_point }),
+            (small_point, Calls { get: 0, range: 4, ..small_point }),
             "small call, point path"
         );
         assert_eq!(
             calls(1, 1),
             (
                 Calls { get: 1, range: 1 + 2 + 4, get_many: 0, node_state: 4, node_head: 2 },
-                Calls { get: 0, range: 1, get_many: 0, node_state: 4, node_head: 2 }
+                Calls { get: 0, range: 0, get_many: 0, node_state: 4, node_head: 2 }
             ),
             "small call, cached: two prefetch ranges, sent with the first read, and no hit; \
-             then only the marker"
+             then no store call"
         );
         simulator.abort();
     })

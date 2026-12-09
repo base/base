@@ -1,20 +1,25 @@
 //! reth [`StateProvider`] for the end of an archived block, used by the node's own EVM.
 
 use std::{
+    collections::HashSet,
     fmt,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
 use alloy_consensus::constants::KECCAK_EMPTY;
 use alloy_primitives::{Address, B256, BlockNumber, Bytes, StorageKey, StorageValue};
+use base_execution_rpc::Speculator;
 use base_exoware_archive::{
     AccountInfo, ArchiveError, ArchiveRequest, ExecutionState, ExowareSession,
 };
 use reth_primitives_traits::{Account, Bytecode};
 use reth_storage_api::{
     AccountReader, BlockHashReader, BytecodeReader, HashedPostStateProvider, StateProofProvider,
-    StateProvider, StateRootProvider, StorageRootProvider,
+    StateProvider, StateProviderBox, StateRootProvider, StorageRootProvider,
     errors::provider::{ProviderError, ProviderResult},
 };
 use reth_trie_common::{
@@ -23,6 +28,7 @@ use reth_trie_common::{
     StorageProof, TrieInput, updates::TrieUpdates,
 };
 use revm::database::BundleState;
+use tokio::task::AbortHandle;
 
 use crate::{ArchiveExecutor, ArchiveHandle, ArchiveProvider};
 
@@ -44,6 +50,156 @@ impl ExecutionFailure {
     /// The recorded failure, if any.
     pub fn get(&self) -> Option<ArchiveError> {
         self.first.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+/// The archive reads one execution's speculative passes started (see [`Guess`]).
+#[derive(Debug, Default)]
+pub struct Speculation {
+    /// Keys whose read a pass started: an account (no slot) or a slot.
+    pub started: Mutex<HashSet<(Address, Option<B256>)>>,
+    /// Reads still running.
+    pub in_flight: AtomicUsize,
+    /// Notified when the last running read ends.
+    pub idle: tokio::sync::Notify,
+    /// Set when the execution concludes; no read starts after it.
+    pub stopped: AtomicBool,
+    /// The reads started, aborted when the execution concludes.
+    pub tasks: Mutex<Vec<AbortHandle>>,
+}
+
+impl Speculation {
+    /// Ends speculation for a concluded execution: no read starts and running ones stop.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        for task in self.tasks.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
+            task.abort();
+        }
+    }
+
+    /// Claims the read of `key`: true when no pass started it yet and the execution runs on.
+    pub fn claim(&self, key: (Address, Option<B256>)) -> bool {
+        !self.stopped.load(Ordering::Relaxed)
+            && self.started.lock().unwrap_or_else(PoisonError::into_inner).insert(key)
+    }
+
+    /// Keys claimed so far.
+    pub fn claimed(&self) -> usize {
+        self.started.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// Resolves once no claimed read is running.
+    pub async fn settled(&self) {
+        loop {
+            let idle = self.idle.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if self.in_flight.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            idle.await;
+        }
+    }
+}
+
+/// Counts one running speculative read for as long as it lives.
+#[derive(Debug)]
+pub struct SpeculativeRead(pub Arc<Speculation>);
+
+impl SpeculativeRead {
+    /// Starts counting a read.
+    pub fn new(speculation: Arc<Speculation>) -> Self {
+        speculation.in_flight.fetch_add(1, Ordering::AcqRel);
+        Self(speculation)
+    }
+}
+
+impl Drop for SpeculativeRead {
+    fn drop(&mut self) {
+        if self.0.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+/// What turns an [`ArchiveStateProvider`] into a speculative one: a pass over it never waits
+/// on the store. A key the execution's state already holds (prefetched or resolved) is
+/// answered exactly; any other key starts its archive read in the background, once per
+/// execution, and is answered at once from `state`, the node's latest state, which most keys
+/// still match. A pass thus walks close to the real execution's path at local speed and puts
+/// the reads that execution will make in flight together, where the execution itself would
+/// make them one after another. The reads resolve into the execution's shared state, where the
+/// real execution finds them (see [`ExecutionState::known_account`]).
+pub struct Guess {
+    /// The node's latest state; the lock only makes it `Sync`, as one pass reads it at a time.
+    pub state: Mutex<StateProviderBox>,
+    /// The execution's speculative reads.
+    pub speculation: Arc<Speculation>,
+}
+
+impl fmt::Debug for Guess {
+    /// The reads; the state is opaque.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Guess").field("speculation", &self.speculation).finish_non_exhaustive()
+    }
+}
+
+/// Most speculative passes one execution runs.
+pub const DEFAULT_SPECULATIVE_PASSES: usize = 4;
+
+/// The [`Speculator`] of one execution over archived state: each pass gets a fresh
+/// speculative [`ArchiveStateProvider`] guessing from the node's latest state. Passes run
+/// until one starts no new read, the execution concludes, or `passes` ran; each
+/// waits for the reads the previous one started, so it walks further along the real path.
+#[derive(Debug)]
+pub struct ArchiveSpeculator<P> {
+    /// The execution's state provider, detached.
+    pub template: ArchiveStateProvider<P>,
+    /// The execution's speculative reads.
+    pub speculation: Arc<Speculation>,
+    /// Most passes to run.
+    pub passes: usize,
+    /// Passes run, and the reads claimed when the last one started.
+    pub progress: Mutex<(usize, usize)>,
+}
+
+impl<P: ArchiveProvider> ArchiveSpeculator<P> {
+    /// A speculator for the execution over `state`, running at most `passes` passes.
+    pub fn new(state: &ArchiveStateProvider<P>, passes: usize) -> Self {
+        Self {
+            template: state.detached(),
+            speculation: Arc::default(),
+            passes,
+            progress: Mutex::default(),
+        }
+    }
+}
+
+impl<P: ArchiveProvider> Speculator for ArchiveSpeculator<P> {
+    fn next_pass(&self) -> Option<StateProviderBox> {
+        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        let (passes, claimed) = *progress;
+        let stopped = || self.speculation.stopped.load(Ordering::Relaxed);
+        if passes >= self.passes || stopped() {
+            return None;
+        }
+        if passes > 0 {
+            if self.speculation.claimed() == claimed {
+                return None;
+            }
+            let speculation = Arc::clone(&self.speculation);
+            let settled = async move {
+                speculation.settled().await;
+                Ok(())
+            };
+            self.template.executor.run(settled, self.template.deadline).ok()?;
+            if stopped() {
+                return None;
+            }
+        }
+        *progress = (passes + 1, self.speculation.claimed());
+        let latest = self.template.provider.latest().ok()?;
+        Some(Box::new(self.template.speculative(latest, Arc::clone(&self.speculation))))
     }
 }
 
@@ -72,6 +228,8 @@ pub struct ArchiveStateProvider<P> {
     pub prefetch_bytes: usize,
     /// The execution's prefetched changesets, built on its first state read.
     pub prefetched: Arc<tokio::sync::OnceCell<ExecutionState>>,
+    /// Set on a speculative copy ([`Self::speculative`]).
+    pub guess: Option<Guess>,
 }
 
 impl<P> fmt::Debug for ArchiveStateProvider<P> {
@@ -92,6 +250,59 @@ impl<P: ArchiveProvider> ArchiveStateProvider<P> {
             nonce: info.nonce,
             balance: info.balance,
             bytecode_hash: code.then_some(info.code_hash),
+        }
+    }
+
+    /// A speculative copy over the same request and execution state, guessing from `state`
+    /// (see [`Guess`]). Its failures are its own.
+    pub fn speculative(&self, state: StateProviderBox, speculation: Arc<Speculation>) -> Self {
+        Self { guess: Some(Guess { state: Mutex::new(state), speculation }), ..self.detached() }
+    }
+
+    /// A copy over the same request and execution state that records its failures apart and
+    /// does not guess.
+    pub fn detached(&self) -> Self {
+        Self {
+            number: self.number,
+            archive: Arc::clone(&self.archive),
+            request: Arc::clone(&self.request),
+            provider: self.provider.clone(),
+            executor: Arc::clone(&self.executor),
+            deadline: self.deadline,
+            failure: ExecutionFailure::default(),
+            prefetch_bytes: self.prefetch_bytes,
+            prefetched: Arc::clone(&self.prefetched),
+            guess: None,
+        }
+    }
+
+    /// Starts, in the background, the archive read of an account (`slot` `None`) or slot a
+    /// speculative pass met, unless a pass already started it.
+    pub fn read_ahead(&self, guess: &Guess, address: Address, slot: Option<B256>) {
+        if !guess.speculation.claim((address, slot)) {
+            return;
+        }
+        let running = SpeculativeRead::new(Arc::clone(&guess.speculation));
+        let (archive, request) = (Arc::clone(&self.archive), Arc::clone(&self.request));
+        let prefetched = Arc::clone(&self.prefetched);
+        let (number, budget) = (self.number, self.prefetch_bytes);
+        let task = self.executor.spawn_until(
+            async move {
+                let _running = running;
+                let Ok(reader) = archive.reader().await else { return };
+                let state =
+                    prefetched.get_or_init(|| reader.prefetch_in(&request, number, budget)).await;
+                let _ = match slot {
+                    None => reader.account_at_cached(&request, state, address).await.map(drop),
+                    Some(slot) => {
+                        reader.storage_at_cached(&request, state, address, slot).await.map(drop)
+                    }
+                };
+            },
+            self.deadline,
+        );
+        if let Some(task) = task {
+            guess.speculation.tasks.lock().unwrap_or_else(PoisonError::into_inner).push(task);
         }
     }
 
@@ -129,6 +340,17 @@ impl<P: ArchiveProvider> ArchiveStateProvider<P> {
 
 impl<P: ArchiveProvider> AccountReader for ArchiveStateProvider<P> {
     fn basic_account(&self, address: &Address) -> ProviderResult<Option<Account>> {
+        if let Some(guess) = &self.guess {
+            if let Some(known) = self.prefetched.get().and_then(|s| s.known_account(*address)) {
+                return Ok(known.map(Self::account));
+            }
+            self.read_ahead(guess, *address, None);
+            return guess
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .basic_account(address);
+        }
         let (address, number) = (*address, self.number);
         let (budget, prefetched) = (self.prefetch_bytes, Arc::clone(&self.prefetched));
         self.read(move |archive, request| async move {
@@ -158,6 +380,19 @@ impl<P: ArchiveProvider> StateProvider for ArchiveStateProvider<P> {
         account: Address,
         storage_key: StorageKey,
     ) -> ProviderResult<Option<StorageValue>> {
+        if let Some(guess) = &self.guess {
+            if let Some(known) =
+                self.prefetched.get().and_then(|s| s.known_storage(account, storage_key))
+            {
+                return Ok(Some(known));
+            }
+            self.read_ahead(guess, account, Some(storage_key));
+            return guess
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .storage(account, storage_key);
+        }
         let number = self.number;
         let (budget, prefetched) = (self.prefetch_bytes, Arc::clone(&self.prefetched));
         self.read(move |archive, request| async move {

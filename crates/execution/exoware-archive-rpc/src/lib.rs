@@ -28,18 +28,21 @@ pub use handle::{ArchiveHandle, HashLookup, NodeArchiveReader};
 
 mod eth;
 pub use eth::{
-    Addressed, ArchiveEth, ArchiveEthApiServer, ArchiveRpcBoundary, LocalEthApi, LocalIdentity,
-    PendingPool,
+    Addressed, ArchiveEth, ArchiveEthApiServer, ArchiveRpcBoundary, FEE_HISTORY_CHUNK, LOG_FILTERS,
+    LocalEthApi, LocalIdentity, PendingPool,
 };
 
 mod executor;
 pub use executor::ArchiveExecutor;
 
 mod state;
-pub use state::{ArchiveStateProvider, ExecutionFailure};
+pub use state::{
+    ArchiveSpeculator, ArchiveStateProvider, DEFAULT_SPECULATIVE_PASSES, ExecutionFailure, Guess,
+    Speculation, SpeculativeRead,
+};
 
 mod history;
-pub use history::{ExowareHistory, RECENT_BLOCKS, WARM_CONCURRENCY};
+pub use history::{ExowareHistory, RECENT_BLOCKS};
 
 mod exex;
 pub use exex::ArchiveExEx;

@@ -5,10 +5,13 @@ use std::time::Duration;
 use alloy_primitives::B256;
 use base_exoware_archive::{
     ArchiveConfig, ArchiveError, DEFAULT_CACHE_BYTES, DEFAULT_EXPORT_BATCH_BLOCKS,
-    DEFAULT_NAMESPACE, DEFAULT_PREFETCH_BYTES, DEFAULT_PRUNE_GRACE_SEGMENTS, DEFAULT_STORE_TIMEOUT,
-    ExowareStore, MAX_BLOCKS_PER_SEGMENT, PublisherOptions,
+    DEFAULT_NAMESPACE, DEFAULT_PREFETCH_BLOCKS, DEFAULT_PREFETCH_BYTES,
+    DEFAULT_PRUNE_GRACE_SEGMENTS, DEFAULT_STORE_TIMEOUT, ExowareStore, MAX_BLOCKS_PER_SEGMENT,
+    PublisherOptions,
 };
 use reth_prune_types::{PruneMode, PruneModes, PruneSegment};
+
+use crate::DEFAULT_SPECULATIVE_PASSES;
 
 /// Default blocks per segment.
 pub const DEFAULT_SEGMENT_BLOCKS: u64 = 8_192;
@@ -170,9 +173,31 @@ pub struct ExowareArchiveArgs {
     )]
     pub archive_exoware_prefetch_bytes: usize,
 
+    /// Blocks after an execution's base block whose changesets it prefetches, within
+    /// `--archive.exoware.prefetch-bytes`. A key changed in them is answered from the window;
+    /// any other takes a state-history lookup.
+    #[arg(
+        long = "archive.exoware.prefetch-blocks",
+        id = "archive_exoware_prefetch_blocks",
+        default_value_t = DEFAULT_PREFETCH_BLOCKS,
+        requires = "archive_exoware_url"
+    )]
+    pub archive_exoware_prefetch_blocks: u64,
+
+    /// Most speculative passes of one execution over archived state, which start its store
+    /// reads ahead of it; 0 runs none, so every read waits for the one before it. Passes also
+    /// read some keys the execution never reads.
+    #[arg(
+        long = "archive.exoware.speculative-passes",
+        id = "archive_exoware_speculative_passes",
+        default_value_t = DEFAULT_SPECULATIVE_PASSES,
+        requires = "archive_exoware_url"
+    )]
+    pub archive_exoware_speculative_passes: usize,
+
     /// Bytes of the reader's cache shared by every request: decoded changeset rows, state
-    /// postings and verified header hashes, all of immutable published segments; 0 turns it
-    /// off.
+    /// postings, verified header hashes and hash locators, all of immutable published
+    /// segments; 0 turns it off.
     #[arg(
         long = "archive.exoware.cache-bytes",
         id = "archive_exoware_cache_bytes",
@@ -180,6 +205,16 @@ pub struct ExowareArchiveArgs {
         requires = "archive_exoware_url"
     )]
     pub archive_exoware_cache_bytes: usize,
+
+    /// Independent HTTP/2 connections to the store, each request sent on the least busy one;
+    /// 0 keeps the store client's default transport. Above 0 the store must speak HTTP/2.
+    #[arg(
+        long = "archive.exoware.connections",
+        id = "archive_exoware_connections",
+        default_value_t = 0,
+        requires = "archive_exoware_url"
+    )]
+    pub archive_exoware_connections: usize,
 }
 
 impl Default for ExowareArchiveArgs {
@@ -199,7 +234,10 @@ impl Default for ExowareArchiveArgs {
             archive_exoware_export_batch_blocks: DEFAULT_EXPORT_BATCH_BLOCKS,
             archive_exoware_min_retention_margin: DEFAULT_MIN_RETENTION_MARGIN,
             archive_exoware_prefetch_bytes: DEFAULT_PREFETCH_BYTES,
+            archive_exoware_prefetch_blocks: DEFAULT_PREFETCH_BLOCKS,
+            archive_exoware_speculative_passes: DEFAULT_SPECULATIVE_PASSES,
             archive_exoware_cache_bytes: DEFAULT_CACHE_BYTES,
+            archive_exoware_connections: 0,
         }
     }
 }
@@ -379,8 +417,14 @@ mod tests {
             "40",
             "--archive.exoware.prefetch-bytes",
             "1024",
+            "--archive.exoware.prefetch-blocks",
+            "32",
+            "--archive.exoware.speculative-passes",
+            "2",
             "--archive.exoware.cache-bytes",
             "2048",
+            "--archive.exoware.connections",
+            "8",
         ])
         .expect("all flags parse");
         assert_eq!(
@@ -400,7 +444,10 @@ mod tests {
                 archive_exoware_export_batch_blocks: 32,
                 archive_exoware_min_retention_margin: 40,
                 archive_exoware_prefetch_bytes: 1024,
+                archive_exoware_prefetch_blocks: 32,
+                archive_exoware_speculative_passes: 2,
                 archive_exoware_cache_bytes: 2048,
+                archive_exoware_connections: 8,
             },
             "every flag lands in its field"
         );
@@ -433,9 +480,9 @@ mod tests {
                 Duration::from_secs(5),
                 Duration::from_secs(5),
                 Duration::from_secs(10),
-                64 * 1024 * 1024
+                256 * 1024 * 1024
             ),
-            "store calls 5 s, calls 5 s, traces 10 s, a 64 MiB cache"
+            "store calls 5 s, calls 5 s, traces 10 s, a 256 MiB cache"
         );
     }
 

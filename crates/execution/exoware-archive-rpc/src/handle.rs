@@ -107,18 +107,24 @@ impl<P: ArchiveProvider> ArchiveHandle<P> {
     }
 
     /// Runs `read` inside one archive request (open the reader, begin, read, conclude) within
-    /// the per-request store budget.
+    /// the per-request store budget. A request begun from the reader's cached head that needs
+    /// a block above that head is read once more from a fresh head.
     pub async fn request<T>(
         &self,
-        read: impl AsyncFnOnce(
+        read: impl Clone
+        + AsyncFnOnce(
             &NodeArchiveReader<P>,
             &ArchiveRequest<ExowareSession>,
         ) -> Result<T, ArchiveError>,
     ) -> Result<T, ArchiveError> {
         self.bounded(async {
             let reader = self.reader().await?;
-            let request = reader.begin().await?;
-            let result = read(reader, &request).await;
+            let mut request = reader.begin().await?;
+            let mut result = read.clone()(reader, &request).await;
+            if request.cached_head && matches!(result, Err(ArchiveError::NotArchived { .. })) {
+                request = reader.begin_fresh().await?;
+                result = read(reader, &request).await;
+            }
             reader.conclude(&request, result).await
         })
         .await

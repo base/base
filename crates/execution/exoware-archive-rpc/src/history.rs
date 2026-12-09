@@ -2,35 +2,37 @@
 //! node pruned, for its own `eth_call`, `eth_callMany`, `trace_` and `debug_trace*` paths.
 
 use std::{
-    collections::HashSet,
     num::NonZeroUsize,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-use alloy_consensus::Transaction;
-use alloy_primitives::{Address, B256};
-use base_common_consensus::{BaseBlock, BaseTxEnvelope};
+use alloy_primitives::B256;
+use base_common_consensus::BaseBlock;
+use base_execution_evm::BaseEvmConfig;
 use base_execution_rpc::{
-    ExecutionKind, PrunedHistory, PrunedHistoryError, PrunedState, TransactionLocation,
+    ExecutionKind, PrunedHistory, PrunedHistoryError, PrunedState, Speculator, TransactionLocation,
 };
 use base_exoware_archive::{ArchiveError, Family};
-use futures::{StreamExt, future::BoxFuture};
+use futures::future::BoxFuture;
 use lru::LruCache;
-use reth_primitives_traits::RecoveredBlock;
-use tokio::task::AbortHandle;
+use reth_evm::{ConfigureEvm, Evm};
+use reth_primitives_traits::{Block as _, RecoveredBlock};
+use reth_revm::{database::StateProviderDatabase, db::State};
+use reth_storage_api::{StateProvider, TransactionVariant};
+use revm::DatabaseCommit;
 use tracing::debug;
 
 use crate::{
-    ArchiveConverter, ArchiveExecutor, ArchiveHandle, ArchiveProvider, ArchiveStateProvider,
-    ExecutionFailure, HashLookup, HashMiss, LocalRetention, RetentionCache,
+    ArchiveConverter, ArchiveExecutor, ArchiveHandle, ArchiveProvider, ArchiveSpeculator,
+    ArchiveStateProvider, ExecutionFailure, HashLookup, HashMiss, LocalRetention, RetentionCache,
 };
 
-/// Archived blocks whose recipients [`ExowareHistory`] remembers for a following trace.
+/// Archived blocks [`ExowareHistory`] remembers for a following trace.
 pub const RECENT_BLOCKS: NonZeroUsize = NonZeroUsize::new(8).expect("non-zero");
-
-/// Accounts [`ExowareHistory::warm_replay`] reads at once.
-pub const WARM_CONCURRENCY: usize = 32;
 
 /// Serves the node's pruned history from the archive.
 pub struct ExowareHistory<P> {
@@ -50,9 +52,13 @@ pub struct ExowareHistory<P> {
     pub trace_budget: Duration,
     /// Changeset prefetch budget of one execution; 0 reads every key by the point path.
     pub prefetch_bytes: usize,
-    /// Recipients of the archived blocks loaded last, by number, for a trace that replays one
-    /// of them over archived state.
-    pub recipients: Arc<Mutex<LruCache<u64, Arc<Vec<Address>>>>>,
+    /// Most speculative passes of one execution; 0 runs none.
+    pub speculative_passes: usize,
+    /// The archived blocks loaded last, by number, which a trace that loaded one replays
+    /// speculatively (see [`Self::replay_ahead`]).
+    pub blocks: Arc<Mutex<LruCache<u64, Arc<RecoveredBlock<BaseBlock>>>>>,
+    /// The node's EVM configuration, for speculative replays.
+    pub evm_config: BaseEvmConfig,
 }
 
 impl<P: ArchiveProvider> ExowareHistory<P> {
@@ -63,78 +69,75 @@ impl<P: ArchiveProvider> ExowareHistory<P> {
             ExecutionKind::Trace => self.trace_budget,
         }
     }
+}
 
-    /// Distinct recipients of `transactions`, in order.
-    pub fn recipients_of<'a>(
-        transactions: impl IntoIterator<Item = &'a BaseTxEnvelope>,
-    ) -> Vec<Address> {
-        let mut seen = HashSet::new();
-        transactions.into_iter().filter_map(|tx| tx.to()).filter(|a| seen.insert(*a)).collect()
-    }
-
-    /// Recipients of canonical block `number`, remembered from an archived block or read from
-    /// the node's body while it holds it (a pruned body reads as no transactions); `None` when
-    /// neither has it.
-    pub fn known_recipients(&self, number: u64) -> Option<Arc<Vec<Address>>> {
+impl<P: ArchiveProvider> ExowareHistory<P> {
+    /// Block `number`, which a trace replays: remembered from the archive, else the node's,
+    /// else read from the archive by `deadline`; `None` when none has it in time. Only
+    /// speculation uses it, so a failure is not the trace's.
+    pub async fn replayed_block(
+        &self,
+        number: u64,
+        budget: Duration,
+        deadline: Instant,
+    ) -> Option<Arc<RecoveredBlock<BaseBlock>>> {
         let remembered =
-            self.recipients.lock().unwrap_or_else(PoisonError::into_inner).get(&number).cloned();
-        remembered.or_else(|| {
-            if self.pruned_now(|retention| number < retention.earliest_body) {
-                return None;
-            }
-            let local = self.provider.transactions_by_block(number.into()).ok().flatten()?;
-            Some(Arc::new(Self::recipients_of(&local)))
-        })
+            self.blocks.lock().unwrap_or_else(PoisonError::into_inner).get(&number).cloned();
+        if let Some(block) = remembered.or_else(|| self.local_block(number)) {
+            return Some(block);
+        }
+        let hash = self.provider.block_hash(number).ok().flatten()?;
+        Self::until(budget, deadline, self.archived_block(number, hash)).await.ok()
     }
 
-    /// Starts reading, on the executor and until the deadline, the accounts of every recipient
-    /// of block `block`, which a trace over `state` replays, [`WARM_CONCURRENCY`] at a time, so
-    /// the replay finds them resolved (see [`base_exoware_archive::ExecutionState::accounts_read`]) instead of
-    /// reading them one by one. Senders need no read: each one's nonce changes in `block`, so
-    /// the prefetched changesets hold it. Recipients come from [`Self::known_recipients`], else
-    /// from the archived body, read alongside the prefetch. Everything here is speculative: a
-    /// failure is not the execution's, and its own read retries. Returns the task's handle,
-    /// which the conclusion aborts; `None` with the point path.
-    pub fn warm_replay(&self, state: &ArchiveStateProvider<P>, block: u64) -> Option<AbortHandle> {
-        if state.prefetch_bytes == 0 {
+    /// Block `number` from the node, when it still holds the body.
+    pub fn local_block(&self, number: u64) -> Option<Arc<RecoveredBlock<BaseBlock>>> {
+        if self.pruned_now(|retention| number < retention.earliest_body) {
             return None;
         }
-        let known = self.known_recipients(block);
-        let (archive, request) = (Arc::clone(&state.archive), Arc::clone(&state.request));
-        let (prefetched, remembered) =
-            (Arc::clone(&state.prefetched), Arc::clone(&self.recipients));
-        let (base, budget) = (state.number, state.prefetch_bytes);
-        state.executor.spawn_until(
-            async move {
-                let Ok(reader) = archive.reader().await else { return };
-                let recipients = async {
-                    if let Some(known) = known {
-                        return Some(known);
+        // Senders may be pruned apart from the body; recover them then.
+        let recovered = match self
+            .provider
+            .recovered_block(number.into(), TransactionVariant::WithHash)
+        {
+            Ok(Some(block)) => block,
+            _ => self.provider.block(number.into()).ok().flatten()?.try_into_recovered().ok()?,
+        };
+        Some(Arc::new(recovered))
+    }
+
+    /// Replays `block`, which a trace over the state at its parent replays, as
+    /// speculative passes of that trace (see [`base_execution_rpc::Speculator`]) on a blocking
+    /// thread: each pass executes the block's transactions in order over guessed state, so
+    /// the reads of the whole block are put in flight together instead of one at a time as
+    /// the traced replay reaches them.
+    pub fn replay_ahead(
+        &self,
+        speculator: Arc<ArchiveSpeculator<P>>,
+        block: Arc<RecoveredBlock<BaseBlock>>,
+    ) {
+        let evm_config = self.evm_config.clone();
+        drop(tokio::task::spawn_blocking(move || {
+            while let Some(state) = speculator.next_pass() {
+                let mut db = State::builder()
+                    .with_database(StateProviderDatabase::new(state.into_evm_state_provider()))
+                    .build();
+                let Ok(mut env) = evm_config.evm_env(block.header()) else { return };
+                // The guessed state is the node's latest, where the block's senders have
+                // long moved on: without these checks most transactions would be refused
+                // before reading anything.
+                env.cfg_env.disable_nonce_check = true;
+                env.cfg_env.disable_balance_check = true;
+                env.cfg_env.disable_base_fee = true;
+                env.cfg_env.disable_fee_charge = true;
+                let mut evm = evm_config.evm_with_env(&mut db, env);
+                for tx in block.transactions_recovered() {
+                    if let Ok(result) = evm.transact(tx) {
+                        evm.db_mut().commit(result.state);
                     }
-                    let (_, _, body) = reader.body_in(&request, block).await.ok()?;
-                    let recipients = Arc::new(Self::recipients_of(&body.transactions));
-                    remembered
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .put(block, Arc::clone(&recipients));
-                    Some(recipients)
-                };
-                let (state, recipients) = tokio::join!(
-                    prefetched.get_or_init(|| reader.prefetch_in(&request, base, budget)),
-                    recipients
-                );
-                let Some(recipients) = recipients else { return };
-                futures::stream::iter(recipients.iter().copied())
-                    .for_each_concurrent(WARM_CONCURRENCY, |address| {
-                        let request = &request;
-                        async move {
-                            let _ = reader.account_at_cached(request, state, address).await;
-                        }
-                    })
-                    .await;
-            },
-            state.deadline,
-        )
+                }
+            }
+        }));
     }
 }
 
@@ -181,8 +184,13 @@ impl<P: ArchiveProvider> ExowareHistory<P> {
     > {
         Self::until(budget, deadline, async {
             let reader = self.archive.reader().await?;
-            let request = reader.begin().await?;
-            let found = reader.header_hash_cached(&request, number).await?;
+            let mut request = reader.begin().await?;
+            let mut found = reader.header_hash_cached(&request, number).await;
+            if request.cached_head && matches!(found, Err(ArchiveError::NotArchived { .. })) {
+                request = reader.begin_fresh().await?;
+                found = reader.header_hash_cached(&request, number).await;
+            }
+            let found = found?;
             if found != hash {
                 return Err(ArchiveError::unavailable(
                     Family::BlockHash,
@@ -199,7 +207,7 @@ impl<P: ArchiveProvider> ExowareHistory<P> {
         &self,
         number: u64,
         hash: B256,
-    ) -> Result<RecoveredBlock<BaseBlock>, ArchiveError> {
+    ) -> Result<Arc<RecoveredBlock<BaseBlock>>, ArchiveError> {
         let block = self
             .archive
             .request(async |reader, request| reader.block_in(request, number).await)
@@ -211,18 +219,15 @@ impl<P: ArchiveProvider> ExowareHistory<P> {
                 format!("archived block {number} has hash {}, the node has {hash}", block.hash()),
             ));
         }
-        let recipients = Self::recipients_of(block.body().transactions());
-        self.recipients
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .put(number, Arc::new(recipients));
+        let block = Arc::new(block);
+        self.blocks.lock().unwrap_or_else(PoisonError::into_inner).put(number, Arc::clone(&block));
         Ok(block)
     }
 
     /// Locates transaction `hash` in the archive and verifies the transaction at the located
     /// position hashes to it.
     pub async fn archived_location(&self, hash: B256) -> HashLookup<TransactionLocation> {
-        let mut resolved = false;
+        let resolved = AtomicBool::new(false);
         let outcome = self
             .archive
             .request(async |reader, request| {
@@ -230,20 +235,19 @@ impl<P: ArchiveProvider> ExowareHistory<P> {
                 else {
                     return Ok(None);
                 };
-                resolved = true;
+                resolved.store(true, Ordering::Relaxed);
                 let tx = reader.transaction_at_in(request, hash, number, index).await?;
                 Ok(Some((number, tx.block_hash, u64::from(index))))
             })
             .await;
-        ArchiveHandle::<P>::classify(outcome, resolved)
+        ArchiveHandle::<P>::classify(outcome, resolved.into_inner())
     }
 }
 
 impl<P: ArchiveProvider> PrunedHistory<BaseBlock> for ExowareHistory<P> {
     /// Archived state for an execution the node refused as pruned. The whole execution,
-    /// from `started` through its conclusion, has [`Self::budget`] of `kind`. A trace starts
-    /// reading the accounts of the senders and recipients of block `number + 1`, which it
-    /// replays, all at once instead of one by one as its transactions reach them.
+    /// from `started` through its conclusion, has [`Self::budget`] of `kind`. Its reads are
+    /// started ahead of it by speculative passes (see [`ArchiveSpeculator`]).
     fn state_at(
         &self,
         number: u64,
@@ -271,15 +275,23 @@ impl<P: ArchiveProvider> PrunedHistory<BaseBlock> for ExowareHistory<P> {
                 failure: failure.clone(),
                 prefetch_bytes: self.prefetch_bytes,
                 prefetched: Arc::default(),
+                guess: None,
             };
-            let warming = match kind {
-                ExecutionKind::Trace => self.warm_replay(&state, number + 1),
-                ExecutionKind::Call => None,
-            };
+            // Speculative passes start the execution's reads ahead of it: an `eth_call` runs
+            // the call again (driven by the node), and a trace replays the block it traces
+            // here (see `Self::replay_ahead`).
+            let speculator = (self.prefetch_bytes > 0 && self.speculative_passes > 0)
+                .then(|| Arc::new(ArchiveSpeculator::new(&state, self.speculative_passes)));
+            if let (ExecutionKind::Trace, Some(speculator)) = (kind, &speculator)
+                && let Some(block) = self.replayed_block(number + 1, budget, deadline).await
+            {
+                self.replay_ahead(Arc::clone(speculator), block);
+            }
+            let speculation = speculator.as_ref().map(|s| Arc::clone(&s.speculation));
             let archive = Arc::clone(&self.archive);
             let conclude = Box::pin(async move {
-                if let Some(warming) = warming {
-                    warming.abort();
+                if let Some(speculation) = speculation {
+                    speculation.stop();
                 }
                 let outcome = failure.get().map_or(Ok(()), Err);
                 tokio::time::timeout_at(deadline.into(), async {
@@ -295,7 +307,11 @@ impl<P: ArchiveProvider> PrunedHistory<BaseBlock> for ExowareHistory<P> {
                 .and_then(|concluded| concluded)
                 .map_err(PrunedHistoryError::new)
             });
-            Ok(PrunedState { state: Box::new(state), conclude, deadline })
+            let speculator = match kind {
+                ExecutionKind::Call => speculator.map(|s| s as Arc<dyn Speculator>),
+                ExecutionKind::Trace => None,
+            };
+            Ok(PrunedState { state: Box::new(state), conclude, deadline, speculator })
         })
     }
 
@@ -309,10 +325,7 @@ impl<P: ArchiveProvider> PrunedHistory<BaseBlock> for ExowareHistory<P> {
                 return Ok(None);
             }
             debug!(number, "node body is pruned; reading the archived block");
-            self.archived_block(number, hash)
-                .await
-                .map(|block| Some(Arc::new(block)))
-                .map_err(PrunedHistoryError::new)
+            self.archived_block(number, hash).await.map(Some).map_err(PrunedHistoryError::new)
         })
     }
 

@@ -9,6 +9,7 @@ use std::{
 
 use alloy_eips::BlockNumHash;
 use base_execution_base_tx_rpc::TxBaseEthApiExt;
+use base_execution_evm::BaseEvmConfig;
 use base_exoware_archive::{
     ArchiveError, ArchiveMetrics, ArchiveStore, BlockSource, BlockVerifier, ExowareArchive,
     ExowareStore, ProvisionOutcome, ReaderLimits, SegmentPublisher,
@@ -24,8 +25,8 @@ use tracing::{error, info, warn};
 
 use crate::{
     ArchiveConverter, ArchiveEth, ArchiveEthApiServer, ArchiveExEx, ArchiveExecutor, ArchiveHandle,
-    ArchiveProvider, ExowareArchiveArgs, ExowareHistory, ProviderSource, RECENT_BLOCKS,
-    RetentionCache,
+    ArchiveProvider, ExowareArchiveArgs, ExowareHistory, LOG_FILTERS, ProviderSource,
+    RECENT_BLOCKS, RetentionCache,
 };
 
 /// How long a retention read is reused and a failed reader open fails fast.
@@ -46,10 +47,11 @@ pub struct ExowareArchiveExtension {
 impl ExowareArchiveExtension {
     /// Opens the configured namespace.
     pub fn store(args: &ExowareArchiveArgs, url: &str) -> eyre::Result<Arc<ExowareStore>> {
-        Ok(Arc::new(ExowareStore::connect(
+        Ok(Arc::new(ExowareStore::connect_with(
             url,
             &args.archive_exoware_namespace,
             args.archive_exoware_timeout,
+            args.archive_exoware_connections,
         )?))
     }
 
@@ -223,6 +225,7 @@ impl BaseNodeExtension for ExowareArchiveExtension {
                 genesis_hash: chain_spec.genesis_hash(),
                 limits: ReaderLimits {
                     cache_bytes: args.archive_exoware_cache_bytes,
+                    prefetch_blocks: args.archive_exoware_prefetch_blocks,
                     ..ReaderLimits::default()
                 },
                 budget: args.archive_exoware_timeout,
@@ -249,7 +252,9 @@ impl BaseNodeExtension for ExowareArchiveExtension {
                 call_budget: args.archive_exoware_call_budget,
                 trace_budget: args.archive_exoware_trace_budget,
                 prefetch_bytes: args.archive_exoware_prefetch_bytes,
-                recipients: Arc::new(Mutex::new(LruCache::new(RECENT_BLOCKS))),
+                speculative_passes: args.archive_exoware_speculative_passes,
+                blocks: Arc::new(Mutex::new(LruCache::new(RECENT_BLOCKS))),
+                evm_config: BaseEvmConfig::base(Arc::clone(&chain_spec)),
             };
             eth_api.set_pruned_history(Arc::new(history))?;
             // `ArchiveEth` owns routing for the read methods it serves: its local calls use a
@@ -265,6 +270,7 @@ impl BaseNodeExtension for ExowareArchiveExtension {
                 limits,
                 retention: RetentionCache::new(RETENTION_TTL),
                 pool: Arc::new(ctx.pool().clone()),
+                log_filters: Mutex::new(LruCache::new(LOG_FILTERS)),
             };
             ctx.modules.replace_configured(api.into_rpc())?;
             Ok(())

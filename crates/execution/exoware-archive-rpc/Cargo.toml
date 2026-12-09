@@ -38,6 +38,8 @@ reth-db-api.workspace = true
 reth-provider.workspace = true
 reth-tasks.workspace = true
 reth-exex.workspace = true
+reth-evm.workspace = true
+reth-revm.workspace = true
 
 # ethereum
 revm.workspace = true
