@@ -7440,6 +7440,40 @@ mod tests {
         assert!(is_delegated_validity_rejection(&error), "{error:?}");
     }
 
+    #[tokio::test]
+    async fn creating_a_sponsored_senders_account_keeps_its_validity_transactions() {
+        let (pool, client) = build_integration_pool();
+        // A sponsored sender needs no account in state.
+        let sender = signer();
+        let payer = funded_signer(&client);
+        let channel = add(
+            &pool,
+            sponsored_eoa_base_tx(&sender, &payer, U256::from(7), 1_000)
+                .with_validity_predicates(resting_predicates()),
+        )
+        .await;
+        assert_store(&pool, channel, PoolStore::Validity);
+
+        // A canonical block funds the sender, creating its account without code.
+        let mut bundle = revm::database::BundleState::default();
+        bundle.state.insert(
+            sender.address(),
+            revm::database::BundleAccount {
+                info: Some(revm::state::AccountInfo {
+                    balance: U256::from(1),
+                    ..Default::default()
+                }),
+                original_info: None,
+                storage: Default::default(),
+                status: revm::database::AccountStatus::InMemoryChange,
+            },
+        );
+        let removed = pool.apply_state_diff(&AccountStateDiff::collect(&bundle));
+
+        assert!(removed.is_empty(), "{removed:?}");
+        assert_store(&pool, channel, PoolStore::Validity);
+    }
+
     mod dormancy {
         use revm::{
             database::{AccountStatus, TransitionAccount, states::StorageSlot},

@@ -4,6 +4,7 @@
 //! drops committed storage diffs. This task feeds complete canonical account
 //! deltas into the Base transaction invalidation index.
 
+use alloy_consensus::constants::KECCAK_EMPTY;
 use alloy_primitives::{B256, U256};
 use futures::StreamExt;
 use reth_provider::CanonStateNotification;
@@ -115,8 +116,11 @@ impl AccountStateDiff {
             let old_nonce = account.original_info.as_ref().map(|info| info.nonce);
             let nonce = (new_nonce != old_nonce).then(|| new_nonce.unwrap_or_default());
 
-            let new_code_hash = account.info.as_ref().map(|info| info.code_hash);
-            let old_code_hash = account.original_info.as_ref().map(|info| info.code_hash);
+            // A missing account has no code, so creating or destroying an
+            // account without code is not a code change.
+            let new_code_hash = account.info.as_ref().map_or(KECCAK_EMPTY, |info| info.code_hash);
+            let old_code_hash =
+                account.original_info.as_ref().map_or(KECCAK_EMPTY, |info| info.code_hash);
             let code_changed = new_code_hash != old_code_hash;
 
             let changed_slots = account
@@ -200,6 +204,36 @@ mod tests {
         assert_eq!(diffs[0].nonce, Some(2));
         assert!(diffs[0].code_changed);
         assert_eq!(diffs[0].changed_slots, vec![(B256::from(U256::from(4)), U256::from(1))]);
+    }
+
+    #[test]
+    fn creating_account_without_code_is_not_a_code_change() {
+        let address = Address::repeat_byte(1);
+        let bundle = bundle(vec![(address, account(None, Some(info(1, 0)), vec![]))]);
+        let diffs = AccountStateDiff::collect(&bundle);
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].balance, Some(U256::from(1)));
+        assert!(!diffs[0].code_changed);
+    }
+
+    #[test]
+    fn creating_account_with_code_is_a_code_change() {
+        let address = Address::repeat_byte(1);
+        let mut present = info(0, 0);
+        present.code_hash = B256::repeat_byte(2);
+        let bundle = bundle(vec![(address, account(None, Some(present), vec![]))]);
+        let diffs = AccountStateDiff::collect(&bundle);
+        assert!(diffs[0].code_changed);
+    }
+
+    #[test]
+    fn destroying_account_with_code_is_a_code_change() {
+        let address = Address::repeat_byte(1);
+        let mut original = info(0, 1);
+        original.code_hash = B256::repeat_byte(2);
+        let bundle = bundle(vec![(address, account(Some(original), None, vec![]))]);
+        let diffs = AccountStateDiff::collect(&bundle);
+        assert!(diffs[0].code_changed);
     }
 
     #[test]
