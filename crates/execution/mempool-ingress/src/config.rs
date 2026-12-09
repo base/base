@@ -33,7 +33,7 @@ pub struct Limits {
     /// Longest one call to a copy may take.
     pub request: Duration,
     /// How long a copy may go without a call: an idle copy gets an empty batch, which keeps the
-    /// leader known, and a batch whose connection failed is tried again after it. In production,
+    /// leader known. In production,
     /// [`LEADER_POLL_INTERVAL`], the pace at which a copy learns whether its sequencer leads.
     pub ping: Duration,
     /// Bytes of transactions waiting for one copy. A transaction that would go over is dropped

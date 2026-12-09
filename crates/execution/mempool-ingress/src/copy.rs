@@ -11,8 +11,8 @@ use std::{
 use alloy_primitives::TxHash;
 use base_mempool_rpc::{InsertResponse, MAX_MESSAGE_BYTES, WireVerdict};
 use jsonrpsee::{
-    core::{BoxError, ClientError, client::ClientT, http_helpers::HttpError},
-    http_client::{HttpClient, HttpClientBuilder, transport},
+    core::{ClientError, client::ClientT},
+    http_client::{HttpClient, HttpClientBuilder},
 };
 use serde_json::value::RawValue;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -176,54 +176,35 @@ impl CopyTask {
         (batch, None)
     }
 
-    /// Delivers `batch` (empty for a ping): retries while the copy cannot be reached, and drops
-    /// the batch on any other failure, which marks a gap.
+    /// Delivers `batch` (empty for a ping). Any failure drops it and, unless it was a ping,
+    /// marks a gap: the copy reloads its peers' pools, so a copy down for a while costs no
+    /// request a wait.
     async fn deliver(&self, batch: Vec<Item>) {
         let copy = &self.copy;
         let in_outbox = self.limits.outbox_bytes - copy.bytes.available_permits();
         IngressMetrics::outbox_bytes(copy.label.clone()).set(in_outbox as f64);
         let txs: Vec<&RawValue> = batch.iter().map(|item| &*item.tx).collect();
-        let kind = loop {
-            let gap = copy.gap.swap(false, Ordering::Relaxed);
-            let started = Instant::now();
-            let answer = copy.client.request::<InsertResponse, _>(INSERT, (&txs, gap)).await;
-            IngressMetrics::batches_total(copy.label.clone()).increment(1);
-            IngressMetrics::batch_seconds(copy.label.clone())
-                .record(started.elapsed().as_secs_f64());
-            let kind = match answer {
-                Ok(answer) if answer.verdicts.len() == batch.len() => {
-                    self.answered(&batch, answer, gap);
-                    return;
-                }
-                Err(ClientError::Transport(error)) if Self::unreachable(&error) => {
-                    // The call never ran: the copy missed nothing new.
-                    copy.gap.fetch_or(gap, Ordering::Relaxed);
-                    self.failed("transport");
-                    if batch.is_empty() {
-                        return;
-                    }
-                    tokio::time::sleep(self.limits.ping).await;
-                    continue;
-                }
-                Err(ClientError::RequestTimeout) => "timeout",
-                // A refusal is the same on every try: an error answer, a status other than
-                // success, or a request over the client's own limit.
-                Ok(_) | Err(_) => "refused",
-            };
-            copy.gap.fetch_or(gap || !batch.is_empty(), Ordering::Relaxed);
-            break kind;
+        let gap = copy.gap.swap(false, Ordering::Relaxed);
+        let started = Instant::now();
+        let answer = copy.client.request::<InsertResponse, _>(INSERT, (&txs, gap)).await;
+        IngressMetrics::batches_total(copy.label.clone()).increment(1);
+        IngressMetrics::batch_seconds(copy.label.clone()).record(started.elapsed().as_secs_f64());
+        let kind = match answer {
+            Ok(answer) if answer.verdicts.len() == batch.len() => {
+                self.answered(&batch, answer, gap);
+                return;
+            }
+            Err(ClientError::Transport(_)) => "transport",
+            Err(ClientError::RequestTimeout) => "timeout",
+            // An error answer, or a request over the client's own limit.
+            Ok(_) | Err(_) => "refused",
         };
+        copy.gap.fetch_or(gap || !batch.is_empty(), Ordering::Relaxed);
         self.failed(kind);
         IngressMetrics::dropped_total(copy.label.clone(), kind).increment(batch.len() as u64);
         for item in &batch {
             IngressEvents::dropped(item.hash, &copy.label, kind);
         }
-    }
-
-    /// Whether a transport `error` is a failure to reach the copy: refused, reset or cut
-    /// connections. Anything else the copy would answer the same way again.
-    fn unreachable(error: &BoxError) -> bool {
-        matches!(error.downcast_ref(), Some(transport::Error::Http(HttpError::Stream(_))))
     }
 
     /// Acts on the copy's answer to `batch`: the leader's verdicts go to the users waiting.

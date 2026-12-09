@@ -22,9 +22,8 @@ Anything else is `-32601`. A refusal carries `data: { status, reason }`, with `s
 `final` (`-32003`), `notNow` (`-32005`, retry later) and `unknown` (`-32002`). `unknown` means no
 copy answered as the leader: every copy that may lead answered without leading or could not take
 the transaction (reason `no_leader`, as during a handover). The user waits for the leader's
-answer, or until each copy that may lead has answered or failed its call; a copy that cannot be
-reached keeps the transaction while it retries, so the client's own timeout bounds that wait.
-The transaction may be held, and resubmitting the same bytes is safe, since a copy
+answer, or until each copy that may lead has answered or failed its call, within the 5 s call
+timeout. The transaction may be held, and resubmitting the same bytes is safe, since a copy
 answers a hash it holds without a check. `base_sendRawTransactionValidity` without predicates
 is refused, as a node refuses it.
 
@@ -45,11 +44,9 @@ fit in one request of `MAX_MESSAGE_BYTES` (10 mebibytes, the client's default). 
 gets an empty batch every 500 ms, the pace at which a copy learns whether its sequencer leads,
 which keeps the leader known.
 
-- A call that could not reach the copy (connection refused, reset or cut) is retried with the
-  same batch after the same 500 ms: the copy missed nothing.
-- Any other failure drops the batch: a timeout (5 s), an error answer, an HTTP status other than
-  success, a request over the client's limit. So does a transaction that would overflow the
-  outbox. The copy's next batch then carries `gap: true`, and the copy reloads its peers' pools.
+- Any failure drops the batch: a copy that cannot be reached, a timeout (5 s), an error answer,
+  an HTTP status other than success, a request over the client's limit. So does a transaction
+  that would overflow the outbox. The copy's next batch then carries `gap: true`, and the copy reloads its peers' pools.
 - `stop` drains: the server finishes the calls in flight, then each copy gets what its outbox
   still holds, within 5 s.
 

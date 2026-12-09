@@ -105,7 +105,7 @@ impl Ingress {
     /// Submits `raw` with `validity`: refuses what needs no state to refuse, sends the rest to
     /// every copy, and answers with the first verdict of a copy that leads, or once every copy
     /// that may lead has let the transaction go: it answered without leading, or its call
-    /// failed. A copy that cannot be reached keeps the transaction while it retries.
+    /// failed.
     pub async fn submit(
         &self,
         raw: Bytes,
