@@ -1,4 +1,4 @@
-use core::{fmt::Display, num::NonZeroUsize, slice};
+use core::{fmt::Display, num::NonZeroUsize};
 use std::{
     marker::PhantomData,
     sync::{
@@ -29,7 +29,7 @@ use tracing::debug;
 use super::metrics::Metrics as BuilderApiMetrics;
 use crate::{
     BasePooledTransaction, InsertResponse, MempoolSnapshot, NoExtensions, PoolRejectionLabel,
-    ShadowBatch, ValidatedTransaction, ValidatedTransactionExtensions, ValiditySignatureMetrics,
+    ValidatedTransaction, ValidatedTransactionExtensions, ValiditySignatureMetrics,
     ValiditySignatureMode, WireVerdict,
 };
 
@@ -135,9 +135,7 @@ pub trait BuilderApi<E> {
 /// directly into the pool without re-validating signatures, since the sender
 /// addresses are trusted from the forwarding mempool node.
 ///
-/// With the new mempool in [`MempoolMode::Shadow`], the pool still answers and the mempool gets
-/// every transaction too, on a task of its own, to compare the answers. In [`MempoolMode::On`]
-/// the mempool answers instead of the pool.
+/// In [`MempoolMode::On`] the mempool answers instead of the pool.
 #[derive(Debug)]
 pub struct BuilderApiImpl<P, E = NoExtensions> {
     pool: P,
@@ -229,19 +227,11 @@ where
 {
     async fn insert_validated_transaction(&self, tx: ValidatedTransaction<E>) -> RpcResult<()> {
         debug!(sender = %tx.sender, "rpc::insert_validated_transaction");
-        let shadow = match &self.mempool {
-            MempoolMode::Off => None,
-            MempoolMode::Shadow(mempool) => Some(ShadowBatch::new(mempool, slice::from_ref(&tx))),
-            MempoolMode::On(mempool) => {
-                let answer = self.submit(mempool, vec![tx], false).await.pop();
-                return answer.and_then(Self::v1_answer).map_or(Ok(()), Err);
-            }
-        };
-        let result = self.insert_one(tx).await;
-        if let Some(shadow) = shadow {
-            shadow.compare(vec![result.clone().err()]);
+        if let MempoolMode::On(mempool) = &self.mempool {
+            let answer = self.submit(mempool, vec![tx], false).await.pop();
+            return answer.and_then(Self::v1_answer).map_or(Ok(()), Err);
         }
-        result
+        self.insert_one(tx).await
     }
 
     async fn insert_validated_transactions(
@@ -250,19 +240,11 @@ where
     ) -> RpcResult<Vec<Option<ErrorObjectOwned>>> {
         debug!(txs = txs.len(), "rpc::insert_validated_transactions");
         Self::check_batch_size(txs.len())?;
-        let shadow = match &self.mempool {
-            MempoolMode::Off => None,
-            MempoolMode::Shadow(mempool) => Some(ShadowBatch::new(mempool, &txs)),
-            MempoolMode::On(mempool) => {
-                let answers = self.submit(mempool, txs, false).await;
-                return Ok(answers.into_iter().map(Self::v1_answer).collect());
-            }
-        };
-        let results = self.insert_many(txs).await;
-        if let Some(shadow) = shadow {
-            shadow.compare(results.clone());
+        if let MempoolMode::On(mempool) = &self.mempool {
+            let answers = self.submit(mempool, txs, false).await;
+            return Ok(answers.into_iter().map(Self::v1_answer).collect());
         }
-        Ok(results)
+        Ok(self.insert_many(txs).await)
     }
 
     async fn insert_validated_transactions_v2(
@@ -306,9 +288,7 @@ where
         limit: usize,
     ) -> RpcResult<MempoolSnapshot> {
         let mempool = match &self.mempool {
-            MempoolMode::Shadow(mempool) | MempoolMode::On(mempool) if mempool.is_loaded() => {
-                mempool
-            }
+            MempoolMode::On(mempool) if mempool.is_loaded() => mempool,
             _ => {
                 return Err(ErrorObjectOwned::owned(
                     RESOURCE_UNAVAILABLE,

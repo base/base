@@ -36,9 +36,6 @@ pub struct MempoolConfig {
     pub max_queued_checks: NonZeroUsize,
     /// Most Ready transactions handed to one build.
     pub max_build_txs: usize,
-    /// Whether the pool writes its transitions to the process's transaction journal. Off for a
-    /// shadow pool, whose node's own pool journals them.
-    pub journal: bool,
 }
 
 impl MempoolConfig {
@@ -50,7 +47,6 @@ impl MempoolConfig {
             workers: thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
             max_queued_checks: NonZeroUsize::new(64).expect("nonzero"),
             max_build_txs: 20_000,
-            journal: true,
         }
     }
 }
@@ -188,7 +184,7 @@ impl Mempool {
             check: Check::new(config.check),
             loaded: AtomicBool::new(false),
             reload: Notify::new(),
-            events: PoolEvents { on: config.journal },
+            events: PoolEvents,
         });
         MempoolMetrics::loaded().set(0.0);
         let actor = Actor::new(Arc::clone(&shared), config.pool, config.max_build_txs, head);

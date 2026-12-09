@@ -9,10 +9,10 @@ use base_execution_txpool::{
     ValidatedTransactionExtensions,
 };
 use base_mempool_actor::{Mempool, MempoolConfig, MempoolMode, Verdict};
-use base_mempool_reth::{RethMempool, RethProvider, RethStartError};
+use base_mempool_reth::{RethMempool, RethProvider};
 use reth_chainspec::EthChainSpec;
 use reth_node_builder::BuilderContext;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use url::Url;
 
 use crate::{BuilderApiExtensionConfig, NodeBounds};
@@ -23,8 +23,6 @@ pub enum MempoolFlag {
     /// Without it.
     #[default]
     Off,
-    /// Next to the node's own pool, which builds the blocks.
-    Shadow,
     /// Building the blocks, with the node's own pool closed.
     On,
 }
@@ -39,10 +37,7 @@ impl MempoolFlag {
     /// RPC's `checks`. Its check applies the node's admission policy, as the node's own pool does:
     /// the largest transaction, the most gas one transaction may reserve, and the smallest
     /// tip. The signature policy over validity predicates is the builder RPC's alone, so the
-    /// check leaves it off.
-    ///
-    /// A shadow pool that does not start leaves the node running without it; in `On` the
-    /// error stops the node.
+    /// check leaves it off. An error starting it stops the node.
     pub fn start<Node>(
         self,
         ctx: &BuilderContext<Node>,
@@ -53,39 +48,21 @@ impl MempoolFlag {
     where
         Node: NodeBounds<Provider: RethProvider>,
     {
+        if self == Self::Off {
+            return Ok(MempoolMode::Off);
+        }
         let txpool = &ctx.config().txpool;
-        // A shadow pool journals nothing: the node's own pool does.
-        let mut config = MempoolConfig {
-            workers,
-            journal: self == Self::On,
-            ..MempoolConfig::new(ctx.chain_spec().chain_id())
-        };
+        let mut config =
+            MempoolConfig { workers, ..MempoolConfig::new(ctx.chain_spec().chain_id()) };
         config.check.max_tx_bytes = txpool.max_tx_input_bytes;
         config.check.max_tx_gas = txpool.max_tx_gas_limit;
         config.check.min_priority_fee = txpool.minimum_priority_fee.unwrap_or_default();
-        let start = |critical| {
-            let mempool =
-                RethMempool::start(ctx.provider().clone(), ctx.task_executor(), config, critical)?;
-            info!(critical, workers = %workers, "mempool started");
-            Ok::<_, RethStartError>(mempool)
-        };
-        let mode = match self {
-            Self::Off => MempoolMode::Off,
-            Self::Shadow => match start(false) {
-                Ok(mempool) => MempoolMode::Shadow(mempool),
-                Err(error) => {
-                    error!(error = %error, "the shadow mempool did not start; the node runs without it");
-                    MempoolMode::Off
-                }
-            },
-            Self::On => MempoolMode::On(start(true)?),
-        };
-        if let MempoolMode::Shadow(mempool) | MempoolMode::On(mempool) = &mode {
-            let loader =
-                MempoolLoader { mempool: mempool.clone(), peers, page: MAX_SNAPSHOT_PAGE, checks };
-            ctx.task_executor().spawn_task(loader.run());
-        }
-        Ok(mode)
+        let mempool = RethMempool::start(ctx.provider().clone(), ctx.task_executor(), config)?;
+        info!(workers = %workers, "mempool started");
+        let loader =
+            MempoolLoader { mempool: mempool.clone(), peers, page: MAX_SNAPSHOT_PAGE, checks };
+        ctx.task_executor().spawn_task(loader.run());
+        Ok(MempoolMode::On(mempool))
     }
 }
 

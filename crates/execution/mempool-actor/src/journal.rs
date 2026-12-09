@@ -12,23 +12,16 @@ use base_observability_events::{
 
 /// The pool's transaction events: one per transaction a pool input files, moves or removes.
 ///
-/// They go to the process's transaction journal, if it has one and they are `on`. A
-/// sequencer's journal is open only while it leads, so of the copies only the leader's pool
-/// writes them. The journal's queue is bounded: under pressure it drops events and counts them,
-/// and the pool never waits.
+/// They go to the process's transaction journal, if it has one. A sequencer's journal is open
+/// only while it leads, so of the copies only the leader's pool writes them. The journal's queue
+/// is bounded: under pressure it drops events and counts them, and the pool never waits.
 #[derive(Debug, Clone, Copy)]
-pub struct PoolEvents {
-    /// Whether the pool journals at all: see [`crate::MempoolConfig::journal`].
-    pub on: bool,
-}
+pub struct PoolEvents;
 
 impl PoolEvents {
     /// Journals what one pool input did. `arrived` says the transaction it added is new rather
     /// than checked again; a new one is journaled pending or queued, as it was filed.
     pub fn record(self, fx: &Effects<PooledTx>, arrived: bool) {
-        if !self.on {
-            return;
-        }
         let Some(writer) = GlobalTransactionEventWriter::get() else {
             return;
         };
