@@ -184,7 +184,7 @@ pub struct Account {
 pub struct Usage {
     /// Transactions.
     pub count: usize,
-    /// Encoded bytes.
+    /// Bytes, as [`Facts::size`](crate::Facts::size) counts them.
     pub bytes: usize,
 }
 
@@ -553,8 +553,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        Admission, BudgetLimits, CodeHash, Cond, Field, Final, NotNow, Op, Ratio, StorageSlot,
-        Subject, Wakeable, Window,
+        Admission, BudgetLimits, COND_BYTES, CodeHash, Cond, Field, Final, NotNow, Op, Ratio,
+        StorageSlot, Subject, Wakeable, Window,
         test_utils::{Edits, TestTx, World, tx_hash},
     };
 
@@ -1321,6 +1321,34 @@ mod tests {
         assert_eq!(listed, vec![tx_hash(4)]);
         let waits_on = pool.wakeable().map(|wakeable| wakeable.waits_on.key).collect::<Vec<_>>();
         assert_eq!(waits_on, vec![Key::Storage(other)]);
+    }
+
+    /// A transaction's size counts its conditions: a validity budget with room for three
+    /// transactions with one condition each holds one transaction of the same encoding with 64.
+    #[test]
+    fn a_transaction_size_counts_its_conditions() {
+        let condition = |slot: u64| Cond {
+            subject: Subject::Storage(
+                StorageSlot { address: BOB, slot: U256::from(slot) },
+                Field::FULL,
+            ),
+            op: Op::Eq,
+            value: U256::ONE,
+        };
+        let validity = BudgetLimits { max_count: 100, max_bytes: 3 * (100 + COND_BYTES as usize) };
+        let config = Config { validity, ..Config::default() };
+        let (world, mut pool) = setup(config, &[ALICE, BOB]);
+        for nonce in 0..3 {
+            let mut tx = TestTx::new(nonce, ALICE, nonce);
+            tx.conds = vec![condition(0)];
+            assert_eq!(admit(&world, &mut pool, &tx), Admission::Held);
+        }
+        assert_eq!(pool.usage(Budget::Validity).bytes, validity.max_bytes);
+
+        let (world, mut pool) = setup(config, &[ALICE, BOB]);
+        let mut many = TestTx::new(0, ALICE, 0);
+        many.conds = (0..64).map(condition).collect();
+        assert_eq!(admit(&world, &mut pool, &many), Admission::NotNow(NotNow::PoolFull));
     }
 
     /// A woken transaction a build left out is not wakeable again until it has been Ready at a

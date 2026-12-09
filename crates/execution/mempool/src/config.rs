@@ -9,7 +9,7 @@ use crate::{Budget, Fees};
 pub struct BudgetLimits {
     /// Most transactions.
     pub max_count: usize,
-    /// Most encoded bytes.
+    /// Most bytes, as [`Facts::size`](crate::Facts::size) counts them.
     pub max_bytes: usize,
 }
 

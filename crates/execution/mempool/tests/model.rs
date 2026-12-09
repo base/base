@@ -11,9 +11,9 @@ use std::{cmp::Reverse, collections::BTreeMap, sync::Arc};
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, TxHash, U256};
 use base_mempool::{
-    AccountState, Admission, Alert, Block, BudgetLimits, CodeHash, Cond, Config, Effects, Env,
-    FactsError, Field, Final, Key, NotNow, Op, Pool, Prices, Ratio, Removal, Status, StorageSlot,
-    Subject, Wait, Waits, Wakeable, Window,
+    AccountState, Admission, Alert, Block, BudgetLimits, COND_BYTES, CodeHash, Cond, Config,
+    Effects, Env, FactsError, Field, Final, Key, NotNow, Op, Pool, Prices, Ratio, Removal, Status,
+    StorageSlot, Subject, Wait, Waits, Wakeable, Window,
     test_utils::{Edits, TestTx, World},
 };
 use proptest::prelude::*;
@@ -195,6 +195,12 @@ fn never(cond: &Cond) -> bool {
         Op::Ge | Op::Eq => v > max,
         Op::Le | Op::Ne => false,
     }
+}
+
+/// The bytes a transaction holds in the pool: its encoding and its conditions, as the pool
+/// normalizes them.
+fn pooled_size(tx: &TestTx) -> usize {
+    tx.try_facts().expect("well formed").size() as usize
 }
 
 /// Whether a transaction uses the validity budget: it has a condition that can fail.
@@ -514,8 +520,8 @@ impl Model {
         let in_budget = |i: usize| is_validity(&self.txs[i].tx) == validity;
         let fits = |victims: &[usize]| {
             let held = (0..self.txs.len()).filter(|i| in_budget(*i) && !frees(victims, *i));
-            let (count, bytes) = held.fold((1, tx.size as usize), |(count, bytes), i| {
-                (count + 1, bytes + self.txs[i].tx.size as usize)
+            let (count, bytes) = held.fold((1, pooled_size(tx)), |(count, bytes), i| {
+                (count + 1, bytes + pooled_size(&self.txs[i].tx))
             });
             count <= limits.max_count && bytes <= limits.max_bytes
         };
@@ -1048,7 +1054,7 @@ fn test_tx(id: u64, spec: &AdmitSpec, world: &World) -> TestTx {
 fn config() -> Config {
     Config {
         regular: BudgetLimits { max_count: 6, max_bytes: 1_000 },
-        validity: BudgetLimits { max_count: 4, max_bytes: 700 },
+        validity: BudgetLimits { max_count: 4, max_bytes: 700 + 8 * COND_BYTES as usize },
         max_account_txs: 3.try_into().unwrap(),
         replacement_bump_percent: 10,
         max_eviction_scan: 6,
