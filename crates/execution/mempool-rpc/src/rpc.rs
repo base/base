@@ -208,6 +208,10 @@ impl BuilderApiImpl {
                 Err(error) => results[index] = Err(error),
             }
         }
+        // An empty call is the ingress's ping: timing it would skew the insert time.
+        if submissions.is_empty() {
+            return results;
+        }
         let start = Instant::now();
         let verdicts = mempool.submit(submissions).await;
         BuilderApiMetrics::insert_duration().record(start.elapsed().as_secs_f64());
@@ -469,6 +473,21 @@ mod tests {
                 && key.key().labels().any(|l| l.key() == "site" && l.value() == "builder")
                 && key.key().labels().any(|l| l.key() == "reason" && l.value() == reason)
                 && matches!(value, DebugValue::Counter(1))
+        }));
+    }
+
+    /// An empty call, the ingress's ping, records no insert time.
+    #[tokio::test]
+    async fn a_ping_is_not_timed_as_an_insert() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let (handler, _mempool, _threads) = on(ValiditySignatureMode::Off);
+        handler.insert_validated_transactions_v2(Vec::new(), false).await.unwrap();
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert!(snapshot.iter().all(|(key, _, _, value)| {
+            key.key().name() != "txpool.builder_rpc.insert_duration"
+                || matches!(value, DebugValue::Histogram(samples) if samples.is_empty())
         }));
     }
 }
