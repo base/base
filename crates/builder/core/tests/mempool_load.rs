@@ -18,12 +18,12 @@ use base_builder_core::{
         funded_signer, get_available_port,
     },
 };
-use base_execution_txpool::{
+use base_mempool::Status;
+use base_mempool_actor::{Mempool, MempoolMode};
+use base_mempool_rpc::{
     InsertResponse, MempoolSnapshot, TransactionValidity, ValidatedTransaction, ValidityOperator,
     ValidityPredicate, WireVerdict,
 };
-use base_mempool::Status;
-use base_mempool_actor::{Mempool, MempoolMode};
 use url::Url;
 
 /// A node whose new mempool is on and loads from `peers`, with its builder RPC also on HTTP at

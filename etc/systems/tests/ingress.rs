@@ -17,7 +17,7 @@ use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use base_common_consensus::{Call, TxBase, TxBaseSigned};
 use base_common_rpc_types::BaseTransactionRequest;
-use base_execution_txpool::{
+use base_mempool_rpc::{
     DEFAULT_MAX_VALIDITY_PREDICATES, ValidityAuthorization, ValidityOperator, ValidityPredicate,
     ValiditySignatureMode,
 };

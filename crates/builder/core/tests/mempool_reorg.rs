@@ -25,10 +25,8 @@ use base_common_consensus::{BaseTxEnvelope, BaseTypedTransaction, TxDeposit};
 use base_common_rpc_types::Transaction;
 use base_common_rpc_types_engine::BasePayloadAttributes;
 use base_execution_payload_builder::BasePayloadBuilderAttributes;
-use base_execution_txpool::{
-    InsertResponse, TransactionValidity, ValidatedTransaction, WireVerdict,
-};
 use base_mempool_actor::{Mempool, MempoolMode};
+use base_mempool_rpc::{InsertResponse, TransactionValidity, ValidatedTransaction, WireVerdict};
 use reth_node_metrics::recorder::install_prometheus_recorder;
 
 /// Blocks the pool remembers to rewind a reorg; a deeper one makes it resync.

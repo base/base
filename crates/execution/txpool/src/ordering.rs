@@ -316,6 +316,7 @@ mod tests {
         BasePooledTransaction as ConsensusPooledTransaction, BaseTransactionSigned, Call,
         Predeploys, TxBase, TxBaseSigned,
     };
+    use base_mempool_rpc::{ValidityOperator, ValidityPredicate};
     use base_test_utils::Account;
     use reth_primitives_traits::Recovered;
     use reth_transaction_pool::{
@@ -324,7 +325,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::{BasePooledTransaction, ValidityOperator, ValidityPredicate};
+    use crate::BasePooledTransaction;
 
     fn create_test_tx(nonce: u64) -> BasePooledTransaction {
         let alice = Account::Alice;

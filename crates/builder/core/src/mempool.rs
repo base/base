@@ -4,9 +4,9 @@ use core::{num::NonZeroUsize, time::Duration};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use alloy_rpc_client::RpcClient;
-use base_execution_txpool::{MAX_SNAPSHOT_PAGE, MempoolSnapshot, ValidatedTransaction};
 use base_mempool_actor::{Mempool, MempoolConfig, MempoolMode, Verdict};
 use base_mempool_reth::{RethMempool, RethProvider};
+use base_mempool_rpc::{MAX_SNAPSHOT_PAGE, MempoolSnapshot, ValidatedTransaction};
 use reth_chainspec::EthChainSpec;
 use reth_node_builder::BuilderContext;
 use tracing::{info, warn};

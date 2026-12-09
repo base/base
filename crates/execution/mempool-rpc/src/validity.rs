@@ -647,15 +647,12 @@ impl From<&Validity> for TransactionValidity {
 
 #[cfg(test)]
 mod tests {
-    use alloy_consensus::transaction::Recovered;
-    use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::{B256, TxKind};
-    use base_common_consensus::{BaseTransactionSigned, TxDeposit};
+    use alloy_primitives::B256;
     use revm::{database::InMemoryDB, state::AccountInfo};
     use serde_json::json;
 
     use super::*;
-    use crate::{BasePooledTransaction, ValidityAuthorization};
+    use crate::ValidityAuthorization;
 
     /// A predicate context at an arbitrary block.
     fn test_context() -> PredicateContext {
@@ -964,88 +961,6 @@ mod tests {
         let error = deserialize_bounded_predicates(&mut deserializer)
             .expect_err("an oversized sequence is rejected");
         assert!(error.to_string().contains("too many validity predicates"));
-    }
-
-    #[test]
-    fn with_validity_attaches_predicates_to_pooled_transaction() {
-        let signed: BaseTransactionSigned = TxDeposit {
-            source_hash: Default::default(),
-            from: Address::ZERO,
-            to: TxKind::Create,
-            mint: 0,
-            value: U256::ZERO,
-            gas_limit: 21_000,
-            is_system_transaction: false,
-            input: Default::default(),
-        }
-        .into();
-        let encoded_length = signed.encode_2718_len();
-        let transaction = BasePooledTransaction::<BaseTransactionSigned>::new(
-            Recovered::new_unchecked(signed, Address::ZERO),
-            encoded_length,
-        );
-        let expected = vec![ValidityPredicate::Storage {
-            address: Address::repeat_byte(0x11),
-            slot: U256::from(1),
-            mask: U256::MAX,
-            op: ValidityOperator::Equal,
-            value: U256::from(2),
-        }];
-        let extension =
-            TransactionValidity { validity: expected.clone(), validity_signature: None };
-
-        let transaction = transaction.with_validity(extension);
-
-        assert_eq!(transaction.validity_predicates().cloned().collect::<Vec<_>>(), expected);
-    }
-
-    #[test]
-    fn with_validity_compiles_timing_before_state_and_lists_timing_first() {
-        let signed: BaseTransactionSigned = TxDeposit {
-            source_hash: Default::default(),
-            from: Address::ZERO,
-            to: TxKind::Create,
-            mint: 0,
-            value: U256::ZERO,
-            gas_limit: 21_000,
-            input: Default::default(),
-            is_system_transaction: false,
-        }
-        .into();
-        let encoded_length = signed.encode_2718_len();
-        let transaction = BasePooledTransaction::<BaseTransactionSigned>::new(
-            Recovered::new_unchecked(signed, Address::ZERO),
-            encoded_length,
-        );
-        let state_predicate = ValidityPredicate::Balance {
-            address: Address::ZERO,
-            op: ValidityOperator::Equal,
-            value: U256::ZERO,
-        };
-        let timing_predicate = ValidityPredicate::BlockNumber {
-            op: ValidityOperator::GreaterThanOrEqual,
-            value: U256::from(100),
-        };
-        // Submitted state-first; stored timing-first.
-        let extension = TransactionValidity {
-            validity: vec![state_predicate.clone(), timing_predicate.clone()],
-            validity_signature: None,
-        };
-
-        let transaction = transaction.with_validity(extension);
-
-        assert_eq!(
-            transaction.validity_predicates().cloned().collect::<Vec<_>>(),
-            [timing_predicate.clone(), state_predicate.clone()]
-        );
-        assert_eq!(
-            transaction
-                .validity_conditions()
-                .iter()
-                .map(|predicate| predicate.into_owned())
-                .collect::<Vec<_>>(),
-            [timing_predicate, state_predicate]
-        );
     }
 
     #[test]

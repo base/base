@@ -19,9 +19,10 @@ use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
 use base_common_rpc_types_engine::PayloadReady;
 use base_execution_base_tx::IntrinsicGas;
 use base_execution_txpool::{
-    BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PredicateContext,
-    UnixMillis, estimated_da_size::DataAvailabilitySized,
+    BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, UnixMillis,
+    estimated_da_size::DataAvailabilitySized,
 };
+use base_mempool_rpc::PredicateContext;
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
 };
@@ -1888,8 +1889,9 @@ mod tests {
     use base_execution_evm::BaseEvmConfig;
     use base_execution_txpool::{
         BasePooledTransaction, BasePooledTx, BestTransactionsHold, DormancyBuild, UnixMillis,
-        ValidityOperator, ValidityPredicate, WatchManifest,
+        WatchManifest,
     };
+    use base_mempool_rpc::{ValidityOperator, ValidityPredicate};
     use base_observability_events::{TransactionEventCapture, TransactionEventType};
     use reth_basic_payload_builder::{BuildOutcomeKind, PayloadConfig};
     use reth_chainspec::ChainSpec;

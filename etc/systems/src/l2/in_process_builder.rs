@@ -16,9 +16,8 @@ use alloy_primitives::hex::ToHexExt;
 use alloy_rpc_types_engine::JwtSecret;
 use base_builder_core::{BuilderConfig, MempoolFlag, NativePayloadServiceBuilder};
 use base_execution_chainspec::BaseChainSpec;
-use base_execution_txpool::{
-    BasePooledTransaction, BuilderApiImpl, BuilderApiServer, ValiditySignatureMode,
-};
+use base_execution_txpool::BasePooledTransaction;
+use base_mempool_rpc::{BuilderApiImpl, BuilderApiServer, ValiditySignatureMode};
 use base_node_core::{args::RollupArgs, node::BasePoolBuilder};
 use base_node_runner::{BaseNode, BaseNodeExtension, BaseProvider, FromExtensionConfig, NodeHooks};
 use base_txpool_rpc::{SendRawTransactionValidityConfig, SendRawTransactionValidityExtension};

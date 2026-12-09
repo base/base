@@ -13,8 +13,9 @@ use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::BaseEvmConfig;
 use base_execution_txpool::{
     BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, BaseTransactionPool,
-    BaseTransactionValidator, GuardLimits, ValidityOperator, ValidityPredicate,
+    BaseTransactionValidator, GuardLimits,
 };
+use base_mempool_rpc::{ValidityOperator, ValidityPredicate};
 use base_test_utils::build_test_genesis_everest;
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use reth_tasks::Runtime;

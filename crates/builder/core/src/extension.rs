@@ -3,9 +3,9 @@
 
 use std::sync::{Arc, OnceLock, atomic::AtomicBool};
 
-use base_execution_txpool::{BuilderApiImpl, BuilderApiServer};
-pub use base_execution_txpool::{DEFAULT_MAX_VALIDITY_PREDICATES, ValiditySignatureMode};
 use base_mempool_actor::{MempoolMode, SharedMempool};
+use base_mempool_rpc::{BuilderApiImpl, BuilderApiServer};
+pub use base_mempool_rpc::{DEFAULT_MAX_VALIDITY_PREDICATES, ValiditySignatureMode};
 use base_node_runner::{BaseNodeExtension, BaseRpcContext, FromExtensionConfig, NodeHooks};
 
 /// Builder RPC configuration for validity-bearing transactions.

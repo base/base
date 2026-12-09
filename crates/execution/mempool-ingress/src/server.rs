@@ -3,8 +3,8 @@
 use std::{net::SocketAddr, sync::Arc};
 
 use alloy_primitives::Bytes;
-use base_execution_txpool::{SendRawTransactionValidityOptions, TransactionValidity};
 use base_health::EthHealthCheckLayer;
+use base_mempool_rpc::{SendRawTransactionValidityOptions, TransactionValidity};
 use jsonrpsee::{
     RpcModule,
     server::{BatchRequestConfig, ServerBuilder, ServerConfig, ServerHandle},

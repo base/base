@@ -216,6 +216,7 @@ base-mempool-check = { path = "crates/execution/mempool-check" }
 base-mempool-actor = { path = "crates/execution/mempool-actor" }
 base-mempool-reth = { path = "crates/execution/mempool-reth" }
 base-mempool-ingress = { path = "crates/execution/mempool-ingress" }
+base-mempool-rpc = { path = "crates/execution/mempool-rpc" }
 base-proofs-extension = { path = "crates/execution/proofs" }
 base-shadow-indexer = { path = "crates/execution/shadow-indexer" }
 base-execution-chainspec = { path = "crates/execution/chainspec" }

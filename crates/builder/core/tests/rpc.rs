@@ -10,10 +10,11 @@ use alloy_rpc_client::RpcClient;
 use alloy_signer::SignerSync;
 use base_builder_core::{BuilderApiExtension, BuilderApiExtensionArgs, BuilderApiExtensionConfig};
 use base_common_rpc_types::BaseTransactionRequest;
-use base_execution_txpool::{
-    BasePooledTransaction, DEFAULT_MAX_VALIDITY_PREDICATES, InsertResponse, MempoolSnapshot,
-    TransactionValidity, ValidatedTransaction, ValidityAuthorization, ValidityOperator,
-    ValidityPredicate, ValiditySignatureMode,
+use base_execution_txpool::BasePooledTransaction;
+use base_mempool_rpc::{
+    DEFAULT_MAX_VALIDITY_PREDICATES, InsertResponse, MempoolSnapshot, TransactionValidity,
+    ValidatedTransaction, ValidityAuthorization, ValidityOperator, ValidityPredicate,
+    ValiditySignatureMode,
 };
 use base_node_runner::test_utils::TestHarness;
 use base_test_utils::Account;

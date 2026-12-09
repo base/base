@@ -25,13 +25,13 @@ use base_builder_core::{
         funded_signer, get_available_port,
     },
 };
-use base_execution_txpool::{
-    TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate,
-};
 use base_mempool::Status;
 use base_mempool_actor::{Mempool, MempoolMode};
 use base_mempool_check::SignatureMode;
 use base_mempool_ingress::{Ingress, IngressConfig, IngressHandle, Limits, Refusal};
+use base_mempool_rpc::{
+    TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate,
+};
 use base_txpool_rpc::{SendRawTransactionValidityOptions, TxPoolRpcConfig, TxPoolRpcExtension};
 use serde_json::Value;
 use tokio::{

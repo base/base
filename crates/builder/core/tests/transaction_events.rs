@@ -13,9 +13,8 @@ use base_builder_core::{
 use base_common_consensus::BaseTxEnvelope;
 use base_common_evm::BaseUpgrade;
 use base_execution_chainspec::BaseChainSpec;
-use base_execution_txpool::{
-    BasePooledTransaction, TransactionValidity, ValidityOperator, ValidityPredicate,
-};
+use base_execution_txpool::BasePooledTransaction;
+use base_mempool_rpc::{TransactionValidity, ValidityOperator, ValidityPredicate};
 use base_observability_events::{TransactionEventCapture, TransactionEventType};
 use reth_node_builder::NodeConfig;
 use reth_primitives_traits::Recovered;

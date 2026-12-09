@@ -16,7 +16,7 @@ use alloy_primitives::{Address, Bytes, Signature, TxHash, U256};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use base_common_consensus::{Call, TxBase, TxBaseSigned};
-use base_execution_txpool::{ValidityAuthorization, ValidityPredicate};
+use base_mempool_rpc::{ValidityAuthorization, ValidityPredicate};
 use tokio::{
     sync::{Semaphore, mpsc},
     task::JoinHandle,
@@ -1123,7 +1123,7 @@ mod tests {
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use base_common_consensus::{BaseTxEnvelope, Call};
-    use base_execution_txpool::{
+    use base_mempool_rpc::{
         TransactionValidity, ValidityAuthorization, ValidityAuthorizationError, ValidityOperator,
         ValidityPredicate,
     };

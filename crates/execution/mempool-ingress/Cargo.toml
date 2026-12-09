@@ -20,7 +20,7 @@ alloy-primitives.workspace = true
 base-health.workspace = true
 base-metrics.workspace = true
 base-mempool-check.workspace = true
-base-execution-txpool.workspace = true
+base-mempool-rpc.workspace = true
 base-observability-events.workspace = true
 
 # rpc

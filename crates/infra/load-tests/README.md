@@ -72,7 +72,7 @@ validity:
 
 Keep the existing validity ratio and predicate configuration alongside that setting.
 Signing uses the controlled sender's key and the EIP-712 contract documented in
-[base-execution-txpool](../../execution/txpool/README.md#signed-validity-predicates).
+[base-mempool-rpc](../../execution/mempool-rpc/README.md#signed-validity-predicates).
 Adaptive mode observes ingress errors only: an asynchronous builder drop cannot
 trigger it. In `off` mode, nodes preserve signatures without checking them; operators
 should deploy `verify-if-present` fleet-wide to verify signed requests while accepting

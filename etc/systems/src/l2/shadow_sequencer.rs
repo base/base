@@ -22,7 +22,7 @@ use alloy_primitives::{Address, B256};
 use alloy_rpc_types_engine::JwtSecret;
 use base_common_genesis::RollupConfig;
 use base_consensus_node::NodeMode;
-use base_execution_txpool::ValiditySignatureMode;
+use base_mempool_rpc::ValiditySignatureMode;
 use eyre::{Result, WrapErr};
 use url::Url;
 

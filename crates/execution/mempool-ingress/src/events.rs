@@ -1,7 +1,7 @@
 //! Transaction events: one on receipt, one per transaction dropped for a copy.
 
 use alloy_primitives::TxHash;
-use base_execution_txpool::ValidityPredicate;
+use base_mempool_rpc::ValidityPredicate;
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
 };

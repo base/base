@@ -2964,6 +2964,7 @@ mod tests {
     use base_common_evm::BaseSpecId;
     use base_execution_chainspec::BaseChainSpec;
     use base_execution_evm::BaseEvmConfig;
+    use base_mempool_rpc::{ValidityOperator, ValidityPredicate};
     use base_test_utils::build_test_genesis_everest;
     use futures::{FutureExt, StreamExt, future::join_all};
     use reth_primitives_traits::{
@@ -2982,10 +2983,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::{
-        BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, LimitClass, ValidityOperator,
-        ValidityPredicate, WatchSet,
-    };
+    use crate::{BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, LimitClass, WatchSet};
 
     fn test_chain_id() -> u64 {
         ChainConfig::mainnet().chain_id
@@ -5573,8 +5571,8 @@ mod tests {
         // block-expiry registration is the only thing that prevents it from
         // lingering in the pool forever once it can no longer be included.
         let transaction = self_paid_eoa_base_tx(&signer, U256::from(1), 0, 0, 1_000)
-            .with_validity_predicates(vec![crate::ValidityPredicate::BlockNumber {
-                op: crate::ValidityOperator::LessThanOrEqual,
+            .with_validity_predicates(vec![base_mempool_rpc::ValidityPredicate::BlockNumber {
+                op: base_mempool_rpc::ValidityOperator::LessThanOrEqual,
                 value: U256::from(100),
             }]);
         let hash = *transaction.hash();

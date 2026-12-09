@@ -12,7 +12,7 @@ use base_common_genesis::{BaseFeature, BaseUpgrade, RollupConfig, SystemConfig};
 use base_common_network::Base;
 use base_consensus_node::StandalonePrefund;
 use base_execution_chainspec::BaseChainSpec;
-use base_execution_txpool::ValiditySignatureMode;
+use base_mempool_rpc::ValiditySignatureMode;
 use eyre::{Result, WrapErr, ensure};
 use reth_ethereum_forks::ForkCondition;
 use reth_primitives_traits::SealedHeader;

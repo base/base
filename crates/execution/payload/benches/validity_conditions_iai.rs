@@ -39,8 +39,9 @@ use alloy_primitives::{Address, U256, keccak256};
 use base_execution_payload_builder::{
     PredicateLoadTracker, PredicateReadRecorder, ValidityPredicateEvaluation,
 };
-use base_execution_txpool::{
-    PredicateContext, TransactionValidity, ValidityConditions, ValidityOperator, ValidityPredicate,
+use base_execution_txpool::ValidityConditions;
+use base_mempool_rpc::{
+    PredicateContext, TransactionValidity, ValidityOperator, ValidityPredicate,
 };
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
 use reth_revm::db::State;
