@@ -59,7 +59,12 @@ impl MempoolFlag {
         config.check.min_priority_fee = txpool.minimum_priority_fee.unwrap_or_default();
         let mempool = RethMempool::start(ctx.provider().clone(), ctx.task_executor(), config)?;
         info!(workers = %workers, "mempool started");
-        let loader = MempoolLoader { mempool: mempool.clone(), peers, checks };
+        let loader = MempoolLoader {
+            mempool: mempool.clone(),
+            peers,
+            checks,
+            cooldown: MempoolLoader::RELOAD_COOLDOWN,
+        };
         ctx.task_executor().spawn_task(loader.run());
         Ok(MempoolMode::On(mempool))
     }
@@ -79,7 +84,9 @@ impl MempoolFlag {
 /// Once loaded, it loads again each time the pool asks for it ([`Mempool::ask_reload`]): when
 /// the node sending transactions reports it lost some for this copy. A transaction the pool
 /// holds is answered at once, so a reload checks only what the pool lacks. After each reload it
-/// rests for [`Self::RELOAD_COOLDOWN`]; asks meanwhile make one more reload after it.
+/// rests for its cooldown; asks meanwhile make one more reload after it. A load that a peer did
+/// not serve is done again after the cooldown, asked or not: that peer may hold what the pool
+/// lacks.
 #[derive(Debug)]
 pub struct MempoolLoader {
     /// The node's pool.
@@ -88,6 +95,8 @@ pub struct MempoolLoader {
     pub peers: Vec<Url>,
     /// The builder RPC's checks on validity predicates.
     pub checks: BuilderApiExtensionConfig,
+    /// The rest after a reload before the next one: [`Self::RELOAD_COOLDOWN`] on a node.
+    pub cooldown: Duration,
 }
 
 impl MempoolLoader {
@@ -101,33 +110,33 @@ impl MempoolLoader {
             self.mempool.mark_loaded();
             return;
         }
-        if !self.load().await {
-            warn!("no mempool peer served its pool: the mempool starts empty");
-        }
+        let mut served = self.load().await;
         self.mempool.mark_loaded();
         loop {
-            self.mempool.reload_asked().await;
-            info!("reloading the mempool peers' pools");
-            if !self.load().await {
-                warn!("no mempool peer served its pool for a reload");
+            if served {
+                self.mempool.reload_asked().await;
             }
-            tokio::time::sleep(Self::RELOAD_COOLDOWN).await;
+            info!("reloading the mempool peers' pools");
+            served = self.load().await;
+            tokio::time::sleep(self.cooldown).await;
         }
     }
 
-    /// Loads the pool of every peer that serves it, once. Returns whether one did. [`Self::run`]
-    /// is the loop; this is public so a test can run one load.
+    /// Loads the pool of every peer that serves it, once. Returns whether every peer did.
+    /// [`Self::run`] is the loop; this is public so a test can run one load.
     pub async fn load(&self) -> bool {
-        let mut served = false;
+        let mut served = true;
         for peer in &self.peers {
             let start = Instant::now();
             match self.load_from(peer).await {
                 Ok((held, refused)) => {
                     let seconds = start.elapsed().as_secs_f64();
                     info!(peer = %peer, held, refused, seconds, "mempool loaded a peer's pool");
-                    served = true;
                 }
-                Err(error) => warn!(peer = %peer, error = %error, "mempool peer did not serve"),
+                Err(error) => {
+                    warn!(peer = %peer, error = %error, "mempool peer did not serve: loading again after the cooldown");
+                    served = false;
+                }
             }
         }
         served

@@ -170,12 +170,17 @@ async fn a_loader_pages_every_peer_that_serves() -> eyre::Result<()> {
     assert!(holds(&d_driver, &on_d).await?, "D holds it");
     let load = |peers: Vec<Url>| {
         let checks = BuilderApiExtensionConfig::default();
-        let loader = MempoolLoader { mempool: pool.clone(), peers, checks };
+        let loader = MempoolLoader {
+            mempool: pool.clone(),
+            peers,
+            checks,
+            cooldown: MempoolLoader::RELOAD_COOLDOWN,
+        };
         async move { tokio::time::timeout(Duration::from_secs(30), loader.load()).await }
     };
 
     let silent = peer(get_available_port())?;
-    assert!(load(vec![silent, peer(a_port)?]).await?, "A serves");
+    assert!(!load(vec![silent, peer(a_port)?]).await?, "the silent peer did not serve");
     let ready = Some(Status::Ready);
     assert_eq!(statuses(&pool, &on_a), vec![ready, ready, Some(Status::Parked), ready]);
     assert_eq!(statuses(&pool, &on_d), vec![None]);
@@ -183,6 +188,38 @@ async fn a_loader_pages_every_peer_that_serves() -> eyre::Result<()> {
     assert!(load(vec![peer(a_port)?, peer(d_port)?]).await?);
     assert_eq!(statuses(&pool, &on_d), vec![ready], "a peer after one that served is asked too");
     assert_eq!(statuses(&pool, &on_a), vec![ready; 4], "the union fills alice's gap");
+    Ok(())
+}
+
+/// A load that a peer did not serve is done again after the cooldown, unasked, until every peer
+/// serves: here one stays silent, and what A takes in after the first load still arrives.
+#[tokio::test]
+async fn a_load_a_peer_did_not_serve_is_done_again() -> eyre::Result<()> {
+    let a_port = get_available_port();
+    let (a, _) = copy(Vec::new(), Some(a_port)).await?;
+    let a_driver = a.driver().await?;
+    a_driver.build_new_block().await?;
+    let (target, pool) = copy(Vec::new(), None).await?;
+    target.driver().await?.build_new_block().await?;
+    let loader = MempoolLoader {
+        mempool: pool.clone(),
+        peers: vec![peer(a_port)?, peer(get_available_port())?],
+        checks: BuilderApiExtensionConfig::default(),
+        cooldown: Duration::from_secs(1),
+    };
+    let reloads = tokio::spawn(loader.run());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let missed = vec![wire(&a_driver, &funded_signer(), 0, Vec::new()).await];
+    assert!(holds(&a_driver, &missed).await?, "A holds it");
+    for _ in 0..100 {
+        if pool.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    reloads.abort();
+    assert_eq!(statuses(&pool, &missed), vec![Some(Status::Ready)], "loaded from A again");
     Ok(())
 }
 
