@@ -166,7 +166,6 @@ async fn ingress(
         limits: Limits {
             request: Duration::from_secs(1),
             ping: Duration::from_millis(100),
-            retry: Duration::from_millis(50),
             outbox_bytes,
         },
     };

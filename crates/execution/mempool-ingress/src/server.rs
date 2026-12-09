@@ -1,4 +1,4 @@
-//! The JSON-RPC server, with explicit limits.
+//! The JSON-RPC server.
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -7,7 +7,7 @@ use base_health::EthHealthCheckLayer;
 use base_mempool_rpc::{SendRawTransactionValidityOptions, TransactionValidity};
 use jsonrpsee::{
     RpcModule,
-    server::{BatchRequestConfig, ServerBuilder, ServerConfig, ServerHandle},
+    server::{ServerBuilder, ServerConfig, ServerHandle},
     types::{ErrorObjectOwned, error::METHOD_NOT_FOUND_CODE},
 };
 
@@ -16,12 +16,6 @@ use crate::{FORWARDED_READS, Ingress, Method, RawParams, SYNC_REFUSAL};
 /// Most open connections. A submission holds its connection until the leader answers, so
 /// connections are the ingress's concurrency.
 pub const MAX_CONNECTIONS: u32 = 4_096;
-
-/// Most calls in one batch request, so one request cannot fan out tens of thousands of items.
-pub const MAX_BATCH: u32 = 100;
-
-/// Largest request and response body: 10 MB.
-pub const MAX_BODY_BYTES: u32 = 10_000_000;
 
 /// The ingress's JSON-RPC server.
 #[derive(Debug, Clone, Copy)]
@@ -34,12 +28,7 @@ impl Server {
         listen: SocketAddr,
         ingress: Arc<Ingress>,
     ) -> std::io::Result<(ServerHandle, SocketAddr)> {
-        let config = ServerConfig::builder()
-            .max_connections(MAX_CONNECTIONS)
-            .set_batch_request_config(BatchRequestConfig::Limit(MAX_BATCH))
-            .max_request_body_size(MAX_BODY_BYTES)
-            .max_response_body_size(MAX_BODY_BYTES)
-            .build();
+        let config = ServerConfig::builder().max_connections(MAX_CONNECTIONS).build();
         let server = ServerBuilder::default()
             .set_config(config)
             .set_http_middleware(tower::ServiceBuilder::new().layer(EthHealthCheckLayer))

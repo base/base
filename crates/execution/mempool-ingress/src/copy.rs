@@ -9,7 +9,7 @@ use std::{
 };
 
 use alloy_primitives::TxHash;
-use base_mempool_rpc::{InsertResponse, MAX_VALIDATED_INSERT_BATCH, WireVerdict};
+use base_mempool_rpc::{InsertResponse, MAX_MESSAGE_BYTES, WireVerdict};
 use jsonrpsee::{
     core::{BoxError, ClientError, client::ClientT, http_helpers::HttpError},
     http_client::{HttpClient, HttpClientBuilder, transport},
@@ -21,19 +21,16 @@ use url::Url;
 
 use crate::{IngressEvents, IngressMetrics, Limits};
 
-/// Most bytes of encoded transactions one batch carries.
-pub const BATCH_BYTES: usize = 8 * 1024 * 1024;
-
-/// Largest request the ingress sends a copy, under the 15 MB a node's server accepts.
-pub const MAX_REQUEST_BYTES: u32 = 10 * 1024 * 1024;
-
-// A full batch, the commas between its transactions and the call around them fit in a request,
-// with room to spare.
-const _: () = assert!(BATCH_BYTES + MAX_VALIDATED_INSERT_BATCH + 4096 < MAX_REQUEST_BYTES as usize);
-
 /// The copy's method: a batch of transactions, and whether the copy missed some since its last
 /// batch.
 const INSERT: &str = "base_insertValidatedTransactionsV2";
+
+/// The longest a call of [`INSERT`] is around its transactions.
+const CALL_BYTES: usize = concat!(
+    r#"{"jsonrpc":"2.0","id":18446744073709551615,"#,
+    r#""method":"base_insertValidatedTransactionsV2","params":[[],false]}"#,
+)
+.len();
 
 /// A transaction waiting for one copy.
 #[derive(Debug)]
@@ -77,12 +74,7 @@ impl Copy {
         may_lead: bool,
         limits: &Limits,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<Item>), ClientError> {
-        let client = || {
-            HttpClientBuilder::default()
-                .request_timeout(limits.request)
-                .max_request_size(MAX_REQUEST_BYTES)
-                .build(url)
-        };
+        let client = || HttpClientBuilder::default().request_timeout(limits.request).build(url);
         let label = match (url.host_str(), url.port_or_known_default()) {
             (Some(host), Some(port)) => format!("{host}:{port}"),
             _ => url.to_string(),
@@ -166,15 +158,15 @@ impl CopyTask {
         }
     }
 
-    /// `first` and what follows it in the outbox, up to the batch bounds, and the item that
-    /// would have gone over them.
+    /// `first` and what follows it in the outbox, as long as the call fits in
+    /// [`MAX_MESSAGE_BYTES`], and the item that would have gone over.
     fn batch(&mut self, first: Item) -> (Vec<Item>, Option<Item>) {
-        let mut bytes = first.tx.get().len();
+        let mut bytes = CALL_BYTES + first.tx.get().len();
         let mut batch = vec![first];
-        while batch.len() < MAX_VALIDATED_INSERT_BATCH {
-            let Ok(item) = self.rx.try_recv() else { break };
-            bytes += item.tx.get().len();
-            if bytes > BATCH_BYTES {
+        while let Ok(item) = self.rx.try_recv() {
+            // The comma before it, and the transaction.
+            bytes += 1 + item.tx.get().len();
+            if bytes > MAX_MESSAGE_BYTES {
                 return (batch, Some(item));
             }
             batch.push(item);
@@ -208,7 +200,7 @@ impl CopyTask {
                     if batch.is_empty() {
                         return;
                     }
-                    tokio::time::sleep(self.limits.retry).await;
+                    tokio::time::sleep(self.limits.ping).await;
                     continue;
                 }
                 Err(ClientError::RequestTimeout) => "timeout",
