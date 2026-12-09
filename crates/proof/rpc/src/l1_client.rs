@@ -82,26 +82,6 @@ impl L1ClientConfig {
         self.metrics_prefix = Some(prefix.into());
         self
     }
-
-    /// Builds an [`HttpProvider`] configured with this config's endpoint, timeout, and TLS
-    /// settings.
-    pub fn build_provider(&self) -> RpcResult<HttpProvider> {
-        let mut builder = Client::builder().timeout(self.timeout);
-
-        if self.skip_tls_verify {
-            tracing::warn!("TLS certificate verification is disabled for L1 RPC connection");
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-
-        let client = builder
-            .build()
-            .map_err(|e| RpcError::Connection(format!("Failed to build HTTP client: {e}")))?;
-
-        let http = Http::with_client(client, self.endpoint.clone());
-        let rpc_client = RpcClient::new(http, false);
-
-        Ok(RootProvider::new(rpc_client))
-    }
 }
 
 /// L1 RPC client implementation using Alloy.
@@ -126,9 +106,33 @@ impl std::fmt::Debug for L1Client {
 }
 
 impl L1Client {
+    /// Builds an [`HttpProvider`] configured with the given endpoint, timeout, and TLS settings.
+    pub fn build_provider(
+        endpoint: Url,
+        timeout: Duration,
+        skip_tls_verify: bool,
+    ) -> RpcResult<HttpProvider> {
+        let mut builder = Client::builder().timeout(timeout);
+
+        if skip_tls_verify {
+            tracing::warn!("TLS certificate verification is disabled for L1 RPC connection");
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+
+        let client = builder
+            .build()
+            .map_err(|e| RpcError::Connection(format!("Failed to build HTTP client: {e}")))?;
+
+        let http = Http::with_client(client, endpoint);
+        let rpc_client = RpcClient::new(http, false);
+
+        Ok(RootProvider::new(rpc_client))
+    }
+
     /// Creates a new L1 client from the given configuration.
     pub fn new(config: L1ClientConfig) -> RpcResult<Self> {
-        let provider = config.build_provider()?;
+        let provider =
+            Self::build_provider(config.endpoint, config.timeout, config.skip_tls_verify)?;
 
         let mut headers_cache = MeteredCache::with_capacity("l1_headers", config.cache_size);
         let mut receipts_cache = MeteredCache::with_capacity("l1_receipts", config.cache_size);
@@ -317,8 +321,10 @@ mod tests {
         let addr = listener.local_addr().expect("local addr");
         let endpoint = Url::parse(&format!("http://{addr}")).expect("valid url");
 
-        let config = L1ClientConfig::new(endpoint).with_timeout(Duration::from_millis(50));
-        let provider = config.build_provider().expect("build provider");
+        let timeout = Duration::from_millis(50);
+        let provider =
+            L1Client::build_provider(endpoint.clone(), timeout, false).expect("build provider");
+        let config = L1ClientConfig::new(endpoint).with_timeout(timeout);
         let l1_client = L1Client::new(config).expect("build l1 client");
 
         let is_timeout = |err: &(dyn std::error::Error + 'static)| {

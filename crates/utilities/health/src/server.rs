@@ -16,6 +16,7 @@ use std::{
 };
 
 use axum::{Router, extract::State, http::StatusCode, routing::get};
+use eyre::WrapErr;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -23,6 +24,50 @@ use tracing::info;
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+
+/// A bound health-check HTTP server ready to accept requests.
+///
+/// Created by [`HealthServer::bind`] so bind failures (such as a port already in use) fail
+/// startup immediately before spawning background tasks.
+#[derive(Debug)]
+pub struct BoundHealthServer {
+    listener: TcpListener,
+    addr: SocketAddr,
+}
+
+impl BoundHealthServer {
+    /// Returns the local socket address the health server is bound to.
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Serves the health HTTP endpoints until the cancellation token is fired.
+    ///
+    /// # Arguments
+    ///
+    /// * `ready`  — shared flag; `/readyz` returns 200 when this is `true`
+    /// * `cancel` — token that triggers graceful shutdown
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server encounters an I/O error while serving.
+    pub async fn serve(
+        self,
+        ready: Arc<AtomicBool>,
+        cancel: CancellationToken,
+    ) -> eyre::Result<()> {
+        let app = HealthServer::router(ready);
+        let addr = self.addr;
+        info!(%addr, "Health server started");
+
+        axum::serve(self.listener, app)
+            .with_graceful_shutdown(async move { cancel.cancelled().await })
+            .await?;
+
+        info!("Health server stopped");
+        Ok(())
+    }
+}
 
 /// Health-check HTTP server.
 ///
@@ -55,44 +100,18 @@ impl HealthServer {
 
     /// Binds a TCP listener for the health HTTP server.
     ///
-    /// Call this before spawning [`serve_listener`](Self::serve_listener) so bind failures
+    /// Call this before spawning [`BoundHealthServer::serve`] so bind failures
     /// (such as a port already in use) fail startup immediately.
     ///
     /// # Errors
     ///
     /// Returns an error if the TCP listener cannot bind to `addr`.
-    pub async fn bind(addr: SocketAddr) -> eyre::Result<TcpListener> {
-        Ok(TcpListener::bind(addr).await?)
-    }
-
-    /// Serves the health HTTP endpoints on an already-bound [`TcpListener`].
-    ///
-    /// The server runs until the cancellation token is fired.
-    ///
-    /// # Arguments
-    ///
-    /// * `listener` — bound TCP listener to accept connections from
-    /// * `ready`    — shared flag; `/readyz` returns 200 when this is `true`
-    /// * `cancel`   — token that triggers graceful shutdown
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the server encounters an I/O error while serving.
-    pub async fn serve_listener(
-        listener: TcpListener,
-        ready: Arc<AtomicBool>,
-        cancel: CancellationToken,
-    ) -> eyre::Result<()> {
-        let app = Self::router(ready);
-        let addr = listener.local_addr()?;
-        info!(%addr, "Health server started");
-
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move { cancel.cancelled().await })
-            .await?;
-
-        info!("Health server stopped");
-        Ok(())
+    pub async fn bind(addr: SocketAddr) -> eyre::Result<BoundHealthServer> {
+        let listener = TcpListener::bind(addr)
+            .await
+            .wrap_err_with(|| format!("failed to bind health server on {addr}"))?;
+        let local_addr = listener.local_addr()?;
+        Ok(BoundHealthServer { listener, addr: local_addr })
     }
 
     /// Starts the health HTTP server.
@@ -114,8 +133,7 @@ impl HealthServer {
         ready: Arc<AtomicBool>,
         cancel: CancellationToken,
     ) -> eyre::Result<()> {
-        let listener = Self::bind(addr).await?;
-        Self::serve_listener(listener, ready, cancel).await
+        Self::bind(addr).await?.serve(ready, cancel).await
     }
 }
 
@@ -189,12 +207,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_bind_and_serve_listener() {
-        let listener = HealthServer::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let addr = listener.local_addr().unwrap();
+    async fn test_bind_and_serve() {
+        let server = HealthServer::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = server.local_addr();
         let ready = Arc::new(AtomicBool::new(true));
         let cancel = CancellationToken::new();
-        let handle = tokio::spawn(HealthServer::serve_listener(listener, ready, cancel.clone()));
+        let handle = tokio::spawn(server.serve(ready, cancel.clone()));
 
         let resp = reqwest::get(format!("http://{addr}/readyz")).await.unwrap();
         assert_eq!(resp.status(), 200);
@@ -205,8 +223,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_bind_fails_when_port_in_use() {
-        let listener = HealthServer::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let server = HealthServer::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = server.local_addr();
 
         assert!(HealthServer::bind(addr).await.is_err());
     }
