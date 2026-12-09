@@ -9,6 +9,7 @@ pub use base_time::BaseTimeCache;
 
 mod block;
 mod call;
+pub use call::SimulateStateProvider;
 mod pending_block;
 mod pubsub;
 
