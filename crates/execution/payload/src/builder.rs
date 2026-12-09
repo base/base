@@ -22,6 +22,7 @@ use base_execution_txpool::{
     BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, UnixMillis,
     estimated_da_size::DataAvailabilitySized,
 };
+use base_mempool_actor::MempoolMode;
 use base_mempool_rpc::PredicateContext;
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -62,11 +63,11 @@ use tracing::{debug, debug_span, info, instrument, trace, warn};
 use crate::{
     Attributes, BasePayloadBuilderAttributes, BuilderMetrics, CoinbaseTipAffordability,
     HoldInterrupt, InclusionTracker, MeteringProvider, ParkableBestPayloadTransactions,
-    ParkablePayloadTransactions, ParkedPredicateIndex, PayloadPrimitives, PoolSource,
-    PredicateLoadTracker, PredicateReadRecorder, RejectionCacheMetrics, RestingPredicateStore,
-    SharedRestingPredicates, StateChangeEffects, ValidityEvaluationCounters,
-    ValidityEvaluationOutcome, ValidityMetrics, ValidityPredicateEvaluation,
-    config::BaseBuilderConfig, error::BasePayloadBuilderError, payload::BaseBuiltPayload,
+    ParkablePayloadTransactions, ParkedPredicateIndex, PayloadPrimitives, PredicateLoadTracker,
+    PredicateReadRecorder, RejectionCacheMetrics, RestingPredicateStore, SharedRestingPredicates,
+    StateChangeEffects, ValidityEvaluationCounters, ValidityEvaluationOutcome, ValidityMetrics,
+    ValidityPredicateEvaluation, config::BaseBuilderConfig, error::BasePayloadBuilderError,
+    payload::BaseBuiltPayload,
 };
 
 macro_rules! emit_native_validity_event {
@@ -122,8 +123,9 @@ pub struct BasePayloadBuilder<
     pub resting_predicates: RestingPredicateStore,
     /// Optional, non-blocking notifications for frozen sequencer payloads.
     pub payload_ready: Option<broadcast::Sender<PayloadReady>>,
-    /// Where builds take their pool transactions from: `pool`, or the new mempool.
-    pub source: PoolSource,
+    /// The node's mempool mode: `On`, builds take their pool transactions from the mempool;
+    /// `Off`, from `pool`.
+    pub mempool: MempoolMode,
     /// Marker for the payload attributes type.
     _pd: PhantomData<Attrs>,
 }
@@ -142,7 +144,7 @@ where
             config: self.config.clone(),
             resting_predicates: self.resting_predicates.clone(),
             payload_ready: self.payload_ready.clone(),
-            source: self.source.clone(),
+            mempool: self.mempool.clone(),
             _pd: PhantomData,
         }
     }
@@ -178,7 +180,7 @@ impl<Pool, Client, Evm, Attrs> BasePayloadBuilder<Pool, Client, Evm, Attrs> {
             config,
             resting_predicates: RestingPredicateStore::default(),
             payload_ready: None,
-            source: PoolSource::Node,
+            mempool: MempoolMode::Off,
             _pd: PhantomData,
         }
     }
@@ -189,9 +191,9 @@ impl<Pool, Client, Evm, Attrs> BasePayloadBuilder<Pool, Client, Evm, Attrs> {
         self
     }
 
-    /// Sets where builds take their pool transactions from.
-    pub fn with_source(mut self, source: PoolSource) -> Self {
-        self.source = source;
+    /// Sets the node's mempool mode, which says where builds take their pool transactions from.
+    pub fn with_mempool(mut self, mempool: MempoolMode) -> Self {
+        self.mempool = mempool;
         self
     }
 
@@ -283,7 +285,7 @@ where
             })
             .with_resting_predicates(self.resting_predicates.clone())
             .with_dormancy(begin_dormancy)
-            .with_source(self.source.clone());
+            .with_mempool(self.mempool.clone());
 
         let state_provider = crate::BuilderStateProvider::new(
             self.client.state_by_block_hash(ctx.parent().hash())?,
@@ -474,8 +476,9 @@ pub struct Builder<'a, Txs> {
     /// Starts the build against the validity pool's dormancy index; used from Denim on.
     #[debug(skip)]
     begin_dormancy: Box<BeginDormancyFn<'a>>,
-    /// Where the build takes its pool transactions from: `best`, or the new mempool.
-    source: PoolSource,
+    /// The node's mempool mode: `On`, the build takes its pool transactions from the mempool;
+    /// `Off`, from `best`.
+    mempool: MempoolMode,
 }
 
 impl<'a, Txs> Builder<'a, Txs> {
@@ -495,7 +498,7 @@ impl<'a, Txs> Builder<'a, Txs> {
             evict_permanently_rejected: Box::new(|_| {}),
             resting_predicates: None,
             begin_dormancy: Box::new(|_, _, _| None),
-            source: PoolSource::Node,
+            mempool: MempoolMode::Off,
         }
     }
 
@@ -524,9 +527,10 @@ impl<'a, Txs> Builder<'a, Txs> {
         self
     }
 
-    /// Sets where the build takes its pool transactions from.
-    pub fn with_source(mut self, source: PoolSource) -> Self {
-        self.source = source;
+    /// Sets the node's mempool mode, which says where the build takes its pool transactions
+    /// from.
+    pub fn with_mempool(mut self, mempool: MempoolMode) -> Self {
+        self.mempool = mempool;
         self
     }
 }
@@ -552,7 +556,7 @@ impl<Txs> Builder<'_, Txs> {
         >,
         Attrs: Attributes<Transaction = N::SignedTx>,
     {
-        let Self { best, evict_permanently_rejected, resting_predicates, begin_dormancy, source } =
+        let Self { best, evict_permanently_rejected, resting_predicates, begin_dormancy, mempool } =
             self;
         // The pool iterator's hold watches the job's cancellation through a weak reference. A
         // dropped `CancelOnDrop` clone cancels the job, so only this owner, dropped with `ctx` when
@@ -587,7 +591,7 @@ impl<Txs> Builder<'_, Txs> {
         let mut resting = None;
         let mut dormancy = None;
         if !ctx.attributes().no_tx_pool() {
-            let cancelled = if let PoolSource::Mempool(mempool) = &source {
+            let cancelled = if let MempoolMode::On(mempool) = &mempool {
                 // The system calls and deposits, a few accounts, may make Parked transactions
                 // Ready.
                 let system_writes = builder.evm_mut().db_mut().transition_state.clone();
