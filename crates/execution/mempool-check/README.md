@@ -26,8 +26,9 @@ sender's account nonce is refused for good (`Invalid::NonceTooLow`) as soon as t
 read, as the pool would, so a flood of used nonces costs the check workers, not the pool's
 single writer. An account the
 transaction charges that cannot pay for it alone at the head is refused for now
-(`Retryable::InsufficientFunds`), before the transaction reaches the pool and before the
-subjects of its predicates are read, so one nobody pays for costs its accounts' reads only. An
+(`Retryable::InsufficientFunds`), before the transaction reaches the pool, before the
+subjects of its predicates are read and before the authorities of an EIP-7702 transaction are
+recovered, so one nobody pays for costs its accounts' reads only. An
 unfunded transaction with an expired predicate is therefore refused for now, not for good. The
 result carries
 the head it read at and every value it read, so the pool decides readiness, funding, base fee

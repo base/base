@@ -318,21 +318,6 @@ impl Check {
         }
         Self::check_da_footprint(head, raw)?;
 
-        // The authorities of the authorizations execution would not skip whatever the state:
-        // on this chain or any, with a valid signature. The sender is already named.
-        let mut authorizations: Vec<(Address, u64)> = Vec::new();
-        for authorization in tx.authorization_list().unwrap_or_default() {
-            let chain_id = authorization.chain_id();
-            if !chain_id.is_zero() && *chain_id != U256::from(self.config.chain_id) {
-                continue;
-            }
-            if let Ok(authority) = authorization.recover_authority()
-                && authority != sender
-            {
-                authorizations.push((authority, authorization.nonce));
-            }
-        }
-
         let account = reader.account(sender)?;
         Self::check_nonce(tx.nonce(), account.nonce)?;
         if account.code_hash.has_code() {
@@ -341,16 +326,39 @@ impl Check {
                 return Err(Invalid::SenderHasCode.into());
             }
         }
-        // Execution applies an authorization only on the authority's current nonce and over no
-        // code but a delegation. One it would skip names nobody, so a replayed authorization
-        // cannot fill its authority's quota. The first applicable one per authority counts.
+        let max_fee_per_gas = tx.max_fee_per_gas();
+        let fees = Fees {
+            gas_limit,
+            max_fee_per_gas,
+            max_priority_fee_per_gas: tx.max_priority_fee_per_gas().unwrap_or(max_fee_per_gas),
+            coinbase_tip: U256::ZERO,
+            l1_units: head.l1_units(raw),
+        };
+        // The funds rule of `check` on the sender, the one account a classic transaction takes
+        // from, before any authority is recovered: a transaction its sender cannot pay for costs
+        // no signature recovery.
+        let needed = fees.cost(tx.value(), true, true, &head.prices());
+        if needed > account.balance {
+            let available = account.balance;
+            return Err(Retryable::InsufficientFunds { account: sender, needed, available }.into());
+        }
+
+        // The authorities of the authorizations execution applies: on this chain or any, with a
+        // valid signature, on the authority's current nonce, over no code but a delegation. One
+        // it would skip names nobody, so a replayed authorization cannot fill its authority's
+        // quota. The first applicable one per authority counts; the sender is already named.
         let mut others: Vec<Charge> = Vec::new();
-        for (authority, nonce) in authorizations {
-            if others.iter().any(|other| other.account == authority) {
+        for authorization in tx.authorization_list().unwrap_or_default() {
+            let chain_id = authorization.chain_id();
+            if !chain_id.is_zero() && *chain_id != U256::from(self.config.chain_id) {
+                continue;
+            }
+            let Ok(authority) = authorization.recover_authority() else { continue };
+            if authority == sender || others.iter().any(|other| other.account == authority) {
                 continue;
             }
             let state = reader.account(authority)?;
-            if nonce != state.nonce {
+            if authorization.nonce != state.nonce {
                 continue;
             }
             if state.code_hash.has_code() && !Self::is_delegation(&reader.code(authority)?) {
@@ -359,16 +367,9 @@ impl Check {
             others.push(Charge { account: authority, value: U256::ZERO });
         }
 
-        let max_fee_per_gas = tx.max_fee_per_gas();
         Ok(Reduced {
             slot: Slot::Nonce(tx.nonce()),
-            fees: Fees {
-                gas_limit,
-                max_fee_per_gas,
-                max_priority_fee_per_gas: tx.max_priority_fee_per_gas().unwrap_or(max_fee_per_gas),
-                coinbase_tip: U256::ZERO,
-                l1_units: head.l1_units(raw),
-            },
+            fees,
             accounts: Accounts {
                 sender: Charge { account: sender, value: tx.value() },
                 sponsor: None,
