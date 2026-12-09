@@ -148,15 +148,4 @@ impl EventLog {
     pub fn push(&mut self, t: DateTime<Local>, event: TxEvent) {
         self.events.push((t, event));
     }
-
-    /// Render all events into human readable strings.
-    pub fn to_vec(&self) -> Vec<String> {
-        self.events
-            .iter()
-            .map(|(t, event)| {
-                // example: 08:57:37.979 pm - Pending
-                format!("{} - {}", t.format("%H:%M:%S%.3f"), event)
-            })
-            .collect::<Vec<_>>()
-    }
 }
