@@ -16,7 +16,7 @@ use base_consensus_derive::AttributesBuilder;
 use base_consensus_engine::EngineEndpoint;
 use base_consensus_node::{EngineConfig, NodeOperatingMode, StandaloneAttributesBuilder};
 use base_execution_chainspec::BaseChainSpec;
-use base_mempool_rpc::ValiditySignatureMode;
+use base_mempool_check::ValiditySignatureMode;
 use base_node_runner::test_utils::{L1_BLOCK_INFO_DEPOSIT_TX, load_chain_spec};
 use base_protocol::{BaseTimeUpdateTx, BlockInfo, L1BlockInfoTx, L2BlockInfo, L2BlockMetadata};
 use base_system_tests::{

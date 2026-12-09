@@ -4,13 +4,10 @@ use alloy_consensus::{
     Transaction,
     transaction::{Recovered, TxHashRef},
 };
-use alloy_primitives::{Address, B256, U256};
-use alloy_sol_types::{SolStruct, eip712_domain};
+use alloy_primitives::B256;
+use base_mempool_check::{Predicate, Validity, ValiditySignatureMode};
 
-use crate::{
-    Eip712ValidityAuthorization, Eip712ValidityPredicate, TransactionValidity, ValidityPredicate,
-    ValiditySignatureMode,
-};
+use crate::{TransactionValidity, ValidityPredicate};
 
 /// Failure to authorize a validity sidecar with the transaction sender's key.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -54,7 +51,7 @@ impl ValidityAuthorization {
         sidecar: TransactionValidity,
         mode: ValiditySignatureMode,
     ) -> Result<TransactionValidity, ValidityAuthorizationError> {
-        mode.check(!sidecar.validity.is_empty(), sidecar.validity_signature.as_ref())?;
+        sidecar.check_signature(mode)?;
         if mode != ValiditySignatureMode::Off
             && let Some(signature) = &sidecar.validity_signature
         {
@@ -85,48 +82,8 @@ impl ValidityAuthorization {
         transaction_hash: B256,
         predicates: &[ValidityPredicate],
     ) -> B256 {
-        let message = Eip712ValidityAuthorization {
-            transactionHash: transaction_hash,
-            validity: Self::canonical_predicates(predicates),
-        };
-        message.eip712_signing_hash(&eip712_domain! {
-            name: "Base Transaction Validity",
-            version: "1",
-            chain_id: chain_id,
-        })
-    }
-
-    /// Returns wallet-facing predicates sorted by their EIP-712 struct hashes.
-    /// Evaluation ordering remains independent; duplicate predicates are retained.
-    pub fn canonical_predicates(predicates: &[ValidityPredicate]) -> Vec<Eip712ValidityPredicate> {
-        let mut data: Vec<_> = predicates.iter().map(Self::predicate_data).collect();
-        data.sort_by_cached_key(SolStruct::eip712_hash_struct);
-        data
-    }
-
-    /// Converts a predicate to its canonical EIP-712 representation.
-    pub const fn predicate_data(predicate: &ValidityPredicate) -> Eip712ValidityPredicate {
-        let (account, slot, mask, op, value) = match predicate {
-            ValidityPredicate::Balance { address, op, value }
-            | ValidityPredicate::Nonce { address, op, value } => {
-                (*address, U256::ZERO, U256::ZERO, *op, *value)
-            }
-            ValidityPredicate::Storage { address, slot, mask, op, value } => {
-                (*address, *slot, *mask, *op, *value)
-            }
-            ValidityPredicate::BlockNumber { op, value }
-            | ValidityPredicate::FlashblockIndex { op, value } => {
-                (Address::ZERO, U256::ZERO, U256::ZERO, *op, *value)
-            }
-        };
-        Eip712ValidityPredicate {
-            kind: predicate.kind() as u8,
-            operator: op as u8,
-            account,
-            slot,
-            mask,
-            value,
-        }
+        let predicates: Vec<Predicate> = predicates.iter().map(Predicate::from).collect();
+        Validity::signing_hash(chain_id, transaction_hash, &predicates)
     }
 }
 
@@ -136,7 +93,7 @@ mod tests {
         SignableTransaction, Transaction, TxEip1559, TxLegacy,
         transaction::{Recovered, SignerRecoverable},
     };
-    use alloy_primitives::{Signature, TxKind};
+    use alloy_primitives::{Address, Signature, TxKind, U256};
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use base_common_consensus::{BaseTransactionSigned, BaseTypedTransaction, TxDeposit};

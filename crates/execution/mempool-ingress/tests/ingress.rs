@@ -18,7 +18,7 @@ use std::{
 
 use alloy_primitives::{Address, Bytes, Signature, TxHash, U256, keccak256};
 use base_mempool_actor::test_utils::{CHAIN_ID, GWEI, signer, transfer, transfer_with_gas};
-use base_mempool_check::SignatureMode;
+use base_mempool_check::ValiditySignatureMode;
 use base_mempool_ingress::{
     FORWARDED_READS, Ingress, IngressConfig, IngressHandle, Limits, MAX_READS, Refusal,
 };
@@ -175,7 +175,8 @@ impl Fake {
 async fn ingress(sequencers: &[&Fake], observers: &[&Fake], limits: Limits) -> IngressHandle {
     let sequencers = sequencers.iter().map(|fake| fake.url()).collect();
     let observers = observers.iter().map(|fake| fake.url()).collect();
-    ingress_with(CHAIN_ID, sequencers, observers, limits, SignatureMode::VerifyIfPresent).await
+    ingress_with(CHAIN_ID, sequencers, observers, limits, ValiditySignatureMode::VerifyIfPresent)
+        .await
 }
 
 async fn ingress_with(
@@ -183,7 +184,7 @@ async fn ingress_with(
     sequencers: Vec<Url>,
     observers: Vec<Url>,
     limits: Limits,
-    signature_mode: SignatureMode,
+    signature_mode: ValiditySignatureMode,
 ) -> IngressHandle {
     let config = IngressConfig {
         chain_id,
@@ -404,12 +405,14 @@ async fn what_needs_no_state_to_refuse_reaches_no_copy() {
     assert_eq!(error.code(), -32003, "a supplied signature is verified: {error:?}");
 
     let other_chain =
-        ingress_with(CHAIN_ID + 1, vec![leader.url()], vec![], LIMITS, SignatureMode::Off).await;
+        ingress_with(CHAIN_ID + 1, vec![leader.url()], vec![], LIMITS, ValiditySignatureMode::Off)
+            .await;
     let error = send(&connect(&other_chain), &tx(1)).await.unwrap_err();
     assert_eq!(error.code(), -32003, "signed for another chain: {error:?}");
 
     let required =
-        ingress_with(CHAIN_ID, vec![leader.url()], vec![], LIMITS, SignatureMode::Required).await;
+        ingress_with(CHAIN_ID, vec![leader.url()], vec![], LIMITS, ValiditySignatureMode::Required)
+            .await;
     let unsigned =
         SendRawTransactionValidityOptions { validity: vec![predicate], validity_signature: None };
     let error = connect(&required)
@@ -468,7 +471,8 @@ async fn a_copy_that_cannot_be_reached_gets_its_batch_once_it_listens() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let url: Url = format!("http://{port}").parse().unwrap();
     let ingress =
-        ingress_with(CHAIN_ID, vec![leader.url()], vec![url], LIMITS, SignatureMode::Off).await;
+        ingress_with(CHAIN_ID, vec![leader.url()], vec![url], LIMITS, ValiditySignatureMode::Off)
+            .await;
     let client = connect(&ingress);
     let txs: Vec<Bytes> = (0..3).map(tx).collect();
     for raw in &txs {
@@ -653,7 +657,8 @@ async fn a_copy_answering_an_http_error_loses_the_batch_rather_than_retrying_it(
     let label = format!("127.0.0.1:{}", addr.port());
     metrics();
     let ingress =
-        ingress_with(CHAIN_ID, vec![leader.url()], vec![url], LIMITS, SignatureMode::Off).await;
+        ingress_with(CHAIN_ID, vec![leader.url()], vec![url], LIMITS, ValiditySignatureMode::Off)
+            .await;
 
     send(&connect(&ingress), &tx(0)).await.unwrap();
     let dropped = || counter("ingress.dropped_total", &[("copy", &label), ("kind", "refused")]);

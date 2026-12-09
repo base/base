@@ -14,7 +14,6 @@ workspace = true
 [dependencies]
 # ethereum
 alloy-consensus.workspace = true
-alloy-sol-types = { workspace = true, features = ["std"] }
 alloy-primitives = { workspace = true, features = ["k256", "serde"] }
 
 # base

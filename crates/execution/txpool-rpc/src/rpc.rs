@@ -7,11 +7,11 @@ use base_common_consensus::BASE_TX_TYPE_ID;
 use base_common_genesis::RollupConfig;
 use base_execution_rpc::SequencerClient;
 use base_execution_txpool::BasePooledTransaction;
-use base_mempool_check::{Head, Validity};
+use base_mempool_check::{Head, Validity, ValiditySignatureMode};
 pub use base_mempool_rpc::SendRawTransactionValidityOptions;
 use base_mempool_rpc::{
     DEFAULT_MAX_VALIDITY_PREDICATES, TransactionValidity, ValidityAuthorization, ValidityPredicate,
-    ValiditySignatureMetrics, ValiditySignatureMode,
+    ValiditySignatureMetrics,
 };
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -783,7 +783,7 @@ mod tests {
         let error = rpc
             .send_raw_transaction_validity(raw, options)
             .await
-            .expect_err("a forwarding node should reject flashblock-index predicates");
+            .expect_err("the raw ingress rejects flashblock-index predicates");
 
         assert_eq!(error.code(), ErrorCode::InvalidParams.code());
         assert_eq!(error.message(), FLASHBLOCK_INDEX_UNSUPPORTED_MESSAGE);

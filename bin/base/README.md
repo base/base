@@ -124,7 +124,7 @@ base --chain sepolia ingress --ingress.sequencers <url>,<url>,<url>
 - `--ingress.sequencers` lists the builder RPCs of the copies that may lead; the first one that
   leads answers the user.
 - `--ingress.observers` lists builder RPCs that get every transaction but never answer, such as
-  shadow builders.
+  builders that follow but never lead.
 - `--validity-signature-mode` (`BASE_INGRESS_VALIDITY_SIGNATURE_MODE`) checks the signature over validity predicates (default
   `verify-if-present`). The builders trust what the ingress sends, so this is the only place the
   signature is verified: never set it weaker than the builders' own mode, and tighten it here

@@ -202,7 +202,7 @@ impl Check {
     }
 
     /// The stateless rules of a legacy, EIP-2930, EIP-1559 or EIP-7702 transaction, then its
-    /// signature, unless a trusted node forwarded its sender, and its predicates'. Returns its
+    /// signature, unless a trusted caller sent its sender, and its predicates'. Returns its
     /// sender, its payer (the sender) and the delegation it installs (none of its own).
     fn shape_classic<T: Transaction>(
         &self,

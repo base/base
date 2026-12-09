@@ -30,10 +30,7 @@ mod service;
 pub use service::NativePayloadServiceBuilder;
 
 mod extension;
-pub use extension::{
-    BuilderApiExtension, BuilderApiExtensionArgs, BuilderApiExtensionConfig,
-    DEFAULT_MAX_VALIDITY_PREDICATES, ValiditySignatureMode,
-};
+pub use extension::{BuilderApiExtension, BuilderApiExtensionArgs, BuilderApiExtensionConfig};
 
 /// Shared test infrastructure: local node instances, chain drivers, transaction builders, and pool observers.
 #[cfg(any(test, feature = "test-utils"))]

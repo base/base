@@ -666,9 +666,10 @@ mod tests {
     };
     use base_execution_chainspec::BaseChainSpec;
     use base_execution_evm::BaseEvmConfig;
+    use base_mempool_check::ValiditySignatureMode;
     use base_mempool_rpc::{
         TransactionValidity, ValidatedTransaction, ValidityAuthorization,
-        ValidityAuthorizationError, ValidityOperator, ValidityPredicate, ValiditySignatureMode,
+        ValidityAuthorizationError, ValidityOperator, ValidityPredicate,
     };
     use reth_primitives_traits::InMemorySize;
     use reth_provider::test_utils::MockEthProvider;

@@ -7,8 +7,9 @@ use std::{
     time::Instant,
 };
 
-use alloy_primitives::{Address, Signature, TxHash, keccak256};
+use alloy_primitives::{Address, TxHash, keccak256};
 use base_mempool_actor::{Mempool, MempoolMode, ReloadCause, Verdict};
+use base_mempool_check::ValiditySignatureMode;
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
 };
@@ -21,8 +22,8 @@ use serde_json::{Map, json};
 use tracing::debug;
 
 use crate::{
-    BuilderApiMetrics, DEFAULT_MAX_VALIDITY_PREDICATES, InsertResponse, MempoolSnapshot,
-    TransactionValidity, ValidatedTransaction, ValiditySignatureMetrics, ValiditySignatureMode,
+    BuilderApiMetrics, DEFAULT_MAX_VALIDITY_PREDICATES, InadmissibleValidity, InsertResponse,
+    MempoolSnapshot, TransactionValidity, ValidatedTransaction, ValiditySignatureMetrics,
     WireVerdict,
 };
 
@@ -199,7 +200,7 @@ impl BuilderApiServer for BuilderApiImpl {
 impl BuilderApiImpl {
     /// Rejects a call carrying more than [`MAX_VALIDATED_INSERT_BATCH`] transactions, before
     /// any of them is processed.
-    pub fn check_batch_size(len: usize) -> RpcResult<()> {
+    fn check_batch_size(len: usize) -> RpcResult<()> {
         if len > MAX_VALIDATED_INSERT_BATCH {
             return Err(ErrorObjectOwned::owned(
                 ErrorCode::InvalidParams.code(),
@@ -234,9 +235,8 @@ impl BuilderApiImpl {
         }
         let start = Instant::now();
         let verdicts = mempool.submit(submissions).await;
-        let elapsed = start.elapsed().as_secs_f64();
+        BuilderApiMetrics::insert_duration().record(start.elapsed().as_secs_f64());
         for ((index, tx_hash, encoded_len), verdict) in admitted.into_iter().zip(verdicts) {
-            BuilderApiMetrics::insert_duration().record(elapsed);
             match &verdict {
                 Verdict::Held => Self::accepted(tx_hash, encoded_len),
                 Verdict::NotNow(why) => {
@@ -249,41 +249,27 @@ impl BuilderApiImpl {
         results
     }
 
-    /// Holds a transaction's validity predicates to this copy's count limit and signature
-    /// rollout policy, and counts the predicates it accepts.
+    /// Holds a transaction's validity sidecar to this copy's limits
+    /// ([`TransactionValidity::admit`]), and counts the sidecars it accepts.
     fn check_validity(&self, validity: &TransactionValidity) -> RpcResult<()> {
-        if validity.validity.len() > self.max_validity_predicates {
-            BuilderApiMetrics::extension_errors().increment(1);
-            return Err(ErrorObjectOwned::owned(
-                ErrorCode::InvalidParams.code(),
-                format!(
-                    "too many validity predicates: {} (maximum {})",
-                    validity.validity.len(),
-                    self.max_validity_predicates
-                ),
-                None::<()>,
-            ));
-        }
-        self.check_signature(!validity.validity.is_empty(), validity.validity_signature.as_ref())
-    }
-
-    /// Holds validity predicates and their signature to this builder's signature rollout
-    /// policy, and counts the predicates it accepts.
-    fn check_signature(
-        &self,
-        has_predicates: bool,
-        signature: Option<&Signature>,
-    ) -> RpcResult<()> {
-        self.validity_signature_mode.check(has_predicates, signature).map_err(|error| {
-            ValiditySignatureMetrics::rejected("builder", error.as_label()).increment(1);
-            ErrorObjectOwned::owned(
-                ErrorCode::InvalidParams.code(),
-                error.to_string(),
-                Some(error.as_label()),
-            )
-        })?;
-        if has_predicates {
-            let signed = if signature.is_some() { "signed" } else { "unsigned" };
+        validity.admit(self.max_validity_predicates, self.validity_signature_mode).map_err(
+            |error| {
+                let label = match &error {
+                    InadmissibleValidity::Predicates(_) => {
+                        BuilderApiMetrics::txs_rejected("too_many_predicates").increment(1);
+                        None
+                    }
+                    InadmissibleValidity::Signature(error) => {
+                        ValiditySignatureMetrics::rejected("builder", error.as_label())
+                            .increment(1);
+                        Some(error.as_label())
+                    }
+                };
+                ErrorObjectOwned::owned(ErrorCode::InvalidParams.code(), error.to_string(), label)
+            },
+        )?;
+        if !validity.validity.is_empty() {
+            let signed = if validity.validity_signature.is_some() { "signed" } else { "unsigned" };
             ValiditySignatureMetrics::accepted("builder", signed).increment(1);
         }
         Ok(())
@@ -351,7 +337,7 @@ impl BuilderApiImpl {
 mod tests {
     use core::time::Duration;
 
-    use alloy_primitives::{Bytes, U256};
+    use alloy_primitives::{Bytes, Signature, U256};
     use alloy_signer::SignerSync;
     use base_common_genesis::BaseUpgrade;
     use base_mempool_actor::{
@@ -540,10 +526,6 @@ mod tests {
                 && key.key().labels().any(|l| l.key() == "site" && l.value() == "builder")
                 && key.key().labels().any(|l| l.key() == "reason" && l.value() == reason)
                 && matches!(value, DebugValue::Counter(1))
-        }));
-        assert!(!snapshot.iter().any(|(key, _, _, value)| {
-            key.key().name() == "txpool.builder_rpc.extension_errors"
-                && matches!(value, DebugValue::Counter(n) if *n > 0)
         }));
     }
 }

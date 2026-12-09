@@ -4,9 +4,11 @@ use std::fmt;
 
 use alloy_primitives::{Address, Signature, U256};
 use base_mempool::Op;
-use base_mempool_check::{Predicate, Validity};
+use base_mempool_check::{Predicate, Validity, ValiditySignatureMode};
 use revm::Database;
 use serde::{Deserializer, de};
+
+use crate::ValidityAuthorizationError;
 
 /// Default maximum number of experimental validity predicates carried by one transaction.
 pub const DEFAULT_MAX_VALIDITY_PREDICATES: usize = 64;
@@ -478,6 +480,18 @@ where
     deserializer.deserialize_seq(BoundedPredicatesVisitor)
 }
 
+/// Why a copy refuses a validity sidecar from a trusted caller before its mempool checks the
+/// transaction.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InadmissibleValidity {
+    /// The predicates break a limit of this copy.
+    #[error(transparent)]
+    Predicates(#[from] ValidityPredicateError),
+    /// The signature is absent where the policy requires one, or present without predicates.
+    #[error(transparent)]
+    Signature(#[from] ValidityAuthorizationError),
+}
+
 /// Experimental validity predicates carried with a validated transaction.
 /// The builder evaluates these predicates against each candidate insertion point.
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -503,6 +517,40 @@ impl From<&TransactionValidity> for Validity {
     }
 }
 
+impl TransactionValidity {
+    /// Holds the signature's presence to `mode`: none without predicates, and one with them
+    /// when `mode` requires it. Raw ingress also verifies a present signature with
+    /// [`crate::ValidityAuthorization`]; a trusted caller already has.
+    pub const fn check_signature(
+        &self,
+        mode: ValiditySignatureMode,
+    ) -> Result<(), ValidityAuthorizationError> {
+        match (mode, self.validity.is_empty(), self.validity_signature.is_some()) {
+            (ValiditySignatureMode::Off, _, _) => Ok(()),
+            (_, true, true) => Err(ValidityAuthorizationError::UnexpectedSignature),
+            (ValiditySignatureMode::Required, false, false) => {
+                Err(ValidityAuthorizationError::MissingSignature)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Holds the sidecar a trusted caller sends to this copy's limits: at most
+    /// `max_predicates` predicates, and a signature present as `mode` requires. The builder RPC
+    /// and the peer loader both admit by this rule.
+    pub fn admit(
+        &self,
+        max_predicates: usize,
+        mode: ValiditySignatureMode,
+    ) -> Result<(), InadmissibleValidity> {
+        let count = self.validity.len();
+        if count > max_predicates {
+            return Err(ValidityPredicateError::TooMany { count, max: max_predicates }.into());
+        }
+        Ok(self.check_signature(mode)?)
+    }
+}
+
 /// The wire form of what the mempool holds: the inverse of `Validity::from(&TransactionValidity)`.
 impl From<&Validity> for TransactionValidity {
     fn from(validity: &Validity) -> Self {
@@ -515,12 +563,10 @@ impl From<&Validity> for TransactionValidity {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::B256;
     use revm::{database::InMemoryDB, state::AccountInfo};
     use serde_json::json;
 
     use super::*;
-    use crate::ValidityAuthorization;
 
     /// A predicate context at an arbitrary block.
     fn test_context() -> PredicateContext {
@@ -1218,10 +1264,10 @@ mod tests {
         assert_eq!(ValidityPredicate::block_expiry_bound(&[predicate]), None);
     }
 
-    /// Every predicate kind, under every operator, with a signature, keeps its signing hash in
-    /// the mempool's form and round trips back to the wire form.
+    /// Every predicate kind, under every operator, with a signature, round trips through the
+    /// mempool's form, from which the signing hash is computed.
     #[test]
-    fn the_mempool_form_signs_the_same_predicates() {
+    fn the_wire_form_round_trips_through_the_mempool_form() {
         let address = Address::repeat_byte(0x11);
         let value = U256::from(7);
         let ops = [
@@ -1256,10 +1302,44 @@ mod tests {
         let mempool = Validity::from(&wire);
         assert_eq!(mempool.signature, Some(signature));
         assert_eq!(TransactionValidity::from(&mempool), wire, "the wire form round trips");
-        let hash = B256::repeat_byte(0x22);
+    }
+
+    #[rstest::rstest]
+    #[case::off(ValiditySignatureMode::Off, Ok(()))]
+    #[case::optional(
+        ValiditySignatureMode::VerifyIfPresent,
+        Err(ValidityAuthorizationError::UnexpectedSignature)
+    )]
+    #[case::required(
+        ValiditySignatureMode::Required,
+        Err(ValidityAuthorizationError::UnexpectedSignature)
+    )]
+    fn a_signature_without_predicates_obeys_the_mode(
+        #[case] mode: ValiditySignatureMode,
+        #[case] expected: Result<(), ValidityAuthorizationError>,
+    ) {
+        let signature = Signature::new(U256::ZERO, U256::ZERO, false);
+        let validity =
+            TransactionValidity { validity: Vec::new(), validity_signature: Some(signature) };
+        assert_eq!(validity.check_signature(mode), expected);
+    }
+
+    #[test]
+    fn admission_holds_the_count_then_the_signature() {
+        let predicate = ValidityPredicate::BlockNumber {
+            op: ValidityOperator::LessThanOrEqual,
+            value: U256::from(1),
+        };
+        let validity =
+            TransactionValidity { validity: vec![predicate; 2], validity_signature: None };
+        assert_eq!(validity.admit(2, ValiditySignatureMode::VerifyIfPresent), Ok(()));
         assert_eq!(
-            Validity::signing_hash(8453, hash, &mempool.predicates),
-            ValidityAuthorization::signing_hash(8453, hash, &wire.validity),
+            validity.admit(1, ValiditySignatureMode::Off),
+            Err(ValidityPredicateError::TooMany { count: 2, max: 1 }.into())
+        );
+        assert_eq!(
+            validity.admit(2, ValiditySignatureMode::Required),
+            Err(ValidityAuthorizationError::MissingSignature.into())
         );
     }
 }

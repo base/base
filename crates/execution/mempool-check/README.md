@@ -60,7 +60,7 @@ storage mask must be one run of bits. Predicates must expire (`Validity::check_e
 bounds the block number from above, and the tightest bound is neither before the next block
 nor more than `Validity::MAX_EXPIRY_SECS` (60 s) of blocks after it. A missing or passed bound
 is final, a bound too far ahead retryable. The sender's EIP-712 signature over the predicates is
-enforced per `SignatureMode`.
+enforced per `ValiditySignatureMode`.
 
 ## Testing
 

@@ -28,8 +28,8 @@ use base_common_network::Base;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_consensus_node::NodeMode;
 use base_execution_cli::ExecutionUpgradeSignalConfig;
+use base_mempool_check::ValiditySignatureMode;
 use base_mempool_ingress::{Ingress, IngressConfig, IngressHandle, Limits};
-use base_mempool_rpc::ValiditySignatureMode;
 use base_node_runner::BaseNodeExtension;
 use base_upgrade_signal::UpgradeSignalConfig;
 use eyre::{Result, WrapErr};
@@ -304,7 +304,7 @@ impl L2Stack {
                     listen: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
                     sequencers: vec![builder.rpc_url()?],
                     observers: Vec::new(),
-                    signature_mode: config.validity_signature_mode.into(),
+                    signature_mode: config.validity_signature_mode,
                     limits: Limits::DEFAULT,
                 })
                 .await

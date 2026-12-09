@@ -32,11 +32,11 @@ use base_common_rpc_types::Transaction;
 use base_execution_chainspec::BaseChainSpec;
 use base_mempool::Status;
 use base_mempool_actor::{ChainSource, Mempool, MempoolMode};
-use base_mempool_check::Head;
+use base_mempool_check::{Head, ValiditySignatureMode};
 use base_mempool_reth::RethChain;
 use base_mempool_rpc::{
     InsertResponse, MAX_VALIDATED_INSERT_BATCH, TransactionValidity, ValidatedTransaction,
-    ValidityOperator, ValidityPredicate, ValiditySignatureMode, WireVerdict,
+    ValidityOperator, ValidityPredicate, WireVerdict,
 };
 use base_node_runner::{BaseNodeExtension, NodeHooks};
 use base_txpool_rpc::{TxPoolRpcConfig, TxPoolRpcExtension};
@@ -92,7 +92,7 @@ async fn instance_with(
     Ok((instance, mempool, chain))
 }
 
-/// `tx` with `validity`, as the forwarding node sends it to builders.
+/// `tx` with `validity`, as the ingress sends it to builders.
 fn wire(
     tx: &Recovered<BaseTxEnvelope>,
     validity: Vec<ValidityPredicate>,
@@ -105,7 +105,7 @@ fn wire(
     (tx.tx_hash(), validated)
 }
 
-/// A transfer from `signer` on chain `chain_id`, as the forwarding node sends it to builders.
+/// A transfer from `signer` on chain `chain_id`, as the ingress sends it to builders.
 async fn validated(
     driver: &ChainDriver<Ipc>,
     signer: &PrivateKeySigner,

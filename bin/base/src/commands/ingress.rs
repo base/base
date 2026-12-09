@@ -3,8 +3,8 @@
 use std::net::SocketAddr;
 
 use base_builder_cli::TransactionEventsArgs;
-use base_builder_core::ValiditySignatureMode;
 use base_cli_utils::RuntimeManager;
+use base_mempool_check::ValiditySignatureMode;
 use base_mempool_ingress::{Ingress, IngressConfig, Limits};
 use base_observability_events::{
     GlobalTransactionEventWriter, TransactionEventProducer, TransactionEventWriterConfig,
@@ -31,7 +31,7 @@ pub(crate) struct IngressCommand {
     )]
     pub(crate) sequencers: Vec<Url>,
 
-    /// Builder RPC URLs of the copies that only follow, such as shadow builders.
+    /// Builder RPC URLs of the copies that only follow: builders that never lead.
     #[arg(long = "ingress.observers", env = "BASE_INGRESS_OBSERVERS", value_delimiter = ',')]
     pub(crate) observers: Vec<Url>,
 
@@ -64,7 +64,7 @@ impl IngressCommand {
             listen: self.listen,
             sequencers: self.sequencers,
             observers: self.observers,
-            signature_mode: self.validity_signature_mode.into(),
+            signature_mode: self.validity_signature_mode,
             limits: Limits::DEFAULT,
         };
         RuntimeManager::new().run_until_shutdown(|shutdown| async move {

@@ -1,6 +1,8 @@
 //! Validity predicates: conditions a sender attaches to a transaction, as submitted and signed,
 //! and the conditions the pool reads from them.
 
+use core::{fmt, str::FromStr};
+
 use alloy_primitives::{Address, B256, Signature, U256};
 use alloy_sol_types::{SolStruct, eip712_domain, sol};
 use base_mempool::{Cond, Field, Op, StorageSlot, Subject};
@@ -125,9 +127,13 @@ pub enum ValidityError {
     },
 }
 
-/// How the sender's signature over its predicates is enforced while wallets adopt it.
+/// How the sender's signature over its predicates is enforced while wallets adopt it, on the
+/// ingress and the builders alike.
+///
+/// Deploy `VerifyIfPresent` fleet-wide before migrating clients, then switch to `Required`.
+/// Optional verification does not prevent signature-stripping attacks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum SignatureMode {
+pub enum ValiditySignatureMode {
     /// Signatures are ignored.
     #[default]
     Off,
@@ -135,6 +141,29 @@ pub enum SignatureMode {
     VerifyIfPresent,
     /// Every set of predicates must be signed.
     Required,
+}
+
+impl fmt::Display for ValiditySignatureMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Off => "off",
+            Self::VerifyIfPresent => "verify-if-present",
+            Self::Required => "required",
+        })
+    }
+}
+
+impl FromStr for ValiditySignatureMode {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "off" => Ok(Self::Off),
+            "verify-if-present" => Ok(Self::VerifyIfPresent),
+            "required" => Ok(Self::Required),
+            _ => Err("expected off, verify-if-present, or required"),
+        }
+    }
 }
 
 /// The predicates submitted with a transaction, and the sender's signature over them.
@@ -273,7 +302,7 @@ impl Validity {
     /// mode's shape rules only.
     pub fn authorize(
         &self,
-        mode: SignatureMode,
+        mode: ValiditySignatureMode,
         chain_id: Option<u64>,
         tx_hash: B256,
         sender: Address,
@@ -281,11 +310,13 @@ impl Validity {
     ) -> Result<(), ValidityError> {
         let has_predicates = !self.predicates.is_empty();
         let signature = match (mode, has_predicates, &self.signature) {
-            (SignatureMode::Off, ..)
+            (ValiditySignatureMode::Off, ..)
             | (_, false, None)
-            | (SignatureMode::VerifyIfPresent, true, None) => return Ok(()),
+            | (ValiditySignatureMode::VerifyIfPresent, true, None) => return Ok(()),
             (_, false, Some(_)) => return Err(ValidityError::UnexpectedSignature),
-            (SignatureMode::Required, true, None) => return Err(ValidityError::MissingSignature),
+            (ValiditySignatureMode::Required, true, None) => {
+                return Err(ValidityError::MissingSignature);
+            }
             (_, true, Some(signature)) => signature,
         };
         if trusted {
@@ -487,7 +518,7 @@ mod tests {
             with(Some(Signature::new(signature.r(), n - signature.s(), !signature.v())))
         };
 
-        use SignatureMode::*;
+        use ValiditySignatureMode::*;
         assert_eq!(check(&foreign, Off, Some(8453), false), Ok(()), "off ignores signatures");
         assert_eq!(check(&unsigned, VerifyIfPresent, Some(8453), false), Ok(()));
         assert_eq!(check(&signed, VerifyIfPresent, Some(8453), false), Ok(()));

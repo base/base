@@ -32,7 +32,7 @@ use base_consensus_node::{
     StandaloneDevError, StandaloneImpersonationQueue,
 };
 use base_execution_chainspec::BaseChainSpec;
-use base_mempool_rpc::ValiditySignatureMode;
+use base_mempool_check::ValiditySignatureMode;
 use base_node_runner::{
     BaseNodeExtension, NodeHooks,
     test_utils::{L1_BLOCK_INFO_DEPOSIT_TX, load_chain_spec},

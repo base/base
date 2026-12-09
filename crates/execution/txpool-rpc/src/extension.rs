@@ -2,7 +2,8 @@
 
 use base_execution_rpc::SequencerClient;
 use base_mempool_actor::{MempoolMode, SharedMempool};
-pub use base_mempool_rpc::{DEFAULT_MAX_VALIDITY_PREDICATES, ValiditySignatureMode};
+use base_mempool_check::ValiditySignatureMode;
+use base_mempool_rpc::DEFAULT_MAX_VALIDITY_PREDICATES;
 use base_node_runner::{BaseNodeExtension, BaseRpcContext, FromExtensionConfig, NodeHooks};
 use reth_rpc_server_types::RethRpcModule;
 
