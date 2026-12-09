@@ -7,9 +7,9 @@ use alloy_evm::{
 };
 use alloy_primitives::{B256, U256};
 use alloy_rpc_types_eth::{
-    BlockId, BlockOverrides,
+    AccessListResult, BlockId, BlockOverrides,
     simulate::{SimBlock, SimulatePayload, SimulatedBlock},
-    state::EvmOverrides,
+    state::{EvmOverrides, StateOverride},
 };
 use base_common_chains::{BaseFeature, Upgrades};
 use base_execution_chainspec::BaseChainSpec;
@@ -35,6 +35,7 @@ use reth_rpc_eth_types::{
 use reth_storage_api::StateProvider;
 use reth_tasks::CancelOnDrop;
 use revm::{
+    Database,
     context::Block,
     context_interface::{Cfg, result::ResultAndState},
 };
@@ -276,6 +277,46 @@ where
         })
         .await
     }
+
+    async fn create_access_list_at(
+        &self,
+        request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
+        block_number: Option<BlockId>,
+        state_override: Option<StateOverride>,
+    ) -> Result<AccessListResult, Self::Error> {
+        let (evm_env, at, forecast) =
+            BasePendingForecast::evm_env_at(self, block_number.unwrap_or_default()).await?;
+        let state_override = if forecast.is_some() {
+            self.spawn_with_state_at_block(at, move |this, db| {
+                this.forecast_overrides(forecast, db, EvmOverrides::state(state_override))
+            })
+            .await?
+            .state
+        } else {
+            state_override
+        };
+        self.create_access_list_with(evm_env, at, request, state_override).await
+    }
+}
+
+impl<N, Rpc> BaseEthApi<N, Rpc>
+where
+    N: RpcNodeCore<Provider: ChainSpecProvider<ChainSpec = BaseChainSpec>>,
+    Rpc: RpcConvert<Primitives = N::Primitives>,
+{
+    /// Layers `forecast`'s `BaseTime` state beneath `overrides`.
+    pub fn forecast_overrides<DB: Database>(
+        &self,
+        forecast: Option<BasePendingForecast>,
+        db: DB,
+        overrides: EvmOverrides,
+    ) -> Result<EvmOverrides, BaseEthApiError> {
+        let Some(forecast) = forecast else { return Ok(overrides) };
+        forecast
+            .state_overrides(self.provider().chain_spec().as_ref(), db, overrides)
+            .map_err(RethError::other)
+            .map_err(BaseEthApiError::from_eth_err)
+    }
 }
 
 impl<N, Rpc> EstimateCall for BaseEthApi<N, Rpc>
@@ -296,18 +337,11 @@ where
         let (evm_env, at, forecast) = BasePendingForecast::evm_env_at(self, at).await?;
         self.spawn_blocking_io_fut(async move |this| {
             let state = this.state_at_block_id(at).await?;
-            let overrides = if let Some(forecast) = forecast {
-                forecast
-                    .state_overrides(
-                        this.provider().chain_spec().as_ref(),
-                        StateProviderDatabase::new((&state).into_evm_state_provider()),
-                        overrides,
-                    )
-                    .map_err(RethError::other)
-                    .map_err(Self::Error::from_eth_err)?
-            } else {
-                overrides
-            };
+            let overrides = this.forecast_overrides(
+                forecast,
+                StateProviderDatabase::new((&state).into_evm_state_provider()),
+                overrides,
+            )?;
             EstimateCall::estimate_gas_with(
                 &this,
                 evm_env,
@@ -348,14 +382,7 @@ where
                 if cancel.is_cancelled() {
                     return Err(EthApiError::InternalEthError.into());
                 }
-                let overrides = if let Some(forecast) = forecast {
-                    forecast
-                        .state_overrides(this.provider().chain_spec().as_ref(), &mut db, overrides)
-                        .map_err(RethError::other)
-                        .map_err(Self::Error::from_eth_err)?
-                } else {
-                    overrides
-                };
+                let overrides = this.forecast_overrides(forecast, &mut db, overrides)?;
                 let (evm_env, tx_env) =
                     this.prepare_call_env(evm_env, request, &mut db, overrides)?;
                 this.transact(&mut db, evm_env, tx_env)
