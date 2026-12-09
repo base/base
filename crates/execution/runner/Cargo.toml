@@ -107,6 +107,7 @@ test-utils = [
 	"dep:tower",
 	"dep:tracing-subscriber",
 	"dep:url",
+	"jsonrpsee/http-client",
 	"reth-db/test-utils",
 	"reth-node-builder/test-utils",
 	"reth-primitives-traits?/test-utils",
