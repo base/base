@@ -36,13 +36,12 @@ rules read nothing else.
   at, lane suffixes included, counts toward its scan limit. At the account cap, the victim is
   taken outside the newcomer's lane when possible. A base-fee move re-files only the
   transactions whose rank formula changes. A transaction being checked again is Parked, so a
-  full pool evicts it among the first; eviction is a removal, so it ends its identity.
+  full pool evicts it among the first; eviction is a removal, so it ends its arrival order.
 - **Conditions.** Every condition is indexed by the value it reads and the threshold where its
   truth flips, so a block visits only the conditions its changes flip. The ordered conditions
   a transaction puts on one field merge into one interval (the highest lower bound, the lowest
   upper bound), and an empty interval is refused, so a value change visits at most two ordered
-  conditions per field. Each key change that flips a user condition counts once toward the
-  flip cap. A transaction the builder reported, Ready or woken by the block's writes, waits,
+  conditions per field. A transaction the builder reported, Ready or woken by the block's writes, waits,
   Unexplained, until the state of an account it charges, its sender's nonce included, or a key
   one of its conditions reads changes; the base fee, the gas limit, its window and the prices have
   their own waits and do not release it. The builder reports every failure, and the next block
@@ -52,8 +51,8 @@ rules read nothing else.
   rules (`Env::rules`) change, the transaction's check may answer differently. The pool marks
   it (`Wait::Recheck`: Parked, in its place) and lists it in `Effects::rechecks`; the caller
   checks it again at the head. `rechecked` files it again as it now checks and `refused`
-  removes it with `Removal::Refused`. A transaction's identity (arrival order, flip count,
-  lifetime) is fixed at its first entry and ends only at a removal: a check again keeps it.
+  removes it with `Removal::Refused`. A transaction's arrival order is fixed at its first entry
+  and ends only at a removal: a check again keeps it.
 - **Chain.** A block is a list of values with their value before and after; extending applies
   `after`, rewinding restores `before`. `restart` drops every transaction with
   `Removal::Resync` and starts empty at a block the pool cannot reach by extending or

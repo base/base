@@ -207,19 +207,14 @@ fn is_validity(tx: &TestTx) -> bool {
 struct ModelTx {
     tx: TestTx,
     seq: u64,
-    flips: u16,
     unexplained: bool,
     /// Whether it waits for a check again.
     recheck: bool,
-    /// Deadline the pool adds to a validity transaction at admission.
-    lifetime: Option<u64>,
-    /// Whether each user condition held when last evaluated.
-    truths: Vec<bool>,
 }
 
 impl ModelTx {
     fn checks(&self) -> Vec<Check> {
-        checks(&self.tx, self.lifetime)
+        checks(&self.tx)
     }
 
     const fn lane(&self) -> LaneOf {
@@ -234,8 +229,8 @@ impl ModelTx {
     }
 }
 
-fn checks(tx: &TestTx, lifetime: Option<u64>) -> Vec<Check> {
-    let until = tx.window.last_ms.min(lifetime.unwrap_or(u64::MAX));
+fn checks(tx: &TestTx) -> Vec<Check> {
+    let until = tx.window.last_ms;
     [Check::BaseFee(tx.max_fee), Check::Gas(tx.gas), Check::After(tx.window.first_ms)]
         .into_iter()
         .chain((until != u64::MAX).then_some(Check::Until(until)))
@@ -406,14 +401,7 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
     Derived { status, waits, standing, wakeable }
 }
 
-fn truths(tx: &TestTx, world: &World) -> Vec<bool> {
-    UserCheck::of(&tx.conds).iter().map(|check| check.holds(world)).collect()
-}
-
 fn allows_replacement(config: &Config, old: &TestTx, new: &TestTx) -> bool {
-    if is_validity(old) && is_validity(new) {
-        return new.max_fee > old.max_fee;
-    }
     let bump = |fee: u128| fee + fee * u128::from(config.replacement_bump_percent) / 100;
     new.max_fee >= bump(old.max_fee) && new.tip >= bump(old.tip)
 }
@@ -441,8 +429,8 @@ struct Model {
 type Removed = Vec<(TxHash, Removal)>;
 
 impl Model {
-    /// Admits `tx`. `kept` is the transaction it was before a check again, whose arrival,
-    /// flips and lifetime it keeps.
+    /// Admits `tx`. `kept` is the transaction it was before a check again, whose arrival it
+    /// keeps.
     fn admit(
         &mut self,
         world: &World,
@@ -462,21 +450,8 @@ impl Model {
         }
         let validity = is_validity(tx);
         let replaced = self.txs.iter().position(|other| same_slot(&other.tx, tx));
-        // A replacement keeps the flips and the lifetime, which runs from the first admission
-        // into the slot; a check again keeps the arrival too.
-        let (seq, flips, lifetime) = match kept {
-            Some(old) => (old.seq, old.flips, old.lifetime),
-            None => (
-                self.next_seq,
-                replaced.map_or(0, |old| self.txs[old].flips),
-                replaced.and_then(|old| self.txs[old].lifetime),
-            ),
-        };
-        let lifetime = validity.then(|| {
-            lifetime
-                .unwrap_or_else(|| world.env.timestamp_ms + self.config.max_validity_lifetime_ms)
-        });
-        if checks(tx, lifetime).iter().any(|check| check.expired(world)) {
+        let seq = kept.map_or(self.next_seq, |old| old.seq);
+        if checks(tx).iter().any(|check| check.expired(world)) {
             return refuse(Admission::Final(Final::Expired));
         }
         let prices = &world.env.prices;
@@ -492,33 +467,7 @@ impl Model {
             return refuse(Admission::NotNow(NotNow::Underpriced));
         }
 
-        let mut wanted: BTreeMap<StorageSlot, Vec<Field>> = BTreeMap::new();
-        let staying = self.txs.iter().enumerate().filter(|(i, _)| Some(*i) != replaced);
-        for cond in staying.flat_map(|(_, other)| &other.tx.conds).chain(&tx.conds) {
-            // A condition that always holds is never watched, so its field takes no room.
-            if let Subject::Storage(slot, field) = cond.subject
-                && !always(cond)
-            {
-                wanted.entry(slot).or_default().push(field);
-            }
-        }
-        for fields in wanted.values_mut() {
-            fields.sort();
-            fields.dedup();
-            if fields.len() > self.config.max_fields_per_slot {
-                return refuse(Admission::NotNow(NotNow::SlotFieldsFull));
-            }
-        }
-
-        let newcomer = ModelTx {
-            tx: tx.clone(),
-            seq,
-            flips,
-            unexplained: false,
-            recheck: false,
-            lifetime,
-            truths: truths(tx, world),
-        };
+        let newcomer = ModelTx { tx: tx.clone(), seq, unexplained: false, recheck: false };
         let current = derive(&self.txs, world);
         let mut hypothetical: Vec<ModelTx> = self
             .txs
@@ -660,29 +609,6 @@ impl Model {
         }
     }
 
-    /// Counts the flips of the keys `keys` selects: one per key on which at least one user
-    /// condition changed truth, whatever the conjunction does.
-    fn count_flips(&mut self, world: &World, keys: impl Fn(Key) -> bool + Copy) {
-        for tx in &mut self.txs {
-            let now = truths(&tx.tx, world);
-            let checks = UserCheck::of(&tx.tx.conds);
-            let mut flipped: Vec<Key> = checks
-                .iter()
-                .zip(tx.truths.iter().zip(&now))
-                .filter(|(check, (before, after))| keys(check.subject().key()) && before != after)
-                .map(|(check, _)| check.subject().key())
-                .collect();
-            flipped.sort();
-            flipped.dedup();
-            tx.flips += flipped.len() as u16;
-            for (i, check) in checks.iter().enumerate() {
-                if keys(check.subject().key()) {
-                    tx.truths[i] = now[i];
-                }
-            }
-        }
-    }
-
     fn remove_where(
         &mut self,
         removed: &mut Removed,
@@ -711,14 +637,8 @@ impl Model {
                 tx.unexplained = false;
             }
         }
-        self.count_flips(world, |key| matches!(key, Key::Timestamp | Key::Number));
-        let max_flips = self.config.max_flips.get();
         self.remove_where(removed, |tx| {
-            if tx.checks().iter().any(|check| check.expired(world)) {
-                Some(Removal::Expired)
-            } else {
-                (tx.flips >= max_flips).then_some(Removal::Flapping)
-            }
+            tx.checks().iter().any(|check| check.expired(world)).then_some(Removal::Expired)
         });
         if old.rules != new.rules {
             self.mark(|_| true);
@@ -735,12 +655,6 @@ impl Model {
         extend: bool,
     ) -> (Removed, Vec<Alert>) {
         let mut removed = Vec::new();
-        self.count_flips(world, |key| {
-            matches!(key, Key::Balance(_) | Key::Nonce(_) | Key::Storage(_))
-        });
-        let max_flips = self.config.max_flips.get();
-        let flapping: Vec<TxHash> =
-            self.txs.iter().filter(|tx| tx.flips >= max_flips).map(|tx| tx.tx.hash()).collect();
 
         let reason = |hash: TxHash| {
             if extend && block.txs.contains(&hash) {
@@ -798,9 +712,6 @@ impl Model {
             }
         }
 
-        self.remove_where(&mut removed, |tx| {
-            flapping.contains(&tx.tx.hash()).then_some(Removal::Flapping)
-        });
         self.env_stage(world, old, &mut removed);
         let mut alerts = Vec::new();
         for hash in core::mem::take(&mut self.reported) {
@@ -1102,10 +1013,7 @@ fn config() -> Config {
         regular: BudgetLimits { max_count: 6, max_bytes: 1_000 },
         validity: BudgetLimits { max_count: 4, max_bytes: 700 },
         max_account_txs: 3.try_into().unwrap(),
-        max_flips: 4.try_into().unwrap(),
         replacement_bump_percent: 10,
-        max_fields_per_slot: 2,
-        max_validity_lifetime_ms: 8_000,
         max_eviction_scan: 6,
     }
 }

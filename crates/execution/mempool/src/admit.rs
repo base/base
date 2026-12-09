@@ -3,36 +3,21 @@
 use core::cmp::Reverse;
 use std::sync::Arc;
 
-use alloy_primitives::{
-    TxHash, U256,
-    map::{HashMap, HashSet},
-};
+use alloy_primitives::{TxHash, U256, map::HashSet};
 
 use crate::{
-    Admission, Budget, Checked, CondKind, Effects, EntryId, Facts, Field, Final, Key, Lane,
-    LaneIdx, LiveCond, NotNow, Pool, Predicate, Removal, Removed, Slot, Standing, Status, Terms,
-    Test, Usage, Wait, Waits,
+    Admission, Checked, CondKind, Effects, EntryId, Facts, Field, Final, Key, Lane, LaneIdx,
+    LiveCond, NotNow, Pool, Predicate, Removal, Removed, Slot, Standing, Status, Terms, Test,
+    Usage, Wait, Waits,
 };
-
-/// What a transaction keeps from its first entry until it leaves the pool: its arrival, its
-/// flips and the end of its lifetime. Checking it again keeps them; so does replacing it, for
-/// the flips and the lifetime.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Identity {
-    /// Arrival order.
-    pub seq: u64,
-    /// Flips counted so far.
-    pub flips: u16,
-    /// End of its lifetime, for a validity transaction.
-    pub lifetime_ms: Option<u64>,
-}
 
 /// A newcomer's conditions as admission evaluated them, kept so that inserting it evaluates
 /// nothing again.
 #[derive(Debug, Default)]
 pub struct Newcomer {
-    /// What it keeps until it leaves.
-    pub identity: Identity,
+    /// Its arrival order, kept from its first entry until it leaves the pool: checking it
+    /// again keeps it.
+    pub seq: u64,
     /// Built-in conditions, then user conditions, with whether each holds now.
     pub conds: Vec<LiveCond>,
     /// The current value of each condition's key.
@@ -45,25 +30,22 @@ pub struct Newcomer {
 
 impl Newcomer {
     /// The conditions the pool adds to a transaction: its fee cap against the base fee, its gas
-    /// against the block, and its protocol window, ended early by its lifetime if any.
-    pub fn builtins(
-        facts: &Facts,
-        lifetime_ms: Option<u64>,
-    ) -> impl Iterator<Item = (Predicate, CondKind)> + use<> {
+    /// against the block, and its protocol window. A validity transaction's end is its
+    /// block-number bound, a user condition the check requires.
+    pub fn builtins(facts: &Facts) -> impl Iterator<Item = (Predicate, CondKind)> + use<> {
         let pred = |key, test| Predicate { key, field: Field::FULL, test };
         let one = U256::from(1);
         let fees = facts.fees();
         let window = facts.window();
-        let last_ms = window.last_ms.min(lifetime_ms.unwrap_or(u64::MAX));
         let base_fee = pred(Key::BaseFee, Test::Below(U256::from(fees.max_fee_per_gas) + one));
         let gas = pred(Key::TxGasLimit, Test::NotBelow(U256::from(fees.gas_limit)));
         let first = pred(Key::Timestamp, Test::NotBelow(U256::from(window.first_ms)));
-        let last = pred(Key::Timestamp, Test::Below(U256::from(last_ms) + one));
+        let last = pred(Key::Timestamp, Test::Below(U256::from(window.last_ms) + one));
         [
             Some((base_fee, CondKind::BaseFee)),
             Some((gas, CondKind::Builtin)),
             (window.first_ms > 0).then_some((first, CondKind::Builtin)),
-            (last_ms != u64::MAX).then_some((last, CondKind::Builtin)),
+            (window.last_ms != u64::MAX).then_some((last, CondKind::Builtin)),
         ]
         .into_iter()
         .flatten()
@@ -106,7 +88,7 @@ impl Room {
 
 impl<T> Pool<T> {
     /// Admits a checked transaction, in this order: known, stale, slot, expiry, funds,
-    /// replacement, field limit, account limit, budget.
+    /// replacement, account limit, budget.
     pub fn admit(&mut self, checked: Checked<T>) -> (Admission, Effects<T>) {
         let mut fx = Effects::default();
         let admission = self.insert(checked, None, &mut fx);
@@ -115,7 +97,7 @@ impl<T> Pool<T> {
     }
 
     /// Answers a check again of a transaction, made at the head. A pooled transaction waiting
-    /// for it is filed again as it now checks, keeping its [`Identity`]; refused, it leaves
+    /// for it is filed again as it now checks, keeping its arrival order; refused, it leaves
     /// with [`Removal::Refused`]. A pooled transaction not waiting for it is already settled,
     /// and one the pool does not hold comes in as a new arrival. An unexplained failure is not
     /// carried over: the check is a fresh look at the head, which is what releasing it waits
@@ -128,7 +110,7 @@ impl<T> Pool<T> {
         let admission = match self.by_hash.get(&checked.facts().hash()).copied() {
             Some(id) if self.entries[id].recheck => {
                 let old = self.detach(id, &mut fx);
-                let admission = self.insert(checked, Some(old.identity), &mut fx);
+                let admission = self.insert(checked, Some(old.seq), &mut fx);
                 if admission != Admission::Held {
                     let reason = Removal::Refused;
                     fx.removed.push(Removed { hash: old.hash, tx: old.tx, reason });
@@ -163,14 +145,9 @@ impl<T> Pool<T> {
         fx
     }
 
-    /// Admission proper. `identity` is the one a transaction checked again keeps; without it,
-    /// the transaction arrives now.
-    fn insert(
-        &mut self,
-        checked: Checked<T>,
-        identity: Option<Identity>,
-        fx: &mut Effects<T>,
-    ) -> Admission {
+    /// Admission proper. `seq` is the arrival order a transaction checked again keeps; without
+    /// it, the transaction arrives now.
+    fn insert(&mut self, checked: Checked<T>, seq: Option<u64>, fx: &mut Effects<T>) -> Admission {
         if self.by_hash.contains_key(&checked.facts().hash()) {
             return Admission::Held;
         }
@@ -190,20 +167,9 @@ impl<T> Pool<T> {
             self.lanes[lane].txs.iter().copied().find(|id| self.entries[*id].nonce == nonce)
         }));
 
-        // A replacement inherits the flips and the lifetime of the transaction it replaces, so
-        // re-bidding resets neither.
-        let mut identity = identity.unwrap_or_else(|| {
-            let replaced = room.replaced.map(|id| self.entries[id].identity);
-            Identity { seq: self.next_seq, ..replaced.unwrap_or_default() }
-        });
-        identity.lifetime_ms = (facts.budget() == Budget::Validity).then(|| {
-            identity.lifetime_ms.unwrap_or_else(|| {
-                self.env.timestamp_ms.saturating_add(self.config.max_validity_lifetime_ms)
-            })
-        });
-        let mut newcomer = Newcomer { identity, ..Newcomer::default() };
+        let mut newcomer = Newcomer { seq: seq.unwrap_or(self.next_seq), ..Newcomer::default() };
         let users = facts.preds().iter().map(|pred| (*pred, CondKind::User));
-        for (pred, kind) in Newcomer::builtins(&facts, identity.lifetime_ms).chain(users) {
+        for (pred, kind) in Newcomer::builtins(&facts).chain(users) {
             let value = self.value(pred.key, &reads, fx);
             if pred.expired(value) {
                 return Admission::Final(Final::Expired);
@@ -227,16 +193,10 @@ impl<T> Pool<T> {
             }
         }
 
-        if let Some(old) = room.replaced {
-            let old = &self.entries[old];
-            if !self.config.allows_replacement(old.budget, &old.fees, facts.budget(), facts.fees())
-            {
-                return Admission::NotNow(NotNow::Underpriced);
-            }
-        }
-
-        if !self.has_field_room(&facts, room.replaced) {
-            return Admission::NotNow(NotNow::SlotFieldsFull);
+        if let Some(old) = room.replaced
+            && !self.config.allows_replacement(&self.entries[old].fees, facts.fees())
+        {
+            return Admission::NotNow(NotNow::Underpriced);
         }
 
         let standing = self.newcomer_standing(&facts, lane, next, &room, &newcomer);
@@ -288,38 +248,6 @@ impl<T> Pool<T> {
         Admission::Held
     }
 
-    /// Whether every storage slot the facts watch has room for the fields they read, once the
-    /// transaction they replace, if any, has left.
-    fn has_field_room(&self, facts: &Facts, replaced: Option<EntryId>) -> bool {
-        let mut leaving = HashMap::<(Key, Field), usize>::default();
-        for live in replaced.iter().flat_map(|id| &self.entries[*id].conds) {
-            *leaving.entry((live.pred.key, live.pred.field)).or_default() += 1;
-        }
-        let mut keys: Vec<Key> =
-            facts.keys().filter(|key| matches!(key, Key::Storage(_))).collect();
-        keys.sort_unstable();
-        keys.dedup();
-        keys.into_iter().all(|key| {
-            let mut fields: Vec<Field> = facts
-                .preds()
-                .iter()
-                .filter(|pred| pred.key == key)
-                .map(|pred| pred.field)
-                .collect();
-            fields.extend(
-                self.watches
-                    .fields(key)
-                    .filter(|(field, readers)| {
-                        *readers > leaving.get(&(key, *field)).copied().unwrap_or_default()
-                    })
-                    .map(|(field, _)| field),
-            );
-            fields.sort_unstable();
-            fields.dedup();
-            fields.len() <= self.config.max_fields_per_slot
-        })
-    }
-
     /// Where the newcomer would stand once inserted, before any eviction, with `next` its
     /// lane's next nonce in state. Evictions can only lower the sums its funding is checked
     /// against, so this never overstates it.
@@ -332,7 +260,7 @@ impl<T> Pool<T> {
         newcomer: &Newcomer,
     ) -> Standing {
         let nonce = facts.slot().nonce();
-        let seq = newcomer.identity.seq;
+        let seq = newcomer.seq;
         let mut terms = Terms::own(facts.fees(), seq);
         let in_order = lane.map_or_else(
             || Lane::in_order(next, 0, nonce),
@@ -380,7 +308,7 @@ impl<T> Pool<T> {
     /// below the victim. Every entry looked at, lane suffixes included, counts toward
     /// [`Config::max_eviction_scan`](crate::Config::max_eviction_scan), so a refusal costs at
     /// most that many steps. A transaction being checked again is Parked, so it goes first;
-    /// eviction ends its identity, and it returns from its check as a new arrival.
+    /// eviction ends its arrival order, and it returns from its check as a new arrival.
     fn make_room(
         &self,
         facts: &Facts,

@@ -31,9 +31,6 @@ pub enum NotNow {
     /// It takes a slot held by a transaction it does not outbid.
     #[error("it does not outbid the transaction holding its nonce or one-time id")]
     Underpriced,
-    /// A storage slot it reads already has the most distinct fields allowed.
-    #[error("a storage slot it reads has the most distinct fields allowed")]
-    SlotFieldsFull,
     /// An account it charges cannot pay for it alone at the head.
     #[error("an account it charges cannot pay for it")]
     InsufficientFunds,
@@ -67,8 +64,6 @@ pub enum Removal {
     Replaced,
     /// A better transaction needed its room.
     Evicted,
-    /// Its conditions flipped too many times without inclusion.
-    Flapping,
     /// Checked again, after the code of an account it names or the rules changed, and refused,
     /// or the check could not finish.
     Refused,
@@ -167,7 +162,7 @@ pub enum Alert {
 pub struct Effects<T> {
     /// The transaction the input added, filed Parked until [`Self::moved`] lists it Ready. A
     /// transaction checked again is listed too: [`Pool::rechecked`](crate::Pool::rechecked)
-    /// files it again, under the same hash and identity, as it now checks.
+    /// files it again, under the same hash and arrival order, as it now checks.
     pub added: Option<Arc<T>>,
     /// Transactions whose status changed. A new transaction is listed only if it is Ready: the
     /// [`Admission::Held`] answer already says it is in the pool, Parked until listed.

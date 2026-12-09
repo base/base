@@ -79,8 +79,6 @@ impl MempoolFlag {
 /// the node sending transactions reports it lost some for this copy. A transaction the pool
 /// holds is answered at once, so a reload checks only what the pool lacks. After each reload it
 /// rests for [`Self::RELOAD_COOLDOWN`]; asks meanwhile make one more reload after it.
-///
-/// A loaded transaction starts its validity lifetime and flips afresh, as a resent one does.
 #[derive(Debug)]
 pub struct MempoolLoader {
     /// The node's pool.

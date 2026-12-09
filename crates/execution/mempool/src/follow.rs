@@ -241,12 +241,12 @@ impl<T> Pool<T> {
 
     /// Sets a watched value and updates the conditions it flips. `values` holds the value the
     /// pool should hold before the change, where a difference raises an alert, and the new
-    /// value. Transactions the change expired or made flap too often are pushed to `doomed`.
+    /// value. Transactions the change expired are pushed to `doomed`.
     fn set_value(
         &mut self,
         key: Key,
         (expected, value): (U256, U256),
-        doomed: &mut Vec<(EntryId, Removal)>,
+        doomed: &mut Vec<EntryId>,
         fx: &mut Effects<T>,
     ) {
         let mut flipped = Vec::new();
@@ -257,7 +257,6 @@ impl<T> Pool<T> {
         flipped.sort_unstable();
         for run in flipped.chunk_by(|a: &CondRef, b: &CondRef| a.entry == b.entry) {
             let id = run[0].entry;
-            let max_flips = self.config.max_flips.get();
             let entry = &mut self.entries[id];
             for cond in run {
                 let live = &mut entry.conds[cond.index as usize];
@@ -268,30 +267,23 @@ impl<T> Pool<T> {
                     CondKind::Builtin | CondKind::User => entry.unmet += 1,
                 }
             }
-            // One flip per key change, however many of its conditions on the key flipped.
-            if run.iter().any(|cond| entry.conds[cond.index as usize].kind == CondKind::User) {
-                entry.identity.flips = entry.identity.flips.saturating_add(1);
-            }
             let expired =
                 entry.conds.iter().any(|live| live.pred.key == key && live.pred.expired(value));
             if expired {
-                doomed.push((id, Removal::Expired));
-            } else if entry.identity.flips >= max_flips {
-                doomed.push((id, Removal::Flapping));
+                doomed.push(id);
             }
             let lane = entry.lane;
             self.touch_lane(lane);
         }
     }
 
-    /// Removes the transactions a value change condemned, once each, with the first reason in
-    /// [`Removal`] order.
-    fn bury(&mut self, mut doomed: Vec<(EntryId, Removal)>, fx: &mut Effects<T>) {
+    /// Removes the transactions a value change expired, once each.
+    fn bury(&mut self, mut doomed: Vec<EntryId>, fx: &mut Effects<T>) {
         doomed.sort_unstable();
-        doomed.dedup_by_key(|(id, _)| *id);
-        for (id, reason) in doomed {
+        doomed.dedup();
+        for id in doomed {
             if self.entries.get(id).is_some() {
-                self.remove(id, reason, fx);
+                self.remove(id, Removal::Expired, fx);
             }
         }
     }

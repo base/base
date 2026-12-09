@@ -143,11 +143,6 @@ impl<C: IndexRef> Thresholds<C> {
         }
     }
 
-    /// The fields the conditions read, each with its number of conditions.
-    pub fn fields(&self) -> impl Iterator<Item = (Field, usize)> + '_ {
-        self.groups.iter().map(|group| (group.field, group.len()))
-    }
-
     /// Number of filed conditions.
     pub fn len(&self) -> usize {
         self.groups.iter().map(Group::len).sum()
@@ -176,11 +171,6 @@ impl Watches {
     /// Current value of `key`, if watched.
     pub fn value(&self, key: Key) -> Option<U256> {
         self.map.get(&key).map(|watch| watch.value)
-    }
-
-    /// The fields conditions read in `key`, each with its number of conditions.
-    pub fn fields(&self, key: Key) -> impl Iterator<Item = (Field, usize)> + '_ {
-        self.map.get(&key).into_iter().flat_map(|watch| watch.conds.fields())
     }
 
     /// Indexes a condition. `value` is the key's current value, used if the key is not watched

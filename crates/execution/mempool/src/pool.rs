@@ -10,19 +10,18 @@ use alloy_primitives::{
 
 use crate::{
     AccountIdx, AccountState, Alert, Arena, Budget, CondRef, Config, Effects, EntryId, Env, Facts,
-    Fees, Identity, Key, LaneIdx, LaneKey, Newcomer, Order, Place, Predicate, Prices, Reads,
-    Removal, Removed, Standing, Status, Terms, Wait, Waits, Wakeable, Watches,
+    Fees, Key, LaneIdx, LaneKey, Newcomer, Order, Place, Predicate, Prices, Reads, Removal,
+    Removed, Standing, Status, Terms, Wait, Waits, Wakeable, Watches,
 };
 
 /// How a condition affects its transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CondKind {
-    /// The fee cap against the base fee: waits with [`Wait::BelowBaseFee`], never counts as a flip.
+    /// The fee cap against the base fee: waits with [`Wait::BelowBaseFee`].
     BaseFee,
-    /// A condition the pool adds (fits a block, time window, lifetime): waits with
-    /// [`Wait::Condition`].
+    /// A condition the pool adds (fits a block, time window): waits with [`Wait::Condition`].
     Builtin,
-    /// A condition the sender wrote: waits with [`Wait::Condition`], and counts flips.
+    /// A condition the sender wrote: waits with [`Wait::Condition`].
     User,
 }
 
@@ -78,7 +77,8 @@ pub struct Entry<T> {
     pub(crate) fees: Fees,
     pub(crate) lane: LaneIdx,
     pub(crate) nonce: u64,
-    pub(crate) identity: Identity,
+    /// Arrival order, kept from its first entry until it leaves the pool.
+    pub(crate) seq: u64,
     pub(crate) charges: Vec<LiveCharge>,
     pub(crate) conds: Vec<LiveCond>,
     pub(crate) below_base_fee: bool,
@@ -385,7 +385,7 @@ impl<T> Pool<T> {
     /// Adds a transaction the admission accepted, filed Parked. Statuses are derived by
     /// [`Self::settle`].
     pub(crate) fn link(&mut self, tx: Arc<T>, facts: Facts, reads: &Reads, newcomer: Newcomer) {
-        let seq = newcomer.identity.seq;
+        let seq = newcomer.seq;
         // The next arrival comes after every pooled one, including one checked again.
         self.next_seq = self.next_seq.max(seq + 1);
         let lane_key = facts.lane_key();
@@ -444,7 +444,7 @@ impl<T> Pool<T> {
             fees,
             lane,
             nonce,
-            identity: newcomer.identity,
+            seq,
             charges,
             conds: newcomer.conds,
             below_base_fee: newcomer.below_base_fee,
@@ -534,7 +534,7 @@ impl<T> Pool<T> {
 
 #[cfg(test)]
 mod tests {
-    use core::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
+    use core::num::{NonZeroU64, NonZeroUsize};
 
     use alloy_primitives::{Address, B256, U256};
 
@@ -741,20 +741,19 @@ mod tests {
     }
 
     #[test]
-    fn validity_replacement_needs_a_higher_fee_cap_only() {
+    fn validity_replacement_needs_the_same_bump() {
         let (world, mut pool) = setup(Config::default(), &[ALICE]);
-        let cond = Cond { subject: Subject::Balance(ALICE), op: Op::Gt, value: U256::ZERO };
-        let mut old = TestTx::new(0, ALICE, 0);
-        old.conds = vec![cond];
+        let old = validity(TestTx::new(0, ALICE, 0), true);
         admit(&world, &mut pool, &old);
-        let mut same = old.clone();
-        same.id = 1;
-        same.tip = 0;
-        assert_eq!(admit(&world, &mut pool, &same), Admission::NotNow(NotNow::Underpriced));
-        let mut higher = same.clone();
-        higher.id = 2;
-        higher.max_fee = 101;
-        assert_eq!(admit(&world, &mut pool, &higher), Admission::Held);
+        let mut low = old.clone();
+        low.id = 1;
+        low.max_fee = 101;
+        low.tip = 11;
+        assert_eq!(admit(&world, &mut pool, &low), Admission::NotNow(NotNow::Underpriced));
+        let mut high = low.clone();
+        high.id = 2;
+        high.max_fee = 110;
+        assert_eq!(admit(&world, &mut pool, &high), Admission::Held);
     }
 
     #[test]
@@ -834,9 +833,8 @@ mod tests {
     }
 
     #[test]
-    fn storage_condition_waits_and_flapping_removes() {
-        let config = Config { max_flips: NonZeroU16::new(3).unwrap(), ..Config::default() };
-        let (mut world, mut pool) = setup(config, &[ALICE]);
+    fn storage_condition_waits_on_its_field() {
+        let (mut world, mut pool) = setup(Config::default(), &[ALICE]);
         let slot = StorageSlot { address: BOB, slot: U256::from(7) };
         let field = Field::new(8, 8).unwrap();
         let mut tx = TestTx::new(0, ALICE, 0);
@@ -857,41 +855,22 @@ mod tests {
         assert_eq!(pool.ready_len(), 1);
         set(&mut world, &mut pool, 0x100);
         assert_eq!(pool.ready_len(), 0);
-        // From below the range to above it: both conditions flip, and the key change counts
-        // once, the third.
+        // From below the range to above it: both conditions flip, and it still waits.
         let fx = set(&mut world, &mut pool, 0x500);
-        assert_eq!(removed(&fx), vec![(tx_hash(0), Removal::Flapping)]);
-    }
-
-    #[test]
-    fn field_limit_refuses_a_new_field() {
-        let config = Config { max_fields_per_slot: 1, ..Config::default() };
-        let (world, mut pool) = setup(config, &[ALICE, BOB]);
-        let slot = StorageSlot { address: CAROL, slot: U256::ZERO };
-        let cond = |offset| Cond {
-            subject: Subject::Storage(slot, Field::new(offset, 8).unwrap()),
-            op: Op::Eq,
-            value: U256::ZERO,
-        };
-        let mut a = TestTx::new(0, ALICE, 0);
-        a.conds = vec![cond(0)];
-        let mut b = TestTx::new(1, BOB, 0);
-        b.conds = vec![cond(8)];
-        assert_eq!(admit(&world, &mut pool, &a), Admission::Held);
-        assert_eq!(admit(&world, &mut pool, &b), Admission::NotNow(NotNow::SlotFieldsFull));
-        b.conds = vec![cond(0)];
-        assert_eq!(admit(&world, &mut pool, &b), Admission::Held);
+        assert!(fx.removed.is_empty() && fx.moved.is_empty());
+        set(&mut world, &mut pool, 0x400);
+        assert_eq!(pool.ready_len(), 1);
     }
 
     #[test]
     fn deadlines_expire_and_stale_checks_are_refused() {
-        let config = Config { max_validity_lifetime_ms: 3_000, ..Config::default() };
-        let (mut world, mut pool) = setup(config, &[ALICE, BOB]);
+        let (mut world, mut pool) = setup(Config::default(), &[ALICE, BOB]);
         let stale =
             world.check_at(&TestTx::new(9, ALICE, 0), BlockNumHash { number: 0, hash: B256::ZERO });
         assert_eq!(pool.admit(stale).0, Admission::Stale);
         let mut validity = TestTx::new(0, ALICE, 0);
-        validity.conds = vec![Cond { subject: Subject::Number, op: Op::Ge, value: U256::from(3) }];
+        let number = |op| Cond { subject: Subject::Number, op, value: U256::from(3) };
+        validity.conds = vec![number(Op::Ge), number(Op::Le)];
         admit(&world, &mut pool, &validity);
         let mut once = TestTx::new(1, BOB, 0);
         once.once = Some(B256::repeat_byte(1));
@@ -1145,36 +1124,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn every_key_change_that_flips_a_condition_counts() {
-        let config = Config { max_flips: NonZeroU16::new(3).unwrap(), ..Config::default() };
-        let (mut world, mut pool) = setup(config, &[ALICE]);
-        let slot = StorageSlot { address: BOB, slot: U256::ZERO };
-        let low_byte = Subject::Storage(slot, Field::new(0, 8).unwrap());
-        let word = Subject::Storage(slot, Field::FULL);
-        // Conditions that never hold together, on two fields so they do not merge: the verdict
-        // stays false while each change flips one of them.
-        let mut tx = TestTx::new(0, ALICE, 0);
-        tx.conds = vec![
-            Cond { subject: low_byte, op: Op::Ge, value: U256::from(100) },
-            Cond { subject: word, op: Op::Lt, value: U256::from(100) },
-        ];
-        admit(&world, &mut pool, &tx);
-        for value in [150, 50] {
-            let edits = Edits { storage: vec![(slot, U256::from(value))], ..Default::default() };
-            assert!(extend(&mut world, &mut pool, edits).removed.is_empty());
-        }
-        let edits = Edits { storage: vec![(slot, U256::from(150))], ..Default::default() };
-        let fx = extend(&mut world, &mut pool, edits);
-        assert_eq!(removed(&fx), vec![(tx_hash(0), Removal::Flapping)]);
-    }
-
     /// `Ge 10`, `Lt 20` and `Eq 15` on the block number merge into `[15, 16)`: the merge drops
     /// the `Ge 10` threshold, so crossing it flips nothing.
     #[test]
     fn ordered_conditions_on_one_field_merge_into_one_interval() {
-        let config = Config { max_flips: NonZeroU16::new(2).unwrap(), ..Config::default() };
-        let (world, mut pool) = setup(config, &[ALICE]);
+        let (world, mut pool) = setup(Config::default(), &[ALICE]);
         let at = |op, value: u64| Cond { subject: Subject::Number, op, value: U256::from(value) };
         let mut tx = TestTx::new(0, ALICE, 0);
         tx.conds = vec![at(Op::Ge, 10), at(Op::Lt, 20), at(Op::Eq, 15)];
@@ -1273,39 +1227,6 @@ mod tests {
         assert_eq!(admission, Admission::Held);
         assert_eq!(removed(&fx), vec![(tx_hash(3), Removal::Evicted)]);
         assert_eq!(ready(&pool), vec![tx_hash(0), tx_hash(1), tx_hash(2)]);
-    }
-
-    #[test]
-    fn field_limit_ignores_the_fields_of_the_replaced_transaction() {
-        let config = Config { max_fields_per_slot: 1, ..Config::default() };
-        let (world, mut pool) = setup(config, &[ALICE]);
-        let slot = StorageSlot { address: CAROL, slot: U256::ZERO };
-        let cond = |offset| Cond {
-            subject: Subject::Storage(slot, Field::new(offset, 8).unwrap()),
-            op: Op::Eq,
-            value: U256::ZERO,
-        };
-        let mut old = TestTx::new(0, ALICE, 0);
-        old.conds = vec![cond(0)];
-        admit(&world, &mut pool, &old);
-        let mut new = TestTx::new(1, ALICE, 0);
-        new.max_fee = 200;
-        new.conds = vec![cond(8)];
-        assert_eq!(admit(&world, &mut pool, &new), Admission::Held);
-    }
-
-    #[test]
-    fn validity_replacement_keeps_the_lifetime_of_the_replaced() {
-        let config = Config { max_validity_lifetime_ms: 4_000, ..Config::default() };
-        let (mut world, mut pool) = setup(config, &[ALICE]);
-        admit(&world, &mut pool, &validity(TestTx::new(0, ALICE, 0), true));
-        extend(&mut world, &mut pool, Edits::default());
-        let mut bid = validity(TestTx::new(1, ALICE, 0), true);
-        bid.max_fee = 101;
-        assert_eq!(admit(&world, &mut pool, &bid), Admission::Held);
-        assert!(extend(&mut world, &mut pool, Edits::default()).removed.is_empty());
-        let fx = extend(&mut world, &mut pool, Edits::default());
-        assert_eq!(removed(&fx), vec![(tx_hash(1), Removal::Expired)]);
     }
 
     #[test]

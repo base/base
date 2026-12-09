@@ -338,11 +338,7 @@ impl Actor {
             match removed.reason {
                 Removal::Included | Removal::SlotConsumed => consumed.push(removed.tx),
                 Removal::Resync => self.rechecks.push(removed.tx),
-                Removal::Expired
-                | Removal::Replaced
-                | Removal::Evicted
-                | Removal::Flapping
-                | Removal::Refused => {}
+                Removal::Expired | Removal::Replaced | Removal::Evicted | Removal::Refused => {}
             }
         }
         consumed

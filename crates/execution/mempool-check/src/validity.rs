@@ -222,8 +222,8 @@ impl Predicate {
 
     /// The condition the pool reads. `index` is the predicate's position, for errors.
     ///
-    /// A storage mask must be one run of bits: the pool indexes conditions by field, and a
-    /// slot can then carry only a few distinct fields.
+    /// A storage mask must be one run of bits: the pool compares a field as one unsigned
+    /// number.
     pub fn cond(&self, index: usize) -> Result<Cond, ValidityError> {
         Ok(match *self {
             Self::Balance { address, op, value } => {
