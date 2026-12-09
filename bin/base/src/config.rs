@@ -107,7 +107,9 @@ impl ChainResolver {
 
     /// Resolves the configured chain input using process environment variables.
     pub(crate) fn resolve(&self) -> eyre::Result<ResolvedChainConfig> {
-        self.resolve_with_env(std::env::vars())
+        let env = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+        self.resolve_with_env(env)
     }
 
     /// Resolves the configured chain input using the supplied environment variables.
