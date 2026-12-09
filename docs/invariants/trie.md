@@ -4,7 +4,7 @@ The historical state trie retains account and storage state for past blocks. The
 
 ## Initialization and block ingestion
 
-1. **Single-anchor initialization**: A history starts from the complete post-state committed by one anchor block's header. An interrupted import can resume only at the same anchor height and hash. Importing from a different anchor starts a fresh history. Until initialization finishes, the history cannot serve state requests or accept appended blocks.
+1. **Single-anchor initialization**: A history starts from the complete post-state committed by one anchor block's header. An interrupted import can resume only at the same anchor height and hash. Switching to a different anchor requires starting a fresh history. Until initialization finishes, the history cannot serve state requests or accept appended blocks.
 2. **Hash-linked history**: Each appended block names the stored tip as its parent by hash and has a height exactly one greater than the tip. A block that fails either condition leaves history unchanged.
 3. **Atomic block publication**: A block becomes the stored tip only when its complete post-state matches the state root in its header. The tip change and all state updates for that block become visible together or not at all.
 
