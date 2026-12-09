@@ -14,7 +14,7 @@ pub struct StorageSlot {
 /// A contiguous run of bits inside a 256-bit word, read as an unsigned number.
 ///
 /// Storage conditions compare one field of a slot. Masks are limited to one run of bits so that
-/// a slot carries few distinct fields, and so the cost of a write to it stays bounded.
+/// a field reads as one unsigned number, which ordered tests compare.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Field {
     offset: u8,
