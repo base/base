@@ -17,9 +17,10 @@ use base_mempool_actor::{
 };
 use base_mempool_check::{Predicate, test_utils::MemoryState};
 use revm::{
+    DatabaseCommit,
     bytecode::Bytecode,
     database::{CacheDB, EmptyDB},
-    state::AccountInfo,
+    state::{Account, AccountInfo, EvmState},
 };
 use tokio::runtime::Runtime;
 
@@ -85,6 +86,42 @@ fn toggling_a_key_wakes_each_waiting_transaction_once() {
         let holds = selection.conditions_hold(&candidate.preds, &mut db).unwrap();
         assert_eq!(holds, candidate.tx.hash() != hash_of(&two_unmet));
     }
+    mempool.stop();
+    threads.join().unwrap();
+}
+
+/// A transaction that creates a contract at a funded address and destroys it leaves the
+/// address's balance as it found it in the account's final fields, but the commit deletes the
+/// account. The selection takes the committed values, so a condition on that balance is read
+/// after the commit, and no longer holds.
+#[test]
+fn a_destroyed_account_wakes_with_its_committed_values() {
+    let chain = Arc::new(MemoryChain::new(MemoryState::default(), BaseUpgrade::Jovian, &[]));
+    let (mempool, threads) =
+        Mempool::start(MempoolConfig::new(CHAIN_ID), Arc::clone(&chain) as Arc<dyn ChainSource>)
+            .unwrap();
+    let head = chain.tip_hash();
+    let view = mempool.build(head, chain.attributes_after(head)).expect("the mempool runs");
+    let mut selection = MempoolSelection::new(&mempool, view, 1);
+    let funds = U256::from(1_000);
+    let mut db = CacheDB::new(EmptyDB::default());
+    db.insert_account_info(CONTRACT, AccountInfo { balance: funds, ..AccountInfo::default() });
+
+    let mut account = Account::default();
+    account.info.balance = funds;
+    account.set_current_info_as_original();
+    account.mark_touch();
+    account.mark_selfdestruct();
+    let state = EvmState::from_iter([(CONTRACT, account)]);
+    selection.wake_by_state(&state);
+    db.commit(state);
+
+    let funded = base_mempool::Predicate {
+        key: Key::Balance(CONTRACT),
+        field: Field::FULL,
+        test: Test::Equal(funds),
+    };
+    assert_eq!(selection.conditions_hold(&[(funded, true)], &mut db), Ok(false));
     mempool.stop();
     threads.join().unwrap();
 }

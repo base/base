@@ -134,19 +134,24 @@ impl<'a> MempoolSelection<'a> {
     }
 
     /// Wakes from the writes of one transaction. revm loads each account and slot afresh for
-    /// each transaction, so its original values are those before the transaction.
+    /// each transaction, so its original values are those before the transaction. An account
+    /// the transaction destroyed is deleted when it commits, whatever its final fields say, so
+    /// its balance, nonce and slots become zero.
     pub fn wake_by_state(&mut self, state: &EvmState) {
         for (address, account) in state {
             let original = account.original_info();
-            self.wake(Key::Balance(*address), original.balance, account.info.balance);
-            self.wake(
-                Key::Nonce(*address),
-                U256::from(original.nonce),
-                U256::from(account.info.nonce),
-            );
+            let destroyed = account.is_selfdestructed();
+            let (balance, nonce) = if destroyed {
+                (U256::ZERO, 0)
+            } else {
+                (account.info.balance, account.info.nonce)
+            };
+            self.wake(Key::Balance(*address), original.balance, balance);
+            self.wake(Key::Nonce(*address), U256::from(original.nonce), U256::from(nonce));
             for (slot, value) in &account.storage {
                 let key = Key::Storage(StorageSlot { address: *address, slot: *slot });
-                self.wake(key, value.original_value, value.present_value);
+                let present = if destroyed { U256::ZERO } else { value.present_value };
+                self.wake(key, value.original_value, present);
             }
         }
     }
