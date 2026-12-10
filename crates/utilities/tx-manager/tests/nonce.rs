@@ -473,10 +473,10 @@ async fn reserve_nonce_reuses_returned_nonce() {
     n1.commit();
 }
 
-// ── returned nonce pruning tests ──────────────────────────────────
+// ── returned nonce chain-advance tests ────────────────────────────
 
 #[tokio::test]
-async fn returned_nonces_below_chain_count_are_pruned_after_reset() {
+async fn returned_nonces_below_chain_count_are_skipped_after_reset() {
     let anvil = Anvil::new().spawn();
     let url = anvil.endpoint_url();
     let address = anvil.addresses()[0];
@@ -514,19 +514,19 @@ async fn returned_nonces_below_chain_count_are_pruned_after_reset() {
     drop(r4);
 
     // Also return nonces 0 and 1 — these are below the chain nonce and
-    // should be pruned after a reset + re-fetch.
+    // must not be reissued after a reset + re-fetch.
     drop(r0);
     drop(r1);
 
-    // Reset forces a chain fetch; the pruning logic should remove 0 and 1
-    // (which are < chain_nonce 2) and keep 3 and 4 (which are >= 2).
+    // Reset forces a chain fetch; allocation skips 0 and 1 (which are < chain_nonce 2)
+    // and reissues 3 and 4 (which are >= 2).
     manager.reset().await;
 
     // The next nonce should be a returned nonce >= chain_nonce.
-    // Since returned_nonces has {3, 4} after pruning, the smallest (3)
+    // Among returned nonces >= chain_nonce ({3, 4}), the smallest (3)
     // should be reissued first.
     let guard = manager.next_nonce().await.unwrap();
-    assert_eq!(guard.nonce(), 3, "stale nonces 0 and 1 should have been pruned");
+    assert_eq!(guard.nonce(), 3, "confirmed nonces 0 and 1 must be skipped");
     guard.commit();
 
     let guard = manager.next_nonce().await.unwrap();

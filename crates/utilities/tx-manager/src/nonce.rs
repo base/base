@@ -51,7 +51,9 @@ impl NonceState {
         // Drop returned nonces covered by the fresh sequence starting at `effective`.
         // Keep entries below `chain_nonce` (and strictly below `reserved_high_water`)
         // intact so a later reorg or pending-tx eviction can still recover them.
-        self.returned_nonces.retain(|&n| n < effective);
+        if self.returned_nonces.last().is_some_and(|&n| n >= effective) {
+            self.returned_nonces.split_off(&effective);
+        }
 
         let returned = (self.chain_nonce < effective)
             .then(|| self.returned_nonces.range(self.chain_nonce..effective).next().copied())
@@ -96,8 +98,10 @@ impl NonceState {
     fn commit(&mut self, nonce: u64, lease_id: u64) {
         if self.unpublished.get(&nonce) == Some(&lease_id) {
             self.unpublished.remove(&nonce);
+            debug!(nonce, "nonce committed");
+        } else {
+            debug!(nonce, "discarded stale committed nonce");
         }
-        debug!(nonce, "nonce committed");
     }
 
     /// Releases an unpublished lease back to the cache or reuse set if it is
@@ -127,8 +131,12 @@ impl NonceState {
         self.nonce = None;
         self.generation = self.generation.wrapping_add(1);
         let high_water = self.reserved_high_water;
-        self.returned_nonces.retain(|&n| n < high_water);
-        self.unpublished.retain(|&n, _| n < high_water);
+        if self.returned_nonces.last().is_some_and(|&n| n >= high_water) {
+            self.returned_nonces.split_off(&high_water);
+        }
+        if self.unpublished.last_key_value().is_some_and(|(&n, _)| n >= high_water) {
+            self.unpublished.split_off(&high_water);
+        }
     }
 }
 
@@ -561,7 +569,7 @@ mod tests {
         assert_eq!(
             recovered.nonce(),
             2,
-            "unconfirmed nonce 2 must be recycled while confirmed nonce 0 is pruned",
+            "unconfirmed nonce 2 must be recycled while confirmed nonce 0 is skipped",
         );
         recovered.commit();
 

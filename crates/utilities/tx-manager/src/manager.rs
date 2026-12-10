@@ -184,6 +184,12 @@ impl<'a> PublishGuard<'a> {
             lease.commit();
         }
     }
+
+    /// Commits the held lease and records a publish on [`SendState`].
+    fn commit_published(self) {
+        // `Drop` performs both actions while armed.
+        drop(self);
+    }
 }
 
 impl Drop for PublishGuard<'_> {
@@ -1524,7 +1530,7 @@ where
 
         match result {
             Ok(Ok(response)) => {
-                publish_guard.commit_lease();
+                publish_guard.commit_published();
                 match serde_json::from_value::<B256>(response) {
                     Ok(rpc_tx_hash) if rpc_tx_hash != local_tx_hash => {
                         warn!(
@@ -1541,12 +1547,10 @@ where
                     }
                     Ok(_) => {}
                 }
-                send_state.record_publish();
                 info!(tx_hash = %local_tx_hash, "transaction published");
                 return Ok(local_tx_hash);
             }
             Ok(Err(e)) if RpcErrorClassifier::is_unanswered(&e) => {
-                publish_guard.commit_lease();
                 self.metrics.record_rpc_error();
             }
             Ok(Err(e)) => {
@@ -1559,8 +1563,7 @@ where
                     && send_state.has_published()
                     && let Some(hash) = last_tx_hash
                 {
-                    publish_guard.commit_lease();
-                    send_state.record_publish();
+                    publish_guard.commit_published();
                     info!(tx_hash = %hash, "transaction already known in mempool, treating as success");
                     return Ok(hash);
                 }
@@ -1598,14 +1601,13 @@ where
                 return Err(classified);
             }
             Err(_) => {
-                publish_guard.commit_lease();
                 self.metrics.record_rpc_error();
             }
         }
 
         // Without an answer, the node may have received the transaction. Its nonce
         // must stay with this send, which may still see it mined.
-        send_state.record_publish();
+        publish_guard.commit_published();
         self.metrics.record_publish_error();
         warn!(tx_hash = %local_tx_hash, "publish got no answer, the transaction may have reached the node");
         Err(TxManagerError::NoAnswer)

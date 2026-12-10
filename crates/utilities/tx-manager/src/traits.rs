@@ -61,8 +61,13 @@ pub trait TxManager: Send + Sync + Debug {
     /// sends. Once `eth_sendRawTransaction` is in flight or has succeeded, the
     /// nonce stays committed so later sends cannot collide with a transaction
     /// that may have reached the node. If an in-flight broadcast was cancelled
-    /// before reaching the node, call [`NonceManager::reset`](crate::NonceManager::reset)
-    /// (or rely on a non-zero `tx_send_timeout` for `send()`) to re-sync from chain.
+    /// before reaching the node, [`NonceManager::reset`](crate::NonceManager::reset)
+    /// re-syncs nonces at or above `reserved_high_water` from chain; a non-zero
+    /// `tx_send_timeout` (`Duration::ZERO` by default) only triggers that reset
+    /// after a subsequent `send()` publishes into the mempool, not when the RPC
+    /// rejects future nonces with `NonceTooHigh`. Because `reset()` preserves
+    /// `reserved_high_water`, recovering a gap at or below a `send_async()`
+    /// reservation requires constructing a new manager.
     fn send(&self, candidate: TxCandidate) -> impl Future<Output = SendResponse> + Send;
 
     /// Sends a transaction asynchronously, returning a [`SendHandle`] for the result.
