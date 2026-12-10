@@ -423,6 +423,7 @@ mod tests {
     use alloy_consensus::{SignableTransaction, Signed, TxEip7702};
     use alloy_eips::{
         Encodable2718,
+        eip2930::{AccessList, AccessListItem},
         eip7702::{Authorization, SignedAuthorization, constants::SECP256K1N_HALF},
     };
     use alloy_evm::Evm;
@@ -666,8 +667,13 @@ mod tests {
             max_fee_per_gas: 1_000_000_000,
             max_priority_fee_per_gas: 1,
             to: Address::repeat_byte(0xbb),
+            value: U256::from(3),
+            input: Bytes::from_static(&[0xca, 0xfe]),
+            access_list: AccessList(vec![AccessListItem {
+                address: Address::repeat_byte(0xcc),
+                storage_keys: vec![B256::repeat_byte(0x01)],
+            }]),
             authorization_list,
-            ..Default::default()
         };
         let sender = address_of(&sender_key);
         let signature = sign(&sender_key, tx.signature_hash());
