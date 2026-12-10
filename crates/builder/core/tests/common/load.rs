@@ -21,7 +21,7 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) type Sent = DashMap<TxHash, (usize, Instant)>;
 
 /// A signed transaction to send, of a kind `K` the test names.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Tx<K> {
     pub(crate) raw: Bytes,
     /// Sent through `base_sendRawTransactionValidity` when set.
