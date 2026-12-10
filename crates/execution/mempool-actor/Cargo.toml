@@ -30,6 +30,7 @@ base-common-consensus = { workspace = true, optional = true }
 
 # misc
 metrics = { workspace = true, optional = true }
+chrono.workspace = true
 thiserror.workspace = true
 parking_lot.workspace = true
 tokio = { workspace = true, features = ["sync"] }
@@ -37,6 +38,7 @@ tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 criterion.workspace = true
+tempfile.workspace = true
 metrics.workspace = true
 metrics-util = { workspace = true, features = ["debugging"] }
 base-mempool-actor = { path = ".", features = ["test-utils"] }
@@ -62,6 +64,11 @@ required-features = ["test-utils", "metrics"]
 
 [[bench]]
 name = "actor"
+harness = false
+required-features = ["test-utils"]
+
+[[bench]]
+name = "journal"
 harness = false
 required-features = ["test-utils"]
 

@@ -1,7 +1,5 @@
 //! The pool's transaction events, for the transaction journal.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use alloy_primitives::TxHash;
 use base_mempool::{Effects, Removal, Status};
 use base_mempool_check::PooledTx;
@@ -9,6 +7,7 @@ use base_observability_events::{
     GlobalTransactionEventWriter, TransactionEventBuilder, TransactionEventProducer,
     TransactionEventType, TransactionEventWriter,
 };
+use chrono::Utc;
 
 /// The pool's transaction events: one per transaction a pool input files, moves or removes.
 ///
@@ -71,23 +70,27 @@ impl PoolEvents {
         }
     }
 
+    /// Enqueues one event. The actor reads the clock; the writer thread builds the event (its
+    /// ID hashes every part), so the actor pays only the enqueue.
     fn emit(
         writer: &TransactionEventWriter,
         hash: TxHash,
         event_type: TransactionEventType,
         reason: Option<&'static str>,
     ) {
+        let now = Utc::now();
         // A transaction can take the same transition twice; the time keeps their IDs apart.
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| u64::try_from(since.as_nanos()).unwrap_or(u64::MAX));
-        let mut event =
-            TransactionEventBuilder::new(TransactionEventProducer::BaseRethNode, event_type)
-                .tx_hash(hash)
-                .id_part("event_time", nanos);
-        if let Some(reason) = reason {
-            event = event.data_field("reason", reason.into());
-        }
-        let _ = event.emit_to(writer);
+        let nanos = now.timestamp_nanos_opt().unwrap_or_default();
+        let _ = writer.try_write_with(move |network| {
+            let mut event =
+                TransactionEventBuilder::new(TransactionEventProducer::BaseRethNode, event_type)
+                    .tx_hash(hash)
+                    .id_part("event_time", nanos)
+                    .event_time(now);
+            if let Some(reason) = reason {
+                event = event.data_field("reason", reason.into());
+            }
+            event.build_with_network(network)
+        });
     }
 }
