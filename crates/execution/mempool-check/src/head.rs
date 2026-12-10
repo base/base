@@ -13,18 +13,13 @@ use base_common_l1_fees::{
 };
 use base_mempool::{Prices, Ratio};
 
-use crate::StateError;
-
 /// Why a head cannot be checked at.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum HeadError {
     /// The L1 data fee at this head follows the Bedrock formula, whose overhead is not linear in
     /// the transaction size. Every Base chain prices with a later formula.
     #[error("L1 data fee priced with the Bedrock formula")]
     BedrockFees,
-    /// Reading the rollup fee parameters failed.
-    #[error(transparent)]
-    State(#[from] StateError),
 }
 
 /// A block a check reads state at, with what the rules need from it.
@@ -190,7 +185,7 @@ mod tests {
     use alloy_primitives::B256;
 
     use super::*;
-    use crate::test_utils::MemoryState;
+    use crate::test_utils::{MemoryState, ReadHeadError};
 
     const UPGRADES: [BaseUpgrade; 5] = [
         BaseUpgrade::Ecotone,
@@ -298,7 +293,10 @@ mod tests {
         assert!(matches!(at(BaseUpgrade::Ecotone, empty), Err(HeadError::BedrockFees)));
         let state = MemoryState::default();
         let read = Head::read(&state, BlockNumHash::default(), 0, 1, BaseUpgrade::Ecotone);
-        assert!(matches!(read, Err(HeadError::BedrockFees)), "unset scalars price by Bedrock");
+        assert!(
+            matches!(read, Err(ReadHeadError::Head(HeadError::BedrockFees))),
+            "unset scalars price by Bedrock"
+        );
     }
 
     #[test]
