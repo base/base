@@ -50,10 +50,9 @@ pub struct Wakeable<T> {
     pub lane: LaneKey,
     /// The condition it waits on.
     pub waits_on: Predicate,
-    /// Its user conditions on state keys, the one it waits on included, each with whether it
-    /// holds at the head. A build reads only those on keys its block wrote; the others keep
-    /// their truth at the head.
-    pub preds: Vec<(Predicate, bool)>,
+    /// Its conditions, each with whether it holds at the head, shared with the pool.
+    /// [`Wakeable::preds`] reads those a block's writes can change.
+    pub conds: Arc<[LiveCond]>,
 }
 
 impl<T> Wakeable<T> {
@@ -68,8 +67,15 @@ impl<T> Wakeable<T> {
             nonce: entry.nonce,
             lane,
             waits_on: entry.conds[first].pred,
-            preds: entry.state_preds(),
+            conds: Arc::clone(&entry.conds),
         }
+    }
+
+    /// Its user conditions on state keys, the one it waits on included, each with whether it
+    /// holds at the head. A build reads only those on keys its block wrote; the others keep
+    /// their truth at the head.
+    pub fn preds(&self) -> impl Iterator<Item = (Predicate, bool)> + '_ {
+        LiveCond::on_state_of(&self.conds)
     }
 
     /// The standing it takes once Ready, in a block with `base_fee`.

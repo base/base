@@ -19,7 +19,7 @@ use base_common_consensus::{BasePooledTransaction, CoinbaseTip, DepositReceiptEx
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
 use base_common_flz::tx_estimated_size_fjord_bytes;
 use base_execution_base_tx::{IntrinsicGas, TxBaseGasSchedule};
-use base_mempool::{CondKind, Key, LaneKey, LiveCond, Predicate, Standing, StorageSlot, Wakeable};
+use base_mempool::{Key, LaneKey, Predicate, Standing, StorageSlot, Wakeable};
 use base_mempool_actor::{BuildAttributes, BuildView, Candidate, Mempool, Report, Waiters};
 use base_mempool_check::PooledTx;
 use reth_evm::{
@@ -97,16 +97,11 @@ impl<'a> MempoolSelection<'a> {
             let candidate = if woken_first {
                 let (standing, index) = self.woken.pop()?;
                 let woken = &self.wakeables[index];
-                let conds = woken.preds.iter().map(|&(pred, holds)| LiveCond {
-                    pred,
-                    kind: CondKind::User,
-                    holds,
-                });
                 Candidate {
                     tx: Arc::clone(&woken.tx),
                     standing,
                     lane: woken.lane,
-                    conds: Some(conds.collect()),
+                    conds: Some(Arc::clone(&woken.conds)),
                 }
             } else {
                 self.ready.next()?

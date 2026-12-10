@@ -48,8 +48,7 @@ impl Candidate {
     /// a Ready transaction. The builder evaluates with [`Predicate::holds`] only those on the
     /// keys its block wrote before the transaction.
     pub fn preds(&self) -> impl Iterator<Item = (Predicate, bool)> + '_ {
-        let conds = self.conds.as_deref().unwrap_or_default();
-        conds.iter().filter(|live| live.on_state()).map(|live| (live.pred, live.holds))
+        LiveCond::on_state_of(self.conds.as_deref().unwrap_or_default())
     }
 
     /// Whether a write of the block woke it: it was Parked at the parent, where one of its

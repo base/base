@@ -38,6 +38,12 @@ impl LiveCond {
     pub fn on_state(&self) -> bool {
         self.kind == CondKind::User && self.pred.key.is_state()
     }
+
+    /// The user conditions on state keys among `conds`, the ones a block's own writes can
+    /// change, each with whether it holds.
+    pub fn on_state_of(conds: &[Self]) -> impl Iterator<Item = (Predicate, bool)> + '_ {
+        conds.iter().filter(|live| live.on_state()).map(|live| (live.pred, live.holds))
+    }
 }
 
 /// One charge of a pooled transaction, with its cost at current prices.
@@ -110,16 +116,6 @@ impl<T> Entry<T> {
     /// Its status.
     pub const fn status(&self) -> Status {
         self.place.status
-    }
-
-    /// Its user conditions on state keys, the ones a block's own writes can change, each with
-    /// whether it holds now.
-    pub fn state_preds(&self) -> Vec<(Predicate, bool)> {
-        self.conds
-            .iter()
-            .filter(|live| live.on_state())
-            .map(|live| (live.pred, live.holds))
-            .collect()
     }
 
     /// Its unmet conditions, if it waits on nothing but conditions a block's own writes can
@@ -1436,7 +1432,7 @@ mod tests {
         tx.conds = vec![equals(slots[0], 1), equals(slots[1], 0), equals(slots[2], 1)];
         let (_, fx) = admit_fx(&world, &mut pool, &tx);
         let record = fx.wake[0].1.as_ref().expect("it is wakeable");
-        let flags = record.preds.iter().map(|(_, holds)| *holds).collect::<Vec<_>>();
+        let flags = record.preds().map(|(_, holds)| holds).collect::<Vec<_>>();
         assert_eq!(flags, [false, true, false]);
 
         let edits = Edits {
@@ -1446,7 +1442,7 @@ mod tests {
         let fx = extend(&mut world, &mut pool, edits);
         let record = fx.wake.last().and_then(|(_, record)| record.as_ref()).expect("a new record");
         assert_eq!(record.waits_on.key, Key::Storage(slots[0]));
-        let flags = record.preds.iter().map(|(_, holds)| *holds).collect::<Vec<_>>();
+        let flags = record.preds().map(|(_, holds)| holds).collect::<Vec<_>>();
         assert_eq!(flags, [false, false, true]);
     }
 }

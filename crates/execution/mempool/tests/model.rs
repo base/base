@@ -873,8 +873,8 @@ fn fold_wake(index: &mut WakeIndex, fx: &Effects<()>) -> Result<(), TestCaseErro
                 let old = index.insert(*hash, Arc::clone(record));
                 prop_assert!(
                     old.is_none_or(|old| {
-                        (old.terms, old.waits_on, &old.preds)
-                            != (record.terms, record.waits_on, &record.preds)
+                        (old.terms, old.waits_on, &old.conds)
+                            != (record.terms, record.waits_on, &record.conds)
                     }),
                     "re-emitted an unchanged record"
                 );
@@ -945,8 +945,8 @@ fn check(
         .iter()
         .map(|(hash, record)| {
             let standing = record.standing(world.env.base_fee);
-            let keys = state_keys(record.preds.iter().map(|(pred, _)| pred.key));
-            let unmet = record.preds.iter().filter(|(_, holds)| !holds).map(|(pred, _)| pred.key);
+            let keys = state_keys(record.preds().map(|(pred, _)| pred.key));
+            let unmet = record.preds().filter(|(_, holds)| !holds).map(|(pred, _)| pred.key);
             let standing = (standing.ready, standing.rank, standing.arrival, standing.nonce);
             (*hash, standing, keys, state_keys(unmet), record.waits_on.key)
         })
