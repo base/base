@@ -1,3 +1,4 @@
+#![cfg(feature = "exoware")]
 //! End-to-end checks of the Exoware archive on a short-retention dev node.
 //!
 //! Covers startup retention enforcement, live segment export, local pruning, JSON parity
@@ -48,6 +49,15 @@ const RETENTION_MARGIN: u64 = 32;
 /// Runtime code: `sstore(0, calldataload(0)); log1(0, 0, calldataload(0))`.
 const RUNTIME: [u8; 13] =
     [0x60, 0x00, 0x35, 0x80, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xa1, 0x00];
+
+/// Runtime code reading slot 0 back: `mstore(0, sload(0)); return(0, 32)`.
+const READER: [u8; 11] = [0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+
+/// Creation init code returning `blockhash(number - 1)` and caller's balance.
+const PROBE: [u8; 19] = [
+    0x43, 0x60, 0x01, 0x90, 0x03, 0x40, 0x60, 0x00, 0x52, 0x33, 0x31, 0x60, 0x20, 0x52, 0x60, 0x40,
+    0x60, 0x00, 0xf3,
+];
 
 fn init_code() -> Bytes {
     let mut code = vec![0x60, 0x0d, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, 0x0d, 0x60, 0x00, 0xf3];
@@ -223,9 +233,25 @@ fn eth_requests(
         out.push(("eth_getTransactionCount", json!([Account::Alice.address(), tag, "0x0"])));
         out.push(("eth_getStorageAt", json!([contract, "0x0", tag])));
         out.push(("eth_getBalance", json!([Account::Alice.address(), { "blockHash": hash }])));
+        let probe = json!({ "from": Account::Alice.address(), "input": Bytes::from(PROBE) });
+        let reader = json!({ contract.to_string(): { "code": Bytes::from(READER) } });
+        out.push(("eth_call", json!([probe, tag])));
+        out.push(("eth_call", json!([{ "to": contract }, tag, reader])));
+        if *number <= 2 {
+            let bundle =
+                json!([{ "transactions": [{ "from": Account::Alice.address(), "to": contract }] }]);
+            out.push((
+                "eth_callMany",
+                json!([bundle, { "blockNumber": tag, "transactionIndex": 3 }, reader]),
+            ));
+            out.push(("trace_block", json!([tag])));
+            out.push(("debug_traceBlockByNumber", json!([tag, { "tracer": "callTracer" }])));
+        }
     }
     let last = format!("0x{:x}", blocks.last().expect("blocks").0);
+    let reader = json!({ contract.to_string(): { "code": Bytes::from(READER) } });
     out.push(("eth_getBlockByNumber", json!(["earliest", false])));
+    out.push(("eth_call", json!([{ "to": contract }, "earliest", reader])));
     out.push(("eth_feeHistory", json!(["0x4", last, [10.0, 50.0, 90.0]])));
     out.push((
         "eth_getLogs",
@@ -240,9 +266,12 @@ fn eth_requests(
         out.push(("eth_getTransactionByHash", json!([deposit])));
         out.push(("eth_getTransactionReceipt", json!([deposit])));
     }
-    for hash in tx_hashes {
+    for (idx, hash) in tx_hashes.iter().enumerate() {
         out.push(("eth_getTransactionByHash", json!([hash])));
         out.push(("eth_getTransactionReceipt", json!([hash])));
+        if idx < 2 {
+            out.push(("debug_traceTransaction", json!([hash, { "tracer": "callTracer" }])));
+        }
     }
     out
 }

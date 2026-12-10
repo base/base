@@ -3275,6 +3275,8 @@ dependencies = [
  "reth-rpc-eth-types",
  "reth-storage-api",
  "reth-transaction-pool",
+ "reth-trie-common",
+ "revm",
  "serde_json",
  "tempfile",
  "tokio",

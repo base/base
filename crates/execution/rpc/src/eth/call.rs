@@ -28,7 +28,7 @@ use reth_rpc_eth_api::{
     },
 };
 use reth_rpc_eth_types::{
-    EthApiError,
+    EthApiError, StateCacheDb,
     error::{AsEthApiError, FromEthApiError},
     simulate::{self, EthSimulateError},
 };
@@ -41,6 +41,8 @@ use revm::{
 };
 use revm_inspectors::transfer::TransferInspector;
 
+#[cfg(feature = "pruned-history")]
+use crate::ExecutionKind;
 use crate::{BaseEthApi, BaseEthApiError, eth::RpcNodeCore};
 
 /// Rejects base fees that the execution environment cannot represent.
@@ -94,7 +96,7 @@ where
         // Load the state of the block resolved above: resolving a tag such as `latest` again
         // could return a newer block than `parent`.
         let state_at = if block.is_pending() { block } else { parent.hash().into() };
-        self.spawn_with_state_at_block(state_at, move |this, db| {
+        self.call_with_state_at_block(state_at, move |this, db| {
             let _permit = permit;
             let state_provider = db.database.0.0;
             let mut db = State::builder()
@@ -377,7 +379,7 @@ where
         let cancel = guard.clone();
         let (evm_env, at, forecast) = BasePendingForecast::evm_env_at(self, at).await?;
         let result = self
-            .spawn_with_state_at_block(at, move |this, mut db| {
+            .call_with_state_at_block(at, move |this, mut db| {
                 let _permit = permit;
                 if cancel.is_cancelled() {
                     return Err(EthApiError::InternalEthError.into());
@@ -390,6 +392,19 @@ where
             .await;
         drop(guard);
         result
+    }
+
+    #[cfg(feature = "pruned-history")]
+    fn spawn_with_state_at_block<F, R>(
+        &self,
+        at: impl Into<BlockId>,
+        f: F,
+    ) -> impl Future<Output = Result<R, Self::Error>> + Send
+    where
+        F: FnOnce(Self, StateCacheDb) -> Result<R, Self::Error> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.execution_task(at.into(), ExecutionKind::Trace, f)
     }
 
     #[inline]
@@ -410,6 +425,33 @@ where
     #[inline]
     fn compute_state_root_for_eth_simulate(&self) -> bool {
         self.inner.eth_api.compute_state_root_for_eth_simulate()
+    }
+}
+
+impl<N, Rpc> BaseEthApi<N, Rpc>
+where
+    N: RpcNodeCore,
+    BaseEthApiError: FromEvmError<N::Evm>,
+    Rpc: RpcConvert<Primitives = N::Primitives, Error = BaseEthApiError>,
+    Self: Call<Error = BaseEthApiError>,
+{
+    fn call_with_state_at_block<F, R>(
+        &self,
+        at: BlockId,
+        f: F,
+    ) -> impl Future<Output = Result<R, BaseEthApiError>> + Send
+    where
+        F: FnOnce(Self, StateCacheDb) -> Result<R, BaseEthApiError> + Send + 'static,
+        R: Send + 'static,
+    {
+        #[cfg(feature = "pruned-history")]
+        {
+            self.execution_task(at, ExecutionKind::Call, f)
+        }
+        #[cfg(not(feature = "pruned-history"))]
+        {
+            self.spawn_with_state_at_block(at, f)
+        }
     }
 }
 

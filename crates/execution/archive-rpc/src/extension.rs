@@ -24,8 +24,8 @@ use tracing::{error, info};
 
 use crate::{
     ArchiveArgs, ArchiveBackend, ArchiveConverter, ArchiveEth, ArchiveEthApiServer, ArchiveExEx,
-    ArchiveProvider, LOG_FILTERS, NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL, NegativeTxCache,
-    ProviderSource, RetentionCache,
+    ArchiveExecutor, ArchiveHistory, ArchiveProvider, LOG_FILTERS, NEGATIVE_TX_HASH_CAPACITY,
+    NEGATIVE_TX_HASH_TTL, NegativeTxCache, ProviderSource, RetentionCache,
 };
 
 /// How long a retention read is reused and a failed reader open fails fast.
@@ -176,17 +176,32 @@ impl BaseNodeExtension for ArchiveExtension {
             let chain_spec = provider.chain_spec();
             let node: Arc<dyn NodeState> = Arc::new(ProviderSource::new(provider.clone()));
             let archive = rpc_backend.build_reader(node, Arc::clone(&chain_spec), RETENTION_TTL)?;
+            let executor = Arc::new(ArchiveExecutor::new()?);
+            let negative_tx_hashes =
+                Arc::new(NegativeTxCache::new(NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL));
+            let local_eth = ctx.registry.eth_api().clone();
+            local_eth
+                .set_pruned_history(Arc::new(ArchiveHistory {
+                    archive: Arc::clone(&archive),
+                    provider: provider.clone(),
+                    converter: ArchiveConverter::new(Arc::clone(&chain_spec)),
+                    retention: RetentionCache::new(RETENTION_TTL),
+                    executor,
+                    budgets: rpc_backend.execution_budgets(),
+                    negative_tx_hashes: Arc::clone(&negative_tx_hashes),
+                }))
+                .map_err(|_| eyre::eyre!("pruned history hook already installed"))?;
             info!(backend = rpc_backend.name(), "starting archive-backed eth RPC");
             let rpc = &ctx.config().rpc;
             let limits = QueryLimits {
                 max_blocks_per_filter: Some(rpc.rpc_max_blocks_per_filter.unwrap_or_max()),
                 max_logs_per_response: Some(rpc.rpc_max_logs_per_response.unwrap_or_max() as usize),
             };
-            let local_eth = ctx.registry.eth_api().clone();
+            let local_eth_data = local_eth.without_pruned_history();
             let api = ArchiveEth {
-                eth: local_eth.clone(),
+                eth: local_eth_data.clone(),
                 filter: ctx.registry.eth_handlers().filter.clone(),
-                base_tx: TxBaseEthApiExt::new(local_eth),
+                base_tx: TxBaseEthApiExt::new(local_eth_data),
                 provider,
                 archive,
                 converter: ArchiveConverter::new(chain_spec),
@@ -194,10 +209,7 @@ impl BaseNodeExtension for ArchiveExtension {
                 retention: RetentionCache::new(RETENTION_TTL),
                 pool: Arc::new(ctx.pool().clone()),
                 log_filters: Mutex::new(LruCache::new(LOG_FILTERS)),
-                negative_tx_hashes: Arc::new(NegativeTxCache::new(
-                    NEGATIVE_TX_HASH_CAPACITY,
-                    NEGATIVE_TX_HASH_TTL,
-                )),
+                negative_tx_hashes,
             };
             ctx.modules.replace_configured(api.into_rpc())?;
             Ok(())
@@ -257,13 +269,17 @@ impl FromExtensionConfig for ArchiveExtension {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Instant,
+    };
 
     use alloy_consensus::Header;
     use alloy_primitives::{Address, B256, Bytes, U256};
     use async_trait::async_trait;
     use base_archive::{
-        AccountInfo, ArchivedBlock, ArchivedLog, BlockBody, HashLookup, HistoryReader, LogFilter,
+        AccountInfo, ArchiveStateSession, ArchivedBlock, ArchivedLog, BlockBody, HashLookup,
+        HistoryReader, LogFilter,
     };
     use base_common_consensus::BaseReceipt;
     use base_execution_chainspec::BaseChainSpec;
@@ -325,6 +341,15 @@ mod tests {
 
         async fn code_at(&self, _address: Address, _block: u64) -> Result<Bytes, ArchiveError> {
             Ok(Bytes::new())
+        }
+
+        async fn open_state(
+            &self,
+            number: u64,
+            _hash: B256,
+            _deadline: Instant,
+        ) -> Result<Arc<dyn ArchiveStateSession>, ArchiveError> {
+            Err(ArchiveError::NotArchived { block: number, highest: None })
         }
     }
 

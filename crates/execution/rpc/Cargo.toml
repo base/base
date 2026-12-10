@@ -125,3 +125,4 @@ metrics = [
 	"dep:metrics",
 	"reth-evm/metrics",
 ]
+pruned-history = []
