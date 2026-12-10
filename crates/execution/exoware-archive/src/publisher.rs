@@ -867,7 +867,8 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
                     | ArchiveError::Decode { .. }
                     | ArchiveError::InvalidBlock { .. }
                     | ArchiveError::ValueTooLarge { .. }
-                    | ArchiveError::TooManyParts { .. }),
+                    | ArchiveError::TooManyParts { .. }
+                    | ArchiveError::LimitExceeded { .. }),
                 ) => {
                     error!(error = %err, "archive export halted");
                     return Err(err);

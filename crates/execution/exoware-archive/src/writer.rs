@@ -739,6 +739,8 @@ impl RemoteBlockSource {
         let mut highest_seen: Option<u64> = None;
         let mut parent_mismatch_count = 0usize;
         let mut parent_mismatch: Option<(B256, B256)> = None;
+        let mut limit_exceeded_count = 0usize;
+        let mut limit_exceeded_reason: Option<String> = None;
         let mut timeout_count = 0usize;
         let mut last_err: Option<ArchiveError> = None;
 
@@ -766,6 +768,11 @@ impl RemoteBlockSource {
             {
                 Ok(raw) => raw,
                 Err((ArchiveError::LimitExceeded { .. }, _)) if first < last => return Ok(None),
+                Err((ArchiveError::LimitExceeded { reason }, _)) => {
+                    limit_exceeded_count += 1;
+                    limit_exceeded_reason.get_or_insert(reason);
+                    continue;
+                }
                 Err((ArchiveError::Pruned { earliest, .. }, _)) => {
                     pruned_count += 1;
                     earliest_pruned =
@@ -840,6 +847,19 @@ impl RemoteBlockSource {
         }
         if first < last && timeout_count > 0 {
             return Ok(None);
+        }
+        if let Some(reason) = limit_exceeded_reason
+            && limit_exceeded_count > 0
+            && last_err.is_none()
+            && not_archived_count == 0
+            && parent_mismatch_count == 0
+        {
+            return Err(ArchiveError::LimitExceeded {
+                reason: format!(
+                    "single block {first} exceeds export response byte limit ({reason}); raise \
+                     --max-source-response-bytes and --archive.export-server.max-response-bytes"
+                ),
+            });
         }
         if let Some((predecessor_hash, parent_hash)) = parent_mismatch
             && parent_mismatch_count > 0
@@ -2053,6 +2073,61 @@ mod tests {
                     "multi-block timeout must trigger bisection into <= 2-block chunks"
                 );
                 timeout_task.abort();
+
+                // Single-block LimitExceeded cannot be bisected: it must NOT penalize healthy
+                // upstreams and must halt SegmentPublisher::run_until with a terminal
+                // LimitExceeded error rather than retrying forever.
+                let block0_wire = ExportBlocksResponse::HEADER_OVERHEAD
+                    + RawExportBlock::encode_block(&fixture.blocks[0]).unwrap().encoded_len();
+                let tiny_cfg = ExportServerConfig {
+                    max_response_bytes: block0_wire - 1,
+                    ..ExportServerConfig::default()
+                };
+                let (tiny_url, _, stop_tiny, _) = spawn_export_server(
+                    Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                    chain_id,
+                    genesis_hash,
+                    tiny_cfg,
+                )
+                .await;
+                let tiny_src = Arc::new(
+                    RemoteBlockSource::connect(
+                        &[tiny_url],
+                        fixture.verifier(),
+                        chain_id,
+                        genesis_hash,
+                        RemoteBlockSourceOptions {
+                            cooldown: Duration::from_secs(30),
+                            ..RemoteBlockSourceOptions::default()
+                        },
+                    )
+                    .unwrap(),
+                );
+                let single_err = tiny_src
+                    .fetch_blocks(0, 0, None)
+                    .await
+                    .expect_err("oversized single block must return terminal LimitExceeded");
+                assert!(
+                    matches!(single_err, ArchiveError::LimitExceeded { .. }),
+                    "expected LimitExceeded, got {single_err:?}"
+                );
+                assert!(
+                    !tiny_src.is_in_cooldown(0),
+                    "single-block LimitExceeded must not penalize a healthy upstream"
+                );
+                let tiny_archive = sim.archive("tiny-limit/", &config).await;
+                let tiny_pub =
+                    publisher(tiny_archive, tiny_src, fixture.verifier(), config, fast_options())
+                        .await;
+                let halt_err = tiny_pub
+                    .run_until(std::future::pending())
+                    .await
+                    .expect_err("run_until must halt on unbisectable single-block LimitExceeded");
+                assert!(
+                    matches!(halt_err, ArchiveError::LimitExceeded { .. }),
+                    "expected terminal LimitExceeded from run_until, got {halt_err:?}"
+                );
+                let _ = stop_tiny.send(());
 
                 let _ = stop_wrong.send(());
                 let _ = stop_lag.send(());
