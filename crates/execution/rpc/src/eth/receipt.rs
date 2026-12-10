@@ -565,7 +565,6 @@ mod tests {
         assert_eq!(operator_fee_constant, None, "incorrect operator fee constant");
     }
 
-    // <https://github.com/paradigmxyz/reth/issues/12177>
     #[test]
     fn pre_ecotone_receipt_reports_only_bedrock_fee_scalar() {
         let tx_1 =
@@ -594,6 +593,7 @@ mod tests {
         assert_eq!(info.l1_blob_base_fee_scalar, None);
     }
 
+    // <https://github.com/paradigmxyz/reth/issues/12177>
     #[test]
     fn base_receipt_gas_fields() {
         // https://basescan.org/tx/0x510fd4c47d78ba9f97c91b0f2ace954d5384c169c9545a77a373cf3ef8254e6e
