@@ -10,7 +10,7 @@ use std::{
 };
 
 use alloy_consensus::{BlockHeader, Typed2718, transaction::TransactionMeta};
-use alloy_primitives::{B256, BlockHash, Bytes};
+use alloy_primitives::{B256, BlockHash, Bytes, TxHash};
 use alloy_rpc_types_eth::TransactionInfo;
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{
@@ -180,7 +180,14 @@ where
             else {
                 return Ok(None);
             };
-            if !CanonicalTxMeta::is_canonical(this.provider(), &meta)? {
+            // The provider read touches the database, so it stays in the blocking pool like the
+            // other lookups instead of running on the async task.
+            let is_canonical = this
+                .spawn_blocking_io(move |this| {
+                    Ok(CanonicalTxMeta::is_canonical(this.provider(), &meta)?)
+                })
+                .await?;
+            if !is_canonical {
                 return Ok(None);
             }
             this.build_transaction_receipt(tx, meta, receipt, all_receipts, block).await.map(Some)
@@ -201,11 +208,7 @@ where
         // 1. Try to find the transaction on disk (historical blocks)
         if let Some((tx, meta)) = self
             .spawn_blocking_io(move |this| {
-                let provider = this.provider();
-                let Some((tx, meta)) = provider.transaction_by_hash_with_meta(hash)? else {
-                    return Ok(None);
-                };
-                Ok(CanonicalTxMeta::is_canonical(provider, &meta)?.then_some((tx, meta)))
+                Ok(CanonicalTxMeta::transaction_by_hash_with_meta(this.provider(), hash)?)
             })
             .await?
         {
@@ -267,6 +270,24 @@ impl CanonicalTxMeta {
     ) -> ProviderResult<bool> {
         Ok(meta.block_number <= provider.best_block_number()?
             && provider.block_hash(meta.block_number)? == Some(meta.block_hash))
+    }
+
+    /// Returns the persisted transaction by hash only while its block is canonical.
+    ///
+    /// The provider searches the in-memory canonical chain first, so a hit from storage is the
+    /// only one that can predate a reorg. It is dropped unless the block at its height is still
+    /// the canonical one.
+    pub fn transaction_by_hash_with_meta<P>(
+        provider: &P,
+        hash: TxHash,
+    ) -> ProviderResult<Option<(ProviderTx<P>, TransactionMeta)>>
+    where
+        P: BlockNumReader + TransactionsProvider,
+    {
+        let Some((tx, meta)) = provider.transaction_by_hash_with_meta(hash)? else {
+            return Ok(None);
+        };
+        Ok(Self::is_canonical(provider, &meta)?.then_some((tx, meta)))
     }
 }
 
@@ -397,12 +418,13 @@ where
 
 #[cfg(test)]
 mod tests {
-    use alloy_consensus::{Header, Receipt, Sealable};
+    use alloy_consensus::{Header, Receipt, Sealable, SignableTransaction, TxLegacy};
+    use alloy_primitives::{Address, Signature, TxKind, U256};
     use base_common_consensus::{
         BaseBlock, BasePrimitives, BaseReceipt, BaseTxEnvelope, DepositReceipt, TxDeposit,
     };
     use reth_chain_state::{ExecutedBlock, NewCanonicalChain};
-    use reth_ethereum_primitives::Block as EthBlock;
+    use reth_ethereum_primitives::{Block as EthBlock, TransactionSigned};
     use reth_primitives_traits::RecoveredBlock;
     use reth_provider::{
         BlockWriter, CanonChainTracker, DBProvider, DatabaseProviderFactory,
@@ -486,6 +508,7 @@ mod tests {
 
     const FORK_POINT: u64 = 1;
     const PERSISTED_HEAD: u64 = 4;
+    const REPLACED_NUMBER: u64 = 3;
 
     fn chain_block_hash(number: u64, fork: u8) -> B256 {
         let mut hash = [0; 32];
@@ -494,30 +517,80 @@ mod tests {
         B256::new(hash)
     }
 
-    /// Block `number` of chain `fork`; every fork shares the blocks up to `FORK_POINT`.
-    fn chain_block(number: u64, fork: u8) -> RecoveredBlock<EthBlock> {
-        let fork = if number <= FORK_POINT { 0 } else { fork };
-        let parent_fork = if number <= FORK_POINT + 1 { 0 } else { fork };
-        let mut block = RecoveredBlock::<EthBlock>::default();
-        block.set_block_number(number);
-        block.set_hash(chain_block_hash(number, fork));
-        block.set_parent_hash(chain_block_hash(number.saturating_sub(1), parent_fork));
-        block
+    fn chain_tx(nonce: u64) -> TransactionSigned {
+        TxLegacy {
+            chain_id: Some(1),
+            nonce,
+            gas_price: 1,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::ZERO),
+            value: U256::ZERO,
+            input: Bytes::new(),
+        }
+        .into_signed(Signature::test_signature())
+        .into()
     }
 
-    /// Persists blocks `0..=PERSISTED_HEAD`, then makes a fork of the blocks after `FORK_POINT`
-    /// up to `fork_head` canonical in memory, leaving the replaced blocks in storage.
-    fn provider_with_in_memory_fork(fork_head: u64) -> BlockchainProvider<MockNodeTypesWithDB> {
+    /// Block `number` of chain `fork`; every fork shares the blocks up to [`FORK_POINT`].
+    fn chain_block(number: u64, fork: u8) -> RecoveredBlock<EthBlock> {
+        chain_block_with_txs(number, fork, Vec::new())
+    }
+
+    /// [`chain_block`] carrying `txs`, with one sender per transaction.
+    fn chain_block_with_txs(
+        number: u64,
+        fork: u8,
+        txs: Vec<TransactionSigned>,
+    ) -> RecoveredBlock<EthBlock> {
+        let fork = if number <= FORK_POINT { 0 } else { fork };
+        let parent_fork = if number <= FORK_POINT + 1 { 0 } else { fork };
+        let senders = vec![Address::ZERO; txs.len()];
+        let mut block = EthBlock::default();
+        block.header.number = number;
+        block.header.parent_hash = chain_block_hash(number.saturating_sub(1), parent_fork);
+        block.body.transactions = txs;
+        RecoveredBlock::new(block, senders, chain_block_hash(number, fork))
+    }
+
+    /// A reorg whose replaced blocks are still readable from storage, the window between
+    /// publishing a new canonical chain and finishing its removal.
+    ///
+    /// The persisted chain holds `ancestor_tx` at [`FORK_POINT`] and `stale_tx` in block
+    /// [`REPLACED_NUMBER`]; the in-memory fork replaces everything above [`FORK_POINT`], with
+    /// `fork_tx` in its block [`REPLACED_NUMBER`].
+    struct ForkFixture {
+        provider: BlockchainProvider<MockNodeTypesWithDB>,
+        ancestor_tx: TxHash,
+        stale_tx: TxHash,
+        fork_tx: TxHash,
+    }
+
+    fn fork_fixture(fork_head: u64) -> ForkFixture {
+        let (ancestor_tx, stale_tx, fork_tx) = (chain_tx(0), chain_tx(1), chain_tx(2));
+        let hashes = (ancestor_tx.tx_hash(), stale_tx.tx_hash(), fork_tx.tx_hash());
+
         let factory = create_test_provider_factory();
         let provider_rw = factory.database_provider_rw().unwrap();
         for number in 0..=PERSISTED_HEAD {
-            provider_rw.insert_block(&chain_block(number, 0)).unwrap();
+            let block = match number {
+                FORK_POINT => chain_block_with_txs(number, 0, vec![ancestor_tx.clone()]),
+                REPLACED_NUMBER => chain_block_with_txs(number, 0, vec![stale_tx.clone()]),
+                _ => chain_block(number, 0),
+            };
+            provider_rw.insert_block(&block).unwrap();
         }
         provider_rw.commit().unwrap();
 
         let provider = BlockchainProvider::new(factory).unwrap();
-        let fork: Vec<_> =
-            (FORK_POINT + 1..=fork_head).map(|number| chain_block(number, 1)).collect();
+        let fork: Vec<_> = (FORK_POINT + 1..=fork_head)
+            .map(|number| {
+                if number == REPLACED_NUMBER {
+                    chain_block_with_txs(number, 1, vec![fork_tx.clone()])
+                } else {
+                    chain_block(number, 1)
+                }
+            })
+            .collect();
         provider.set_canonical_head(fork.last().unwrap().clone_sealed_header());
         provider.canonical_in_memory_state().update_chain(NewCanonicalChain::Commit {
             new: fork
@@ -528,7 +601,8 @@ mod tests {
                 })
                 .collect(),
         });
-        provider
+
+        ForkFixture { provider, ancestor_tx: *hashes.0, stale_tx: *hashes.1, fork_tx: *hashes.2 }
     }
 
     fn is_canonical(provider: &impl BlockNumReader, block: &RecoveredBlock<EthBlock>) -> bool {
@@ -542,7 +616,7 @@ mod tests {
 
     #[test]
     fn mined_transaction_from_block_replaced_at_same_height_is_not_canonical() {
-        let provider = provider_with_in_memory_fork(PERSISTED_HEAD);
+        let provider = fork_fixture(PERSISTED_HEAD).provider;
 
         assert!(is_canonical(&provider, &chain_block(FORK_POINT, 0)));
         assert!(is_canonical(&provider, &chain_block(3, 1)));
@@ -553,10 +627,50 @@ mod tests {
 
     #[test]
     fn mined_transaction_above_canonical_head_is_not_canonical() {
-        let provider = provider_with_in_memory_fork(PERSISTED_HEAD - 1);
+        let provider = fork_fixture(PERSISTED_HEAD - 1).provider;
 
         assert!(is_canonical(&provider, &chain_block(PERSISTED_HEAD - 1, 1)));
         assert!(!is_canonical(&provider, &chain_block(PERSISTED_HEAD, 0)));
+    }
+
+    #[test]
+    fn replaced_transaction_hash_is_not_served_after_a_same_height_reorg() {
+        let ForkFixture { provider, stale_tx, .. } = fork_fixture(PERSISTED_HEAD);
+
+        // The fixture reproduces the leak: the persisted index still resolves the replaced
+        // transaction to the abandoned block.
+        let (_, stale_meta) = provider
+            .transaction_by_hash_with_meta(stale_tx)
+            .unwrap()
+            .expect("the persisted index must still hold the replaced transaction");
+        assert_eq!(stale_meta.block_hash, chain_block_hash(REPLACED_NUMBER, 0));
+
+        // The transaction lookup drops it, and so does the receipt lookup, which accepts a
+        // receipt only when its transaction's metadata is canonical.
+        assert!(
+            CanonicalTxMeta::transaction_by_hash_with_meta(&provider, stale_tx).unwrap().is_none(),
+            "a replaced transaction must not resolve as mined"
+        );
+        assert!(
+            !CanonicalTxMeta::is_canonical(&provider, &stale_meta).unwrap(),
+            "a replaced transaction must not keep a receipt"
+        );
+    }
+
+    #[test]
+    fn canonical_transaction_hashes_are_still_served() {
+        let ForkFixture { provider, ancestor_tx, fork_tx, .. } = fork_fixture(PERSISTED_HEAD);
+
+        let (_, ancestor_meta) =
+            CanonicalTxMeta::transaction_by_hash_with_meta(&provider, ancestor_tx)
+                .unwrap()
+                .expect("a transaction below the fork point must stay resolvable");
+        assert_eq!(ancestor_meta.block_hash, chain_block_hash(FORK_POINT, 0));
+
+        let (_, fork_meta) = CanonicalTxMeta::transaction_by_hash_with_meta(&provider, fork_tx)
+            .unwrap()
+            .expect("a transaction in the replacement fork must stay resolvable");
+        assert_eq!(fork_meta.block_hash, chain_block_hash(REPLACED_NUMBER, 1));
     }
 
     #[test]
