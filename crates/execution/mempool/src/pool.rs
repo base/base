@@ -594,6 +594,31 @@ mod tests {
         assert!(pool.is_empty());
     }
 
+    /// The same transaction sent again is held only with the predicates the pool holds it with:
+    /// with others it is refused for now, and the pooled copy keeps its own.
+    #[test]
+    fn a_resend_with_other_predicates_is_refused_for_now() {
+        let (world, mut pool) = setup(Config::default(), &[ALICE]);
+        let mut tx = TestTx::new(0, ALICE, 0);
+        tx.conds = vec![Cond { subject: Subject::Balance(ALICE), op: Op::Gt, value: U256::ZERO }];
+        assert_eq!(admit(&world, &mut pool, &tx), Admission::Held);
+        assert_eq!(admit(&world, &mut pool, &tx), Admission::Held);
+
+        let pooled = tx.conds.clone();
+        for conds in [
+            Vec::new(),
+            vec![Cond { subject: Subject::Balance(ALICE), op: Op::Gt, value: U256::from(1) }],
+        ] {
+            let resend = TestTx { conds, ..tx.clone() };
+            assert_eq!(
+                admit(&world, &mut pool, &resend),
+                Admission::NotNow(NotNow::OtherPredicates)
+            );
+        }
+        assert_eq!(pool.len(), 1);
+        assert_eq!(admit(&world, &mut pool, &TestTx { conds: pooled, ..tx }), Admission::Held);
+    }
+
     #[test]
     fn rewind_restores_the_nonce_and_parks_the_lane() {
         let (mut world, mut pool) = setup(Config::default(), &[ALICE]);

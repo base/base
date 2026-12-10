@@ -25,8 +25,9 @@ the change that replaced it.
   the blocks to apply. It never waits on I/O: blocks come from the node's
   memory, state is read by the workers.
 - **Check workers.** `Mempool::submit` first answers `Held` at once for a transaction the
-  read table holds, so a resubmission, a reload from a peer or a replay costs a hash lookup.
-  It queues the rest in batches for the workers. The queue has no bound of its own: each
+  read table holds with the same validity predicates, so a resubmission, a reload from a peer
+  or a replay costs a hash lookup. The pool refuses the same bytes with other predicates for
+  now: the pooled copy keeps its own. It queues the rest in batches for the workers. The queue has no bound of its own: each
   caller waits for its verdicts before it submits more, so that wait is its back-pressure. A
   worker checks a batch at the pool's head, sends the checked transactions to
   the actor, and checks again (at most twice) those the actor answers `Stale` because its head

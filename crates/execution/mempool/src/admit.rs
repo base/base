@@ -105,8 +105,13 @@ impl<T> Pool<T> {
 
     /// Admission proper.
     fn insert(&mut self, checked: Checked<T>, fx: &mut Effects<T>) -> Admission {
-        if self.by_hash.contains_key(&checked.facts().hash()) {
-            return Admission::Held;
+        if let Some(&id) = self.by_hash.get(&checked.facts().hash()) {
+            let pooled = self.entries[id].conds.iter().filter(|live| live.kind == CondKind::User);
+            return if pooled.map(|live| live.pred).eq(checked.facts().preds().iter().copied()) {
+                Admission::Held
+            } else {
+                Admission::NotNow(NotNow::OtherPredicates)
+            };
         }
         if checked.at() != self.head {
             return Admission::Stale;

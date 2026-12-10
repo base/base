@@ -65,6 +65,7 @@ impl Verdict {
             Self::NotNow(Later::Pool(NotNow::AccountFull)) => "account_full",
             Self::NotNow(Later::Pool(NotNow::PoolFull)) => "pool_full",
             Self::NotNow(Later::Pool(NotNow::Underpriced)) => "underpriced",
+            Self::NotNow(Later::Pool(NotNow::OtherPredicates)) => "other_predicates",
             Self::NotNow(
                 Later::Pool(NotNow::InsufficientFunds)
                 | Later::Head(Retryable::InsufficientFunds { .. }),

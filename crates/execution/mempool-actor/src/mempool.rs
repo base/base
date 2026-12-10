@@ -186,9 +186,11 @@ impl Mempool {
         })
     }
 
-    /// Checks and admits `txs`; one verdict each, in order. One the pool already holds is
-    /// answered [`Verdict::Held`] at once from the read table, so a resubmission, a reload from
-    /// a peer or a replay costs a hash lookup, not a check. Batches beyond
+    /// Checks and admits `txs`; one verdict each, in order. One the pool already holds with the
+    /// same predicates is answered [`Verdict::Held`] at once from the read table, so a
+    /// resubmission, a reload from a peer or a replay costs a hash lookup, not a check. With
+    /// other predicates it is checked, and the pool refuses it for now: the pooled copy keeps
+    /// its own. Batches beyond
     /// [`Self::ADMIT_BATCH`] are split into jobs the workers take in parallel. The callers wait
     /// for the verdicts before they submit more, so that wait is their back-pressure.
     pub async fn submit(&self, txs: Vec<Submission>) -> Vec<Verdict> {
@@ -196,7 +198,10 @@ impl Mempool {
         let mut verdicts: Vec<Option<Verdict>> = Vec::with_capacity(txs.len());
         let mut unknown = Vec::with_capacity(txs.len());
         for tx in txs {
-            if self.shared.table.get(&keccak256(&tx.raw)).is_some() {
+            let pooled = self.shared.table.get(&keccak256(&tx.raw));
+            if pooled
+                .is_some_and(|record| record.tx.validity().predicates == tx.validity.predicates)
+            {
                 verdicts.push(Some(Verdict::Held));
             } else {
                 unknown.push((verdicts.len(), tx));

@@ -12,7 +12,7 @@ use std::{
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_signer_local::PrivateKeySigner;
 use base_common_genesis::BaseUpgrade;
-use base_mempool::{Key, Op, Status, StorageSlot};
+use base_mempool::{Key, NotNow, Op, Status, StorageSlot};
 use base_mempool_actor::{
     Actor, BuildView, ChainBlock, ChainSource, Later, Mempool, MempoolConfig, Refused, Report,
     Threads, Verdict, Worker,
@@ -113,6 +113,29 @@ async fn admission_answers_each_transaction_and_reads_see_it_at_once() {
         mempool.by_sender(alice.address()).iter().map(|record| record.tx.hash()).collect();
     assert_eq!(by_sender, vec![hash_of(&first), hash_of(&gapped)]);
     assert_eq!(submit_one(&mempool, &first).await, Verdict::Held, "a resend is held");
+    stop(mempool, threads);
+}
+
+/// The same bytes sent again are held only with the predicates the pool holds them with; with
+/// others the sender learns they are refused for now, and the pooled copy keeps its own.
+#[tokio::test]
+async fn a_resend_with_other_predicates_is_refused_for_now() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let tx = transfer(&signer(0), 0, 2 * GWEI, GWEI);
+    let guarded = with_predicates(tx.clone(), vec![EXPIRY]);
+    assert_eq!(submit_one(&mempool, &guarded).await, Verdict::Held);
+    assert_eq!(submit_one(&mempool, &guarded).await, Verdict::Held, "a resend is held");
+
+    let sooner = Predicate::BlockNumber { op: Op::Le, value: U256::from(29) };
+    for other in [tx.clone(), with_predicates(tx.clone(), vec![sooner])] {
+        assert_eq!(
+            submit_one(&mempool, &other).await,
+            Verdict::NotNow(Later::Pool(NotNow::OtherPredicates))
+        );
+    }
+    let record = mempool.get(&hash_of(&tx)).expect("still pooled");
+    assert_eq!(record.tx.validity().predicates, vec![EXPIRY]);
     stop(mempool, threads);
 }
 

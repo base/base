@@ -34,6 +34,10 @@ pub enum NotNow {
     /// An account it charges cannot pay for it alone at the head.
     #[error("an account it charges cannot pay for it")]
     InsufficientFunds,
+    /// The pool holds the same transaction with other validity predicates. The pooled copy
+    /// keeps its own; these may be submitted once it leaves the pool.
+    #[error("the pool holds this transaction with other validity predicates")]
+    OtherPredicates,
 }
 
 /// Why a transaction is refused for good.
