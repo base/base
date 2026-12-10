@@ -5,6 +5,7 @@
 //! must apply the write to the real store and then fail.
 
 use std::{
+    ops::ControlFlow,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
@@ -211,6 +212,21 @@ impl<Sess: StoreSession> StoreSession for FaultySession<Sess> {
             .push((start.clone(), end.clone()));
         self.maybe_fail("range")?;
         self.inner.range(start, end, limit, mode).await
+    }
+
+    async fn range_visit(
+        &self,
+        start: &Bytes,
+        end: &Bytes,
+        limit: usize,
+        visit: &mut (dyn FnMut(Bytes, Bytes) -> Result<ControlFlow<()>, ArchiveError> + Send),
+    ) -> Result<(), ArchiveError> {
+        self.ranges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((start.clone(), end.clone()));
+        self.maybe_fail("range")?;
+        self.inner.range_visit(start, end, limit, visit).await
     }
 
     async fn range_within(

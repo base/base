@@ -749,8 +749,8 @@ pub struct RemoteHistoryReader {
     pub options: RemoteReaderOptions,
     /// Verified remote archive config, lazily fetched on first request.
     pub config: OnceCell<ArchiveConfig>,
-    /// Timestamp of the last failed lazy handshake attempt.
-    pub open_failed_at: Mutex<Option<Instant>>,
+    /// Timestamp and original error of the last failed lazy handshake attempt.
+    pub open_failed_at: Mutex<Option<(Instant, ArchiveError)>>,
 }
 
 impl fmt::Debug for RemoteHistoryReader {
@@ -802,15 +802,14 @@ impl RemoteHistoryReader {
         result
     }
 
-    /// Returns `Err` immediately when a handshake failed within [`RemoteReaderOptions::retry_after`].
+    /// Returns the original handshake error immediately when a handshake failed within
+    /// [`RemoteReaderOptions::retry_after`].
     pub fn check_open_backoff(&self) -> Result<(), ArchiveError> {
-        if let Some(at) = *self.open_failed_at.lock().unwrap_or_else(PoisonError::into_inner)
+        if let Some((at, err)) =
+            &*self.open_failed_at.lock().unwrap_or_else(PoisonError::into_inner)
             && at.elapsed() < self.options.retry_after
         {
-            return Err(ArchiveError::store(
-                "open",
-                "remote archive reader handshake failed recently",
-            ));
+            return Err(err.clone());
         }
         Ok(())
     }
@@ -871,7 +870,7 @@ impl RemoteHistoryReader {
                     Err(err) => {
                         warn!(error = %err, "remote archive reader unavailable; serving local data");
                         *self.open_failed_at.lock().unwrap_or_else(PoisonError::into_inner) =
-                            Some(Instant::now());
+                            Some((Instant::now(), err.clone()));
                         guard.disarmed = true;
                         Err(err)
                     }

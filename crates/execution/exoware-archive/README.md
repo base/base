@@ -20,7 +20,7 @@ Block-family values of at least `VALUE_PART_LEN` (`32 MiB`) split across continu
 `ArchiveReader` serves cryptographically verified historical blocks, headers, transactions, receipts, logs, and state (accounts, storage slots, bytecode) from published segments:
 
 - Every request runs at one archive snapshot (`ArchiveHead`, optionally reused within `head_ttl`) on a fixed-floor session, and concludes by rereading the highest marker when retention is enabled so concurrent prunes return `ArchiveError::Pruned` rather than partial answers.
-- Headers, bodies, receipts, senders, Regolith deposit nonces, and wildcard log bloom scans are verified against canonical hashes or segment parent-hash linkage before returning.
+- Headers, bodies, receipts, senders, Regolith deposit nonces, and wildcard log bloom scans are verified against canonical hashes supplied by the local node before returning; missing canonical hashes fail closed with `ArchiveError::Unavailable`.
 - `ReadCache` bounds cross-request decoded changesets, state postings, verified header hashes, locators, and verified blocks by estimated resident bytes (default `256 MiB`). `prefetch_in` loads bounded changeset windows ahead of historical execution.
 - Pure store-only state resolution (`StateChangeLookup`, `NoNodeState`, `account_change_in`, `storage_change_in`) resolves historical changes without requiring a local reth `NodeState`, returning `UnchangedAt { head_block, head_hash }` when a key is unchanged through the archive head.
 

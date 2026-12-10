@@ -74,6 +74,10 @@ pub struct LocalNodeRpc {
     pub max_logs_per_response: Option<u64>,
     /// `--http.api` and `--ws.api` modules (reth requires them equal on a shared port).
     pub modules: Option<RpcModuleSelection>,
+    /// `--http.api` modules when configured independently from `--ws.api`.
+    pub http_modules: Option<RpcModuleSelection>,
+    /// `--ws.api` modules when configured independently from `--http.api`.
+    pub ws_modules: Option<RpcModuleSelection>,
     /// `--rpc-cache.max-blocks`.
     pub cache_blocks: Option<u32>,
 }
@@ -129,8 +133,21 @@ impl LocalNode {
             rpc_args.ws_api = Some(modules.clone());
             rpc_args.http_api = Some(modules);
         }
+        if rpc.http_modules.is_some() || rpc.ws_modules.is_some() {
+            // Distinct loopback addresses prevent reth from merging HTTP and WS onto one port
+            // when both ports are 0 (OS-assigned), allowing independent module sets per transport.
+            rpc_args.http_addr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+            rpc_args.ws_addr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
+            if let Some(modules) = rpc.http_modules {
+                rpc_args.http_api = Some(modules);
+            }
+            if let Some(modules) = rpc.ws_modules {
+                rpc_args.ws_api = Some(modules);
+            }
+        }
         if let Some(max) = rpc.cache_blocks {
             rpc_args.rpc_state_cache.max_blocks = max;
+            rpc_args.rpc_state_cache.max_receipts = max;
         }
 
         let base_node = BaseNode::new(RollupArgs::default());

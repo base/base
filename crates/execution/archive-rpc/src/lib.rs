@@ -9,8 +9,9 @@
 
 mod backend;
 pub use backend::{
-    ArchiveBackend, DEFAULT_CALL_BUDGET, DEFAULT_SPECULATIVE_PASSES, DEFAULT_SPECULATIVE_READS,
-    DEFAULT_TRACE_BUDGET, ExecutionBudgets, RetentionRequirements, SpeculationConfig,
+    ArchiveBackend, DEFAULT_CALL_BUDGET, DEFAULT_MAX_SPECULATIVE_KEYS, DEFAULT_SPECULATIVE_PASSES,
+    DEFAULT_SPECULATIVE_READS, DEFAULT_TRACE_BUDGET, ExecutionBudgets, RetentionRequirements,
+    SPECULATIVE_QUEUE_MULTIPLIER, SpeculationConfig,
 };
 
 #[cfg(feature = "exoware")]
@@ -43,8 +44,8 @@ pub use convert::{ArchiveConverter, PreparedBlock};
 
 mod eth;
 pub use eth::{
-    Addressed, ArchiveEth, ArchiveEthApiServer, ArchiveRpcBoundary, FEE_HISTORY_CHUNK, LOG_FILTERS,
-    LocalEthApi, LocalIdentity, PendingPool,
+    Addressed, ArchiveEth, ArchiveEthApiServer, ArchiveRpcBoundary, FEE_HISTORY_CHUNK,
+    FeeHistoryLimits, HashLookupPolicy, LOG_FILTERS, LocalEthApi, LocalIdentity, PendingPool,
 };
 
 mod executor;
@@ -56,7 +57,7 @@ pub use state::{
 };
 
 mod history;
-pub use history::{ArchiveHistory, ExecutionCleanup, RECENT_BLOCKS};
+pub use history::{ArchiveHistory, ExecutionCleanup};
 
 mod exex;
 pub use exex::ArchiveExEx;
