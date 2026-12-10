@@ -48,20 +48,17 @@ impl NonceState {
     fn allocate(&mut self, cached: u64, reserve: bool) -> Result<(u64, u64), TxManagerError> {
         let effective = cached.max(self.reserved_high_water);
 
-        // Prune returned nonces already passed by `chain_nonce` or covered by
-        // the fresh sequence starting at `effective`.
-        let kept = self.returned_nonces.split_off(&self.chain_nonce);
-        if !self.returned_nonces.is_empty() {
-            debug!(
-                pruned = self.returned_nonces.len(),
-                chain_nonce = self.chain_nonce,
-                "pruned stale returned nonces",
-            );
-        }
-        self.returned_nonces = kept;
+        // Drop returned nonces covered by the fresh sequence starting at `effective`.
+        // Keep entries below `chain_nonce` (and strictly below `reserved_high_water`)
+        // intact so a later reorg or pending-tx eviction can still recover them.
         self.returned_nonces.retain(|&n| n < effective);
 
-        let allocated = if let Some(returned) = self.returned_nonces.pop_first() {
+        let returned = (self.chain_nonce < effective)
+            .then(|| self.returned_nonces.range(self.chain_nonce..effective).next().copied())
+            .flatten();
+
+        let allocated = if let Some(returned) = returned {
+            self.returned_nonces.remove(&returned);
             debug!(nonce = returned, "reissuing returned nonce");
             returned
         } else {
@@ -644,11 +641,17 @@ mod tests {
 
     /// Even when `chain_nonce` temporarily reaches `reserved_high_water` (e.g.
     /// from a pending tx under `with_pending_tag()` that is later evicted, or
-    /// an external tx later reorged out), a still-unpublished lease below
+    /// an external tx later reorged out), an unpublished lease below
     /// `reserved_high_water` must still be recovered once `chain_nonce` drops
-    /// back below it.
+    /// back below it — whether the lease drops before or after the reset, and
+    /// even if another allocation runs while `chain_nonce` is elevated.
+    #[rstest]
+    #[case::drop_after_reorg_reset(false)]
+    #[case::drop_before_reorg_with_intervening_allocation(true)]
     #[tokio::test]
-    async fn lease_survives_temporary_chain_nonce_reaching_high_water_before_reorg() {
+    async fn lease_survives_temporary_chain_nonce_reaching_high_water_before_reorg(
+        #[case] drop_before_reorg: bool,
+    ) {
         let asserter = Asserter::new();
         asserter.push_success(&0u64); // initial fetch
         asserter.push_success(&1u64); // chain_nonce temporarily reaches hw (1)
@@ -664,8 +667,17 @@ mod tests {
         assert_eq!(g1.nonce(), 1);
         g1.commit();
 
-        manager.reset().await;
-        drop(r0);
+        if drop_before_reorg {
+            // Drop r0 while chain_nonce is still 1, then allocate again before the reorg.
+            drop(r0);
+            let g2 = manager.next_nonce().await.unwrap();
+            assert_eq!(g2.nonce(), 2, "must not reissue 0 while chain_nonce is 1");
+            g2.commit();
+            manager.reset().await;
+        } else {
+            manager.reset().await;
+            drop(r0);
+        }
 
         let recovered = manager.next_nonce().await.unwrap();
         assert_eq!(
@@ -719,6 +731,10 @@ mod tests {
         DropUnpublished(usize),
         Reset,
         MineSequential,
+        /// Advances `chain_nonce` past an allocated nonce below `reserved_high_water`
+        /// (e.g. a temporary pending tx under `with_pending_tag()` or an external tx
+        /// that may later be reorged out).
+        ExternalAdvance,
         ReorgBack(u64),
     }
 
@@ -731,6 +747,7 @@ mod tests {
             3 => (0usize..8).prop_map(NonceOp::DropUnpublished),
             2 => Just(NonceOp::Reset),
             3 => Just(NonceOp::MineSequential),
+            1 => Just(NonceOp::ExternalAdvance),
             1 => (1u64..=3).prop_map(NonceOp::ReorgBack),
         ]
     }
@@ -831,6 +848,12 @@ mod tests {
                         NonceOp::MineSequential => {
                             let cur = chain_nonce.load(Ordering::SeqCst);
                             if published.contains(&cur) {
+                                chain_nonce.store(cur + 1, Ordering::SeqCst);
+                            }
+                        }
+                        NonceOp::ExternalAdvance => {
+                            let cur = chain_nonce.load(Ordering::SeqCst);
+                            if cur < reserved_high_water {
                                 chain_nonce.store(cur + 1, Ordering::SeqCst);
                             }
                         }

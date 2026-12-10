@@ -1317,15 +1317,7 @@ where
             }
             is_retry = true;
             let result = match last_tx_hash {
-                Some(_) => {
-                    self.publish_tx_with_lease(
-                        send_state,
-                        &prepared.raw_tx,
-                        last_tx_hash,
-                        &mut None,
-                    )
-                    .await
-                }
+                Some(_) => self.publish_tx(send_state, &prepared.raw_tx, last_tx_hash).await,
                 None => {
                     self.publish_tx_with_nonce_retry(send_state, &prepared.raw_tx, nonce_lease)
                         .await

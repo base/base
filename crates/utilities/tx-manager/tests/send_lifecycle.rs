@@ -605,10 +605,10 @@ async fn send_drop_during_nonce_too_high_retry_returns_nonce_without_rewinding_c
     tokio::select! {
         biased;
         res = &mut send_a => panic!("send A should sleep on NonceTooHigh retry, got {res:?}"),
-        () = async {
-            entered.notified().await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        } => {}
+        // `InterceptFirstPublish::NonceTooHigh` notifies and resolves in one poll,
+        // so `send_a` has already restored its lease and entered the retry sleep
+        // before `entered.notified()` is polled.
+        () = entered.notified() => {}
     }
 
     // Concurrent send B acquires nonce 1 while send A holds nonce 0.
@@ -652,6 +652,12 @@ async fn send_drop_during_in_flight_publish_keeps_nonce(
 
     // Immediately after drop, nonce 0 stays committed so no collision occurs.
     assert_eq!(manager.nonce_manager().next_nonce().await.unwrap().nonce(), 1);
+
+    if matches!(action, FirstPublishAction::HangAfterNode) {
+        // Anvil returns from `eth_sendRawTransaction` once the tx enters the
+        // mempool; force a block so the `latest` count reflects the mined tx.
+        mine_block(manager.provider()).await;
+    }
 
     // Resetting re-syncs from chain (1 if Anvil mined it, 0 if bytes never arrived).
     manager.nonce_manager().reset().await;
