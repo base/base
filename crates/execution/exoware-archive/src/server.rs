@@ -450,11 +450,14 @@ impl<S: ArchiveStore> ArchiveServerState<S> {
             .await
     }
 
-    /// Runs `read` inside one archive request (`begin` -> `read` -> `conclude`), refreshing a
-    /// cached empty head once before reading and retrying once from a fresh head if a cached-head
-    /// request hits [`ArchiveError::NotArchived`].
+    /// Runs `read` inside one archive request (`begin` -> `read` -> `conclude`).
+    ///
+    /// When `fresh` is true, skips the cached head and reads the current marker directly;
+    /// otherwise refreshes a cached empty head once before reading and retries once from a fresh
+    /// head if a cached-head request hits [`ArchiveError::NotArchived`].
     pub async fn request<T>(
         &self,
+        fresh: bool,
         read: impl Clone
         + AsyncFnOnce(
             &ArchiveReader<S, NoNodeState>,
@@ -462,7 +465,7 @@ impl<S: ArchiveStore> ArchiveServerState<S> {
         ) -> Result<T, ArchiveError>,
     ) -> Result<T, ArchiveError> {
         let reader = self.reader().await?;
-        let mut request = reader.begin().await?;
+        let mut request = if fresh { reader.begin_fresh().await? } else { reader.begin().await? };
         if request.cached_head && request.snapshot.is_none() {
             request = reader.begin_fresh().await?;
         }
@@ -762,7 +765,9 @@ impl<S: ArchiveStore> ArchiveServer<S> {
                 let req = BlockRequest::decode(&body)
                     .map_err(|err| WireError::InvalidConfig { reason: err.to_string() })?;
                 let block = state
-                    .request(async |reader, request| reader.raw_block_in(request, req.number).await)
+                    .request(false, async |reader, request| {
+                        reader.raw_block_in(request, req.number).await
+                    })
                     .await
                     .map_err(WireError::from_archive)?;
                 Ok(BlockResponse { block }.encode())
@@ -793,7 +798,7 @@ impl<S: ArchiveStore> ArchiveServer<S> {
                 }
                 let max_response_bytes = state.config.max_response_bytes;
                 let blocks = state
-                    .request(async |reader, request| {
+                    .request(false, async |reader, request| {
                         reader
                             .raw_blocks_with_receipts_in(
                                 request,
@@ -820,7 +825,7 @@ impl<S: ArchiveStore> ArchiveServer<S> {
                     .map_err(|err| WireError::InvalidConfig { reason: err.to_string() })?;
                 let resolved = AtomicBool::new(false);
                 let result = state
-                    .request(async |reader, request| {
+                    .request(false, async |reader, request| {
                         let Some((number, index)) =
                             reader.locate_transaction_in(request, req.hash).await?
                         else {
@@ -856,7 +861,7 @@ impl<S: ArchiveStore> ArchiveServer<S> {
                     .map_err(|err| WireError::InvalidConfig { reason: err.to_string() })?;
                 let resolved = AtomicBool::new(false);
                 let result = state
-                    .request(async |reader, request| {
+                    .request(false, async |reader, request| {
                         let Some((number, index)) =
                             reader.locate_transaction_in(request, req.hash).await?
                         else {
@@ -894,7 +899,7 @@ impl<S: ArchiveStore> ArchiveServer<S> {
                 let max_wildcard = state.config.max_wildcard_log_blocks;
                 let max_response_bytes = state.config.max_response_bytes;
                 let blocks = state
-                    .request(async |reader, request| {
+                    .request(false, async |reader, request| {
                         reader
                             .raw_logs_in(
                                 request,
@@ -928,7 +933,7 @@ impl<S: ArchiveStore> ArchiveServer<S> {
                     .min(state.config.max_prefetch_blocks)
                     .min(MAX_PREFETCH_WINDOW_BLOCKS);
                 let resp = state
-                    .request(async |reader, request| {
+                    .request(false, async |reader, request| {
                         let header = reader.raw_header_in(request, req.number).await?;
                         let snapshot = request.snapshot.ok_or(ArchiveError::NotArchived {
                             block: req.number,
@@ -989,9 +994,9 @@ impl<S: ArchiveStore> ArchiveServer<S> {
                         reason: "state frontier cannot be below base block".to_string(),
                     });
                 }
-                let reader = state.reader().await.map_err(WireError::from_archive)?;
                 let values = match req.snapshot {
                     Some(snap) => {
+                        let reader = state.reader().await.map_err(WireError::from_archive)?;
                         let request = reader
                             .verified_snapshot_request(
                                 snap.highest_segment,
@@ -1017,41 +1022,21 @@ impl<S: ArchiveStore> ArchiveServer<S> {
                         res.map_err(WireError::from_archive)?
                     }
                     None => {
-                        let mut request = if req.fresh {
-                            reader.begin_fresh().await.map_err(WireError::from_archive)?
-                        } else {
-                            let req = reader.begin().await.map_err(WireError::from_archive)?;
-                            if req.cached_head && req.snapshot.is_none() {
-                                reader.begin_fresh().await.map_err(WireError::from_archive)?
-                            } else {
-                                req
-                            }
-                        };
-                        let mut res = ArchiveServerState::resolve_keys(
-                            reader.as_ref(),
-                            &request,
-                            req.base,
-                            req.account_frontier,
-                            req.storage_frontier,
-                            &req.keys,
-                        )
-                        .await;
-                        if request.cached_head
-                            && matches!(res, Err(ArchiveError::NotArchived { .. }))
-                        {
-                            request =
-                                reader.begin_fresh().await.map_err(WireError::from_archive)?;
-                            res = ArchiveServerState::resolve_keys(
-                                reader.as_ref(),
-                                &request,
-                                req.base,
-                                req.account_frontier,
-                                req.storage_frontier,
-                                &req.keys,
-                            )
-                            .await;
-                        }
-                        reader.conclude(&request, res).await.map_err(WireError::from_archive)?
+                        let keys = &req.keys;
+                        state
+                            .request(req.fresh, async |reader, request| {
+                                ArchiveServerState::resolve_keys(
+                                    reader,
+                                    request,
+                                    req.base,
+                                    req.account_frontier,
+                                    req.storage_frontier,
+                                    keys,
+                                )
+                                .await
+                            })
+                            .await
+                            .map_err(WireError::from_archive)?
                     }
                 };
                 Ok(ResolveStateResponse { values }.encode())
@@ -1290,10 +1275,14 @@ impl ArchiveServerArgs {
         }
     }
 
-    /// Connects to Exoware and serves the standalone reader until Ctrl-C.
+    /// Connects to Exoware and serves the standalone reader until `shutdown` resolves.
     ///
-    /// Callers (such as `bin/exoware-archive-reader`) own tracing subscriber initialization.
-    pub async fn run(self) -> Result<(), ArchiveError> {
+    /// Callers (such as `bin/exoware-archive-reader`) own tracing subscriber initialization and
+    /// OS signal wiring (SIGINT and SIGTERM).
+    pub async fn run(
+        self,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), ArchiveError> {
         let chain_spec = self.chain_spec()?;
         let auth_token = Self::read_env_token()?;
         let auth_enabled = auth_token.is_some();
@@ -1322,12 +1311,7 @@ impl ArchiveServerArgs {
             auth_enabled,
             "standalone Exoware archive reader listening"
         );
-        server
-            .serve(listener, async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
-            .await
-            .map_err(|err| ArchiveError::store("serve", err))
+        server.serve(listener, shutdown).await.map_err(|err| ArchiveError::store("serve", err))
     }
 }
 

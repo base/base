@@ -21,7 +21,6 @@ workspace = true
 base-cli-utils = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 clap = { workspace = true, features = ["derive", "env"], optional = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"], optional = true }
 base-exoware-archive = { workspace = true, features = ["remote-server"], optional = true }
 
 [features]
@@ -31,5 +30,4 @@ exoware-archive = [
 	"dep:base-exoware-archive",
 	"dep:clap",
 	"dep:serde",
-	"dep:tokio",
 ]

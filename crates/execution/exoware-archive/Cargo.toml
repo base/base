@@ -71,7 +71,6 @@ remote-server = [
 	"dep:tower",
 	"tokio/net",
 	"tokio/rt-multi-thread",
-	"tokio/signal",
 ]
 export-server = [ "remote-server" ]
 writer = [
