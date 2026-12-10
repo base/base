@@ -400,6 +400,7 @@ impl Bench {
             parts[index % lanes].push(tx);
         }
         let step = self.steps.lines().count();
+        let head = Arc::clone(&self.chain.lock().await.number);
         let mut sends = Vec::new();
         for (client, part) in self.clients.iter().zip(parts) {
             let sent = Arc::clone(&self.shared.sent);
@@ -410,6 +411,7 @@ impl Bench {
                 self.params.connections,
                 sent,
                 step,
+                Some(Arc::clone(&head)),
             );
             sends.push(self.runtime.runtime().spawn(send));
         }
@@ -1304,16 +1306,32 @@ fn metric(name: &str) -> f64 {
         .sum()
 }
 
-/// Held transactions of `kinds` in `window` that no canonical block included and no copy holds.
-async fn lost(bench: &Bench, window: &Window) -> usize {
+/// Held valid transactions in `window` that no canonical block included and no copy holds:
+/// those lost, and those that expired, which the pools rightly drop once the head passes the
+/// last block their predicates allow.
+async fn lost(bench: &Bench, window: &Window) -> (usize, usize) {
+    missing(bench, window, |outcome| outcome.refusal.is_none()).await
+}
+
+/// Valid transactions in `window` that `counts` selects and that no canonical block included
+/// and no copy holds, as [`lost`] splits them.
+async fn missing(
+    bench: &Bench,
+    window: &Window,
+    counts: impl Fn(&Outcome<Kind>) -> bool,
+) -> (usize, usize) {
     let chain = bench.chain.lock().await;
-    window
+    let head = chain.head.header.number;
+    let gone: Vec<_> = window
         .outcomes
         .iter()
-        .filter(|(outcome, _)| outcome.kind.valid() && outcome.refusal.is_none())
+        .filter(|(outcome, _)| outcome.kind.valid() && counts(outcome))
         .filter(|(outcome, _)| !chain.included.contains_key(&outcome.hash))
         .filter(|(outcome, _)| !chain.nodes.iter().any(|node| node.holds(&outcome.hash)))
-        .count()
+        .map(|(outcome, _)| outcome.expiry)
+        .collect();
+    let expired = gone.iter().filter(|expiry| expiry.is_some_and(|last| last <= head)).count();
+    (gone.len() - expired, expired)
 }
 
 /// The copies of a multi-copy scenario: `BENCH2_COPIES`, at least 2.
@@ -1327,9 +1345,10 @@ fn cluster_params() -> Params {
 /// S5: leader failover under the mix at twice what the blocks hold. `BENCH2_FLIPS` flips (default
 /// 10), `BENCH2_STEP_SECS` apart (default 20), in turn: plain (between two blocks), mid-build
 /// (the bits change while a block builds), with the old leader's relay cut for 5 s, and with
-/// both copies leading for 500 ms. Pass: nothing held is lost or included twice, the
+/// both copies leading for 500 ms. Pass: nothing held is lost (left every pool unincluded
+/// before its expiry; those that expired are reported apart) or included twice, the
 /// `no_leader` time per flip stays under the probe interval plus a request timeout, and
-/// resubmissions of what `no_leader` refused are held.
+/// resubmissions of what `no_leader` refused end up held or included.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark: run by hand, one per process, in an optimized build"]
 async fn s5_failover() -> eyre::Result<()> {
@@ -1384,9 +1403,10 @@ async fn s5_failover() -> eyre::Result<()> {
         .await?;
     flipper.await?;
     let row = bench.record(&window).await?;
-    let lost = lost(&bench, &window).await;
+    let (lost, expired) = lost(&bench, &window).await;
     let duplicated = bench.chain.lock().await.duplicated;
     bench.criterion("lost", lost as f64, "== 0", lost == 0);
+    bench.criterion("expired", expired as f64, "report", true);
     bench.criterion("duplicated", duplicated as f64, "== 0", duplicated == 0);
     let per_flip = row.get("no_leader") / rate / flips.max(1) as f64;
     let bound = 0.5 + Limits::DEFAULT.request.as_secs_f64();
@@ -1402,13 +1422,10 @@ async fn s5_failover() -> eyre::Result<()> {
         .collect();
     if !again.is_empty() {
         let window = bench.send("resubmit", again, rate, bench.params.block * 2).await?;
-        let row = bench.record(&window).await?;
-        bench.criterion(
-            "resubmitted_held_pct",
-            row.get("held_valid_pct"),
-            "== 100",
-            row.get("held_valid_pct") >= 100.0,
-        );
+        bench.record(&window).await?;
+        // Whatever the answer: one refused as already used was held, and a block included it.
+        let (missing, _) = missing(&bench, &window, |_| true).await;
+        bench.criterion("resubmitted_missing", missing as f64, "== 0", missing == 0);
     }
     bench.finish().await
 }
@@ -1699,10 +1716,10 @@ async fn s8_stall() -> eyre::Result<()> {
     if !again.is_empty() {
         let resent = bench.send("resubmit", again, rate, bench.params.block * 3).await?;
         bench.record(&resent).await?;
-        let lost_after = lost(&bench, &resent).await;
+        let (lost_after, _) = lost(&bench, &resent).await;
         bench.criterion("resubmitted_lost", lost_after as f64, "== 0", lost_after == 0);
     }
-    let lost = lost(&bench, &window).await;
+    let (lost, _) = lost(&bench, &window).await;
     bench.criterion("leader_cut_lost", lost as f64, "== 0", lost == 0);
     bench.shared.stop.store(true, Ordering::Relaxed);
     sampler.await?;

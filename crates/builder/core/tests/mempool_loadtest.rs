@@ -724,7 +724,7 @@ async fn ramp(flag: MempoolFlag, mode: Mode, workload: Workload) -> eyre::Result
         shared.peak_rss.store(rss, Ordering::Relaxed);
         let (begin, window) = (started.elapsed(), Instant::now());
         let in_flight = Arc::clone(&shared.sent);
-        let send = send_all(client.clone(), txs, rate, params.connections, in_flight, step);
+        let send = send_all(client.clone(), txs, rate, params.connections, in_flight, step, None);
         let (outcomes, sending) = generator.runtime().spawn(send).await?;
         side.drain(params.drain).await;
         let (rss_end, cpu_end) = usage();

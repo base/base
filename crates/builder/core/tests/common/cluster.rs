@@ -7,7 +7,7 @@
 
 use core::{
     net::Ipv4Addr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 use std::{collections::HashMap, sync::Arc};
@@ -175,6 +175,9 @@ pub(crate) struct Chain {
     /// The copy that builds.
     pub(crate) leader: usize,
     pub(crate) head: Block<Transaction>,
+    /// The head's number, read without the lock: the generator dates the expiry of each
+    /// validity transaction from it as it sends it.
+    pub(crate) number: Arc<AtomicU64>,
     pub(crate) gas_limit: u64,
     /// How long a build runs before the conductor takes its payload.
     pub(crate) build_wait: Duration,
@@ -209,6 +212,7 @@ impl Chain {
             nodes,
             leader: 0,
             head,
+            number: Arc::new(AtomicU64::new(0)),
             gas_limit,
             build_wait,
             payloads: keep.then(Vec::new),
@@ -282,6 +286,7 @@ impl Chain {
                 self.duplicated += 1;
             }
         }
+        self.number.store(number, Ordering::Relaxed);
         self.head = block.clone();
         Ok(block)
     }

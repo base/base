@@ -3,13 +3,20 @@
 //! test includes, as only the load tests send over HTTP.
 
 use core::time::Duration;
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 
 use alloy_json_rpc::RpcError;
 use alloy_primitives::{Bytes, TxHash, keccak256};
 use alloy_rpc_client::RpcClient;
 use alloy_transport::TransportErrorKind;
-use base_mempool_rpc::ValidityPredicate;
+use base_builder_core::test_utils::validity_expiry;
+use base_mempool_rpc::{ValidityOperator, ValidityPredicate};
 use base_txpool_rpc::SendRawTransactionValidityOptions;
 use dashmap::DashMap;
 use tokio::{runtime::Runtime, sync::Semaphore};
@@ -29,6 +36,36 @@ pub(crate) struct Tx<K> {
     pub(crate) kind: K,
 }
 
+impl<K> Tx<K> {
+    /// Moves its block-number upper bound as far after `head` as the check allows, less one
+    /// block for a copy whose pool has not followed `head` yet: what a user sending it now does.
+    fn renew_expiry(&mut self, head: u64) {
+        for predicate in self.validity.iter_mut().flatten() {
+            if is_expiry(predicate) {
+                *predicate = validity_expiry(head.saturating_sub(1));
+            }
+        }
+    }
+
+    /// The last block number its predicates allow, when they bound it.
+    fn expiry(&self) -> Option<u64> {
+        self.validity.iter().flatten().find_map(|predicate| match predicate {
+            ValidityPredicate::BlockNumber { op: ValidityOperator::LessThanOrEqual, value } => {
+                Some(value.saturating_to())
+            }
+            _ => None,
+        })
+    }
+}
+
+/// Whether `predicate` is a block-number upper bound, as [`validity_expiry`] makes.
+const fn is_expiry(predicate: &ValidityPredicate) -> bool {
+    matches!(
+        predicate,
+        ValidityPredicate::BlockNumber { op: ValidityOperator::LessThanOrEqual, .. }
+    )
+}
+
 /// An answer to one transaction.
 #[derive(Debug)]
 pub(crate) struct Outcome<K> {
@@ -41,6 +78,9 @@ pub(crate) struct Outcome<K> {
     pub(crate) latency: Duration,
     /// Why it was refused, or `None` if it was held.
     pub(crate) refusal: Option<String>,
+    /// The last block number its predicates allow, as sent, when they bound it.
+    #[allow(dead_code, reason = "the benchmark reads it, the load test does not")]
+    pub(crate) expiry: Option<u64>,
 }
 
 impl<K> Outcome<K> {
@@ -52,7 +92,8 @@ impl<K> Outcome<K> {
 
 /// Sends `txs` at `rate`, each when it is due whatever the answers to the earlier ones, with at
 /// most `connections` in flight: their answers, and how long the sending took. Each transaction
-/// is in `sent` from its send until it is refused or a block includes it.
+/// is in `sent` from its send until it is refused or a block includes it. With `head`, the chain's
+/// head number, each transaction's expiry is renewed from it as it is sent.
 pub(crate) async fn send_all<K: Copy + Send + Sync + 'static>(
     client: RpcClient,
     txs: Vec<Tx<K>>,
@@ -60,14 +101,18 @@ pub(crate) async fn send_all<K: Copy + Send + Sync + 'static>(
     connections: usize,
     sent: Arc<Sent>,
     step: usize,
+    head: Option<Arc<AtomicU64>>,
 ) -> (Vec<Outcome<K>>, Duration) {
     let start = Instant::now();
     let slots = Arc::new(Semaphore::new(connections));
     let mut answers = Vec::with_capacity(txs.len());
-    for (index, tx) in txs.into_iter().enumerate() {
+    for (index, mut tx) in txs.into_iter().enumerate() {
         let due = start + Duration::from_secs_f64(index as f64 / rate as f64);
         tokio::time::sleep_until(due.into()).await;
         let slot = Arc::clone(&slots).acquire_owned().await.expect("never closed");
+        if let Some(head) = &head {
+            tx.renew_expiry(head.load(Ordering::Relaxed));
+        }
         let (client, sent) = (client.clone(), Arc::clone(&sent));
         answers.push(tokio::spawn(async move {
             let hash = keccak256(&tx.raw);
@@ -78,7 +123,8 @@ pub(crate) async fn send_all<K: Copy + Send + Sync + 'static>(
             if refusal.is_some() {
                 sent.remove(&hash);
             }
-            Outcome { hash, kind: tx.kind, lag, latency: due.elapsed(), refusal }
+            let expiry = tx.expiry();
+            Outcome { hash, kind: tx.kind, lag, latency: due.elapsed(), refusal, expiry }
         }));
     }
     let sending = start.elapsed();
