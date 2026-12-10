@@ -519,11 +519,13 @@ impl<B: BlockSource> ExportServer<B> {
             });
         }
         // Release surplus permits above the actual encoded size immediately, and hold the
-        // remaining permit plus a connection in-flight guard across bounded zero-copy chunk
-        // delivery. Per-chunk stall timeout (`request_timeout`) and whole-stream ceiling
-        // (`2 * max(idle_timeout, request_timeout)`) free the byte budget even if a peer stops
-        // reading with a zero HTTP/2 window, while keeping honest slow transfers in-flight so
-        // `idle_timeout` does not cut them off mid-body.
+        // remaining permit plus a connection in-flight guard across bounded 64 KiB chunk
+        // delivery. Each chunk is copied into its own 64 KiB `Bytes` so dropping `remaining` on
+        // stall timeout immediately frees the full payload allocation rather than keeping it
+        // pinned by a slice in the channel or h2's send queue. Per-chunk stall timeout
+        // (`request_timeout`) and whole-stream ceiling (`2 * max(idle_timeout, request_timeout)`)
+        // free the byte budget even if a peer stops reading with a zero HTTP/2 window, while
+        // keeping honest slow transfers in-flight so `idle_timeout` does not cut them off.
         let mut bytes_permit = bytes_permit;
         let used_kib = payload.len().div_ceil(1024).max(1).min(reserve_kib as usize);
         let stream_permit = if let Some(held) = bytes_permit.split(used_kib) {
@@ -548,10 +550,11 @@ impl<B: BlockSource> ExportServer<B> {
             let _permit = stream_permit;
             let _in_flight = stream_in_flight;
             let total_deadline = tokio::time::Instant::now() + stream_timeout;
-            let mut remaining = payload;
-            while !remaining.is_empty() {
-                let take = remaining.len().min(EXPORT_STREAM_CHUNK_BYTES);
-                let chunk = remaining.split_to(take);
+            let mut offset = 0usize;
+            while offset < payload.len() {
+                let end = offset.saturating_add(EXPORT_STREAM_CHUNK_BYTES).min(payload.len());
+                let chunk = Bytes::copy_from_slice(&payload[offset..end]);
+                offset = end;
                 let step_deadline =
                     (tokio::time::Instant::now() + chunk_timeout).min(total_deadline);
                 match tokio::time::timeout_at(step_deadline, tx.send(chunk)).await {
@@ -563,6 +566,7 @@ impl<B: BlockSource> ExportServer<B> {
                     }
                 }
             }
+            drop(payload);
             // Wait for the transport to pull the final buffered chunk before releasing the
             // byte-budget permit and in-flight guard.
             let final_deadline = (tokio::time::Instant::now() + chunk_timeout).min(total_deadline);
