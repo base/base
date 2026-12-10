@@ -76,6 +76,9 @@ pub struct RemoteReaderOptions {
     /// link if `min_retention_blocks <= config.blocks_per_segment` so `UnchangedAt` fallbacks
     /// cannot silently fail against locally pruned state.
     pub min_retention_blocks: Option<u64>,
+    /// Allow plaintext `http://` to non-loopback hosts (only safe over an encrypted private
+    /// tunnel such as `WireGuard` or a mutual-TLS mesh). Default: `false`.
+    pub allow_insecure_http: bool,
     /// Optional shared Bearer token sent as `Authorization: Bearer <token>`.
     pub auth_token: Option<String>,
     /// Optional custom root CA PEM certificate for verifying private TLS deployments.
@@ -92,6 +95,7 @@ impl fmt::Debug for RemoteReaderOptions {
             .field("max_response_bytes", &self.max_response_bytes)
             .field("connections", &self.connections)
             .field("min_retention_blocks", &self.min_retention_blocks)
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
             .field("ca_cert_pem", &self.ca_cert_pem.as_ref().map(|_| "<pem>"))
             .finish()
@@ -108,6 +112,7 @@ impl Default for RemoteReaderOptions {
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             connections: DEFAULT_REMOTE_CONNECTIONS,
             min_retention_blocks: None,
+            allow_insecure_http: false,
             auth_token: None,
             ca_cert_pem: None,
         }
@@ -163,6 +168,16 @@ impl RemoteHttpClient {
                     .to_string(),
             });
         }
+        if scheme == "http" && !Self::is_loopback_host(parsed.host_str()) {
+            if !options.allow_insecure_http {
+                return Err(ArchiveError::InvalidConfig {
+                    reason: "plaintext http:// is only allowed for loopback hosts; use https:// or pass --archive.remote.allow-insecure-http for an encrypted private tunnel".to_string(),
+                });
+            }
+            warn!(
+                "remote archive reader connecting over plaintext http:// to a non-loopback host; ensure transport is protected by an encrypted tunnel"
+            );
+        }
         let auth_header = match options.auth_token.as_deref() {
             None => None,
             Some("") => {
@@ -171,11 +186,6 @@ impl RemoteHttpClient {
                 });
             }
             Some(token) => {
-                if scheme == "http" && !Self::is_loopback_host(parsed.host_str()) {
-                    warn!(
-                        "remote archive bearer token configured over plaintext http://; use https:// or an encrypted tunnel across networks"
-                    );
-                }
                 let header = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
                     ArchiveError::InvalidConfig {
                         reason: "remote archive auth token contains invalid HTTP header bytes"
@@ -219,9 +229,16 @@ impl RemoteHttpClient {
         })
     }
 
-    /// Whether `host` refers to the local loopback interface.
+    /// Whether `host` refers to the local loopback interface (`localhost`, `127.0.0.0/8`, or `::1`).
     pub fn is_loopback_host(host: Option<&str>) -> bool {
-        matches!(host, Some("localhost" | "127.0.0.1" | "[::1]" | "::1"))
+        let Some(host) = host else {
+            return false;
+        };
+        if host.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        let trimmed = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+        trimmed.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
     }
 
     /// Reads a response body incrementally, failing immediately with
@@ -2294,5 +2311,38 @@ mod tests {
         })
         .await
         .expect("test timed out");
+    }
+
+    #[test]
+    fn remote_http_client_enforces_https_and_rejects_embedded_credentials() {
+        let default_opts = RemoteReaderOptions::default();
+        // Plaintext non-loopback HTTP is rejected by default (even without a Bearer token).
+        assert!(matches!(
+            RemoteHttpClient::connect("http://10.0.0.5:8560", &default_opts),
+            Err(ArchiveError::InvalidConfig { .. })
+        ));
+        assert!(matches!(
+            RemoteHttpClient::connect("http://reader.internal:8560", &default_opts),
+            Err(ArchiveError::InvalidConfig { .. })
+        ));
+        // Embedded credentials are always rejected.
+        assert!(matches!(
+            RemoteHttpClient::connect("https://user:pass@reader.internal:8560", &default_opts),
+            Err(ArchiveError::InvalidConfig { .. })
+        ));
+        // Loopback HTTP and any HTTPS URL are accepted by default.
+        for url in [
+            "http://127.0.0.1:8560",
+            "http://127.0.0.2:8560",
+            "http://[::1]:8560",
+            "http://localhost:8560",
+            "https://reader.internal:8560",
+        ] {
+            assert!(RemoteHttpClient::connect(url, &default_opts).is_ok(), "url={url}");
+        }
+        // Explicit opt-in allows plaintext HTTP for encrypted private tunnels.
+        let tunnel_opts =
+            RemoteReaderOptions { allow_insecure_http: true, ..RemoteReaderOptions::default() };
+        assert!(RemoteHttpClient::connect("http://10.0.0.5:8560", &tunnel_opts).is_ok());
     }
 }

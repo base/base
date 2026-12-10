@@ -141,6 +141,16 @@ pub struct RemoteArchiveArgs {
     )]
     pub archive_remote_ca_cert: Option<PathBuf>,
 
+    /// Allow plaintext `http://` to non-loopback hosts (only safe over an encrypted private
+    /// tunnel). Defaults to `false`, requiring `https://` for all non-loopback URLs.
+    #[arg(
+        long = "archive.remote.allow-insecure-http",
+        id = "archive_remote_allow_insecure_http",
+        default_value_t = false,
+        requires = "archive_remote_url"
+    )]
+    pub archive_remote_allow_insecure_http: bool,
+
     /// Optional programmatic Bearer token override (not exposed as a CLI flag; when `None`,
     /// `build_reader` reads [`READER_TOKEN_ENV`]).
     #[arg(skip)]
@@ -162,6 +172,7 @@ impl fmt::Debug for RemoteArchiveArgs {
             .field("archive_remote_connections", &self.archive_remote_connections)
             .field("archive_remote_max_response_bytes", &self.archive_remote_max_response_bytes)
             .field("archive_remote_ca_cert", &self.archive_remote_ca_cert)
+            .field("archive_remote_allow_insecure_http", &self.archive_remote_allow_insecure_http)
             .field("auth_token_override", &self.auth_token_override.as_ref().map(|_| "<redacted>"))
             .finish()
     }
@@ -182,6 +193,7 @@ impl Default for RemoteArchiveArgs {
             archive_remote_connections: DEFAULT_REMOTE_CONNECTIONS,
             archive_remote_max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             archive_remote_ca_cert: None,
+            archive_remote_allow_insecure_http: false,
             auth_token_override: None,
         }
     }
@@ -285,6 +297,7 @@ impl ArchiveBackend for RemoteArchiveArgs {
             max_response_bytes: self.archive_remote_max_response_bytes,
             connections: self.archive_remote_connections,
             min_retention_blocks: Some(self.archive_remote_min_retention_blocks),
+            allow_insecure_http: self.archive_remote_allow_insecure_http,
             auth_token,
             ca_cert_pem,
         };

@@ -563,8 +563,7 @@ impl<S: ArchiveStore> ArchiveServer<S> {
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
         let max_connections = self.state.config.max_connections.max(1);
-        let max_connections_per_ip =
-            self.state.config.max_connections_per_ip.max(1).min(max_connections);
+        let max_connections_per_ip = self.state.config.max_connections_per_ip.min(max_connections);
         let max_concurrent_streams =
             self.state.config.max_concurrent_requests.clamp(1, u32::MAX as usize) as u32;
         let request_timeout = self.state.config.request_timeout;
@@ -594,14 +593,19 @@ impl<S: ArchiveStore> ArchiveServer<S> {
                 drop(stream);
                 continue;
             };
-            let Some(ip_guard) = ip_limiter.try_acquire(peer.ip(), max_connections_per_ip) else {
-                warn!(
-                    peer_ip = %peer.ip(),
-                    max_connections_per_ip,
-                    "archive server per-IP connection limit reached; dropping socket"
-                );
-                drop(stream);
-                continue;
+            let ip_guard = if max_connections_per_ip > 0 {
+                let Some(guard) = ip_limiter.try_acquire(peer.ip(), max_connections_per_ip) else {
+                    warn!(
+                        peer_ip = %peer.ip(),
+                        max_connections_per_ip,
+                        "archive server per-IP connection limit reached; dropping socket"
+                    );
+                    drop(stream);
+                    continue;
+                };
+                Some(guard)
+            } else {
+                None
             };
             let _ = stream.set_nodelay(true);
             let mut builder = ConnBuilder::new(TokioExecutor::new());
@@ -1108,14 +1112,12 @@ pub struct ArchiveServerArgs {
     )]
     pub max_connections: usize,
 
-    /// Maximum live TCP connections accepted simultaneously from one peer IP address.
-    #[arg(
-        long = "max-connections-per-ip",
-        default_value_t = DEFAULT_SERVER_MAX_CONNECTIONS_PER_IP,
-        value_parser = Self::parse_nonzero_usize,
-        value_name = "N"
-    )]
-    pub max_connections_per_ip: usize,
+    /// Maximum live TCP connections accepted simultaneously from one peer IP address (`0`
+    /// disables per-IP limiting). When omitted, defaults to `0` on loopback `--listen` addresses
+    /// (so a colocated TLS reverse proxy forwarding clients over `127.0.0.1` is governed by
+    /// `--max-connections`) and `64` on non-loopback addresses.
+    #[arg(long = "max-connections-per-ip", value_name = "N")]
+    pub max_connections_per_ip: Option<usize>,
 
     /// Maximum encoded HTTP response body size in bytes.
     #[arg(
@@ -1224,6 +1226,9 @@ impl ArchiveServerArgs {
 
     /// Builds [`ArchiveServerConfig`] from these CLI arguments and optional `auth_token`.
     pub fn server_config(&self, auth_token: Option<String>) -> ArchiveServerConfig {
+        let max_connections_per_ip = self.max_connections_per_ip.unwrap_or_else(|| {
+            if self.listen.ip().is_loopback() { 0 } else { DEFAULT_SERVER_MAX_CONNECTIONS_PER_IP }
+        });
         ArchiveServerConfig {
             reader_limits: ReaderLimits {
                 cache_bytes: self.cache_bytes,
@@ -1233,7 +1238,7 @@ impl ArchiveServerArgs {
             idle_timeout: self.idle_timeout,
             max_concurrent_requests: self.max_concurrent_requests,
             max_connections: self.max_connections,
-            max_connections_per_ip: self.max_connections_per_ip,
+            max_connections_per_ip,
             max_response_bytes: self.max_response_bytes,
             max_prefetch_bytes: self.max_prefetch_bytes,
             max_prefetch_blocks: self.max_prefetch_blocks,
@@ -1297,7 +1302,7 @@ impl Default for ArchiveServerArgs {
             store_connections: DEFAULT_SERVER_STORE_CONNECTIONS,
             max_concurrent_requests: DEFAULT_SERVER_MAX_CONCURRENT_REQUESTS,
             max_connections: DEFAULT_SERVER_MAX_CONNECTIONS,
-            max_connections_per_ip: DEFAULT_SERVER_MAX_CONNECTIONS_PER_IP,
+            max_connections_per_ip: None,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             max_prefetch_bytes: MAX_PREFETCH_WINDOW_BYTES,
             max_prefetch_blocks: MAX_PREFETCH_WINDOW_BLOCKS,
@@ -1373,6 +1378,33 @@ mod tests {
         .expect("valid args parse");
         assert_eq!(args.chain_spec().unwrap().inner.chain.id(), 84532);
         assert_eq!(args.max_concurrent_requests, 64);
+        // Loopback listen disables per-IP limiting by default so a local TLS proxy isn't capped.
+        assert_eq!(args.server_config(None).max_connections_per_ip, 0);
+
+        let non_loopback = ArchiveServerArgs::try_parse_from([
+            "base-exoware-archive-reader",
+            "--listen",
+            "0.0.0.0:8560",
+            "--store-url",
+            "http://127.0.0.1:8080",
+        ])
+        .expect("non-loopback args parse");
+        assert_eq!(
+            non_loopback.server_config(None).max_connections_per_ip,
+            DEFAULT_SERVER_MAX_CONNECTIONS_PER_IP
+        );
+
+        let disabled_non_loopback = ArchiveServerArgs::try_parse_from([
+            "base-exoware-archive-reader",
+            "--listen",
+            "0.0.0.0:8560",
+            "--store-url",
+            "http://127.0.0.1:8080",
+            "--max-connections-per-ip",
+            "0",
+        ])
+        .expect("explicit 0 disables per-IP limit");
+        assert_eq!(disabled_non_loopback.server_config(None).max_connections_per_ip, 0);
 
         for (flags, kind) in [
             (vec!["--store-url", "http://127.0.0.1:8080", "--token", "secret"], UnknownArgument),
@@ -1387,10 +1419,6 @@ mod tests {
             ),
             (
                 vec!["--store-url", "http://127.0.0.1:8080", "--max-connections", "0"],
-                ValueValidation,
-            ),
-            (
-                vec!["--store-url", "http://127.0.0.1:8080", "--max-connections-per-ip", "0"],
                 ValueValidation,
             ),
             (
