@@ -17,9 +17,6 @@ use crate::{
     two_d_nonce_pool::LaneId,
 };
 
-/// Most queued transactions one classification pass takes; the rest wait for the next pass.
-pub const DORMANCY_CLASSIFICATION_BUDGET: usize = 32_768;
-
 /// Transactions a classification pass takes, evaluates and installs at a time, so it holds the
 /// validity pool's write lock only briefly and stops soon after its tip moves.
 pub const DORMANCY_CLASSIFICATION_CHUNK: usize = 256;
