@@ -345,10 +345,11 @@ struct SidecarUsage {
     /// or missing balance backs nothing.
     sender_balances: HashMap<Address, (Option<U256>, u64)>,
     /// Each sender's latest known balance for cumulative fee accounting, with its epoch.
-    /// Unlike `sender_balances`, a validation snapshot taken before an unrelated block's
-    /// balance-epoch bump is still recorded here when no newer balance for `sender` exists,
-    /// so unrelated blocks never spuriously park a sender's first transaction and concurrent
-    /// batches across a block boundary cannot bypass cumulative fee checks.
+    /// Unlike `sender_balances`, a validation snapshot taken before a balance-epoch bump is
+    /// still recorded here when no newer balance for `sender` exists, so concurrent batches
+    /// across a block boundary cannot bypass cumulative fee checks. Validity admission replaces
+    /// such a snapshot with the sender's latest balance when the sender had no entry to record
+    /// an update on (see `TwoDNoncePool::needs_fresh_fee_balance`).
     sender_fee_balances: HashMap<Address, (U256, u64)>,
     /// Summed `sender_fee_cost()` of pending transactions in external stores (protocol pool
     /// and sidecar) for senders currently present in this pool.
@@ -1602,6 +1603,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.usage.has_sender(sender)
     }
 
+    /// Whether cumulative fee accounting cannot trust a balance `sender`'s validation read after
+    /// observing balance epoch `epoch`: an update has run since, and `sender` holds no
+    /// transaction here, so that update was dropped. A present sender has every update since it
+    /// arrived recorded, so a newer change would already be known.
+    pub(crate) fn needs_fresh_fee_balance(&self, sender: &Address, epoch: u64) -> bool {
+        self.enforce_cumulative_fee_cost
+            && epoch < self.usage.balance_epoch
+            && !self.usage.has_sender(sender)
+    }
+
     /// Returns the senders currently carrying non-zero external-store fee commitments.
     pub(crate) fn senders_with_external_cost(&self) -> Vec<Address> {
         self.usage.senders_with_external_cost()
@@ -2093,13 +2104,14 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         sender: Address,
         external_fee_cost: U512,
     ) -> LaneUpdate<T> {
-        if !self.enforce_cumulative_fee_cost || !self.usage.has_sender(&sender) {
+        if !self.enforce_cumulative_fee_cost
+            || !self.usage.has_sender(&sender)
+            || self.usage.external_sender_fee_cost(&sender) == external_fee_cost
+        {
             return LaneUpdate::default();
         }
         let was_pending = self.snapshot_sender_pending(&sender);
-        if !self.usage.set_external_sender_fee_cost(sender, external_fee_cost) {
-            return LaneUpdate::default();
-        }
+        self.usage.set_external_sender_fee_cost(sender, external_fee_cost);
         self.refresh_sender_affordability(sender, &was_pending, None)
     }
 
@@ -2112,6 +2124,15 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         if self.enforce_cumulative_fee_cost {
             let mut update = LaneUpdate::default();
             let sender = lane_id.0;
+            let cost_unchanged = external_fee_cost.is_none_or(|cost| {
+                !self.usage.has_sender(&sender)
+                    || self.usage.external_sender_fee_cost(&sender) == cost
+            });
+            let lane_unchanged =
+                self.lanes.get(&lane_id).is_none_or(|lane| lane.cursor() == cursor);
+            if cost_unchanged && lane_unchanged {
+                return update;
+            }
             let was_pending = self.snapshot_sender_pending(&sender);
             let cost_changed = external_fee_cost
                 .is_some_and(|cost| self.usage.set_external_sender_fee_cost(sender, cost));
@@ -2334,16 +2355,26 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         &mut self,
         hashes: &[TxHash],
     ) -> (Vec<Arc<ValidPoolTransaction<T>>>, LaneUpdate<T>) {
-        let mut removed = Vec::new();
-        let mut update = LaneUpdate::default();
-        for hash in hashes {
-            if let Some((transaction, step_update)) = self.remove_hash_with_update(*hash) {
-                removed.push(transaction);
-                update.extend(step_update);
+        // Snapshot each affected sender once before any removal and re-run its fee allocation
+        // once after all of them, so removing `k` of a sender's `S` transactions costs `O(S)`
+        // affordability work rather than `O(k * S)`.
+        let mut senders = Vec::new();
+        if self.enforce_cumulative_fee_cost {
+            let mut seen = HashSet::new();
+            for hash in hashes {
+                if let Some(transaction) = self.hashes.get(hash)
+                    && seen.insert(transaction.sender())
+                {
+                    let sender = transaction.sender();
+                    senders.push((sender, self.snapshot_sender_pending(&sender)));
+                }
             }
         }
-        update.promoted.retain(|tx| self.hashes.contains_key(tx.hash()));
-        update.queued.retain(|tx| self.hashes.contains_key(tx.hash()));
+        let removed: Vec<_> = hashes.iter().filter_map(|hash| self.detach_hash(*hash)).collect();
+        let mut update = LaneUpdate::default();
+        for (sender, was_pending) in &senders {
+            update.extend(self.refresh_sender_affordability(*sender, was_pending, None));
+        }
         (removed, update)
     }
 
@@ -2362,62 +2393,47 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         &mut self,
         hashes: &[TxHash],
     ) -> (Vec<Arc<ValidPoolTransaction<T>>>, LaneUpdate<T>) {
-        let mut removed = Vec::new();
-        let mut update = LaneUpdate::default();
+        let mut batch = Vec::new();
+        let mut seen = HashSet::new();
         for hash in hashes {
-            if self
-                .hashes
-                .get(hash)
-                .is_some_and(|transaction| transaction.transaction.is_base_tx_nonce_free())
-            {
-                if let Some((transaction, step_update)) = self.remove_hash_with_update(*hash) {
-                    removed.push(transaction);
-                    update.extend(step_update);
-                }
-                continue;
-            }
             let Some(transaction) = self.hashes.get(hash) else {
                 continue;
             };
+            if transaction.transaction.is_base_tx_nonce_free() {
+                if seen.insert(*hash) {
+                    batch.push(*hash);
+                }
+                continue;
+            }
             let Some(nonce_key) = self.lane_key(&transaction.transaction) else {
                 continue;
             };
-            let lane_id = (transaction.sender(), nonce_key);
-            let nonce = transaction.nonce();
-            let Some(lane) = self.lanes.get(&lane_id) else {
+            let Some(lane) = self.lanes.get(&(transaction.sender(), nonce_key)) else {
                 continue;
             };
-
-            let descendant_hashes: Vec<_> = lane
-                .transactions
-                .range(nonce..)
-                .map(|(_, transaction)| *transaction.hash())
-                .collect();
-            let (step_removed, step_update) =
-                self.remove_transactions_with_update(&descendant_hashes);
-            removed.extend(step_removed);
-            update.extend(step_update);
+            for descendant in
+                lane.transactions.range(transaction.nonce()..).map(|(_, tx)| *tx.hash())
+            {
+                if seen.insert(descendant) {
+                    batch.push(descendant);
+                }
+            }
         }
-        update.promoted.retain(|tx| self.hashes.contains_key(tx.hash()));
-        update.queued.retain(|tx| self.hashes.contains_key(tx.hash()));
-        (removed, update)
+        self.remove_transactions_with_update(&batch)
     }
 
     /// Prunes mined transactions and advances the matching lane heads.
     pub(crate) fn prune_mined(&mut self, hashes: &[TxHash]) -> PruneMinedOutcome<T> {
-        let mut removed = Vec::new();
-        let mut lanes = LaneUpdate::default();
-        for hash in hashes {
-            if self
-                .hashes
-                .get(hash)
-                .is_some_and(|transaction| transaction.transaction.is_base_tx_nonce_free())
-                && let Some((transaction, step_update)) = self.remove_hash_with_update(*hash)
-            {
-                removed.push(transaction);
-                lanes.extend(step_update);
-            }
-        }
+        let nonce_free: Vec<_> = hashes
+            .iter()
+            .filter(|hash| {
+                self.hashes
+                    .get(*hash)
+                    .is_some_and(|transaction| transaction.transaction.is_base_tx_nonce_free())
+            })
+            .copied()
+            .collect();
+        let (mut removed, mut lanes) = self.remove_transactions_with_update(&nonce_free);
         let mut ordered_hashes: Vec<_> = hashes
             .iter()
             .filter_map(|hash| {
@@ -2449,12 +2465,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             }
         }
         // Mined hashes at or past an already-advanced cursor.
-        for (.., hash) in ordered_hashes {
-            if let Some((transaction, step_update)) = self.remove_hash_with_update(hash) {
-                removed.push(transaction);
-                lanes.extend(step_update);
-            }
-        }
+        let remaining: Vec<_> = ordered_hashes.into_iter().map(|(.., hash)| hash).collect();
+        let (remaining_removed, remaining_update) =
+            self.remove_transactions_with_update(&remaining);
+        removed.extend(remaining_removed);
+        lanes.extend(remaining_update);
         lanes.promoted.retain(|tx| self.hashes.contains_key(tx.hash()));
         lanes.queued.retain(|tx| self.hashes.contains_key(tx.hash()));
 
@@ -2755,15 +2770,23 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         &mut self,
         hash: TxHash,
     ) -> Option<(Arc<ValidPoolTransaction<T>>, LaneUpdate<T>)> {
+        if !self.enforce_cumulative_fee_cost {
+            return self.detach_hash(hash).map(|transaction| (transaction, LaneUpdate::default()));
+        }
+        let sender = self.hashes.get(&hash)?.sender();
+        let was_pending = self.snapshot_sender_pending(&sender);
+        let transaction = self.detach_hash(hash)?;
+        let update = self.refresh_sender_affordability(sender, &was_pending, None);
+        Some((transaction, update))
+    }
+
+    /// Removes `hash` from every index without re-running its sender's cumulative fee
+    /// allocation, which the caller must do afterwards.
+    fn detach_hash(&mut self, hash: TxHash) -> Option<Arc<ValidPoolTransaction<T>>> {
         if let Some(transaction) = self.hashes.get(&hash)
             && let Some(replay_id) = transaction.transaction.base_tx_replay_id()
         {
             let sender = transaction.sender();
-            let was_pending = if self.enforce_cumulative_fee_cost {
-                self.snapshot_sender_pending(&sender)
-            } else {
-                HashSet::new()
-            };
             let transaction = self.nonce_free.remove(&replay_id)?;
             self.queued_nonce_free.remove(&replay_id);
             self.ready_nonce_free.swap_remove(&replay_id);
@@ -2772,22 +2795,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             self.usage.remove(&transaction);
             self.refresh_nonce_free_candidate(replay_id);
             self.refresh_tip_backing(sender);
-            let update = if self.enforce_cumulative_fee_cost {
-                self.refresh_sender_affordability(sender, &was_pending, None)
-            } else {
-                LaneUpdate::default()
-            };
-            return Some((transaction, update));
+            return Some(transaction);
         }
         let transaction = self.hashes.get(&hash)?;
         let nonce_key = self.lane_key(&transaction.transaction)?;
         let lane_id = (transaction.sender(), nonce_key);
         let nonce = transaction.nonce();
-        let was_pending = if self.enforce_cumulative_fee_cost {
-            self.snapshot_sender_pending(&lane_id.0)
-        } else {
-            HashSet::new()
-        };
         let transaction = self.lanes.get_mut(&lane_id)?.remove(nonce)?;
 
         if self.lanes.get(&lane_id).is_some_and(|lane| lane.transactions.is_empty()) {
@@ -2797,12 +2810,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.usage.remove(&transaction);
         self.refresh_lane_indexes(lane_id);
         self.refresh_tip_backing(lane_id.0);
-        let update = if self.enforce_cumulative_fee_cost {
-            self.refresh_sender_affordability(lane_id.0, &was_pending, None)
-        } else {
-            LaneUpdate::default()
-        };
-        Some((transaction, update))
+        Some(transaction)
     }
 
     fn is_hash_pending(&self, hash: &TxHash) -> bool {
