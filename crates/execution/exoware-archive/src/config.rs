@@ -182,6 +182,15 @@ impl ArchiveConfig {
         let cutoff = self.earliest_segment(highest).saturating_sub(grace.max(1));
         (cutoff > 0).then_some(cutoff)
     }
+
+    /// Parses a strictly positive `usize` CLI argument.
+    pub fn parse_nonzero_usize(raw: &str) -> Result<usize, String> {
+        let value: usize = raw.parse().map_err(|err| format!("invalid integer {raw:?}: {err}"))?;
+        if value == 0 {
+            return Err("value must be at least 1".to_string());
+        }
+        Ok(value)
+    }
 }
 
 #[cfg(test)]

@@ -532,13 +532,32 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
             let load = next_load
                 .take()
                 .unwrap_or_else(|| self.spawn_load(first, last, expected_parent, slot.clone()));
-            let blocks = load.await.map_err(|e| ArchiveError::Local {
+            let blocks = match load.await.map_err(|e| ArchiveError::Local {
                 reason: format!("segment build task failed: {e}"),
-            })??;
+            })? {
+                Ok(blocks) => blocks,
+                Err(ArchiveError::LinkageQuarantined { predecessor_hash, parent_hash, .. }) => {
+                    if first == first_block && anchor == RowAnchor::PredecessorMarker {
+                        return Err(ArchiveError::LinkageQuarantined {
+                            segment,
+                            predecessor_hash,
+                            parent_hash,
+                        });
+                    }
+                    return Err(ArchiveError::InvalidBlock {
+                        block: first,
+                        reason: format!(
+                            "parent_hash {parent_hash} does not match predecessor {predecessor_hash}"
+                        ),
+                    });
+                }
+                Err(err) => return Err(err),
+            };
             if loading == BatchLoading::Prefetch
                 && let Some(&(next_first, next_last)) = batches.peek()
             {
-                next_load = Some(self.spawn_load(next_first, next_last, None, slot.clone()));
+                let next_parent = blocks.last().map(BlockData::hash);
+                next_load = Some(self.spawn_load(next_first, next_last, next_parent, slot.clone()));
             }
             let (next, rows, parent) = self.encode_batch(builder, blocks, slot.clone()).await?;
             builder = next;

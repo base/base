@@ -88,7 +88,7 @@ pub use handle::{
 
 mod protocol;
 pub use protocol::{
-    BlockRangeRequest, BlockRequest, BlockResponse, BlocksWithReceiptsResponse,
+    BearerToken, BlockRangeRequest, BlockRequest, BlockResponse, BlocksWithReceiptsResponse,
     CONTENT_TYPE_BINARY, ConcludeStateRequest, DEFAULT_MAX_RESPONSE_BYTES, HashRequest,
     LogsRequest, LogsResponse, MAX_BLOCKS_WITH_RECEIPTS, MAX_ERROR_BODY_BYTES,
     MAX_ERROR_REASON_BYTES, MAX_PREFETCH_WINDOW_BLOCKS, MAX_PREFETCH_WINDOW_BYTES,

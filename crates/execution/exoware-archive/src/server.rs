@@ -50,17 +50,17 @@ use tower::ServiceExt;
 use tracing::{debug, info, warn};
 
 use crate::{
-    ArchiveReader, ArchiveRequest, ArchiveStore, BlockRangeRequest, BlockRequest, BlockResponse,
-    BlocksWithReceiptsResponse, CONTENT_TYPE_BINARY, ConcludeStateRequest, DEFAULT_CACHE_BYTES,
-    DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_NAMESPACE, DEFAULT_STORE_TIMEOUT, ExowareArchive,
-    ExowareMetrics, ExowareStore, HashRequest, LogsRequest, LogsResponse, MAX_BLOCKS_WITH_RECEIPTS,
-    MAX_PREFETCH_WINDOW_BLOCKS, MAX_PREFETCH_WINDOW_BYTES, MAX_REQUEST_BODY_BYTES,
-    MAX_STATE_BATCH_KEYS, MAX_WILDCARD_LOG_BLOCKS, NoNodeState, OpenAttemptGuard, OpenStateRequest,
-    OpenStateResponse, READER_TOKEN_ENV, ROUTE_BLOCK, ROUTE_BLOCKS_WITH_RECEIPTS, ROUTE_CONFIG,
-    ROUTE_HEALTH, ROUTE_LOGS, ROUTE_STATE_CONCLUDE, ROUTE_STATE_OPEN, ROUTE_STATE_RESOLVE,
-    ROUTE_TX_BY_HASH, ROUTE_TX_LOCATION, ReaderLimits, ResolveStateRequest, ResolveStateResponse,
-    StateLookupKey, StateLookupValue, StateSnapshot, StoreSession, TxByHashResponse,
-    TxLocationResponse, WireError,
+    ArchiveConfig, ArchiveReader, ArchiveRequest, ArchiveStore, BearerToken, BlockRangeRequest,
+    BlockRequest, BlockResponse, BlocksWithReceiptsResponse, CONTENT_TYPE_BINARY,
+    ConcludeStateRequest, DEFAULT_CACHE_BYTES, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_NAMESPACE,
+    DEFAULT_STORE_TIMEOUT, ExowareArchive, ExowareMetrics, ExowareStore, HashRequest, LogsRequest,
+    LogsResponse, MAX_BLOCKS_WITH_RECEIPTS, MAX_PREFETCH_WINDOW_BLOCKS, MAX_PREFETCH_WINDOW_BYTES,
+    MAX_REQUEST_BODY_BYTES, MAX_STATE_BATCH_KEYS, MAX_WILDCARD_LOG_BLOCKS, NoNodeState,
+    OpenAttemptGuard, OpenStateRequest, OpenStateResponse, READER_TOKEN_ENV, ROUTE_BLOCK,
+    ROUTE_BLOCKS_WITH_RECEIPTS, ROUTE_CONFIG, ROUTE_HEALTH, ROUTE_LOGS, ROUTE_STATE_CONCLUDE,
+    ROUTE_STATE_OPEN, ROUTE_STATE_RESOLVE, ROUTE_TX_BY_HASH, ROUTE_TX_LOCATION, ReaderLimits,
+    ResolveStateRequest, ResolveStateResponse, StateLookupKey, StateLookupValue, StateSnapshot,
+    StoreSession, TxByHashResponse, TxLocationResponse, WireError,
 };
 
 /// Default per-request wall-clock deadline enforced by [`ArchiveServer`].
@@ -167,7 +167,13 @@ impl Default for ArchiveServerConfig {
 impl ArchiveServerConfig {
     /// Checks `headers` against [`Self::auth_token`] using constant-time byte comparison.
     pub fn authorize(&self, headers: &HeaderMap) -> bool {
-        let Some(expected) = self.auth_token.as_deref() else {
+        Self::authorize_headers(self.auth_token.as_deref(), headers)
+    }
+
+    /// Checks `headers` against an optional expected Bearer token using constant-time byte
+    /// comparison.
+    pub fn authorize_headers(expected: Option<&str>, headers: &HeaderMap) -> bool {
+        let Some(expected) = expected else {
             return true;
         };
         if expected.is_empty() {
@@ -1198,11 +1204,7 @@ pub struct ArchiveServerArgs {
 impl ArchiveServerArgs {
     /// Parses a strictly positive `usize`.
     pub fn parse_nonzero_usize(raw: &str) -> Result<usize, String> {
-        let value: usize = raw.parse().map_err(|err| format!("invalid integer {raw:?}: {err}"))?;
-        if value == 0 {
-            return Err("value must be at least 1".to_string());
-        }
-        Ok(value)
+        ArchiveConfig::parse_nonzero_usize(raw)
     }
 
     /// Parses `--max-prefetch-bytes` bounded by [`MAX_PREFETCH_WINDOW_BYTES`].
@@ -1250,24 +1252,12 @@ impl ArchiveServerArgs {
     /// Reads optional [`READER_TOKEN_ENV`] from the environment, rejecting an explicitly empty
     /// or non-UTF-8 value so a misconfigured secret never silently disables authentication.
     pub fn read_env_token() -> Result<Option<String>, ArchiveError> {
-        match std::env::var(READER_TOKEN_ENV) {
-            Ok(token) => Self::parse_env_token(Some(token)),
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(std::env::VarError::NotUnicode(_)) => Err(ArchiveError::InvalidConfig {
-                reason: format!("{READER_TOKEN_ENV} must be valid UTF-8"),
-            }),
-        }
+        BearerToken::read_env(READER_TOKEN_ENV)
     }
 
     /// Validates an optional raw environment token string.
     pub fn parse_env_token(raw: Option<String>) -> Result<Option<String>, ArchiveError> {
-        match raw {
-            None => Ok(None),
-            Some(token) if token.is_empty() => Err(ArchiveError::InvalidConfig {
-                reason: format!("{READER_TOKEN_ENV} is set but empty"),
-            }),
-            Some(token) => Ok(Some(token)),
-        }
+        BearerToken::parse_env(READER_TOKEN_ENV, raw)
     }
 
     /// Builds [`ArchiveServerConfig`] from these CLI arguments and optional `auth_token`.

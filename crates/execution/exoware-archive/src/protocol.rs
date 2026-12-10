@@ -24,6 +24,35 @@ pub const CONTENT_TYPE_BINARY: &str = "application/octet-stream";
 /// Read from the environment only (never accepted as a CLI flag).
 pub const READER_TOKEN_ENV: &str = "BASE_ARCHIVE_READER_TOKEN";
 
+/// Environment-variable loader and validator for optional archive Bearer tokens.
+#[derive(Debug, Clone, Copy)]
+pub struct BearerToken;
+
+impl BearerToken {
+    /// Reads an optional Bearer token from `var_name`, rejecting an explicitly empty or non-UTF-8
+    /// value so a misconfigured secret never silently disables authentication.
+    pub fn read_env(var_name: &str) -> Result<Option<String>, ArchiveError> {
+        match std::env::var(var_name) {
+            Ok(token) => Self::parse_env(var_name, Some(token)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(ArchiveError::InvalidConfig {
+                reason: format!("{var_name} must be valid UTF-8"),
+            }),
+        }
+    }
+
+    /// Validates an optional raw environment token string for `var_name`.
+    pub fn parse_env(var_name: &str, raw: Option<String>) -> Result<Option<String>, ArchiveError> {
+        match raw {
+            None => Ok(None),
+            Some(token) if token.is_empty() => {
+                Err(ArchiveError::InvalidConfig { reason: format!("{var_name} is set but empty") })
+            }
+            Some(token) => Ok(Some(token)),
+        }
+    }
+}
+
 /// Liveness probe route (exempt from Bearer auth so health probes need no secrets).
 pub const ROUTE_HEALTH: &str = "/v1/health";
 

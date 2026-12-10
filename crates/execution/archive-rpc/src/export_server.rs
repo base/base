@@ -10,10 +10,11 @@ use base_archive::{
 };
 use base_common_consensus::BaseReceipt;
 use base_exoware_archive::{
-    DEFAULT_EXPORT_SERVER_IDLE_TIMEOUT, DEFAULT_EXPORT_SERVER_MAX_CONCURRENT_REQUESTS,
-    DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS, DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS_PER_IP,
-    DEFAULT_EXPORT_SERVER_REQUEST_TIMEOUT, DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST,
-    DEFAULT_MAX_RESPONSE_BYTES, ExportServerConfig, MAX_EXPORT_BLOCKS_PER_REQUEST,
+    ArchiveConfig, BearerToken, DEFAULT_EXPORT_SERVER_IDLE_TIMEOUT,
+    DEFAULT_EXPORT_SERVER_MAX_CONCURRENT_REQUESTS, DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS,
+    DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS_PER_IP, DEFAULT_EXPORT_SERVER_REQUEST_TIMEOUT,
+    DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST, DEFAULT_MAX_RESPONSE_BYTES, EXPORT_TOKEN_ENV,
+    ExportServerConfig, MAX_EXPORT_BLOCKS_PER_REQUEST,
 };
 use reth_provider::{StaticFileProviderFactory, StaticFileSegment};
 use reth_prune_types::{PruneMode, PruneModes, PruneSegment};
@@ -69,7 +70,7 @@ pub struct ExportServerArgs {
         long = "archive.export-server.max-concurrent-requests",
         id = "archive_export_server_max_concurrent_requests",
         default_value_t = DEFAULT_EXPORT_SERVER_MAX_CONCURRENT_REQUESTS,
-        value_parser = Self::parse_nonzero_usize,
+        value_parser = ArchiveConfig::parse_nonzero_usize,
         requires = "archive_export_server_listen"
     )]
     pub archive_export_server_max_concurrent_requests: usize,
@@ -79,7 +80,7 @@ pub struct ExportServerArgs {
         long = "archive.export-server.max-connections",
         id = "archive_export_server_max_connections",
         default_value_t = DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS,
-        value_parser = Self::parse_nonzero_usize,
+        value_parser = ArchiveConfig::parse_nonzero_usize,
         requires = "archive_export_server_listen"
     )]
     pub archive_export_server_max_connections: usize,
@@ -100,7 +101,7 @@ pub struct ExportServerArgs {
         long = "archive.export-server.max-response-bytes",
         id = "archive_export_server_max_response_bytes",
         default_value_t = DEFAULT_MAX_RESPONSE_BYTES,
-        value_parser = Self::parse_nonzero_usize,
+        value_parser = ArchiveConfig::parse_nonzero_usize,
         requires = "archive_export_server_listen"
     )]
     pub archive_export_server_max_response_bytes: usize,
@@ -173,15 +174,6 @@ impl Default for ExportServerArgs {
 }
 
 impl ExportServerArgs {
-    /// Parses a strictly positive `usize`.
-    pub fn parse_nonzero_usize(raw: &str) -> Result<usize, String> {
-        let value: usize = raw.parse().map_err(|err| format!("invalid integer {raw:?}: {err}"))?;
-        if value == 0 {
-            return Err("value must be at least 1".to_string());
-        }
-        Ok(value)
-    }
-
     /// Whether the read-only export server endpoint is enabled at runtime.
     pub const fn enabled(&self) -> bool {
         self.archive_export_server_listen.is_some()
@@ -191,9 +183,9 @@ impl ExportServerArgs {
     /// `BASE_ARCHIVE_EXPORT_TOKEN`.
     pub fn resolve_auth_token(&self) -> Result<Option<String>, ArchiveError> {
         if let Some(token) = &self.auth_token_override {
-            return ExportServerConfig::parse_env_token(Some(token.clone()));
+            return BearerToken::parse_env(EXPORT_TOKEN_ENV, Some(token.clone()));
         }
-        ExportServerConfig::read_env_token()
+        BearerToken::read_env(EXPORT_TOKEN_ENV)
     }
 
     /// Refuses prune modes that make this node unable to serve canonical finalized blocks and

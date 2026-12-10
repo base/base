@@ -21,7 +21,7 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Request, State},
-    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    http::StatusCode,
     middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -31,8 +31,8 @@ use tokio::{net::TcpListener, sync::Semaphore};
 
 use crate::{
     ArchiveServerConfig, ArchiveServerState, BlockCodec, BlockRangeRequest, BlockRequest,
-    DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST, DEFAULT_MAX_RESPONSE_BYTES, EXPORT_TOKEN_ENV,
-    ExowareStore, ExportBlocksResponse, ExportHeaderResponse, ExportStatusResponse,
+    DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST, DEFAULT_MAX_RESPONSE_BYTES, ExowareStore,
+    ExportBlocksResponse, ExportHeaderResponse, ExportStatusResponse,
     MAX_EXPORT_BLOCKS_PER_REQUEST, MAX_REQUEST_BODY_BYTES, ROUTE_EXPORT_BLOCKS,
     ROUTE_EXPORT_HEADER, ROUTE_EXPORT_STATUS, ROUTE_HEALTH, RawExportBlock, WireError,
 };
@@ -111,47 +111,6 @@ impl Default for ExportServerConfig {
 }
 
 impl ExportServerConfig {
-    /// Checks `headers` against [`Self::auth_token`] using constant-time byte comparison.
-    pub fn authorize(&self, headers: &HeaderMap) -> bool {
-        let Some(expected) = self.auth_token.as_deref() else {
-            return true;
-        };
-        if expected.is_empty() {
-            return false;
-        }
-        let Some(provided) = headers
-            .get(AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-        else {
-            return false;
-        };
-        ArchiveServerConfig::constant_time_eq(provided.as_bytes(), expected.as_bytes())
-    }
-
-    /// Reads optional [`EXPORT_TOKEN_ENV`] from the environment, rejecting an explicitly empty
-    /// or non-UTF-8 value so a misconfigured secret never silently disables authentication.
-    pub fn read_env_token() -> Result<Option<String>, ArchiveError> {
-        match std::env::var(EXPORT_TOKEN_ENV) {
-            Ok(token) => Self::parse_env_token(Some(token)),
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(std::env::VarError::NotUnicode(_)) => Err(ArchiveError::InvalidConfig {
-                reason: format!("{EXPORT_TOKEN_ENV} must be valid UTF-8"),
-            }),
-        }
-    }
-
-    /// Validates an optional raw environment token string.
-    pub fn parse_env_token(raw: Option<String>) -> Result<Option<String>, ArchiveError> {
-        match raw {
-            None => Ok(None),
-            Some(token) if token.is_empty() => Err(ArchiveError::InvalidConfig {
-                reason: format!("{EXPORT_TOKEN_ENV} is set but empty"),
-            }),
-            Some(token) => Ok(Some(token)),
-        }
-    }
-
     /// Converts connection and authentication bounds into [`ArchiveServerConfig`] so
     /// [`ExportServer::serve`] reuses [`ArchiveServerConfig::serve_router`].
     pub fn transport_config(&self) -> ArchiveServerConfig {
@@ -215,7 +174,10 @@ impl<B: BlockSource> ExportServerState<B> {
         request: Request,
         next: Next,
     ) -> Response {
-        if !state.config.authorize(request.headers()) {
+        if !ArchiveServerConfig::authorize_headers(
+            state.config.auth_token.as_deref(),
+            request.headers(),
+        ) {
             return ArchiveServerState::<ExowareStore>::error_response(WireError::Unauthorized);
         }
         let timeout = state.config.request_timeout;
@@ -522,6 +484,7 @@ impl<B: BlockSource> ExportServer<B> {
 mod tests {
     use std::time::Instant;
 
+    use axum::http::{HeaderMap, header::AUTHORIZATION};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
@@ -529,31 +492,47 @@ mod tests {
     };
 
     use super::*;
-    use crate::test_utils::{ChainFixture, FixtureNode};
+    use crate::{
+        BearerToken, EXPORT_TOKEN_ENV,
+        test_utils::{ChainFixture, FixtureNode},
+    };
 
     #[test]
     fn export_server_bearer_auth_and_redacted_debug() {
         let mut cfg = ExportServerConfig::default();
-        assert!(cfg.authorize(&HeaderMap::new()));
+        assert!(ArchiveServerConfig::authorize_headers(
+            cfg.auth_token.as_deref(),
+            &HeaderMap::new()
+        ));
 
         cfg.auth_token = Some("export-secret-token".to_string());
         let debug = format!("{cfg:?}");
         assert!(!debug.contains("export-secret-token"), "token redacted in Debug");
         assert!(debug.contains("<redacted>"));
 
-        assert!(!cfg.authorize(&HeaderMap::new()));
+        let transport = cfg.transport_config();
+        assert!(!transport.authorize(&HeaderMap::new()));
+        assert!(!ArchiveServerConfig::authorize_headers(
+            cfg.auth_token.as_deref(),
+            &HeaderMap::new()
+        ));
         let mut bad = HeaderMap::new();
         bad.insert(AUTHORIZATION, "Bearer wrong".parse().unwrap());
-        assert!(!cfg.authorize(&bad));
+        assert!(!transport.authorize(&bad));
+        assert!(!ArchiveServerConfig::authorize_headers(cfg.auth_token.as_deref(), &bad));
         let mut good = HeaderMap::new();
         good.insert(AUTHORIZATION, "Bearer export-secret-token".parse().unwrap());
-        assert!(cfg.authorize(&good));
+        assert!(transport.authorize(&good));
+        assert!(ArchiveServerConfig::authorize_headers(cfg.auth_token.as_deref(), &good));
 
         cfg.auth_token = Some(String::new());
         let mut empty = HeaderMap::new();
         empty.insert(AUTHORIZATION, "Bearer ".parse().unwrap());
-        assert!(!cfg.authorize(&empty), "empty configured token fails closed");
-        assert!(ExportServerConfig::parse_env_token(Some(String::new())).is_err());
+        assert!(
+            !ArchiveServerConfig::authorize_headers(cfg.auth_token.as_deref(), &empty),
+            "empty configured token fails closed"
+        );
+        assert!(BearerToken::parse_env(EXPORT_TOKEN_ENV, Some(String::new())).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
