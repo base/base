@@ -247,32 +247,36 @@ async fn until(mut done: impl FnMut() -> bool) -> bool {
     false
 }
 
-/// The process's metrics, recorded from the first call on.
-fn metrics() -> &'static Snapshotter {
-    static SNAPSHOTTER: OnceLock<Snapshotter> = OnceLock::new();
-    SNAPSHOTTER.get_or_init(|| {
+/// The process's counters, recorded from the first call on, each the sum of every snapshot
+/// taken: a snapshot resets every counter it reads, and the tests run in parallel, so each
+/// test reads the counters of its own copies from these sums.
+fn metrics() -> &'static Mutex<(Snapshotter, HashMap<CompositeKey, u64>)> {
+    static COUNTERS: OnceLock<Mutex<(Snapshotter, HashMap<CompositeKey, u64>)>> = OnceLock::new();
+    COUNTERS.get_or_init(|| {
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
         recorder.install().unwrap();
-        snapshotter
+        Mutex::new((snapshotter, HashMap::new()))
     })
 }
 
 /// The counter `name` with `labels`, or 0.
 fn counter(name: &str, labels: &[(&str, &str)]) -> u64 {
-    metrics()
-        .snapshot()
-        .into_vec()
-        .into_iter()
-        .find_map(|(key, _, _, value): (CompositeKey, _, _, DebugValue)| {
+    let mut counters = metrics().lock().unwrap();
+    for (key, _, _, value) in counters.0.snapshot().into_vec() {
+        if let DebugValue::Counter(value) = value {
+            *counters.1.entry(key).or_default() += value;
+        }
+    }
+    counters
+        .1
+        .iter()
+        .find_map(|(key, value)| {
             let key_labels: Vec<_> = key.key().labels().map(|l| (l.key(), l.value())).collect();
             let matches = key.kind() == MetricKind::Counter
                 && key.key().name() == name
                 && labels.iter().all(|label| key_labels.contains(label));
-            match value {
-                DebugValue::Counter(value) if matches => Some(value),
-                _ => None,
-            }
+            matches.then_some(*value)
         })
         .unwrap_or(0)
 }
@@ -666,13 +670,17 @@ async fn a_copy_answering_an_http_error_loses_the_batch_rather_than_retrying_it(
     let url: Url = format!("http://{addr}").parse().unwrap();
     let label = format!("127.0.0.1:{}", addr.port());
     metrics();
+    // A call time long enough that a slow answer under load is not taken for a timeout.
+    let limits = Limits { request: Duration::from_secs(5), ..LIMITS };
     let ingress =
-        ingress_with(CHAIN_ID, vec![leader.url()], vec![url], LIMITS, ValiditySignatureMode::Off)
+        ingress_with(CHAIN_ID, vec![leader.url()], vec![url], limits, ValiditySignatureMode::Off)
             .await;
 
     send(&connect(&ingress), &tx(0)).await.unwrap();
     let dropped = || counter("ingress.dropped_total", &[("copy", &label), ("kind", "transport")]);
-    assert!(until(|| dropped() == 1).await, "dropped once, not retried");
+    assert!(until(|| dropped() == 1).await, "dropped once");
+    tokio::time::sleep(LIMITS.ping * 5).await;
+    assert_eq!(dropped(), 1, "not retried by the pings since");
     wrong.abort();
 }
 
