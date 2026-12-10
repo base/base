@@ -38,6 +38,7 @@ use revm::{
     Database,
     context::Block,
     context_interface::{Cfg, result::ResultAndState},
+    primitives::BLOCK_HASH_HISTORY,
 };
 use revm_inspectors::transfer::TransferInspector;
 
@@ -383,8 +384,26 @@ where
                     return Err(EthApiError::InternalEthError.into());
                 }
                 let overrides = this.forecast_overrides(forecast, &mut db, overrides)?;
+                let state_block = evm_env.block_env.number().saturating_to::<u64>();
+                let pinned_hashes =
+                    overrides.block.as_ref().and_then(|block| block.block_hash.clone());
                 let (evm_env, tx_env) =
                     this.prepare_call_env(evm_env, request, &mut db, overrides)?;
+                let call_block = evm_env.block_env.number().saturating_to::<u64>();
+                // A block-number override can let `BLOCKHASH` reach blocks above the selected
+                // state. The historical state provider only sees those blocks once they are
+                // persisted, so hide them consistently, as for blocks that do not exist.
+                // Caller-supplied block hashes still take precedence.
+                let first_hidden = state_block
+                    .saturating_add(1)
+                    .max(call_block.saturating_sub(BLOCK_HASH_HISTORY));
+                let hidden: BTreeMap<u64, B256> = (first_hidden..call_block)
+                    .filter(|number| {
+                        pinned_hashes.as_ref().is_none_or(|pinned| !pinned.contains_key(number))
+                    })
+                    .map(|number| (number, B256::ZERO))
+                    .collect();
+                db.override_block_hashes(hidden);
                 this.transact(&mut db, evm_env, tx_env)
             })
             .await;
@@ -545,9 +564,11 @@ mod tests {
     use std::sync::Arc;
 
     use alloy_consensus::Header;
+    use alloy_primitives::{Address, Bytes, address, b256};
+    use alloy_rpc_types_eth::{TransactionRequest, state::AccountOverride};
     use base_common_chains::BaseUpgrade;
-    use base_common_consensus::BasePrimitives;
-    use base_common_rpc_types::BaseRpcTypes;
+    use base_common_consensus::{BaseBlock, BasePrimitives};
+    use base_common_rpc_types::{BaseRpcTypes, BaseTransactionRequest};
     use base_execution_chainspec::BaseChainSpecBuilder;
     use base_execution_evm::BaseEvmConfig;
     use base_execution_txpool::BasePooledTransaction;
@@ -598,6 +619,76 @@ mod tests {
         .with_rpc_converter(converter)
         .build_inner();
         BaseEthApi::new(inner, None, U256::ZERO, base_time)
+    }
+
+    /// Returns `BLOCKHASH(number)` from `eth_call` at block 5 with the block number overridden
+    /// to 12, against a provider that knows the headers of blocks 0 through 12.
+    async fn historical_blockhash(number: u64, block_hashes: Option<BTreeMap<u64, B256>>) -> B256 {
+        const READER: Address = address!("0x000000000000000000000000000000000000c0de");
+        // PUSH1 0, CALLDATALOAD, BLOCKHASH, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN
+        const BLOCKHASH_READER: [u8; 12] =
+            [0x60, 0x00, 0x35, 0x40, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+
+        let api = test_api();
+        for block in 0..=12 {
+            let header = SealedHeader::seal_slow(Header { number: block, ..Default::default() });
+            api.provider().add_block(
+                header.hash(),
+                BaseBlock { header: header.unseal(), body: Default::default() },
+            );
+        }
+        let request: BaseTransactionRequest = TransactionRequest {
+            to: Some(READER.into()),
+            input: Bytes::from(B256::from(U256::from(number)).0).into(),
+            ..Default::default()
+        }
+        .into();
+        let state = StateOverride::from_iter([(
+            READER,
+            AccountOverride {
+                code: Some(Bytes::from_static(&BLOCKHASH_READER)),
+                ..Default::default()
+            },
+        )]);
+        let block = BlockOverrides {
+            number: Some(U256::from(12)),
+            block_hash: block_hashes,
+            ..Default::default()
+        };
+        let result = api
+            .transact_call_at(
+                request,
+                BlockId::number(5),
+                EvmOverrides::new(Some(state), Some(Box::new(block))),
+            )
+            .await
+            .expect("historical eth_call must succeed");
+        let output = result.result.output().expect("call must return data");
+        B256::from_slice(output)
+    }
+
+    /// Blocks above the call state stay hidden even when the provider can see them.
+    #[tokio::test]
+    async fn historical_call_hides_blocks_above_state() {
+        assert_eq!(historical_blockhash(8, None).await, B256::ZERO);
+        assert_eq!(historical_blockhash(11, None).await, B256::ZERO);
+    }
+
+    /// Blocks up to the call state keep resolving to their canonical hash.
+    #[tokio::test]
+    async fn historical_call_keeps_state_ancestor_hashes() {
+        for number in [4, 5] {
+            let expected = SealedHeader::seal_slow(Header { number, ..Default::default() }).hash();
+            assert_eq!(historical_blockhash(number, None).await, expected);
+        }
+    }
+
+    /// Caller-supplied block hashes still apply above the call state.
+    #[tokio::test]
+    async fn historical_call_keeps_block_hash_overrides() {
+        let pinned = b256!("0x1111111111111111111111111111111111111111111111111111111111111111");
+        let block_hashes = BTreeMap::from([(8, pinned)]);
+        assert_eq!(historical_blockhash(8, Some(block_hashes)).await, pinned);
     }
 
     /// Checks call validation before state loading at both literal boundary values.
