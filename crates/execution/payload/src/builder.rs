@@ -16,6 +16,7 @@ use alloy_rpc_types_engine::PayloadId;
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{BaseTransaction, DepositReceiptExt, Predeploys};
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
+use base_common_flz::tx_estimated_size_fjord_bytes;
 use base_common_rpc_types_engine::PayloadReady;
 use base_execution_base_tx::IntrinsicGas;
 use base_execution_txpool::{
@@ -1120,6 +1121,13 @@ where
             }
 
             let tx_uncompressed_size = sequencer_tx.encoded_bytes().len() as u64;
+            // The executor counts every non-deposit transaction against the block's DA
+            // footprint, so the pool's transactions must be checked against what these use.
+            let tx_da_size = if sequencer_tx.value().is_deposit() {
+                0
+            } else {
+                tx_estimated_size_fjord_bytes(sequencer_tx.encoded_bytes())
+            };
 
             // Convert the transaction to a [RecoveredTx]. This is
             // purely for the purposes of utilizing the `evm_config.tx_env`` function.
@@ -1175,8 +1183,9 @@ where
 
             info.cumulative_gas_used += gas_output.tx_gas_used();
             // Sequencer transactions cannot be skipped, so they count toward the uncompressed
-            // block size even when they alone exceed the limit.
+            // block size and the DA total even when they alone exceed a limit.
             info.cumulative_uncompressed_bytes += tx_uncompressed_size;
+            info.cumulative_da_bytes_used += tx_da_size;
             if let Some(usage) = pending_resource_usage {
                 resource_metering.apply_accounted_usage(
                     &tx_hash,

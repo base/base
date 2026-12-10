@@ -1,8 +1,10 @@
 //! Integration tests for the builder's data-availability limits.
 
+use alloy_eips::eip2718::Encodable2718;
+use alloy_primitives::Address;
 use alloy_provider::Provider;
 use base_builder_core::test_utils::{
-    BlockTransactionsExt, ChainDriverExt, TransactionBuilderExt, setup_test_instance,
+    BlockTransactionsExt, ChainDriverExt, ONE_ETH, TransactionBuilderExt, setup_test_instance,
 };
 
 /// This test ensures that the transaction size limit is respected and that a transaction
@@ -173,5 +175,46 @@ async fn da_footprint_fills_to_limit() -> eyre::Result<()> {
         "tx 11 should not fit in the block due to DA footprint limit"
     );
 
+    Ok(())
+}
+
+/// A signed non-deposit transaction in the payload attributes counts against the DA footprint,
+/// as the executor counts it: the pool fills only the room it leaves, and the payload builds.
+#[tokio::test]
+async fn da_footprint_counts_sequencer_transactions() -> eyre::Result<()> {
+    // Gas limit 400,000 and scalar 400 (JOVIAN_DATA): 1,000 DA bytes, ten transfers of the
+    // 100-byte floor. The sequencer's transfer takes one, the pool's fill the other nine.
+    let gas_limit = 400_000u64;
+    let rbuilder = setup_test_instance().await?;
+    let driver = rbuilder.driver().await?;
+    let accounts = driver.fund_accounts(13, ONE_ETH).await?;
+    let driver = driver.with_gas_limit(gas_limit);
+
+    let sequencer_tx = driver
+        .create_transaction()
+        .with_signer(&accounts[0])
+        .with_to(Address::random())
+        .with_value(1)
+        .with_gas_limit(21_000)
+        .build()
+        .await;
+    let mut pool_txs = Vec::new();
+    for signer in &accounts[1..] {
+        let tx = driver
+            .create_transaction()
+            .with_signer(signer)
+            .random_valid_transfer()
+            .with_gas_limit(21_000)
+            .send()
+            .await?;
+        pool_txs.push(*tx.tx_hash());
+    }
+
+    let block = driver.build_new_block_with_txs(vec![sequencer_tx.encoded_2718().into()]).await?;
+
+    assert!(block.includes(&sequencer_tx.tx_hash()), "the sequencer transaction is included");
+    assert_eq!(block.header.blob_gas_used, Some(gas_limit), "the DA footprint is full");
+    let included = pool_txs.iter().filter(|hash| block.includes(*hash)).count();
+    assert_eq!(included, 9, "the pool fills the room the sequencer transaction leaves");
     Ok(())
 }

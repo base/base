@@ -720,6 +720,33 @@ async fn once_on_a_transaction_over_the_da_limit_waits_for_it_to_rise() -> eyre:
     Ok(())
 }
 
+/// A signed non-deposit transaction in the payload attributes counts against the DA footprint,
+/// as the executor counts it: the pool fills only the room it leaves, and the payload builds.
+#[tokio::test]
+async fn once_on_a_sequencer_transaction_counts_against_the_da_footprint() -> eyre::Result<()> {
+    // Gas limit 400,000 and scalar 400 (JOVIAN_DATA): 1,000 DA bytes, ten transfers of the
+    // 100-byte floor. The sequencer's transfer takes one, the pool's fill the other nine.
+    const GAS_LIMIT: u64 = 400_000;
+    let (instance, _, _) = instance(MempoolFlag::On).await?;
+    let driver = instance.driver().await?;
+    let accounts = driver.fund_accounts(13, ONE_ETH).await?;
+    let driver = driver.with_gas_limit(GAS_LIMIT);
+    let mut txs = Vec::new();
+    for signer in &accounts {
+        let tx = driver.create_transaction().with_signer(signer).with_gas_limit(21_000);
+        txs.push(tx.with_to(Address::random()).with_value(1).build().await);
+    }
+    let (sequencer_tx, pool_txs) = txs.split_first().expect("13 transactions");
+    let hashes = submit(&driver, pool_txs.iter().map(|tx| (tx, Vec::new())).collect()).await?;
+
+    let block = driver.build_new_block_with_txs(vec![sequencer_tx.encoded_2718().into()]).await?;
+
+    assert!(block.transactions.hashes().any(|hash| hash == sequencer_tx.tx_hash()));
+    assert_eq!(block.header.blob_gas_used, Some(GAS_LIMIT), "the DA footprint is full");
+    assert_eq!(included(&block, &hashes).len(), 9, "the pool fills the room it leaves");
+    Ok(())
+}
+
 /// A transaction that reserves more gas than one payload's gas limit is left out and stays
 /// pooled: the limit comes with each payload, and the next one with room includes it.
 #[tokio::test]
