@@ -4,8 +4,13 @@
 //! The pool holds 10,000 regular transactions (2,000 accounts, 5 nonces each) and 1,000
 //! validity transactions that watch 64 storage slots, about the shape of a busy pool. Pools are
 //! built in setup, so only the measured operation is timed.
+//!
+//! Two worst cases are measured apart: admission on a full pool where an eviction scans as far
+//! as it may (`admit_full_scan`, with the scan bound and without), and the work of one account
+//! with many charges (`account_charges`): admitting its next transaction, and one balance write
+//! that flips half of them.
 
-use std::hint::black_box;
+use std::{hint::black_box, num::NonZeroUsize};
 
 use alloy_primitives::{Address, U256};
 use base_mempool::{
@@ -167,5 +172,124 @@ fn bench_ready(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_admit, bench_extend, bench_ready);
+/// Newcomers to the full-pool scans: each outbids every pooled transaction.
+const SCAN_NEWCOMERS: u64 = 100;
+
+/// Admission on a full pool of about 100k transactions that all rank the same, so the lowest
+/// is anywhere: 100k accounts of one transaction, or 1,560 accounts of 64. Each newcomer evicts;
+/// with the scan bound at 1,024 entries and without one.
+fn bench_admit_full_scan(c: &mut Criterion) {
+    let mut group = c.benchmark_group("admit_full_scan");
+    group.sample_size(10);
+    group.throughput(Throughput::Elements(SCAN_NEWCOMERS));
+    for (shape, accounts, nonces) in [("one_rank_100k", 100_000, 1), ("lanes_1560x64", 1_560, 64)] {
+        let mut world = World::new();
+        let rich = AccountState { balance: U256::from(u64::MAX), ..Default::default() };
+        world.accounts.extend((0..accounts + SCAN_NEWCOMERS).map(|i| (address(i), rich)));
+        let txs: Vec<TestTx> = (0..accounts)
+            .flat_map(|account| {
+                (0..nonces).map(move |nonce| {
+                    TestTx::new(account * nonces + nonce, address(account), nonce)
+                })
+            })
+            .collect();
+        let newcomers: Vec<TestTx> = (0..SCAN_NEWCOMERS)
+            .map(|i| {
+                let mut tx = TestTx::new(accounts * nonces + i, address(accounts + i), 0);
+                tx.max_fee = 200;
+                tx.tip = 50;
+                tx
+            })
+            .collect();
+        for (bound, scan) in [("bound_1024", 1_024), ("unbounded", usize::MAX)] {
+            let config = Config {
+                regular: BudgetLimits {
+                    max_count: (accounts * nonces) as usize,
+                    max_bytes: usize::MAX,
+                },
+                max_account_txs: NonZeroUsize::new(nonces as usize).unwrap(),
+                max_eviction_scan: scan,
+                ..Config::default()
+            };
+            group.bench_function(format!("{shape}/{bound}"), |b| {
+                b.iter_batched(
+                    || {
+                        let pool = filled(config, &world, &txs);
+                        (pool, newcomers.iter().map(|tx| world.check(tx)).collect::<Vec<_>>())
+                    },
+                    |(mut pool, newcomers)| {
+                        for checked in newcomers {
+                            black_box(pool.admit(checked));
+                        }
+                        pool
+                    },
+                    BatchSize::PerIteration,
+                );
+            });
+        }
+    }
+    group.finish();
+}
+
+/// One account with `n` pooled transactions, in 16 to 16k: admitting its next one with funds for
+/// all and with funds for half, and one balance write that takes it from funds for all to funds
+/// for half, flipping half of its transactions. The account cap is `n + 1`.
+fn bench_account_charges(c: &mut Criterion) {
+    let mut group = c.benchmark_group("account_charges");
+    group.sample_size(10);
+    for n in [16u64, 256, 1_024, 4_096, 16_384] {
+        let txs: Vec<TestTx> = (0..=n).map(|nonce| TestTx::new(nonce, address(0), nonce)).collect();
+        let cost = U256::from(txs[0].gas) * U256::from(txs[0].max_fee);
+        let config = Config {
+            max_account_txs: NonZeroUsize::new(n as usize + 1).unwrap(),
+            ..Config::default()
+        };
+        let world_with = |covered: u64| {
+            let mut world = World::new();
+            let state = AccountState { balance: cost * U256::from(covered), ..Default::default() };
+            world.accounts.insert(address(0), state);
+            world
+        };
+        for (funding, covered) in [("funded", n + 1), ("half_funded", n / 2)] {
+            let world = world_with(covered);
+            group.bench_function(format!("admit/{n}/{funding}"), |b| {
+                b.iter_batched(
+                    || (filled(config, &world, &txs[..n as usize]), world.check(&txs[n as usize])),
+                    |(mut pool, next)| {
+                        black_box(pool.admit(next));
+                        pool
+                    },
+                    BatchSize::PerIteration,
+                );
+            });
+        }
+        let mut world = world_with(n + 1);
+        let pool_world = world.clone();
+        let mut edits = Edits::default();
+        let half = AccountState { balance: cost * U256::from(n / 2), ..world.account(address(0)) };
+        edits.accounts.push((address(0), half));
+        let block = world.extend(edits);
+        let env = world.env;
+        group.bench_function(format!("balance_write/{n}"), |b| {
+            b.iter_batched(
+                || filled(config, &pool_world, &txs[..n as usize]),
+                |mut pool| {
+                    black_box(pool.extend(&block, env));
+                    pool
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_admit,
+    bench_extend,
+    bench_ready,
+    bench_admit_full_scan,
+    bench_account_charges
+);
 criterion_main!(benches);

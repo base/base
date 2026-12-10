@@ -35,11 +35,17 @@ thiserror.workspace = true
 
 [dev-dependencies]
 base-mempool-check = { path = ".", features = ["test-utils"] }
+criterion.workspace = true
 alloy-signer.workspace = true
 alloy-signer-local.workspace = true
 
 [[test]]
 name = "check"
+required-features = ["test-utils"]
+
+[[bench]]
+name = "check"
+harness = false
 required-features = ["test-utils"]
 
 [features]
