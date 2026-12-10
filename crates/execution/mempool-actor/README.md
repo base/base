@@ -19,9 +19,10 @@ gets no pool transactions, and the pool stays where it is. A canonical head a re
 the change that replaced it.
 
 - **Actor.** The only writer of pool state. Its mailbox has one queue per message and it takes
-  one message at a time, by priority: Build, Chain, Report, Rechecked, Admit, Audit. A build
-  waits behind the message in progress: one batch of admissions or rechecks (at most 100
-  transactions), or the blocks to apply. It never waits on I/O: blocks come from the node's
+  one message at a time, by priority: Stop, Report, Build, Chain, Rechecked, Admit, Audit. A
+  build's report comes before the next build or block queued with it. A build waits behind
+  the message in progress: one batch of admissions or rechecks (at most 100 transactions), or
+  the blocks to apply. It never waits on I/O: blocks come from the node's
   memory, state is read by the workers.
 - **Check workers.** `Mempool::submit` first answers `Held` at once for a transaction the
   read table holds, so a resubmission, a reload from a peer or a replay costs a hash lookup.
@@ -55,9 +56,10 @@ the change that replaced it.
   `key`: the lanes' first Parked transactions that a write to `key` can make Ready, each with
   the truth of its conditions at the pool's head, served only to a build on that head.
   `Waiters::wake` returns each at most once per build. A build ends with one `Mempool::report`,
-  filed at its parent before the next build or block: the pool removes the transactions it
-  refused, and stops waking those it woke whose conditions did not hold until they have been
-  Ready at a head.
+  filed at its parent if the pool is still there, before any build or block queued when it
+  arrives (one already in progress does not wait for it): the pool removes the transactions
+  it refused, and stops waking those it woke whose conditions did not hold until they have
+  been Ready at a head.
 - **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a
   table only the actor writes, from the pool's effects, before it answers an admission.
   `Mempool::page` reads it for a peer that loads this pool: transactions by hash, until a
