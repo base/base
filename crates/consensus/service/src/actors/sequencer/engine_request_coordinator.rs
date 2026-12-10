@@ -807,7 +807,7 @@ where
                                 if block_gap
                                     .is_some_and(|gap| gap > 0 && gap <= max_external_unsafe_gap)
                                 {
-                                    info!(
+                                    debug!(
                                         target: "engine",
                                         block_number,
                                         block_hash = %envelope.execution_payload.block_hash(),

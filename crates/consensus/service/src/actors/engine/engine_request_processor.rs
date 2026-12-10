@@ -372,7 +372,7 @@ where
 
     /// Enqueues an externally received unsafe payload.
     pub fn handle_external_unsafe_l2_block(&mut self, envelope: BaseExecutionPayloadEnvelope) {
-        info!(
+        debug!(
             target: "engine",
             block_number = envelope.execution_payload.block_number(),
             block_hash = %envelope.execution_payload.block_hash(),
@@ -524,8 +524,7 @@ where
     async fn send_derivation_actor_safe_head_if_updated(&mut self) -> Result<(), EngineError> {
         let engine_safe_head = self.engine.state().sync_state.safe_head();
         if engine_safe_head == self.last_safe_head_sent {
-            info!(target: "engine", safe_head = engine_safe_head.block_info.number, "Safe head unchanged");
-            debug!(target: "engine", safe_head = ?engine_safe_head, "unchanged safe head");
+            debug!(target: "engine", safe_head = ?engine_safe_head, "Safe head unchanged");
             // This was already sent, so do not send it.
             return Ok(());
         }
@@ -535,7 +534,6 @@ where
             EngineError::ChannelClosed
         })?;
 
-        info!(target: "engine", safe_head = engine_safe_head.block_info.number, "Attempted L2 Safe Head Update");
         debug!(target: "engine", safe_head = ?engine_safe_head, "Attempted L2 Safe Head Update");
         self.last_safe_head_sent = engine_safe_head;
 
