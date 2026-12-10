@@ -1,6 +1,6 @@
 //! Configuration types and validation for the proposer.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{fmt, net::SocketAddr, num::NonZeroUsize, time::Duration};
 
 use alloy_primitives::Address;
 use base_cli_utils::{LogConfig, MetricsConfig};
@@ -11,7 +11,6 @@ use url::Url;
 use crate::cli::Cli;
 
 /// Validated proposer configuration.
-#[derive(Debug)]
 pub struct ProposerConfig {
     /// Dry-run mode: source proofs but do not submit transactions onchain.
     pub dry_run: bool,
@@ -52,10 +51,42 @@ pub struct ProposerConfig {
     /// `None` when running in dry-run mode.
     pub tx_manager: Option<base_tx_manager::TxManagerConfig>,
     /// Maximum number of concurrent RPC calls during the recovery scan.
-    pub recovery_scan_concurrency: usize,
+    pub recovery_scan_concurrency: NonZeroUsize,
+}
+
+impl fmt::Debug for ProposerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProposerConfig")
+            .field("dry_run", &self.dry_run)
+            .field("prover_rpc", &Self::redacted_url(&self.prover_rpc))
+            .field("l1_eth_rpc", &Self::redacted_url(&self.l1_eth_rpc))
+            .field("l2_eth_rpc", &Self::redacted_url(&self.l2_eth_rpc))
+            .field("anchor_state_registry_addr", &self.anchor_state_registry_addr)
+            .field("dispute_game_factory_addr", &self.dispute_game_factory_addr)
+            .field("game_type", &self.game_type)
+            .field("poll_interval", &self.poll_interval)
+            .field("rpc_timeout", &self.rpc_timeout)
+            .field("rollup_rpc", &Self::redacted_url(&self.rollup_rpc))
+            .field("skip_tls_verify", &self.skip_tls_verify)
+            .field("log", &self.log)
+            .field("metrics", &self.metrics)
+            .field("health_addr", &self.health_addr)
+            .field("admin_addr", &self.admin_addr)
+            .field("retry", &self.retry)
+            .field("signing", &self.signing)
+            .field("tx_manager", &self.tx_manager)
+            .field("recovery_scan_concurrency", &self.recovery_scan_concurrency)
+            .finish()
+    }
 }
 
 impl ProposerConfig {
+    /// Returns an origin-only representation of `url` (`scheme://host[:port]`)
+    /// so credentials, path API keys, and query parameters are never logged.
+    pub fn redacted_url(url: &Url) -> String {
+        url.origin().ascii_serialization()
+    }
+
     /// Create a validated configuration from CLI arguments.
     pub fn from_cli(cli: Cli) -> Result<Self> {
         let Cli { proposer, logging, metrics, health, admin } = cli;
@@ -151,7 +182,7 @@ impl ProposerConfig {
             ),
             signing,
             tx_manager,
-            recovery_scan_concurrency: proposer.recovery_scan_concurrency.get(),
+            recovery_scan_concurrency: proposer.recovery_scan_concurrency,
         })
     }
 }
@@ -206,7 +237,7 @@ mod tests {
         assert!(!config.dry_run);
         assert_eq!(config.game_type, 1);
         assert_eq!(config.retry.max_attempts, Some(7));
-        assert_eq!(config.recovery_scan_concurrency, 4);
+        assert_eq!(config.recovery_scan_concurrency, NonZeroUsize::new(4).unwrap());
         assert_eq!(config.admin_addr.unwrap().port(), 8545);
         assert!(matches!(config.signing, Some(base_tx_manager::SignerConfig::Local { .. })));
         assert!(config.tx_manager.is_some());
@@ -322,5 +353,65 @@ mod tests {
         assert!(config.dry_run);
         assert!(config.signing.is_none());
         assert!(config.tx_manager.is_none());
+    }
+
+    #[test]
+    fn test_redacted_url_strips_userinfo_path_and_query() {
+        for (raw, expected) in [
+            (
+                "https://user:secret@rpc.example.com:8545/v2/api-key?token=xyz#frag",
+                "https://rpc.example.com:8545",
+            ),
+            ("https://rpc.example.com/v2/api-key?api_key=123", "https://rpc.example.com"),
+            ("http://127.0.0.1:8545/secret?key=val", "http://127.0.0.1:8545"),
+            ("http://[::1]:8545/secret", "http://[::1]:8545"),
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert_eq!(ProposerConfig::redacted_url(&url), expected);
+        }
+    }
+
+    #[test]
+    fn test_config_debug_redacts_rpc_urls() {
+        let mut cli = minimal_cli();
+        cli.proposer.prover_rpc =
+            Url::parse("https://u1:p1@prover.example.com:8080/prover-key?k=v1").unwrap();
+        cli.proposer.l1_eth_rpc =
+            Url::parse("https://u2:p2@l1.example.com:8545/l1-key?k=v2").unwrap();
+        cli.proposer.l2_eth_rpc =
+            Url::parse("https://u3:p3@l2.example.com:9545/l2-key?k=v3").unwrap();
+        cli.proposer.rollup_rpc =
+            Url::parse("https://u4:p4@rollup.example.com:7545/rollup-key?k=v4").unwrap();
+        let config = ProposerConfig::from_cli(cli).unwrap();
+        let debug = format!("{config:?}");
+
+        for origin in [
+            "https://prover.example.com:8080",
+            "https://l1.example.com:8545",
+            "https://l2.example.com:9545",
+            "https://rollup.example.com:7545",
+        ] {
+            assert!(debug.contains(origin), "missing origin {origin} in {debug}");
+        }
+        for secret in [
+            "u1",
+            "p1",
+            "prover-key",
+            "v1",
+            "u2",
+            "p2",
+            "l1-key",
+            "v2",
+            "u3",
+            "p3",
+            "l2-key",
+            "v3",
+            "u4",
+            "p4",
+            "rollup-key",
+            "v4",
+        ] {
+            assert!(!debug.contains(secret), "leaked {secret} in {debug}");
+        }
     }
 }

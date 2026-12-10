@@ -6,6 +6,7 @@
 //! [`ProposerDriverControl`] trait for the admin JSON-RPC server.
 
 use std::{
+    num::NonZeroUsize,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -27,13 +28,15 @@ use crate::pipeline::ProvingPipeline;
 // Core types
 // ---------------------------------------------------------------------------
 
+const DEFAULT_RECOVERY_SCAN_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+
 /// Driver configuration.
 #[derive(Debug, Clone)]
 pub struct DriverConfig {
     /// Polling interval for new blocks.
     pub poll_interval: Duration,
     /// Maximum number of concurrent RPC calls during the recovery scan.
-    pub recovery_scan_concurrency: usize,
+    pub recovery_scan_concurrency: NonZeroUsize,
     /// Optional maximum duration for a single inline submit (validation + L1
     /// transaction). `None` disables the outer pipeline timeout.
     pub submit_timeout: Option<Duration>,
@@ -55,7 +58,7 @@ impl Default for DriverConfig {
     fn default() -> Self {
         Self {
             poll_interval: Duration::from_secs(12),
-            recovery_scan_concurrency: 8,
+            recovery_scan_concurrency: DEFAULT_RECOVERY_SCAN_CONCURRENCY,
             submit_timeout: None,
             game_type: 0,
             proposer_address: Address::ZERO,
@@ -237,7 +240,6 @@ mod tests {
         let config = DriverConfig {
             poll_interval: Duration::from_secs(3600),
             submit_timeout: Some(std::time::Duration::from_secs(60)),
-            recovery_scan_concurrency: 8,
             ..Default::default()
         };
         let intervals = test_fixed_interval_resolver(512, 512);
