@@ -478,6 +478,46 @@ async fn a_candidate_carries_its_conditions_on_state() {
     stop(mempool, threads);
 }
 
+/// A view keeps the conditions as they were at its parent: a block that falsifies one after the
+/// handoff changes the pool's copy, not the view's.
+#[tokio::test]
+async fn a_held_view_keeps_its_conditions_when_the_pool_moves() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let slot = StorageSlot { address: CONTRACT, slot: U256::from(3) };
+    let guarded = with_predicates(
+        transfer(&signer(0), 0, 2 * GWEI, 2 * GWEI),
+        vec![
+            Predicate::Storage {
+                address: CONTRACT,
+                slot: slot.slot,
+                mask: U256::MAX,
+                op: Op::Eq,
+                value: U256::ZERO,
+            },
+            EXPIRY,
+        ],
+    );
+    assert_eq!(submit_one(&mempool, &guarded).await, Verdict::Held);
+    let held = view(&mempool, &chain, chain.tip_hash());
+    assert_eq!(held.txs.len(), 1);
+
+    let next = chain.child(chain.tip_hash(), Vec::new(), move |state| {
+        state.set_storage(CONTRACT, slot.slot, U256::from(1));
+    });
+    advance(&mempool, &chain, next);
+    wait_for("the condition to fail", || status(&mempool, &guarded) == Some(Status::Parked));
+
+    assert_eq!(held.txs[0].preds().count(), 1);
+    assert!(held.txs[0].preds().all(|(_, holds)| holds), "the view keeps the truth at its parent");
+    assert!(view(&mempool, &chain, next).txs.is_empty());
+    let woken = mempool.waiters(Key::Storage(slot), next).wake(U256::from(1), U256::ZERO);
+    let [record] = &woken[..] else { panic!("one waiter: {woken:?}") };
+    assert_eq!(record.hash, hash_of(&guarded));
+    assert!(record.preds().all(|(_, holds)| !holds), "the pool sees the new value");
+    stop(mempool, threads);
+}
+
 /// reth can start a build on a canonical ancestor it no longer holds in memory: that build gets
 /// no pool transactions, the pool stays at its head, and the next build there works.
 #[tokio::test]
