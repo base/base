@@ -1030,8 +1030,9 @@ where
 
     /// Journals a validity-gated candidate that passed its predicates but that the build left
     /// out for `reason`: `BUILDER_REJECTED` if it is `permanent`, refused for good, and
-    /// `BUILDER_DEFERRED` otherwise, since a later build may still include it. With no
-    /// `BUILDER_CONSIDERED`, this is the only builder event such a candidate gets.
+    /// `BUILDER_DEFERRED` otherwise, since a later build may still include it. Both carry the
+    /// `reason` and its `detail`. With no `BUILDER_CONSIDERED`, this is the only builder event
+    /// such a candidate gets.
     pub fn emit_validity_left_out(
         &self,
         tx_hash: TxHash,
@@ -1060,6 +1061,7 @@ where
                 consideration_index,
                 {
                     "defer_reason" => reason,
+                    "defer_detail" => detail,
                 }
             );
         }

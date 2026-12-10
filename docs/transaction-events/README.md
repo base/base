@@ -327,11 +327,14 @@ candidates. A candidate whose predicates pass but which the build then leaves
 out gets `BUILDER_REJECTED` when it is refused for good (`data.permanent` is
 always `true`): the EVM refused it in the mempool's build, its nonce is already
 used, or resource metering excludes it for good. It gets `BUILDER_DEFERRED`,
-with the reason in `data.defer_reason`, when a later build may still include
-it: block gas, DA or size limits, resource metering for this block, the
-coinbase tip, a failed state read, or an EVM refusal the legacy pool keeps.
-Such a candidate is deferred again on each build that leaves it out, so the
-same reason repeats until it is included or removed. A candidate
+with the reason in `data.defer_reason` and its detail in `data.defer_detail`,
+when a later build may still include it: block gas, DA or size limits,
+resource metering for this block, the coinbase tip, a failed state read, or an
+EVM refusal the legacy pool keeps. Such a candidate is deferred again on each
+build that reaches it and leaves it out, so the same reason repeats until it is
+included or removed. The mempool's build stops once the smallest transaction
+no longer fits the block, so the candidates behind that point get no event from
+that build. A candidate
 the builder parks gets no event, whether its predicate is not satisfied or
 the build had already spent its time budget for evaluating validity
 predicates. Parking is the most frequent builder decision and almost never

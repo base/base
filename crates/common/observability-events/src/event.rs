@@ -192,7 +192,7 @@ pub enum TransactionEventType {
     #[serde(rename = "BUILDER_REJECTED")]
     BuilderRejected,
     /// The builder left a transaction out of a payload for a reason a later payload may not
-    /// have, such as block limits; `data.defer_reason` says which.
+    /// have, such as block limits; `data.defer_reason` says which, and `data.defer_detail` how.
     #[serde(rename = "BUILDER_DEFERRED")]
     BuilderDeferred,
     /// The builder discarded a transaction that can no longer become valid.

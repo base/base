@@ -660,6 +660,7 @@ mod tests {
         database::{InMemoryDB, TransitionState},
         state::AccountInfo,
     };
+    use serde_json::{Value, json};
     use tokio::runtime::Runtime;
 
     use super::tx_estimated_size_fjord_bytes;
@@ -691,6 +692,14 @@ mod tests {
                 with_predicates(transfer(&signer(2), 0, 10 * GWEI, 1), vec![EXPIRY]),
             ];
             Self { ctx: Self::context(gas_limit), txs, funded: vec![0, 1, 2] }
+        }
+
+        /// One validity-gated transfer on a block with room for ten transfers, its sender funded
+        /// in the block's state if `funded`.
+        fn lone_validity(funded: bool) -> Self {
+            let txs = vec![with_predicates(transfer(&signer(0), 0, 10 * GWEI, 1), vec![EXPIRY])];
+            let funded = if funded { vec![0] } else { Vec::new() };
+            Self { ctx: Self::context(10 * TRANSFER_GAS), txs, funded }
         }
 
         /// A Denim payload context whose block has `gas_limit`, with no transaction type newer
@@ -784,6 +793,26 @@ mod tests {
             .collect()
     }
 
+    /// The type and data of each event the builder journaled for `tx`, without the parent hash.
+    fn journal_of(
+        events: &[TransactionEvent],
+        tx: &Submission,
+    ) -> Vec<(TransactionEventType, Value)> {
+        let hash = hash_of(tx);
+        events
+            .iter()
+            .filter(|event| {
+                event.producer == TransactionEventProducer::BaseBuilder
+                    && event.tx_hash == Some(hash)
+            })
+            .map(|event| {
+                let mut data = event.data.clone();
+                assert!(data.remove("parent_hash").is_some());
+                (event.event_type, Value::Object(data))
+            })
+            .collect()
+    }
+
     /// The estimated compressed size of each of `txs`, which counts toward the block's DA limit.
     fn da_sizes(txs: &[Submission]) -> Vec<u64> {
         txs.iter().map(|tx| tx_estimated_size_fjord_bytes(&tx.raw)).collect()
@@ -830,5 +859,44 @@ mod tests {
 
         assert_eq!(included, 3);
         assert_eq!(events_of(&events, &validity), [TransactionEventType::BuilderAccepted]);
+    }
+
+    /// A validity candidate the block has no room for now is journaled as deferred, with the
+    /// reason and its detail.
+    #[test]
+    fn a_validity_candidate_left_out_for_now_is_deferred_with_its_detail() {
+        let mut build = Build::lone_validity(true);
+        build.ctx.builder_config.max_uncompressed_block_size = Some(1);
+        let validity = build.txs[0].clone();
+
+        let (included, events) = build.run();
+
+        assert_eq!(included, 0);
+        let data = json!({
+            "builder_mode": "native",
+            "source_queue": "txpool_best",
+            "defer_reason": "block_uncompressed_size_exceeded",
+            "defer_detail": "transaction does not fit the remaining uncompressed block size budget",
+        });
+        assert_eq!(journal_of(&events, &validity), [(TransactionEventType::BuilderDeferred, data)]);
+    }
+
+    /// A validity candidate the EVM refuses is journaled as rejected for good.
+    #[test]
+    fn a_validity_candidate_the_evm_refuses_is_rejected() {
+        let build = Build::lone_validity(false);
+        let validity = build.txs[0].clone();
+
+        let (included, events) = build.run();
+
+        assert_eq!(included, 0);
+        let data = json!({
+            "builder_mode": "native",
+            "source_queue": "txpool_best",
+            "rejection_reason": "invalid_transaction",
+            "rejection_detail": "transaction failed EVM validation",
+            "permanent": true,
+        });
+        assert_eq!(journal_of(&events, &validity), [(TransactionEventType::BuilderRejected, data)]);
     }
 }
