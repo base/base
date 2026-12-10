@@ -380,8 +380,8 @@ pub struct ArchiveServerState<S: ArchiveStore> {
     pub config: ArchiveServerConfig,
     /// Lazily opened standalone [`ArchiveReader`].
     pub reader: OnceCell<Arc<ArchiveReader<S, NoNodeState>>>,
-    /// Timestamp of the last failed lazy open attempt.
-    pub open_failed_at: Mutex<Option<Instant>>,
+    /// Timestamp and original error of the last failed lazy open attempt.
+    pub open_failed_at: Mutex<Option<(Instant, ArchiveError)>>,
     /// Concurrency limiter shared across all data endpoints.
     pub concurrency: Arc<Semaphore>,
 }
@@ -397,15 +397,14 @@ impl<S: ArchiveStore> fmt::Debug for ArchiveServerState<S> {
 }
 
 impl<S: ArchiveStore> ArchiveServerState<S> {
-    /// Fails fast when an open attempt failed within [`ArchiveServerConfig::retry_after`].
+    /// Fails fast with the original open error when an open attempt failed within
+    /// [`ArchiveServerConfig::retry_after`].
     pub fn check_open_backoff(&self) -> Result<(), ArchiveError> {
-        if let Some(at) = *self.open_failed_at.lock().unwrap_or_else(PoisonError::into_inner)
+        if let Some((at, err)) =
+            &*self.open_failed_at.lock().unwrap_or_else(PoisonError::into_inner)
             && at.elapsed() < self.config.retry_after
         {
-            return Err(ArchiveError::store(
-                "open",
-                "standalone archive reader failed to open recently",
-            ));
+            return Err(err.clone());
         }
         Ok(())
     }
@@ -442,7 +441,7 @@ impl<S: ArchiveStore> ArchiveServerState<S> {
                     Err(err) => {
                         warn!(error = %err, "standalone archive reader failed to open");
                         *self.open_failed_at.lock().unwrap_or_else(PoisonError::into_inner) =
-                            Some(Instant::now());
+                            Some((Instant::now(), err.clone()));
                         guard.disarmed = true;
                         Err(err)
                     }
@@ -451,8 +450,9 @@ impl<S: ArchiveStore> ArchiveServerState<S> {
             .await
     }
 
-    /// Runs `read` inside one archive request (`begin` -> `read` -> `conclude`), retrying once
-    /// from a fresh head if a cached-head request hits [`ArchiveError::NotArchived`].
+    /// Runs `read` inside one archive request (`begin` -> `read` -> `conclude`), refreshing a
+    /// cached empty head once before reading and retrying once from a fresh head if a cached-head
+    /// request hits [`ArchiveError::NotArchived`].
     pub async fn request<T>(
         &self,
         read: impl Clone
@@ -463,6 +463,9 @@ impl<S: ArchiveStore> ArchiveServerState<S> {
     ) -> Result<T, ArchiveError> {
         let reader = self.reader().await?;
         let mut request = reader.begin().await?;
+        if request.cached_head && request.snapshot.is_none() {
+            request = reader.begin_fresh().await?;
+        }
         let mut result = read.clone()(reader.as_ref(), &request).await;
         if request.cached_head && matches!(result, Err(ArchiveError::NotArchived { .. })) {
             request = reader.begin_fresh().await?;
@@ -1017,7 +1020,12 @@ impl<S: ArchiveStore> ArchiveServer<S> {
                         let mut request = if req.fresh {
                             reader.begin_fresh().await.map_err(WireError::from_archive)?
                         } else {
-                            reader.begin().await.map_err(WireError::from_archive)?
+                            let req = reader.begin().await.map_err(WireError::from_archive)?;
+                            if req.cached_head && req.snapshot.is_none() {
+                                reader.begin_fresh().await.map_err(WireError::from_archive)?
+                            } else {
+                                req
+                            }
                         };
                         let mut res = ArchiveServerState::resolve_keys(
                             reader.as_ref(),
@@ -1065,7 +1073,6 @@ impl<S: ArchiveStore> ArchiveServer<S> {
                     session: reader.archive.store.fixed_session(effective_floor),
                     snapshot: None,
                     lowest_block: std::sync::atomic::AtomicU64::new(req.lowest_block),
-                    segment_hashes: Mutex::default(),
                     cached_head: false,
                 };
                 reader.conclude(&request, Ok(())).await.map_err(WireError::from_archive)?;
