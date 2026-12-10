@@ -23,4 +23,7 @@ alloy-primitives = { workspace = true, optional = true }
 serde_json.workspace = true
 
 [features]
-keccak-cache-global = [ "alloy-primitives/keccak-cache-global", "dep:alloy-primitives" ]
+keccak-cache-global = [
+	"alloy-primitives/keccak-cache-global",
+	"dep:alloy-primitives",
+]
