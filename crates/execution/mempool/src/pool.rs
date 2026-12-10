@@ -366,7 +366,7 @@ impl<T> Pool<T> {
     /// Adds a transaction the admission accepted, filed Parked. Statuses are derived by
     /// [`Self::settle`].
     pub(crate) fn link(&mut self, tx: Arc<T>, facts: Facts, reads: &Reads, newcomer: Newcomer) {
-        let seq = newcomer.seq;
+        let seq = self.next_seq;
         self.next_seq += 1;
         let lane_key = facts.lane_key();
         let lane = match self.lane_ids.get(&lane_key) {

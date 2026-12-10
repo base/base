@@ -56,11 +56,6 @@ impl Config {
         }
     }
 
-    /// The cap of the charge at `index` of a transaction: its sender's, then its sponsor's.
-    pub const fn role_cap(&self, index: usize) -> usize {
-        if index == 0 { self.max_account_txs.get() } else { self.max_sponsor_txs.get() }
-    }
-
     /// Whether a transaction with fees `new` may take the slot of one with fees `old`: it
     /// raises both the fee cap and the tip cap by [`Self::replacement_bump_percent`], and by at
     /// least 1 wei where the percent rounds down to nothing, so no replacement is free. A zero
