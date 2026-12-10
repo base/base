@@ -7,14 +7,15 @@
 //! senders, logs, and archive head hashes still runs locally on each remote execution node.
 
 use std::{
+    collections::HashMap,
     fmt,
     future::Future,
     hint::black_box,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::pin,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -43,7 +44,7 @@ use hyper_util::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{OnceCell, Semaphore},
+    sync::{Notify, OnceCell, Semaphore},
 };
 use tower::ServiceExt;
 use tracing::{debug, info, warn};
@@ -74,6 +75,12 @@ pub const DEFAULT_SERVER_MAX_CONCURRENT_REQUESTS: usize = 256;
 /// Default maximum live TCP connections accepted simultaneously by [`ArchiveServer::serve`].
 pub const DEFAULT_SERVER_MAX_CONNECTIONS: usize = 1_024;
 
+/// Default maximum live TCP connections accepted simultaneously from one peer IP address.
+pub const DEFAULT_SERVER_MAX_CONNECTIONS_PER_IP: usize = 64;
+
+/// Default idle timeout before closing an authenticated connection with no in-flight requests.
+pub const DEFAULT_SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Default concurrent key resolutions per batched [`ROUTE_STATE_RESOLVE`] request.
 pub const STATE_BATCH_CONCURRENCY: usize = 32;
 
@@ -89,8 +96,11 @@ pub struct ArchiveServerConfig {
     /// Exoware reader limits and cross-request cache budget.
     pub reader_limits: ReaderLimits,
     /// Per-request deadline covering body reads, concurrency wait, and store reads (also used as
-    /// the HTTP/1 header read timeout).
+    /// the HTTP/1 header read timeout and the first-authenticated-request deadline on new
+    /// connections).
     pub request_timeout: Duration,
+    /// Idle timeout before closing an authenticated connection with zero in-flight requests.
+    pub idle_timeout: Duration,
     /// Backoff before retrying a failed lazy archive open.
     pub retry_after: Duration,
     /// Maximum HTTP requests executed concurrently by the server (also caps HTTP/2 concurrent
@@ -98,6 +108,8 @@ pub struct ArchiveServerConfig {
     pub max_concurrent_requests: usize,
     /// Maximum live TCP connections accepted simultaneously by [`ArchiveServer::serve`].
     pub max_connections: usize,
+    /// Maximum live TCP connections accepted simultaneously from any single peer IP address.
+    pub max_connections_per_ip: usize,
     /// Maximum accepted HTTP request body size in bytes.
     pub max_request_bytes: usize,
     /// Maximum encoded HTTP response body size in bytes.
@@ -117,9 +129,11 @@ impl fmt::Debug for ArchiveServerConfig {
         f.debug_struct("ArchiveServerConfig")
             .field("reader_limits", &self.reader_limits)
             .field("request_timeout", &self.request_timeout)
+            .field("idle_timeout", &self.idle_timeout)
             .field("retry_after", &self.retry_after)
             .field("max_concurrent_requests", &self.max_concurrent_requests)
             .field("max_connections", &self.max_connections)
+            .field("max_connections_per_ip", &self.max_connections_per_ip)
             .field("max_request_bytes", &self.max_request_bytes)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("max_prefetch_bytes", &self.max_prefetch_bytes)
@@ -135,9 +149,11 @@ impl Default for ArchiveServerConfig {
         Self {
             reader_limits: ReaderLimits::default(),
             request_timeout: DEFAULT_SERVER_REQUEST_TIMEOUT,
+            idle_timeout: DEFAULT_SERVER_IDLE_TIMEOUT,
             retry_after: DEFAULT_SERVER_RETRY_AFTER,
             max_concurrent_requests: DEFAULT_SERVER_MAX_CONCURRENT_REQUESTS,
             max_connections: DEFAULT_SERVER_MAX_CONNECTIONS,
+            max_connections_per_ip: DEFAULT_SERVER_MAX_CONNECTIONS_PER_IP,
             max_request_bytes: MAX_REQUEST_BODY_BYTES,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             max_prefetch_bytes: MAX_PREFETCH_WINDOW_BYTES,
@@ -377,6 +393,84 @@ impl<S: ArchiveStore> ArchiveServerState<S> {
     }
 }
 
+/// Tracks active TCP connections per peer IP so a single source address cannot exhaust the
+/// global connection limit.
+#[derive(Debug, Default)]
+pub struct IpConnectionLimiter {
+    /// Active connection counts keyed by peer IP.
+    pub counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+impl IpConnectionLimiter {
+    /// Tries to reserve one slot for `ip` up to `limit`, returning a [`ConnectionGuard`] that
+    /// decrements the count on drop.
+    pub fn try_acquire(self: &Arc<Self>, ip: IpAddr, limit: usize) -> Option<ConnectionGuard> {
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = counts.entry(ip).or_insert(0);
+        if *entry >= limit {
+            return None;
+        }
+        *entry += 1;
+        Some(ConnectionGuard { limiter: Arc::clone(self), ip })
+    }
+}
+
+/// Drop guard releasing one per-IP connection slot in [`IpConnectionLimiter`].
+#[derive(Debug)]
+pub struct ConnectionGuard {
+    limiter: Arc<IpConnectionLimiter>,
+    ip: IpAddr,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        let mut counts = self.limiter.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// Per-connection liveness tracker enforcing a first-authenticated-request deadline and an
+/// authenticated idle timeout across both HTTP/1 and HTTP/2 connections.
+#[derive(Debug, Default)]
+pub struct ConnectionActivity {
+    /// Active requests currently in flight on this connection.
+    pub in_flight: AtomicUsize,
+    /// Whether this connection has presented at least one authorized request.
+    pub authenticated: AtomicBool,
+    /// Signaled on every transition of [`Self::in_flight`] or [`Self::authenticated`].
+    pub changed: Notify,
+}
+
+impl ConnectionActivity {
+    /// Marks a request starting on this connection and returns an [`InFlightGuard`] that clears it.
+    pub fn start_request(self: &Arc<Self>, authorized: bool) -> InFlightGuard {
+        if authorized {
+            self.authenticated.store(true, Ordering::Release);
+        }
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        self.changed.notify_one();
+        InFlightGuard { activity: Arc::clone(self) }
+    }
+}
+
+/// Drop guard decrementing [`ConnectionActivity::in_flight`] when a request completes or cancels.
+#[derive(Debug)]
+pub struct InFlightGuard {
+    activity: Arc<ConnectionActivity>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.activity.in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.activity.changed.notify_one();
+    }
+}
+
 /// Embeddable HTTP/2 standalone archive reader server generic over any [`ArchiveStore`].
 #[derive(Debug, Clone)]
 pub struct ArchiveServer<S: ArchiveStore> {
@@ -460,23 +554,31 @@ impl<S: ArchiveStore> ArchiveServer<S> {
     }
 
     /// Serves HTTP/2 (`h2c`) and HTTP/1.1 requests on `listener` until `shutdown` resolves,
-    /// bounding live TCP connections, HTTP/1 header read time, and HTTP/2 concurrent streams.
+    /// bounding live TCP connections (globally and per peer IP), protocol-detection /
+    /// first-authenticated-request deadlines, authenticated idle timeouts, HTTP/1 header read
+    /// time, and HTTP/2 concurrent streams.
     pub async fn serve(
         self,
         listener: TcpListener,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
         let max_connections = self.state.config.max_connections.max(1);
+        let max_connections_per_ip =
+            self.state.config.max_connections_per_ip.max(1).min(max_connections);
         let max_concurrent_streams =
             self.state.config.max_concurrent_requests.clamp(1, u32::MAX as usize) as u32;
         let request_timeout = self.state.config.request_timeout;
+        let idle_timeout = self.state.config.idle_timeout;
+        let first_request_timeout = request_timeout.min(idle_timeout);
+        let auth_state = Arc::clone(&self.state);
         let router = self.router();
         let conn_permits = Arc::new(Semaphore::new(max_connections));
+        let ip_limiter = Arc::new(IpConnectionLimiter::default());
         let graceful = GracefulShutdown::new();
         let mut shutdown = pin!(shutdown);
 
         loop {
-            let (stream, _peer) = tokio::select! {
+            let (stream, peer) = tokio::select! {
                 () = &mut shutdown => break,
                 accepted = listener.accept() => match accepted {
                     Ok(pair) => pair,
@@ -492,6 +594,15 @@ impl<S: ArchiveStore> ArchiveServer<S> {
                 drop(stream);
                 continue;
             };
+            let Some(ip_guard) = ip_limiter.try_acquire(peer.ip(), max_connections_per_ip) else {
+                warn!(
+                    peer_ip = %peer.ip(),
+                    max_connections_per_ip,
+                    "archive server per-IP connection limit reached; dropping socket"
+                );
+                drop(stream);
+                continue;
+            };
             let _ = stream.set_nodelay(true);
             let mut builder = ConnBuilder::new(TokioExecutor::new());
             builder.http1().timer(TokioTimer::new()).header_read_timeout(request_timeout);
@@ -501,16 +612,68 @@ impl<S: ArchiveStore> ArchiveServer<S> {
                 .max_concurrent_streams(max_concurrent_streams)
                 .keep_alive_interval(Some(Duration::from_secs(30)))
                 .keep_alive_timeout(Duration::from_secs(10));
+            let activity = Arc::new(ConnectionActivity::default());
+            let svc_activity = Arc::clone(&activity);
+            let svc_auth = Arc::clone(&auth_state);
             let svc_router = router.clone();
             let service = service_fn(move |req: axum::http::Request<Incoming>| {
-                svc_router.clone().oneshot(req.map(Body::new))
+                let authorized = svc_auth.config.authorize(req.headers());
+                let guard = svc_activity.start_request(authorized);
+                let fut = svc_router.clone().oneshot(req.map(Body::new));
+                async move {
+                    let _guard = guard;
+                    fut.await
+                }
             });
             let conn = builder.serve_connection(TokioIo::new(stream), service).into_owned();
-            let fut = graceful.watch(conn);
+            let watched = graceful.watch(conn);
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Err(err) = fut.await {
-                    debug!(error = %err, "archive server connection closed");
+                let _ip_guard = ip_guard;
+                let first_deadline = tokio::time::Instant::now() + first_request_timeout;
+                let mut watched = pin!(watched);
+                loop {
+                    let mut notified = pin!(activity.changed.notified());
+                    notified.as_mut().enable();
+                    if !activity.authenticated.load(Ordering::Acquire) {
+                        tokio::select! {
+                            res = &mut watched => {
+                                if let Err(err) = res {
+                                    debug!(error = %err, "archive server connection closed");
+                                }
+                                break;
+                            }
+                            () = &mut notified => {}
+                            () = tokio::time::sleep_until(first_deadline) => {
+                                debug!("closing unauthenticated or silent archive server connection");
+                                break;
+                            }
+                        }
+                    } else if activity.in_flight.load(Ordering::Acquire) > 0 {
+                        tokio::select! {
+                            res = &mut watched => {
+                                if let Err(err) = res {
+                                    debug!(error = %err, "archive server connection closed");
+                                }
+                                break;
+                            }
+                            () = &mut notified => {}
+                        }
+                    } else {
+                        tokio::select! {
+                            res = &mut watched => {
+                                if let Err(err) = res {
+                                    debug!(error = %err, "archive server connection closed");
+                                }
+                                break;
+                            }
+                            () = &mut notified => {}
+                            () = tokio::time::sleep(idle_timeout) => {
+                                debug!("closing idle archive server connection");
+                                break;
+                            }
+                        }
+                    }
                 }
             });
         }
@@ -905,6 +1068,15 @@ pub struct ArchiveServerArgs {
     )]
     pub request_timeout: Duration,
 
+    /// Idle timeout before closing an authenticated connection with zero in-flight requests.
+    #[arg(
+        long = "idle-timeout",
+        default_value = "60s",
+        value_parser = humantime::parse_duration,
+        value_name = "DURATION"
+    )]
+    pub idle_timeout: Duration,
+
     /// Cross-request decoded cache budget in bytes; `0` disables caching.
     #[arg(long = "cache-bytes", default_value_t = DEFAULT_CACHE_BYTES, value_name = "BYTES")]
     pub cache_bytes: usize,
@@ -935,6 +1107,15 @@ pub struct ArchiveServerArgs {
         value_name = "N"
     )]
     pub max_connections: usize,
+
+    /// Maximum live TCP connections accepted simultaneously from one peer IP address.
+    #[arg(
+        long = "max-connections-per-ip",
+        default_value_t = DEFAULT_SERVER_MAX_CONNECTIONS_PER_IP,
+        value_parser = Self::parse_nonzero_usize,
+        value_name = "N"
+    )]
+    pub max_connections_per_ip: usize,
 
     /// Maximum encoded HTTP response body size in bytes.
     #[arg(
@@ -1049,8 +1230,10 @@ impl ArchiveServerArgs {
                 ..ReaderLimits::default()
             },
             request_timeout: self.request_timeout,
+            idle_timeout: self.idle_timeout,
             max_concurrent_requests: self.max_concurrent_requests,
             max_connections: self.max_connections,
+            max_connections_per_ip: self.max_connections_per_ip,
             max_response_bytes: self.max_response_bytes,
             max_prefetch_bytes: self.max_prefetch_bytes,
             max_prefetch_blocks: self.max_prefetch_blocks,
@@ -1109,10 +1292,12 @@ impl Default for ArchiveServerArgs {
             chain: "base".to_string(),
             store_timeout: DEFAULT_STORE_TIMEOUT,
             request_timeout: DEFAULT_SERVER_REQUEST_TIMEOUT,
+            idle_timeout: DEFAULT_SERVER_IDLE_TIMEOUT,
             cache_bytes: DEFAULT_CACHE_BYTES,
             store_connections: DEFAULT_SERVER_STORE_CONNECTIONS,
             max_concurrent_requests: DEFAULT_SERVER_MAX_CONCURRENT_REQUESTS,
             max_connections: DEFAULT_SERVER_MAX_CONNECTIONS,
+            max_connections_per_ip: DEFAULT_SERVER_MAX_CONNECTIONS_PER_IP,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             max_prefetch_bytes: MAX_PREFETCH_WINDOW_BYTES,
             max_prefetch_blocks: MAX_PREFETCH_WINDOW_BLOCKS,
@@ -1202,6 +1387,10 @@ mod tests {
             ),
             (
                 vec!["--store-url", "http://127.0.0.1:8080", "--max-connections", "0"],
+                ValueValidation,
+            ),
+            (
+                vec!["--store-url", "http://127.0.0.1:8080", "--max-connections-per-ip", "0"],
                 ValueValidation,
             ),
             (
@@ -1341,6 +1530,100 @@ mod tests {
                 "expected 200 on health after slowloris tests"
             );
         }
+
+        let _ = stop_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn silent_h2_idle_and_per_ip_connection_limits() {
+        let store = Arc::new(
+            ExowareStore::connect("http://127.0.0.1:1", DEFAULT_NAMESPACE, DEFAULT_STORE_TIMEOUT)
+                .expect("store"),
+        );
+        let chain_spec = Arc::new(BaseChainSpec::devnet());
+        let chain_id = chain_spec.inner.chain.id();
+        let genesis_hash = chain_spec.inner.genesis_hash();
+        let server = ArchiveServer::lazy(
+            store,
+            BlockVerifier::new(chain_spec),
+            chain_id,
+            genesis_hash,
+            ArchiveServerConfig {
+                request_timeout: Duration::from_millis(200),
+                idle_timeout: Duration::from_millis(500),
+                max_connections: 16,
+                max_connections_per_ip: 2,
+                auth_token: Some("top-secret".to_string()),
+                ..ArchiveServerConfig::default()
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = server
+                .serve(listener, async {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+
+        // 1. Open two sockets from 127.0.0.1: one completely silent (stuck in HTTP/1 vs HTTP/2
+        //    protocol detection) and one sending only the HTTP/2 connection preface.
+        let mut silent = TcpStream::connect(addr).await.expect("silent connect");
+        let mut h2_idle = TcpStream::connect(addr).await.expect("h2 connect");
+        h2_idle.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.expect("write h2 preface");
+        // Give the accept loop a moment to register both per-IP slots.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // 2. A 3rd connection from the same peer IP must be dropped immediately by the per-IP cap.
+        let mut third = TcpStream::connect(addr).await.expect("3rd connect");
+        let _ = third
+            .write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await;
+        let mut third_buf = [0u8; 64];
+        let third_res =
+            tokio::time::timeout(Duration::from_millis(120), third.read(&mut third_buf))
+                .await
+                .expect("3rd socket must be closed immediately by per-IP limit");
+        assert!(
+            matches!(third_res, Ok(0) | Err(_)),
+            "expected immediate close on 3rd per-IP socket, got {third_res:?}"
+        );
+
+        // 3. Both the silent socket and the idle HTTP/2 socket must be closed by the server once
+        //    the first-authenticated-request deadline (`200ms`) elapses, freeing their slots.
+        let mut buf = [0u8; 64];
+        let silent_res = tokio::time::timeout(Duration::from_secs(2), silent.read(&mut buf))
+            .await
+            .expect("silent socket must close after first-request deadline");
+        assert!(matches!(silent_res, Ok(0) | Err(_)), "expected EOF on silent socket");
+        let h2_res = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match h2_idle.read(&mut buf).await {
+                    Ok(0) => return Ok(0),
+                    Ok(_) => continue, // skip initial HTTP/2 SETTINGS frame before close
+                    Err(err) => return Err(err),
+                }
+            }
+        })
+        .await
+        .expect("idle h2 socket must close after first-request deadline");
+        assert!(matches!(h2_res, Ok(0) | Err(_)), "expected EOF on idle h2 socket");
+
+        // 4. After both expired sockets release their per-IP slots, a fresh request succeeds.
+        let mut healthy = TcpStream::connect(addr).await.expect("reconnect");
+        healthy
+            .write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write");
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), healthy.read_to_end(&mut resp))
+            .await
+            .expect("health succeeds after slot release")
+            .expect("read");
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 "));
 
         let _ = stop_tx.send(());
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
