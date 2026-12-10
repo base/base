@@ -100,7 +100,11 @@ bn = [ "base-common-precompiles/bn", "revm/bn" ]
 blst = [ "base-common-precompiles/blst", "revm/blst" ]
 c-kzg = [ "base-common-precompiles/c-kzg", "revm/c-kzg" ]
 portable = [ "base-common-precompiles/portable", "revm/portable" ]
-secp256k1 = [ "base-common-precompiles/secp256k1", "revm/secp256k1" ]
+secp256k1 = [
+	"alloy-primitives/secp256k1",
+	"base-common-precompiles/secp256k1",
+	"revm/secp256k1",
+]
 memory_limit = [ "base-common-precompiles/memory_limit", "revm/memory_limit" ]
 optional_no_base_fee = [
 	"base-common-precompiles/optional_no_base_fee",

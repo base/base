@@ -3,12 +3,12 @@
 use alloc::vec;
 use core::cmp::min;
 
-use alloy_eips::Encodable2718;
+use alloy_eips::{Encodable2718, Typed2718};
 use alloy_evm::{FromRecoveredTx, FromTxWithEncoded, tx::IntoTxEnv};
 use base_common_consensus::{BaseTxEnvelope, TxDeposit};
 use revm::{
     context::TxEnv,
-    context_interface::transaction::Transaction,
+    context_interface::{either::Either, transaction::Transaction},
     handler::SystemCallTx,
     primitives::{Address, B256, Bytes, TxKind, U256},
 };
@@ -315,13 +315,40 @@ impl FromTxWithEncoded<BaseTxEnvelope> for BaseTransaction<TxEnv> {
                 deposit: Default::default(),
                 base_tx: None,
             },
-            BaseTxEnvelope::Eip7702(tx) => Self {
-                base: TxEnv::from_recovered_tx(tx.tx(), caller),
-                enveloped_tx: Some(encoded),
-                enveloped_tx_fastlz_size: None,
-                deposit: Default::default(),
-                base_tx: None,
-            },
+            BaseTxEnvelope::Eip7702(tx) => {
+                // The authorizations stay signed: the EVM recovers each authority only when
+                // it applies that authorization, after the transaction passed validation
+                // (nonce, balance, gas). `TxEnv::from_recovered_tx` would recover them all
+                // up front, a cost a transaction that then fails validation never pays for.
+                let inner = tx.tx();
+                let base = TxEnv {
+                    tx_type: inner.ty(),
+                    caller,
+                    gas_limit: inner.gas_limit,
+                    gas_price: inner.max_fee_per_gas,
+                    kind: TxKind::Call(inner.to),
+                    value: inner.value,
+                    data: inner.input.clone(),
+                    nonce: inner.nonce,
+                    chain_id: Some(inner.chain_id),
+                    gas_priority_fee: Some(inner.max_priority_fee_per_gas),
+                    access_list: inner.access_list.clone(),
+                    authorization_list: inner
+                        .authorization_list
+                        .iter()
+                        .cloned()
+                        .map(Either::Left)
+                        .collect(),
+                    ..Default::default()
+                };
+                Self {
+                    base,
+                    enveloped_tx: Some(encoded),
+                    enveloped_tx_fastlz_size: None,
+                    deposit: Default::default(),
+                    base_tx: None,
+                }
+            }
             BaseTxEnvelope::Base(signed) => {
                 // A Base transaction has no single call to project into a
                 // `TxEnv`. The `base` env is a placeholder carrying only the
@@ -393,9 +420,10 @@ impl FromTxWithEncoded<TxDeposit> for BaseTransaction<TxEnv> {
 
 #[cfg(test)]
 mod tests {
-    use alloy_eips::Encodable2718;
+    use alloy_consensus::{SignableTransaction, Signed, TxEip7702};
+    use alloy_eips::{Encodable2718, eip7702::Authorization};
     use alloy_evm::Evm;
-    use alloy_primitives::{address, bytes, keccak256};
+    use alloy_primitives::{Signature, address, bytes, keccak256};
     use base_common_consensus::{BaseTxEnvelope, Call, TxBase, TxBaseSigned};
     use k256::ecdsa::SigningKey;
     use revm::{
@@ -522,5 +550,60 @@ mod tests {
         assert!(outcome.result.is_success(), "expected success, got {:?}", outcome.result);
         let seen = outcome.state[&probe].storage[&U256::ZERO].present_value;
         assert_eq!(seen, U256::from(u128::from(BASE_FEE) + MAX_PRIORITY_FEE));
+    }
+
+    /// An EIP-7702 envelope carries its authorizations signed; the EVM recovers each authority
+    /// when it applies it, so a valid authorization delegates its signer's account.
+    #[cfg(feature = "std")]
+    #[test]
+    fn eip7702_envelope_delegates_recovered_authority() {
+        fn address_of(key: &SigningKey) -> Address {
+            let point = key.verifying_key().to_encoded_point(false);
+            Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..])
+        }
+        fn sign(key: &SigningKey, hash: B256) -> Signature {
+            let (signature, recid) = key.sign_prehash_recoverable(hash.as_slice()).unwrap();
+            Signature::from_signature_and_parity(signature, recid.is_y_odd())
+        }
+        let delegate = address!("0x00000000000000000000000000000000000000dd");
+        let sender_key = SigningKey::from_slice(&[0x41; 32]).unwrap();
+        let authority_key = SigningKey::from_slice(&[0x42; 32]).unwrap();
+        let (sender, authority) = (address_of(&sender_key), address_of(&authority_key));
+
+        let authorization =
+            Authorization { chain_id: U256::from(8453), address: delegate, nonce: 0 };
+        let signature = sign(&authority_key, authorization.signature_hash());
+        let tx = TxEip7702 {
+            chain_id: 8453,
+            nonce: 0,
+            gas_limit: 100_000,
+            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: 1,
+            to: Address::repeat_byte(0xbb),
+            authorization_list: vec![authorization.into_signed(signature)],
+            ..Default::default()
+        };
+        let signature = sign(&sender_key, tx.signature_hash());
+        let envelope = BaseTxEnvelope::Eip7702(Signed::new_unhashed(tx, signature));
+
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            sender,
+            AccountInfo { balance: U256::from(10u64).pow(U256::from(18u64)), ..Default::default() },
+        );
+        let mut evm = Context::base()
+            .with_db(db)
+            .with_cfg(
+                CfgEnv::new_with_spec(BaseSpecId::new(BaseUpgrade::Everest)).with_chain_id(8453),
+            )
+            .with_block(BlockEnv { basefee: 1, ..Default::default() })
+            .build_with_inspector(NoOpInspector);
+        let outcome = evm
+            .transact_raw(BaseTransaction::from_recovered_tx(&envelope, sender))
+            .expect("EIP-7702 tx should execute");
+
+        assert!(outcome.result.is_success(), "expected success, got {:?}", outcome.result);
+        let code = outcome.state[&authority].info.code.as_ref().expect("authority has code");
+        assert_eq!(code.eip7702_address(), Some(delegate));
     }
 }
