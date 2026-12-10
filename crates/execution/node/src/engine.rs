@@ -169,8 +169,17 @@ where
         }
 
         let parent_state = parent_state()?;
-        let state_updates = state_updates();
-        self.validate_isthmus_post_execution(state_updates, parent_state.as_ref(), block.header())?;
+        if !self
+            .chain_spec()
+            .is_feature_active_at_timestamp(BaseFeature::ParentPostStateCommitment, timestamp)
+        {
+            let state_updates = state_updates();
+            self.validate_isthmus_post_execution(
+                state_updates,
+                parent_state.as_ref(),
+                block.header(),
+            )?;
+        }
 
         if !self
             .chain_spec()

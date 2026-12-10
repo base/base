@@ -316,10 +316,14 @@ async fn seals_one_block(deferred: bool) -> Result<()> {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let envelope = engine.get_payload_v4(payload_id).await?;
     if deferred {
+        let built_header = envelope.execution_payload.clone().into_block_raw()?.header;
         assert_eq!(
-            envelope.execution_payload.clone().into_block_raw()?.header.state_root,
-            parent.header.state_root,
+            built_header.state_root, parent.header.state_root,
             "actual guarded runner getPayload F must commit exactly the real legacy parent root"
+        );
+        assert_eq!(
+            built_header.withdrawals_root, parent.header.withdrawals_root,
+            "actual guarded runner getPayload F must commit exactly the lagged parent withdrawals root"
         );
     }
     let mut bad_hash = envelope.execution_payload.clone();
@@ -345,12 +349,12 @@ async fn seals_one_block(deferred: bool) -> Result<()> {
             invalid_withdrawals.status,
             alloy_rpc_types_engine::PayloadStatusEnum::Invalid { .. }
         ),
-        "same-block withdrawalsRoot validation must remain enabled in every cohort: {invalid_withdrawals:?}"
+        "withdrawalsRoot validation must remain enabled in every cohort: {invalid_withdrawals:?}"
     );
     assert_eq!(
         invalid_withdrawals.latest_valid_hash,
         Some(parent_hash),
-        "wrong same-block message-passer root must identify exactly the valid parent"
+        "wrong message-passer root must identify exactly the valid parent"
     );
     let repeated = envelope.execution_payload.clone();
     let status = engine

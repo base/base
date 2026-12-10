@@ -60,13 +60,22 @@ impl<ChainSpec: Upgrades> BaseBlockAssembler<ChainSpec> {
         let receipts_root = calculate_receipt_root_no_memo(receipts, &self.chain_spec, timestamp);
         let logs_bloom = logs_bloom(receipts.iter().flat_map(|r| r.logs()));
 
-        let [empty_requests_hash, message_root] = BaseFeature::activation_states(
-            [BaseFeature::EmptyRequestsHash, BaseFeature::L2ToL1MessageRoot],
+        let [empty_requests_hash, message_root, deferred_root] = BaseFeature::activation_states(
+            [
+                BaseFeature::EmptyRequestsHash,
+                BaseFeature::L2ToL1MessageRoot,
+                BaseFeature::ParentPostStateCommitment,
+            ],
             |feature| self.chain_spec.is_feature_active_at_timestamp(feature, timestamp),
         );
         let requests_hash = empty_requests_hash.then_some(EMPTY_REQUESTS_HASH);
 
-        let withdrawals_root = if message_root {
+        let withdrawals_root = if message_root && deferred_root {
+            // DeferredStateRoot commits the lagged withdrawals root W(n - k) alongside R(n - k),
+            // stamped by the payload builder after assembly. Skipping the storage-root lookup here
+            // avoids forcing the parent trie overlay to block on block n - 1's deferred trie data.
+            Some(B256::ZERO)
+        } else if message_root {
             // withdrawals root field in block header is used for storage root of L2 predeploy
             // `l2tol1-message-passer`
             Some(

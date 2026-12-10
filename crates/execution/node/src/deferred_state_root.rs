@@ -7,13 +7,17 @@ use std::sync::{Arc, Mutex};
 
 use alloy_consensus::Header;
 use alloy_primitives::B256;
+use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{BaseBlock, BasePrimitives};
 use base_common_rpc_types_engine::ExecutionData;
+use base_execution_consensus::BaseConsensusError;
 use base_execution_payload_builder::{
     BaseBuiltPayload, PostStateRootData, PostStateRootKey, PostStateRootManager,
     PostStateRootOperation, PostStateRootService, PostStateRootSource,
 };
 use reth_chain_state::ExecutedBlock;
+use reth_chainspec::ChainSpecProvider;
+use reth_consensus::ConsensusError;
 use reth_engine_tree::tree::{
     CacheWaitDurations, EngineApiTreeState, EngineValidator, ValidationOutcome, WaitForCaches,
     error::InsertBlockError,
@@ -50,6 +54,8 @@ pub struct DeferredStateRootStaged {
     pub root: DeferredStateRootPending,
     /// Recovered activation-parent root, kept for the later headers that still commit to it.
     pub activation_parent: Option<(PostStateRootKey, PostStateRootData)>,
+    /// Expected lagged `L2ToL1MessagePasser` storage root (`W(n - k)`) when deferred.
+    pub expected_withdrawals_root: Option<B256>,
 }
 
 /// The actual current root of a validated block, complete or still to be computed.
@@ -127,7 +133,12 @@ pub struct DeferredStateRootStrategy<P> {
 impl<P, Evm> StateRootStrategy<BasePrimitives, P, Evm> for DeferredStateRootStrategy<P>
 where
     Evm: ConfigureEvm<Primitives = BasePrimitives> + 'static,
-    P: DatabaseProviderFactory + Clone + Send + Sync + 'static,
+    P: DatabaseProviderFactory
+        + ChainSpecProvider<ChainSpec: Upgrades>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
     P::Provider: BlockNumReader
         + PruneCheckpointReader
         + StageCheckpointReader
@@ -154,13 +165,20 @@ where
             self.provider.clone(),
             self.overlay.overlay_builder(parent.hash()),
         );
+        let deferred = self.state.service.active(timestamp, ctx.parent_header().number + 1);
+        let defer_withdrawals_root = deferred
+            && self
+                .provider
+                .chain_spec()
+                .is_feature_active_at_timestamp(BaseFeature::L2ToL1MessageRoot, timestamp);
         base_execution_payload_builder::PostStateRootMetrics::validator_executions().increment(1);
         Ok(PreparedStateRootJob::new(
             Box::new(DeferredStateRootJob {
                 factory,
                 parent: key,
                 state: self.state.clone(),
-                deferred: self.state.service.active(timestamp, ctx.parent_header().number + 1),
+                deferred,
+                defer_withdrawals_root,
                 execution_started: std::time::Instant::now(),
             }),
             None,
@@ -190,6 +208,8 @@ pub struct DeferredStateRootJob<P> {
     pub execution_started: std::time::Instant,
     /// D checks the parent commitment; S/R check the actual current root.
     pub deferred: bool,
+    /// Whether `L2ToL1MessageRoot` is active and deferred alongside `state_root`.
+    pub defer_withdrawals_root: bool,
     /// Private publication and worker state.
     pub state: Arc<DeferredStateRootState>,
 }
@@ -224,12 +244,12 @@ where
         let manager = self.state.service.manager()?;
         let lag = self.state.service.lag;
         let mut activation_parent = None;
-        let parent_root = if !self.deferred {
-            block.state_root
+        let (parent_root, expected_withdrawals_root) = if !self.deferred {
+            (block.state_root, None)
         } else {
             let committed = manager.committed_ancestor(self.parent, lag)?;
-            if let Some(data) = manager.wait_validator(committed)? {
-                data.root
+            let (root, withdrawals_root) = if let Some(data) = manager.wait_validator(committed)? {
+                (data.root, data.withdrawals_root)
             } else if committed != self.parent {
                 return Err(PostStateRootManager::error(
                     "committed ancestor root is no longer retained",
@@ -242,17 +262,24 @@ where
                     .enqueue(Box::new(move || {
                         let provider = factory.database_provider_ro()?;
                         let root = provider.state_root(HashedPostState::default())?;
+                        let withdrawals_root = PostStateRootData::compute_withdrawals_root(
+                            &provider,
+                            &HashedPostState::default(),
+                        )?;
                         Ok(PostStateRootData::new(
                             root,
+                            withdrawals_root,
                             &HashedPostState::default(),
                             Default::default(),
                         ))
                     }))?
                     .wait()?;
                 let root = data.root;
+                let withdrawals_root = data.withdrawals_root;
                 activation_parent = (lag > 1).then_some((self.parent, data));
-                root
-            }
+                (root, withdrawals_root)
+            };
+            (root, self.defer_withdrawals_root.then_some(withdrawals_root))
         };
         if parent_root != block.state_root {
             // The stock equality check must see the computed parent on mismatch, never an echo.
@@ -273,7 +300,12 @@ where
                 DeferredStateRootPending::Queue(self.current_root(hashed))
             };
             *self.state.staged.lock().map_err(PostStateRootManager::error)? =
-                Some(DeferredStateRootStaged { key, root, activation_parent });
+                Some(DeferredStateRootStaged {
+                    key,
+                    root,
+                    activation_parent,
+                    expected_withdrawals_root,
+                });
             return Ok(StateRootJobOutcome::new(parent_root, Default::default()));
         }
         let data = manager.enqueue(self.current_root(hashed))?.wait()?;
@@ -286,6 +318,7 @@ where
                 key,
                 root: DeferredStateRootPending::Computed(data),
                 activation_parent: None,
+                expected_withdrawals_root: None,
             });
         Ok(StateRootJobOutcome::new(parent_root, updates))
     }
@@ -313,9 +346,10 @@ where
             let provider = factory.database_provider_ro()?;
             let start = std::time::Instant::now();
             let (root, updates) = provider.state_root_with_updates((*hashed).clone())?;
+            let withdrawals_root = PostStateRootData::compute_withdrawals_root(&provider, &hashed)?;
             base_execution_payload_builder::PostStateRootMetrics::calculation_duration()
                 .record(start.elapsed().as_secs_f64());
-            Ok(PostStateRootData::new(root, &hashed, updates))
+            Ok(PostStateRootData::new(root, withdrawals_root, &hashed, updates))
         })
     }
 }
@@ -403,6 +437,24 @@ impl<V> DeferredEngineValidator<V> {
         {
             return Err(error("ready root identity mismatch").into());
         }
+        if let Some(expected) = staged.expected_withdrawals_root {
+            let got = block.withdrawals_root.ok_or_else(|| {
+                InsertBlockError::consensus_error(
+                    ConsensusError::other(BaseConsensusError::L2WithdrawalsRootMissing),
+                    output.executed_block.sealed_block().clone(),
+                )
+            })?;
+            if got != expected {
+                return Err(InsertBlockError::consensus_error(
+                    ConsensusError::other(BaseConsensusError::L2WithdrawalsRootMismatch {
+                        header: got,
+                        exec_res: expected,
+                    }),
+                    output.executed_block.sealed_block().clone(),
+                )
+                .into());
+            }
+        }
         let trie_data = self.certify(staged, block).map_err(|e| {
             InsertBlockError::new(output.executed_block.sealed_block().clone(), e.into())
         })?;
@@ -479,10 +531,13 @@ where
             let manager = service.manager()?;
             if let Some(parent) = manager.certified(key.parent_hash)? {
                 let committed = manager.committed_ancestor(parent, service.lag)?;
-                if manager
-                    .wait_validator(committed)?
-                    .is_some_and(|data| data.root != block.recovered_block.state_root)
-                {
+                if manager.wait_validator(committed)?.is_some_and(|data| {
+                    data.root != block.recovered_block.state_root
+                        || block
+                            .recovered_block
+                            .withdrawals_root
+                            .is_some_and(|root| root != data.withdrawals_root)
+                }) {
                     return Err(PostStateRootManager::error(
                         "trusted block commitment differs from its lagged ancestor root",
                     ));
@@ -499,6 +554,7 @@ where
                     key,
                     root: DeferredStateRootPending::Builder,
                     activation_parent: None,
+                    expected_withdrawals_root: None,
                 },
                 inserted.recovered_block(),
             )?;
@@ -703,7 +759,12 @@ mod tests {
             .publish(
                 key,
                 PostStateRootSource::Builder,
-                PostStateRootData::new(B256::ZERO, &Default::default(), Default::default()),
+                PostStateRootData::new(
+                    B256::ZERO,
+                    B256::ZERO,
+                    &Default::default(),
+                    Default::default(),
+                ),
             )
             .unwrap();
         let validator = DeferredEngineValidator { inner: FailedTrustedInsertion, state };
@@ -823,7 +884,12 @@ mod tests {
                 key,
                 Box::new(move || {
                     blocked.recv_timeout(Duration::from_secs(2)).unwrap();
-                    Ok(PostStateRootData::new(B256::ZERO, &Default::default(), Default::default()))
+                    Ok(PostStateRootData::new(
+                        B256::ZERO,
+                        B256::ZERO,
+                        &Default::default(),
+                        Default::default(),
+                    ))
                 }),
             )
             .unwrap();

@@ -17,8 +17,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_primitives::B256;
-use reth_storage_api::errors::{ProviderError, ProviderResult};
+use alloy_primitives::{B256, keccak256};
+use base_common_consensus::Predeploys;
+use reth_storage_api::{
+    StorageRootProvider,
+    errors::{ProviderError, ProviderResult},
+};
 use reth_trie_common::{HashedPostState, SortedTrieData, updates::TrieUpdates};
 
 use crate::metrics::PostStateRootMetrics;
@@ -141,6 +145,8 @@ pub enum PostStateRootSource {
 pub struct PostStateRootData {
     /// Actual same-height MPT root.
     pub root: B256,
+    /// Actual same-height `L2ToL1MessagePasser` storage root (`W(n)`).
+    pub withdrawals_root: B256,
     /// Actual same-height node updates.
     pub updates: Arc<TrieUpdates>,
     /// Sorted current state and nodes, ready before engine admission.
@@ -149,14 +155,32 @@ pub struct PostStateRootData {
 
 impl PostStateRootData {
     /// Materializes current state and trie nodes before returning a successful completion.
-    pub fn new(root: B256, hashed: &HashedPostState, updates: TrieUpdates) -> Self {
+    pub fn new(
+        root: B256,
+        withdrawals_root: B256,
+        hashed: &HashedPostState,
+        updates: TrieUpdates,
+    ) -> Self {
         let start = Instant::now();
         let sorted = SortedTrieData::new(
             Arc::new(hashed.clone_into_sorted()),
             Arc::new(updates.clone_into_sorted()),
         );
         PostStateRootMetrics::sorting_duration().record(start.elapsed().as_secs_f64());
-        Self { root, updates: Arc::new(updates), sorted }
+        Self { root, withdrawals_root, updates: Arc::new(updates), sorted }
+    }
+
+    /// Computes the same-height `L2ToL1MessagePasser` storage root against `provider` and `hashed`.
+    pub fn compute_withdrawals_root<P: StorageRootProvider + ?Sized>(
+        provider: &P,
+        hashed: &HashedPostState,
+    ) -> ProviderResult<B256> {
+        let storage_updates = hashed
+            .storages
+            .get(&keccak256(Predeploys::L2_TO_L1_MESSAGE_PASSER))
+            .cloned()
+            .unwrap_or_default();
+        provider.storage_root(Predeploys::L2_TO_L1_MESSAGE_PASSER, storage_updates)
     }
 }
 
@@ -837,11 +861,13 @@ impl PostStateRootManager {
         }
         let mut ready = self.ready.lock().map_err(Self::error)?;
         for provenance in [PostStateRootSource::Builder, PostStateRootSource::Validator] {
-            if let Some(previous) = ready.entries.get(&(key, provenance)) {
-                if previous.root != data.root || previous.sorted != data.sorted {
-                    self.failed.store(true, Ordering::Release);
-                    return Err(Self::error("independent builder/validator post-state mismatch"));
-                }
+            if let Some(previous) = ready.entries.get(&(key, provenance))
+                && (previous.root != data.root
+                    || previous.withdrawals_root != data.withdrawals_root
+                    || previous.sorted != data.sorted)
+            {
+                self.failed.store(true, Ordering::Release);
+                return Err(Self::error("independent builder/validator post-state mismatch"));
             }
         }
         // This builder has already compared its real root with independent accepted execution.
@@ -923,6 +949,7 @@ mod tests {
     fn data(byte: u8) -> PostStateRootData {
         PostStateRootData::new(
             B256::repeat_byte(byte),
+            B256::repeat_byte(byte.wrapping_add(1)),
             &HashedPostState::default(),
             TrieUpdates::default(),
         )

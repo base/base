@@ -19,13 +19,15 @@ use alloy_consensus::{
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, TxKind, U256, keccak256};
 use alloy_rpc_types_engine::PayloadId;
-use base_common_consensus::{BaseBlock, BasePrimitives, BaseTxEnvelope, TxDeposit};
+use base_common_chains::BaseUpgrade;
+use base_common_consensus::{BaseBlock, BasePrimitives, BaseTxEnvelope, Predeploys, TxDeposit};
 use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
 use base_execution_consensus::{BaseBeaconConsensus, calculate_receipt_root_no_memo};
 use base_execution_evm::BaseEvmConfig;
 use base_execution_payload_builder::{
     BaseBuiltPayload, BasePayloadBuilderAttributes, BasePayloadTypes, ParkablePayloadTransactions,
-    PostStateRootCohort, PostStateRootService, ResourceMeteringConfig, ResourceMeteringDimension,
+    PostStateRootCohort, PostStateRootData, PostStateRootKey, PostStateRootService,
+    PostStateRootSource, ResourceMeteringConfig, ResourceMeteringDimension,
     ResourceMeteringSchedule,
     builder::{BasePayloadBuilderCtx, Builder},
     config::BaseBuilderConfig,
@@ -38,7 +40,7 @@ use base_node_core::{
 };
 use reth_basic_payload_builder::{BuildOutcomeKind, PayloadConfig};
 use reth_chain_state::CanonicalInMemoryState;
-use reth_chainspec::EthChainSpec;
+use reth_chainspec::{EthChainSpec, ForkCondition};
 use reth_db_common::init::init_genesis;
 use reth_engine_tree::{
     chain::FromOrchestrator,
@@ -1388,6 +1390,7 @@ fn native_same_pending_builder_identity_is_idempotent() {
             base_execution_payload_builder::PostStateRootSource::Validator,
             base_execution_payload_builder::PostStateRootData::new(
                 fixture.parent.state_root,
+                B256::ZERO,
                 &Default::default(),
                 Default::default(),
             ),
@@ -1400,6 +1403,7 @@ fn native_same_pending_builder_identity_is_idempotent() {
             entered.send(()).unwrap();
             blocked.recv().unwrap();
             Ok(base_execution_payload_builder::PostStateRootData::new(
+                B256::ZERO,
                 B256::ZERO,
                 &Default::default(),
                 Default::default(),
@@ -1724,6 +1728,7 @@ async fn basic_job_native_slow_root_cancels_superseded_work() {
             base_execution_payload_builder::PostStateRootSource::Validator,
             base_execution_payload_builder::PostStateRootData::new(
                 fixture.parent.state_root,
+                B256::ZERO,
                 &Default::default(),
                 Default::default(),
             ),
@@ -1739,7 +1744,17 @@ async fn basic_job_native_slow_root_cancels_superseded_work() {
             entered.send(()).unwrap();
             blocked.recv().unwrap();
             let (actual, updates) = snapshot.state_root_with_updates(hashed.clone())?;
-            Ok(base_execution_payload_builder::PostStateRootData::new(actual, &hashed, updates))
+            let withdrawals_root =
+                base_execution_payload_builder::PostStateRootData::compute_withdrawals_root(
+                    snapshot.as_ref(),
+                    &hashed,
+                )?;
+            Ok(base_execution_payload_builder::PostStateRootData::new(
+                actual,
+                withdrawals_root,
+                &hashed,
+                updates,
+            ))
         }))
         .unwrap();
     started.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -1924,6 +1939,7 @@ fn seal_and_validation_do_not_wait_for_current_root() {
             base_execution_payload_builder::PostStateRootSource::Validator,
             base_execution_payload_builder::PostStateRootData::new(
                 parent_root,
+                B256::ZERO,
                 &HashedPostState::default(),
                 TrieUpdates::default(),
             ),
@@ -1934,6 +1950,7 @@ fn seal_and_validation_do_not_wait_for_current_root() {
             started.send(()).unwrap();
             blocked.recv().unwrap();
             Ok(base_execution_payload_builder::PostStateRootData::new(
+                B256::ZERO,
                 B256::ZERO,
                 &HashedPostState::default(),
                 TrieUpdates::default(),
@@ -2435,6 +2452,239 @@ fn memory_reorg_crosses_activation_and_preserves_same_height_roots() {
     // This is a memory-reorg test, not a persistence-service double. Return to genesis so
     // termination has no canonical data to send to the deliberately unserved persistence handle.
     fcu(genesis.hash());
+    let (tx, rx) = oneshot::channel();
+    sender.send(FromEngine::Event(FromOrchestrator::Terminate { tx })).unwrap();
+    runtime.handle().block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), rx).await.unwrap().unwrap();
+    });
+    drop(sender);
+    manager.drain().unwrap();
+    runtime.shutdown_timeout(Duration::from_secs(10));
+}
+
+/// Option B: under Isthmus + DeferredStateRoot, `withdrawals_root` commits to the lagged
+/// `L2ToL1MessagePasser` storage root `W(n - k)` alongside `R(n - k)`. A block mutating
+/// `L2ToL1MessagePasser` storage must commit `W(n - 1)` (rejecting same-block `W(n)`), and the
+/// next block must commit `W(n)` produced off the critical path by the background root worker.
+#[test]
+fn deferred_withdrawals_root_lags_message_passer_storage_changes() {
+    let chain_id = 901u64;
+    let tx_to_passer = |nonce: u64, base_fee: u128| {
+        let tx = TxEip1559 {
+            chain_id,
+            nonce,
+            gas_limit: 100_000,
+            max_fee_per_gas: base_fee.max(1_000_000_000),
+            max_priority_fee_per_gas: 1,
+            to: TxKind::Call(Predeploys::L2_TO_L1_MESSAGE_PASSER),
+            ..Default::default()
+        };
+        let sig = reth_primitives_traits::crypto::secp256k1::sign_message(
+            B256::repeat_byte(1),
+            tx.signature_hash(),
+        )
+        .unwrap();
+        BaseTxEnvelope::Eip1559(tx.into_signed(sig))
+    };
+    let tx1 = tx_to_passer(0, 1_000_000_000);
+    let signer = tx1.clone().try_into_recovered().unwrap().signer();
+    let mut genesis: serde_json::Value =
+        serde_json::from_str(include_str!("assets/genesis.json")).unwrap();
+    genesis["baseFeePerGas"] = serde_json::json!("0x3b9aca00");
+    genesis["extraData"] = serde_json::json!("0x000000003200000006");
+    genesis["alloc"][format!("{signer:#x}")] =
+        serde_json::json!({"balance": "0xd3c21bcecceda1000000"});
+    // PUSH1 0x01 PUSH1 0x00 SSTORE STOP — mutates slot 0 of L2ToL1MessagePasser on call.
+    genesis["alloc"][format!("{:#x}", Predeploys::L2_TO_L1_MESSAGE_PASSER)] =
+        serde_json::json!({"balance": "0x0", "code": "0x600160005500"});
+    let chain = Arc::new(
+        BaseChainSpecBuilder::default()
+            .chain(reth_chainspec::Chain::from_id(chain_id))
+            .genesis(serde_json::from_value(genesis).unwrap())
+            .isthmus_activated()
+            .with_fork(reth_chainspec::EthereumHardfork::Prague, ForkCondition::Timestamp(0))
+            .with_fork(BaseUpgrade::DeferredStateRoot, ForkCondition::Timestamp(2))
+            .build(),
+    );
+    let factory = create_test_provider_factory_with_node_types::<BaseNode>(chain.clone());
+    init_genesis(&factory).unwrap();
+    let genesis_header = SealedHeader::seal_slow(chain.genesis_header().clone());
+    let w0 = {
+        let provider = factory.provider().unwrap();
+        let state = LatestStateProviderRef::new(&provider);
+        PostStateRootData::compute_withdrawals_root(&state, &HashedPostState::default()).unwrap()
+    };
+
+    let service = Arc::new(PostStateRootService { activation: Some(2), ..Default::default() });
+    let build_block = |parent: &SealedHeader<Header>,
+                       number: u64,
+                       timestamp: u64,
+                       tx: BaseTxEnvelope| {
+        let provider = BlockchainProvider::new(factory.clone()).unwrap();
+        let proof = provider.state_by_block_hash(parent.hash()).unwrap();
+        let snapshot = provider.state_by_block_hash(parent.hash()).unwrap();
+        let id = PayloadId::new([number as u8; 8]);
+        let attributes = BasePayloadBuilderAttributes {
+            payload_attributes: EthPayloadBuilderAttributes {
+                id,
+                parent: parent.hash(),
+                timestamp,
+                parent_beacon_block_root: Some(B256::ZERO),
+                ..Default::default()
+            },
+            transactions: vec![WithEncoded::new(tx.encoded_2718().into(), tx)],
+            no_tx_pool: true,
+            gas_limit: Some(30_000_000),
+            eip_1559_params: Some(alloy_primitives::B64::from((50u64 << 32) | 6)),
+            ..Default::default()
+        };
+        let ctx = BasePayloadBuilderCtx {
+            evm_config: BaseEvmConfig::<BaseChainSpec, BasePrimitives>::new(chain.clone()),
+            builder_config: BaseBuilderConfig {
+                deferred_state_root: Some(service.clone()),
+                ..Default::default()
+            },
+            chain_spec: chain.clone(),
+            config: PayloadConfig::new(Arc::new(parent.clone()), attributes, id),
+            cancel: Default::default(),
+            best_payload: None,
+        };
+        match Builder::new(|_, _| {
+            NoopPayloadTransactions::<Arc<ValidPoolTransaction<BasePooledTransaction>>>::default()
+        })
+        .with_root_snapshot(snapshot)
+        .build(
+            StateProviderDatabase::new((&proof).into_evm_state_provider()),
+            proof.as_ref(),
+            None,
+            ctx,
+        )
+        .unwrap()
+        {
+            BuildOutcomeKind::Freeze(payload) | BuildOutcomeKind::Better { payload } => payload,
+            other => panic!("expected built payload, got {other:?}"),
+        }
+    };
+
+    // Block 1 mutates L2ToL1MessagePasser storage, so W(1) != W(0), yet header 1 commits W(0).
+    let payload1 = build_block(&genesis_header, 1, 2, tx1);
+    let block1 = payload1.block().clone();
+    assert_eq!(block1.state_root, genesis_header.state_root, "block 1 commits R(0)");
+    assert_eq!(block1.withdrawals_root, Some(w0), "block 1 commits lagged W(0), not W(1)");
+    let key1 = PostStateRootKey {
+        hash: block1.hash(),
+        parent_hash: block1.parent_hash,
+        number: block1.number,
+    };
+    let manager = service.manager().unwrap();
+    manager.wait_builder(key1).unwrap();
+    let data1 = manager
+        .get(key1, PostStateRootSource::Builder)
+        .unwrap()
+        .expect("builder computed block 1 roots");
+    assert_ne!(data1.withdrawals_root, w0, "block 1 must actually mutate L2ToL1MessagePasser");
+
+    // Validate through DeferredEngineValidator: reject same-block W(1), accept lagged W(0).
+    let runtime = Runtime::test();
+    let provider = BlockchainProvider::new(factory.clone()).unwrap();
+    let overlay = OverlayManager::new(runtime.state_trie_overlay_worker_pool());
+    let evm = BaseEvmConfig::new(chain.clone());
+    let consensus = Arc::new(BaseBeaconConsensus::new(chain.clone()));
+    let state = Arc::new(DeferredStateRootState { service: service.clone(), ..Default::default() });
+    let inner = BasicEngineValidator::new(
+        provider.clone(),
+        consensus.clone(),
+        evm.clone(),
+        BaseEngineValidator::<BaseTxEnvelope, _>::new::<KeccakKeyHasher>(chain.clone()),
+        TreeConfig::default(),
+        Box::new(NoopInvalidBlockHook::default()),
+        overlay.clone(),
+        runtime.clone(),
+    )
+    .with_state_root_strategy(Arc::new(DeferredStateRootStrategy {
+        provider: provider.clone(),
+        overlay: overlay.clone(),
+        state: state.clone(),
+        stock: Default::default(),
+    }));
+    let (persistence, _rx) = mpsc::channel();
+    let (payloads, _prx) = unbounded_channel();
+    let (sender, _events) = EngineApiTreeHandler::spawn_new(
+        provider,
+        consensus,
+        DeferredEngineValidator { inner, state },
+        PersistenceHandle::new(persistence),
+        PayloadBuilderHandle::<BasePayloadTypes>::new(payloads),
+        CanonicalInMemoryState::with_head(genesis_header.clone(), None, None),
+        overlay,
+        TreeConfig::default(),
+        EngineApiKind::OpStack,
+        evm,
+        runtime.clone(),
+    );
+    let send_payload =
+        |block: &reth_primitives_traits::SealedBlock<BaseBlock>| {
+            let payload = BasePayloadTypes::<BasePrimitives>::block_to_payload(block.clone(), None);
+            let (tx, rx) = oneshot::channel();
+            sender
+                .send(FromEngine::Request(EngineApiRequest::Beacon(
+                    BeaconEngineMessage::NewPayload { cause: tracing::Span::none(), payload, tx },
+                )))
+                .unwrap();
+            runtime.handle().block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), rx).await.unwrap().unwrap().unwrap()
+            })
+        };
+
+    let mut wrong_w = block1.clone().into_block();
+    wrong_w.header.withdrawals_root = Some(data1.withdrawals_root);
+    let rejected = send_payload(&wrong_w.seal_slow());
+    assert!(
+        matches!(
+            &rejected.status,
+            alloy_rpc_types_engine::PayloadStatusEnum::Invalid { validation_error }
+                if validation_error.contains("withdrawals root")
+        ),
+        "deferred validator must reject same-block W(1) with withdrawals root mismatch: {rejected:?}"
+    );
+    assert_eq!(rejected.latest_valid_hash, Some(genesis_header.hash()));
+
+    let accepted1 = send_payload(&block1);
+    assert!(accepted1.status.is_valid(), "block 1 with lagged W(0) must be VALID: {accepted1:?}");
+    let val1 = manager.wait_validator(key1).unwrap().expect("validator certified block 1 roots");
+    assert_eq!(val1.root, data1.root);
+    assert_eq!(val1.withdrawals_root, data1.withdrawals_root);
+
+    // Persist block 1's actual state so block 2 builds on top of it and commits (R(1), W(1)).
+    let executed1 = payload1.executed_block().unwrap();
+    let writer = factory.provider_rw().unwrap();
+    let outcome1 = ExecutionOutcome::new(
+        executed1.execution_output.state.clone(),
+        vec![executed1.execution_output.receipts.clone()],
+        1,
+        vec![executed1.execution_output.requests.clone()],
+    );
+    writer
+        .append_blocks_with_state(
+            vec![(*executed1.recovered_block).clone()],
+            &outcome1,
+            (*executed1.hashed_state).clone().into_sorted(),
+        )
+        .unwrap();
+    writer.commit().unwrap();
+
+    let tx2 = tx_to_passer(1, block1.base_fee_per_gas.unwrap_or(1_000_000_000) as u128 * 2);
+    let payload2 = build_block(block1.sealed_header(), 2, 4, tx2);
+    let block2 = payload2.block().clone();
+    assert_eq!(block2.state_root, data1.root, "block 2 commits lagged R(1)");
+    assert_eq!(
+        block2.withdrawals_root,
+        Some(data1.withdrawals_root),
+        "block 2 commits lagged W(1) computed off the critical path for block 1"
+    );
+    let accepted2 = send_payload(&block2);
+    assert!(accepted2.status.is_valid(), "block 2 with lagged W(1) must be VALID: {accepted2:?}");
+
     let (tx, rx) = oneshot::channel();
     sender.send(FromEngine::Event(FromOrchestrator::Terminate { tx })).unwrap();
     runtime.handle().block_on(async {

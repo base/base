@@ -62,7 +62,7 @@ use crate::{
     PayloadPrimitives, PostStateRootData, PostStateRootKey, PostStateRootSource,
     PredicateLoadTracker, PredicateReadRecorder, RejectionCacheMetrics, RestingPredicateStore,
     SharedRestingPredicates, StateChangeEffects, StateView, ValidityEvaluationCounters,
-    ValidityEvaluationOutcome, ValidityMetrics, ValidityPredicateEvaluation,
+    ValidityEvaluationOutcome, ValidityMetrics, ValidityPredicateEvaluation, WithdrawalsRootMut,
     config::BaseBuilderConfig, error::BasePayloadBuilderError, payload::BaseBuiltPayload,
 };
 
@@ -602,8 +602,8 @@ impl<Txs> Builder<'_, Txs> {
                 number: parent.number(),
             };
             let committed = manager.committed_ancestor(key, service.lag)?;
-            let root = if let Some(data) = manager.wait_validator(committed)? {
-                data.root
+            let (root, withdrawals_root) = if let Some(data) = manager.wait_validator(committed)? {
+                (data.root, data.withdrawals_root)
             } else if committed != key {
                 return Err(PayloadBuilderError::other(crate::PostStateRootManager::error(
                     "committed ancestor root is no longer retained",
@@ -613,9 +613,15 @@ impl<Txs> Builder<'_, Txs> {
                     root_snapshot.as_ref().expect("active snapshot checked above").clone();
                 let data = manager
                     .enqueue(Box::new(move || {
-                        let root = snapshot.lock().state_root(HashedPostState::default())?;
+                        let snapshot = snapshot.lock();
+                        let root = snapshot.state_root(HashedPostState::default())?;
+                        let withdrawals_root = PostStateRootData::compute_withdrawals_root(
+                            snapshot.as_ref(),
+                            &HashedPostState::default(),
+                        )?;
                         Ok(PostStateRootData::new(
                             root,
+                            withdrawals_root,
                             &HashedPostState::default(),
                             Default::default(),
                         ))
@@ -626,15 +632,15 @@ impl<Txs> Builder<'_, Txs> {
                 if service.lag > 1 {
                     manager.publish(key, PostStateRootSource::Validator, data.clone())?;
                 }
-                data.root
+                (data.root, data.withdrawals_root)
             };
             crate::metrics::PostStateRootMetrics::builder_commitment_wait()
                 .record(finalization_start.elapsed().as_secs_f64());
-            Some((root, committed.number))
+            Some((root, withdrawals_root, committed.number))
         } else {
             None
         };
-        let parent_root = commitment.map(|(root, _)| root);
+        let parent_root = commitment.map(|(root, _, _)| root);
 
         // Finishing drops the executor and its state hook, which closes the update stream so the
         // parallel state-root task can finish before its root is requested.
@@ -686,6 +692,18 @@ impl<Txs> Builder<'_, Txs> {
         }
         let hashed_state = Arc::new(hashed_state);
 
+        if let Some((_, committed_withdrawals_root, _)) = commitment
+            && ctx.chain_spec.is_feature_active_at_timestamp(
+                BaseFeature::L2ToL1MessageRoot,
+                ctx.attributes().timestamp(),
+            )
+        {
+            let (unsealed, senders) = block.split();
+            let (mut header, body) = unsealed.split();
+            header.set_withdrawals_root(Some(committed_withdrawals_root));
+            block = RecoveredBlock::new_unhashed(N::Block::new(header, body), senders);
+        }
+
         // S/R use the same owned serial provider worker and finalized hash input as D. Their
         // temporary assembly root is never exposed: complete actual data before final sealing.
         let serial_data = if let Some(service) = serial_control.filter(|_| deferred.is_none()) {
@@ -706,9 +724,11 @@ impl<Txs> Builder<'_, Txs> {
                     let start = Instant::now();
                     let snapshot = snapshot.lock();
                     let (root, updates) = snapshot.state_root_with_updates((*hashed).clone())?;
+                    let withdrawals_root =
+                        PostStateRootData::compute_withdrawals_root(snapshot.as_ref(), &hashed)?;
                     crate::metrics::PostStateRootMetrics::calculation_duration()
                         .record(start.elapsed().as_secs_f64());
-                    Ok(PostStateRootData::new(root, &hashed, updates))
+                    Ok(PostStateRootData::new(root, withdrawals_root, &hashed, updates))
                 }))?
                 .wait()?;
             let (unsealed, senders) = block.split();
@@ -737,7 +757,7 @@ impl<Txs> Builder<'_, Txs> {
             crate::metrics::PostStateRootMetrics::payloads_sealed().increment(1);
             crate::metrics::PostStateRootMetrics::finalization_to_seal()
                 .record(finalization_start.elapsed().as_secs_f64());
-            tracing::info!(target: "base_root_experiment", hash = %sealed_block.hash(), number = block_num, commitment_root = %sealed_block.state_root(), commitment_number = ?commitment.map(|(_, number)| number), gas = info.cumulative_gas_used, "immutable payload sealed; not Engine acceptance");
+            tracing::info!(target: "base_root_experiment", hash = %sealed_block.hash(), number = block_num, commitment_root = %sealed_block.state_root(), commitment_number = ?commitment.map(|(_, _, number)| number), gas = info.cumulative_gas_used, "immutable payload sealed; not Engine acceptance");
         }
         let candidate = serial_control
             .map(|service| {
@@ -788,9 +808,10 @@ impl<Txs> Builder<'_, Txs> {
                 let start = Instant::now();
                 let snapshot = snapshot.lock();
                 let (root, updates) = snapshot.state_root_with_updates((*hashed).clone())?;
+                let withdrawals_root = PostStateRootData::compute_withdrawals_root(snapshot.as_ref(), &hashed)?;
                 crate::metrics::PostStateRootMetrics::calculation_duration().record(start.elapsed().as_secs_f64());
                 tracing::info!(target: "base_root_experiment", hash = %key.hash, number = key.number, actual_current_root = %root, "builder actual post-state root completed");
-                Ok(PostStateRootData::new(root, &hashed, updates))
+                Ok(PostStateRootData::new(root, withdrawals_root, &hashed, updates))
             }))?;
         }
         // R re-executes. D inserts trusted: the engine wrapper replaces the placeholder trie
