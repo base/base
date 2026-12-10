@@ -1,6 +1,6 @@
 //! Polls and submits prover-service proofs for proposer TEE checkpoints.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use alloy_primitives::Address;
 use base_proof_rpc::RollupProvider;
@@ -65,7 +65,6 @@ where
     rollup_client: Arc<R>,
     submitter: ProofSubmitter,
     intervals: Arc<IntervalResolver>,
-    submit_timeout: Option<Duration>,
     proposer_address: Address,
 }
 
@@ -75,7 +74,6 @@ where
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProofCollector")
-            .field("submit_timeout", &self.submit_timeout)
             .field("proposer_address", &self.proposer_address)
             .finish_non_exhaustive()
     }
@@ -91,17 +89,9 @@ where
         rollup_client: Arc<R>,
         submitter: ProofSubmitter,
         intervals: Arc<IntervalResolver>,
-        submit_timeout: Option<Duration>,
         proposer_address: Address,
     ) -> Self {
-        Self {
-            proof_requester,
-            rollup_client,
-            submitter,
-            intervals,
-            submit_timeout,
-            proposer_address,
-        }
+        Self { proof_requester, rollup_client, submitter, intervals, proposer_address }
     }
 
     /// Runs one collector tick.
@@ -137,7 +127,13 @@ where
             // Resolved per target: the interval changes at the Denim activation
             // block, so the cursor's own starting block picks the cadence.
             let starting_block = current.l2_block_number;
-            let target = match self.intervals.next_target(starting_block, finalized_head).await {
+            let Some(next_target) = cancel
+                .run_until_cancelled(self.intervals.next_target(starting_block, finalized_head))
+                .await
+            else {
+                break CollectorOutcome::Idle;
+            };
+            let target = match next_target {
                 Ok(Some(target)) => target,
                 Ok(None) => {
                     debug!(
@@ -159,8 +155,10 @@ where
             };
             let target_block = target.block;
 
-            let Some(claimed_l2_output_root) =
-                target.canonical_output_root(self.rollup_client.as_ref()).await
+            let Some(claimed_l2_output_root) = cancel
+                .run_until_cancelled(target.canonical_output_root(self.rollup_client.as_ref()))
+                .await
+                .flatten()
             else {
                 break CollectorOutcome::Idle;
             };
@@ -171,14 +169,18 @@ where
                 proposer: self.proposer_address,
                 intermediate_block_interval: target.intervals.intermediate_block_interval,
             });
-            let proof = match Self::poll_proof(
-                self.proof_requester.as_ref(),
-                target_block,
-                &session_id,
-                target_block <= dispatched_through,
-            )
-            .await
-            {
+            let Some(poll_result) = cancel
+                .run_until_cancelled(Self::poll_proof(
+                    self.proof_requester.as_ref(),
+                    target_block,
+                    &session_id,
+                    target_block <= dispatched_through,
+                ))
+                .await
+            else {
+                break CollectorOutcome::Idle;
+            };
+            let proof = match poll_result {
                 Ok(Some(proof)) => proof,
                 Ok(None) => break CollectorOutcome::Idle,
                 Err(error) => {
@@ -188,10 +190,13 @@ where
                         error = %error,
                         "Deleting proof request after proof collection failure"
                     );
-                    break if self.delete_proof_request(&session_id, target_block).await {
-                        CollectorOutcome::Restart
-                    } else {
-                        CollectorOutcome::Backoff
+                    break match cancel
+                        .run_until_cancelled(self.delete_proof_request(&session_id, target_block))
+                        .await
+                    {
+                        Some(true) => CollectorOutcome::Restart,
+                        Some(false) => CollectorOutcome::Backoff,
+                        None => CollectorOutcome::Idle,
                     };
                 }
             };
@@ -365,39 +370,20 @@ where
         let tee_signer = proof.tee_signer;
 
         let mut submit_timer = base_metrics::timed!(Metrics::proposal_total_duration_seconds());
-        let result = match cancel
-            .run_until_cancelled(async {
-                let submit = self.submitter.submit(
-                    &proof.aggregate_proposal,
-                    &proof.intermediate_roots,
-                    starting_block,
-                    target_block,
-                    parent_address,
-                );
-                match self.submit_timeout {
-                    Some(timeout) => tokio::time::timeout(timeout, submit).await,
-                    None => Ok(submit.await),
-                }
-            })
-            .await
-        {
-            Some(Ok(result)) => result,
-            Some(Err(_)) => {
-                submit_timer.disarm();
-                Metrics::submit_timeouts_total().increment(1);
-                warn!(
-                    target_block,
-                    timeout_secs = ?self.submit_timeout.map(|timeout| timeout.as_secs()),
-                    "Submit timed out"
-                );
-                return SubmitOutcome::Restart;
-            }
-            None => {
-                submit_timer.disarm();
-                warn!(target_block, "Submit cancelled");
-                return SubmitOutcome::Idle;
-            }
-        };
+        // Do not wrap `submitter.submit()` in cancellation or timeout here: pre-send RPCs
+        // honour `cancel` and `rpc_timeout` internally, while an in-flight `tx_manager.send()`
+        // must settle without being dropped mid-flight.
+        let result = self
+            .submitter
+            .submit(
+                &proof.aggregate_proposal,
+                &proof.intermediate_roots,
+                starting_block,
+                target_block,
+                parent_address,
+                cancel,
+            )
+            .await;
 
         if result.is_err() {
             submit_timer.disarm();
@@ -412,13 +398,22 @@ where
             Ok((next, ProposalOutcome::Submitted)) => {
                 drop(submit_timer);
                 info!(target_block, "Submission successful");
-                Metrics::last_proposed_block().set(target_block as f64);
                 SubmitOutcome::Advanced(next, ProposalOutcome::Submitted)
+            }
+            Err(SubmitAction::Cancelled) => {
+                info!(target_block, "Submit cancelled");
+                SubmitOutcome::Idle
             }
             Err(SubmitAction::RootMismatch) => {
                 Metrics::root_mismatch_total().increment(1);
                 warn!(target_block, "Output root mismatch at submit time");
-                self.delete_proof_request(session_id, target_block).await;
+                if cancel
+                    .run_until_cancelled(self.delete_proof_request(session_id, target_block))
+                    .await
+                    .is_none()
+                {
+                    return SubmitOutcome::Idle;
+                }
                 SubmitOutcome::Restart
             }
             Err(SubmitAction::GameAlreadyExists) => {
@@ -523,13 +518,25 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroU64, sync::Arc};
+    //! Proof collector unit tests.
+    //!
+    //! Hand-rolled `BlockingCollectorProposer` is used because the cancellation test
+    //! pauses an in-flight submission while asserting it is never dropped.
+
+    use std::{
+        num::NonZeroU64,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
 
     use alloy_primitives::{Address, B256};
+    use async_trait::async_trait;
     use base_proof_contracts::{
         AggregateVerifierClient, DisputeGameFactoryClient, game_lookup_key,
     };
-    use base_proof_primitives::ProofRequest;
+    use base_proof_primitives::{ProofRequest, Proposal};
     use base_proof_submission::ProofSubmissionError;
     use base_prover_service_protocol::TeeKind;
     #[cfg(feature = "metrics")]
@@ -597,14 +604,7 @@ mod tests {
             &DriverConfig { recovery_scan_concurrency: 1, ..Default::default() },
         );
 
-        ProofCollector::new(
-            proof_requester,
-            rollup_client,
-            submitter,
-            intervals,
-            Some(std::time::Duration::from_secs(60)),
-            Address::ZERO,
-        )
+        ProofCollector::new(proof_requester, rollup_client, submitter, intervals, Address::ZERO)
     }
 
     #[tokio::test]
@@ -1025,7 +1025,6 @@ mod tests {
             rollup,
             submitter,
             intervals,
-            Some(std::time::Duration::from_secs(60)),
             Address::ZERO,
         );
 
@@ -1078,7 +1077,6 @@ mod tests {
                     rollup,
                     submitter,
                     intervals,
-                    Some(std::time::Duration::from_secs(60)),
                     Address::ZERO,
                 );
 
@@ -1110,5 +1108,89 @@ mod tests {
                 _ => true,
             }
         }));
+    }
+
+    struct BlockingCollectorProposer {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        completed: AtomicBool,
+    }
+
+    impl std::fmt::Debug for BlockingCollectorProposer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("BlockingCollectorProposer").finish_non_exhaustive()
+        }
+    }
+
+    #[async_trait]
+    impl OutputProposer for BlockingCollectorProposer {
+        async fn propose_output(
+            &self,
+            _proposal: &Proposal,
+            _parent_address: Address,
+            _intermediate_roots: &[B256],
+        ) -> Result<ProposalOutcome, ProposerError> {
+            self.started.notify_one();
+            self.release.notified().await;
+            self.completed.store(true, Ordering::SeqCst);
+            Ok(ProposalOutcome::Submitted)
+        }
+
+        async fn verify_proposal_proof(
+            &self,
+            _game_address: Address,
+            _proposal: &Proposal,
+        ) -> Result<ProposalOutcome, ProposerError> {
+            Ok(ProposalOutcome::Submitted)
+        }
+    }
+
+    #[tokio::test]
+    async fn tick_lets_in_flight_submit_settle_when_cancelled() {
+        let requester = Arc::new(MockProofRequester::default());
+        let target_block = 200;
+        let claimed_root = B256::repeat_byte(target_block as u8);
+        let proof_request = ProofRequest {
+            claimed_l2_output_root: claimed_root,
+            claimed_l2_block_number: target_block,
+            l1_head_number: 1000,
+            ..test_proof_request()
+        };
+        requester
+            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(proof_request))
+            .await
+            .expect("test setup should dispatch root session");
+        let output_proposer = Arc::new(BlockingCollectorProposer {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            completed: AtomicBool::new(false),
+        });
+        let collector = make_collector(
+            requester,
+            rollup_client(target_block, Some(claimed_root)),
+            Arc::clone(&output_proposer) as Arc<dyn OutputProposer>,
+        );
+        let cancel = CancellationToken::new();
+        let tick_cancel = cancel.clone();
+        let mut current = recovered(100);
+        let tick_task = tokio::spawn(async move {
+            collector.tick(&mut current, target_block, target_block, &tick_cancel).await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), output_proposer.started.notified())
+            .await
+            .expect("collector should enter propose_output");
+
+        cancel.cancel();
+        tokio::task::yield_now().await;
+        assert!(!tick_task.is_finished(), "collector must wait for in-flight submit to settle");
+
+        output_proposer.release.notify_one();
+        let tick = tokio::time::timeout(std::time::Duration::from_secs(2), tick_task)
+            .await
+            .expect("collector tick should return once submit settles")
+            .unwrap();
+        assert!(output_proposer.completed.load(Ordering::SeqCst));
+        assert_eq!(tick.outcome, CollectorOutcome::Idle);
     }
 }
