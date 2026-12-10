@@ -220,15 +220,27 @@ impl ExportBlocksResponse {
     /// number + finalized hash + `u32` block count).
     pub const HEADER_OVERHEAD: usize = 1 + 8 + 32 + 4;
 
+    /// Begins a [`WireWriter`] initialized with the fixed [`ExportBlocksResponse`] header so
+    /// servers can stream each [`RawExportBlock`] directly into one wire buffer without holding
+    /// both a `Vec<RawExportBlock>` and a second encoded copy in memory.
+    pub fn begin_writer(
+        finalized: BlockNumHash,
+        block_count: usize,
+        capacity: usize,
+    ) -> WireWriter {
+        let mut w = WireWriter::with_capacity(capacity.max(Self::HEADER_OVERHEAD));
+        w.write_u64(finalized.number);
+        w.write_b256(finalized.hash);
+        let len = u32::try_from(block_count).expect("export blocks fit in u32");
+        w.write_u32(len);
+        w
+    }
+
     /// Encodes this blocks response.
     pub fn encode(&self) -> Bytes {
         let total: usize = Self::HEADER_OVERHEAD
             + self.blocks.iter().map(RawExportBlock::encoded_len).sum::<usize>();
-        let mut w = WireWriter::with_capacity(total);
-        w.write_u64(self.finalized.number);
-        w.write_b256(self.finalized.hash);
-        let len = u32::try_from(self.blocks.len()).expect("export blocks fit in u32");
-        w.write_u32(len);
+        let mut w = Self::begin_writer(self.finalized, self.blocks.len(), total);
         for block in &self.blocks {
             block.write(&mut w);
         }

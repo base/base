@@ -6,6 +6,7 @@
 //! timeout, connection, per-IP, and idle-timeout hardening as [`crate::ArchiveServer`].
 
 use std::{
+    convert::Infallible,
     fmt,
     future::Future,
     sync::{
@@ -19,9 +20,12 @@ use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
 use axum::{
     Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Request, State},
-    http::StatusCode,
+    http::{
+        HeaderValue, StatusCode,
+        header::{CONTENT_LENGTH, CONTENT_TYPE},
+    },
     middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -31,8 +35,8 @@ use tokio::{net::TcpListener, sync::Semaphore};
 
 use crate::{
     ArchiveServerConfig, ArchiveServerState, BlockCodec, BlockRangeRequest, BlockRequest,
-    DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST, DEFAULT_MAX_RESPONSE_BYTES, ExowareStore,
-    ExportBlocksResponse, ExportHeaderResponse, ExportStatusResponse,
+    CONTENT_TYPE_BINARY, DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST, DEFAULT_MAX_RESPONSE_BYTES,
+    ExowareStore, ExportBlocksResponse, ExportHeaderResponse, ExportStatusResponse,
     MAX_EXPORT_BLOCKS_PER_REQUEST, MAX_REQUEST_BODY_BYTES, ROUTE_EXPORT_BLOCKS,
     ROUTE_EXPORT_HEADER, ROUTE_EXPORT_STATUS, ROUTE_HEALTH, RawExportBlock, WireError,
 };
@@ -45,7 +49,7 @@ pub const DEFAULT_EXPORT_SERVER_REQUEST_TIMEOUT: Duration = Duration::from_secs(
 pub const DEFAULT_EXPORT_SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Default concurrent request limit on [`ExportServer`].
-pub const DEFAULT_EXPORT_SERVER_MAX_CONCURRENT_REQUESTS: usize = 64;
+pub const DEFAULT_EXPORT_SERVER_MAX_CONCURRENT_REQUESTS: usize = 16;
 
 /// Default maximum live TCP connections accepted simultaneously by [`ExportServer::serve`].
 pub const DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS: usize = 128;
@@ -53,6 +57,14 @@ pub const DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS: usize = 128;
 /// Default maximum live TCP connections accepted simultaneously from one peer IP address on a
 /// non-loopback listener.
 pub const DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS_PER_IP: usize = 32;
+
+/// Default global ceiling on total in-flight `/v1/export/blocks` response buffer bytes across all
+/// concurrent requests (`256 MiB`).
+pub const DEFAULT_EXPORT_SERVER_MAX_IN_FLIGHT_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Chunk size used when streaming encoded `/v1/export/blocks` responses so slow readers keep
+/// their byte-budget permit held until the payload drains.
+const EXPORT_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Runtime configuration for [`ExportServer`].
 #[derive(Clone)]
@@ -72,6 +84,9 @@ pub struct ExportServerConfig {
     pub max_request_bytes: usize,
     /// Maximum encoded HTTP response body size in bytes.
     pub max_response_bytes: usize,
+    /// Global ceiling on total in-flight `/v1/export/blocks` response bytes across concurrent
+    /// requests (floored at [`Self::max_response_bytes`] so at least one request fits).
+    pub max_in_flight_response_bytes: usize,
     /// Maximum consecutive blocks served by one [`ROUTE_EXPORT_BLOCKS`] request.
     pub max_blocks_per_request: u64,
     /// Optional shared Bearer token required on all routes except [`ROUTE_HEALTH`].
@@ -88,6 +103,7 @@ impl fmt::Debug for ExportServerConfig {
             .field("max_connections_per_ip", &self.max_connections_per_ip)
             .field("max_request_bytes", &self.max_request_bytes)
             .field("max_response_bytes", &self.max_response_bytes)
+            .field("max_in_flight_response_bytes", &self.max_in_flight_response_bytes)
             .field("max_blocks_per_request", &self.max_blocks_per_request)
             .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -104,6 +120,7 @@ impl Default for ExportServerConfig {
             max_connections_per_ip: DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS_PER_IP,
             max_request_bytes: MAX_REQUEST_BODY_BYTES,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_in_flight_response_bytes: DEFAULT_EXPORT_SERVER_MAX_IN_FLIGHT_RESPONSE_BYTES,
             max_blocks_per_request: DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST,
             auth_token: None,
         }
@@ -154,6 +171,9 @@ pub struct ExportServerState<B: BlockSource> {
     pub config: ExportServerConfig,
     /// Concurrency limiter shared across all protected export endpoints.
     pub concurrency: Arc<Semaphore>,
+    /// Global in-flight response byte budget (in `KiB` permits) bounding concurrent
+    /// `/v1/export/blocks` allocations and pending TCP flush buffers.
+    pub in_flight_bytes: Arc<Semaphore>,
 }
 
 impl<B: BlockSource> fmt::Debug for ExportServerState<B> {
@@ -249,6 +269,12 @@ impl<B: BlockSource> ExportServer<B> {
         config: ExportServerConfig,
     ) -> Self {
         let concurrency = Arc::new(Semaphore::new(config.max_concurrent_requests.max(1)));
+        let budget_kib = config
+            .max_in_flight_response_bytes
+            .max(config.max_response_bytes)
+            .div_ceil(1024)
+            .clamp(1, u32::MAX as usize);
+        let in_flight_bytes = Arc::new(Semaphore::new(budget_kib));
         Self {
             state: Arc::new(ExportServerState {
                 source,
@@ -256,6 +282,7 @@ impl<B: BlockSource> ExportServer<B> {
                 genesis_hash,
                 config,
                 concurrency,
+                in_flight_bytes,
             }),
         }
     }
@@ -370,56 +397,113 @@ impl<B: BlockSource> ExportServer<B> {
         State(state): State<Arc<ExportServerState<B>>>,
         body: Bytes,
     ) -> Response {
-        state
-            .respond(|| async {
-                let req = BlockRangeRequest::decode(&body)
-                    .map_err(|err| WireError::InvalidConfig { reason: err.to_string() })?;
-                if req.from > req.to {
-                    return Err(WireError::LimitExceeded {
-                        reason: "from is above to".to_string(),
+        let req = match BlockRangeRequest::decode(&body) {
+            Ok(req) => req,
+            Err(err) => {
+                return ArchiveServerState::<ExowareStore>::error_response(
+                    WireError::InvalidConfig { reason: err.to_string() },
+                );
+            }
+        };
+        if req.from > req.to {
+            return ArchiveServerState::<ExowareStore>::error_response(WireError::LimitExceeded {
+                reason: "from is above to".to_string(),
+            });
+        }
+        let max_blocks =
+            state.config.max_blocks_per_request.clamp(1, MAX_EXPORT_BLOCKS_PER_REQUEST);
+        let span = req.to.saturating_sub(req.from).saturating_add(1);
+        if span > max_blocks {
+            return ArchiveServerState::<ExowareStore>::error_response(WireError::LimitExceeded {
+                reason: format!("{span} blocks requested, limit {max_blocks}"),
+            });
+        }
+        let max_response_bytes = state.config.max_response_bytes;
+        let reserve_kib =
+            u32::try_from(max_response_bytes.div_ceil(1024).max(1)).unwrap_or(u32::MAX);
+        let bytes_permit =
+            match Arc::clone(&state.in_flight_bytes).acquire_many_owned(reserve_kib).await {
+                Ok(permit) => permit,
+                Err(_) => {
+                    return ArchiveServerState::<ExowareStore>::error_response(WireError::Store {
+                        reason: "export server shutting down".to_string(),
                     });
                 }
-                let max_blocks =
-                    state.config.max_blocks_per_request.clamp(1, MAX_EXPORT_BLOCKS_PER_REQUEST);
-                let span = req.to.saturating_sub(req.from).saturating_add(1);
-                if span > max_blocks {
-                    return Err(WireError::LimitExceeded {
-                        reason: format!("{span} blocks requested, limit {max_blocks}"),
-                    });
-                }
-                let max_response_bytes = state.config.max_response_bytes;
-                let source = Arc::clone(&state.source);
-                let cancelled = Arc::new(AtomicBool::new(false));
-                let _cancel_guard = ExportCancelGuard { cancelled: Arc::clone(&cancelled) };
-                let resp = tokio::task::spawn_blocking(move || {
-                    Self::load_finalized_range(
-                        source.as_ref(),
-                        req.from,
-                        req.to,
-                        max_response_bytes,
-                        &cancelled,
-                    )
-                })
-                .await
-                .map_err(|err| WireError::Store {
+            };
+        let source = Arc::clone(&state.source);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel_guard = ExportCancelGuard { cancelled: Arc::clone(&cancelled) };
+        let payload = match tokio::task::spawn_blocking(move || {
+            Self::load_finalized_range(
+                source.as_ref(),
+                req.from,
+                req.to,
+                max_response_bytes,
+                &cancelled,
+            )
+        })
+        .await
+        {
+            Ok(Ok(payload)) => payload,
+            Ok(Err(err)) => {
+                return ArchiveServerState::<ExowareStore>::error_response(
+                    ExportServerState::<B>::map_source_error(err),
+                );
+            }
+            Err(err) => {
+                return ArchiveServerState::<ExowareStore>::error_response(WireError::Store {
                     reason: format!("export blocks task failed: {err}"),
-                })?
-                .map_err(ExportServerState::<B>::map_source_error)?;
-                Ok(resp.encode())
-            })
-            .await
+                });
+            }
+        };
+        if payload.len() > max_response_bytes {
+            return ArchiveServerState::<ExowareStore>::error_response(WireError::LimitExceeded {
+                reason: format!(
+                    "export response size {} exceeds {max_response_bytes}-byte limit",
+                    payload.len()
+                ),
+            });
+        }
+        // Release surplus permits above the actual encoded size immediately, and hold the
+        // remaining permit across zero-copy chunk yields so slow readers keep their byte budget
+        // accounted for until the response drains or the connection drops.
+        let mut bytes_permit = bytes_permit;
+        let used_kib = payload.len().div_ceil(1024).max(1).min(reserve_kib as usize);
+        let stream_permit = if let Some(held) = bytes_permit.split(used_kib) {
+            drop(bytes_permit);
+            held
+        } else {
+            bytes_permit
+        };
+        let payload_len = payload.len();
+        let body = Body::from_stream(futures::stream::unfold(
+            (payload, stream_permit),
+            |(mut remaining, permit)| async move {
+                if remaining.is_empty() {
+                    return None;
+                }
+                let take = remaining.len().min(EXPORT_STREAM_CHUNK_BYTES);
+                let chunk = remaining.split_to(take);
+                Some((Ok::<Bytes, Infallible>(chunk), (remaining, permit)))
+            },
+        ));
+        let mut response = Response::new(body);
+        *response.status_mut() = StatusCode::OK;
+        response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(CONTENT_TYPE_BINARY));
+        response.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from(payload_len));
+        response
     }
 
-    /// Reads and encodes finalized blocks `from..=to`, enforcing finality, before/after
-    /// availability checks, sender signature recovery fallback, cancellation, and incremental
-    /// response byte bounds.
+    /// Reads and encodes finalized blocks `from..=to` directly into a single wire buffer,
+    /// enforcing finality, before/after availability checks, sender signature recovery fallback,
+    /// cancellation, and incremental response byte bounds without double-buffering.
     pub fn load_finalized_range(
         source: &B,
         from: u64,
         to: u64,
         max_response_bytes: usize,
         cancelled: &AtomicBool,
-    ) -> Result<ExportBlocksResponse, ArchiveError> {
+    ) -> Result<Bytes, ArchiveError> {
         let finalized_opt = source.finalized_block_number()?;
         let Some(finalized_num) = finalized_opt.filter(|&f| f >= to) else {
             return Err(ArchiveError::NotArchived { block: to, highest: finalized_opt });
@@ -443,7 +527,18 @@ impl<B: BlockSource> ExportServer<B> {
         };
 
         let span = to.saturating_sub(from).saturating_add(1) as usize;
-        let mut blocks = Vec::with_capacity(span);
+        if ExportBlocksResponse::HEADER_OVERHEAD > max_response_bytes {
+            return Err(ArchiveError::LimitExceeded {
+                reason: format!(
+                    "export range {from}..={to} exceeds {max_response_bytes}-byte limit"
+                ),
+            });
+        }
+        let mut writer = ExportBlocksResponse::begin_writer(
+            finalized,
+            span,
+            ExportBlocksResponse::HEADER_OVERHEAD,
+        );
         let mut total_bytes = ExportBlocksResponse::HEADER_OVERHEAD;
         for number in from..=to {
             if cancelled.load(Ordering::Relaxed) {
@@ -473,10 +568,10 @@ impl<B: BlockSource> ExportServer<B> {
                     ),
                 });
             }
-            blocks.push(raw);
+            raw.write(&mut writer);
         }
         SegmentLoader::check_available(&source.availability()?, from)?;
-        Ok(ExportBlocksResponse { finalized, blocks })
+        Ok(writer.finish())
     }
 }
 
@@ -568,16 +663,17 @@ mod tests {
 
         // Sender table pruned -> recovers senders cleanly from signatures.
         node.availability.lock().unwrap().senders = 100;
-        let resp =
+        let encoded =
             ExportServer::load_finalized_range(node.as_ref(), 4, 6, 64 * 1024 * 1024, &cancel)
                 .expect("finalized range succeeds with sender recovery");
+        let resp = ExportBlocksResponse::decode(&encoded).expect("decode streamed wire response");
         assert_eq!(resp.finalized, BlockNumHash::new(10, fixture.blocks[10].hash()));
         assert_eq!(resp.blocks.len(), 3);
         assert_eq!(resp.blocks[1].decode_block().unwrap().senders, fixture.blocks[5].senders);
 
         // Pre-body auth rejects stalled unauthenticated body immediately with 401.
         let server = ExportServer::new(
-            node,
+            Arc::clone(&node),
             fixture.chain_spec.chain.id(),
             fixture.blocks[0].hash(),
             ExportServerConfig {
@@ -618,5 +714,72 @@ mod tests {
 
         let _ = stop_tx.send(());
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+
+        // Global in-flight byte budget blocks a second concurrent /v1/export/blocks request while
+        // the budget is exhausted and returns 503 on timeout instead of unbounded allocation.
+        let budgeted = ExportServer::new(
+            node,
+            fixture.chain_spec.chain.id(),
+            fixture.blocks[0].hash(),
+            ExportServerConfig {
+                request_timeout: Duration::from_millis(120),
+                max_response_bytes: 64 * 1024,
+                max_in_flight_response_bytes: 64 * 1024,
+                ..ExportServerConfig::default()
+            },
+        );
+        let held_budget = Arc::clone(&budgeted.state.in_flight_bytes)
+            .acquire_many_owned(64)
+            .await
+            .expect("acquire full response byte budget");
+        let budgeted_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let budgeted_addr = budgeted_listener.local_addr().expect("addr");
+        let (stop_tx2, stop_rx2) = oneshot::channel::<()>();
+        let task2 = tokio::spawn(async move {
+            let _ = budgeted
+                .serve(budgeted_listener, async {
+                    let _ = stop_rx2.await;
+                })
+                .await;
+        });
+
+        let req_body = BlockRangeRequest { from: 4, to: 4 }.encode();
+        let mut req_stream = TcpStream::connect(budgeted_addr).await.expect("connect");
+        let req_header = format!(
+            "POST /v1/export/blocks HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            req_body.len()
+        );
+        req_stream.write_all(req_header.as_bytes()).await.expect("write header");
+        req_stream.write_all(&req_body).await.expect("write body");
+        let mut resp_buf = [0u8; 256];
+        let resp_n = tokio::time::timeout(Duration::from_secs(2), req_stream.read(&mut resp_buf))
+            .await
+            .expect("503 arrives when byte budget stays exhausted")
+            .expect("read");
+        let status_line =
+            String::from_utf8_lossy(&resp_buf[..resp_n]).lines().next().unwrap_or("").to_string();
+        assert!(
+            status_line.starts_with("HTTP/1.1 503 "),
+            "exhausted in-flight byte budget must time out with 503, got {status_line}"
+        );
+
+        // Once the held byte budget is released, the identical request succeeds with 200 OK.
+        drop(held_budget);
+        let mut ok_stream = TcpStream::connect(budgeted_addr).await.expect("connect");
+        ok_stream.write_all(req_header.as_bytes()).await.expect("write header");
+        ok_stream.write_all(&req_body).await.expect("write body");
+        let ok_n = tokio::time::timeout(Duration::from_secs(2), ok_stream.read(&mut resp_buf))
+            .await
+            .expect("200 arrives after byte budget release")
+            .expect("read");
+        let ok_line =
+            String::from_utf8_lossy(&resp_buf[..ok_n]).lines().next().unwrap_or("").to_string();
+        assert!(
+            ok_line.starts_with("HTTP/1.1 200 "),
+            "released in-flight byte budget must serve 200 OK, got {ok_line}"
+        );
+
+        let _ = stop_tx2.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), task2).await;
     }
 }

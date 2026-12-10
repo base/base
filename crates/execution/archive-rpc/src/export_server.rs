@@ -12,7 +12,8 @@ use base_common_consensus::BaseReceipt;
 use base_exoware_archive::{
     ArchiveConfig, BearerToken, DEFAULT_EXPORT_SERVER_IDLE_TIMEOUT,
     DEFAULT_EXPORT_SERVER_MAX_CONCURRENT_REQUESTS, DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS,
-    DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS_PER_IP, DEFAULT_EXPORT_SERVER_REQUEST_TIMEOUT,
+    DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS_PER_IP,
+    DEFAULT_EXPORT_SERVER_MAX_IN_FLIGHT_RESPONSE_BYTES, DEFAULT_EXPORT_SERVER_REQUEST_TIMEOUT,
     DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST, DEFAULT_MAX_RESPONSE_BYTES, EXPORT_TOKEN_ENV,
     ExportServerConfig, MAX_EXPORT_BLOCKS_PER_REQUEST,
 };
@@ -113,6 +114,29 @@ pub struct ExportServerArgs {
     )]
     pub archive_export_server_max_response_bytes: usize,
 
+    /// Global ceiling on total in-flight `/v1/export/blocks` response buffer bytes across
+    /// concurrent export requests (`256 MiB` default; floored at
+    /// `--archive.export-server.max-response-bytes`).
+    #[arg(
+        long = "archive.export-server.max-in-flight-response-bytes",
+        id = "archive_export_server_max_in_flight_response_bytes",
+        default_value_t = DEFAULT_EXPORT_SERVER_MAX_IN_FLIGHT_RESPONSE_BYTES,
+        value_parser = ArchiveConfig::parse_nonzero_usize,
+        requires = "archive_export_server_listen"
+    )]
+    pub archive_export_server_max_in_flight_response_bytes: usize,
+
+    /// Explicitly allow binding `--archive.export-server.listen` on a non-loopback address
+    /// without `BASE_ARCHIVE_EXPORT_TOKEN` set (for example behind an authenticated private
+    /// service mesh or TLS proxy). Loopback listeners allow unauthenticated access by default.
+    #[arg(
+        long = "archive.export-server.allow-unauthenticated",
+        id = "archive_export_server_allow_unauthenticated",
+        default_value_t = false,
+        requires = "archive_export_server_listen"
+    )]
+    pub archive_export_server_allow_unauthenticated: bool,
+
     /// Maximum consecutive finalized blocks served in one `/v1/export/blocks` call (`1..=1024`).
     #[arg(
         long = "archive.export-server.max-blocks-per-request",
@@ -166,6 +190,14 @@ impl fmt::Debug for ExportServerArgs {
                 &self.archive_export_server_max_response_bytes,
             )
             .field(
+                "archive_export_server_max_in_flight_response_bytes",
+                &self.archive_export_server_max_in_flight_response_bytes,
+            )
+            .field(
+                "archive_export_server_allow_unauthenticated",
+                &self.archive_export_server_allow_unauthenticated,
+            )
+            .field(
                 "archive_export_server_max_blocks_per_request",
                 &self.archive_export_server_max_blocks_per_request,
             )
@@ -189,6 +221,9 @@ impl Default for ExportServerArgs {
             archive_export_server_max_connections: DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS,
             archive_export_server_max_connections_per_ip: None,
             archive_export_server_max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            archive_export_server_max_in_flight_response_bytes:
+                DEFAULT_EXPORT_SERVER_MAX_IN_FLIGHT_RESPONSE_BYTES,
+            archive_export_server_allow_unauthenticated: false,
             archive_export_server_max_blocks_per_request: DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST,
             archive_export_server_min_retention_blocks: DEFAULT_EXPORT_SERVER_MIN_RETENTION_BLOCKS,
             auth_token_override: None,
@@ -248,6 +283,29 @@ impl ExportServerArgs {
         Ok(())
     }
 
+    /// Refuses binding a non-loopback export listener without `BASE_ARCHIVE_EXPORT_TOKEN` unless
+    /// `--archive.export-server.allow-unauthenticated` is explicitly enabled.
+    pub fn validate_bind_auth(
+        &self,
+        listen: SocketAddr,
+        auth_token: Option<&str>,
+    ) -> Result<(), ArchiveError> {
+        if listen.ip().is_loopback()
+            || auth_token.is_some()
+            || self.archive_export_server_allow_unauthenticated
+        {
+            return Ok(());
+        }
+        Err(ArchiveError::InvalidConfig {
+            reason: format!(
+                "refusing to bind unauthenticated archive export server on non-loopback address \
+                 {listen}; set {EXPORT_TOKEN_ENV}, bind a loopback address, or pass \
+                 --archive.export-server.allow-unauthenticated when protected by an external \
+                 authenticated tunnel"
+            ),
+        })
+    }
+
     /// Builds [`ExportServerConfig`] for `listen`, applying the loopback-aware default for
     /// `max_connections_per_ip`.
     pub fn server_config(
@@ -270,6 +328,7 @@ impl ExportServerArgs {
             max_connections: self.archive_export_server_max_connections,
             max_connections_per_ip,
             max_response_bytes: self.archive_export_server_max_response_bytes,
+            max_in_flight_response_bytes: self.archive_export_server_max_in_flight_response_bytes,
             max_blocks_per_request: self.archive_export_server_max_blocks_per_request,
             auth_token,
             ..ExportServerConfig::default()
@@ -403,10 +462,35 @@ mod tests {
         assert_eq!(cfg.max_response_bytes, 16_777_216);
 
         let public = parse(&["--archive.export-server.listen", "0.0.0.0:8561"]).unwrap();
-        let public_cfg = public.server_config(public.archive_export_server_listen.unwrap(), None);
+        let public_addr = public.archive_export_server_listen.unwrap();
+        let public_cfg = public.server_config(public_addr, None);
         assert_eq!(
             public_cfg.max_connections_per_ip, DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS_PER_IP,
             "non-loopback listener defaults to per-IP cap"
+        );
+        assert_eq!(
+            public_cfg.max_in_flight_response_bytes,
+            DEFAULT_EXPORT_SERVER_MAX_IN_FLIGHT_RESPONSE_BYTES
+        );
+        // Non-loopback binds refuse unauthenticated startup unless explicitly opted in.
+        assert!(loopback.validate_bind_auth(listen, None).is_ok());
+        assert!(loopback.validate_bind_auth("[::1]:8561".parse().unwrap(), None).is_ok());
+        assert!(public.validate_bind_auth(public_addr, None).is_err());
+        assert!(public.validate_bind_auth("[::]:8561".parse().unwrap(), None).is_err());
+        assert!(public.validate_bind_auth("10.0.0.5:8561".parse().unwrap(), None).is_err());
+        assert!(public.validate_bind_auth(public_addr, Some("shared-secret")).is_ok());
+        let public_opt_in = parse(&[
+            "--archive.export-server.listen",
+            "0.0.0.0:8561",
+            "--archive.export-server.allow-unauthenticated",
+            "--archive.export-server.max-in-flight-response-bytes",
+            "134217728",
+        ])
+        .unwrap();
+        assert!(public_opt_in.validate_bind_auth(public_addr, None).is_ok());
+        assert_eq!(
+            public_opt_in.server_config(public_addr, None).max_in_flight_response_bytes,
+            134_217_728
         );
 
         let listen_flag = ["--archive.export-server.listen", "127.0.0.1:8561"];

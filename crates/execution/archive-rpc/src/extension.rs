@@ -307,7 +307,14 @@ impl BaseNodeExtension for ArchiveExtension {
                     );
                 }
                 let auth_token = export_server.resolve_auth_token()?;
+                export_server.validate_bind_auth(listen, auth_token.as_deref())?;
                 let auth_enabled = auth_token.is_some();
+                if !listen.ip().is_loopback() && !auth_enabled {
+                    warn!(
+                        listen = %listen,
+                        "starting unauthenticated archive export server on non-loopback address because --archive.export-server.allow-unauthenticated was set"
+                    );
+                }
                 let source = Arc::new(ExportSource::new(provider.clone())?);
                 let chain_spec = provider.chain_spec();
                 let chain_id = chain_spec.chain().id();
