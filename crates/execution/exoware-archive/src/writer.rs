@@ -34,6 +34,7 @@ use base_common_consensus::BaseReceipt;
 use base_execution_chainspec::BaseChainSpec;
 #[cfg(feature = "writer")]
 use clap::Parser;
+use futures::stream::{FuturesUnordered, StreamExt};
 use http::Method;
 use reqwest::Url;
 #[cfg(feature = "writer")]
@@ -368,38 +369,58 @@ impl RemoteBlockSource {
         self.fetch_status_from(idx, deadline).await.map(|_| ())
     }
 
-    /// Queries `/v1/export/status` across the pool and returns the pool's finalized block number
-    /// (highest across healthy upstreams when `quorum == 1`, or the `quorum`-th highest finalized
-    /// height when `quorum >= 2`).
-    ///
-    /// A passing `/v1/export/status` verifies chain identity only and never clears an upstream's
-    /// cooldown from a prior invalid block or header failure; non-cooled-down upstreams are
-    /// preferred whenever at least `quorum` answer cleanly.
-    pub async fn fetch_finalized(&self) -> Result<Option<u64>, ArchiveError> {
+    /// Maximum extra time waited for remaining slower peers during `/v1/export/status` probes
+    /// once enough healthy upstreams have responded.
+    pub const STATUS_STRAGGLER_GRACE: Duration = Duration::from_millis(250);
+
+    /// Partitions upstream indices into `(healthy, cooled_down)` according to active cooldowns.
+    fn partition_upstreams(&self) -> (Vec<usize>, Vec<usize>) {
+        let mut healthy = Vec::with_capacity(self.upstreams.len());
+        let mut cooled = Vec::new();
+        for idx in 0..self.upstreams.len() {
+            if self.is_in_cooldown(idx) {
+                cooled.push(idx);
+            } else {
+                healthy.push(idx);
+            }
+        }
+        (healthy, cooled)
+    }
+
+    /// Probes `/v1/export/status` concurrently across `indices` via [`FuturesUnordered`], waiting
+    /// up to [`Self::STATUS_STRAGGLER_GRACE`] for slower peers once `min_responses` succeed so
+    /// blackholed nodes do not stall healthy pools while slower healthy peers still contribute.
+    async fn probe_statuses(
+        &self,
+        indices: &[usize],
+        min_responses: usize,
+    ) -> (Vec<(usize, ExportStatusResponse)>, Option<ArchiveError>) {
         let deadline = Instant::now() + self.options.timeout;
-        let results = futures::future::join_all(
-            (0..self.upstreams.len())
-                .map(|idx| async move { (idx, self.fetch_status_from(idx, deadline).await) }),
-        )
-        .await;
-        let mut healthy_responses = 0usize;
-        let mut healthy_heights = Vec::new();
-        let mut cooled_responses = 0usize;
-        let mut cooled_heights = Vec::new();
+        let grace = Self::STATUS_STRAGGLER_GRACE.min(self.options.timeout);
+        let mut probes: FuturesUnordered<_> = indices
+            .iter()
+            .copied()
+            .map(|idx| async move { (idx, self.fetch_status_from(idx, deadline).await) })
+            .collect();
+        let mut ok = Vec::with_capacity(indices.len());
         let mut last_err = None;
-        for (idx, res) in results {
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let next = match grace_deadline {
+                Some(until) => match tokio::time::timeout_at(until, probes.next()).await {
+                    Ok(item) => item,
+                    Err(_) => break,
+                },
+                None => probes.next().await,
+            };
+            let Some((idx, res)) = next else {
+                break;
+            };
             match res {
                 Ok(status) => {
-                    if self.is_in_cooldown(idx) {
-                        cooled_responses += 1;
-                        if let Some(head) = status.finalized {
-                            cooled_heights.push(head.number);
-                        }
-                    } else {
-                        healthy_responses += 1;
-                        if let Some(head) = status.finalized {
-                            healthy_heights.push(head.number);
-                        }
+                    ok.push((idx, status));
+                    if ok.len() >= min_responses && grace_deadline.is_none() {
+                        grace_deadline = Some(tokio::time::Instant::now() + grace);
                     }
                 }
                 Err(err) => {
@@ -410,6 +431,50 @@ impl RemoteBlockSource {
                     );
                     self.mark_unhealthy(idx);
                     last_err = Some(err);
+                }
+            }
+        }
+        (ok, last_err)
+    }
+
+    /// Queries `/v1/export/status` across the pool and returns the pool's finalized block number
+    /// (highest across healthy upstreams when `quorum == 1`, or the `quorum`-th highest finalized
+    /// height when `quorum >= 2`).
+    ///
+    /// A passing `/v1/export/status` verifies chain identity only and never clears an upstream's
+    /// cooldown from a prior invalid block or header failure; non-cooled-down upstreams are
+    /// queried first whenever at least `quorum` are healthy.
+    pub async fn fetch_finalized(&self) -> Result<Option<u64>, ArchiveError> {
+        let (healthy, cooled) = self.partition_upstreams();
+        let (responses, last_err) = if healthy.len() >= self.options.quorum {
+            let (mut ok, mut err) = self.probe_statuses(&healthy, self.options.quorum).await;
+            if ok.len() < self.options.quorum && !cooled.is_empty() {
+                let needed = self.options.quorum - ok.len();
+                let (extra, extra_err) = self.probe_statuses(&cooled, needed).await;
+                ok.extend(extra);
+                if extra_err.is_some() {
+                    err = extra_err;
+                }
+            }
+            (ok, err)
+        } else {
+            let all: Vec<usize> = (0..self.upstreams.len()).collect();
+            self.probe_statuses(&all, self.options.quorum).await
+        };
+        let mut healthy_responses = 0usize;
+        let mut healthy_heights = Vec::new();
+        let mut cooled_responses = 0usize;
+        let mut cooled_heights = Vec::new();
+        for (idx, status) in responses {
+            if self.is_in_cooldown(idx) {
+                cooled_responses += 1;
+                if let Some(head) = status.finalized {
+                    cooled_heights.push(head.number);
+                }
+            } else {
+                healthy_responses += 1;
+                if let Some(head) = status.finalized {
+                    healthy_heights.push(head.number);
                 }
             }
         }
@@ -436,32 +501,32 @@ impl RemoteBlockSource {
     /// Queries `/v1/export/status` across the pool and returns the [`LocalAvailability`] of the
     /// healthy upstream with the lowest complete-block floor.
     ///
-    /// Does not clear cooldown on penalized upstreams, and prefers non-cooled-down upstreams when
-    /// any respond cleanly.
+    /// Does not clear cooldown on penalized upstreams, and queries non-cooled-down upstreams
+    /// first whenever any are healthy.
     pub async fn fetch_availability(&self) -> Result<LocalAvailability, ArchiveError> {
-        let deadline = Instant::now() + self.options.timeout;
-        let results = futures::future::join_all(
-            (0..self.upstreams.len())
-                .map(|idx| async move { (idx, self.fetch_status_from(idx, deadline).await) }),
-        )
-        .await;
+        let (healthy, cooled) = self.partition_upstreams();
+        let (responses, last_err) = if !healthy.is_empty() {
+            let (mut ok, mut err) = self.probe_statuses(&healthy, 1).await;
+            if ok.is_empty() && !cooled.is_empty() {
+                let (extra, extra_err) = self.probe_statuses(&cooled, 1).await;
+                ok.extend(extra);
+                if extra_err.is_some() {
+                    err = extra_err;
+                }
+            }
+            (ok, err)
+        } else {
+            let all: Vec<usize> = (0..self.upstreams.len()).collect();
+            self.probe_statuses(&all, 1).await
+        };
         let mut best_healthy: Option<(u64, LocalAvailability)> = None;
         let mut best_cooled: Option<(u64, LocalAvailability)> = None;
-        let mut last_err = None;
-        for (idx, res) in results {
-            match res {
-                Ok(status) => {
-                    let floor = Self::availability_floor(&status.availability);
-                    let target =
-                        if self.is_in_cooldown(idx) { &mut best_cooled } else { &mut best_healthy };
-                    if target.is_none_or(|(best_floor, _)| floor < best_floor) {
-                        *target = Some((floor, status.availability));
-                    }
-                }
-                Err(err) => {
-                    self.mark_unhealthy(idx);
-                    last_err = Some(err);
-                }
+        for (idx, status) in responses {
+            let floor = Self::availability_floor(&status.availability);
+            let target =
+                if self.is_in_cooldown(idx) { &mut best_cooled } else { &mut best_healthy };
+            if target.is_none_or(|(best_floor, _)| floor < best_floor) {
+                *target = Some((floor, status.availability));
             }
         }
         best_healthy.or(best_cooled).map(|(_, avail)| avail).ok_or_else(|| {
@@ -519,29 +584,33 @@ impl RemoteBlockSource {
         Ok(header)
     }
 
-    /// Resolves a quorum-agreed finalized `(Header, B256)` for block `number` across distinct
-    /// upstream full nodes.
-    async fn resolve_quorum_header(&self, number: u64) -> Result<(Header, B256), ArchiveError> {
-        let deadline = Instant::now() + self.options.timeout;
-        let results =
-            futures::future::join_all((0..self.upstreams.len()).map(|idx| async move {
-                (idx, self.fetch_header_from(idx, number, deadline).await)
-            }))
-            .await;
-        let mut counts: HashMap<B256, (usize, Header)> = HashMap::new();
-        let mut last_err = None;
-        for (idx, res) in results {
+    /// Probes `/v1/export/header` concurrently across `indices` via [`FuturesUnordered`],
+    /// returning immediately once `self.options.quorum` distinct upstreams agree on a hash.
+    async fn probe_quorum_headers(
+        &self,
+        indices: &[usize],
+        number: u64,
+        deadline: Instant,
+        counts: &mut HashMap<B256, (usize, Header)>,
+        last_err: &mut Option<ArchiveError>,
+    ) -> Option<(Header, B256)> {
+        let mut probes: FuturesUnordered<_> = indices
+            .iter()
+            .copied()
+            .map(|idx| async move { (idx, self.fetch_header_from(idx, number, deadline).await) })
+            .collect();
+        while let Some((idx, res)) = probes.next().await {
             match res {
                 Ok(header) => {
                     let hash = header.hash_slow();
                     let entry = counts.entry(hash).or_insert((0, header));
                     entry.0 += 1;
                     if entry.0 >= self.options.quorum {
-                        return Ok((entry.1.clone(), hash));
+                        return Some((entry.1.clone(), hash));
                     }
                 }
                 Err(err @ (ArchiveError::NotArchived { .. } | ArchiveError::Pruned { .. })) => {
-                    last_err = Some(err);
+                    *last_err = Some(err);
                 }
                 Err(err) => {
                     warn!(
@@ -551,8 +620,46 @@ impl RemoteBlockSource {
                         "upstream header quorum probe failed"
                     );
                     self.mark_unhealthy(idx);
-                    last_err = Some(err);
+                    *last_err = Some(err);
                 }
+            }
+        }
+        None
+    }
+
+    /// Resolves a quorum-agreed finalized `(Header, B256)` for block `number` across distinct
+    /// upstream full nodes without waiting for slow or cooled-down stragglers once quorum is met.
+    async fn resolve_quorum_header(&self, number: u64) -> Result<(Header, B256), ArchiveError> {
+        let deadline = Instant::now() + self.options.timeout;
+        let (healthy, cooled) = self.partition_upstreams();
+        let mut counts: HashMap<B256, (usize, Header)> = HashMap::new();
+        let mut last_err = None;
+        if healthy.len() >= self.options.quorum {
+            if let Some(agreed) = self
+                .probe_quorum_headers(&healthy, number, deadline, &mut counts, &mut last_err)
+                .await
+            {
+                return Ok(agreed);
+            }
+            if !cooled.is_empty()
+                && let Some(agreed) = self
+                    .probe_quorum_headers(
+                        &cooled,
+                        number,
+                        Instant::now() + self.options.timeout,
+                        &mut counts,
+                        &mut last_err,
+                    )
+                    .await
+            {
+                return Ok(agreed);
+            }
+        } else {
+            let all: Vec<usize> = (0..self.upstreams.len()).collect();
+            if let Some(agreed) =
+                self.probe_quorum_headers(&all, number, deadline, &mut counts, &mut last_err).await
+            {
+                return Ok(agreed);
             }
         }
         Err(ArchiveError::store(
@@ -2551,7 +2658,7 @@ mod tests {
 
                 let quorum_src = Arc::new(
                     RemoteBlockSource::connect(
-                        &[rogue_url, honest1_url, honest2_url],
+                        &[rogue_url, honest1_url.clone(), honest2_url.clone()],
                         fixture.verifier(),
                         chain_id,
                         genesis_hash,
@@ -2576,6 +2683,114 @@ mod tests {
                 ));
                 let auditor = SegmentAuditor::new(split_archive, config, fixture.verifier());
                 assert!(auditor.audit_segment(1).await.unwrap().is_clean());
+
+                // Blackholed third upstream with quorum=2: FuturesUnordered returns as soon as
+                // two healthy nodes agree without waiting the 5s source timeout, and cooled-down
+                // upstreams are skipped completely when enough healthy nodes remain.
+                let bh_hits = Arc::new(AtomicUsize::new(0));
+                let bh_router = Router::new()
+                    .route(
+                        ROUTE_EXPORT_STATUS,
+                        get({
+                            let hits = Arc::clone(&bh_hits);
+                            move || {
+                                let hits = Arc::clone(&hits);
+                                async move {
+                                    hits.fetch_add(1, Ordering::Relaxed);
+                                    std::future::pending::<StatusCode>().await
+                                }
+                            }
+                        }),
+                    )
+                    .route(
+                        ROUTE_EXPORT_HEADER,
+                        post({
+                            let hits = Arc::clone(&bh_hits);
+                            move || {
+                                let hits = Arc::clone(&hits);
+                                async move {
+                                    hits.fetch_add(1, Ordering::Relaxed);
+                                    std::future::pending::<StatusCode>().await
+                                }
+                            }
+                        }),
+                    )
+                    .route(
+                        ROUTE_EXPORT_BLOCKS,
+                        post({
+                            let hits = Arc::clone(&bh_hits);
+                            move || {
+                                let hits = Arc::clone(&hits);
+                                async move {
+                                    hits.fetch_add(1, Ordering::Relaxed);
+                                    std::future::pending::<StatusCode>().await
+                                }
+                            }
+                        }),
+                    );
+                let (bh_url, _bh_task) = spawn_router(bh_router).await;
+                let bh_opts = RemoteBlockSourceOptions {
+                    quorum: 2,
+                    timeout: Duration::from_secs(5),
+                    cooldown: Duration::from_secs(30),
+                    ..RemoteBlockSourceOptions::default()
+                };
+
+                // When the blackholed node is already in cooldown and 2 healthy nodes remain,
+                // status and quorum header probes skip it completely (zero requests sent).
+                let bh_cooled = RemoteBlockSource::connect(
+                    &[honest1_url.clone(), honest2_url.clone(), bh_url.clone()],
+                    fixture.verifier(),
+                    chain_id,
+                    genesis_hash,
+                    bh_opts.clone(),
+                )
+                .unwrap();
+                bh_cooled.mark_unhealthy(2);
+                let _ = bh_cooled.fetch_finalized().await.expect("cooled skip finalized");
+                let _ = bh_cooled.fetch_availability().await.expect("cooled skip availability");
+                let _ = bh_cooled.fetch_header(TEST_N - 1).await.expect("cooled skip header");
+                assert_eq!(
+                    bh_hits.load(Ordering::Relaxed),
+                    0,
+                    "cooled-down upstream must not be probed when enough healthy nodes exist"
+                );
+
+                // Even before cooldown, FuturesUnordered completes without waiting the 5s timeout.
+                let bh_pool = RemoteBlockSource::connect(
+                    &[honest1_url, honest2_url, bh_url],
+                    fixture.verifier(),
+                    chain_id,
+                    genesis_hash,
+                    bh_opts,
+                )
+                .unwrap();
+
+                let started = Instant::now();
+                let finalized = bh_pool.fetch_finalized().await.expect("quorum finalized");
+                assert_eq!(finalized, Some(fixture.blocks.last().unwrap().number()));
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "fetch_finalized must not wait full 5s timeout for blackholed straggler (took {:?})",
+                    started.elapsed()
+                );
+
+                let started = Instant::now();
+                let _ = bh_pool.fetch_availability().await.expect("availability");
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "fetch_availability must not wait full 5s timeout for blackholed straggler (took {:?})",
+                    started.elapsed()
+                );
+
+                let started = Instant::now();
+                let blocks = bh_pool.fetch_blocks(0, TEST_N - 1, None).await.expect("quorum blocks");
+                assert_eq!(blocks.len(), TEST_N as usize);
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "quorum fetch_blocks must not wait full 5s timeout for blackholed straggler (took {:?})",
+                    started.elapsed()
+                );
 
                 let _ = stop_h1.send(());
                 let _ = stop_h2.send(());
