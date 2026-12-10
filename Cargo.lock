@@ -5107,7 +5107,6 @@ dependencies = [
  "base-exoware-archive",
  "clap",
  "serde",
- "tokio",
 ]
 
 [[package]]
