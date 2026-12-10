@@ -37,7 +37,8 @@ impl MempoolFlag {
     /// [`MempoolConfig::pool`]): the node's `--txpool.max-account-slots` does not bound the
     /// transactions sent to its RPC, which its own pool takes as local. The signature policy
     /// over validity predicates is the builder RPC's alone, so the check leaves it off. An error
-    /// starting it stops the node.
+    /// starting it stops the node, as does a node that keeps no block in memory
+    /// (`--engine.memory-block-buffer-target 0`).
     pub fn start<Node>(
         self,
         ctx: &BuilderContext<Node>,
@@ -51,6 +52,13 @@ impl MempoolFlag {
         if self == Self::Off {
             return Ok(MempoolMode::Off);
         }
+        // The pool reads the chain from the blocks reth holds in memory: with none, a build on
+        // the head gets no pool transaction.
+        eyre::ensure!(
+            ctx.config().engine.memory_block_buffer_target() > 0,
+            "--mempool.mode on needs --engine.memory-block-buffer-target above 0: the mempool reads \
+             the head from the blocks the node holds in memory"
+        );
         let txpool = &ctx.config().txpool;
         let mut config =
             MempoolConfig { workers, ..MempoolConfig::new(ctx.chain_spec().chain_id()) };

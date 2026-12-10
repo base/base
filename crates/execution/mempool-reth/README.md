@@ -13,7 +13,8 @@ check and the actor know nothing of it.
 - `block` converts a block reth holds in memory, on each call, with `RethBlock::convert`.
   Neither reads the disk; a block reth no longer holds is `None`, and the pool resyncs.
   So reth must keep the head in memory (`--engine.memory-block-buffer-target` above 0, as
-  by default): otherwise a build on the head gets no pool transactions.
+  by default): otherwise a build on the head gets no pool transactions. The builder refuses
+  to start the mempool with the target at 0.
 - `state` opens reth's state provider at a block, as a `RethState`, on the check workers.
 
 After a restart reth holds no block in memory, so the head the pool starts at is read once

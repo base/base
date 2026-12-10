@@ -274,6 +274,22 @@ async fn the_mempool_is_off_by_default() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A node that keeps no block in memory would build every block without pool transactions, so
+/// it does not start with the mempool on.
+#[tokio::test]
+async fn once_on_a_node_that_keeps_no_block_in_memory_does_not_start() {
+    let mut node = default_node_config();
+    node.engine.memory_block_buffer_target = Some(0);
+
+    let Err(error) =
+        instance_with(MempoolFlag::On, node, BuilderApiExtensionConfig::default()).await
+    else {
+        panic!("the node started");
+    };
+
+    assert!(format!("{error:#}").contains("--engine.memory-block-buffer-target"), "{error:#}");
+}
+
 #[tokio::test]
 async fn once_on_the_mempool_answers_inserts() -> eyre::Result<()> {
     let (instance, mempool, _) = instance(MempoolFlag::On).await?;
