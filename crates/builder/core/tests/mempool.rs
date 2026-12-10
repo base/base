@@ -749,9 +749,9 @@ async fn once_on_a_transaction_over_a_payload_gas_limit_waits_for_room() -> eyre
 }
 
 /// A transaction whose nonce a deposit of the same block used fails, with the rest of its lane
-/// left out of that block; the next one of its lane joins the next block. The transaction
-/// leaves the pool either way: refused by the build at its parent, or removed when the block
-/// that consumed its nonce lands. The refusal's own rule is tested in the actor's tests.
+/// left out of that block; the next one of its lane joins the next block. The build's report
+/// removes it at the build's parent, before the node imports the block that consumed its
+/// nonce.
 #[tokio::test]
 async fn once_on_a_transaction_the_evm_refuses_leaves_the_pool() -> eyre::Result<()> {
     let (instance, mempool, _) = instance(MempoolFlag::On).await?;
@@ -774,8 +774,19 @@ async fn once_on_a_transaction_the_evm_refuses_leaves_the_pool() -> eyre::Result
     };
     let deposit =
         sign_base_tx(&PrivateKeySigner::random(), BaseTypedTransaction::Deposit(deposit))?;
+    // Seen gone while the node's head is still the parent: the block is not imported yet, so
+    // only the build's report can have removed it.
+    let parent = driver.provider().get_block_number().await?;
+    let (pool, provider, refused) = (mempool.clone(), driver.provider().clone(), hashes[0]);
+    let removal = tokio::spawn(async move {
+        while pool.get(&refused).is_some() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        provider.get_block_number().await
+    });
     let block = driver.build_new_block_with_txs(vec![deposit.encoded_2718().into()]).await?;
     assert!(included(&block, &hashes).is_empty(), "the deposit used the nonce");
+    assert_eq!(removal.await??, parent, "removed by the build's report, before the import");
 
     let block = driver.build_new_block().await?;
     assert_eq!(included(&block, &hashes), [hashes[1]]);
