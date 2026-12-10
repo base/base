@@ -68,6 +68,7 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "signal", "sync
 reth-db.workspace = true
 reth-rpc.workspace = true
 tempfile.workspace = true
+alloy-genesis.workspace = true
 base-protocol.workspace = true
 reth-node-api.workspace = true
 reth-db-common.workspace = true
@@ -76,18 +77,26 @@ base-test-utils.workspace = true
 alloy-rpc-client.workspace = true
 reth-chain-state.workspace = true
 reth-evm-ethereum.workspace = true
+reth-node-metrics.workspace = true
+tokio-tungstenite.workspace = true
 exoware-simulator.workspace = true
 reth-stages-types.workspace = true
 reth-execution-types.workspace = true
+base-common-precompiles.workspace = true
 reth-ethereum-primitives.workspace = true
 base-execution-base-tx-rpc-node.workspace = true
 serde_json = { workspace = true, features = ["std"] }
+base-archive = { workspace = true, features = ["metrics"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 base-node-runner = { workspace = true, features = ["test-utils"] }
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
 [[test]]
 name = "archive_e2e"
+required-features = ["exoware"]
+
+[[test]]
+name = "archive_requests"
 required-features = ["exoware"]
 
 [features]

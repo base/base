@@ -2,10 +2,10 @@
 //!
 //! Each handler queries the local node first and routes to the external archive only when the
 //! node's own data for the request is pruned (including local answers over pruned receipts that
-//! visibly omit required Base deposit fields). Number-addressed failures in the pruned range
-//! and resolved-hash archive failures return EIP-4444 (`4444`, `"pruned history unavailable"`).
-//! `null` is returned only for a genuine miss or when the backend failed before an unplaced
-//! transaction hash could be resolved.
+//! visibly omit required Base deposit fields). Number-addressed failures in the pruned range,
+//! resolved-hash archive failures, and unresolved hash lookups when local `TransactionLookup` is
+//! pruned or indexed return EIP-4444 (`4444`, `"pruned history unavailable"`). `null` is returned
+//! only for a genuine miss.
 
 use std::{
     num::NonZeroUsize,
@@ -34,7 +34,10 @@ use jsonrpsee::{
 };
 use lru::LruCache;
 use reth_rpc_eth_api::{EngineEthFilter, EthApiServer, EthFilterApiServer, QueryLimits};
-use reth_rpc_eth_types::{EthApiError, fee_history::calculate_reward_percentiles_for_block};
+use reth_rpc_eth_types::{
+    EthApiError, fee_history::calculate_reward_percentiles_for_block,
+    gas_oracle::GasPriceOracleConfig,
+};
 use reth_storage_api::errors::provider::ProviderError;
 use tracing::debug;
 
@@ -286,15 +289,108 @@ impl ArchiveRpcBoundary {
     }
 
     /// Selects the response for a hash-addressed lookup after a local miss.
+    ///
+    /// When `policy` is [`HashLookupPolicy::LookupPruned`], an unresolved archive failure fails
+    /// closed with EIP-4444 instead of returning local `null`. When `policy` is
+    /// [`HashLookupPolicy::LocallyIndexed`], both misses and unresolved failures fail closed with
+    /// EIP-4444 because the local node already confirmed the transaction exists.
     pub fn by_hash<T>(
         local: RpcResult<Option<T>>,
         archived: HashLookup<T>,
+        policy: HashLookupPolicy,
     ) -> RpcResult<Option<T>> {
         match archived {
             HashLookup::Found(found) => Ok(Some(found)),
-            HashLookup::Miss | HashLookup::Unresolved(_) => local,
+            HashLookup::Miss => match policy {
+                HashLookupPolicy::LocallyIndexed => Err(Self::error(ArchiveError::unavailable(
+                    ArchiveDomain::TxHash,
+                    "transaction is indexed locally but absent from the archive",
+                ))),
+                HashLookupPolicy::LocalAuthoritative | HashLookupPolicy::LookupPruned => local,
+            },
+            HashLookup::Unresolved(err) => match policy {
+                HashLookupPolicy::LocalAuthoritative => local,
+                HashLookupPolicy::LookupPruned | HashLookupPolicy::LocallyIndexed => {
+                    Err(Self::error(err))
+                }
+            },
             HashLookup::Failed(err) => Err(Self::error(err)),
         }
+    }
+}
+
+/// Local certainty when routing a transaction-hash miss to the archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashLookupPolicy {
+    /// Local lookup is unpruned and did not index the hash: unresolved failures keep local `null`.
+    LocalAuthoritative,
+    /// Local lookup is pruned: unresolved archive failures must fail closed with EIP-4444.
+    LookupPruned,
+    /// Local index confirms the hash exists: archive misses and unresolved failures fail closed
+    /// with EIP-4444.
+    LocallyIndexed,
+}
+
+/// Node-configured limits for `eth_feeHistory` with reward percentiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeeHistoryLimits {
+    /// Maximum block count when `reward_percentiles` is requested
+    /// (`GasPriceOracleConfig::max_block_history`).
+    pub max_block_history: u64,
+    /// Maximum number of reward percentiles
+    /// (`GasPriceOracleConfig::max_reward_percentile_count`).
+    pub max_reward_percentile_count: u64,
+}
+
+impl Default for FeeHistoryLimits {
+    fn default() -> Self {
+        let config = GasPriceOracleConfig::default();
+        Self {
+            max_block_history: config.max_block_history,
+            max_reward_percentile_count: config.max_reward_percentile_count,
+        }
+    }
+}
+
+impl FeeHistoryLimits {
+    /// Whether `percentiles` satisfies reth's count, `[0, 100]` range, and monotonic-order rules.
+    pub fn validate_percentiles(&self, percentiles: &[f64]) -> bool {
+        percentiles.len() as u64 <= self.max_reward_percentile_count
+            && !percentiles.iter().any(|p| !(0.0..=100.0).contains(p))
+            && !percentiles.windows(2).any(|w| w[0] > w[1])
+    }
+
+    /// Validates `eth_feeHistory` reward parameters against `provider` and returns the capped
+    /// inclusive block range `(start, end, effective_count)`, matching reth's `EthFees::fee_history`.
+    ///
+    /// Returns `None` when `block_count` is zero, `percentiles` are invalid, `newest_block` lies
+    /// beyond head, or `newest_block` does not resolve locally so the caller keeps reth's error.
+    pub fn resolve_range<P: ArchiveProvider>(
+        &self,
+        block_count: u64,
+        newest_block: BlockNumberOrTag,
+        percentiles: &[f64],
+        provider: &P,
+    ) -> Option<(u64, u64, u64)> {
+        if block_count == 0 || !self.validate_percentiles(percentiles) {
+            return None;
+        }
+        let capped_count = block_count.min(self.max_block_history);
+        if capped_count == 0 {
+            return None;
+        }
+        let newest =
+            if newest_block.is_pending() { BlockNumberOrTag::Latest } else { newest_block };
+        if let BlockNumberOrTag::Number(requested) = newest {
+            let best = provider.best_block_number().ok()?;
+            if requested > best {
+                return None;
+            }
+        }
+        let end = provider.block_number_for_id(newest.into()).ok()??;
+        let effective_count = capped_count.min(end.saturating_add(1));
+        let start = end.saturating_sub(effective_count - 1);
+        Some((start, end, effective_count))
     }
 }
 
@@ -351,6 +447,10 @@ pub struct ArchiveEth<Eth, F, N, P> {
     pub converter: ArchiveConverter,
     /// Node log/block query limits.
     pub limits: QueryLimits,
+    /// Node `eth_feeHistory` reward block-count and percentile limits.
+    pub fee_history_limits: FeeHistoryLimits,
+    /// Whether local `TransactionLookup` pruning is configured on this node.
+    pub lookup_pruning: bool,
     /// TTL-cached local retention checkpoints.
     pub retention: RetentionCache,
     /// Local transaction pool.
@@ -363,9 +463,6 @@ pub struct ArchiveEth<Eth, F, N, P> {
 
 impl<Eth, F, N, P> ArchiveEth<Eth, F, N, P>
 where
-    Eth: LocalEthApi,
-    F: EngineEthFilter<BaseLogResponse> + EthFilterApiServer<Transaction, BaseLogResponse>,
-    N: TxBaseEthApiOverrideServer,
     P: ArchiveProvider,
 {
     /// Rewrites `Earliest` to `Number(0)` so reth does not substitute its local pruned floor
@@ -490,8 +587,15 @@ where
     }
 
     /// Resolves a transaction hash through the archive locator and fetches its verified block.
-    pub async fn archived_transaction(&self, hash: B256) -> HashLookup<(PreparedBlock, usize)> {
-        if self.negative_tx_hashes.contains(hash) {
+    ///
+    /// Only consults and updates [`Self::negative_tx_hashes`] when `cache_miss` is true (local
+    /// returned `Ok(None)` with no local index entry, and local lookup is pruned).
+    pub async fn archived_transaction(
+        &self,
+        hash: B256,
+        cache_miss: bool,
+    ) -> HashLookup<(PreparedBlock, usize)> {
+        if cache_miss && self.negative_tx_hashes.contains(hash) {
             return HashLookup::Miss;
         }
         let lookup = match self.archive.transaction_by_hash(hash).await {
@@ -502,7 +606,7 @@ where
             HashLookup::Unresolved(err) => HashLookup::Unresolved(err),
             HashLookup::Failed(err) => HashLookup::Failed(err),
         };
-        if matches!(lookup, HashLookup::Miss) {
+        if cache_miss && matches!(lookup, HashLookup::Miss) {
             self.negative_tx_hashes.record(hash);
         }
         lookup
@@ -684,13 +788,20 @@ where
         } else {
             self.provider.transaction_by_hash_with_meta(hash).ok().flatten().map(|(_, meta)| meta)
         };
-        let route = if miss {
-            let indexed = !pooled
+        let mut indexed = false;
+        let (route, lookup_pruned) = if miss {
+            indexed = !pooled
                 && meta.is_none()
                 && self.provider.transaction_id(hash).ok().flatten().is_some();
-            self.local_retention().hash_miss(pooled, meta.map(|m| m.block_number), indexed)
+            self.retention.hash_miss(
+                pooled,
+                meta.map(|m| m.block_number),
+                indexed,
+                self.lookup_pruning,
+                || LocalRetention::read(&self.provider),
+            )
         } else {
-            meta.map_or(HashMiss::Archive, |m| HashMiss::Mined(m.block_number))
+            (meta.map_or(HashMiss::Archive, |m| HashMiss::Mined(m.block_number)), true)
         };
         match (route, meta) {
             (HashMiss::Local, _) => return local,
@@ -703,7 +814,17 @@ where
             }
             _ => {}
         }
-        let archived = match self.archived_transaction(hash).await {
+        let policy = if indexed {
+            HashLookupPolicy::LocallyIndexed
+        } else if lookup_pruned {
+            HashLookupPolicy::LookupPruned
+        } else {
+            HashLookupPolicy::LocalAuthoritative
+        };
+        // Only cache a miss when absence is authoritative: local returned `Ok(None)` without a
+        // local index entry, and local lookup is pruned so the archive covers the pruned range.
+        let cache_miss = miss && matches!(policy, HashLookupPolicy::LookupPruned);
+        let archived = match self.archived_transaction(hash, cache_miss).await {
             HashLookup::Found((block, index)) => match build(&block, index) {
                 Ok(Some(answer)) => HashLookup::Found(answer),
                 Ok(None) => HashLookup::Failed(ArchiveError::unavailable(
@@ -716,7 +837,7 @@ where
             HashLookup::Unresolved(err) => HashLookup::Unresolved(err),
             HashLookup::Failed(err) => HashLookup::Failed(err),
         };
-        ArchiveRpcBoundary::by_hash(local, archived)
+        ArchiveRpcBoundary::by_hash(local, archived, policy)
     }
 
     /// Resolves a potentially pruned canonical block number for a state read.
@@ -833,17 +954,27 @@ where
         }
         Ok(logs)
     }
+}
 
+impl<Eth, F, N, P> ArchiveEth<Eth, F, N, P>
+where
+    Eth: LocalEthApi,
+    F: EngineEthFilter<BaseLogResponse> + EthFilterApiServer<Transaction, BaseLogResponse>,
+    N: TxBaseEthApiOverrideServer,
+    P: ArchiveProvider,
+{
     /// Serves `eth_feeHistory` with reward `percentiles` across pruned archived blocks and
-    /// retained local blocks (offloading local block/receipt reads onto the blocking pool).
+    /// retained local blocks (offloading local block/receipt reads onto the blocking pool), while
+    /// preserving the node's reward block-count cap (`max_block_history`).
     pub async fn archived_fee_history(
         &self,
         block_count: U64,
         newest_block: BlockNumberOrTag,
         percentiles: Vec<f64>,
     ) -> RpcResult<FeeHistory> {
-        let mut history =
-            EthApiServer::fee_history(&self.eth, block_count, newest_block, None).await?;
+        let capped =
+            U64::from(block_count.to::<u64>().min(self.fee_history_limits.max_block_history));
+        let mut history = EthApiServer::fee_history(&self.eth, capped, newest_block, None).await?;
         let first = history.oldest_block;
         let last = first + history.gas_used_ratio.len() as u64;
         let first_local = self.fresh_retention().first_complete().clamp(first, last);
@@ -1233,13 +1364,32 @@ where
             reward_percentiles.clone(),
         )
         .await;
-        match (&local, reward_percentiles) {
-            (Err(err), Some(percentiles)) if ArchiveRpcBoundary::is_pruned(err) => {
-                debug!("node refused fee history over pruned blocks; reading archive");
-                self.archived_fee_history(block_count, newest_block, percentiles).await
-            }
-            _ => local,
+        let (Err(_), Some(percentiles)) = (&local, reward_percentiles) else {
+            return local;
+        };
+        if percentiles.is_empty() {
+            return local;
         }
+        let Some((start, end, count)) = self.fee_history_limits.resolve_range(
+            block_count.to::<u64>(),
+            newest_block,
+            &percentiles,
+            &self.provider,
+        ) else {
+            return local;
+        };
+        if start < self.fresh_retention().first_complete() {
+            debug!(
+                start,
+                end,
+                count,
+                "node refused fee history over pruned body or receipt range; reading archive"
+            );
+            return self
+                .archived_fee_history(U64::from(count), BlockNumberOrTag::Number(end), percentiles)
+                .await;
+        }
+        local
     }
 
     async fn new_filter(&self, filter: Filter) -> RpcResult<FilterId> {
@@ -1272,16 +1422,36 @@ where
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::VecDeque,
         sync::{
-            Mutex,
+            Arc, Mutex,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::Duration,
     };
 
+    use alloy_consensus::{Header, Signed, TxLegacy};
+    use alloy_primitives::{Signature, TxKind};
+    use base_archive::{AccountInfo, ArchivedBlock, ArchivedLog, BlockBody};
+    use base_common_consensus::{BaseBlock, BaseReceipt};
+    use base_execution_chainspec::BaseChainSpec;
+    use base_node_runner::BaseNode;
+    use base_test_utils::build_test_genesis;
+    use reth_db::tables;
+    use reth_db_api::transaction::DbTxMut;
+    use reth_primitives_traits::RecoveredBlock;
+    use reth_provider::{
+        BlockWriter, PruneCheckpointWriter, RocksDBProviderFactory, providers::BlockchainProvider,
+        test_utils::create_test_provider_factory_with_node_types,
+    };
+    use reth_prune_types::{PruneCheckpoint, PruneMode, PruneSegment};
     use reth_rpc::eth::filter::EthFilterError;
+    use reth_storage_api::{
+        BlockNumReader, DBProvider, DatabaseProviderFactory, TransactionsProvider,
+    };
 
     use super::*;
+    use crate::{NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL};
 
     struct RacingNode {
         retention: Mutex<LocalRetention>,
@@ -1366,22 +1536,71 @@ mod tests {
 
         let local: RpcResult<Option<u64>> = Ok(None);
         assert_eq!(
-            ArchiveRpcBoundary::by_hash(local.clone(), HashLookup::Found(7)).unwrap(),
+            ArchiveRpcBoundary::by_hash(
+                local.clone(),
+                HashLookup::Found(7),
+                HashLookupPolicy::LookupPruned
+            )
+            .unwrap(),
             Some(7)
         );
-        assert_eq!(ArchiveRpcBoundary::by_hash(local.clone(), HashLookup::Miss).unwrap(), None);
         assert_eq!(
             ArchiveRpcBoundary::by_hash(
                 local.clone(),
-                HashLookup::Unresolved(ArchiveError::store("range", "down"))
+                HashLookup::Miss,
+                HashLookupPolicy::LookupPruned
             )
             .unwrap(),
             None
         );
         assert_eq!(
             ArchiveRpcBoundary::by_hash(
+                local.clone(),
+                HashLookup::Unresolved(ArchiveError::store("range", "down")),
+                HashLookupPolicy::LocalAuthoritative
+            )
+            .unwrap(),
+            None,
+            "unpruned authoritative local lookup keeps local null on unresolved failure"
+        );
+        assert_eq!(
+            ArchiveRpcBoundary::by_hash(
+                local.clone(),
+                HashLookup::Unresolved(ArchiveError::store("range", "down")),
+                HashLookupPolicy::LookupPruned
+            )
+            .unwrap_err()
+            .code(),
+            4444,
+            "pruned local lookup must fail closed with 4444 on unresolved failure"
+        );
+        assert_eq!(
+            ArchiveRpcBoundary::by_hash(
+                local.clone(),
+                HashLookup::Miss,
+                HashLookupPolicy::LocallyIndexed
+            )
+            .unwrap_err()
+            .code(),
+            4444,
+            "locally indexed transaction missing from archive must fail closed with 4444"
+        );
+        assert_eq!(
+            ArchiveRpcBoundary::by_hash(
+                local.clone(),
+                HashLookup::Unresolved(ArchiveError::store("range", "down")),
+                HashLookupPolicy::LocallyIndexed
+            )
+            .unwrap_err()
+            .code(),
+            4444,
+            "locally indexed transaction must fail closed with 4444 on unresolved failure"
+        );
+        assert_eq!(
+            ArchiveRpcBoundary::by_hash(
                 local,
-                HashLookup::Failed(ArchiveError::store("get", "down"))
+                HashLookup::Failed(ArchiveError::store("get", "down")),
+                HashLookupPolicy::LocalAuthoritative
             )
             .unwrap_err()
             .code(),
@@ -1420,5 +1639,365 @@ mod tests {
             ErrorObjectOwned::from(EthApiError::from(ProviderError::StateAtBlockPruned(7)));
         assert!(ArchiveRpcBoundary::is_state_pruned(&refusal, 7));
         assert!(!ArchiveRpcBoundary::is_state_pruned(&refusal, 8));
+    }
+
+    #[derive(Debug)]
+    struct EmptyPool;
+
+    impl PendingPool for EmptyPool {
+        fn contains(&self, _hash: &B256) -> bool {
+            false
+        }
+    }
+
+    #[derive(Debug)]
+    struct ScriptedArchive {
+        tx_responses: Mutex<VecDeque<HashLookup<(ArchivedBlock, usize)>>>,
+        tx_calls: AtomicUsize,
+    }
+
+    impl ScriptedArchive {
+        fn new(responses: impl IntoIterator<Item = HashLookup<(ArchivedBlock, usize)>>) -> Self {
+            Self {
+                tx_responses: Mutex::new(responses.into_iter().collect()),
+                tx_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.tx_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl HistoryReader for ScriptedArchive {
+        async fn block(&self, number: u64) -> Result<ArchivedBlock, ArchiveError> {
+            Err(ArchiveError::NotArchived { block: number, highest: None })
+        }
+
+        async fn blocks_with_receipts(
+            &self,
+            from: u64,
+            _to: u64,
+        ) -> Result<Vec<(Header, BlockBody, Vec<BaseReceipt>)>, ArchiveError> {
+            Err(ArchiveError::NotArchived { block: from, highest: None })
+        }
+
+        async fn transaction_by_hash(&self, _hash: B256) -> HashLookup<(ArchivedBlock, usize)> {
+            self.tx_calls.fetch_add(1, Ordering::SeqCst);
+            self.tx_responses.lock().unwrap().pop_front().unwrap_or(HashLookup::Miss)
+        }
+
+        async fn logs(
+            &self,
+            _filter: &LogFilter,
+            _max_logs: Option<usize>,
+        ) -> Result<Vec<ArchivedLog>, ArchiveError> {
+            Ok(Vec::new())
+        }
+
+        async fn account_at(
+            &self,
+            _address: Address,
+            _block: u64,
+        ) -> Result<Option<AccountInfo>, ArchiveError> {
+            Ok(None)
+        }
+
+        async fn storage_at(
+            &self,
+            _address: Address,
+            _key: B256,
+            _block: u64,
+        ) -> Result<U256, ArchiveError> {
+            Ok(U256::ZERO)
+        }
+
+        async fn code_at(&self, _address: Address, _block: u64) -> Result<Bytes, ArchiveError> {
+            Ok(Bytes::new())
+        }
+
+        async fn open_state(
+            &self,
+            block: u64,
+            _hash: B256,
+            _deadline: std::time::Instant,
+        ) -> Result<Arc<dyn base_archive::ArchiveStateSession>, ArchiveError> {
+            Err(ArchiveError::NotArchived { block, highest: None })
+        }
+    }
+
+    fn dummy_archived_block() -> (ArchivedBlock, B256) {
+        let tx = BaseTxEnvelope::Legacy(Signed::new_unhashed(
+            TxLegacy { to: TxKind::Call(Address::ZERO), ..Default::default() },
+            Signature::test_signature(),
+        ));
+        let tx_hash = B256::from(*tx.tx_hash());
+        let header = Header { number: 1, ..Default::default() };
+        let hash = header.hash_slow();
+        let block = ArchivedBlock {
+            header,
+            hash,
+            body: BlockBody { transactions: vec![tx], withdrawals: None },
+            senders: vec![Address::ZERO],
+            receipts: Vec::new(),
+        };
+        (block, tx_hash)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn routed_transaction_negative_cache_and_pruned_lookup_fail_closed() {
+        let chain_spec = Arc::new(BaseChainSpec::from_genesis(build_test_genesis()));
+        let factory =
+            create_test_provider_factory_with_node_types::<BaseNode>(Arc::clone(&chain_spec));
+        reth_db_common::init::init_genesis(&factory).expect("genesis");
+        let provider = BlockchainProvider::new(factory.clone()).expect("provider");
+
+        let (block, tx_hash) = dummy_archived_block();
+        let indexed_hash = B256::repeat_byte(0x11);
+        let pruned_err_hash = B256::repeat_byte(0x22);
+        let unknown_hash = B256::repeat_byte(0x33);
+
+        // Insert `indexed_hash` into TransactionHashNumbers while lookup is still unpruned
+        // (and no body/tx exists for tx_num 0, modeling pruned bodies with retained lookup).
+        {
+            let rw = factory.database_provider_rw().expect("rw");
+            rw.tx_ref()
+                .put::<tables::TransactionHashNumbers>(indexed_hash, 0)
+                .expect("put tx hash index");
+            rw.commit().expect("commit");
+            factory
+                .rocksdb_provider()
+                .put::<tables::TransactionHashNumbers>(indexed_hash, &0)
+                .expect("put rocksdb tx hash index");
+        }
+        assert_eq!(
+            provider.transaction_id(indexed_hash).expect("tx id"),
+            Some(0),
+            "fixture must expose indexed_hash via transaction_id"
+        );
+
+        let archive = Arc::new(ScriptedArchive::new([
+            // 1. indexed_hash: first Miss (not cached, fails closed 4444), second Found.
+            HashLookup::Miss,
+            HashLookup::Found((block.clone(), 0)),
+            // 2. pruned_err_hash (local returned 4444): first Miss (not cached), second Found.
+            HashLookup::Miss,
+            HashLookup::Found((block.clone(), 0)),
+            // 3. tx_hash after lookup prune written while cache is warm -> Found after refresh.
+            HashLookup::Found((block.clone(), 0)),
+            // 4. unknown_hash with lookup pruned + Unresolved -> 4444 (not cached).
+            HashLookup::Unresolved(ArchiveError::store("range", "down")),
+            // 5. unknown_hash with lookup pruned + Miss -> cached in negative_tx_hashes.
+            HashLookup::Miss,
+        ]));
+
+        let api: ArchiveEth<(), (), (), _> = ArchiveEth {
+            eth: (),
+            filter: (),
+            base_tx: (),
+            provider,
+            archive: Arc::clone(&archive) as Arc<dyn HistoryReader>,
+            converter: ArchiveConverter::new(chain_spec),
+            limits: QueryLimits::default(),
+            fee_history_limits: FeeHistoryLimits::default(),
+            lookup_pruning: true,
+            retention: RetentionCache::new(Duration::from_secs(3600)),
+            pool: Arc::new(EmptyPool),
+            log_filters: Mutex::new(LruCache::new(LOG_FILTERS)),
+            negative_tx_hashes: Arc::new(NegativeTxCache::new(
+                NEGATIVE_TX_HASH_CAPACITY,
+                NEGATIVE_TX_HASH_TTL,
+            )),
+        };
+
+        // Prime retention cache while TransactionLookup is unpruned.
+        assert_eq!(api.local_retention().tx_lookup_pruned, None);
+
+        // 1. Locally indexed hash: archive miss fails closed with 4444 and is NOT negatively cached.
+        let err = api
+            .routed_transaction::<u64>(indexed_hash, Ok(None), |_| None, |_, i| Ok(Some(i as u64)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), 4444, "indexed hash missing in archive must return 4444");
+        assert!(
+            !api.negative_tx_hashes.contains(indexed_hash),
+            "locally indexed hash must never enter negative_tx_hashes"
+        );
+        let found = api
+            .routed_transaction::<u64>(indexed_hash, Ok(None), |_| None, |_, i| Ok(Some(i as u64)))
+            .await
+            .expect("second lookup reaches archive and succeeds");
+        assert_eq!(found, Some(0));
+
+        // 2. Local returned 4444 (`!miss`): archive miss is NOT negatively cached.
+        let local_pruned: RpcResult<Option<u64>> =
+            Err(ArchiveRpcBoundary::error(ArchiveError::Pruned { block: 1, earliest: 5 }));
+        let err = api
+            .routed_transaction::<u64>(
+                pruned_err_hash,
+                local_pruned.clone(),
+                |_| None,
+                |_, i| Ok(Some(i as u64)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), 4444);
+        assert!(
+            !api.negative_tx_hashes.contains(pruned_err_hash),
+            "miss after local 4444 must never enter negative_tx_hashes"
+        );
+        let found = api
+            .routed_transaction::<u64>(
+                pruned_err_hash,
+                local_pruned,
+                |_| None,
+                |_, i| Ok(Some(i as u64)),
+            )
+            .await
+            .expect("second lookup after local 4444 reaches archive and succeeds");
+        assert_eq!(found, Some(0));
+
+        // 3. Prune TransactionLookup while the 1h RetentionCache still holds `tx_lookup_pruned: None`.
+        {
+            let rw = factory.database_provider_rw().expect("rw");
+            rw.save_prune_checkpoint(
+                PruneSegment::TransactionLookup,
+                PruneCheckpoint {
+                    block_number: Some(0),
+                    tx_number: None,
+                    prune_mode: PruneMode::Distance(64),
+                },
+            )
+            .expect("save checkpoint");
+            rw.commit().expect("commit");
+        }
+        let found = api
+            .routed_transaction::<u64>(tx_hash, Ok(None), |_| None, |_, i| Ok(Some(i as u64)))
+            .await
+            .expect("stale cache refreshes when lookup_pruning=true and fetches from archive");
+        assert_eq!(found, Some(0));
+
+        // 4. With lookup pruned, Unresolved fails closed with 4444 and is NOT negatively cached.
+        let err = api
+            .routed_transaction::<u64>(unknown_hash, Ok(None), |_| None, |_, i| Ok(Some(i as u64)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), 4444, "unresolved lookup with pruned local lookup must return 4444");
+        assert!(
+            !api.negative_tx_hashes.contains(unknown_hash),
+            "unresolved error must never enter negative_tx_hashes"
+        );
+
+        // 5. Authoritative Miss with lookup pruned returns None and caches to absorb repeat polls.
+        let calls_before = archive.calls();
+        assert_eq!(
+            api.routed_transaction::<u64>(
+                unknown_hash,
+                Ok(None),
+                |_| None,
+                |_, i| Ok(Some(i as u64))
+            )
+            .await
+            .expect("authoritative miss returns null"),
+            None
+        );
+        assert_eq!(archive.calls(), calls_before + 1);
+        assert_eq!(
+            api.routed_transaction::<u64>(
+                unknown_hash,
+                Ok(None),
+                |_| None,
+                |_, i| Ok(Some(i as u64))
+            )
+            .await
+            .expect("cached miss returns null without store hit"),
+            None
+        );
+        assert_eq!(archive.calls(), calls_before + 1, "negative cache absorbs repeat poll");
+    }
+
+    #[test]
+    fn fee_history_limits_validate_cap_and_floor_routing() {
+        let chain_spec = Arc::new(BaseChainSpec::from_genesis(build_test_genesis()));
+        let factory =
+            create_test_provider_factory_with_node_types::<BaseNode>(Arc::clone(&chain_spec));
+        reth_db_common::init::init_genesis(&factory).expect("genesis");
+        // Insert canonical blocks 1..=10 so block_number_for_id resolves up to head 10.
+        {
+            let rw = factory.database_provider_rw().expect("rw");
+            let mut parent = chain_spec.genesis_hash();
+            for number in 1..=10u64 {
+                let header = Header { number, parent_hash: parent, ..Default::default() };
+                let hash = header.hash_slow();
+                let block = RecoveredBlock::new_unhashed(
+                    BaseBlock { header, body: Default::default() },
+                    Vec::new(),
+                );
+                rw.insert_block(&block).expect("insert block");
+                parent = hash;
+            }
+            rw.commit().expect("commit");
+        }
+        let provider = BlockchainProvider::new(factory).expect("provider");
+        assert_eq!(provider.best_block_number().expect("best"), 10);
+
+        let limits = FeeHistoryLimits { max_block_history: 4, max_reward_percentile_count: 3 };
+
+        // Caps block_count at max_block_history (4), even when caller asks for 10 blocks.
+        assert_eq!(
+            limits.resolve_range(10, BlockNumberOrTag::Number(10), &[10.0, 50.0, 90.0], &provider),
+            Some((7, 10, 4)),
+            "block count must be capped at max_block_history"
+        );
+        // Clamps to genesis when end + 1 < capped block_count.
+        assert_eq!(
+            limits.resolve_range(10, BlockNumberOrTag::Number(1), &[50.0], &provider),
+            Some((0, 1, 2)),
+            "range near genesis must clamp at block 0"
+        );
+        // Pending resolves as Latest (10).
+        assert_eq!(
+            limits.resolve_range(2, BlockNumberOrTag::Pending, &[50.0], &provider),
+            Some((9, 10, 2)),
+            "pending tag must resolve to latest"
+        );
+        // Rejects zero count, invalid/unsorted/NaN/excess percentiles, and beyond-head blocks.
+        assert_eq!(limits.resolve_range(0, BlockNumberOrTag::Number(5), &[50.0], &provider), None);
+        assert_eq!(
+            limits.resolve_range(2, BlockNumberOrTag::Number(5), &[90.0, 10.0], &provider),
+            None,
+            "unsorted percentiles must be rejected"
+        );
+        assert_eq!(
+            limits.resolve_range(2, BlockNumberOrTag::Number(5), &[-1.0], &provider),
+            None,
+            "negative percentile must be rejected"
+        );
+        assert_eq!(
+            limits.resolve_range(2, BlockNumberOrTag::Number(5), &[101.0], &provider),
+            None,
+            "percentile > 100 must be rejected"
+        );
+        assert_eq!(
+            limits.resolve_range(2, BlockNumberOrTag::Number(5), &[f64::NAN], &provider),
+            None,
+            "NaN percentile must be rejected"
+        );
+        assert_eq!(
+            limits.resolve_range(
+                2,
+                BlockNumberOrTag::Number(5),
+                &[10.0, 20.0, 30.0, 40.0],
+                &provider
+            ),
+            None,
+            "exceeding max_reward_percentile_count must be rejected"
+        );
+        assert_eq!(
+            limits.resolve_range(2, BlockNumberOrTag::Number(11), &[50.0], &provider),
+            None,
+            "beyond-head block must be rejected"
+        );
     }
 }

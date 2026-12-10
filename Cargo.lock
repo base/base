@@ -3230,6 +3230,7 @@ version = "0.0.0"
 dependencies = [
  "alloy-consensus 2.5.0",
  "alloy-eips 2.5.0",
+ "alloy-genesis",
  "alloy-primitives",
  "alloy-rpc-client",
  "alloy-rpc-types-eth 2.5.0",
@@ -3238,6 +3239,7 @@ dependencies = [
  "base-archive",
  "base-common-chains",
  "base-common-consensus",
+ "base-common-precompiles",
  "base-common-rpc-types",
  "base-execution-base-tx-rpc",
  "base-execution-base-tx-rpc-node",
@@ -3267,6 +3269,7 @@ dependencies = [
  "reth-exex",
  "reth-node-api",
  "reth-node-core",
+ "reth-node-metrics",
  "reth-primitives-traits",
  "reth-provider",
  "reth-prune-types",
@@ -3285,6 +3288,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
 ]
 

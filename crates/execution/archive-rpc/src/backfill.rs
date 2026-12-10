@@ -11,9 +11,10 @@ use base_archive::{
 use base_execution_chainspec::BaseChainSpec;
 use base_node_runner::{BaseNode, BaseProvider, BaseProviderFactory};
 use reth_chainspec::EthChainSpec;
+use reth_primitives_traits::NodePrimitives;
 use reth_provider::{
     StaticFileProviderFactory, StaticFileSegment,
-    providers::{BlockchainProvider, ReadOnlyConfig},
+    providers::{BlockchainProvider, ReadOnlyConfig, StaticFileProvider},
 };
 use reth_prune_types::{PruneCheckpoint, PrunePurpose, PruneSegment};
 use reth_storage_api::{
@@ -166,19 +167,71 @@ impl SourceEligibility {
                 (StaticFileSegment::AccountChangeSets, "account changesets"),
                 (StaticFileSegment::StorageChangeSets, "storage changesets"),
             ] {
-                let (lowest, highest) = (
-                    files.get_lowest_range_start(segment),
-                    files.get_highest_static_file_block(segment),
-                );
-                if !(lowest.is_some_and(|l| l <= first) && highest.is_some_and(|h| h >= last)) {
-                    return Err(ineligible(
-                        family,
-                        format!(
-                            "static files cover {lowest:?}..={highest:?}, not blocks {first}..={last}"
-                        ),
-                    ));
-                }
+                Self::check_static_file_coverage(&files, segment, family, first, last)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Walks static-file jars across `first..=last` contiguously, ensuring no interior file gap
+    /// and verifying `.csoff` changeset offset metadata covers every overlapped jar.
+    pub fn check_static_file_coverage<N: NodePrimitives>(
+        files: &StaticFileProvider<N>,
+        segment: StaticFileSegment,
+        family: &'static str,
+        first: u64,
+        last: u64,
+    ) -> Result<(), BackfillError> {
+        let mut cursor = first;
+        while cursor <= last {
+            let jar =
+                files.get_segment_provider_for_block(segment, cursor, None).map_err(|err| {
+                    BackfillError::SourceIneligible {
+                        block: cursor,
+                        family,
+                        reason: format!("missing static file for block {cursor}: {err}"),
+                    }
+                })?;
+            let Some(range) = jar.user_header().block_range() else {
+                return Err(BackfillError::SourceIneligible {
+                    block: cursor,
+                    family,
+                    reason: format!("static file covering block {cursor} has no block range"),
+                });
+            };
+            if !range.contains(cursor) {
+                return Err(BackfillError::SourceIneligible {
+                    block: cursor,
+                    family,
+                    reason: format!(
+                        "static file gap at block {cursor}: nearest file covers {}..={}",
+                        range.start(),
+                        range.end()
+                    ),
+                });
+            }
+            let covered_end = range.end().min(last);
+            if jar.read_changeset_offset(cursor).map_err(BackfillError::provider)?.is_none()
+                || jar
+                    .read_changeset_offset(covered_end)
+                    .map_err(BackfillError::provider)?
+                    .is_none()
+            {
+                return Err(BackfillError::SourceIneligible {
+                    block: cursor,
+                    family,
+                    reason: format!(
+                        "static file {}..={} lacks changeset offset metadata for blocks \
+                         {cursor}..={covered_end}",
+                        range.start(),
+                        range.end()
+                    ),
+                });
+            }
+            if range.end() >= last {
+                break;
+            }
+            cursor = range.end().saturating_add(1);
         }
         Ok(())
     }
