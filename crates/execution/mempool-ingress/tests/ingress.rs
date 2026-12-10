@@ -307,8 +307,8 @@ async fn the_leaders_verdict_answers_the_user() {
     assert!(error.message().contains("insufficient funds"));
 }
 
-/// A refusal for a full pool tells the user the least priority fee that would have made room,
-/// as a hex quantity in `error.data`.
+/// A refusal for a full pool tells the user the least priority fee that could admit it, as a
+/// hex quantity in `error.data`.
 #[tokio::test]
 async fn a_full_pool_names_the_priority_fee_that_makes_room() {
     let leader = Fake::start("a", true).await;

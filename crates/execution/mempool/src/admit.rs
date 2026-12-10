@@ -281,8 +281,8 @@ impl<T> Pool<T> {
     /// [`Config::max_eviction_scan`](crate::Config::max_eviction_scan), so a refusal costs at
     /// most that many steps.
     ///
-    /// Short of room below the newcomer, the scan goes on above it as if it ranked higher, to
-    /// find the rank that would have made room: one above the last entry looked at.
+    /// A refusal at the first entry that does not rank below the newcomer names the least tip
+    /// that outranks that entry: no lower tip could have made room, a higher one may still not.
     fn make_room(
         &self,
         facts: &Facts,
@@ -310,8 +310,6 @@ impl<T> Pool<T> {
         }
         let full = |min_tip| Err(NotNow::PoolFull { min_tip });
         let mut scan = self.config.max_eviction_scan;
-        // The rank the newcomer needed, once the scan passed it.
-        let mut needed = None;
         let candidates =
             self.order.worst(budget, Status::Parked).chain(self.order.worst(budget, Status::Ready));
         for id in candidates {
@@ -320,11 +318,24 @@ impl<T> Pool<T> {
             let entry = &self.entries[id];
             let other = self.order.standing(&entry.place);
             if other >= standing {
-                // No rank lifts a Parked newcomer above a Ready transaction.
+                // No rank lifts a Parked newcomer above a Ready transaction, nor above the
+                // rank of its lane's earlier transactions.
                 if other.ready != standing.ready {
                     return full(None);
                 }
-                needed = Some(other.rank + 1);
+                let needed = other.rank + 1;
+                let nonce = facts.slot().nonce();
+                let ceiling = lane.and_then(|lane| {
+                    let txs = &self.lanes[lane].txs;
+                    let before = txs.partition_point(|other| self.entries[*other].nonce < nonce);
+                    let previous = txs.get(before.checked_sub(1)?)?;
+                    Some(self.entries[*previous].terms.rank(self.env.base_fee))
+                });
+                return full(
+                    ceiling
+                        .is_none_or(|ceiling| ceiling >= needed)
+                        .then(|| needed.max(0).unsigned_abs()),
+                );
             }
             if room.frees(id) || Some(entry.lane) == lane {
                 continue;
@@ -339,20 +350,7 @@ impl<T> Pool<T> {
                 }
             }
             if fits(&usage) {
-                let Some(needed) = needed else { return Ok(()) };
-                // The newcomer ranks at most as its lane's earlier transactions do.
-                let nonce = facts.slot().nonce();
-                let ceiling = lane.and_then(|lane| {
-                    let txs = &self.lanes[lane].txs;
-                    let before = txs.partition_point(|other| self.entries[*other].nonce < nonce);
-                    let previous = txs.get(before.checked_sub(1)?)?;
-                    Some(self.entries[*previous].terms.rank(self.env.base_fee))
-                });
-                return full(
-                    ceiling
-                        .is_none_or(|ceiling| ceiling >= needed)
-                        .then(|| needed.max(0).unsigned_abs()),
-                );
+                return Ok(());
             }
         }
         full(None)

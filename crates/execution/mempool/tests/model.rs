@@ -431,17 +431,17 @@ impl Model {
             // member of a victim's lane, freed already or not.
             let mut scan = self.config.max_eviction_scan;
             let mut made_room = false;
-            // Past the newcomer, the scan goes on to find the rank it needed: one above the
-            // last entry looked at, of the same readiness.
+            // Stopped by an entry that does not rank below the newcomer, the refusal names the
+            // rank one above it, of the same readiness, capped by the newcomer's lane.
             let mut needed = None;
             for i in candidates {
                 let Some(left) = scan.checked_sub(1) else { break };
                 scan = left;
                 if current.standing[i] >= standing {
-                    if current.standing[i].0 != standing.0 {
-                        break;
+                    if current.standing[i].0 == standing.0 {
+                        needed = Some(current.standing[i].1 + 1);
                     }
-                    needed = Some(current.standing[i].1 + 1);
+                    break;
                 }
                 if frees(&victims, i) || self.txs[i].lane() == newcomer.lane() {
                     continue;
@@ -458,9 +458,9 @@ impl Model {
                 }
             }
             if !made_room {
-                return refuse(Admission::NotNow(NotNow::PoolFull { min_tip: None }));
-            }
-            if let Some(needed) = needed {
+                let Some(needed) = needed else {
+                    return refuse(Admission::NotNow(NotNow::PoolFull { min_tip: None }));
+                };
                 // The newcomer ranks at most as the last earlier transaction of its lane.
                 let ceiling = (0..self.txs.len())
                     .filter(|i| self.txs[*i].lane() == newcomer.lane())

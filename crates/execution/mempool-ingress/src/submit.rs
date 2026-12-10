@@ -47,8 +47,8 @@ pub enum Refusal {
     NotNow {
         /// Why.
         reason: String,
-        /// For a full pool, the least effective tip per gas, in wei, that would have made room
-        /// when the leader refused it, if a tip can.
+        /// For a full pool, a lower bound on the effective tip per gas, in wei, that could have
+        /// admitted it when the leader refused it, if a tip can help.
         min_priority_fee_per_gas: Option<U128>,
     },
     /// No copy answered as the leader: none leads at the moment, or none that may lead could

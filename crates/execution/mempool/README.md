@@ -38,8 +38,8 @@ rules read nothing else.
   eviction, Parked first. Evicting a transaction takes the rest of its lane, in any budget and
   at an account cap too, so eviction never opens a nonce gap; every entry an eviction looks
   at, lane suffixes included, counts toward its scan limit. A refusal for a full budget
-  (`NotNow::PoolFull`) carries the least tip that would have made room within that scan, when
-  one can. At the account cap, the victim is
+  (`NotNow::PoolFull`) carries one above the rank that stopped the scan, when a tip can help: a
+  lower bound on the tip that admits it, not a quote. At the account cap, the victim is
   a Parked transaction charging the account, outside the newcomer's lane when possible. A base-fee move re-files only the
   transactions whose rank formula changes.
 - **Conditions.** Every condition is indexed by the value it reads and the threshold where its

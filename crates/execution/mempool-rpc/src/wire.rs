@@ -99,8 +99,8 @@ pub enum WireVerdict {
     NotNow {
         /// Why.
         reason: String,
-        /// For a full pool, the least effective tip per gas that would have made room
-        /// ([`NotNow::PoolFull`]), when a tip can.
+        /// For a full pool, a lower bound on the effective tip per gas that could admit it
+        /// ([`NotNow::PoolFull`]), when a tip can help.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_priority_fee_per_gas: Option<U128>,
     },

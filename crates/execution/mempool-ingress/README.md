@@ -26,9 +26,9 @@ answer, or until each copy that may lead has answered or failed its call, within
 timeout. The transaction may be held, and resubmitting the same bytes is safe, since a copy
 answers a hash it holds without a check. `base_sendRawTransactionValidity` without predicates
 is refused, as a node refuses it. A `notNow` for a full pool adds `minPriorityFeePerGas`
-(hex, wei) when a fee can admit it: the least `min(maxPriorityFeePerGas, maxFeePerGas - base fee)`,
-plus any coinbase tip per gas, that would have made room at the leader then, for a transaction
-of the same size. It is not a quote.
+(hex, wei) when a fee can help: a lower bound on the `min(maxPriorityFeePerGas, maxFeePerGas -
+base fee)`, plus any coinbase tip per gas, that could admit it at the leader then. It is not a
+quote: a transaction that needs more than one eviction's room may need more.
 
 A forwarded read is `-32002` while no copy is known to lead (the last leader answered without
 leading, or failed). At most `MAX_READS` reads are in flight to the leader at once; more wait

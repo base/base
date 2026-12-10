@@ -1009,9 +1009,9 @@ mod tests {
         );
     }
 
-    /// A refusal for a full budget names the least tip that makes room: one above the last
-    /// transaction the scan had to evict. One under it is refused the same way, and it is
-    /// admitted. A newcomer behind a lower-ranked transaction of its lane gets no tip.
+    /// A refusal for a full budget names one above the rank of the transaction that stopped the
+    /// scan. When evicting that one makes room, a tip one under it is refused the same way and
+    /// the tip is admitted. A newcomer behind a lower-ranked transaction of its lane gets none.
     #[test]
     fn a_full_pool_names_the_tip_that_makes_room() {
         let config = Config {
@@ -1037,6 +1037,25 @@ mod tests {
         let (admission, fx) = attempt(&mut pool, 4, 16, 6);
         assert_eq!(admission, Admission::Held);
         assert_eq!(removed(&fx), vec![(tx_hash(0), Removal::Evicted)]);
+
+        // A newcomer that needs two victims' room meets a higher floor at the first one.
+        let bytes = Config {
+            regular: BudgetLimits { max_count: usize::MAX, max_bytes: 200 },
+            ..Config::default()
+        };
+        let (world, mut pool) = setup(bytes, &[ALICE, BOB, CAROL]);
+        for (id, sender, tip) in [(0, ALICE, 5), (1, BOB, 7)] {
+            let mut tx = TestTx::new(id, sender, 0);
+            tx.tip = tip;
+            admit(&world, &mut pool, &tx);
+        }
+        let mut large = TestTx::new(2, CAROL, 0);
+        large.size = 200;
+        for (tip, answer) in [(3, full(6)), (6, full(8)), (8, Admission::Held)] {
+            large.tip = tip;
+            large.id += 1;
+            assert_eq!(admit(&world, &mut pool, &large), answer, "tip {tip}");
+        }
 
         let (world, mut pool) = setup(config, &[ALICE, CAROL]);
         let mut low = TestTx::new(0, CAROL, 0);
