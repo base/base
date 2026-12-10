@@ -15,8 +15,6 @@ use crate::{
 /// nothing again.
 #[derive(Debug, Default)]
 pub struct Newcomer {
-    /// Its arrival order.
-    pub seq: u64,
     /// Built-in conditions, then user conditions, with whether each holds now.
     pub conds: Vec<LiveCond>,
     /// The current value of each condition's key.
@@ -126,7 +124,7 @@ impl<T> Pool<T> {
             self.lanes[lane].txs.iter().copied().find(|id| self.entries[*id].nonce == nonce)
         }));
 
-        let mut newcomer = Newcomer { seq: self.next_seq, ..Newcomer::default() };
+        let mut newcomer = Newcomer::default();
         let users = facts.preds().iter().map(|pred| (*pred, CondKind::User));
         for (pred, kind) in Newcomer::builtins(&facts).chain(users) {
             let value = self.value(pred.key, &reads, fx);
@@ -169,7 +167,8 @@ impl<T> Pool<T> {
             let Some(account) = self.account(charge.account) else { continue };
             let in_role =
                 |(id, index): &&(EntryId, u8)| usize::from(*index) == role && !room.frees(*id);
-            if account.charged.iter().filter(in_role).count() < self.config.role_cap(role) {
+            let cap = [self.config.max_account_txs, self.config.max_sponsor_txs][role];
+            if account.charged.iter().filter(in_role).count() < cap.get() {
                 continue;
             }
             if !standing.ready {
@@ -220,7 +219,7 @@ impl<T> Pool<T> {
         newcomer: &Newcomer,
     ) -> Standing {
         let nonce = facts.slot().nonce();
-        let seq = newcomer.seq;
+        let seq = self.next_seq;
         let mut terms = Terms::own(facts.fees(), seq);
         let in_order = lane.map_or_else(
             || Lane::in_order(next, 0, nonce),

@@ -197,7 +197,6 @@ pub struct Facts {
     fees: Fees,
     /// The sender first, then the sponsor if any.
     charges: Vec<Charge>,
-    sponsored: bool,
     window: Window,
     preds: Vec<Predicate>,
     budget: Budget,
@@ -229,7 +228,6 @@ impl Facts {
         if accounts.sponsor.is_some_and(|sponsor| sponsor.account == accounts.sender.account) {
             return Err(FactsError::DuplicateAccount);
         }
-        let sponsored = accounts.sponsor.is_some();
         let charges: Vec<Charge> =
             core::iter::once(accounts.sender).chain(accounts.sponsor).collect();
         if window.first_ms > window.last_ms {
@@ -247,7 +245,7 @@ impl Facts {
         }
         let budget = if preds.is_empty() { Budget::Regular } else { Budget::Validity };
         let size = size.saturating_add(preds.len() as u32 * COND_BYTES);
-        Ok(Self { hash, size, slot, fees, charges, sponsored, window, preds, budget })
+        Ok(Self { hash, size, slot, fees, charges, window, preds, budget })
     }
 
     /// Transaction hash.
@@ -272,7 +270,7 @@ impl Facts {
 
     /// The account paying gas, L1 and operator fees.
     pub fn fee_payer(&self) -> Address {
-        self.charges[usize::from(self.sponsored)].account
+        self.charges[self.charges.len() - 1].account
     }
 
     /// The lane the slot belongs to.
@@ -295,7 +293,7 @@ impl Facts {
 
     /// Whether the charge at `index` pays the fees.
     pub const fn pays_fees(&self, index: usize) -> bool {
-        index == self.sponsored as usize
+        index + 1 == self.charges.len()
     }
 
     /// The most the charge at `index` can take at `prices`.
