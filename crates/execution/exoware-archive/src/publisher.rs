@@ -271,10 +271,15 @@ impl BackfillPlan {
         if from > next {
             return Err(ArchiveError::BackfillGap { requested: from, next });
         }
-        let verify = if request.verify_existing { from..next } else { next..next };
-        let publish = Self::last_whole_segment(config, request.target_block)
-            .filter(|last| *last >= next)
-            .map(|last| next..=last);
+        let last_whole = Self::last_whole_segment(config, request.target_block);
+        let verify = if request.verify_existing {
+            let verify_end =
+                last_whole.map_or(from, |last| last.saturating_add(1).min(next)).max(from);
+            from..verify_end
+        } else {
+            next..next
+        };
+        let publish = last_whole.filter(|last| *last >= next).map(|last| next..=last);
         Ok(Self { verify, publish })
     }
 
@@ -1659,6 +1664,112 @@ mod tests {
             assert!(matches!(
                 p.backfill(verify, std::future::pending()).await,
                 Err(ArchiveError::Quarantined { segment: 0, .. })
+            ));
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn verify_existing_caps_at_last_whole_segment_within_target_block() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::new(TEST_N * 3, 4));
+            let config = fixture_config(&fixture, TEST_N, 0, None);
+
+            // Plan-level assertions for target_block below next, below from, and below one segment.
+            let capped = BackfillPlan::plan(
+                &BackfillRequest {
+                    from_segment: Some(0),
+                    target_block: TEST_N * 2 + 3,
+                    concurrency: 1,
+                    verify_existing: true,
+                },
+                &config,
+                5,
+            )
+            .unwrap();
+            assert_eq!(capped.verify, 0..2, "verify must stop at last whole segment within target");
+            assert_eq!(capped.publish, None);
+            assert_eq!(capped.source_segments(), Some(0..=1));
+
+            let below_from = BackfillPlan::plan(
+                &BackfillRequest {
+                    from_segment: Some(3),
+                    target_block: TEST_N * 2 - 1,
+                    concurrency: 1,
+                    verify_existing: true,
+                },
+                &config,
+                5,
+            )
+            .unwrap();
+            assert!(below_from.verify.is_empty(), "target below from must produce empty verify");
+            assert_eq!(below_from.source_segments(), None);
+
+            let sub_segment = BackfillPlan::plan(
+                &BackfillRequest {
+                    from_segment: Some(0),
+                    target_block: TEST_N - 2,
+                    concurrency: 1,
+                    verify_existing: true,
+                },
+                &config,
+                5,
+            )
+            .unwrap();
+            assert!(sub_segment.verify.is_empty(), "sub-segment target must produce empty verify");
+            assert_eq!(sub_segment.source_segments(), None);
+
+            // Publish segments 0..=2, then corrupt marker 2 above the capped target_block.
+            let archive = sim.archive("verify-cap/", &config).await;
+            let p = publisher(
+                archive.clone(),
+                Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                fixture.verifier(),
+                config,
+                fast_options(),
+            )
+            .await;
+            let seed = BackfillRequest {
+                from_segment: None,
+                target_block: TEST_N * 3 - 1,
+                concurrency: 2,
+                verify_existing: false,
+            };
+            assert!(matches!(
+                p.backfill(seed, std::future::pending()).await.unwrap(),
+                BackfillOutcome::Completed { segments: 3, .. }
+            ));
+            let mut bad = ExowareArchive::<ExowareStore>::marker(&archive.store.session(), 2)
+                .await
+                .unwrap()
+                .unwrap();
+            bad.digest.0[0] ^= 0xFF;
+            archive.store.put(&[(ArchiveKey::marker(2), Bytes::from(bad.encode()))]).await.unwrap();
+
+            // Target partway through segment 2 must verify only segments 0..2 and ignore segment 2.
+            let capped_req = BackfillRequest {
+                from_segment: Some(0),
+                target_block: TEST_N * 2 + 2,
+                concurrency: 1,
+                verify_existing: true,
+            };
+            assert_eq!(
+                p.backfill(capped_req, std::future::pending()).await.unwrap(),
+                BackfillOutcome::NoWork { next: 3, target_block: TEST_N * 2 + 2 },
+                "verify_existing must not read or verify segments above target_block"
+            );
+
+            // Target covering segment 2 must verify segment 2 and detect the corruption.
+            let full_req = BackfillRequest {
+                from_segment: Some(0),
+                target_block: TEST_N * 3 - 1,
+                concurrency: 1,
+                verify_existing: true,
+            };
+            assert!(matches!(
+                p.backfill(full_req, std::future::pending()).await,
+                Err(ArchiveError::Quarantined { segment: 2, .. })
             ));
         })
         .await;

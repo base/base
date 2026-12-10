@@ -1,6 +1,6 @@
 //! [`BlockSource`] and [`NodeState`] over a reth provider.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use alloy_consensus::{Header, constants::KECCAK_EMPTY};
 use alloy_eips::BlockNumHash;
@@ -12,12 +12,15 @@ use base_archive::{
 };
 use base_common_consensus::{BaseBlock, BaseReceipt, BaseTxEnvelope};
 use reth_db_api::{tables, transaction::DbTx};
-use reth_primitives_traits::Account;
+use reth_primitives_traits::{Account, NodePrimitives};
+use reth_provider::{
+    ProviderError, StaticFileProviderFactory, StaticFileSegment, providers::StaticFileProvider,
+};
 use reth_prune_types::PruneSegment;
 use reth_storage_api::{
     BlockIdReader, BlockNumReader, BlockReader, ChangeSetReader, DBProvider,
     DatabaseProviderFactory, HeaderProvider, PruneCheckpointReader, ReceiptProvider,
-    StateProviderFactory, StorageChangeSetReader,
+    StateProviderFactory, StorageChangeSetReader, StorageSettingsCache,
 };
 use tracing::warn;
 
@@ -32,6 +35,8 @@ pub trait ArchiveProvider:
     + StorageChangeSetReader
     + PruneCheckpointReader
     + StateProviderFactory
+    + DatabaseProviderFactory<Provider: DBProvider + StorageSettingsCache + BlockNumReader>
+    + StaticFileProviderFactory
     + Clone
     + Send
     + Sync
@@ -49,6 +54,8 @@ impl<P> ArchiveProvider for P where
         + StorageChangeSetReader
         + PruneCheckpointReader
         + StateProviderFactory
+        + DatabaseProviderFactory<Provider: DBProvider + StorageSettingsCache + BlockNumReader>
+        + StaticFileProviderFactory
         + Clone
         + Send
         + Sync
@@ -66,12 +73,14 @@ pub struct ProviderSource<P> {
     /// row (reth's seek can fall back to `LastSafeBlock`). Ignored until a forkchoice update
     /// produces a new finalized block.
     pub unproven_finalized: Arc<Mutex<Option<u64>>>,
+    /// Cached `StorageSettings::is_v2()` flag for per-block static-file changeset presence checks.
+    pub storage_v2: Arc<OnceLock<bool>>,
 }
 
 impl<P: ArchiveProvider> ProviderSource<P> {
     /// Wraps `provider` for reads.
     pub fn new(provider: P) -> Self {
-        Self { provider, unproven_finalized: Arc::default() }
+        Self { provider, unproven_finalized: Arc::default(), storage_v2: Arc::new(OnceLock::new()) }
     }
 
     /// Reads the exact `ChainState::LastFinalizedBlock` row from a database provider.
@@ -84,11 +93,9 @@ impl<P: ArchiveProvider> ProviderSource<P> {
 
     /// Wraps `provider` for the live exporter, suppressing any startup finalized block that
     /// lacks an exact `LastFinalizedBlock` database row.
-    pub fn for_export(provider: P) -> Result<Self, ArchiveError>
-    where
-        P: DatabaseProviderFactory,
-    {
+    pub fn for_export(provider: P) -> Result<Self, ArchiveError> {
         let ro = provider.database_provider_ro().map_err(Self::local)?;
+        let is_v2 = ro.cached_storage_settings().is_v2();
         let unproven = match Self::finalized_row(&ro)? {
             Some(_) => None,
             None => provider.finalized_block_number().map_err(Self::local)?,
@@ -99,7 +106,70 @@ impl<P: ArchiveProvider> ProviderSource<P> {
                 "startup finalized block lacks exact LastFinalizedBlock row; waiting for forkchoice finality"
             );
         }
-        Ok(Self { provider, unproven_finalized: Arc::new(Mutex::new(unproven)) })
+        let storage_v2 = Arc::new(OnceLock::new());
+        let _ = storage_v2.set(is_v2);
+        Ok(Self { provider, unproven_finalized: Arc::new(Mutex::new(unproven)), storage_v2 })
+    }
+
+    /// Returns true when the underlying datadir stores changesets in v2 static files.
+    pub fn is_storage_v2(&self) -> Result<bool, ArchiveError> {
+        if let Some(cached) = self.storage_v2.get() {
+            return Ok(*cached);
+        }
+        let is_v2 = self
+            .provider
+            .database_provider_ro()
+            .map_err(Self::local)?
+            .cached_storage_settings()
+            .is_v2();
+        let _ = self.storage_v2.set(is_v2);
+        Ok(is_v2)
+    }
+
+    /// Returns true when `files` holds a changeset jar whose `block_range` contains `block` and
+    /// whose `.csoff` sidecar holds an offset entry for `block`.
+    pub fn changeset_present_in_static_file<N: NodePrimitives>(
+        files: &StaticFileProvider<N>,
+        segment: StaticFileSegment,
+        block: u64,
+    ) -> Result<bool, ArchiveError> {
+        match files.get_segment_provider_for_block(segment, block, None) {
+            Ok(jar) => {
+                if !jar.user_header().block_range().is_some_and(|range| range.contains(block)) {
+                    return Ok(false);
+                }
+                Ok(jar.read_changeset_offset(block).map_err(Self::local)?.is_some())
+            }
+            Err(ProviderError::MissingStaticFileBlock(_, _)) => Ok(false),
+            Err(err) => Err(Self::local(err)),
+        }
+    }
+
+    /// Fails when a persisted v2 block lacks its static-file changeset entry, distinguishing a
+    /// missing static file or `.csoff` sidecar from a legitimately empty changeset.
+    pub fn require_changeset_present(
+        &self,
+        segment: StaticFileSegment,
+        family: &'static str,
+        number: u64,
+    ) -> Result<(), ArchiveError> {
+        if !self.is_storage_v2()? {
+            return Ok(());
+        }
+        let files = self.provider.static_file_provider();
+        if Self::changeset_present_in_static_file(&files, segment, number)? {
+            return Ok(());
+        }
+        let persisted = self
+            .provider
+            .database_provider_ro()
+            .map_err(Self::local)?
+            .best_block_number()
+            .map_err(Self::local)?;
+        if number > persisted {
+            return Ok(());
+        }
+        Err(Self::local(format!("missing {family} static file entry for persisted block {number}")))
     }
 
     /// Verifies that the node can anchor archive reads at `archived`: canonical hash matches
@@ -208,10 +278,13 @@ impl<P: ArchiveProvider> BlockSource for ProviderSource<P> {
     }
 
     fn account_changes(&self, number: u64) -> Result<Vec<AccountChange>, ArchiveError> {
-        Ok(self
-            .provider
-            .account_block_changeset(number)
-            .map_err(Self::local)?
+        let changes = self.provider.account_block_changeset(number).map_err(Self::local)?;
+        self.require_changeset_present(
+            StaticFileSegment::AccountChangeSets,
+            "account changesets",
+            number,
+        )?;
+        Ok(changes
             .into_iter()
             .map(|change| AccountChange {
                 address: change.address,
@@ -221,10 +294,13 @@ impl<P: ArchiveProvider> BlockSource for ProviderSource<P> {
     }
 
     fn storage_changes(&self, number: u64) -> Result<Vec<StorageChange>, ArchiveError> {
-        Ok(self
-            .provider
-            .storage_block_changeset(number)
-            .map_err(Self::local)?
+        let changes = self.provider.storage_block_changeset(number).map_err(Self::local)?;
+        self.require_changeset_present(
+            StaticFileSegment::StorageChangeSets,
+            "storage changesets",
+            number,
+        )?;
+        Ok(changes
             .into_iter()
             .map(|change| StorageChange {
                 address: change.address,
