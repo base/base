@@ -1523,6 +1523,7 @@ mod tests {
             Arc::new(local),
             Arc::new(source),
             engine_for_update,
+            &CancellationToken::new(),
         )
         .await
         .expect("bootstrap labels");
