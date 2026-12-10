@@ -42,7 +42,7 @@ tower = { workspace = true, features = ["util"], optional = true }
 clap = { workspace = true, features = ["derive"], optional = true }
 axum = { workspace = true, features = ["tokio", "http1", "http2"], optional = true }
 reqwest = { workspace = true, features = ["http2", "rustls-no-provider"], optional = true }
-hyper-util = { workspace = true, features = ["server-auto", "server-graceful", "service", "tokio"], optional = true }
+hyper-util = { workspace = true, features = ["server-auto", "service", "tokio"], optional = true }
 
 # misc
 lru.workspace = true

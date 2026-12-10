@@ -40,11 +40,11 @@ use futures::StreamExt;
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
-    server::{conn::auto::Builder as ConnBuilder, graceful::GracefulShutdown},
+    server::conn::auto::Builder as ConnBuilder,
 };
 use tokio::{
     net::TcpListener,
-    sync::{Notify, OnceCell, Semaphore},
+    sync::{Notify, OnceCell, Semaphore, watch},
 };
 use tower::ServiceExt;
 use tracing::{debug, info, warn};
@@ -573,7 +573,8 @@ impl<S: ArchiveStore> ArchiveServer<S> {
         let router = self.router();
         let conn_permits = Arc::new(Semaphore::new(max_connections));
         let ip_limiter = Arc::new(IpConnectionLimiter::default());
-        let graceful = GracefulShutdown::new();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (close_tx, close_rx) = watch::channel(());
         let mut shutdown = pin!(shutdown);
 
         loop {
@@ -630,21 +631,32 @@ impl<S: ArchiveStore> ArchiveServer<S> {
                 }
             });
             let conn = builder.serve_connection(TokioIo::new(stream), service).into_owned();
-            let watched = graceful.watch(conn);
+            let mut conn_shutdown = shutdown_rx.clone();
+            let conn_close_guard = close_rx.clone();
             tokio::spawn(async move {
                 let _permit = permit;
                 let _ip_guard = ip_guard;
+                let _close_guard = conn_close_guard;
                 let first_deadline = tokio::time::Instant::now() + first_request_timeout;
-                let mut watched = pin!(watched);
+                let mut conn = pin!(conn);
+                let mut drain_gracefully = false;
                 loop {
+                    if *conn_shutdown.borrow() {
+                        drain_gracefully = true;
+                        break;
+                    }
                     let mut notified = pin!(activity.changed.notified());
                     notified.as_mut().enable();
                     if !activity.authenticated.load(Ordering::Acquire) {
                         tokio::select! {
-                            res = &mut watched => {
+                            res = &mut conn => {
                                 if let Err(err) = res {
                                     debug!(error = %err, "archive server connection closed");
                                 }
+                                break;
+                            }
+                            _ = conn_shutdown.changed() => {
+                                drain_gracefully = true;
                                 break;
                             }
                             () = &mut notified => {}
@@ -655,33 +667,54 @@ impl<S: ArchiveStore> ArchiveServer<S> {
                         }
                     } else if activity.in_flight.load(Ordering::Acquire) > 0 {
                         tokio::select! {
-                            res = &mut watched => {
+                            res = &mut conn => {
                                 if let Err(err) = res {
                                     debug!(error = %err, "archive server connection closed");
                                 }
+                                break;
+                            }
+                            _ = conn_shutdown.changed() => {
+                                drain_gracefully = true;
                                 break;
                             }
                             () = &mut notified => {}
                         }
                     } else {
                         tokio::select! {
-                            res = &mut watched => {
+                            res = &mut conn => {
                                 if let Err(err) = res {
                                     debug!(error = %err, "archive server connection closed");
                                 }
                                 break;
                             }
+                            _ = conn_shutdown.changed() => {
+                                drain_gracefully = true;
+                                break;
+                            }
                             () = &mut notified => {}
                             () = tokio::time::sleep(idle_timeout) => {
-                                debug!("closing idle archive server connection");
+                                debug!("gracefully draining idle archive server connection");
+                                drain_gracefully = true;
                                 break;
                             }
                         }
                     }
                 }
+                if drain_gracefully {
+                    conn.as_mut().graceful_shutdown();
+                    match tokio::time::timeout(request_timeout, &mut conn).await {
+                        Ok(Err(err)) => {
+                            debug!(error = %err, "archive server connection drain error");
+                        }
+                        Err(_) => debug!("archive server graceful connection drain timed out"),
+                        Ok(Ok(())) => {}
+                    }
+                }
             });
         }
-        let _ = tokio::time::timeout(request_timeout, graceful.shutdown()).await;
+        let _ = shutdown_tx.send(true);
+        drop(close_rx);
+        let _ = tokio::time::timeout(request_timeout, close_tx.closed()).await;
         Ok(())
     }
 
@@ -1652,6 +1685,28 @@ mod tests {
             .expect("health succeeds after slot release")
             .expect("read");
         assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 "));
+
+        // 5. An authenticated connection going idle drains gracefully (sending GOAWAY on HTTP/2)
+        //    and closes cleanly after `idle_timeout`.
+        let mut keep_alive = TcpStream::connect(addr).await.expect("keep-alive connect");
+        keep_alive
+            .write_all(
+                b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer top-secret\r\n\r\n",
+            )
+            .await
+            .expect("write");
+        let mut resp_buf = [0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(2), keep_alive.read(&mut resp_buf))
+            .await
+            .expect("initial authenticated health succeeds")
+            .expect("read");
+        assert!(String::from_utf8_lossy(&resp_buf[..n]).starts_with("HTTP/1.1 200 "));
+        // Stay idle past `idle_timeout` (500ms); server must gracefully close the connection.
+        let idle_close =
+            tokio::time::timeout(Duration::from_secs(2), keep_alive.read(&mut resp_buf))
+                .await
+                .expect("idle authenticated connection must close after idle_timeout");
+        assert!(matches!(idle_close, Ok(0) | Err(_)), "expected graceful EOF after idle_timeout");
 
         let _ = stop_tx.send(());
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
