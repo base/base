@@ -4,6 +4,7 @@ use core::{num::NonZeroUsize, time::Duration};
 use std::time::Instant;
 
 use alloy_rpc_client::RpcClient;
+use base_mempool::Config;
 use base_mempool_actor::{Mempool, MempoolConfig, MempoolMode, Verdict};
 use base_mempool_reth::{RethMempool, RethProvider};
 use base_mempool_rpc::{MempoolSnapshot, REQUEST_TIMEOUT, ValidatedTransaction};
@@ -29,11 +30,11 @@ impl MempoolFlag {
     /// leaves its other cores to block execution.
     pub const DEFAULT_WORKERS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
-    /// Starts the new mempool on the node of `ctx`, with `workers` check workers, as this
-    /// flag asks, and a [`MempoolLoader`] that loads the pools of `peers` through the builder
-    /// RPC's `checks`. It applies the node's admission policy, as the node's own pool does: the
-    /// most transactions one account may have pooled, the largest transaction, the most gas one
-    /// transaction may reserve, and the smallest tip. The signature policy over validity
+    /// Starts the new mempool on the node of `ctx`, with `workers` check workers and the pool
+    /// limits of `pool`, as this flag asks, and a [`MempoolLoader`] that loads the pools of
+    /// `peers` through the builder RPC's `checks`. It applies the node's admission policy, as
+    /// the node's own pool does: the most transactions one account may have pooled, the largest
+    /// transaction, the most gas one transaction may reserve, and the smallest tip. The signature policy over validity
     /// predicates is the builder RPC's alone, so the check leaves it off. An error starting it
     /// stops the node.
     pub fn start<Node>(
@@ -41,6 +42,7 @@ impl MempoolFlag {
         ctx: &BuilderContext<Node>,
         workers: NonZeroUsize,
         peers: Vec<Url>,
+        pool: Config,
         checks: BuilderApiExtensionConfig,
     ) -> eyre::Result<MempoolMode>
     where
@@ -51,7 +53,7 @@ impl MempoolFlag {
         }
         let txpool = &ctx.config().txpool;
         let mut config =
-            MempoolConfig { workers, ..MempoolConfig::new(ctx.chain_spec().chain_id()) };
+            MempoolConfig { workers, pool, ..MempoolConfig::new(ctx.chain_spec().chain_id()) };
         config.check.max_tx_bytes = txpool.max_tx_input_bytes;
         config.pool.max_account_txs = NonZeroUsize::new(txpool.max_account_slots)
             .ok_or_else(|| eyre::eyre!("--txpool.max-account-slots must be at least 1"))?;

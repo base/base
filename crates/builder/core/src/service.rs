@@ -67,6 +67,7 @@ where
             ctx,
             builder_config.mempool_workers,
             builder_config.mempool_peers.clone(),
+            builder_config.mempool_pool,
             builder_config.builder_api,
         )?;
         builder_config

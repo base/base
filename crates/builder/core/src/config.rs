@@ -7,6 +7,7 @@ use base_execution_payload_builder::{
     DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD,
     config::{BaseBuilderConfig, BaseDAConfig, GasLimitConfig},
 };
+use base_mempool::Config;
 use base_mempool_actor::SharedMempool;
 use url::Url;
 
@@ -68,6 +69,10 @@ pub struct BuilderConfig {
     /// Builder RPC URLs of the other copies, whose pool the new mempool loads at start.
     pub mempool_peers: Vec<Url>,
 
+    /// Limits of the new mempool's pool. The account cap is the node's
+    /// `--txpool.max-account-slots` whatever this says.
+    pub mempool_pool: Config,
+
     /// The builder RPC's checks on validity predicates, which the new mempool also holds what
     /// it loads from its peers to.
     pub builder_api: BuilderApiExtensionConfig,
@@ -121,6 +126,7 @@ impl core::fmt::Debug for BuilderConfig {
             .field("mempool_flag", &self.mempool_flag)
             .field("mempool_workers", &self.mempool_workers)
             .field("mempool_peers", &self.mempool_peers)
+            .field("mempool_pool", &self.mempool_pool)
             .field("builder_api", &self.builder_api)
             .field("mempool", &self.mempool)
             .finish()
@@ -147,6 +153,7 @@ impl Default for BuilderConfig {
             mempool_flag: MempoolFlag::Off,
             mempool_workers: MempoolFlag::DEFAULT_WORKERS,
             mempool_peers: Vec::new(),
+            mempool_pool: Config::default(),
             builder_api: BuilderApiExtensionConfig::default(),
             mempool: SharedMempool::default(),
         }
@@ -178,6 +185,13 @@ impl BuilderConfig {
     #[must_use]
     pub fn with_mempool_peers(mut self, peers: Vec<Url>) -> Self {
         self.mempool_peers = peers;
+        self
+    }
+
+    /// Runs the new mempool's pool with the limits of `pool`.
+    #[must_use]
+    pub const fn with_mempool_pool(mut self, pool: Config) -> Self {
+        self.mempool_pool = pool;
         self
     }
 

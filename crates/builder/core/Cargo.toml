@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 # workspace
+base-mempool.workspace = true
 base-node-runner.workspace = true
 base-mempool-rpc.workspace = true
 base-mempool-reth.workspace = true
@@ -150,7 +151,6 @@ tikv-jemallocator = { workspace = true, optional = true }
 # workspace
 base-protocol.workspace = true
 base-test-utils.workspace = true
-base-mempool.workspace = true
 base-txpool-rpc.workspace = true
 base-mempool-ingress.workspace = true
 base-builder-core = { path = ".", features = ["test-utils"] }
@@ -209,6 +209,7 @@ test-utils = [
 	"base-common-chains/test-utils",
 	"base-execution-base-tx/test-utils",
 	"base-execution-rpc/client",
+	"base-mempool/test-utils",
 	"base-mempool-actor/test-utils",
 	"base-mempool-check/test-utils",
 	"base-mempool-reth/test-utils",
