@@ -91,6 +91,7 @@ impl<N: RpcNodeCore, Rpc: RpcConvert> BaseEthApi<N, Rpc> {
             min_suggested_priority_fee,
             base_time,
             proofs_disabled: false,
+            deferred_state_root_lag: DEFAULT_DEFERRED_STATE_ROOT_LAG,
         });
         Self { inner }
     }
@@ -101,6 +102,20 @@ impl<N: RpcNodeCore, Rpc: RpcConvert> BaseEthApi<N, Rpc> {
             .expect("newly built API must not be shared")
             .proofs_disabled = disabled;
         self
+    }
+
+    /// Configures the `DeferredStateRoot` commitment lag `k` used to resolve `postStateRoot`
+    /// and `postWithdrawalsRoot` from block `n + k`.
+    pub fn with_deferred_state_root_lag(mut self, lag: u64) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("newly built API must not be shared")
+            .deferred_state_root_lag = lag;
+        self
+    }
+
+    /// Returns the configured `DeferredStateRoot` commitment lag `k`.
+    pub fn deferred_state_root_lag(&self) -> u64 {
+        self.inner.deferred_state_root_lag
     }
 
     /// Build a [`BaseEthApi`] using [`BaseEthApiBuilder`].
@@ -342,6 +357,8 @@ pub struct BaseEthApiInner<N: RpcNodeCore, Rpc: RpcConvert> {
     base_time: BaseTimeCache,
     /// Matched experimental cohorts disable proof publication, including the R control.
     pub proofs_disabled: bool,
+    /// Configured `DeferredStateRoot` commitment lag `k` (defaults to 1).
+    pub deferred_state_root_lag: u64,
 }
 
 impl<N: RpcNodeCore, Rpc: RpcConvert> fmt::Debug for BaseEthApiInner<N, Rpc> {
@@ -362,6 +379,9 @@ pub type BaseRpcConvert<N, NetworkT> = RpcConverter<
 /// Default minimum suggested priority fee (tip), in wei.
 const DEFAULT_MIN_SUGGESTED_PRIORITY_FEE: u64 = 1_000_000;
 
+/// Default `DeferredStateRoot` commitment lag `k` when none is explicitly configured.
+const DEFAULT_DEFERRED_STATE_ROOT_LAG: u64 = 1;
+
 /// Builds [`BaseEthApi`] for Base.
 #[derive(Debug)]
 pub struct BaseEthApiBuilder<NetworkT = BaseRpcTypes> {
@@ -370,6 +390,8 @@ pub struct BaseEthApiBuilder<NetworkT = BaseRpcTypes> {
     sequencer_url: Option<String>,
     /// Explicit isolation shared by S/R/D root experiments.
     pub proofs_disabled: bool,
+    /// Configured `DeferredStateRoot` commitment lag `k`.
+    pub deferred_state_root_lag: u64,
     /// Headers to use for the sequencer client requests.
     sequencer_headers: Vec<String>,
     /// Minimum suggested priority fee (tip)
@@ -390,6 +412,7 @@ impl<NetworkT> BaseEthApiBuilder<NetworkT> {
         Self {
             sequencer_url: None,
             proofs_disabled: false,
+            deferred_state_root_lag: DEFAULT_DEFERRED_STATE_ROOT_LAG,
             sequencer_headers: Vec::new(),
             min_suggested_priority_fee: DEFAULT_MIN_SUGGESTED_PRIORITY_FEE,
             _nt: PhantomData,
@@ -399,6 +422,12 @@ impl<NetworkT> BaseEthApiBuilder<NetworkT> {
     /// Disables proof RPC for matched isolated root cohorts.
     pub const fn with_proofs_disabled(mut self, disabled: bool) -> Self {
         self.proofs_disabled = disabled;
+        self
+    }
+
+    /// Sets the `DeferredStateRoot` commitment lag `k`.
+    pub const fn with_deferred_state_root_lag(mut self, lag: u64) -> Self {
+        self.deferred_state_root_lag = lag;
         self
     }
 
@@ -460,6 +489,7 @@ where
             U256::from(self.min_suggested_priority_fee),
             base_time,
         )
-        .with_proofs_disabled(self.proofs_disabled))
+        .with_proofs_disabled(self.proofs_disabled)
+        .with_deferred_state_root_lag(self.deferred_state_root_lag))
     }
 }

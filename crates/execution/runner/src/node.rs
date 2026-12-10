@@ -153,6 +153,7 @@ impl BaseNode {
     pub fn add_ons_builder<NetworkT: RpcTypes>(&self) -> BaseAddOnsBuilder<NetworkT> {
         BaseAddOnsBuilder::default()
             .with_proofs_disabled(self.deferred_state_root.is_some())
+            .with_deferred_state_root_lag(self.deferred_state_root.as_ref().map_or(1, |s| s.lag))
             .with_sequencer(self.args.sequencer.clone())
             .with_sequencer_headers(self.args.sequencer_headers.clone())
             .with_da_config(self.da_config.clone())

@@ -432,6 +432,29 @@ async fn seals_one_block(deferred: bool) -> Result<()> {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
+    let rpc_block1 = public.get_block_by_number(BlockNumberOrTag::Number(1)).await?.unwrap();
+    if deferred {
+        assert_eq!(
+            rpc_block1.header.post_state_root,
+            Some(None),
+            "tip block under DeferredStateRoot must report postStateRoot as null"
+        );
+        assert_eq!(
+            rpc_block1.header.post_withdrawals_root,
+            Some(None),
+            "tip block under DeferredStateRoot must report postWithdrawalsRoot as null"
+        );
+    } else {
+        assert_eq!(
+            rpc_block1.header.post_state_root, None,
+            "pre-fork block must omit postStateRoot"
+        );
+        assert_eq!(
+            rpc_block1.header.post_withdrawals_root, None,
+            "pre-fork block must omit postWithdrawalsRoot"
+        );
+    }
+
     // Consensus resets on `INVALID_FORK_CHOICE_STATE_ERROR`, so the typed path must surface
     // handler errors exactly as a JSON-RPC client would see them.
     let unknown_safe = ForkchoiceState {
@@ -450,11 +473,86 @@ async fn seals_one_block(deferred: bool) -> Result<()> {
             target_gas_limit: Some(parent.header.gas_limit),
             ..attributes.payload_attributes.clone()
         },
-        ..attributes
+        ..attributes.clone()
     };
     let (typed, json) = fcu_errors(&engine, &reads, canonical, Some(unsupported)).await?;
     assert_eq!(typed.0, i64::from(INVALID_PARAMS_CODE));
     assert_eq!((typed.0, &typed.1), (json.0, &json.1));
+
+    if deferred {
+        // Advance one block (n + k with k = 1) so block 1's postStateRoot and postWithdrawalsRoot
+        // transition from null to header 2's committed roots while block 2 reports null.
+        let attrs2 = BasePayloadAttributes {
+            payload_attributes: PayloadAttributes {
+                timestamp: attributes.payload_attributes.timestamp + BLOCK_TIME_SECONDS,
+                ..attributes.payload_attributes
+            },
+            ..attributes
+        };
+        let started2 = engine
+            .fork_choice_updated_v3(
+                ForkchoiceState {
+                    head_block_hash: hash,
+                    safe_block_hash: parent_hash,
+                    finalized_block_hash: parent_hash,
+                },
+                Some(attrs2),
+            )
+            .await?;
+        let payload_id2 =
+            started2.payload_id.ok_or_else(|| eyre!("forkchoice did not start block 2"))?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let envelope2 = engine.get_payload_v4(payload_id2).await?;
+        let status2 = engine
+            .new_payload_v4(envelope2.execution_payload, envelope2.parent_beacon_block_root)
+            .await?;
+        assert!(status2.status.is_valid(), "block 2 rejected: {status2:?}");
+        let hash2 = status2.latest_valid_hash.ok_or_else(|| eyre!("block 2 missing hash"))?;
+        engine
+            .fork_choice_updated_v3(
+                ForkchoiceState {
+                    head_block_hash: hash2,
+                    safe_block_hash: parent_hash,
+                    finalized_block_hash: parent_hash,
+                },
+                None,
+            )
+            .await?;
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        let rpc_block2 = loop {
+            if let Some(block2) = public.get_block_by_number(BlockNumberOrTag::Number(2)).await?
+                && block2.header.hash == hash2
+            {
+                break block2;
+            }
+            if Instant::now() >= deadline2 {
+                return Err(eyre!("canonical head did not advance to block 2"));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let matured_block1 =
+            public.get_block_by_number(BlockNumberOrTag::Number(1)).await?.unwrap();
+        assert_eq!(
+            matured_block1.header.post_state_root,
+            Some(Some(rpc_block2.header.state_root)),
+            "once block n + k lands, block n's postStateRoot must equal header(n + k).stateRoot"
+        );
+        assert_eq!(
+            matured_block1.header.post_withdrawals_root,
+            Some(rpc_block2.header.withdrawals_root),
+            "once block n + k lands, block n's postWithdrawalsRoot must equal header(n + k).withdrawalsRoot"
+        );
+        assert_eq!(
+            rpc_block2.header.post_state_root,
+            Some(None),
+            "new tip block 2 must report postStateRoot as null"
+        );
+        assert_eq!(
+            rpc_block2.header.post_withdrawals_root,
+            Some(None),
+            "new tip block 2 must report postWithdrawalsRoot as null"
+        );
+    }
 
     // In-memory RPC transports own the provider too; release them before reopening the snapshot.
     drop(engine);
