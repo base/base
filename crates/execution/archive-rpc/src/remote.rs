@@ -284,6 +284,7 @@ impl ArchiveBackend for RemoteArchiveArgs {
             prefetch_blocks: self.archive_remote_prefetch_blocks,
             max_response_bytes: self.archive_remote_max_response_bytes,
             connections: self.archive_remote_connections,
+            min_retention_blocks: Some(self.archive_remote_min_retention_blocks),
             auth_token,
             ca_cert_pem,
         };

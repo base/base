@@ -72,6 +72,10 @@ pub struct RemoteReaderOptions {
     pub max_response_bytes: usize,
     /// Independent HTTP/2 connections to the standalone reader (`1..=64`).
     pub connections: usize,
+    /// Optional local node history retention in blocks. When set, handshake disables the remote
+    /// link if `min_retention_blocks <= config.blocks_per_segment` so `UnchangedAt` fallbacks
+    /// cannot silently fail against locally pruned state.
+    pub min_retention_blocks: Option<u64>,
     /// Optional shared Bearer token sent as `Authorization: Bearer <token>`.
     pub auth_token: Option<String>,
     /// Optional custom root CA PEM certificate for verifying private TLS deployments.
@@ -87,6 +91,7 @@ impl fmt::Debug for RemoteReaderOptions {
             .field("prefetch_blocks", &self.prefetch_blocks)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("connections", &self.connections)
+            .field("min_retention_blocks", &self.min_retention_blocks)
             .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
             .field("ca_cert_pem", &self.ca_cert_pem.as_ref().map(|_| "<pem>"))
             .finish()
@@ -102,6 +107,7 @@ impl Default for RemoteReaderOptions {
             prefetch_blocks: DEFAULT_PREFETCH_BLOCKS,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             connections: DEFAULT_REMOTE_CONNECTIONS,
+            min_retention_blocks: None,
             auth_token: None,
             ca_cert_pem: None,
         }
@@ -820,6 +826,13 @@ impl RemoteHistoryReader {
                         Some(format!(
                             "remote archive genesis {} differs from node genesis {}",
                             config.genesis_hash, self.genesis_hash
+                        ))
+                    } else if let Some(min_retention) = self.options.min_retention_blocks
+                        && min_retention <= config.blocks_per_segment
+                    {
+                        Some(format!(
+                            "node min-retention-blocks ({min_retention}) must exceed remote archive segment size ({}); raise --archive.remote.min-retention-blocks",
+                            config.blocks_per_segment
                         ))
                     } else {
                         None
@@ -1999,6 +2012,43 @@ mod tests {
             )
             .expect("client builds");
             assert!(matches!(wrong_chain.block(5).await, Err(ArchiveError::LinkDisabled { .. })));
+
+            // 10. Local node retention <= remote segment size disables the link (`LinkDisabled`),
+            //     while `blocks_per_segment + 1` passes handshake.
+            let tight_retention = RemoteHistoryReader::connect(
+                &url,
+                Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                fixture.verifier(),
+                fixture.chain_spec.chain.id(),
+                fixture.blocks[0].hash(),
+                RemoteReaderOptions {
+                    retry_after: Duration::ZERO,
+                    min_retention_blocks: Some(TEST_N),
+                    ..RemoteReaderOptions::default()
+                },
+            )
+            .expect("client builds");
+            assert!(matches!(
+                tight_retention.block(5).await,
+                Err(ArchiveError::LinkDisabled { .. })
+            ));
+            let safe_retention = RemoteHistoryReader::connect(
+                &url,
+                Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                fixture.verifier(),
+                fixture.chain_spec.chain.id(),
+                fixture.blocks[0].hash(),
+                RemoteReaderOptions {
+                    retry_after: Duration::ZERO,
+                    min_retention_blocks: Some(TEST_N + 1),
+                    ..RemoteReaderOptions::default()
+                },
+            )
+            .expect("client builds");
+            assert!(!matches!(
+                safe_retention.block(5).await,
+                Err(ArchiveError::LinkDisabled { .. })
+            ));
         })
         .await
         .expect("test timed out");
