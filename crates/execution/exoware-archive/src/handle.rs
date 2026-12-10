@@ -88,12 +88,12 @@ impl Default for ExowareReaderOptions {
     }
 }
 
-/// Records an open failure timestamp if an [`ExowareHistoryReader::reader`] open fails or is
-/// cancelled (for example by an outer request deadline) before completing.
+/// Records an open failure timestamp and error if an [`ExowareHistoryReader::reader`] open fails
+/// or is cancelled (for example by an outer request deadline) before completing.
 #[derive(Debug)]
 pub struct OpenAttemptGuard<'a> {
-    /// Timestamp slot updated on drop unless disarmed.
-    pub failed_at: &'a Mutex<Option<Instant>>,
+    /// Timestamp and error slot updated on drop unless disarmed.
+    pub failed_at: &'a Mutex<Option<(Instant, ArchiveError)>>,
     /// Set to `true` once the open succeeded or an error was already recorded.
     pub disarmed: bool,
 }
@@ -102,7 +102,8 @@ impl Drop for OpenAttemptGuard<'_> {
     fn drop(&mut self) {
         if !self.disarmed {
             warn!("archive reader open aborted or timed out; backing off retries");
-            *self.failed_at.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+            *self.failed_at.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((Instant::now(), ArchiveError::store("open", "timed out")));
         }
     }
 }
@@ -200,8 +201,8 @@ pub struct ExowareHistoryReader<S: ArchiveStore = ExowareStore> {
     pub options: ExowareReaderOptions,
     /// Lazily initialized verified reader.
     pub reader: OnceCell<Arc<ArchiveReader<S, DynNodeState>>>,
-    /// Timestamp of the last failed open attempt.
-    pub open_failed_at: Mutex<Option<Instant>>,
+    /// Timestamp and original error of the last failed open attempt.
+    pub open_failed_at: Mutex<Option<(Instant, ArchiveError)>>,
 }
 
 impl<S: ArchiveStore> fmt::Debug for ExowareHistoryReader<S> {
@@ -236,12 +237,14 @@ impl<S: ArchiveStore> ExowareHistoryReader<S> {
         }
     }
 
-    /// Returns `Err` immediately when an open attempt failed within `retry_after`.
+    /// Returns the original open error immediately when an open attempt failed within
+    /// `retry_after`.
     pub fn check_open_backoff(&self) -> Result<(), ArchiveError> {
-        if let Some(at) = *self.open_failed_at.lock().unwrap_or_else(PoisonError::into_inner)
+        if let Some((at, err)) =
+            &*self.open_failed_at.lock().unwrap_or_else(PoisonError::into_inner)
             && at.elapsed() < self.options.retry_after
         {
-            return Err(ArchiveError::store("open", "archive reader failed to open recently"));
+            return Err(err.clone());
         }
         Ok(())
     }
@@ -280,7 +283,7 @@ impl<S: ArchiveStore> ExowareHistoryReader<S> {
                     Err(err) => {
                         warn!(error = %err, "archive reader unavailable; serving local data");
                         *self.open_failed_at.lock().unwrap_or_else(PoisonError::into_inner) =
-                            Some(Instant::now());
+                            Some((Instant::now(), err.clone()));
                         guard.disarmed = true;
                         Err(err)
                     }
@@ -300,8 +303,8 @@ impl<S: ArchiveStore> ExowareHistoryReader<S> {
     }
 
     /// Runs `read` inside one archive request (`begin` -> `read` -> `conclude`) within
-    /// [`ExowareReaderOptions::budget`]. Retries once from a fresh head if a cached-head request
-    /// hits [`ArchiveError::NotArchived`].
+    /// [`ExowareReaderOptions::budget`]. Refreshes a cached empty head once before reading, and
+    /// retries once from a fresh head if a cached-head request hits [`ArchiveError::NotArchived`].
     pub async fn request<T>(
         &self,
         read: impl Clone
@@ -313,6 +316,9 @@ impl<S: ArchiveStore> ExowareHistoryReader<S> {
         self.bounded(async {
             let reader = self.reader().await?;
             let mut request = reader.begin().await?;
+            if request.cached_head && request.snapshot.is_none() {
+                request = reader.begin_fresh().await?;
+            }
             let mut result = read.clone()(reader.as_ref(), &request).await;
             if request.cached_head && matches!(result, Err(ArchiveError::NotArchived { .. })) {
                 request = reader.begin_fresh().await?;
@@ -424,6 +430,9 @@ impl<S: ArchiveStore + 'static> HistoryReader for ExowareHistoryReader<S> {
         tokio::time::timeout_at(deadline.into(), async {
             let reader = self.reader().await?;
             let mut request = reader.begin().await?;
+            if request.cached_head && request.snapshot.is_none() {
+                request = reader.begin_fresh().await?;
+            }
             let mut found = reader.header_hash_cached(&request, number).await;
             if request.cached_head && matches!(found, Err(ArchiveError::NotArchived { .. })) {
                 request = reader.begin_fresh().await?;
@@ -452,5 +461,123 @@ impl<S: ArchiveStore + 'static> HistoryReader for ExowareHistoryReader<S> {
         })
         .await
         .map_err(|_| ArchiveError::store("request", "execution deadline exceeded"))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ArchiveKey,
+        test_utils::{
+            ChainFixture, FaultyStore, FixtureNode, TEST_N, TEST_TIMEOUT, TestSimulator,
+            fixture_config, publish_through,
+        },
+    };
+
+    /// Open backoff must keep returning the original error classification (e.g. non-transient
+    /// malformed config `Decode`) rather than rewriting it to a transient `Store` error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn open_backoff_preserves_original_error_type() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let raw_store = sim.store("bad-config/");
+            raw_store
+                .put(&[(ArchiveKey::config(), Bytes::from_static(b"corrupt-config-bytes").into())])
+                .await
+                .unwrap();
+            let faulty = Arc::new(FaultyStore::new(raw_store, vec![]));
+
+            let handle = ExowareHistoryReader::new(
+                Arc::clone(&faulty),
+                Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                fixture.verifier(),
+                fixture.chain_spec.chain().id(),
+                fixture.blocks[0].hash(),
+                ExowareReaderOptions { retry_after: Duration::from_secs(60), ..Default::default() },
+            );
+
+            let first = handle.reader().await.expect_err("malformed config must fail to open");
+            assert!(
+                matches!(first, ArchiveError::Decode { domain: ArchiveDomain::Config, .. }),
+                "expected Config Decode on first open, got {first:?}"
+            );
+            assert!(!first.is_transient(), "malformed config must not be classified transient");
+            let gets_after_first = faulty.gets.lock().unwrap().len();
+            assert_eq!(gets_after_first, 1, "first open reads config once");
+
+            let during_backoff =
+                handle.reader().await.expect_err("second open during backoff must fail fast");
+            assert_eq!(
+                during_backoff, first,
+                "backoff must return the exact original error classification"
+            );
+            assert!(
+                !during_backoff.is_transient(),
+                "error during backoff must keep non-transient classification"
+            );
+            assert_eq!(
+                faulty.gets.lock().unwrap().len(),
+                gets_after_first,
+                "backoff must not issue another store read"
+            );
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    /// `ExowareHistoryReader` must not treat a cached empty head as authoritative for
+    /// transaction-hash lookups across the first marker publication.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn history_reader_refreshes_cached_empty_head_on_first_marker() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture_config(&fixture, TEST_N, 0, None);
+            let archive = sim.archive("handle-empty-head/", &config).await;
+
+            let handle = ExowareHistoryReader::new(
+                Arc::clone(&archive.store),
+                Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                fixture.verifier(),
+                fixture.chain_spec.chain().id(),
+                fixture.blocks[0].hash(),
+                ExowareReaderOptions {
+                    limits: ReaderLimits {
+                        head_ttl: Duration::from_secs(60),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+
+            let tx_hash = fixture.blocks[1].body.transactions[0].tx_hash();
+            assert!(
+                matches!(handle.transaction_by_hash(tx_hash).await, HashLookup::Miss),
+                "empty archive initially reports Miss"
+            );
+
+            // Publish the first segment while the empty head is still cached within head_ttl.
+            publish_through(&archive, &fixture, config, 0).await;
+
+            match handle.transaction_by_hash(tx_hash).await {
+                HashLookup::Found((block, index)) => {
+                    assert_eq!(block.header.number, 1);
+                    assert_eq!(index, 0);
+                }
+                other => panic!("expected Found after first marker publication, got {other:?}"),
+            }
+            match handle.transaction_location(tx_hash).await {
+                HashLookup::Found((number, block_hash, index)) => {
+                    assert_eq!(number, 1);
+                    assert_eq!(block_hash, fixture.blocks[1].header.hash_slow());
+                    assert_eq!(index, 0);
+                }
+                other => panic!("expected Found location after first marker, got {other:?}"),
+            }
+        })
+        .await
+        .expect("test timed out");
     }
 }

@@ -38,8 +38,8 @@ pub use convert::{ArchiveConverter, PreparedBlock};
 
 mod eth;
 pub use eth::{
-    Addressed, ArchiveEth, ArchiveEthApiServer, ArchiveRpcBoundary, FEE_HISTORY_CHUNK, LOG_FILTERS,
-    LocalEthApi, LocalIdentity, PendingPool,
+    Addressed, ArchiveEth, ArchiveEthApiServer, ArchiveRpcBoundary, FEE_HISTORY_CHUNK,
+    FeeHistoryLimits, HashLookupPolicy, LOG_FILTERS, LocalEthApi, LocalIdentity, PendingPool,
 };
 
 mod executor;

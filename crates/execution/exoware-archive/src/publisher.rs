@@ -29,8 +29,8 @@ use tracing::{debug, error, info, warn};
 use crate::{
     ArchiveConfig, ArchiveDomain, ArchiveError, ArchiveKey, ArchiveMetrics, ArchiveStore,
     BackfillOutcome, BackfillRequest, BackfillStats, BlockData, BlockSource, BlockVerifier,
-    DEFAULT_PRUNE_GRACE_SEGMENTS, ExowareArchive, ExowareMetrics, SegmentBuilder, SegmentLoader,
-    SegmentMarker,
+    DEFAULT_PRUNE_GRACE_SEGMENTS, ExowareArchive, ExowareMetrics, HighestMarker, SegmentBuilder,
+    SegmentLoader, SegmentMarker,
 };
 
 /// Default byte target per `Put` batch, well under the 256 `MiB` request limit.
@@ -373,15 +373,30 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
         });
     }
 
-    /// Next segment to publish: highest marker + 1, or the start segment.
-    pub async fn next_segment(&self) -> Result<u64, ArchiveError> {
+    /// Records `highest` as the highest durably stored marker in [`ExowareMetrics::highest_marker`]
+    /// and [`Self::archived`].
+    pub fn announce_marker(&self, highest: &HighestMarker) {
+        ExowareMetrics::highest_marker().set(highest.segment as f64);
+        self.record_archived(highest.segment, highest.marker.last_hash);
+    }
+
+    /// Reads the next segment to publish and the current highest marker without advancing
+    /// [`Self::archived`] or updating [`ExowareMetrics::highest_marker`].
+    pub async fn peek_next_segment(&self) -> Result<(u64, Option<HighestMarker>), ArchiveError> {
         let session = self.archive.store.session();
         let highest = ExowareArchive::<S>::highest_marker(&session).await?;
+        let next =
+            highest.as_ref().map_or(self.config.start_segment, |h| h.segment.saturating_add(1));
+        Ok((next, highest))
+    }
+
+    /// Next segment to publish: highest marker + 1, or the start segment.
+    pub async fn next_segment(&self) -> Result<u64, ArchiveError> {
+        let (next, highest) = self.peek_next_segment().await?;
         if let Some(highest) = &highest {
-            ExowareMetrics::highest_marker().set(highest.segment as f64);
-            self.record_archived(highest.segment, highest.marker.last_hash);
+            self.announce_marker(highest);
         }
-        Ok(highest.map_or(self.config.start_segment, |h| h.segment.saturating_add(1)))
+        Ok(next)
     }
 
     /// Batch ranges of `segment`: `export_batch_blocks` consecutive blocks each.
@@ -1063,8 +1078,14 @@ impl PutSize {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
 
+    use alloy_consensus::Header;
+    use alloy_primitives::Address;
+    use async_trait::async_trait;
+    use base_archive::{AccountChange, BlockBody, LocalAvailability, StorageChange};
+    use base_common_consensus::BaseReceipt;
+    use exoware_sdk::prune_policy::PrunePolicy;
     use tokio::sync::{Barrier, oneshot};
 
     use super::*;
@@ -1075,6 +1096,122 @@ mod tests {
             TEST_TIMEOUT, TestSimulator, dump, fast_options, fixture_config, publisher,
         },
     };
+
+    /// Ordered load/write event recorded across both [`BlockSource`] and [`ArchiveStore`].
+    /// Hand-rolled wrappers share one event log across both traits, which `automock` cannot express.
+    #[derive(Debug, PartialEq, Eq)]
+    enum BatchEvent {
+        Load(u64),
+        PutBlocks(Vec<u64>),
+        PutIndexes,
+        PutMarker(u64),
+    }
+
+    struct RecordingSource<B> {
+        inner: B,
+        events: Arc<Mutex<Vec<BatchEvent>>>,
+    }
+
+    impl<B: BlockSource> BlockSource for RecordingSource<B> {
+        fn availability(&self) -> Result<LocalAvailability, ArchiveError> {
+            self.inner.availability()
+        }
+
+        fn finalized_block_number(&self) -> Result<Option<u64>, ArchiveError> {
+            self.inner.finalized_block_number()
+        }
+
+        fn header(&self, number: u64) -> Result<Option<Header>, ArchiveError> {
+            self.events.lock().unwrap().push(BatchEvent::Load(number));
+            self.inner.header(number)
+        }
+
+        fn body(&self, number: u64) -> Result<Option<BlockBody>, ArchiveError> {
+            self.inner.body(number)
+        }
+
+        fn receipts(&self, number: u64) -> Result<Option<Vec<BaseReceipt>>, ArchiveError> {
+            self.inner.receipts(number)
+        }
+
+        fn senders(&self, number: u64) -> Result<Option<Vec<Address>>, ArchiveError> {
+            self.inner.senders(number)
+        }
+
+        fn account_changes(&self, number: u64) -> Result<Vec<AccountChange>, ArchiveError> {
+            self.inner.account_changes(number)
+        }
+
+        fn storage_changes(&self, number: u64) -> Result<Vec<StorageChange>, ArchiveError> {
+            self.inner.storage_changes(number)
+        }
+    }
+
+    #[derive(Debug)]
+    struct RecordingStore<S> {
+        inner: Arc<S>,
+        events: Arc<Mutex<Vec<BatchEvent>>>,
+    }
+
+    #[async_trait]
+    impl<S: ArchiveStore> ArchiveStore for RecordingStore<S> {
+        type Session = S::Session;
+
+        fn session(&self) -> Self::Session {
+            self.inner.session()
+        }
+
+        fn fixed_session(&self, floor: Option<u64>) -> Self::Session {
+            self.inner.fixed_session(floor)
+        }
+
+        async fn put(&self, rows: &[(Bytes, Bytes)]) -> Result<u64, ArchiveError> {
+            let mut block_nums = Vec::new();
+            let mut marker_seg = None;
+            for (key, _) in rows {
+                match ArchiveKey::family(key) {
+                    Some(
+                        Family::Header
+                        | Family::Body
+                        | Family::Receipts
+                        | Family::Senders
+                        | Family::AccountChanges
+                        | Family::StorageChanges,
+                    ) => {
+                        if let Some(number) = ArchiveKey::number(key) {
+                            block_nums.push(number);
+                        }
+                    }
+                    Some(Family::Marker) => {
+                        marker_seg = ArchiveKey::number(key);
+                    }
+                    _ => {}
+                }
+            }
+            let event = marker_seg.map_or_else(
+                || {
+                    if block_nums.is_empty() {
+                        BatchEvent::PutIndexes
+                    } else {
+                        block_nums.sort_unstable();
+                        block_nums.dedup();
+                        BatchEvent::PutBlocks(block_nums)
+                    }
+                },
+                BatchEvent::PutMarker,
+            );
+            self.events.lock().unwrap().push(event);
+            self.inner.put(rows).await
+        }
+
+        async fn prune(&self, policies: &[PrunePolicy]) -> Result<(), ArchiveError> {
+            self.inner.prune(policies).await
+        }
+
+        fn key_prefix_len(&self) -> usize {
+            self.inner.key_prefix_len()
+        }
+    }
 
     async fn bounded<F: Future>(fut: F) -> F::Output {
         tokio::time::timeout(TEST_TIMEOUT, fut).await.expect("test timed out")
@@ -1317,26 +1454,72 @@ mod tests {
             let config = fixture_config(&fixture, TEST_N, 0, None);
             let expected = SegmentRows::build(&config, 0, &fixture.blocks[0..8]).unwrap();
 
-            for batch_blocks in [1u64, 3, 8] {
+            let baseline_archive = sim.archive("batch-baseline/", &config).await;
+            let baseline_pub = publisher(
+                baseline_archive.clone(),
+                Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                fixture.verifier(),
+                config,
+                fast_options(),
+            )
+            .await;
+            baseline_pub.publish_segment(0).await.unwrap();
+            let baseline_dump = dump(baseline_archive.store.as_ref()).await;
+
+            for (batch_blocks, expected_batches) in [
+                (1u64, vec![vec![0], vec![1], vec![2], vec![3], vec![4], vec![5], vec![6], vec![7]]),
+                (3u64, vec![vec![0, 1, 2], vec![3, 4, 5], vec![6, 7]]),
+                (8u64, vec![vec![0, 1, 2, 3, 4, 5, 6, 7]]),
+            ] {
                 let archive = sim.archive(&format!("batch-{batch_blocks}/"), &config).await;
-                let max_span = Arc::new(AtomicU64::new(0));
-                let node = Arc::new(FixtureNode::new(Arc::clone(&fixture)));
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let node = FixtureNode::new(Arc::clone(&fixture));
                 // Also verify sender recovery when the sender table is pruned.
                 node.availability.lock().unwrap().senders = 100;
+                let rec_source =
+                    Arc::new(RecordingSource { inner: node, events: Arc::clone(&events) });
+                let rec_store = Arc::new(RecordingStore {
+                    inner: Arc::clone(&archive.store),
+                    events: Arc::clone(&events),
+                });
                 let mut opts = fast_options();
                 opts.export_batch_blocks = batch_blocks;
-                let p = publisher(archive.clone(), node, fixture.verifier(), config, opts).await;
-                let batches: Vec<(u64, u64)> = p.batches(0).collect();
-                for (first, last) in batches {
-                    max_span.fetch_max(last - first + 1, Ordering::Relaxed);
-                }
-                assert!(max_span.load(Ordering::Relaxed) <= batch_blocks);
+                let p = SegmentPublisher::open(
+                    ExowareArchive::new(rec_store),
+                    rec_source,
+                    fixture.verifier(),
+                    config,
+                    opts,
+                )
+                .await
+                .unwrap();
                 p.publish_segment(0).await.unwrap();
                 assert_eq!(
                     ExowareArchive::<ExowareStore>::marker(&archive.store.session(), 0)
                         .await
                         .unwrap(),
-                    Some(expected.marker)
+                    Some(expected.marker),
+                    "batch size {batch_blocks} must commit identical marker"
+                );
+                assert_eq!(
+                    dump(archive.store.as_ref()).await,
+                    baseline_dump,
+                    "batch size {batch_blocks} must produce byte-identical store rows"
+                );
+
+                let mut expected_events = Vec::new();
+                for batch in expected_batches {
+                    for &block in &batch {
+                        expected_events.push(BatchEvent::Load(block));
+                    }
+                    expected_events.push(BatchEvent::PutBlocks(batch));
+                }
+                expected_events.push(BatchEvent::PutIndexes);
+                expected_events.push(BatchEvent::PutMarker(0));
+                assert_eq!(
+                    *events.lock().unwrap(),
+                    expected_events,
+                    "batch size {batch_blocks} must interleave loads and puts per batch before indexes and marker"
                 );
             }
 
