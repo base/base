@@ -24,7 +24,7 @@ use base_proof_rpc::{
 use base_prover_service_client::{
     ProofRequesterClient, ProofRequesterProvider, ProverServiceClientConfig,
 };
-use base_tx_manager::{BaseTxMetrics, SimpleTxManager, TxManagerConfig};
+use base_tx_manager::{BaseTxMetrics, NonceMode, SignerConfig, SimpleTxManager, TxManagerConfig};
 use eyre::{Result, WrapErr};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -84,6 +84,31 @@ impl ProposerService {
         HttpProviderBuilder::new(config.l1_eth_rpc.clone())
             .with_timeout(config.rpc_timeout.max(tx_config.network_timeout))
             .with_skip_tls_verify(config.skip_tls_verify)
+    }
+
+    async fn build_tx_manager<P>(
+        provider: P,
+        signing: SignerConfig,
+        tx_config: TxManagerConfig,
+        l1_chain_id: u64,
+    ) -> Result<SimpleTxManager<P>>
+    where
+        P: Provider + Clone + std::fmt::Debug + Send + Sync + 'static,
+    {
+        let tx_manager = SimpleTxManager::new(
+            provider,
+            signing,
+            tx_config,
+            l1_chain_id,
+            Arc::new(BaseTxMetrics::new("proposer")),
+        )
+        .await
+        .wrap_err("failed to construct tx manager")?
+        // The proposer submits transactions serially. After a restart or send
+        // timeout leaves a tx pending at the `latest` nonce, reprice the first
+        // send to replace it instead of looping on `ReplacementUnderpriced`.
+        .with_nonce_mode(NonceMode::ReplacePending);
+        Ok(tx_manager)
     }
 
     /// Runs the full proposer service lifecycle.
@@ -220,15 +245,8 @@ impl ProposerService {
 
                 let l1_chain_id =
                     l1_tx_provider.get_chain_id().await.wrap_err("failed to fetch L1 chain ID")?;
-                let tx_manager = SimpleTxManager::new(
-                    l1_tx_provider,
-                    signing,
-                    tx_config,
-                    l1_chain_id,
-                    Arc::new(BaseTxMetrics::new("proposer")),
-                )
-                .await
-                .wrap_err("failed to construct tx manager")?;
+                let tx_manager =
+                    Self::build_tx_manager(l1_tx_provider, signing, tx_config, l1_chain_id).await?;
                 info!(addr = %sender_addr, "Transaction manager initialized");
 
                 tx_manager_shutdown = Some(tx_manager.clone());
@@ -378,11 +396,13 @@ mod tests {
     use std::{error::Error as StdError, time::Duration};
 
     use alloy_primitives::Address;
-    use alloy_provider::Provider;
+    use alloy_provider::{Provider, ProviderBuilder, mock::Asserter};
+    use alloy_rpc_types_eth::Block;
+    use alloy_signer_local::PrivateKeySigner;
     use base_cli_utils::{LogConfig, MetricsConfig};
     use base_proof_contracts::ContractError;
     use base_retry::RetryConfig;
-    use base_tx_manager::TxManagerConfig;
+    use base_tx_manager::{SignerConfig, TxCandidate, TxManager, TxManagerConfig, TxManagerError};
     use clap::Parser;
     use serde_json::Value;
     use tokio::{
@@ -731,5 +751,53 @@ mod tests {
         let builder = ProposerService::l1_tx_provider_builder(&config, &tx_config);
         assert_eq!(builder.timeout, Duration::from_secs(60));
         assert!(!builder.skip_tls_verify);
+    }
+
+    #[tokio::test]
+    async fn tx_manager_reprices_initial_replacement_underpriced() {
+        let asserter = Asserter::new();
+        let mut block: Block = Block::default();
+        block.header.base_fee_per_gas = Some(1_000_000_000);
+
+        // SimpleTxManager::new chain_id check
+        asserter.push_success(&1u64);
+        // First send: tip, latest block, gas estimate, nonce 0, refused as underpriced
+        asserter.push_success(&1_000_000_000u128);
+        asserter.push_success(&Some(&block));
+        asserter.push_success(&21_000u64);
+        asserter.push_success(&0u64);
+        asserter.push_failure_msg("replacement transaction underpriced");
+        // Reprice under NonceMode::ReplacePending: tip, latest block, replacement publish
+        asserter.push_success(&1_000_000_000u128);
+        asserter.push_success(&Some(&block));
+        asserter.push_failure_msg("insufficient funds for gas * price + value");
+
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+        let tx_config = TxManagerConfig {
+            publish_retry_delay: Duration::from_millis(1),
+            ..TxManagerConfig::default()
+        };
+        let manager = ProposerService::build_tx_manager(
+            provider,
+            SignerConfig::local(PrivateKeySigner::random()),
+            tx_config,
+            1,
+        )
+        .await
+        .expect("tx manager should build");
+
+        assert!(!manager.nonce_manager().uses_pending_tag());
+
+        let err = manager
+            .send(TxCandidate {
+                to: Some(Address::repeat_byte(0x42)),
+                gas_limit: 21_000,
+                ..Default::default()
+            })
+            .await
+            .expect_err("replacement publish should surface insufficient funds");
+
+        assert_eq!(err, TxManagerError::InsufficientFunds);
+        assert!(asserter.read_q().is_empty(), "every mocked reprice response should be consumed");
     }
 }
