@@ -13,7 +13,6 @@ workspace = true
 
 [dependencies]
 # ethereum
-alloy-eips.workspace = true
 alloy-consensus.workspace = true
 alloy-primitives.workspace = true
 
@@ -30,7 +29,6 @@ base-mempool.workspace = true
 base-mempool-check.workspace = true
 base-mempool-actor.workspace = true
 base-common-chains.workspace = true
-base-common-base-tx.workspace = true
 base-execution-evm.workspace = true
 base-execution-chainspec.workspace = true
 base-common-genesis = { workspace = true, features = ["std"] }
@@ -45,6 +43,7 @@ tokio-stream = { workspace = true, features = ["sync"] }
 tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
+alloy-eips.workspace = true
 criterion.workspace = true
 proptest.workspace = true
 base-common-l1-fees.workspace = true

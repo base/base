@@ -32,7 +32,7 @@ base-common-consensus = { workspace = true, optional = true }
 metrics = { workspace = true, optional = true }
 thiserror.workspace = true
 parking_lot.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
@@ -42,7 +42,7 @@ metrics-util = { workspace = true, features = ["debugging"] }
 base-mempool-actor = { path = ".", features = ["test-utils"] }
 base-mempool-check = { workspace = true, features = ["test-utils"] }
 base-observability-events = { workspace = true, features = ["test-utils"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 
 [[test]]
 name = "actor"
