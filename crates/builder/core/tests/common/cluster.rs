@@ -33,6 +33,7 @@ use base_common_network::Base;
 use base_common_rpc_types::Transaction;
 use base_common_rpc_types_engine::{BaseExecutionPayloadV4, BasePayloadAttributes};
 use base_execution_payload_builder::BasePayloadBuilderAttributes;
+use base_mempool::Config;
 use base_mempool_actor::{Mempool, MempoolMode};
 use base_txpool_rpc::{SendRawTransactionValidityConfig, SendRawTransactionValidityExtension};
 use url::Url;
@@ -52,6 +53,11 @@ pub(crate) struct Setup {
     pub(crate) workers: usize,
     /// Most the node's database may grow, in gibibytes.
     pub(crate) db_gib: usize,
+    /// The new pool's regular budget in transactions, and the old pool's counts, when lowered.
+    pub(crate) regular_cap: Option<usize>,
+    /// The new pool's validity budget in transactions, and the old pool's counts when the
+    /// regular one is not lowered.
+    pub(crate) validity_cap: Option<usize>,
 }
 
 /// One copy: a local node, its builder RPC on HTTP behind a relay, and its pool.
@@ -68,8 +74,9 @@ pub(crate) struct Node {
 
 impl Node {
     /// Starts a node as `setup` says, loading from `peers` on the new side. Its pools' caps are
-    /// the production ones: 16 transactions per account. The old pool's counts are raised above
-    /// the new pool's, so neither side's limit is the old pool's subpools.
+    /// the production ones, 16 transactions per account, unless `setup` lowers a budget. The old
+    /// pool's counts are raised above the new pool's, so neither side's limit is the old pool's
+    /// subpools, unless `setup` lowers them.
     pub(crate) async fn start(setup: &Setup, peers: Vec<Url>, leader: bool) -> eyre::Result<Self> {
         let port = get_available_port();
         let relay = Relay::start(port).await?;
@@ -90,17 +97,23 @@ impl Node {
         node.rpc.http_addr = Ipv4Addr::LOCALHOST.into();
         node.rpc.http_port = port;
         node.rpc.rpc_max_connections = MAX_CONNECTIONS.into();
-        node.txpool.pending_max_count = 200_000;
-        node.txpool.basefee_max_count = 200_000;
-        node.txpool.queued_max_count = 200_000;
+        let old_cap = setup.regular_cap.or(setup.validity_cap).unwrap_or(200_000);
+        node.txpool.pending_max_count = old_cap;
+        node.txpool.basefee_max_count = old_cap;
+        node.txpool.queued_max_count = old_cap;
         node.txpool.pending_max_size = 2_048;
         node.txpool.basefee_max_size = 2_048;
         node.txpool.queued_max_size = 2_048;
         node.txpool.max_account_slots = 16;
         // One build per block, as with one-shot building: the one at the forkchoice update.
         node.builder.interval = Duration::from_secs(60);
-        let mut config =
-            BuilderConfig::for_tests().with_mempool_flag(setup.flag).with_mempool_peers(peers);
+        let mut pool = Config::default();
+        pool.regular.max_count = setup.regular_cap.unwrap_or(pool.regular.max_count);
+        pool.validity.max_count = setup.validity_cap.unwrap_or(pool.validity.max_count);
+        let mut config = BuilderConfig::for_tests()
+            .with_mempool_flag(setup.flag)
+            .with_mempool_peers(peers)
+            .with_mempool_pool(pool);
         config.mempool_workers = setup.workers.try_into()?;
         let leader = Arc::new(AtomicBool::new(leader));
         let api = BuilderApiExtensionArgs::from(BuilderApiExtensionConfig::default())

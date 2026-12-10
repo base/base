@@ -119,6 +119,10 @@ struct Params {
     db_gib: usize,
     /// Where the CSV files go (`BENCH2_OUT`).
     out: PathBuf,
+    /// The pools' regular budget in transactions, when lowered (`BENCH2_REGULAR_CAP`).
+    regular_cap: Option<usize>,
+    /// The pools' validity budget in transactions, when lowered (`BENCH2_VALIDITY_CAP`).
+    validity_cap: Option<usize>,
     /// Whether the conductor keeps every payload: set by the scenarios that restart a copy.
     keep_payloads: bool,
 }
@@ -155,6 +159,10 @@ impl Params {
             threads: var("BENCH2_GENERATOR_THREADS", 4),
             db_gib: var("BENCH2_DB_GB", 4),
             out: var("BENCH2_OUT", std::env::temp_dir()),
+            regular_cap: std::env::var("BENCH2_REGULAR_CAP").ok().and_then(|cap| cap.parse().ok()),
+            validity_cap: std::env::var("BENCH2_VALIDITY_CAP")
+                .ok()
+                .and_then(|cap| cap.parse().ok()),
             keep_payloads: false,
         }
     }
@@ -248,7 +256,13 @@ impl Bench {
     async fn start(name: &'static str, params: Params) -> eyre::Result<Self> {
         let mix = Mix::sampled(params.validity_share);
         println!("{name} {} x{} {params:?}\nmix: {}", params.side(), params.copies, mix.source);
-        let setup = Setup { flag: params.flag, workers: params.workers, db_gib: params.db_gib };
+        let setup = Setup {
+            flag: params.flag,
+            workers: params.workers,
+            db_gib: params.db_gib,
+            regular_cap: params.regular_cap,
+            validity_cap: params.validity_cap,
+        };
         let (copies, gas_limit, block) = (params.copies, params.gas_limit, params.block);
         let mut chain =
             Chain::start(&setup, copies, gas_limit, block, params.keep_payloads).await?;
@@ -1900,5 +1914,95 @@ async fn s9_rc02_funded_later() -> eyre::Result<()> {
     let row = bench.record(&window).await?;
     bench.criterion("held", row.get("sent") - row.get("refused"), "report", true);
     bench.criterion("landed", row.get("included"), "report", true);
+    bench.finish().await
+}
+
+/// S9 RC-22: a pool full of one transaction per sender, its regular budget lowered to
+/// `BENCH2_REGULAR_CAP` (default 20,000) on both sides, then a quarter as many better ones from
+/// new senders, with no block built: admission latency and the longest stall while each
+/// newcomer evicts.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "benchmark: run by hand, one per process, in an optimized build"]
+async fn s9_rc22_full_pool() -> eyre::Result<()> {
+    let mut params = Params::from_env();
+    params.senders = params.senders.min(1_000);
+    let cap = params.regular_cap.unwrap_or(20_000);
+    params.regular_cap = Some(cap);
+    let mut bench = Bench::start("s9_rc22", params).await?;
+    let first = signers("one_each", cap);
+    let better = signers("better", cap / 4);
+    let addresses: Vec<Address> =
+        first.iter().chain(&better).map(PrivateKeySigner::address).collect();
+    bench.fund(&addresses).await?;
+    bench.shared.pause.store(true, Ordering::Relaxed);
+    bench.produce(None);
+    let plans = first.iter().map(|sender| Plan::transfer(sender, 1, 1, Kind::Filler)).collect();
+    let window = bench.send("fill", plans, 5_000.0, Duration::from_secs(1)).await?;
+    bench.record(&window).await?;
+    let plans = better.iter().map(|sender| Plan::transfer(sender, 1, 5, Kind::Valid)).collect();
+    let window = bench.send("better", plans, 2_000.0, Duration::from_secs(1)).await?;
+    let row = bench.record(&window).await?;
+    let stall = window.latencies(|_| true).last().copied().unwrap_or_default();
+    bench.criterion("better_held_valid_pct", row.get("held_valid_pct"), "report", true);
+    bench.criterion("better_lat_p99_ms", row.get("lat_p99_ms"), "report: new <= old", true);
+    bench.criterion("longest_stall_ms", ms(stall), "report: new <= old", true);
+    bench.finish().await
+}
+
+/// S9 RC-08/46: the validity budget, lowered to `BENCH2_VALIDITY_CAP` (default 5,000; on the old
+/// side the whole pool), filled with honest validity transactions, then as many that can never
+/// hold at a high fee and one large newcomer ranked between, with no block built: how many
+/// honest ones the pool evicts (read per transaction on the new side, from the pool's size on
+/// the old one).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "benchmark: run by hand, one per process, in an optimized build"]
+async fn s9_rc08_validity_budget() -> eyre::Result<()> {
+    let mut params = Params::from_env();
+    params.senders = params.senders.min(1_000);
+    let cap = params.validity_cap.unwrap_or(5_000);
+    params.validity_cap = Some(cap);
+    let mut bench = Bench::start("s9_rc08", params).await?;
+    let honest = signers("honest_validity", cap.div_ceil(ACCOUNT_CAP));
+    let attackers = signers("never_true", cap.div_ceil(ACCOUNT_CAP) + 1);
+    let addresses: Vec<Address> =
+        honest.iter().chain(&attackers).map(PrivateKeySigner::address).collect();
+    bench.fund(&addresses).await?;
+    bench.shared.pause.store(true, Ordering::Relaxed);
+    bench.produce(None);
+    let head = bench.head().await;
+    let setter = bench.setter;
+    let balance = |sender: &PrivateKeySigner| ValidityPredicate::Balance {
+        address: sender.address(),
+        op: ValidityOperator::GreaterThanOrEqual,
+        value: U256::ONE,
+    };
+    let fill =
+        validity_fill(&honest, cap, head, 2, |index| vec![balance(&honest[index / ACCOUNT_CAP])]);
+    let window = bench.send("honest_fill", fill, 5_000.0, Duration::from_secs(1)).await?;
+    bench.record(&window).await?;
+    let mut attack = validity_fill(&attackers, cap, head, 50, |_| vec![slot_is(setter, 0, 999)]);
+    let last = attackers.last().expect("attackers");
+    let mut large =
+        Plan::call(last, 1, bench.burner, vec![1u8; 100 * 1024].into(), 4_200_000, 3, Kind::Valid);
+    large.validity = vec![balance(last), validity_expiry(head)];
+    attack.push(large);
+    let attacked = bench.send("attack", attack, 5_000.0, Duration::from_secs(1)).await?;
+    bench.record(&attacked).await?;
+    let evicted = {
+        let chain = bench.chain.lock().await;
+        let leader = &chain.nodes[chain.leader];
+        match leader.mempool {
+            Some(_) => window
+                .outcomes
+                .iter()
+                .filter(|(outcome, _)| outcome.refusal.is_none() && !leader.holds(&outcome.hash))
+                .count(),
+            None => {
+                (window.held(|_| true) + attacked.held(|_| true)).saturating_sub(leader.pool_len())
+            }
+        }
+    };
+    bench.criterion("honest_evicted", evicted as f64, "report", true);
+    bench.criterion("attack_held", attacked.held(|_| true) as f64, "report", true);
     bench.finish().await
 }
