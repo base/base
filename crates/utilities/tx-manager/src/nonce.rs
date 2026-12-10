@@ -1,59 +1,149 @@
 //! Nonce allocation and tracking.
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
 
 use alloy_primitives::Address;
 use alloy_provider::Provider;
 use base_runtime::{Runtime, RuntimeTimeout, TokioRuntime};
-use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{debug, trace, warn};
 
 use crate::TxManagerError;
 
 /// Internal state tracked by [`NonceManager`].
-///
-/// Pairs the optional cached nonce with a generation counter that
-/// distinguishes "never initialized" (`generation == 0`) from
-/// "cleared by [`NonceManager::reset`]" (`generation > 0`).
 #[derive(Debug, Default)]
-pub struct NonceState {
-    /// The cached nonce value, or `None` if uninitialized / reset.
-    pub nonce: Option<u64>,
-    /// Monotonically increasing counter bumped on every
-    /// [`NonceManager::reset`].
+struct NonceState {
+    /// Cached next fresh nonce, or `None` when uninitialized or reset.
+    nonce: Option<u64>,
+    /// Monotonically increasing counter bumped on every [`NonceManager::reset`].
     ///
-    /// Uses [`u64::wrapping_add`] so the counter cannot panic. A
-    /// generation collision (wrapping all the way around to the same
-    /// snapshot value) would require 2^64 calls to `reset()`, which
-    /// is infeasible in practice.
-    pub generation: u64,
-    /// Tracks the highest nonce consumed by [`NonceManager::reserve_nonce`].
+    /// Uses [`u64::wrapping_add`] so the counter cannot panic.
+    generation: u64,
+    /// Highest `nonce + 1` ever reserved via [`NonceManager::reserve_nonce`].
     ///
-    /// After a [`NonceManager::reset`], the nonce cache is cleared and
-    /// re-fetched from the chain. The high-water mark ensures that nonce
-    /// allocation never re-issues a nonce that was previously reserved by a
-    /// concurrent `send_async()` task. The effective starting nonce after
-    /// reset is `max(chain_nonce, reserved_high_water)`.
-    pub reserved_high_water: u64,
-    /// Nonces that were reserved via [`NonceManager::reserve_nonce`] but
-    /// never published. These are recycled on subsequent nonce requests,
-    /// filling gaps left by failed `send_async` tasks.
+    /// Preserved across [`NonceManager::reset`] so concurrent `send_async()`
+    /// reservations are never reallocated by post-reset chain fetches.
+    reserved_high_water: u64,
+    /// Latest `get_transaction_count` observed on a cache-miss fetch.
+    chain_nonce: u64,
+    /// Unpublished nonces returned for reuse, reissued smallest-first.
+    returned_nonces: BTreeSet<u64>,
+    /// Live unpublished leases (`nonce -> lease_id`).
     ///
-    /// Not cleared by [`NonceManager::reset`] — the nonces were never
-    /// published and must persist for reuse.
-    pub returned_nonces: BTreeSet<u64>,
+    /// On [`NonceManager::reset`], entries at or above `reserved_high_water`
+    /// are dropped so stale leases from before the reset cannot return a nonce
+    /// that a later generation has already reallocated. Entries below
+    /// `reserved_high_water` remain protected across resets and reorgs.
+    unpublished: BTreeMap<u64, u64>,
+    /// Monotonic identifier assigned to each issued [`NonceLease`].
+    next_lease_id: u64,
+}
+
+impl NonceState {
+    /// Allocates the next nonce (reissuing the smallest returned gap first)
+    /// and records an unpublished lease for it.
+    fn allocate(&mut self, cached: u64, reserve: bool) -> Result<(u64, u64), TxManagerError> {
+        let effective = cached.max(self.reserved_high_water);
+
+        // Prune returned nonces already passed by `chain_nonce` or covered by
+        // the fresh sequence starting at `effective`.
+        let kept = self.returned_nonces.split_off(&self.chain_nonce);
+        if !self.returned_nonces.is_empty() {
+            debug!(
+                pruned = self.returned_nonces.len(),
+                chain_nonce = self.chain_nonce,
+                "pruned stale returned nonces",
+            );
+        }
+        self.returned_nonces = kept;
+        self.returned_nonces.retain(|&n| n < effective);
+
+        let allocated = if let Some(returned) = self.returned_nonces.pop_first() {
+            debug!(nonce = returned, "reissuing returned nonce");
+            returned
+        } else {
+            if effective != cached {
+                debug!(
+                    chain_nonce = cached,
+                    high_water = self.reserved_high_water,
+                    effective,
+                    "high-water mark advanced nonce past chain value",
+                );
+            }
+            let next = effective.checked_add(1).ok_or(TxManagerError::NonceOverflow)?;
+            self.nonce = Some(next);
+            debug!(nonce = effective, "nonce reserved");
+            effective
+        };
+
+        if reserve {
+            let next = allocated.checked_add(1).ok_or(TxManagerError::NonceOverflow)?;
+            self.reserved_high_water = self.reserved_high_water.max(next);
+        }
+
+        let lease_id = self.next_lease_id;
+        self.next_lease_id = self.next_lease_id.wrapping_add(1);
+        debug_assert!(
+            !self.unpublished.contains_key(&allocated),
+            "allocated nonce {allocated} already has a live unpublished lease",
+        );
+        self.unpublished.insert(allocated, lease_id);
+
+        Ok((allocated, lease_id))
+    }
+
+    /// Commits a live lease so it is no longer eligible to be returned.
+    fn commit(&mut self, nonce: u64, lease_id: u64) {
+        if self.unpublished.get(&nonce) == Some(&lease_id) {
+            self.unpublished.remove(&nonce);
+        }
+        debug!(nonce, "nonce committed");
+    }
+
+    /// Releases an unpublished lease back to the cache or reuse set if it is
+    /// still the active lease for `nonce`.
+    fn release(&mut self, nonce: u64, lease_id: u64) {
+        if self.unpublished.get(&nonce) != Some(&lease_id) {
+            debug!(nonce, "discarded stale released nonce");
+            return;
+        }
+        self.unpublished.remove(&nonce);
+
+        if nonce.checked_add(1) == self.nonce
+            && nonce >= self.reserved_high_water
+            && nonce >= self.chain_nonce
+        {
+            self.nonce = Some(nonce);
+            debug!(nonce, "nonce rolled back");
+        } else {
+            self.returned_nonces.insert(nonce);
+            debug!(nonce, "nonce returned for reuse");
+        }
+    }
+
+    /// Clears the cached nonce, bumps the generation, and surrenders nonces at
+    /// or above `reserved_high_water` to the next fresh chain fetch.
+    fn reset(&mut self) {
+        self.nonce = None;
+        self.generation = self.generation.wrapping_add(1);
+        let high_water = self.reserved_high_water;
+        self.returned_nonces.retain(|&n| n < high_water);
+        self.unpublished.retain(|&n, _| n < high_water);
+    }
 }
 
 /// Manages nonce allocation and tracking.
 ///
-/// Wraps a [`tokio::sync::Mutex`] around a [`NonceState`], lazily
-/// fetching the initial nonce from chain state via
-/// [`Provider::get_transaction_count`] on first use. Subsequent calls
-/// increment locally without making RPC calls.
+/// Lazily fetches the initial nonce from chain state via
+/// [`Provider::get_transaction_count`] on first use (and after
+/// [`reset`](Self::reset)), then increments locally without RPC calls.
 ///
-/// The mutex is held for the duration of transaction signing via the
-/// returned [`NonceGuard`], ensuring sequential nonce assignment even
-/// under concurrent access.
+/// The internal [`std::sync::Mutex`] is never held across `.await` points, so
+/// [`NonceLease`] drops synchronously return unpublished nonces without
+/// blocking concurrent allocations or RPC fetches.
 #[derive(Debug, Clone)]
 pub struct NonceManager<P, R = TokioRuntime> {
     inner: Arc<Mutex<NonceState>>,
@@ -72,9 +162,6 @@ impl<P: Provider> NonceManager<P, TokioRuntime> {
     ///
     /// The `rpc_timeout` bounds the `get_transaction_count` RPC call
     /// performed during lazy nonce initialization.
-    ///
-    /// The first call to [`next_nonce`](Self::next_nonce) will fetch the
-    /// current transaction count from the provider.
     pub fn new(provider: P, address: Address, rpc_timeout: Duration) -> Self {
         Self::with_runtime(TokioRuntime::new(), provider, address, rpc_timeout)
     }
@@ -109,22 +196,21 @@ where
     /// lock re-acquisition.
     const MAX_RETRY_ATTEMPTS: u8 = 5;
 
-    /// Reserves the next nonce for transaction signing.
+    /// Locks the internal state, recovering from poison so `Drop` paths cannot
+    /// double-panic.
+    fn lock_state(&self) -> MutexGuard<'_, NonceState> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Allocates the next nonce and returns a [`NonceLease`].
     ///
     /// On the first call (or after [`reset`](Self::reset)), fetches the
-    /// current transaction count from the provider. Subsequent calls
-    /// increment the cached value locally without making RPC calls.
+    /// current transaction count from the provider without holding the lock.
+    /// Subsequent calls increment locally without RPC calls.
     ///
-    /// The RPC fetch (when needed) is performed without holding the
-    /// lock, so concurrent callers are not blocked by the network
-    /// round-trip. Once a nonce is reserved, the returned
-    /// [`NonceGuard`] holds the lock for its entire lifetime,
-    /// serializing all nonce assignment until the guard is dropped or
-    /// rolled back.
-    ///
-    /// Returns a [`NonceGuard`] that holds the mutex lock for the duration
-    /// of transaction signing. Drop the guard on success, or call
-    /// [`NonceGuard::rollback`] on failure to restore the nonce.
+    /// Call [`NonceLease::commit`] once the transaction is published or handed
+    /// off; dropping the lease before committing returns the nonce
+    /// synchronously for reuse without rewinding concurrent allocations.
     ///
     /// # Errors
     ///
@@ -133,26 +219,44 @@ where
     /// repeatedly cleared by concurrent [`reset`](Self::reset) calls during
     /// acquisition, or [`TxManagerError::NonceOverflow`] if the nonce
     /// exceeds `u64::MAX`.
-    pub async fn next_nonce(&self) -> Result<NonceGuard, TxManagerError> {
+    pub async fn next_nonce(&self) -> Result<NonceLease, TxManagerError> {
+        self.acquire(false).await
+    }
+
+    /// Reserves the next nonce for a background send and advances the
+    /// high-water mark so concurrent [`reset`](Self::reset) calls cannot
+    /// reallocate it.
+    ///
+    /// Used by [`send_async`](crate::TxManager::send_async) before spawning so
+    /// sequential calls receive monotonically increasing nonces regardless of
+    /// task scheduling order. Dropping the returned [`NonceLease`] before
+    /// publication returns the nonce to the reuse pool, where it survives
+    /// resets until the chain advances past it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`next_nonce`](Self::next_nonce).
+    pub async fn reserve_nonce(&self) -> Result<NonceLease, TxManagerError> {
+        self.acquire(true).await
+    }
+
+    async fn acquire(&self, reserve: bool) -> Result<NonceLease, TxManagerError> {
         for attempt in 0..Self::MAX_RETRY_ATTEMPTS {
-            // Acquire the owned lock once upfront.
-            let guard = Arc::clone(&self.inner).lock_owned().await;
+            let generation = {
+                let mut state = self.lock_state();
+                if let Some(cached) = state.nonce {
+                    let (nonce, lease_id) = state.allocate(cached, reserve)?;
+                    return Ok(NonceLease {
+                        state: Some(Arc::clone(&self.inner)),
+                        nonce,
+                        lease_id,
+                    });
+                }
+                state.generation
+            };
 
-            // Fast path: cache is populated — read-and-increment in a
-            // single lock round-trip.
-            if let Some(n) = guard.nonce {
-                return Self::advance_nonce(guard, n);
-            }
-
-            // Cache miss: snapshot the generation, then drop the lock so
-            // the RPC fetch doesn't block concurrent callers.
-            let generation = guard.generation;
-            drop(guard);
-
-            // Phase 2: fetch from chain *without* holding the lock so
-            // concurrent callers are not blocked by the RPC round-trip.
-            // Multiple concurrent callers may fetch redundantly; only
-            // the first writer's value is used.
+            // Fetch from chain without holding the lock so concurrent callers
+            // are not blocked by the network round-trip.
             let count_fut = if self.use_pending_tag {
                 self.provider.get_transaction_count(self.address).pending()
             } else {
@@ -175,217 +279,82 @@ where
                     TxManagerError::Rpc("nonce fetch failed".into())
                 })?;
 
-            // Phase 3: re-acquire the lock and populate only if still
-            // unset AND the generation has not changed. If reset()
-            // was called mid-flight the generation will have been
-            // bumped — discard the stale fetch and retry.
-            let mut guard = Arc::clone(&self.inner).lock_owned().await;
-
-            if guard.generation != generation {
-                drop(guard);
+            let mut state = self.lock_state();
+            if state.generation != generation {
+                drop(state);
                 debug!(attempt, "nonce cache reset during RPC fetch, retrying");
                 continue;
             }
 
-            let nonce = *guard.nonce.get_or_insert_with(|| {
+            let cached = state.nonce.unwrap_or_else(|| {
                 debug!(nonce = fetched, "nonce fetched from chain");
+                state.nonce = Some(fetched);
+                state.chain_nonce = fetched;
                 fetched
             });
-
-            // Prune returned nonces that the chain has already confirmed.
-            // `split_off(fetched)` moves elements >= fetched into `kept`;
-            // the original set retains elements < fetched (stale).
-            let kept = guard.returned_nonces.split_off(&fetched);
-            if !guard.returned_nonces.is_empty() {
-                debug!(
-                    pruned = guard.returned_nonces.len(),
-                    chain_nonce = fetched,
-                    "pruned stale returned nonces"
-                );
-            }
-            guard.returned_nonces = kept;
-
-            return Self::advance_nonce(guard, nonce);
+            let (nonce, lease_id) = state.allocate(cached, reserve)?;
+            return Ok(NonceLease { state: Some(Arc::clone(&self.inner)), nonce, lease_id });
         }
 
-        warn!(attempts = Self::MAX_RETRY_ATTEMPTS, "nonce acquisition failed after max retries",);
+        warn!(attempts = Self::MAX_RETRY_ATTEMPTS, "nonce acquisition failed after max retries");
         Err(TxManagerError::NonceAcquisitionFailed)
     }
 
-    /// Advances the cached nonce by one and returns a [`NonceGuard`]
-    /// holding the lock and the reserved value.
-    ///
-    /// Both the fast path (cache hit) and Phase 3 (after RPC fetch) use
-    /// this single call-site for the `checked_add` overflow check,
-    /// ensuring consistent behavior.
-    fn advance_nonce(
-        mut guard: OwnedMutexGuard<NonceState>,
-        nonce: u64,
-    ) -> Result<NonceGuard, TxManagerError> {
-        // Priority: reissue a returned nonce before allocating a fresh one.
-        // BTreeSet::pop_first gives the smallest gap, filling holes
-        // left-to-right so the chain can make forward progress.
-        //
-        // `reserved_high_water` is NOT updated here because the two call
-        // paths handle it differently:
-        // • `reserve_nonce` path (`send_async`): the caller's
-        //   `consume_reserved()` updates `reserved_high_water`, covering
-        //   recycled nonces.
-        // • `next_nonce` guard path (`send`): the mutex is held for the
-        //   entire signing duration, so concurrent collision is impossible
-        //   and `reserved_high_water` is irrelevant.
-        if let Some(returned) = guard.returned_nonces.pop_first() {
-            debug!(nonce = returned, "reissuing returned nonce");
-            return Ok(NonceGuard { guard: Some(guard), nonce: returned, recycled: true });
-        }
-
-        // Ensure the nonce is at least as high as the high-water mark set
-        // by previous reserve_nonce() calls. After a reset(), the chain
-        // may return a nonce below reserved values; skipping past them
-        // prevents duplicate nonce assignment.
-        let effective = nonce.max(guard.reserved_high_water);
-        if effective != nonce {
-            debug!(
-                chain_nonce = nonce,
-                high_water = guard.reserved_high_water,
-                effective,
-                "high-water mark advanced nonce past chain value",
-            );
-        }
-        let next = effective.checked_add(1).ok_or(TxManagerError::NonceOverflow)?;
-        guard.nonce = Some(next);
-        debug!(nonce = effective, "nonce reserved");
-        Ok(NonceGuard { guard: Some(guard), nonce: effective, recycled: false })
-    }
-
-    /// Reserves the next nonce and immediately releases the lock, returning
-    /// the raw `u64` value.
-    ///
-    /// Unlike [`next_nonce`](Self::next_nonce), this method does **not** hold
-    /// the mutex for the lifetime of a guard — it acquires, increments, and
-    /// releases in a single call. This makes the reserved nonce irrevocable:
-    /// there is no [`NonceGuard`] to roll back on failure.
-    ///
-    /// This is used by [`send_async`](crate::TxManager::send_async) to
-    /// pre-assign nonces **before** `tokio::spawn`, guaranteeing that
-    /// sequential `send_async()` calls receive monotonically increasing nonces
-    /// regardless of task scheduling order.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`next_nonce`](Self::next_nonce).
-    pub async fn reserve_nonce(&self) -> Result<u64, TxManagerError> {
-        let guard = self.next_nonce().await?;
-        guard.consume_reserved()
-    }
-
     /// Clears the cached nonce, forcing a fresh chain fetch on the next
-    /// call to [`next_nonce`](Self::next_nonce).
+    /// allocation.
+    ///
+    /// Preserves the high-water mark from [`reserve_nonce`](Self::reserve_nonce)
+    /// and any unpublished leases or returned nonces strictly below it, while
+    /// surrendering nonces at or above the high-water mark to the next chain
+    /// fetch.
     ///
     /// # Caution
     ///
-    /// Unless [`with_pending_tag`](Self::with_pending_tag) was set, the
-    /// fresh fetch uses the `latest` block tag, so pending-but-unconfirmed
-    /// transactions are not counted. Callers should avoid calling `reset()`
-    /// while transactions are still in-flight, as the freshly fetched nonce
-    /// may conflict with pending transactions in the mempool.
+    /// Unless [`with_pending_tag`](Self::with_pending_tag) was set, the fresh
+    /// fetch uses the `latest` block tag, so pending-but-unconfirmed
+    /// transactions are not counted. Avoid calling `reset()` while
+    /// transactions are in flight unless they may have been evicted.
     pub async fn reset(&self) {
-        let mut guard = self.inner.lock().await;
-        guard.nonce = None;
-        // Wrapping add is intentional: a full u64 wrap-around (2^64 resets)
-        // is infeasible, and wrapping avoids a panic on overflow.
-        guard.generation = guard.generation.wrapping_add(1);
-        // `returned_nonces` is intentionally NOT cleared — these nonces
-        // were never published and must persist for reuse.
+        self.lock_state().reset();
         trace!(address = %self.address, "nonce cache reset");
     }
-
-    /// Returns a previously reserved nonce for reuse.
-    ///
-    /// Called when a `send_async` task fails before publishing, making the
-    /// pre-reserved nonce available for reissue by the next
-    /// [`next_nonce`](Self::next_nonce) or [`reserve_nonce`](Self::reserve_nonce)
-    /// call.
-    ///
-    /// The returned nonce is stored in [`NonceState::returned_nonces`] and
-    /// is not cleared by [`reset`](Self::reset), since it was never
-    /// published to the network.
-    pub async fn return_reserved_nonce(&self, nonce: u64) {
-        let mut guard = self.inner.lock().await;
-        guard.returned_nonces.insert(nonce);
-        debug!(nonce, "reserved nonce returned for reuse");
-    }
 }
 
-/// RAII guard holding a reserved nonce and the nonce mutex lock.
+/// Move-only RAII lease on an allocated nonce.
 ///
-/// The lock is held for the duration of transaction signing to prevent
-/// concurrent nonce conflicts. Drop the guard after successful signing
-/// to release the lock, or call [`rollback`](Self::rollback) on failure
-/// to restore the nonce for reuse.
+/// Returned by [`NonceManager::next_nonce`] and
+/// [`NonceManager::reserve_nonce`]. Call [`commit`](Self::commit) once the
+/// nonce has been published (or handed off to an external caller); dropping the
+/// lease without committing synchronously rolls back or returns the nonce for
+/// reuse without rewinding concurrent allocations.
 #[derive(Debug)]
-pub struct NonceGuard {
-    guard: Option<OwnedMutexGuard<NonceState>>,
+#[must_use = "call commit() once the nonce is used; dropping returns it for reuse"]
+pub struct NonceLease {
+    state: Option<Arc<Mutex<NonceState>>>,
     nonce: u64,
-    /// Whether this guard's nonce was recycled from
-    /// [`NonceState::returned_nonces`]. Affects rollback behavior:
-    /// recycled nonces are returned to the set rather than restoring the
-    /// cache.
-    recycled: bool,
+    lease_id: u64,
 }
 
-impl NonceGuard {
-    /// Returns the reserved nonce value.
+impl NonceLease {
+    /// Returns the leased nonce value.
     pub const fn nonce(&self) -> u64 {
         self.nonce
     }
 
-    /// Consumes the reserved nonce and updates the high-water mark.
-    ///
-    /// Records `self.nonce + 1` as the high-water mark so that nonce
-    /// allocation will never re-issue this nonce after a
-    /// [`NonceManager::reset`]. The guard is consumed (dropped), releasing
-    /// the mutex lock.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TxManagerError::NonceOverflow`] if the high-water mark
-    /// computation would overflow `u64`.
-    pub fn consume_reserved(mut self) -> Result<u64, TxManagerError> {
-        let nonce = self.nonce;
-        if let Some(mut guard) = self.guard.take() {
-            let next = nonce.checked_add(1).ok_or(TxManagerError::NonceOverflow)?;
-            guard.reserved_high_water = guard.reserved_high_water.max(next);
+    /// Commits the nonce so dropping no longer returns it, and returns the raw
+    /// nonce value.
+    pub fn commit(mut self) -> u64 {
+        if let Some(state) = self.state.take() {
+            state.lock().unwrap_or_else(PoisonError::into_inner).commit(self.nonce, self.lease_id);
         }
-        Ok(nonce)
-    }
-
-    /// Rolls back the nonce reservation, restoring the cached nonce to
-    /// the value that was reserved.
-    ///
-    /// For recycled nonces (from [`NonceState::returned_nonces`]), the
-    /// nonce is re-inserted into the returned set rather than restoring
-    /// the cache, since the cache was never advanced for these nonces.
-    ///
-    /// This allows the next call to [`NonceManager::next_nonce`] to reuse
-    /// the same nonce value. Consumes the guard, releasing the lock.
-    pub fn rollback(mut self) {
-        if let Some(mut guard) = self.guard.take() {
-            if self.recycled {
-                guard.returned_nonces.insert(self.nonce);
-                debug!(nonce = self.nonce, "recycled nonce returned to reuse set");
-            } else {
-                guard.nonce = Some(self.nonce);
-                debug!(nonce = self.nonce, "nonce rolled back");
-            }
-        }
+        self.nonce
     }
 }
 
-impl Drop for NonceGuard {
+impl Drop for NonceLease {
     fn drop(&mut self) {
-        if self.guard.is_some() {
-            debug!(nonce = self.nonce, "nonce consumed");
+        if let Some(state) = self.state.take() {
+            state.lock().unwrap_or_else(PoisonError::into_inner).release(self.nonce, self.lease_id);
         }
     }
 }
@@ -393,20 +362,23 @@ impl Drop for NonceGuard {
 #[cfg(test)]
 mod tests {
     use std::{
-        future::{Future, poll_fn},
-        task::Poll,
+        collections::{BTreeMap, BTreeSet},
+        sync::atomic::{AtomicU64, Ordering},
+        task::{Context, Poll},
     };
 
+    use alloy_json_rpc::{RequestPacket, ResponsePacket};
     use alloy_node_bindings::Anvil;
-    use alloy_provider::RootProvider;
+    use alloy_provider::{ProviderBuilder, RootProvider};
+    use alloy_rpc_client::RpcClient;
+    use alloy_transport::{TransportError, TransportFut, mock::Asserter};
+    use proptest::prelude::*;
+    use rstest::rstest;
 
     use super::*;
 
     impl NonceManager<RootProvider> {
         /// Creates a [`NonceManager`] with the cache pre-seeded to `nonce`.
-        ///
-        /// Test-only: allows exercising edge-case nonce values (e.g.
-        /// `u64::MAX`) without a real chain fetch.
         fn new_with_nonce(provider: RootProvider, address: Address, nonce: u64) -> Self {
             Self {
                 inner: Arc::new(Mutex::new(NonceState {
@@ -423,12 +395,14 @@ mod tests {
     }
 
     #[test]
-    fn nonce_state_default_is_none_and_generation_zero() {
+    fn nonce_state_default_is_empty() {
         let state = NonceState::default();
         assert_eq!(state.nonce, None);
         assert_eq!(state.generation, 0);
         assert_eq!(state.reserved_high_water, 0);
+        assert_eq!(state.chain_nonce, 0);
         assert!(state.returned_nonces.is_empty());
+        assert!(state.unpublished.is_empty());
     }
 
     #[tokio::test]
@@ -445,26 +419,467 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reset_stays_pending_while_nonce_guard_holds_mutex() {
-        let anvil = Anvil::new().spawn();
-        let url = anvil.endpoint_url();
-        let provider = RootProvider::new_http(url);
-        let address = anvil.addresses()[0];
+    async fn dropping_lease_rolls_back_fresh_and_recycled_nonces() {
+        let asserter = Asserter::new();
+        asserter.push_success(&0u64);
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter);
+        let manager = NonceManager::new(provider, Address::ZERO, Duration::from_secs(10));
 
-        let manager = NonceManager::new_with_nonce(provider, address, 0);
+        // Dropping a fresh lease rolls the cache back cleanly.
+        let l0 = manager.next_nonce().await.unwrap();
+        assert_eq!(l0.nonce(), 0);
+        drop(l0);
 
-        let guard = manager.next_nonce().await.expect("should reserve nonce");
-        assert_eq!(guard.nonce(), 0);
+        let l0_again = manager.next_nonce().await.unwrap();
+        assert_eq!(l0_again.nonce(), 0);
+        l0_again.commit();
 
-        let mut reset = std::pin::pin!(manager.reset());
-        let reset_is_pending =
-            poll_fn(|cx| Poll::Ready(matches!(reset.as_mut().poll(cx), Poll::Pending))).await;
-        assert!(reset_is_pending, "reset() must stay pending while a NonceGuard holds the mutex",);
+        // Reserve 1 and 2, drop 1 so it enters `returned_nonces`.
+        let r1 = manager.reserve_nonce().await.unwrap();
+        let r2 = manager.reserve_nonce().await.unwrap();
+        assert_eq!((r1.nonce(), r2.nonce()), (1, 2));
+        drop(r1);
 
-        drop(guard);
-        reset.await;
+        // Dropping a recycled lease re-inserts it into `returned_nonces`.
+        let recycled = manager.next_nonce().await.unwrap();
+        assert_eq!(recycled.nonce(), 1);
+        drop(recycled);
 
-        let guard = manager.next_nonce().await.expect("should re-fetch after reset");
-        assert_eq!(guard.nonce(), 0);
+        let recycled_again = manager.next_nonce().await.unwrap();
+        assert_eq!(recycled_again.nonce(), 1);
+        recycled_again.commit();
+
+        let next = manager.next_nonce().await.unwrap();
+        assert_eq!(next.nonce(), 3);
+        next.commit();
+        r2.commit();
+    }
+
+    #[tokio::test]
+    async fn dropping_lease_does_not_rewind_past_concurrent_allocations() {
+        let asserter = Asserter::new();
+        asserter.push_success(&0u64);
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter);
+        let manager = NonceManager::new(provider, Address::ZERO, Duration::from_secs(10));
+
+        let l0 = manager.next_nonce().await.unwrap();
+        let l1 = manager.next_nonce().await.unwrap();
+        assert_eq!((l0.nonce(), l1.nonce()), (0, 1));
+
+        // Dropping l0 returns 0 without rewinding past l1.
+        drop(l0);
+
+        let recovered = manager.next_nonce().await.unwrap();
+        assert_eq!(recovered.nonce(), 0);
+        recovered.commit();
+
+        let l2 = manager.next_nonce().await.unwrap();
+        assert_eq!(l2.nonce(), 2);
+        l2.commit();
+        l1.commit();
+    }
+
+    #[tokio::test]
+    async fn late_drop_after_reset_does_not_duplicate_nonce() {
+        let asserter = Asserter::new();
+        asserter.push_success(&0u64);
+        asserter.push_success(&0u64);
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter);
+        let manager = NonceManager::new(provider, Address::ZERO, Duration::from_secs(10));
+
+        let stale = manager.next_nonce().await.unwrap();
+        assert_eq!(stale.nonce(), 0);
+
+        manager.reset().await;
+
+        let fresh = manager.next_nonce().await.unwrap();
+        assert_eq!(fresh.nonce(), 0);
+        fresh.commit();
+
+        // Late drop of pre-reset lease must be ignored instead of reissuing 0.
+        drop(stale);
+
+        let next = manager.next_nonce().await.unwrap();
+        assert_eq!(next.nonce(), 1);
+        next.commit();
+    }
+
+    #[tokio::test]
+    async fn late_drop_below_high_water_survives_reset() {
+        let asserter = Asserter::new();
+        asserter.push_success(&0u64);
+        asserter.push_success(&0u64);
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter);
+        let manager = NonceManager::new(provider, Address::ZERO, Duration::from_secs(10));
+
+        let l0 = manager.next_nonce().await.unwrap();
+        let r1 = manager.reserve_nonce().await.unwrap();
+        assert_eq!((l0.nonce(), r1.nonce()), (0, 1));
+
+        manager.reset().await;
+
+        let l2 = manager.next_nonce().await.unwrap();
+        assert_eq!(l2.nonce(), 2);
+        l2.commit();
+
+        // l0 is below reserved_high_water (2), so post-reset allocations could
+        // not have reused it; dropping l0 recovers 0 cleanly.
+        drop(l0);
+
+        let recovered = manager.next_nonce().await.unwrap();
+        assert_eq!(recovered.nonce(), 0);
+        recovered.commit();
+
+        let l3 = manager.next_nonce().await.unwrap();
+        assert_eq!(l3.nonce(), 3);
+        l3.commit();
+        r1.commit();
+    }
+
+    #[tokio::test]
+    async fn late_drop_below_chain_nonce_is_rejected_even_when_high_water_is_higher() {
+        let asserter = Asserter::new();
+        asserter.push_success(&0u64);
+        asserter.push_success(&2u64);
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+        let manager = NonceManager::new(provider, Address::ZERO, Duration::from_secs(10));
+
+        let r0 = manager.reserve_nonce().await.unwrap();
+        let r1 = manager.reserve_nonce().await.unwrap();
+        let r2 = manager.reserve_nonce().await.unwrap();
+        assert_eq!((r0.nonce(), r2.nonce()), (0, 2));
+        r1.commit();
+
+        manager.reset().await;
+
+        let g3 = manager.next_nonce().await.unwrap();
+        assert_eq!(g3.nonce(), 3);
+        g3.commit();
+        assert!(asserter.read_q().is_empty());
+
+        drop(r0);
+        drop(r2);
+
+        let recovered = manager.next_nonce().await.unwrap();
+        assert_eq!(
+            recovered.nonce(),
+            2,
+            "unconfirmed nonce 2 must be recycled while confirmed nonce 0 is pruned",
+        );
+        recovered.commit();
+
+        let next = manager.next_nonce().await.unwrap();
+        assert_eq!(next.nonce(), 4, "confirmed nonce 0 must not be reissued");
+        next.commit();
+    }
+
+    #[tokio::test]
+    async fn drop_after_reorg_lowers_chain_nonce_is_recycled() {
+        let asserter = Asserter::new();
+        asserter.push_success(&2u64);
+        asserter.push_success(&0u64);
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+        let manager = NonceManager::new(provider, Address::ZERO, Duration::from_secs(10));
+
+        let g2 = manager.next_nonce().await.unwrap();
+        assert_eq!(g2.nonce(), 2);
+        g2.commit();
+        manager.reset().await;
+
+        let g0 = manager.next_nonce().await.unwrap();
+        assert_eq!(g0.nonce(), 0);
+        assert!(asserter.read_q().is_empty());
+
+        drop(g0);
+        let recovered = manager.next_nonce().await.unwrap();
+        assert_eq!(recovered.nonce(), 0, "post-reorg unpublished nonce 0 must be recycled");
+        recovered.commit();
+
+        let next = manager.next_nonce().await.unwrap();
+        assert_eq!(next.nonce(), 1);
+        next.commit();
+    }
+
+    #[rstest]
+    #[case::after_reset(false)]
+    #[case::before_reset(true)]
+    #[tokio::test]
+    async fn drop_around_reset_before_reorg_fetch_is_recycled(#[case] drop_before_reset: bool) {
+        let asserter = Asserter::new();
+        asserter.push_success(&0u64);
+        asserter.push_success(&2u64);
+        asserter.push_success(&1u64);
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+        let manager = NonceManager::new(provider, Address::ZERO, Duration::from_secs(10));
+
+        let r0 = manager.reserve_nonce().await.unwrap();
+        let r1 = manager.reserve_nonce().await.unwrap();
+        let r2 = manager.reserve_nonce().await.unwrap();
+        assert_eq!(r1.nonce(), 1);
+        r0.commit();
+        r2.commit();
+        manager.reset().await;
+
+        let g3 = manager.next_nonce().await.unwrap();
+        assert_eq!(g3.nonce(), 3);
+        g3.commit();
+
+        if drop_before_reset {
+            drop(r1);
+            manager.reset().await;
+        } else {
+            manager.reset().await;
+            drop(r1);
+        }
+
+        let recovered = manager.next_nonce().await.unwrap();
+        assert_eq!(
+            recovered.nonce(),
+            1,
+            "lease released around reset must be checked against the fresh post-reset chain_nonce",
+        );
+        recovered.commit();
+        assert!(asserter.read_q().is_empty());
+    }
+
+    /// Even when `chain_nonce` temporarily reaches `reserved_high_water` (e.g.
+    /// from a pending tx under `with_pending_tag()` that is later evicted, or
+    /// an external tx later reorged out), a still-unpublished lease below
+    /// `reserved_high_water` must still be recovered once `chain_nonce` drops
+    /// back below it.
+    #[tokio::test]
+    async fn lease_survives_temporary_chain_nonce_reaching_high_water_before_reorg() {
+        let asserter = Asserter::new();
+        asserter.push_success(&0u64); // initial fetch
+        asserter.push_success(&1u64); // chain_nonce temporarily reaches hw (1)
+        asserter.push_success(&0u64); // reorg / pending eviction drops chain_nonce back to 0
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+        let manager = NonceManager::new(provider, Address::ZERO, Duration::from_secs(10));
+
+        let r0 = manager.reserve_nonce().await.unwrap();
+        assert_eq!(r0.nonce(), 0);
+        manager.reset().await;
+
+        let g1 = manager.next_nonce().await.unwrap();
+        assert_eq!(g1.nonce(), 1);
+        g1.commit();
+
+        manager.reset().await;
+        drop(r0);
+
+        let recovered = manager.next_nonce().await.unwrap();
+        assert_eq!(
+            recovered.nonce(),
+            0,
+            "unpublished lease below high_water must still recover after chain_nonce drops back",
+        );
+        recovered.commit();
+        assert!(asserter.read_q().is_empty());
+    }
+
+    /// Minimal in-memory transport serving `eth_getTransactionCount` from an
+    /// `AtomicU64` so proptest state-machine runs can advance or reorg chain
+    /// nonces without spawning Anvil.
+    #[derive(Debug, Clone)]
+    struct ChainNonceTransport {
+        chain_nonce: Arc<AtomicU64>,
+    }
+
+    impl tower::Service<RequestPacket> for ChainNonceTransport {
+        type Response = ResponsePacket;
+        type Error = TransportError;
+        type Future = TransportFut<'static>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: RequestPacket) -> Self::Future {
+            let count = self.chain_nonce.load(Ordering::SeqCst);
+            let id = match request {
+                RequestPacket::Single(req) => req.id().clone(),
+                RequestPacket::Batch(_) => unreachable!("single RPC requests only"),
+            };
+            let raw = serde_json::value::RawValue::from_string(format!("\"0x{count:x}\""))
+                .expect("valid hex quantity");
+            let response = alloy_json_rpc::Response {
+                id,
+                payload: alloy_json_rpc::ResponsePayload::Success(raw),
+            };
+            Box::pin(async move { Ok(ResponsePacket::Single(response)) })
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum NonceOp {
+        SendAllocate,
+        SendDropImmediately,
+        ReserveAsync,
+        Publish(usize),
+        DropUnpublished(usize),
+        Reset,
+        MineSequential,
+        ReorgBack(u64),
+    }
+
+    fn nonce_op_strategy() -> impl Strategy<Value = NonceOp> {
+        prop_oneof![
+            3 => Just(NonceOp::SendAllocate),
+            2 => Just(NonceOp::SendDropImmediately),
+            3 => Just(NonceOp::ReserveAsync),
+            3 => (0usize..8).prop_map(NonceOp::Publish),
+            3 => (0usize..8).prop_map(NonceOp::DropUnpublished),
+            2 => Just(NonceOp::Reset),
+            3 => Just(NonceOp::MineSequential),
+            1 => (1u64..=3).prop_map(NonceOp::ReorgBack),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Verifies across arbitrary interleavings of `next_nonce`,
+        /// `reserve_nonce`, `commit`, `Drop`, `reset`, sequential mining, and
+        /// reorgs that:
+        /// 1. No two active leases ever receive the same nonce (safety).
+        /// 2. Dropping all remaining unpublished leases recovers every
+        ///    unpublished nonce in `chain_nonce..reserved_high_water` without
+        ///    gaps or duplicates (liveness).
+        #[test]
+        fn nonce_manager_state_machine_preserves_uniqueness_and_liveness(
+            ops in prop::collection::vec(nonce_op_strategy(), 1..80),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+
+            rt.block_on(async move {
+                let chain_nonce = Arc::new(AtomicU64::new(0));
+                let provider = RootProvider::new(RpcClient::new(
+                    ChainNonceTransport { chain_nonce: Arc::clone(&chain_nonce) },
+                    true,
+                ));
+                let manager = NonceManager::new(provider, Address::ZERO, Duration::from_secs(10));
+
+                let mut reserved_high_water: u64 = 0;
+                // Active nonces owned by either an unpublished lease or an
+                // unmined published tx: `nonce -> owner_token`.
+                let mut active_owners: BTreeMap<u64, u64> = BTreeMap::new();
+                let mut next_token: u64 = 0;
+                let mut live_unpublished: Vec<(NonceLease, u64)> = Vec::new();
+                let mut published: BTreeSet<u64> = BTreeSet::new();
+
+                for op in ops {
+                    match op {
+                        NonceOp::SendAllocate => {
+                            let lease = manager.next_nonce().await.unwrap();
+                            let n = lease.nonce();
+                            assert!(
+                                !active_owners.contains_key(&n),
+                                "duplicate active lease for nonce {n}",
+                            );
+                            let token = next_token;
+                            next_token += 1;
+                            active_owners.insert(n, token);
+                            live_unpublished.push((lease, token));
+                        }
+                        NonceOp::SendDropImmediately => {
+                            let lease = manager.next_nonce().await.unwrap();
+                            let n = lease.nonce();
+                            assert!(
+                                !active_owners.contains_key(&n),
+                                "duplicate active lease on dropped nonce {n}",
+                            );
+                            drop(lease);
+                        }
+                        NonceOp::ReserveAsync => {
+                            let lease = manager.reserve_nonce().await.unwrap();
+                            let n = lease.nonce();
+                            assert!(
+                                !active_owners.contains_key(&n),
+                                "duplicate active lease for reserved nonce {n}",
+                            );
+                            reserved_high_water = reserved_high_water.max(n + 1);
+                            let token = next_token;
+                            next_token += 1;
+                            active_owners.insert(n, token);
+                            live_unpublished.push((lease, token));
+                        }
+                        NonceOp::Publish(idx) => {
+                            if !live_unpublished.is_empty() {
+                                let i = idx % live_unpublished.len();
+                                let (lease, _token) = live_unpublished.swap_remove(i);
+                                published.insert(lease.commit());
+                            }
+                        }
+                        NonceOp::DropUnpublished(idx) => {
+                            if !live_unpublished.is_empty() {
+                                let i = idx % live_unpublished.len();
+                                let (lease, token) = live_unpublished.swap_remove(i);
+                                let n = lease.nonce();
+                                if active_owners.get(&n) == Some(&token) {
+                                    active_owners.remove(&n);
+                                }
+                                drop(lease);
+                            }
+                        }
+                        NonceOp::Reset => {
+                            manager.reset().await;
+                            active_owners.retain(|&n, _| n < reserved_high_water);
+                        }
+                        NonceOp::MineSequential => {
+                            let cur = chain_nonce.load(Ordering::SeqCst);
+                            if published.contains(&cur) {
+                                chain_nonce.store(cur + 1, Ordering::SeqCst);
+                            }
+                        }
+                        NonceOp::ReorgBack(delta) => {
+                            let cur = chain_nonce.load(Ordering::SeqCst);
+                            chain_nonce.store(cur.saturating_sub(delta), Ordering::SeqCst);
+                        }
+                    }
+                }
+
+                for (lease, token) in live_unpublished {
+                    let n = lease.nonce();
+                    if active_owners.get(&n) == Some(&token) {
+                        active_owners.remove(&n);
+                    }
+                    drop(lease);
+                }
+
+                // Reset once so the manager observes the latest `chain_nonce`
+                // (e.g. after a reorg).
+                manager.reset().await;
+                active_owners.retain(|&n, _| n < reserved_high_water);
+
+                let cur_chain = chain_nonce.load(Ordering::SeqCst);
+                let mut expected_below_hw: BTreeSet<u64> = (cur_chain..reserved_high_water)
+                    .filter(|n| !published.contains(n))
+                    .collect();
+
+                let mut drained = BTreeSet::new();
+                let limit = reserved_high_water.saturating_add(32);
+                for _ in 0..limit {
+                    let n = manager.next_nonce().await.unwrap().commit();
+                    assert!(drained.insert(n), "drain reissued duplicate nonce {n}");
+                    assert!(
+                        !active_owners.contains_key(&n),
+                        "drain reissued active published nonce {n}",
+                    );
+                    expected_below_hw.remove(&n);
+                    if n >= reserved_high_water.max(cur_chain) && expected_below_hw.is_empty() {
+                        break;
+                    }
+                }
+
+                assert!(
+                    expected_below_hw.is_empty(),
+                    "permanent nonce gap below reserved_high_water={reserved_high_water} \
+                     (chain_nonce={cur_chain}): {expected_below_hw:?}",
+                );
+            });
+        }
     }
 }

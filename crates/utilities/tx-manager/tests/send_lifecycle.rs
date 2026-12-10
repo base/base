@@ -11,19 +11,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_consensus::Transaction;
-use alloy_network::TransactionBuilder;
-use alloy_primitives::B256;
+use alloy_consensus::{SignableTransaction, Transaction};
+use alloy_network::{EthereumWallet, TransactionBuilder, TxSigner};
+use alloy_primitives::{Address, B256, Bytes, Signature};
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_types_eth::TransactionRequest;
-use base_tx_manager::{SendState, SimpleTxManager, TxManager, TxManagerConfig, TxManagerError};
+use async_trait::async_trait;
+use base_tx_manager::{
+    NoopTxMetrics, SendState, SimpleTxManager, TxCandidate, TxManager, TxManagerConfig,
+    TxManagerError,
+};
 use common::{
-    LostAnswer, SAFE_ABORT_DEPTH, TEST_RECIPIENT, mine_block, pending_transaction,
-    publish_simple_tx, setup_losing_first_publish_answer, setup_with_config,
-    setup_with_failing_signer, setup_without_automine, simple_tx_candidate, wait_for_publication,
+    FirstPublishAction, LostAnswer, SAFE_ABORT_DEPTH, TEST_RECIPIENT, mine_block,
+    pending_transaction, publish_simple_tx, setup_anvil, setup_losing_first_publish_answer,
+    setup_with_config, setup_with_failing_signer, setup_with_first_publish_action,
+    setup_without_automine, simple_tx_candidate, tx_nonce, wait_for_publication,
 };
 use rstest::rstest;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 /// Returns a config with fast polling suitable for tests.
@@ -526,4 +531,179 @@ async fn send_async_failure_returns_nonce_for_reuse() {
 
     let guard = manager.nonce_manager().next_nonce().await.expect("should get nonce");
     assert_eq!(guard.nonce(), 0, "returned nonce should be reused after send_async failure");
+}
+
+// ── Drop cancellation safety ───────────────────────────────────────────
+
+/// Signer that notifies once signing starts and then hangs forever so a test
+/// can drop `send()` deterministically mid-signing.
+struct HangingSigner {
+    address: Address,
+    entered: Arc<Notify>,
+}
+
+#[async_trait]
+impl TxSigner<Signature> for HangingSigner {
+    fn address(&self) -> Address {
+        self.address
+    }
+
+    async fn sign_transaction(
+        &self,
+        _tx: &mut dyn SignableTransaction<Signature>,
+    ) -> alloy_signer::Result<Signature> {
+        self.entered.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// Dropping `send()` mid-signing rolls back its [`NonceLease`] synchronously so
+/// the next call reuses nonce 0.
+#[tokio::test]
+async fn send_drop_during_signing_rolls_back_nonce() {
+    let (provider, _, anvil) = setup_anvil();
+    let entered = Arc::new(Notify::new());
+    let wallet = EthereumWallet::from(HangingSigner {
+        address: anvil.addresses()[0],
+        entered: Arc::clone(&entered),
+    });
+    let manager = SimpleTxManager::from_wallet(
+        provider,
+        wallet,
+        fast_send_config(),
+        anvil.chain_id(),
+        Arc::new(NoopTxMetrics),
+    )
+    .await
+    .expect("should create manager");
+
+    tokio::select! {
+        biased;
+        res = manager.send(simple_tx_candidate()) => {
+            panic!("hanging signer should not resolve, got {res:?}");
+        }
+        () = entered.notified() => {}
+    }
+
+    let next = manager.nonce_manager().next_nonce().await.expect("should get nonce");
+    assert_eq!(next.nonce(), 0, "mid-signing drop must roll back nonce 0");
+}
+
+/// Dropping `send()` during a `NonceTooHigh` retry sleep returns its nonce
+/// without rewinding a concurrent `send()` that holds a higher nonce.
+#[tokio::test]
+async fn send_drop_during_nonce_too_high_retry_returns_nonce_without_rewinding_concurrent_send() {
+    let config = TxManagerConfig {
+        publish_max_retries: 2,
+        publish_retry_delay: Duration::from_secs(60),
+        ..fast_send_config()
+    };
+    let (manager, _anvil, entered) =
+        setup_with_first_publish_action(config, FirstPublishAction::NonceTooHigh).await;
+
+    let mut send_a = Box::pin(manager.send(simple_tx_candidate()));
+    tokio::select! {
+        biased;
+        res = &mut send_a => panic!("send A should sleep on NonceTooHigh retry, got {res:?}"),
+        () = async {
+            entered.notified().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        } => {}
+    }
+
+    // Concurrent send B acquires nonce 1 while send A holds nonce 0.
+    let lease_b = manager.nonce_manager().next_nonce().await.expect("should get nonce 1");
+    assert_eq!(lease_b.nonce(), 1);
+
+    // Dropping send A returns nonce 0 without rewinding past lease_b (1).
+    drop(send_a);
+
+    let receipt_c =
+        tokio::time::timeout(Duration::from_secs(10), manager.send(simple_tx_candidate()))
+            .await
+            .expect("send C should finish")
+            .expect("send C should confirm");
+    assert_eq!(tx_nonce(manager.provider(), receipt_c.transaction_hash).await, 0);
+    assert_eq!(manager.nonce_manager().next_nonce().await.unwrap().nonce(), 2);
+    lease_b.commit();
+}
+
+/// Dropping `send()` while `eth_sendRawTransaction` is in flight commits the
+/// nonce whether or not the bytes reached the node; an explicit `reset()`
+/// recovers a gap when the request never reached the node.
+#[rstest]
+#[case::reached_node(FirstPublishAction::HangAfterNode, 1)]
+#[case::before_node(FirstPublishAction::HangBeforeNode, 0)]
+#[tokio::test]
+async fn send_drop_during_in_flight_publish_keeps_nonce(
+    #[case] action: FirstPublishAction,
+    #[case] expected_after_reset: u64,
+) {
+    let (manager, _anvil, entered) =
+        setup_with_first_publish_action(fast_send_config(), action).await;
+
+    tokio::select! {
+        biased;
+        res = manager.send(simple_tx_candidate()) => {
+            panic!("hanging publish should not resolve, got {res:?}");
+        }
+        () = entered.notified() => {}
+    }
+
+    // Immediately after drop, nonce 0 stays committed so no collision occurs.
+    assert_eq!(manager.nonce_manager().next_nonce().await.unwrap().nonce(), 1);
+
+    // Resetting re-syncs from chain (1 if Anvil mined it, 0 if bytes never arrived).
+    manager.nonce_manager().reset().await;
+    assert_eq!(manager.nonce_manager().next_nonce().await.unwrap().nonce(), expected_after_reset);
+}
+
+/// Dropping `send()` after publish while the transaction is still pending in
+/// the mempool keeps the nonce committed.
+#[tokio::test]
+async fn send_drop_after_publish_while_pending_preserves_nonce() {
+    let (manager, _anvil) = setup_without_automine(fast_send_config()).await;
+    let sender = manager.sender_address();
+
+    tokio::select! {
+        biased;
+        res = manager.send(simple_tx_candidate()) => {
+            panic!("send should wait for mining before being dropped, got {res:?}");
+        }
+        () = wait_for_publication(manager.provider(), sender) => {}
+    }
+
+    assert_eq!(manager.nonce_manager().next_nonce().await.unwrap().nonce(), 1);
+}
+
+/// A pre-nonce `estimate_gas` revert must not reset the nonce cache past a
+/// concurrent live send.
+#[tokio::test]
+async fn pre_nonce_estimate_gas_revert_does_not_rewind_concurrent_send() {
+    let (manager, _anvil) = setup_with_config(fast_send_config()).await;
+
+    // Deploy a tiny contract that always reverts (`PUSH1 0 PUSH1 0 REVERT`).
+    let init_code = Bytes::from_static(&[
+        0x60, 0x05, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, 0x05, 0x60, 0x00, 0xf3, 0x60, 0x00, 0x60,
+        0x00, 0xfd,
+    ]);
+    let deploy_receipt = manager
+        .send(TxCandidate { tx_data: init_code, ..Default::default() })
+        .await
+        .expect("deploying reverting contract should succeed");
+    let reverting_contract = deploy_receipt.contract_address.expect("contract address");
+
+    // Hold nonce 1 as an in-flight concurrent send.
+    let lease_1 = manager.nonce_manager().next_nonce().await.expect("should get nonce 1");
+    assert_eq!(lease_1.nonce(), 1);
+
+    // A send that reverts during estimate_gas must not reset the cache back to 1.
+    let err = manager
+        .send(TxCandidate { to: Some(reverting_contract), ..Default::default() })
+        .await
+        .expect_err("calling reverting contract should fail estimate_gas");
+    assert!(matches!(err, TxManagerError::ExecutionReverted { .. }), "got {err:?}");
+
+    assert_eq!(manager.nonce_manager().next_nonce().await.unwrap().nonce(), 2);
+    lease_1.commit();
 }

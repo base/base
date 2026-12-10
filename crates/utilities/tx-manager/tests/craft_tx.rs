@@ -453,10 +453,10 @@ async fn accessors_return_expected_values() {
 /// Verifies that when signing fails, the nonce is rolled back and the
 /// next `next_nonce()` call on the same manager reuses the same value.
 ///
-/// This exercises the `guard.rollback()` path in step 6 of `craft_tx`.
-/// By querying the *same* `NonceManager` instance after the failure, we
-/// confirm rollback restored the nonce — if `rollback()` were removed,
-/// the nonce would advance to 1.
+/// This exercises [`NonceLease`](base_tx_manager::NonceLease)'s drop-rollback
+/// path in step 7 of `craft_tx`. By querying the *same* `NonceManager` instance
+/// after the failure, we confirm rollback restored the nonce — if rollback were
+/// skipped, the nonce would advance to 1.
 #[tokio::test]
 async fn craft_tx_rolls_back_nonce_on_sign_failure() {
     let (failing_manager, _anvil) = setup_with_failing_signer(TxManagerConfig::default()).await;

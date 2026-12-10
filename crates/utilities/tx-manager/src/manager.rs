@@ -21,8 +21,8 @@
 //! mempool to onchain confirmation via a `tokio::select!` event loop that
 //! coordinates fee bumping, receipt polling, and critical error detection.
 //! The `select!` block only determines which event fired; fee bump logic
-//! (including [`prepare`]) always runs to completion outside the `select!`
-//! block to preserve cancellation safety.
+//! runs to completion outside the `select!` block so a concurrent tick or
+//! receipt check does not cancel an in-progress replacement.
 //!
 //! All transaction fields are set manually on [`TransactionRequest`] — no
 //! alloy fillers or `PendingTransactionBuilder` are used.
@@ -60,7 +60,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    BlobFeePolicy, BumpedFees, FeeCalculator, FeeOverride, GasPriceCaps, NonceManager,
+    BlobFeePolicy, BumpedFees, FeeCalculator, FeeOverride, GasPriceCaps, NonceLease, NonceManager,
     RpcErrorClassifier, SendHandle, SendOutcome, SendResponse, SendState, SignerConfig,
     TxCandidate, TxManager, TxManagerConfig, TxManagerError, TxManagerResult, TxMetrics,
 };
@@ -149,6 +149,51 @@ impl BumpState {
         self.published.push((tx_hash, prepared.gas_tip_cap));
         self.prepared = prepared;
         self.tx_hash = tx_hash;
+    }
+}
+
+/// Guards an in-flight `eth_sendRawTransaction` RPC.
+///
+/// Takes the unpublished [`NonceLease`] before awaiting the broadcast. If the
+/// future is dropped mid-flight, [`Drop`] commits the lease and records a
+/// publish on [`SendState`] so the nonce is never reused and `SendTimeout` sees
+/// a post-publish state.
+struct PublishGuard<'a> {
+    send_state: &'a SendState,
+    lease: Option<NonceLease>,
+    armed: bool,
+}
+
+impl<'a> PublishGuard<'a> {
+    const fn new(send_state: &'a SendState, lease: Option<NonceLease>) -> Self {
+        Self { send_state, lease, armed: true }
+    }
+
+    /// Disarms the guard and restores the held lease to `slot` after a
+    /// definitive rejection that proves the node did not accept or already hold
+    /// a transaction for this nonce.
+    fn restore(mut self, slot: &mut Option<NonceLease>) {
+        self.armed = false;
+        *slot = self.lease.take();
+    }
+
+    /// Disarms the guard and commits the held lease without recording a publish.
+    fn commit_lease(mut self) {
+        self.armed = false;
+        if let Some(lease) = self.lease.take() {
+            lease.commit();
+        }
+    }
+}
+
+impl Drop for PublishGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some(lease) = self.lease.take() {
+                lease.commit();
+            }
+            self.send_state.record_publish();
+        }
     }
 }
 
@@ -363,8 +408,8 @@ where
     /// will immediately return `Err(TxManagerError::ChannelClosed)`.
     /// In-flight sends waiting for a receipt or the next fee bump return
     /// `Err(TxManagerError::ChannelClosed)` immediately; a fee bump already in
-    /// progress runs to completion first, because preparation is not
-    /// cancellation-safe. A transaction that was already published may still
+    /// progress finishes its current iteration before exiting the loop. A
+    /// transaction that was already published may still
     /// be mined after the send returns.
     /// Background tasks spawned by [`send_async`](Self::send_async) and
     /// receipt polling tasks will also observe the shutdown and exit
@@ -424,14 +469,10 @@ where
     ///
     /// # Cancellation safety
     ///
-    /// This future is **not** cancellation-safe. Each retry iteration
-    /// delegates to [`craft_tx`](Self::craft_tx), which acquires a nonce
-    /// from the [`NonceManager`]. If the future is dropped after nonce
-    /// acquisition but before signing completes, the nonce is consumed
-    /// without producing a transaction, creating a permanent nonce gap.
-    /// Callers must not wrap this future in `tokio::select!`,
-    /// `tokio::time::timeout`, or similar combinators that may drop it
-    /// mid-flight.
+    /// Dropping this future mid-signing releases the [`NonceLease`](crate::NonceLease)
+    /// synchronously so cancelled preparations never leave nonce gaps. Once this
+    /// future resolves to `Ok(PreparedTx)`, the nonce is committed for the
+    /// returned signed transaction.
     ///
     /// # Errors
     ///
@@ -443,7 +484,12 @@ where
         candidate: &TxCandidate,
         fee_overrides: Option<FeeOverride>,
     ) -> TxManagerResult<PreparedTx> {
-        self.prepare_with_initial_caps(candidate, fee_overrides, None, None, None).await
+        let (prepared, lease) =
+            self.prepare_with_initial_caps(candidate, fee_overrides, None, None, None).await?;
+        if let Some(lease) = lease {
+            lease.commit();
+        }
+        Ok(prepared)
     }
 
     /// Internal variant of [`prepare`](Self::prepare) that optionally reuses
@@ -464,7 +510,7 @@ where
         mut initial_caps: Option<GasPriceCaps>,
         nonce_override: Option<u64>,
         cached_sidecar: Option<Arc<BlobTransactionSidecarEip7594>>,
-    ) -> TxManagerResult<PreparedTx> {
+    ) -> TxManagerResult<(PreparedTx, Option<NonceLease>)> {
         (|| {
             let caps = initial_caps.take();
             let sidecar = cached_sidecar.clone();
@@ -654,12 +700,10 @@ where
     ///
     /// # Cancellation safety
     ///
-    /// This future is **not** cancellation-safe. If dropped after nonce
-    /// acquisition (step 6) but before signing completes (step 7), the
-    /// nonce is consumed without producing a transaction, creating a
-    /// permanent nonce gap. Callers must not wrap this future in
-    /// `tokio::select!`, `tokio::time::timeout`, or similar combinators
-    /// that may drop it mid-flight.
+    /// Dropping this future mid-signing (step 7) releases the
+    /// [`NonceLease`](crate::NonceLease) synchronously so cancelled calls never
+    /// leave nonce gaps. Once this future resolves to `Ok(PreparedTx)`, the
+    /// nonce is committed for the returned signed transaction.
     ///
     /// # Errors
     ///
@@ -670,7 +714,12 @@ where
         candidate: &TxCandidate,
         fee_overrides: Option<FeeOverride>,
     ) -> TxManagerResult<PreparedTx> {
-        self.craft_tx_with_caps(candidate, fee_overrides, None, None, None).await
+        let (prepared, lease) =
+            self.craft_tx_with_caps(candidate, fee_overrides, None, None, None).await?;
+        if let Some(lease) = lease {
+            lease.commit();
+        }
+        Ok(prepared)
     }
 
     /// Internal variant of [`craft_tx`](Self::craft_tx) that optionally uses
@@ -686,7 +735,7 @@ where
         caps: Option<GasPriceCaps>,
         nonce_override: Option<u64>,
         cached_sidecar: Option<Arc<BlobTransactionSidecarEip7594>>,
-    ) -> TxManagerResult<PreparedTx> {
+    ) -> TxManagerResult<(PreparedTx, Option<NonceLease>)> {
         let is_blob = candidate.is_blob();
 
         // Blob transactions must have a recipient address (no contract creation).
@@ -825,13 +874,13 @@ where
         //
         // When a nonce was pre-assigned (via `send_async`), use it directly
         // without acquiring the nonce manager lock. Otherwise, acquire a
-        // `NonceGuard` so the nonce can be rolled back on sign failure.
-        let (nonce, guard) = match nonce_override {
+        // `NonceLease` so the nonce is returned on sign failure or mid-signing drop.
+        let (nonce, lease) = match nonce_override {
             Some(n) => (n, None),
             None => {
-                let g = self.nonce_manager.next_nonce().await?;
-                let n = g.nonce();
-                (n, Some(g))
+                let lease = self.nonce_manager.next_nonce().await?;
+                let n = lease.nonce();
+                (n, Some(lease))
             }
         };
         tx_request = tx_request.with_nonce(nonce);
@@ -858,31 +907,28 @@ where
 
         match sign_result {
             Ok(envelope) => {
-                // Consume the nonce (drop guard if present).
-                drop(guard);
+                let raw_tx = Bytes::from(Encodable2718::encoded_2718(&envelope));
 
                 // Record max possible fee metric in gwei. Intentionally recorded on every
                 // attempt (initial + fee bumps) to track fee escalation across retries.
                 let fee_gwei = gas_limit as f64 * (fee_cap as f64 / WEI_PER_GWEI);
                 self.metrics.record_tx_max_fee(fee_gwei);
 
-                Ok(PreparedTx {
-                    raw_tx: Bytes::from(Encodable2718::encoded_2718(&envelope)),
-                    gas_tip_cap: tip_cap,
-                    gas_fee_cap: fee_cap,
-                    blob_fee_cap,
-                    gas_limit,
-                    nonce,
-                    sidecar: built_sidecar,
-                })
+                Ok((
+                    PreparedTx {
+                        raw_tx,
+                        gas_tip_cap: tip_cap,
+                        gas_fee_cap: fee_cap,
+                        blob_fee_cap,
+                        gas_limit,
+                        nonce,
+                        sidecar: built_sidecar,
+                    },
+                    lease,
+                ))
             }
-            Err(e) => {
-                // Roll back nonce on sign failure (only when guard-managed).
-                if let Some(g) = guard {
-                    g.rollback();
-                }
-                Err(TxManagerError::Sign(e.to_string()))
-            }
+            // Dropping `lease` returns the unused nonce synchronously.
+            Err(e) => Err(TxManagerError::Sign(e.to_string())),
         }
     }
 
@@ -910,31 +956,32 @@ where
     /// When `send_tx` exits with an error, the nonce manager may be reset
     /// to prevent stale-counter gaps on the next call:
     ///
-    /// * **Pre-publish errors** before signing reset the cache. After a nonce
-    ///   is signed, it is returned to the reuse pool instead so concurrent
-    ///   `send()` calls cannot rewind past an in-flight higher nonce.
-    ///   `send_async` recycles its pre-reserved nonce so concurrent
-    ///   reservations remain valid.
-    /// * **`NonceTooHigh`** is retried with the same signed transaction before
-    ///   reaching cleanup.
-    /// * **`SendTimeout`**: the nonce is always reset — even after a
-    ///   successful publish — because the timeout may have cancelled
-    ///   `prepare()` mid-flight during a fee bump, leaking a nonce from
-    ///   the nonce manager's internal counter.
-    /// * **Post-publish errors** (other than timeout): the nonce is *not*
-    ///   reset, because a transaction may still be pending and re-fetching
-    ///   the `latest` nonce could conflict with it.
+    /// * **Pre-publish errors and future drops**: the send's [`NonceLease`] drops
+    ///   synchronously, returning any unused nonce without resetting the cache or
+    ///   rewinding concurrent sends.
+    /// * **`SendTimeout` after publish**: when `nonce_override` is `None`, the
+    ///   nonce cache is reset (including when `tx_send_timeout` expires while
+    ///   `eth_sendRawTransaction` is in flight) so single-flight callers can
+    ///   re-sync from chain after an evicted or unanswered tx. `send_async`
+    ///   never resets.
+    /// * **Post-publish errors** (other than timeout): the nonce stays committed
+    ///   without resetting because a transaction may still be pending.
     ///
     /// # Errors
     ///
     /// Returns the confirmed [`TransactionReceipt`] on success, or a
     /// [`TxManagerError`] on critical errors, timeout, or manager shutdown.
-    async fn send_tx(&self, candidate: TxCandidate, nonce_override: Option<u64>) -> SendResponse {
+    async fn send_tx(
+        &self,
+        candidate: TxCandidate,
+        nonce_override: Option<NonceLease>,
+    ) -> SendResponse {
         if self.is_closed() {
             return Err(TxManagerError::ChannelClosed);
         }
 
         let send_state = Arc::new(SendState::new(self.config.safe_abort_nonce_too_low_count)?);
+        let has_nonce_override = nonce_override.is_some();
 
         // Set mempool deadline if configured.
         if !self.config.tx_not_in_mempool_timeout.is_zero() {
@@ -980,23 +1027,10 @@ where
             self.metrics.record_tx_failed();
         }
 
-        if Self::should_reset_nonce_on_send_error(&result, &send_state, nonce_override) {
-            // Two policies (see should_reset_nonce_on_send_error):
-            // • SendTimeout — always reset. The timeout may have cancelled
-            //   prepare() after it reserved a nonce but before the tx reached
-            //   the mempool, leaking the nonce manager's internal counter.
-            // • Other errors — reset only when no nonce was ever signed, so
-            //   the cache cannot rewind past a nonce another task is using.
+        if Self::should_reset_nonce_on_send_error(&result, &send_state, has_nonce_override) {
+            // Post-publish `SendTimeout` on `send()`: after a full send timeout the tx
+            // may have been evicted, so the next send re-syncs from chain.
             self.nonce_manager.reset().await;
-        }
-
-        // Return nonces that never reached the mempool so they can be
-        // reissued. `send_async` reserves its nonce up front, `send` records
-        // the one it signed with.
-        if let Some(n) = nonce_override.or_else(|| send_state.assigned_nonce())
-            && Self::should_return_reserved_nonce(&result, &send_state)
-        {
-            self.nonce_manager.return_reserved_nonce(n).await;
         }
 
         result.map(|confirmed| confirmed.receipt)
@@ -1005,43 +1039,11 @@ where
     fn should_reset_nonce_on_send_error<T>(
         result: &TxManagerResult<T>,
         send_state: &SendState,
-        nonce_override: Option<u64>,
+        has_nonce_override: bool,
     ) -> bool {
-        match result {
-            Ok(_) => false,
-            // When a nonce_override was used, the nonce was irrevocably
-            // consumed at reserve_nonce() time. Resetting the nonce manager
-            // would corrupt concurrent send_async reservations.
-            _ if nonce_override.is_some() => false,
-            // Always reset on timeout — the timeout may have cancelled
-            // prepare() mid-flight during a fee bump, leaking a nonce
-            // from the nonce manager's internal counter.
-            Err(TxManagerError::SendTimeout) => true,
-            // Reset only when this send never signed a nonce. A signed nonce
-            // goes back to the reuse pool instead, so a concurrent `send()`
-            // cannot rewind the cache past an in-flight higher nonce while a
-            // `NonceTooHigh` retry is still sleeping.
-            Err(_) => send_state.assigned_nonce().is_none(),
-        }
-    }
-
-    /// Returns `true` when an unpublished nonce should be returned to the
-    /// nonce manager's reuse pool.
-    ///
-    /// A nonce is eligible for return when BOTH of these hold:
-    /// 1. The send failed (`result.is_err()`).
-    /// 2. No transaction was ever published — if a tx was published, or its
-    ///    publish got no answer, the nonce may be in the mempool and must not
-    ///    be reused.
-    fn should_return_reserved_nonce<T>(
-        result: &TxManagerResult<T>,
-        send_state: &SendState,
-    ) -> bool {
-        match result {
-            // A too-low nonce was already consumed and must not be reused.
-            Ok(_) | Err(TxManagerError::NonceTooLow) => false,
-            Err(_) => !send_state.has_published(),
-        }
+        matches!(result, Err(TxManagerError::SendTimeout))
+            && !has_nonce_override
+            && send_state.has_published()
     }
 
     /// Drives a signed transaction from publication through mempool to onchain
@@ -1058,25 +1060,25 @@ where
         &self,
         candidate: &TxCandidate,
         send_state: &Arc<SendState>,
-        nonce_override: Option<u64>,
+        nonce_override: Option<NonceLease>,
     ) -> TxManagerResult<ConfirmedTx> {
-        // Initial transaction preparation. prepare() is NOT cancellation-safe,
-        // so it runs to completion before entering the select loop.
+        // Initial transaction preparation runs before entering the select loop.
         // The returned PreparedTx carries the actual on-wire fees, eliminating
         // the need for a separate suggest_gas_price_caps() call.
         // A revert is only an error here. During a fee bump it usually means a published
         // version already executed, and `try_fee_bump` reports it as a warning.
-        let prepared = self
-            .prepare_with_initial_caps(candidate, None, None, nonce_override, None)
+        let override_nonce = nonce_override.as_ref().map(NonceLease::nonce);
+        let (prepared, assigned_lease) = self
+            .prepare_with_initial_caps(candidate, None, None, override_nonce, None)
             .await
             .inspect_err(|error| {
                 if matches!(error, TxManagerError::ExecutionReverted { .. }) {
                     error!(error = %error, "gas estimation reverted");
                 }
             })?;
-        send_state.record_assigned_nonce(prepared.nonce);
+        let mut lease = nonce_override.or(assigned_lease);
         let (prepared, tx_hash) =
-            self.publish_version(candidate, send_state, prepared, None).await?;
+            self.publish_version(candidate, send_state, prepared, None, &mut lease).await?;
         let mut bump = BumpState::new(prepared, tx_hash);
 
         // Receipt delivery channel — mpsc because fee bumps may spawn
@@ -1107,8 +1109,8 @@ where
                 break confirmed;
             }
 
-            // Preparation is not cancellation-safe, so fee bump work must run
-            // to completion outside the select block.
+            // Run fee bump work outside the select block so a concurrent tick or
+            // receipt check does not cancel an in-progress replacement mid-flight.
             tokio::select! {
                 biased;
                 result = receipt_rx.recv() => {
@@ -1235,10 +1237,12 @@ where
                 None,
             )
             .await?
+            .0
         };
 
-        let (prepared, new_hash) =
-            self.publish_version(candidate, send_state, prepared, Some(old.tx_hash)).await?;
+        let (prepared, new_hash) = self
+            .publish_version(candidate, send_state, prepared, Some(old.tx_hash), &mut None)
+            .await?;
 
         // Record the bump and log only after the transaction has been
         // successfully published to avoid inflating the count on failure.
@@ -1294,6 +1298,7 @@ where
         send_state: &SendState,
         mut prepared: PreparedTx,
         last_tx_hash: Option<B256>,
+        nonce_lease: &mut Option<NonceLease>,
     ) -> TxManagerResult<(PreparedTx, B256)> {
         let mut is_replacement = last_tx_hash.is_some();
         let mut remaining_retries = self.config.publish_max_retries;
@@ -1312,8 +1317,19 @@ where
             }
             is_retry = true;
             let result = match last_tx_hash {
-                Some(_) => self.publish_tx(send_state, &prepared.raw_tx, last_tx_hash).await,
-                None => self.publish_tx_with_nonce_retry(send_state, &prepared.raw_tx).await,
+                Some(_) => {
+                    self.publish_tx_with_lease(
+                        send_state,
+                        &prepared.raw_tx,
+                        last_tx_hash,
+                        &mut None,
+                    )
+                    .await
+                }
+                None => {
+                    self.publish_tx_with_nonce_retry(send_state, &prepared.raw_tx, nonce_lease)
+                        .await
+                }
             };
             // The hash of this version, also when the node already knows it: `publish_tx`
             // then returns the hash of the previous version.
@@ -1394,6 +1410,7 @@ where
             old.sidecar.clone(),
         )
         .await
+        .map(|(prepared, _)| prepared)
     }
 
     /// Publishes the initial transaction, retrying a transient nonce gap.
@@ -1406,6 +1423,7 @@ where
         &self,
         send_state: &SendState,
         raw_tx: &Bytes,
+        nonce_lease: &mut Option<NonceLease>,
     ) -> TxManagerResult<B256> {
         let mut remaining_retries = self.config.publish_max_retries;
         let mut is_retry = false;
@@ -1417,7 +1435,7 @@ where
                 return Err(err);
             }
 
-            match self.publish_tx(send_state, raw_tx, None).await {
+            match self.publish_tx_with_lease(send_state, raw_tx, None, nonce_lease).await {
                 Ok(tx_hash) => return Ok(tx_hash),
                 Err(TxManagerError::NonceTooHigh) if remaining_retries > 0 => {
                     remaining_retries -= 1;
@@ -1463,6 +1481,12 @@ where
     /// response only logs a warning; only a transport failure, a timeout, an invalid
     /// response envelope, or a JSON-RPC error response is a publication error.
     ///
+    /// # Cancellation safety
+    ///
+    /// Dropping this future while `eth_sendRawTransaction` is in flight calls
+    /// [`SendState::record_publish`] so callers do not reuse a nonce whose
+    /// broadcast may already have reached the node.
+    ///
     /// # Errors
     ///
     /// Returns [`TxManagerError::NoAnswer`] when the publish timed out or failed in
@@ -1475,6 +1499,16 @@ where
         raw_tx: &Bytes,
         last_tx_hash: Option<B256>,
     ) -> TxManagerResult<B256> {
+        self.publish_tx_with_lease(send_state, raw_tx, last_tx_hash, &mut None).await
+    }
+
+    async fn publish_tx_with_lease(
+        &self,
+        send_state: &SendState,
+        raw_tx: &Bytes,
+        last_tx_hash: Option<B256>,
+        nonce_lease: &mut Option<NonceLease>,
+    ) -> TxManagerResult<B256> {
         let local_tx_hash = match TxEnvelope::decode_2718_exact(raw_tx) {
             Ok(envelope) => *envelope.tx_hash(),
             Err(error) => {
@@ -1483,6 +1517,9 @@ where
                 keccak256(raw_tx)
             }
         };
+        // Take the lease before awaiting `eth_sendRawTransaction` so dropping
+        // this future mid-flight commits the nonce and marks `has_published`.
+        let publish_guard = PublishGuard::new(send_state, nonce_lease.take());
         // Decode the result separately so invalid response envelopes remain publication errors.
         let result = RuntimeTimeout::run(
             &self.runtime,
@@ -1495,6 +1532,7 @@ where
 
         match result {
             Ok(Ok(response)) => {
+                publish_guard.commit_lease();
                 match serde_json::from_value::<B256>(response) {
                     Ok(rpc_tx_hash) if rpc_tx_hash != local_tx_hash => {
                         warn!(
@@ -1516,6 +1554,7 @@ where
                 return Ok(local_tx_hash);
             }
             Ok(Err(e)) if RpcErrorClassifier::is_unanswered(&e) => {
+                publish_guard.commit_lease();
                 self.metrics.record_rpc_error();
             }
             Ok(Err(e)) => {
@@ -1528,12 +1567,26 @@ where
                     && send_state.has_published()
                     && let Some(hash) = last_tx_hash
                 {
+                    publish_guard.commit_lease();
                     send_state.record_publish();
                     info!(tx_hash = %hash, "transaction already known in mempool, treating as success");
                     return Ok(hash);
                 }
 
                 send_state.process_send_error(&classified);
+                // Restore the lease only when the rejection proves the nonce is neither
+                // already on chain (`NonceTooLow`) nor already occupied in the mempool
+                // (`AlreadyKnown`, `ReplacementUnderpriced`).
+                if matches!(
+                    classified,
+                    TxManagerError::NonceTooLow
+                        | TxManagerError::AlreadyKnown
+                        | TxManagerError::ReplacementUnderpriced
+                ) {
+                    publish_guard.commit_lease();
+                } else {
+                    publish_guard.restore(nonce_lease);
+                }
                 if classified.is_rpc_error() {
                     self.metrics.record_publish_error();
                 }
@@ -1552,7 +1605,10 @@ where
 
                 return Err(classified);
             }
-            Err(_) => self.metrics.record_rpc_error(),
+            Err(_) => {
+                publish_guard.commit_lease();
+                self.metrics.record_rpc_error();
+            }
         }
 
         // Without an answer, the node may have received the transaction. Its nonce
@@ -1868,6 +1924,11 @@ where
 
     async fn send_async(&self, candidate: TxCandidate) -> SendHandle {
         let (tx, rx) = oneshot::channel();
+
+        if self.is_closed() {
+            let _ = tx.send(Err(TxManagerError::ChannelClosed));
+            return SendHandle::new(rx);
+        }
 
         // Reserve nonce BEFORE spawning to guarantee call-order assignment.
         // Two sequential `send_async()` calls will receive monotonically
@@ -2360,7 +2421,7 @@ mod tests {
         let send_state = SendState::new(3).expect("should construct send state");
 
         let hash = manager
-            .publish_tx_with_nonce_retry(&send_state, &raw_tx)
+            .publish_tx_with_nonce_retry(&send_state, &raw_tx, &mut None)
             .await
             .expect("nonce-too-high publication should be retried");
 
@@ -2396,7 +2457,11 @@ mod tests {
         });
 
         let err = manager
-            .publish_tx_with_nonce_retry(&send_state, &signed_eip1559().encoded_2718().into())
+            .publish_tx_with_nonce_retry(
+                &send_state,
+                &signed_eip1559().encoded_2718().into(),
+                &mut None,
+            )
             .await
             .expect_err("closed manager must not retry publication");
         assert_eq!(err, TxManagerError::ChannelClosed);
@@ -2434,7 +2499,7 @@ mod tests {
             let send_state = SendState::new(3).expect("should construct send state");
 
             let hash = manager
-                .publish_tx_with_nonce_retry(&send_state, &raw_tx)
+                .publish_tx_with_nonce_retry(&send_state, &raw_tx, &mut None)
                 .await
                 .expect("injected runtime should drive the nonce-too-high retry");
 
@@ -2473,7 +2538,11 @@ mod tests {
             send_state.set_runtime_mempool_deadline(ctx.now() + Duration::from_secs(1));
 
             let err = manager
-                .publish_tx_with_nonce_retry(&send_state, &signed_eip1559().encoded_2718().into())
+                .publish_tx_with_nonce_retry(
+                    &send_state,
+                    &signed_eip1559().encoded_2718().into(),
+                    &mut None,
+                )
                 .await
                 .expect_err("retry must not publish after the mempool deadline");
 
@@ -3330,6 +3399,7 @@ mod tests {
     struct LosingPublishAnswers {
         inner: MockTransport,
         lost: &'static [usize],
+        hang: bool,
         publishes: Arc<AtomicUsize>,
     }
 
@@ -3339,6 +3409,18 @@ mod tests {
             let transport = Self {
                 inner: MockTransport::new(asserter.clone()),
                 lost,
+                hang: false,
+                publishes: Arc::default(),
+            };
+            RootProvider::new(RpcClient::new(transport, true))
+        }
+
+        /// A provider over `asserter` whose publishes in `lost` hang without answering.
+        fn hanging_provider(asserter: &Asserter, lost: &'static [usize]) -> RootProvider {
+            let transport = Self {
+                inner: MockTransport::new(asserter.clone()),
+                lost,
+                hang: true,
                 publishes: Arc::default(),
             };
             RootProvider::new(RpcClient::new(transport, true))
@@ -3358,6 +3440,9 @@ mod tests {
             if request.method_names().any(|method| method == "eth_sendRawTransaction")
                 && self.lost.contains(&self.publishes.fetch_add(1, Ordering::SeqCst))
             {
+                if self.hang {
+                    return Box::pin(std::future::pending());
+                }
                 return Box::pin(async { Err(TransportErrorKind::custom_str("connection reset")) });
             }
             self.inner.call(request)
@@ -3642,82 +3727,253 @@ mod tests {
     // ── should_reset_nonce_on_send_error ───────────────────────────────
 
     #[rstest]
-    #[case::error_before_first_publish(false, Err(TxManagerError::SendTimeout), None, true)]
-    #[case::non_timeout_error_after_publish(true, Err(TxManagerError::ChannelClosed), None, false)]
-    #[case::timeout_after_publish(true, Err(TxManagerError::SendTimeout), None, true)]
-    #[case::success(false, Ok(()), None, false)]
-    #[case::nonce_too_high_no_override(false, Err(TxManagerError::NonceTooHigh), None, true)]
-    #[case::nonce_too_high_with_override(false, Err(TxManagerError::NonceTooHigh), Some(42), false)]
-    #[case::nonce_override_timeout(false, Err(TxManagerError::SendTimeout), Some(42), false)]
+    #[case::timeout_before_first_publish(false, Err(TxManagerError::SendTimeout), false, false)]
+    #[case::non_timeout_error_after_publish(true, Err(TxManagerError::ChannelClosed), false, false)]
+    #[case::timeout_after_publish(true, Err(TxManagerError::SendTimeout), false, true)]
+    #[case::success(false, Ok(()), false, false)]
+    #[case::nonce_too_high_no_override(false, Err(TxManagerError::NonceTooHigh), false, false)]
+    #[case::nonce_too_high_with_override(false, Err(TxManagerError::NonceTooHigh), true, false)]
+    #[case::nonce_override_timeout(false, Err(TxManagerError::SendTimeout), true, false)]
     #[case::nonce_override_pre_publish_error(
         false,
         Err(TxManagerError::ChannelClosed),
-        Some(42),
+        true,
         false
     )]
     fn should_reset_nonce_on_send_error(
         #[case] has_publish: bool,
         #[case] result: crate::TxManagerResult<()>,
-        #[case] nonce_override: Option<u64>,
+        #[case] has_nonce_override: bool,
         #[case] expected: bool,
     ) {
         let send_state = crate::SendState::new(3).expect("should create send state");
         if has_publish {
-            // Publishing is only reachable once a nonce has been signed.
-            send_state.record_assigned_nonce(0);
             send_state.record_publish();
         }
         assert_eq!(
             SimpleTxManager::<RootProvider>::should_reset_nonce_on_send_error(
                 &result,
                 &send_state,
-                nonce_override,
+                has_nonce_override,
             ),
             expected,
         );
+    }
+
+    /// Rejections proving the nonce is already on chain or in the mempool must
+    /// commit the lease instead of returning it for reuse.
+    #[rstest]
+    #[case::nonce_too_low("nonce too low", TxManagerError::NonceTooLow)]
+    #[case::already_known("already known", TxManagerError::AlreadyKnown)]
+    #[case::replacement_underpriced(
+        "replacement transaction underpriced",
+        TxManagerError::ReplacementUnderpriced
+    )]
+    #[tokio::test]
+    async fn occupied_nonce_rejections_commit_lease_without_recycling(
+        #[case] rpc_error: &'static str,
+        #[case] expected_error: TxManagerError,
+    ) {
+        let asserter = Asserter::new();
+        asserter.push_success(&1u64); // chain_id
+        asserter.push_success(&0u64); // get_transaction_count
+        asserter.push_failure_msg(rpc_error); // eth_sendRawTransaction
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter);
+        let wallet = EthereumWallet::from(PrivateKeySigner::random());
+        let manager = SimpleTxManager::from_wallet(
+            provider,
+            wallet,
+            TxManagerConfig::default(),
+            1,
+            Arc::new(NoopTxMetrics),
+        )
+        .await
+        .expect("should construct manager");
+        let send_state = SendState::new(3).expect("should construct send state");
+        let mut lease = Some(manager.nonce_manager().next_nonce().await.unwrap());
+        let raw_tx: Bytes = signed_eip1559().encoded_2718().into();
+
+        let err = manager
+            .publish_tx_with_lease(&send_state, &raw_tx, None, &mut lease)
+            .await
+            .expect_err("initial publish should fail");
+        assert_eq!(err, expected_error);
+        assert!(lease.is_none(), "lease must be committed on {expected_error:?}");
+        assert!(!send_state.has_published());
+        assert_eq!(manager.nonce_manager().next_nonce().await.unwrap().commit(), 1);
+    }
+
+    /// Timing out `send()` before publishing returns its nonce without rewinding
+    /// concurrent allocations, while timing out `send_async()` during an in-flight
+    /// `eth_sendRawTransaction` keeps its reserved nonce committed.
+    #[test]
+    fn send_timeout_respects_publish_boundary() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let mut block: Block = Block::default();
+            block.header.base_fee_per_gas = Some(1_000_000_000);
+            let asserter = Asserter::new();
+            asserter.push_success(&1u64); // chain_id
+            asserter.push_success(&0u64); // send_async reserve_nonce (0)
+            asserter.push_success(&1_000_000_000u128); // tip cap
+            asserter.push_success(&Some(&block)); // latest block
+            asserter.push_success(&21_000u64); // estimate_gas
+            asserter.push_success(&1_000_000_000u128); // second send tip cap
+            asserter.push_success(&Some(&block)); // second send latest block
+            asserter.push_success(&21_000u64); // second send estimate_gas
+            asserter.push_failure_msg("nonce too high"); // second send retries until timeout
+
+            let provider = LosingPublishAnswers::hanging_provider(&asserter, &[0]);
+            let wallet = EthereumWallet::from(PrivateKeySigner::random());
+            let config = TxManagerConfig {
+                tx_send_timeout: Duration::from_secs(5),
+                network_timeout: Duration::from_secs(60),
+                publish_max_retries: 1,
+                publish_retry_delay: Duration::from_secs(30),
+                ..TxManagerConfig::default()
+            };
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx.clone(),
+                provider,
+                wallet,
+                config,
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager");
+            let candidate = TxCandidate { to: Some(Address::ZERO), ..Default::default() };
+
+            // send_async hangs in eth_sendRawTransaction and times out: nonce 0 stays committed.
+            let handle = manager.send_async(candidate.clone()).await;
+            assert_eq!(handle.await, Err(TxManagerError::SendTimeout));
+            assert_eq!(manager.nonce_manager().next_nonce().await.unwrap().nonce(), 1);
+
+            // Start a send that gets nonce 1, hits NonceTooHigh, and enters retry sleep.
+            let mut timed_out_send = Box::pin(manager.send(candidate));
+            tokio::select! {
+                biased;
+                res = &mut timed_out_send => {
+                    panic!("send should sleep on retry before timing out, got {res:?}");
+                }
+                () = ctx.sleep(Duration::from_secs(1)) => {}
+            }
+            // Concurrent caller takes nonce 2 while nonce 1 is sleeping.
+            let live_2 = manager.nonce_manager().next_nonce().await.unwrap();
+            assert_eq!(live_2.nonce(), 2);
+
+            assert_eq!(timed_out_send.await, Err(TxManagerError::SendTimeout));
+            assert_eq!(
+                manager.nonce_manager().next_nonce().await.unwrap().commit(),
+                1,
+                "timed-out pre-publish send must return nonce 1",
+            );
+            assert_eq!(
+                manager.nonce_manager().next_nonce().await.unwrap().commit(),
+                3,
+                "timed-out send must not rewind past concurrent nonce 2",
+            );
+            live_2.commit();
+            assert!(asserter.read_q().is_empty());
+        });
     }
 
     #[test]
-    fn signed_send_nonce_is_recycled_instead_of_resetting_the_cache() {
-        let send_state = crate::SendState::new(3).expect("should create send state");
-        send_state.record_assigned_nonce(4);
-        let result = Err::<(), _>(TxManagerError::NonceTooHigh);
+    fn send_async_on_closed_manager_skips_nonce_reservation() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let asserter = Asserter::new();
+            asserter.push_success(&1u64); // chain_id
+            let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+            let wallet = EthereumWallet::from(PrivateKeySigner::random());
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx,
+                provider,
+                wallet,
+                TxManagerConfig::default(),
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager");
+            manager.close();
 
-        assert!(
-            !SimpleTxManager::<RootProvider>::should_reset_nonce_on_send_error(
-                &result,
-                &send_state,
-                None,
-            ),
-            "resetting would rewind the cache past a concurrent in-flight send nonce",
-        );
-        assert!(
-            SimpleTxManager::<RootProvider>::should_return_reserved_nonce(&result, &send_state),
-            "the signed but unpublished nonce must go back to the reuse pool",
-        );
+            let handle = manager.send_async(TxCandidate::default()).await;
+            assert_eq!(handle.await, Err(TxManagerError::ChannelClosed));
+            assert!(asserter.read_q().is_empty(), "closed send_async must not query chain nonce");
+        });
     }
 
+    /// Dropping an unpolled `send_tx` future carrying a pre-reserved lease must
+    /// return its nonce synchronously.
+    #[tokio::test]
+    async fn dropping_unpolled_send_tx_returns_reserved_lease() {
+        let asserter = Asserter::new();
+        asserter.push_success(&1u64); // chain_id
+        asserter.push_success(&0u64); // reserve_nonce
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter);
+        let wallet = EthereumWallet::from(PrivateKeySigner::random());
+        let manager = SimpleTxManager::from_wallet(
+            provider,
+            wallet,
+            TxManagerConfig::default(),
+            1,
+            Arc::new(NoopTxMetrics),
+        )
+        .await
+        .expect("should construct manager");
+
+        let lease = manager.nonce_manager().reserve_nonce().await.unwrap();
+        assert_eq!(lease.nonce(), 0);
+        let unpolled = manager.send_tx(TxCandidate::default(), Some(lease));
+        drop(unpolled);
+
+        assert_eq!(manager.nonce_manager().next_nonce().await.unwrap().commit(), 0);
+    }
+
+    #[cfg(feature = "kzg")]
+    /// Dropping a blob `send()` during a pre-publish retry sleep returns its nonce, whereas
+    /// dropping it during a post-`NoAnswer` retry sleep keeps the nonce committed.
     #[rstest]
-    #[case::pre_publish_error(false, Err(TxManagerError::Sign("fail".into())), true)]
-    #[case::after_publish(true, Err(TxManagerError::Sign("fail".into())), false)]
-    #[case::success(false, Ok(()), false)]
-    #[case::timeout_no_publish(false, Err(TxManagerError::SendTimeout), true)]
-    #[case::timeout_after_publish(true, Err(TxManagerError::SendTimeout), false)]
-    #[case::nonce_too_high(false, Err(TxManagerError::NonceTooHigh), true)]
-    #[case::nonce_too_low(false, Err(TxManagerError::NonceTooLow), false)]
-    fn should_return_reserved_nonce(
-        #[case] has_publish: bool,
-        #[case] result: crate::TxManagerResult<()>,
-        #[case] expected: bool,
+    #[case::pre_publish_rpc_retry_returns_nonce(false, 0)]
+    #[case::post_no_answer_retry_keeps_nonce(true, 1)]
+    fn blob_send_drop_during_retry_sleep_respects_publish_ambiguity(
+        #[case] lost_answer: bool,
+        #[case] expected_next_nonce: u64,
     ) {
-        let send_state = crate::SendState::new(3).expect("should create send state");
-        if has_publish {
-            send_state.record_publish();
-        }
-        assert_eq!(
-            SimpleTxManager::<RootProvider>::should_return_reserved_nonce(&result, &send_state,),
-            expected,
-        );
+        Runner::start(Config::seeded(0), move |ctx| async move {
+            let asserter = Asserter::new();
+            asserter.push_success(&1u64);
+            push_blob_pricing(&asserter);
+            asserter.push_success(&0u64);
+            if !lost_answer {
+                asserter.push_failure_msg("temporary rpc failure");
+            }
+            let mut metrics = blob_send_metrics();
+            metrics.expect_record_gas_bump().never();
+            metrics.expect_record_blob_tx_landed().never();
+            let lost_indices: &[usize] = if lost_answer { &[0] } else { &[] };
+            let mut manager = blob_manager(
+                &ctx,
+                LosingPublishAnswers::provider(&asserter, lost_indices),
+                (10_000_000, 10_000_000_000),
+                metrics,
+            )
+            .await;
+            manager.config.publish_max_retries = 1;
+            manager.config.publish_retry_delay = Duration::from_secs(60);
+
+            tokio::select! {
+                biased;
+                res = manager.send(blob_candidate()) => {
+                    panic!("blob send should sleep on retry before being dropped, got {res:?}")
+                }
+                () = ctx.sleep(Duration::from_secs(1)) => {}
+            }
+
+            let next = manager.nonce_manager().next_nonce().await.expect("should read next nonce");
+            assert_eq!(next.nonce(), expected_next_nonce);
+            next.commit();
+            assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+        });
     }
 
     #[tokio::test]
@@ -3735,10 +3991,13 @@ mod tests {
             raw_gas_fee_cap: 15_000_000_000_000,
         };
 
-        let prepared = manager
+        let (prepared, lease) = manager
             .prepare_with_initial_caps(&candidate, None, Some(caps), None, None)
             .await
             .expect("should prepare tx using supplied caps");
+        if let Some(lease) = lease {
+            lease.commit();
+        }
         let tx = decode_eip1559(&prepared);
 
         assert_eq!(tx.to, TxKind::Call(Address::with_last_byte(0x42)));
