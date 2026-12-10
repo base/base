@@ -44,6 +44,47 @@ use revm_inspectors::transfer::TransferInspector;
 
 use crate::{BaseEthApi, BaseEthApiError, eth::RpcNodeCore};
 
+/// Pins `BLOCKHASH` answers above the selected state to zero.
+///
+/// A block-number override can let `BLOCKHASH` reach blocks above the block whose state is being
+/// read. The historical state provider only sees those blocks once they are persisted, so hide
+/// them consistently, as for blocks that do not exist. Without this, the same request returns zero
+/// before the blocks are persisted and their canonical hashes afterwards.
+///
+/// Blocks at or below the state block keep resolving to their canonical hashes, and caller-
+/// supplied block hashes take precedence.
+#[derive(Debug)]
+struct HiddenBlockHashes(BTreeMap<u64, B256>);
+
+impl HiddenBlockHashes {
+    /// Returns the hashes to hide, given the selected state block, the effective call block and
+    /// the hashes the caller pinned explicitly.
+    fn new(state_block: u64, call_block: u64, pinned: Option<&BTreeMap<u64, B256>>) -> Self {
+        let first_hidden =
+            state_block.saturating_add(1).max(call_block.saturating_sub(BLOCK_HASH_HISTORY));
+        let hidden = (first_hidden..call_block)
+            .filter(|number| pinned.is_none_or(|pinned| !pinned.contains_key(number)))
+            .map(|number| (number, B256::ZERO))
+            .collect();
+        Self(hidden)
+    }
+
+    /// Applies the hidden hashes to `db`, keeping any hash the caller pinned.
+    fn apply<DB: OverrideBlockHashes>(self, db: &mut DB) {
+        db.override_block_hashes(self.0);
+    }
+
+    /// Merges the hidden hashes into `block_hash` so a later [`apply_block_overrides`] inserts
+    /// them without discarding the caller's own pins.
+    fn into_block_overrides(self, mut overrides: BlockOverrides) -> BlockOverrides {
+        let block_hash = overrides.block_hash.get_or_insert_with(BTreeMap::new);
+        for (number, hash) in self.0 {
+            block_hash.entry(number).or_insert(hash);
+        }
+        overrides
+    }
+}
+
 /// Rejects base fees that the execution environment cannot represent.
 fn ensure_base_fee_fits(overrides: Option<&BlockOverrides>) -> Result<(), EthApiError> {
     if overrides.and_then(|block| block.base_fee).is_some_and(|fee| fee > U256::from(u64::MAX)) {
@@ -338,11 +379,29 @@ where
         let (evm_env, at, forecast) = BasePendingForecast::evm_env_at(self, at).await?;
         self.spawn_blocking_io_fut(async move |this| {
             let state = this.state_at_block_id(at).await?;
-            let overrides = this.forecast_overrides(
+            let mut overrides = this.forecast_overrides(
                 forecast,
                 StateProviderDatabase::new((&state).into_evm_state_provider()),
                 overrides,
             )?;
+            // Mirror `transact_call_at`, so an estimate resolves `BLOCKHASH` the same way the call
+            // it estimates does. `estimate_gas_with` applies the block overrides itself, so carry
+            // the hidden hashes in them.
+            let state_block = evm_env.block_env.number().saturating_to::<u64>();
+            let overrides = match overrides.block.take() {
+                Some(block_overrides) => {
+                    let pinned = block_overrides.block_hash.as_ref();
+                    let call_block = block_overrides
+                        .number
+                        .map_or(state_block, |number| number.saturating_to::<u64>());
+                    let hidden = HiddenBlockHashes::new(state_block, call_block, pinned);
+                    EvmOverrides::new(
+                        overrides.state,
+                        Some(Box::new(hidden.into_block_overrides(*block_overrides))),
+                    )
+                }
+                None => overrides,
+            };
             EstimateCall::estimate_gas_with(
                 &this,
                 evm_env,
@@ -390,20 +449,8 @@ where
                 let (evm_env, tx_env) =
                     this.prepare_call_env(evm_env, request, &mut db, overrides)?;
                 let call_block = evm_env.block_env.number().saturating_to::<u64>();
-                // A block-number override can let `BLOCKHASH` reach blocks above the selected
-                // state. The historical state provider only sees those blocks once they are
-                // persisted, so hide them consistently, as for blocks that do not exist.
-                // Caller-supplied block hashes still take precedence.
-                let first_hidden = state_block
-                    .saturating_add(1)
-                    .max(call_block.saturating_sub(BLOCK_HASH_HISTORY));
-                let hidden: BTreeMap<u64, B256> = (first_hidden..call_block)
-                    .filter(|number| {
-                        pinned_hashes.as_ref().is_none_or(|pinned| !pinned.contains_key(number))
-                    })
-                    .map(|number| (number, B256::ZERO))
-                    .collect();
-                db.override_block_hashes(hidden);
+                HiddenBlockHashes::new(state_block, call_block, pinned_hashes.as_ref())
+                    .apply(&mut db);
                 this.transact(&mut db, evm_env, tx_env)
             })
             .await;
@@ -689,6 +736,95 @@ mod tests {
         let pinned = b256!("0x1111111111111111111111111111111111111111111111111111111111111111");
         let block_hashes = BTreeMap::from([(8, pinned)]);
         assert_eq!(historical_blockhash(8, Some(block_hashes)).await, pinned);
+    }
+
+    /// `BLOCKHASH(number)` reader that reverts when the hash is zero.
+    ///
+    /// PUSH1 0, CALLDATALOAD, BLOCKHASH, DUP1, PUSH1 13, JUMPI, PUSH1 0, PUSH1 0, REVERT,
+    /// JUMPDEST, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN.
+    const REVERT_IF_HIDDEN_READER: [u8; 22] = [
+        0x60, 0x00, 0x35, 0x40, 0x80, 0x60, 0x0d, 0x57, 0x60, 0x00, 0x60, 0x00, 0xfd, 0x5b, 0x60,
+        0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+    ];
+
+    /// Returns whether `eth_call` and `eth_estimateGas` agree on the `BLOCKHASH(number)` branch,
+    /// plus the call's own success, at block 5 with the block number overridden to 12.
+    async fn blockhash_branches(number: u64) -> (bool, bool) {
+        const READER: Address = address!("0x000000000000000000000000000000000000c0de");
+
+        let api = test_api();
+        for block in 0..=12 {
+            let header = SealedHeader::seal_slow(Header {
+                number: block,
+                gas_limit: 30_000_000,
+                ..Default::default()
+            });
+            api.provider().add_block(
+                header.hash(),
+                BaseBlock { header: header.unseal(), body: Default::default() },
+            );
+        }
+
+        let request = || -> BaseTransactionRequest {
+            TransactionRequest {
+                to: Some(READER.into()),
+                input: Bytes::from(B256::from(U256::from(number)).0).into(),
+                ..Default::default()
+            }
+            .into()
+        };
+        let state = || {
+            StateOverride::from_iter([(
+                READER,
+                AccountOverride {
+                    code: Some(Bytes::from_static(&REVERT_IF_HIDDEN_READER)),
+                    ..Default::default()
+                },
+            )])
+        };
+        let block =
+            || Box::new(BlockOverrides { number: Some(U256::from(12)), ..Default::default() });
+
+        let called = api
+            .transact_call_at(
+                request(),
+                BlockId::number(5),
+                EvmOverrides::new(Some(state()), Some(block())),
+            )
+            .await
+            .expect("historical eth_call must be handled");
+        let called_ok = called.result.is_success();
+
+        let estimated = EstimateCall::estimate_gas_at(
+            &api,
+            request(),
+            BlockId::number(5),
+            EvmOverrides::new(Some(state()), Some(block())),
+        )
+        .await;
+
+        (called_ok, estimated.is_ok())
+    }
+
+    /// `eth_estimateGas` resolves `BLOCKHASH` the same way `eth_call` does, so a gas estimate
+    /// takes the same branch as the call it estimates and does not flip when the blocks above the
+    /// state block are persisted.
+    #[tokio::test]
+    async fn historical_estimate_matches_call_blockhash() {
+        for number in [4_u64, 5, 8, 11] {
+            let (called_ok, estimated_ok) = blockhash_branches(number).await;
+            let expected_ok = number <= 5;
+            assert_eq!(
+                called_ok,
+                expected_ok,
+                "eth_call must see BLOCKHASH({number}) as {} at state block 5",
+                if expected_ok { "visible" } else { "hidden" }
+            );
+            assert_eq!(
+                estimated_ok, called_ok,
+                "eth_estimateGas and eth_call must agree on BLOCKHASH({number})"
+            );
+        }
     }
 
     /// Checks call validation before state loading at both literal boundary values.
