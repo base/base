@@ -846,36 +846,57 @@ async fn a_held_transaction_resubmitted_is_held_without_a_check() {
     stop(mempool, threads);
 }
 
-/// A check again refused by the rules removes the transaction, and so does one whose state
-/// read failed at the pool's head: the node serves state at its head, so the failure is a node
-/// fault, not a reason to keep a transaction nobody can check.
+/// A check again refused by the rules removes the transaction.
+#[tokio::test]
+async fn a_check_again_refused_by_the_rules_removes_the_transaction() {
+    let chain = chain(BaseUpgrade::Jovian);
+    let (mempool, threads) = start(&chain);
+    let carol = signer(2);
+    let deployed = transfer(&carol, 0, 2 * GWEI, GWEI);
+    assert_eq!(submit_one(&mempool, &deployed).await, Verdict::Held);
+
+    // Code lands on Carol's account: her transaction is refused when checked again, and a
+    // resend is refused too.
+    let carol_address = carol.address();
+    let deployment = chain.child(chain.tip_hash(), Vec::new(), move |state| {
+        state.set_code(carol_address, Bytes::from_static(&[0x60, 0x00]));
+    });
+    advance(&mempool, &chain, deployment);
+    wait_for("the contract's transaction to leave", || status(&mempool, &deployed).is_none());
+    assert!(matches!(submit_one(&mempool, &deployed).await, Verdict::Final(_)));
+    stop(mempool, threads);
+}
+
+/// A check again whose state read failed at the pool's head removes the transaction: the node
+/// serves state at its head, so the failure is a node fault, not a reason to keep a transaction
+/// nobody can check. Its reservation ends with it, so once reads work again a resend is
+/// admitted.
 #[tokio::test]
 async fn a_failed_state_read_at_the_head_refuses_the_transaction_checked_again() {
     let (chain, mempool, threads) = failing();
-    let (alice, carol) = (signer(0), signer(2));
+    let alice = signer(0);
     let delegated = transfer(&alice, 0, 2 * GWEI, GWEI);
-    let deployed = transfer(&carol, 0, 2 * GWEI, GWEI);
-    let txs = vec![delegated.clone(), deployed.clone()];
-    assert_eq!(mempool.submit(txs).await, vec![Verdict::Held; 2]);
+    assert_eq!(submit_one(&mempool, &delegated).await, Verdict::Held);
 
-    // Code lands on Carol's account: her transaction is refused when checked again.
-    let carol_address = carol.address();
-    let deployment = chain.inner.child(chain.inner.tip_hash(), Vec::new(), move |state| {
-        state.set_code(carol_address, Bytes::from_static(&[0x60, 0x00]));
-    });
-    advance(&mempool, &chain.inner, deployment);
-    wait_for("the contract's transaction to leave", || status(&mempool, &deployed).is_none());
-
-    // A delegation lands on Alice's account while state reads fail.
+    // A delegation lands on Alice's account while state reads fail: hers is the only check.
     chain.failing.store(true, Ordering::Relaxed);
     let alice_address = alice.address();
     let delegation = [&[0xef, 0x01, 0x00][..], CONTRACT.as_slice()].concat();
-    let block = chain.inner.child(deployment, Vec::new(), move |state| {
+    let block = chain.inner.child(chain.inner.tip_hash(), Vec::new(), move |state| {
         state.set_code(alice_address, delegation.into());
     });
     advance(&mempool, &chain.inner, block);
     wait_for("the failed check again", || chain.failures.load(Ordering::Relaxed) == 1);
     assert_eq!(status(&mempool, &delegated), None);
+    chain.failing.store(false, Ordering::Relaxed);
+
+    // The resend is held unadmitted until the failed check comes back, then admitted.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while status(&mempool, &delegated).is_none() {
+        assert!(Instant::now() < deadline, "timed out waiting for the resend to be admitted");
+        assert_eq!(submit_one(&mempool, &delegated).await, Verdict::Held);
+    }
+    assert_eq!(chain.failures.load(Ordering::Relaxed), 1, "only the check again failed");
     stop(mempool, threads);
 }
 
