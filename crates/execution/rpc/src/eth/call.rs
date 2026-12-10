@@ -13,7 +13,7 @@ use alloy_rpc_types_eth::{
 };
 use base_common_chains::{BaseFeature, Upgrades};
 use base_execution_chainspec::BaseChainSpec;
-use base_execution_evm::{BaseNextBlockEnvAttributes, BasePendingForecast};
+use base_execution_evm::{BaseNextBlockEnvAttributes, BasePendingForecast, HiddenBlockHashes};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_errors::RethError;
 use reth_evm::{ConfigureEvm, Evm, HaltReasonFor, execute::BlockBuilder};
@@ -38,52 +38,10 @@ use revm::{
     Database,
     context::Block,
     context_interface::{Cfg, result::ResultAndState},
-    primitives::BLOCK_HASH_HISTORY,
 };
 use revm_inspectors::transfer::TransferInspector;
 
 use crate::{BaseEthApi, BaseEthApiError, eth::RpcNodeCore};
-
-/// Pins `BLOCKHASH` answers above the selected state to zero.
-///
-/// A block-number override can let `BLOCKHASH` reach blocks above the block whose state is being
-/// read. The historical state provider only sees those blocks once they are persisted, so hide
-/// them consistently, as for blocks that do not exist. Without this, the same request returns zero
-/// before the blocks are persisted and their canonical hashes afterwards.
-///
-/// Blocks at or below the state block keep resolving to their canonical hashes, and caller-
-/// supplied block hashes take precedence.
-#[derive(Debug)]
-struct HiddenBlockHashes(BTreeMap<u64, B256>);
-
-impl HiddenBlockHashes {
-    /// Returns the hashes to hide, given the selected state block, the effective call block and
-    /// the hashes the caller pinned explicitly.
-    fn new(state_block: u64, call_block: u64, pinned: Option<&BTreeMap<u64, B256>>) -> Self {
-        let first_hidden =
-            state_block.saturating_add(1).max(call_block.saturating_sub(BLOCK_HASH_HISTORY));
-        let hidden = (first_hidden..call_block)
-            .filter(|number| pinned.is_none_or(|pinned| !pinned.contains_key(number)))
-            .map(|number| (number, B256::ZERO))
-            .collect();
-        Self(hidden)
-    }
-
-    /// Applies the hidden hashes to `db`, keeping any hash the caller pinned.
-    fn apply<DB: OverrideBlockHashes>(self, db: &mut DB) {
-        db.override_block_hashes(self.0);
-    }
-
-    /// Merges the hidden hashes into `block_hash` so a later [`apply_block_overrides`] inserts
-    /// them without discarding the caller's own pins.
-    fn into_block_overrides(self, mut overrides: BlockOverrides) -> BlockOverrides {
-        let block_hash = overrides.block_hash.get_or_insert_with(BTreeMap::new);
-        for (number, hash) in self.0 {
-            block_hash.entry(number).or_insert(hash);
-        }
-        overrides
-    }
-}
 
 /// Rejects base fees that the execution environment cannot represent.
 fn ensure_base_fee_fits(overrides: Option<&BlockOverrides>) -> Result<(), EthApiError> {
@@ -326,7 +284,7 @@ where
         block_number: Option<BlockId>,
         state_override: Option<StateOverride>,
     ) -> Result<AccessListResult, Self::Error> {
-        let (evm_env, at, forecast) =
+        let (evm_env, at, _, forecast) =
             BasePendingForecast::evm_env_at(self, block_number.unwrap_or_default()).await?;
         let state_override = if forecast.is_some() {
             self.spawn_with_state_at_block(at, move |this, db| {
@@ -376,7 +334,8 @@ where
         overrides: EvmOverrides,
     ) -> Result<U256, Self::Error> {
         ensure_base_fee_fits(overrides.block.as_deref())?;
-        let (evm_env, at, forecast) = BasePendingForecast::evm_env_at(self, at).await?;
+        let (evm_env, at, state_block, forecast) =
+            BasePendingForecast::evm_env_at(self, at).await?;
         self.spawn_blocking_io_fut(async move |this| {
             let state = this.state_at_block_id(at).await?;
             let mut overrides = this.forecast_overrides(
@@ -387,13 +346,13 @@ where
             // Mirror `transact_call_at`, so an estimate resolves `BLOCKHASH` the same way the call
             // it estimates does. `estimate_gas_with` applies the block overrides itself, so carry
             // the hidden hashes in them.
-            let state_block = evm_env.block_env.number().saturating_to::<u64>();
             let overrides = match overrides.block.take() {
                 Some(block_overrides) => {
                     let pinned = block_overrides.block_hash.as_ref();
                     let call_block = block_overrides
                         .number
-                        .map_or(state_block, |number| number.saturating_to::<u64>());
+                        .unwrap_or_else(|| evm_env.block_env.number())
+                        .saturating_to::<u64>();
                     let hidden = HiddenBlockHashes::new(state_block, call_block, pinned);
                     EvmOverrides::new(
                         overrides.state,
@@ -435,7 +394,8 @@ where
             self.acquire_owned_blocking_io().await.map_err(|_| EthApiError::InternalEthError)?;
         let guard = CancelOnDrop::default();
         let cancel = guard.clone();
-        let (evm_env, at, forecast) = BasePendingForecast::evm_env_at(self, at).await?;
+        let (evm_env, at, state_block, forecast) =
+            BasePendingForecast::evm_env_at(self, at).await?;
         let result = self
             .spawn_with_state_at_block(at, move |this, mut db| {
                 let _permit = permit;
@@ -443,7 +403,6 @@ where
                     return Err(EthApiError::InternalEthError.into());
                 }
                 let overrides = this.forecast_overrides(forecast, &mut db, overrides)?;
-                let state_block = evm_env.block_env.number().saturating_to::<u64>();
                 let pinned_hashes =
                     overrides.block.as_ref().and_then(|block| block.block_hash.clone());
                 let (evm_env, tx_env) =
@@ -825,6 +784,38 @@ mod tests {
                 "eth_estimateGas and eth_call must agree on BLOCKHASH({number})"
             );
         }
+    }
+
+    /// `pending` derived from latest reads latest's state, one block below its environment, so
+    /// `BLOCKHASH` hiding starts at the successor. Historical blocks read their own state.
+    #[tokio::test]
+    async fn state_block_follows_the_resolved_state() {
+        let api = test_api();
+        let mut latest = B256::ZERO;
+        for block in 0..=12 {
+            let header = SealedHeader::seal_slow(Header {
+                number: block,
+                gas_limit: 30_000_000,
+                ..Default::default()
+            });
+            latest = header.hash();
+            api.provider().add_block(
+                header.hash(),
+                BaseBlock { header: header.unseal(), body: Default::default() },
+            );
+        }
+
+        let (evm_env, at, state_block, _) =
+            BasePendingForecast::evm_env_at(&api, BlockId::pending()).await.unwrap();
+        assert_eq!(at, BlockId::hash(latest), "pending must read latest's state");
+        assert_eq!(state_block, 12, "pending state block must be latest");
+        assert_eq!(evm_env.block_env.number(), U256::from(13), "pending must run as successor");
+
+        let (evm_env, _, state_block, forecast) =
+            BasePendingForecast::evm_env_at(&api, BlockId::number(5)).await.unwrap();
+        assert_eq!(state_block, 5, "historical state block must be the selected block");
+        assert_eq!(evm_env.block_env.number(), U256::from(5));
+        assert!(forecast.is_none(), "historical calls must not forecast");
     }
 
     /// Checks call validation before state loading at both literal boundary values.

@@ -13,7 +13,7 @@ use base_common_evm::{BaseTransaction as BaseRevm, TxBaseExecutionMode};
 use base_common_rpc_types::{BaseRpcTypes, BaseTransactionRequest};
 use base_execution_base_tx::NonceValidator;
 use base_execution_chainspec::BaseChainSpec;
-use base_execution_evm::{BaseNextBlockEnvAttributes, BasePendingForecast};
+use base_execution_evm::{BaseNextBlockEnvAttributes, BasePendingForecast, HiddenBlockHashes};
 use jsonrpsee_types::{ErrorObjectOwned, error::INVALID_PARAMS_CODE};
 use reth_chainspec::ChainSpecProvider;
 use reth_errors::RethError;
@@ -183,7 +183,8 @@ impl TxBaseGasEstimator {
             .acquire_owned_blocking_io()
             .await
             .map_err(|_| Eth::Error::from_eth_err(EthApiError::InternalEthError))?;
-        let (evm_env, at, forecast) = BasePendingForecast::evm_env_at(eth_api, block_id).await?;
+        let (evm_env, at, state_block, forecast) =
+            BasePendingForecast::evm_env_at(eth_api, block_id).await?;
         let chain_id = evm_env.cfg_env.chain_id;
         // Bound execution like standard `eth_estimateGas`: the request's `gas`,
         // or the default when omitted, never exceeds the block gas limit, the
@@ -227,9 +228,13 @@ impl TxBaseGasEstimator {
                 let mut evm_env = evm_env;
                 // Block overrides first (mutating the block env), then state, so
                 // the simulation matches the standard call path's ordering.
+                let pinned = overrides.block.as_ref().and_then(|block| block.block_hash.clone());
                 if let Some(block) = overrides.block.take() {
                     apply_block_overrides(*block, &mut db, &mut evm_env.block_env);
                 }
+                // Resolve `BLOCKHASH` above the state block as the standard call does.
+                let call_block = evm_env.block_env.number.saturating_to::<u64>();
+                HiddenBlockHashes::new(state_block, call_block, pinned.as_ref()).apply(&mut db);
                 if let Some(forecast) = forecast {
                     overrides = forecast
                         .state_overrides(this.provider().chain_spec().as_ref(), &mut db, overrides)

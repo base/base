@@ -10,6 +10,11 @@
 
 extern crate alloc;
 
+#[cfg(feature = "rpc")]
+mod block_hashes;
+#[cfg(feature = "rpc")]
+pub use block_hashes::HiddenBlockHashes;
+
 mod build;
 pub use build::BaseBlockAssembler;
 
