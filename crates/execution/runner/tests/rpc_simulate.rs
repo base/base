@@ -179,3 +179,55 @@ async fn simulation_da_footprint_scales_with_calldata() -> eyre::Result<()> {
     assert!(large > small, "large calldata blobGasUsed {large} must exceed {small}");
     Ok(())
 }
+
+#[tokio::test]
+async fn simulation_precompile_move_keeps_fork_warm_set() -> eyre::Result<()> {
+    let harness = TestHarness::builder().build().await?;
+    let client = harness.rpc_client()?;
+    let probe = "0x00000000000000000000000000000000000000aa";
+    let ecrecover = "0x0000000000000000000000000000000000000001";
+    let destination = "0x000000000000000000000000000000000000dd01";
+    // Returns the gas of one empty-input STATICCALL to the calldata address plus 19 gas of
+    // surrounding opcodes.
+    let code = "0x5a5f5f5f5f5f355afa505a90035f5260205ff3";
+    let call = |target: &str| {
+        json!({
+            "from": Account::Alice.address(),
+            "to": probe,
+            "gas": "0x30d40",
+            "input": format!("0x{:0>64}", target.trim_start_matches("0x")),
+        })
+    };
+
+    for trace_transfers in [false, true] {
+        let response: Value = client
+            .request(
+                "eth_simulateV1",
+                json!([{
+                    "traceTransfers": trace_transfers,
+                    "blockStateCalls": [{
+                        "stateOverrides": {
+                            (probe): { "code": code },
+                            (ecrecover): { "movePrecompileToAddress": destination },
+                        },
+                        "calls": [call(destination), call(ecrecover), call(destination)],
+                    }],
+                }, "latest"]),
+            )
+            .await?;
+
+        let measured: Vec<u64> = response[0]["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|result| {
+                assert_eq!(result["status"], "0x1", "probe call must succeed: {result}");
+                let data = result["returnData"].as_str().unwrap().trim_start_matches("0x");
+                u64::from_str_radix(&data[data.len() - 16..], 16).unwrap()
+            })
+            .collect();
+        // Destination: cold access (2,600) plus ecrecover's 3,000. Source: warm access (100).
+        assert_eq!(measured, [19 + 2_600 + 3_000, 19 + 100, 19 + 2_600 + 3_000]);
+    }
+    Ok(())
+}
