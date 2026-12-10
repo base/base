@@ -17,7 +17,7 @@ use alloy_primitives::{Address, B256, U256, map::HashMap};
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{BasePooledTransaction, CoinbaseTip, DepositReceiptExt};
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
-use base_execution_base_tx::IntrinsicGas;
+use base_execution_base_tx::{IntrinsicGas, TxBaseGasSchedule};
 use base_mempool::{Key, LaneKey, Predicate, Standing, StorageSlot, Wakeable};
 use base_mempool_actor::{BuildAttributes, BuildView, Candidate, Mempool, Report, Waiters};
 use base_mempool_check::PooledTx;
@@ -278,6 +278,14 @@ where
         let block_number =
             builder.evm_mut().block().number().try_into().expect("block number must fit in u64");
         let block_timestamp = self.attributes().timestamp();
+        // No transaction needs less gas than the lowest intrinsic gas of any type: the EVM's base
+        // cost, or a Base transaction's base cost plus its sender's authentication.
+        let min_tx_gas = builder
+            .evm_mut()
+            .cfg_env()
+            .gas_params
+            .tx_base_stipend()
+            .min(TxBaseGasSchedule::AA_BASE_COST + TxBaseGasSchedule::K1_AUTH_COST);
 
         let parent = self.parent().hash();
         let attributes = self.mempool_attributes(builder);
@@ -315,6 +323,10 @@ where
                 break;
             }
             if can_finalize_early && self.cancel.is_finalization_requested() {
+                break;
+            }
+            // The block is full: no candidate left, Ready or woken, can fit.
+            if info.cumulative_gas_used.saturating_add(min_tx_gas) > block_gas_limit {
                 break;
             }
             let pooled = &candidate.tx;

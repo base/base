@@ -444,6 +444,45 @@ async fn once_on_what_a_full_block_leaves_out_joins_the_next() -> eyre::Result<(
     Ok(())
 }
 
+/// A block with less gas left than a transfer needs still takes a Base transaction that fits it:
+/// the walk stops only once no type of transaction can fit.
+#[tokio::test]
+async fn once_on_a_base_transaction_fills_the_gas_a_transfer_cannot() -> eyre::Result<()> {
+    // Below a transfer's 21k gas, above the Base transaction's sender floor (about 17.2k).
+    const BASE_TX_GAS: u64 = 21_000 - 1;
+    // The block must also hold the gas limit of the driver's L1 info deposit.
+    const FILLER_GAS: u64 = 210_000;
+    let node = node_config_with_chain_spec(chain_spec_with_upgrade(BaseUpgrade::Everest));
+    let (instance, _, _) =
+        instance_with(MempoolFlag::On, node, BuilderApiExtensionConfig::default()).await?;
+    let driver = instance.driver().await?;
+    let accounts = driver.fund_accounts(2, ONE_ETH).await?;
+    let system = driver.build_new_block().await?.header.gas_used;
+    let driver = driver.with_gas_limit(system + FILLER_GAS + BASE_TX_GAS);
+    // Init code that hits `INVALID` burns its whole gas limit and is still included.
+    let filler = driver.create_transaction().with_signer(&accounts[0]).with_create();
+    let filler = filler.with_input(Bytes::from_static(&[0xfe])).with_gas_limit(FILLER_GAS);
+    let mut txs = vec![filler.with_max_priority_fee_per_gas(3 * GWEI).build().await];
+    let signer = &accounts[1];
+    let tx = TxBase {
+        chain_id: driver.provider().get_chain_id().await?,
+        nonce_sequence: driver.provider().get_transaction_count(signer.address()).await?,
+        max_fee_per_gas: 10 * GWEI,
+        max_priority_fee_per_gas: GWEI,
+        gas_limit: BASE_TX_GAS,
+        calls: vec![vec![Call { to: signer.address(), value: U256::ZERO, data: Bytes::new() }]],
+        ..TxBase::default()
+    };
+    let auth = signer.sign_hash_sync(&tx.sender_signature_hash())?;
+    let signed = TxBaseSigned::new(tx, auth.as_bytes().to_vec().into(), Bytes::new());
+    txs.push(Recovered::new_unchecked(signed.into(), signer.address()));
+    let hashes = submit(&driver, txs.iter().map(|tx| (tx, Vec::new())).collect()).await?;
+
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), hashes);
+    Ok(())
+}
+
 /// A transaction waiting on a balance joins the block right after the transfer that meets its
 /// condition, ahead of a better-paying transaction it outbids.
 #[tokio::test]
