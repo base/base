@@ -2160,9 +2160,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         let on_tip = self.dormancy.tip.is_some_and(|tip| tip.hash == parent);
         match pre_selection.filter(|_| on_tip) {
             Some(transitions) => {
-                if self.dormancy.fences_writes() {
-                    self.dormancy.fence.get_mut().record_transitions(transitions);
-                }
+                self.dormancy.fence.get_mut().record_transitions(transitions);
                 let mut woken = self.dormancy.released_by(block_number);
                 woken.extend(self.dormancy.affected_by_transitions(transitions));
                 for hash in woken {
@@ -2214,7 +2212,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
 
     /// Takes at most `budget` queued transactions to classify against the
     /// state of canonical block `canonical`, leaving the rest queued. `None`
-    /// unless `canonical` is the tip and its pass has not ended. Only pooled transactions that are not
+    /// unless `canonical` is the tip. Only pooled transactions that are not
     /// dormant and could be are returned; the rest are dropped from the queue
     /// without counting against `budget`, so an empty result means the queue
     /// is empty.
@@ -2223,7 +2221,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         canonical: BlockNumHash,
         budget: usize,
     ) -> Option<Vec<Arc<ValidPoolTransaction<T>>>> {
-        if self.dormancy.tip != Some(canonical) || self.dormancy.classified_tip == Some(canonical) {
+        if self.dormancy.tip != Some(canonical) {
             return None;
         }
         let mut candidates = Vec::new();
@@ -2237,15 +2235,6 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             }
         }
         Some(candidates)
-    }
-
-    /// Ends the classification pass for canonical block `canonical` when it
-    /// is the tip: the pass installs nothing more, so the owning build's
-    /// writes are no longer fenced.
-    pub(crate) fn end_classification(&mut self, canonical: BlockNumHash) {
-        if self.dormancy.tip == Some(canonical) {
-            self.dormancy.classified_tip = Some(canonical);
-        }
     }
 
     /// Makes each of `dormant`, which a classification taken at `tip` found
@@ -2348,7 +2337,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         if self.dormancy.owner != Some(build) {
             return Vec::new();
         }
-        if self.dormancy.fences_writes() {
+        if self.dormancy.tip.is_some() {
             self.dormancy.fence.lock().record_state(state);
         }
         if self.dormancy.is_empty() {
@@ -4551,18 +4540,6 @@ mod tests {
             }
             pool.install_classification(tip, vec![(hash, slot_is_one())]);
             assert_eq!(pool.dormancy.is_dormant(&hash), dormant);
-        }
-
-        #[test]
-        fn once_the_tip_pass_ends_commits_are_not_fenced() {
-            let (mut pool, tip) = pool_with_tip();
-            pool.end_classification(tip);
-            let no_writes = TransitionState::default();
-            let build = pool.begin_build(tip.hash, 2, Some(&no_writes)).unwrap();
-
-            pool.observe_commit(build, &slots_written([SLOT]));
-
-            assert!(!pool.dormancy.fence.get_mut().voids(&slot_is_one()));
         }
 
         #[test]

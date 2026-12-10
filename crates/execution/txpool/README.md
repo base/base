@@ -240,9 +240,8 @@ rolled out.
   owning build had parked it, unless the tip changed or was discarded since the pass started, or
   the owning build wrote a location the predicate reads (touching an account counts as writing its
   balance and nonce). Past `DORMANCY_FENCE_CAPACITY` written locations every location counts as
-  written, so the pass installs nothing. Once the tip's pass ends, at once if the queue is empty,
-  nothing more installs for that tip, even from a later pass, and the owning build stops recording
-  its writes. Every taken transaction leaves the queue, whether or not it became dormant; a build evaluates the rest. A transaction classified while a build owns the
+  written, so the pass installs nothing. Every taken transaction leaves the queue, whether or not
+  it became dormant; a build evaluates the rest. A transaction classified while a build owns the
   index may be in that build's snapshot, so that build's commits wake it to ready without offering
   it a second time.
 - **Wake by state.** A commit in the owning build wakes the dormant transactions whose blocking
