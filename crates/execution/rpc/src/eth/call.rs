@@ -16,7 +16,7 @@ use alloy_rpc_types_eth::{
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{BaseBlock, BasePrimitives, Predeploys};
 use base_execution_chainspec::BaseChainSpec;
-use base_execution_consensus::calculate_receipt_root_no_memo;
+use base_execution_consensus::calculate_receipt_root_and_logs_bloom;
 use base_execution_evm::{BaseNextBlockEnvAttributes, BasePendingForecast};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_errors::RethError;
@@ -95,11 +95,8 @@ fn split_transfer_logs<H>(
     let timestamp = result.block.header().timestamp();
     let (block, senders) = result.block.split();
     let (mut header, body) = <BaseBlock as reth_primitives_traits::Block>::split(block);
-    header.receipts_root =
-        calculate_receipt_root_no_memo(&stripped_receipts, chain_spec, timestamp);
-    header.logs_bloom = alloy_primitives::logs_bloom(
-        stripped_receipts.iter().flat_map(|receipt| receipt.as_receipt().logs.iter()),
-    );
+    (header.receipts_root, header.logs_bloom) =
+        calculate_receipt_root_and_logs_bloom(&stripped_receipts, chain_spec, timestamp);
 
     result.block = RecoveredBlock::new_sealed(SealedBlock::seal_parts(header, body), senders);
     result
