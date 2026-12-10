@@ -9,9 +9,10 @@
 
 pub use base_archive::{
     AccountChange, AccountInfo, ArchiveDomain, ArchiveError, ArchiveMetrics, ArchiveStateSession,
-    ArchivedBlock, ArchivedLog, ArchivedTransaction, BlockBody, BlockData, BlockSource,
-    BlockVerifier, ExportPreflight, HashLookup, HistoryExporter, HistoryReader, LocalAvailability,
-    LogFilter, NodeState, SegmentLoader, StorageChange,
+    ArchivedBlock, ArchivedLog, ArchivedTransaction, BackfillOutcome, BackfillRequest,
+    BackfillStats, BlockBody, BlockData, BlockSource, BlockVerifier, DEFAULT_BACKFILL_CONCURRENCY,
+    ExportPreflight, HashLookup, HistoryBackfiller, HistoryExporter, HistoryReader,
+    LocalAvailability, LogFilter, NodeState, SegmentLoader, StorageChange,
 };
 
 mod keys;
@@ -54,9 +55,9 @@ pub use archive::{
 
 mod publisher;
 pub use publisher::{
-    DEFAULT_EXPORT_BATCH_BLOCKS, DEFAULT_MAX_BATCH_BYTES, DEFAULT_MAX_BATCH_ROWS, MarkerCheck,
-    MarkerState, PublishOutcome, PublisherOptions, PutSize, RowsState, SegmentPublisher,
-    SegmentWrite, StepOutcome,
+    BackfillPlan, BatchLoading, DEFAULT_EXPORT_BATCH_BLOCKS, DEFAULT_MAX_BATCH_BYTES,
+    DEFAULT_MAX_BATCH_ROWS, MarkerCheck, MarkerState, PublishOutcome, PublisherOptions, PutSize,
+    RowAnchor, RowsState, SegmentPublisher, SegmentWrite, StepOutcome,
 };
 
 mod exporter;

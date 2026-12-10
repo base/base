@@ -1,17 +1,20 @@
 //! Live [`HistoryExporter`] implementation backed by [`SegmentPublisher`].
 
-use std::sync::Arc;
+use std::{ops::RangeInclusive, sync::Arc};
 
 use alloy_eips::BlockNumHash;
 use async_trait::async_trait;
-use base_archive::{ArchiveError, BlockSource, BlockVerifier, ExportPreflight, HistoryExporter};
+use base_archive::{
+    ArchiveError, BackfillOutcome, BackfillRequest, BlockSource, BlockVerifier, ExportPreflight,
+    HistoryBackfiller, HistoryExporter,
+};
 use futures::future::BoxFuture;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use crate::{
-    ArchiveConfig, ExowareArchive, ExowareStore, ProvisionOutcome, PublisherOptions,
-    SegmentPublisher,
+    ArchiveConfig, ArchiveStore, BackfillPlan, ExowareArchive, ExowareStore, ProvisionOutcome,
+    PublisherOptions, SegmentPublisher,
 };
 
 /// Live Exoware exporter implementing [`HistoryExporter`].
@@ -97,5 +100,45 @@ impl HistoryExporter for ExowareExporter {
         };
         info!(config = %publisher.config, "archive exporter started");
         publisher.run_until(shutdown).await
+    }
+}
+
+#[async_trait]
+impl HistoryBackfiller for ExowareExporter {
+    async fn plan_blocks(
+        &self,
+        request: &BackfillRequest,
+    ) -> Result<(u64, Option<RangeInclusive<u64>>), ArchiveError> {
+        let next = ExowareArchive::<ExowareStore>::highest_marker(&self.store.session())
+            .await?
+            .map_or(self.config.start_segment, |h| h.segment.saturating_add(1));
+        let plan = BackfillPlan::plan(request, &self.config, next)?;
+        let blocks = plan.source_segments().map(|segs| {
+            self.config.first_block(*segs.start())..=self.config.last_block(*segs.end())
+        });
+        Ok((next, blocks))
+    }
+
+    async fn backfill(
+        self: Box<Self>,
+        source: Arc<dyn BlockSource>,
+        request: BackfillRequest,
+        shutdown: BoxFuture<'static, ()>,
+    ) -> Result<BackfillOutcome, ArchiveError> {
+        let archive = ExowareArchive::new(Arc::clone(&self.store));
+        if self.provision {
+            match archive.provision(&self.config).await? {
+                ProvisionOutcome::Created => {
+                    info!(config = %self.config, "created archive config row")
+                }
+                ProvisionOutcome::AlreadyProvisioned => {
+                    info!(config = %self.config, "archive config row already provisioned")
+                }
+            }
+        }
+        let publisher =
+            SegmentPublisher::open(archive, source, self.verifier, self.config, self.options)
+                .await?;
+        publisher.backfill(request, shutdown).await
     }
 }

@@ -23,3 +23,4 @@ Default builds omit `base-archive-rpc` and `base-exoware-archive` completely. Ad
 - **`ProviderSource` & `RetentionCache`:** Reth provider adapter implementing `BlockSource` and `NodeState`, exact `LastFinalizedBlock` checking, and TTL-cached retention boundaries.
 - **`ArchiveExEx`:** Prune-hold `ExEx` releasing pruning up to the highest anchored archive head.
 - **`ArchiveExecutor`, `ArchiveStateProvider` & `ArchiveHistory`:** Dedicated `archive-exec` runtime and `PrunedHistory` hook bridging reth's `eth_call`, `eth_callMany`, `eth_simulateV1`, `trace_*`, and `debug_trace*` onto any backend's `ArchiveStateSession`.
+- **`ArchiveBackfill` & `ArchiveBackfillArgs`:** Backend-agnostic offline read-only datadir backfill driver verifying finalized height and unpruned source coverage before delegating to any backend's `HistoryBackfiller`.
