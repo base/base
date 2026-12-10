@@ -53,6 +53,10 @@ name = "journal"
 required-features = ["test-utils"]
 
 [[test]]
+name = "memory"
+required-features = ["test-utils"]
+
+[[test]]
 name = "metrics"
 required-features = ["test-utils", "metrics"]
 

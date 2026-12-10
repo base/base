@@ -2,17 +2,24 @@
 
 use alloy_primitives::{Address, B256, TxHash, U256};
 
-use crate::{Cond, CondRef, Key, LiveCond, Predicate, Prices};
+use crate::{Cond, Key, Predicate, Prices};
 
 /// Most user conditions one transaction may carry, after normalization: the pool numbers a
 /// transaction's conditions with a `u8`, its three built-in ones (base fee, window start and
 /// end) first. The builder RPC sets the bound users meet, well below this one.
 pub const MAX_CONDITIONS: usize = u8::MAX as usize + 1 - 3;
 
-/// Bytes one user condition holds in the pool beyond the transaction's encoding: its live state
-/// and its entry in the condition index. A transaction's size counts them, so the validity byte
-/// budget bounds the conditions the pool holds, and so the conditions a build can meet.
-pub const COND_BYTES: u32 = (size_of::<LiveCond>() + size_of::<(U256, CondRef)>()) as u32;
+/// Bytes one user condition holds in the mempool beyond the transaction's encoding. A
+/// transaction's size counts them, so the validity byte budget bounds the memory of the
+/// conditions the pool holds, and so the conditions a build can meet.
+///
+/// Measured, not derived: the mempool holding transactions with 63 conditions each takes 547
+/// bytes of heap per condition more than holding the same transactions without (the
+/// `memory` test of `base-mempool-actor`, which fails if a condition outgrows this). The
+/// predicate as the transaction carries it, the live condition and its index entry take 280 of
+/// them; the rest is the allocations around them. A benchmark of resident memory found 330-380
+/// bytes per condition with the system allocator; the heap count is the exact one.
+pub const COND_BYTES: u32 = 560;
 
 /// Fee terms are clamped to this bound before ranking. A fee per gas this high can never be
 /// funded, so the clamp changes no outcome, and it keeps every rank computation exact in `i128`.
