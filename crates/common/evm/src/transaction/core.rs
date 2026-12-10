@@ -421,7 +421,10 @@ impl FromTxWithEncoded<TxDeposit> for BaseTransaction<TxEnv> {
 #[cfg(test)]
 mod tests {
     use alloy_consensus::{SignableTransaction, Signed, TxEip7702};
-    use alloy_eips::{Encodable2718, eip7702::Authorization};
+    use alloy_eips::{
+        Encodable2718,
+        eip7702::{Authorization, SignedAuthorization, constants::SECP256K1N_HALF},
+    };
     use alloy_evm::Evm;
     use alloy_primitives::{Signature, address, bytes, keccak256};
     use base_common_consensus::{BaseTxEnvelope, Call, TxBase, TxBaseSigned};
@@ -605,5 +608,116 @@ mod tests {
         assert!(outcome.result.is_success(), "expected success, got {:?}", outcome.result);
         let code = outcome.state[&authority].info.code.as_ref().expect("authority has code");
         assert_eq!(code.eip7702_address(), Some(delegate));
+    }
+
+    /// The lazy authority recovery gives the same execution as alloy-evm's eager one, for
+    /// valid authorizations and for each way one fails: a parity above 1, a high `s`, another
+    /// chain, a nonce that does not match, the largest nonce. Same result (gas used, refund,
+    /// output), same state; and the env differs only in how the list carries its authorities.
+    #[cfg(feature = "std")]
+    #[test]
+    fn eip7702_lazy_recovery_executes_as_eager_recovery() {
+        fn address_of(key: &SigningKey) -> Address {
+            let point = key.verifying_key().to_encoded_point(false);
+            Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..])
+        }
+        fn sign(key: &SigningKey, hash: B256) -> Signature {
+            let (signature, recid) = key.sign_prehash_recoverable(hash.as_slice()).unwrap();
+            Signature::from_signature_and_parity(signature, recid.is_y_odd())
+        }
+        let delegate = address!("0x00000000000000000000000000000000000000dd");
+        let sender_key = SigningKey::from_slice(&[0x41; 32]).unwrap();
+        let keys: Vec<SigningKey> =
+            (0x50..0x57).map(|byte| SigningKey::from_slice(&[byte; 32]).unwrap()).collect();
+        let authorize = |key: &SigningKey, chain_id: u64, nonce: u64| {
+            let authorization =
+                Authorization { chain_id: U256::from(chain_id), address: delegate, nonce };
+            let signature = sign(key, authorization.signature_hash());
+            authorization.into_signed(signature)
+        };
+        let high_s = {
+            let low = authorize(&keys[2], 8453, 0);
+            let n = SECP256K1N_HALF * U256::from(2) + U256::from(1);
+            SignedAuthorization::new_unchecked(
+                low.inner().clone(),
+                1 - low.y_parity(),
+                low.r(),
+                n - low.s(),
+            )
+        };
+        let bad_parity = {
+            let valid = authorize(&keys[3], 8453, 0);
+            SignedAuthorization::new_unchecked(valid.inner().clone(), 2, valid.r(), valid.s())
+        };
+        let authorization_list = vec![
+            // Applied: an existing account on this chain, and a new one on any chain.
+            authorize(&keys[0], 8453, 0),
+            authorize(&keys[1], 0, 0),
+            high_s,
+            bad_parity,
+            authorize(&keys[4], 1, 0),
+            authorize(&keys[5], 8453, 7),
+            authorize(&keys[6], 8453, u64::MAX),
+        ];
+        let tx = TxEip7702 {
+            chain_id: 8453,
+            nonce: 0,
+            gas_limit: 500_000,
+            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: 1,
+            to: Address::repeat_byte(0xbb),
+            authorization_list,
+            ..Default::default()
+        };
+        let sender = address_of(&sender_key);
+        let signature = sign(&sender_key, tx.signature_hash());
+        let envelope = BaseTxEnvelope::Eip7702(Signed::new_unhashed(tx, signature));
+        let BaseTxEnvelope::Eip7702(signed) = &envelope else { unreachable!() };
+
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            sender,
+            AccountInfo { balance: U256::from(10u64).pow(U256::from(18u64)), ..Default::default() },
+        );
+        db.insert_account_info(
+            address_of(&keys[0]),
+            AccountInfo { balance: U256::from(1), ..Default::default() },
+        );
+        let execute = |upgrade: BaseUpgrade, tx: BaseTransaction<TxEnv>| {
+            Context::base()
+                .with_db(db.clone())
+                .with_cfg(CfgEnv::new_with_spec(BaseSpecId::new(upgrade)).with_chain_id(8453))
+                .with_block(BlockEnv { basefee: 1, ..Default::default() })
+                .build_with_inspector(NoOpInspector)
+                .transact_raw(tx)
+                .expect("EIP-7702 tx should execute")
+        };
+        let lazy = BaseTransaction::from_recovered_tx(&envelope, sender);
+        let eager =
+            BaseTransaction { base: TxEnv::from_recovered_tx(signed.tx(), sender), ..lazy.clone() };
+        let without_authorities =
+            |env: &TxEnv| TxEnv { authorization_list: Vec::new(), ..env.clone() };
+        assert_eq!(without_authorities(&lazy.base), without_authorities(&eager.base));
+
+        // Before Everest the refund lowers the gas used; from Everest the gas limit is billed.
+        for upgrade in [BaseUpgrade::Jovian, BaseUpgrade::Everest] {
+            let (lazy, eager) = (execute(upgrade, lazy.clone()), execute(upgrade, eager.clone()));
+
+            assert!(lazy.result.is_success(), "expected success, got {:?}", lazy.result);
+            assert_eq!(lazy.result, eager.result, "{upgrade:?}");
+            assert_eq!(lazy.state, eager.state, "{upgrade:?}");
+            let delegated = |key: &SigningKey| {
+                let account = lazy.state.get(&address_of(key))?;
+                account.info.code.as_ref()?.eip7702_address()
+            };
+            assert_eq!(
+                keys.iter().map(delegated).collect::<Vec<_>>(),
+                [Some(delegate), Some(delegate), None, None, None, None, None],
+                "{upgrade:?}"
+            );
+            if upgrade == BaseUpgrade::Jovian {
+                assert!(lazy.result.gas().final_refunded() > 0, "the existing authority refunds");
+            }
+        }
     }
 }
