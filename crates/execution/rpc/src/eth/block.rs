@@ -41,6 +41,8 @@ where
         Self: FullEthApiTypes,
     {
         let Some(block) = self.recovered_block(block_id).await? else { return Ok(None) };
+        #[cfg(feature = "pruned-history")]
+        self.clear_replay_block();
         let timestamp_ms = self.base_time_cache().insert_from_transactions(
             block.hash(),
             block.number(),
@@ -63,6 +65,8 @@ where
         Self: FullEthApiTypes,
     {
         let Some(block) = self.recovered_block(block_id).await? else { return Ok(None) };
+        #[cfg(feature = "pruned-history")]
+        self.clear_replay_block();
         let timestamp_ms = self.base_time_cache().insert_from_transactions(
             block.hash(),
             block.number(),
@@ -92,9 +96,21 @@ where
     ) -> Result<Option<Arc<RecoveredBlock<ProviderBlock<Self::Provider>>>>, Self::Error> {
         let block_id = self.normalize_block_id(block_id);
         let local = self.local_recovered_block(block_id).await;
-        let Some(hook) = self.block_fallback(&local) else { return local };
-        let Some((number, hash)) = self.canonical_block(block_id)? else { return local };
-        Self::pruned_block(&hook, number, hash).await?.map_or(local, |block| Ok(Some(block)))
+        let result = match self.block_fallback(&local) {
+            None => local,
+            Some(hook) => match self.canonical_block(block_id)? {
+                None => local,
+                Some((number, hash)) => Self::pruned_block(&hook, number, hash)
+                    .await?
+                    .map_or(local, |block| Ok(Some(block))),
+            },
+        };
+        if !block_id.is_pending()
+            && let Ok(Some(block)) = &result
+        {
+            self.record_replay_block(Arc::clone(block));
+        }
+        result
     }
 
     #[cfg(feature = "pruned-history")]
@@ -118,11 +134,21 @@ where
                 None => Ok(None),
             }
         };
-        let Some(hook) = self.block_fallback(&local) else { return local };
-        let Some((number, hash)) = self.canonical_block(block_id)? else { return local };
-        Self::pruned_block(&hook, number, hash)
-            .await?
-            .map_or(local, |block| Ok(Some((block, None))))
+        let result = match self.block_fallback(&local) {
+            None => local,
+            Some(hook) => match self.canonical_block(block_id)? {
+                None => local,
+                Some((number, hash)) => Self::pruned_block(&hook, number, hash)
+                    .await?
+                    .map_or(local, |block| Ok(Some((block, None)))),
+            },
+        };
+        if !block_id.is_pending()
+            && let Ok(Some((block, _))) = &result
+        {
+            self.record_replay_block(Arc::clone(block));
+        }
+        result
     }
 }
 

@@ -26,9 +26,9 @@ use tracing::{error, info};
 
 use crate::{
     ArchiveArgs, ArchiveBackend, ArchiveConverter, ArchiveEth, ArchiveEthApiServer, ArchiveExEx,
-    ArchiveExecutor, ArchiveHistory, ArchiveProvider, FeeHistoryLimits, LOG_FILTERS,
-    LocalRetention, NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL, NegativeTxCache,
-    ProviderSource, RECENT_BLOCKS, RetentionCache,
+    ArchiveExecutor, ArchiveHistory, ArchiveProvider, DEFAULT_MAX_SPECULATIVE_KEYS,
+    FeeHistoryLimits, LOG_FILTERS, LocalRetention, NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL,
+    NegativeTxCache, ProviderSource, RetentionCache,
 };
 
 /// How long a retention read is reused and a failed reader open fails fast.
@@ -211,8 +211,9 @@ impl BaseNodeExtension for ArchiveExtension {
                     lookup_pruning,
                     speculative_passes: speculation.active_passes(),
                     speculative_reads: Arc::new(Semaphore::new(speculation.reads)),
+                    speculative_queue: Arc::new(Semaphore::new(speculation.queue_capacity())),
                     speculative_runners: Arc::new(Semaphore::new(speculation.reads)),
-                    blocks: Arc::new(Mutex::new(LruCache::new(RECENT_BLOCKS))),
+                    speculative_max_keys: DEFAULT_MAX_SPECULATIVE_KEYS,
                     evm_config: BaseEvmConfig::base(Arc::clone(&chain_spec)),
                 }))
                 .map_err(|_| eyre::eyre!("pruned history hook already installed"))?;

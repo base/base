@@ -59,7 +59,7 @@ use revm_inspectors::transfer::TransferInspector;
 
 use crate::{BaseEthApi, BaseEthApiError, eth::RpcNodeCore};
 #[cfg(feature = "pruned-history")]
-use crate::{ExecutionKind, SpeculativePass};
+use crate::{ExecutionKind, SpeculativeCancelInspector, SpeculativePass};
 
 /// Rejects base fees that the execution environment cannot represent.
 fn ensure_base_fee_fits(overrides: Option<&BlockOverrides>) -> Result<(), EthApiError> {
@@ -520,8 +520,10 @@ where
                 // clones; only archived calls that launch speculative passes clone.
                 let shared = Arc::new((evm_env, request, overrides));
                 let pass_inputs = Arc::clone(&shared);
-                let pass: SpeculativePass<Self> =
-                    Arc::new(move |this: Self, mut db: StateCacheDb| {
+                let pass: SpeculativePass<Self> = Arc::new(
+                    move |this: Self,
+                          mut db: StateCacheDb,
+                          inspector: SpeculativeCancelInspector| {
                         let (evm_env, request, overrides) = pass_inputs.as_ref();
                         let Ok(overrides) =
                             this.forecast_overrides(forecast, &mut db, overrides.clone())
@@ -534,9 +536,10 @@ where
                             &mut db,
                             overrides,
                         ) {
-                            let _ = this.transact(&mut db, evm_env, tx_env);
+                            let _ = Trace::inspect(&this, &mut db, evm_env, tx_env, inspector);
                         }
-                    });
+                    },
+                );
                 let run = move |this: Self, mut db: StateCacheDb| {
                     let _permit = permit;
                     if cancel.is_cancelled() {

@@ -33,6 +33,15 @@ pub const DEFAULT_SPECULATIVE_READS: usize = 32;
 /// Default maximum speculative passes per execution.
 pub const DEFAULT_SPECULATIVE_PASSES: usize = 4;
 
+/// Ratio of node-wide queued speculative read tasks to concurrent store read permits.
+///
+/// Bounding the queue separately from concurrency prevents unbounded task spawning under load
+/// without dropping hot speculative reads merely because the concurrency semaphore is saturated.
+pub const SPECULATIVE_QUEUE_MULTIPLIER: usize = 64;
+
+/// Default per-execution cap on distinct state keys claimed for speculative read-ahead.
+pub const DEFAULT_MAX_SPECULATIVE_KEYS: usize = 4096;
+
 /// Speculative read-ahead configuration for historical EVM executions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpeculationConfig {
@@ -52,6 +61,11 @@ impl SpeculationConfig {
     /// Returns the effective pass cap (`0` if `reads == 0`).
     pub const fn active_passes(&self) -> usize {
         if self.reads == 0 { 0 } else { self.passes }
+    }
+
+    /// Returns the node-wide cap on queued and running speculative read tasks.
+    pub const fn queue_capacity(&self) -> usize {
+        self.reads.saturating_mul(SPECULATIVE_QUEUE_MULTIPLIER)
     }
 }
 
