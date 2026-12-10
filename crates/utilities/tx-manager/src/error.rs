@@ -94,20 +94,30 @@ pub enum TxManagerError {
 
     /// Calculated fee exceeds the configured fee-limit ceiling.
     ///
-    /// For a regular transaction, returned by
-    /// [`crate::FeeCalculator::check_limits`] when the proposed fee surpasses
-    /// `fee_limit_multiplier × suggested_fee` and the suggested fee is at or
-    /// above `fee_limit_threshold`. For a blob transaction, returned by
-    /// [`crate::BlobFeePolicy::fees`] and [`crate::BlobFeePolicy::replacement`]
-    /// when `max_priority_fee_per_gas` surpasses `upper_bound × blob_count`;
-    /// blob transactions never go through `check_limits`. Non-retryable.
+    /// For a regular transaction, returned when the proposed fee surpasses the
+    /// ceiling of the manager's fee check:
+    ///
+    /// * By default, [`crate::FeeCalculator::check_limits`], with ceiling
+    ///   `fee_limit_multiplier × suggested_fee`, checked only when the
+    ///   suggested fee is at or above `fee_limit_threshold`.
+    /// * With [`crate::NonceMode::ReplacePending`],
+    ///   [`crate::FeeCalculator::check_hard_limit`], with ceiling
+    ///   `max(fee_limit_threshold, fee_limit_multiplier × suggested_fee)`,
+    ///   checked at every suggested fee.
+    ///
+    /// For a blob transaction, returned by [`crate::BlobFeePolicy::fees`] and
+    /// [`crate::BlobFeePolicy::replacement`] when `max_priority_fee_per_gas`
+    /// surpasses `upper_bound × blob_count`; blob transactions skip both fee
+    /// checks. Non-retryable.
     #[error("fee limit exceeded: fee {fee} exceeds ceiling {ceiling}")]
     FeeLimitExceeded {
         /// The proposed fee that was rejected.
         fee: u128,
-        /// The ceiling that was exceeded: `fee_limit_multiplier × suggested`
-        /// for a regular transaction, `upper_bound × blob_count` for a blob
-        /// transaction.
+        /// The ceiling that was exceeded. For a regular transaction,
+        /// `fee_limit_multiplier × suggested` by default, or
+        /// `max(fee_limit_threshold, fee_limit_multiplier × suggested)` with
+        /// [`crate::NonceMode::ReplacePending`]; `upper_bound × blob_count`
+        /// for a blob transaction.
         ceiling: u128,
     },
 
@@ -139,6 +149,15 @@ pub enum TxManagerError {
     /// Non-retryable because the caller's deadline has already been exceeded.
     #[error("send timed out")]
     SendTimeout,
+
+    /// A send that may replace a transaction left pending at its nonce, with
+    /// [`NonceMode::ReplacePending`](crate::NonceMode::ReplacePending), started while
+    /// another such send of the same manager or one of its clones was in flight.
+    ///
+    /// Returned at once, before the send takes a nonce. Non-retryable, because
+    /// retrying right away meets the same send in flight.
+    #[error("another send replacing pending transactions is in flight")]
+    ConcurrentSend,
 
     /// Configuration is invalid.
     ///
@@ -630,6 +649,7 @@ mod tests {
     #[case::invalid_config(TxManagerError::InvalidConfig("test".to_string()), false)]
     #[case::wallet_construction(TxManagerError::WalletConstruction("test".to_string()), false)]
     #[case::send_timeout(TxManagerError::SendTimeout, false)]
+    #[case::concurrent_send(TxManagerError::ConcurrentSend, false)]
     #[case::underpriced(TxManagerError::Underpriced, true)]
     #[case::replacement_underpriced(TxManagerError::ReplacementUnderpriced, true)]
     #[case::fee_too_low(TxManagerError::FeeTooLow, true)]
@@ -733,6 +753,10 @@ mod tests {
         "nonce acquisition failed"
     )]
     #[case::send_timeout(TxManagerError::SendTimeout, "send timed out")]
+    #[case::concurrent_send(
+        TxManagerError::ConcurrentSend,
+        "another send replacing pending transactions is in flight"
+    )]
     #[case::no_answer(TxManagerError::NoAnswer, "publish got no answer")]
     #[case::rpc(TxManagerError::Rpc("test".to_string()), "rpc error: test")]
     #[case::unsupported(TxManagerError::Unsupported("blob tx".to_string()), "unsupported: blob tx")]

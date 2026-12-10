@@ -37,10 +37,12 @@ mod nonce;
 pub use nonce::{NonceGuard, NonceManager, NonceRollbackGuard, NonceState, UnpublishedNonceGuard};
 
 mod manager;
-pub use manager::{ConfirmedTx, PreparedTx, SimpleTxManager};
+pub use manager::{ConfirmedTx, NonceMode, PreparedTx, SimpleTxManager};
 
 mod metrics;
-pub use metrics::{BaseTxMetrics, NoopTxMetrics, SendOutcome, TxManagerMetrics, TxMetrics};
+pub use metrics::{
+    BaseTxMetrics, NoopTxMetrics, PendingTxReplacement, SendOutcome, TxManagerMetrics, TxMetrics,
+};
 
 mod blob;
 pub use blob::{BlobTxBuilder, MAX_BLOBS_PER_TX};

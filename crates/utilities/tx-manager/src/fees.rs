@@ -142,6 +142,34 @@ impl FeeCalculator {
 
         Ok(())
     }
+
+    /// Enforces a fee ceiling that applies at any suggested fee:
+    /// `max(fee_limit_threshold, fee_limit_multiplier × suggested)`.
+    ///
+    /// Unlike [`check_limits`](Self::check_limits), the check is never skipped,
+    /// so fees bumped repeatedly from an earlier price, such as one carried over
+    /// from a send that timed out, cannot grow without bound while the suggested
+    /// fee stays below `fee_limit_threshold`. At or above the threshold, the
+    /// ceiling equals that of [`check_limits`](Self::check_limits).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TxManagerError::FeeLimitExceeded`] when the proposed fee
+    /// exceeds the ceiling.
+    pub const fn check_hard_limit(
+        fee: u128,
+        suggested: u128,
+        fee_limit_multiplier: u64,
+        fee_limit_threshold: u128,
+    ) -> Result<(), TxManagerError> {
+        let multiplied = (fee_limit_multiplier as u128).saturating_mul(suggested);
+        let ceiling =
+            if multiplied > fee_limit_threshold { multiplied } else { fee_limit_threshold };
+        if fee > ceiling {
+            return Err(TxManagerError::FeeLimitExceeded { fee, ceiling });
+        }
+        Ok(())
+    }
 }
 
 /// Caller-supplied fee floor for transaction construction.
@@ -236,8 +264,9 @@ pub struct GasPriceCaps {
     /// Gas fee cap computed from the raw provider values before enforcing
     /// configured minimums (`min_tip_cap`, `min_basefee`).
     ///
-    /// Used as the `suggested` baseline in [`FeeCalculator::check_limits`]
-    /// so the fee ceiling reflects inflation caused by our enforced minimums.
+    /// Used as the `suggested` baseline in [`FeeCalculator::check_limits`] and
+    /// [`FeeCalculator::check_hard_limit`] so the fee ceiling reflects
+    /// inflation caused by our enforced minimums.
     pub raw_gas_fee_cap: u128,
 }
 
@@ -410,6 +439,41 @@ mod tests {
         if !should_pass {
             assert!(matches!(result.unwrap_err(), TxManagerError::FeeLimitExceeded { .. }));
         }
+    }
+
+    // ── check_hard_limit ────────────────────────────────────────────────
+
+    #[rstest]
+    // Below the threshold, the threshold is the ceiling.
+    #[case::below_threshold_within(100, 10, 5, 100, Ok(()))]
+    #[case::below_threshold_over(
+        101,
+        10,
+        5,
+        100,
+        Err(TxManagerError::FeeLimitExceeded { fee: 101, ceiling: 100 })
+    )]
+    // At or above the threshold, the multiplied suggested fee is the ceiling.
+    #[case::above_threshold_within(500, 100, 5, 100, Ok(()))]
+    #[case::above_threshold_over(
+        501,
+        100,
+        5,
+        100,
+        Err(TxManagerError::FeeLimitExceeded { fee: 501, ceiling: 500 })
+    )]
+    #[case::saturating(u128::MAX, u128::MAX, u64::MAX, 0, Ok(()))]
+    fn check_hard_limit(
+        #[case] fee: u128,
+        #[case] suggested: u128,
+        #[case] multiplier: u64,
+        #[case] threshold: u128,
+        #[case] expected: Result<(), TxManagerError>,
+    ) {
+        assert_eq!(
+            FeeCalculator::check_hard_limit(fee, suggested, multiplier, threshold),
+            expected
+        );
     }
 
     // ── calc_gas_fee_cap roundtrip ───────────────────────────────────────

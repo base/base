@@ -2,7 +2,8 @@
 //!
 //! [`SimpleTxManager`] takes a [`TxCandidate`] through the full construction
 //! pipeline: gas price estimation via [`suggest_gas_price_caps`], optional fee
-//! override enforcement, fee limit checks via [`FeeCalculator::check_limits`],
+//! override enforcement, fee limit checks via [`FeeCalculator::check_limits`]
+//! (or [`FeeCalculator::check_hard_limit`] with [`NonceMode::ReplacePending`]),
 //! gas estimation or validation against the provider, nonce assignment via
 //! [`NonceManager`], and signing via alloy's [`NetworkWallet`] trait.
 //!
@@ -31,6 +32,7 @@
 //! [`BlobFeePolicy`]: crate::BlobFeePolicy
 //! [`suggest_gas_price_caps`]: SimpleTxManager::suggest_gas_price_caps
 //! [`FeeCalculator::check_limits`]: crate::FeeCalculator::check_limits
+//! [`FeeCalculator::check_hard_limit`]: crate::FeeCalculator::check_hard_limit
 //! [`NonceManager`]: crate::NonceManager
 //! [`NetworkWallet`]: alloy_network::NetworkWallet
 //! [`prepare`]: SimpleTxManager::prepare
@@ -38,7 +40,11 @@
 //! [`send_tx`]: SimpleTxManager::send_tx
 //! [`TransactionRequest`]: alloy_rpc_types_eth::TransactionRequest
 
-use std::{fmt::Debug, sync::Arc, time::Duration};
+use std::{
+    fmt::Debug,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use alloy_consensus::TxEnvelope;
 use alloy_eips::{
@@ -55,15 +61,15 @@ use alloy_transport::TransportError;
 use backon::{ConstantBuilder, Retryable};
 use base_runtime::{Runtime, RuntimeTimeout, TokioRuntime};
 use futures::StreamExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::{
     BlobFeePolicy, BlobTxBuilder, BumpedFees, FeeCalculator, FeeOverride, GasPriceCaps,
-    NonceManager, RpcErrorClassifier, SendHandle, SendOutcome, SendResponse, SendState,
-    SignerConfig, TxCandidate, TxManager, TxManagerConfig, TxManagerError, TxManagerResult,
-    TxMetrics,
+    NonceManager, PendingTxReplacement, RpcErrorClassifier, SendHandle, SendOutcome, SendResponse,
+    SendState, SignerConfig, TxCandidate, TxManager, TxManagerConfig, TxManagerError,
+    TxManagerResult, TxMetrics,
 };
 
 /// Number of wei in one gwei (10^9), as `f64` for fractional-precision
@@ -152,6 +158,29 @@ impl BumpState {
     }
 }
 
+/// How the sends of a [`SimpleTxManager`] pick the nonce of a new transaction, and
+/// whether they replace a transaction left pending at it.
+///
+/// Set with [`SimpleTxManager::with_nonce_mode`]. It is configuration of a manager
+/// handle: clones copy it, and setting it affects only the returned manager.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NonceMode {
+    /// Fetches the nonce with the `latest` block tag, counting confirmed
+    /// transactions only. A send then reuses the nonce of a transaction left
+    /// pending by a send that timed out, and a node refusal of its fees is
+    /// returned to the caller.
+    #[default]
+    Latest,
+    /// Fetches the nonce with the `pending` block tag, counting confirmed and
+    /// mempool transactions, so a send queues behind a pending transaction
+    /// instead of reusing its nonce. See [`NonceManager::with_pending_tag`].
+    Pending,
+    /// Fetches the nonce like [`Latest`](Self::Latest), and a send prices its first
+    /// version to replace a transaction the manager left pending at that nonce. See
+    /// [`SimpleTxManager::with_nonce_mode`].
+    ReplacePending,
+}
+
 /// Default transaction manager implementation.
 ///
 /// Constructs, signs, and submits EIP-1559 transactions. All RPC fields
@@ -182,6 +211,22 @@ pub struct SimpleTxManager<P, R = TokioRuntime> {
     /// Prices blob transactions. Shared by clones of the manager, so each blob
     /// transaction starts from the fees of the previous ones.
     blob_fee_policy: BlobFeePolicy,
+    /// How sends pick their nonce, see [`with_nonce_mode`](Self::with_nonce_mode).
+    /// Copied by clones.
+    nonce_mode: NonceMode,
+    /// With [`NonceMode::ReplacePending`], the last version published by a
+    /// [`send`](TxManager::send) of a regular transaction that has not confirmed, such
+    /// as one that timed out. Shared by clones of the manager, like the nonce manager,
+    /// so the next send at its nonce prices its first version over it whichever handle
+    /// sends it. See [`with_nonce_mode`](Self::with_nonce_mode). Holds only what
+    /// pricing the replacement reads: `(nonce, gas_tip_cap, gas_fee_cap)`.
+    last_published_tx: Arc<Mutex<Option<(u64, u128, u128)>>>,
+    /// Held, without waiting, by a send that may replace a pending transaction, see
+    /// [`replaces_pending_tx`](Self::replaces_pending_tx), for its whole duration.
+    /// Shared by clones of the manager, like `last_published_tx`, so an overlapping
+    /// such send fails with [`TxManagerError::ConcurrentSend`] instead of clobbering
+    /// the record or rewinding the shared nonce cache.
+    replacing_send: Arc<AsyncMutex<()>>,
 }
 
 impl<P> SimpleTxManager<P, TokioRuntime>
@@ -253,6 +298,19 @@ where
     /// Fixed delay between retry attempts in [`Self::prepare`].
     pub const PREPARE_RETRY_DELAY: Duration = Duration::from_secs(2);
 
+    /// Maximum number of times [`Self::publish_version`] raises the fees of the first
+    /// version of a regular transaction refused as
+    /// [`TxManagerError::ReplacementUnderpriced`].
+    ///
+    /// Such a refusal means a transaction of an earlier send that timed out is still
+    /// pending at the same nonce, possibly after several fee bumps. Each raise is at
+    /// least the 10% replacement bump of [`FeeCalculator::calc_threshold_value`], so 16
+    /// raises reach about 4.6 times the first fees. The raises are bumps of
+    /// [`increase_gas_price`](Self::increase_gas_price), so they also stop at the fee
+    /// ceiling of [`NonceMode::ReplacePending`], see
+    /// [`FeeCalculator::check_hard_limit`].
+    const MAX_INITIAL_REPRICES: usize = 16;
+
     /// Creates a new [`SimpleTxManager`] with an injected runtime.
     ///
     /// This mirrors [`Self::new`] but lets deterministic tests control
@@ -318,12 +376,73 @@ where
             closed: CancellationToken::new(),
             metrics,
             blob_fee_policy,
+            nonce_mode: NonceMode::Latest,
+            last_published_tx: Arc::new(Mutex::new(None)),
+            replacing_send: Arc::new(AsyncMutex::new(())),
         })
     }
 
-    /// Uses the `pending` block tag for nonce initialization and after nonce resets.
-    pub fn with_pending_nonce(mut self) -> Self {
-        self.nonce_manager = self.nonce_manager.with_pending_tag();
+    /// Uses the `pending` block tag for nonce initialization and after nonce resets:
+    /// sets [`NonceMode::Pending`], see [`with_nonce_mode`](Self::with_nonce_mode).
+    pub fn with_pending_nonce(self) -> Self {
+        self.with_nonce_mode(NonceMode::Pending)
+    }
+
+    /// Returns this manager with sends that pick their nonce, and replace a transaction
+    /// left pending at it, according to `mode`.
+    ///
+    /// The mode is configuration of this handle: it affects only the returned manager,
+    /// and clones copy it. Set it before cloning the manager, so every handle sharing
+    /// the nonce sequence uses the same mode. The mode alone decides the nonce manager's
+    /// block tag: `pending` for [`NonceMode::Pending`], `latest` otherwise, whatever
+    /// mode was set before.
+    ///
+    /// With [`NonceMode::ReplacePending`], a [`send`](TxManager::send) of a regular
+    /// transaction replaces a transaction left pending at its nonce:
+    ///
+    /// * Each published version of such a send that has not confirmed is recorded for
+    ///   this manager and its clones. The next send that gets the same nonce, such as
+    ///   one after a send that timed out, prices its first version over those fees with
+    ///   [`FeeCalculator::update_fees`], so its first publish replaces the pending
+    ///   transaction. If the nonce differs, the record is dropped and the send is priced
+    ///   from fresh fees. Only [`send`](TxManager::send) reads the record:
+    ///   [`craft_tx`](Self::craft_tx) and [`prepare`](Self::prepare) price from fresh
+    ///   fees.
+    /// * If that replacement exceeds the fee ceiling below, the send publishes once at
+    ///   fresh fees and keeps the record, since the recorded version may never have
+    ///   reached the node or may have left the mempool. If the node refuses that
+    ///   publish as [`TxManagerError::ReplacementUnderpriced`], the recorded version is
+    ///   still pending, and the send fails with [`TxManagerError::FeeLimitExceeded`]
+    ///   without repricing.
+    /// * Otherwise, a first version the node refuses as
+    ///   [`TxManagerError::ReplacementUnderpriced`], which also covers a transaction
+    ///   left pending before a restart, is repriced after `publish_retry_delay`, at most
+    ///   `MAX_INITIAL_REPRICES` (16) times.
+    /// * Every fee check uses the ceiling of [`FeeCalculator::check_hard_limit`],
+    ///   `max(fee_limit_threshold, fee_limit_multiplier × suggested)`, which also
+    ///   applies below `fee_limit_threshold`, so prices carried from send to send
+    ///   cannot grow without bound.
+    /// * A send that fails without publishing resets the nonce manager instead of
+    ///   returning its nonce, since a pending transaction at that nonce may have been
+    ///   mined meanwhile.
+    ///
+    /// A send that runs with a nonce reserved in advance, such as one of
+    /// [`send_async`](TxManager::send_async), and blob transactions never replace a
+    /// pending transaction.
+    ///
+    /// Use [`NonceMode::ReplacePending`] only when sends never run concurrently, across
+    /// this manager and its clones. With concurrent sends, a nonce reset after a
+    /// timeout can hand a new send the nonce of another send still in flight, and
+    /// repricing would replace that send's transaction. A send that may replace a
+    /// pending transaction while another one is in flight, through any clone, fails at
+    /// once with [`TxManagerError::ConcurrentSend`] without waiting.
+    pub fn with_nonce_mode(mut self, mode: NonceMode) -> Self {
+        self.nonce_mode = mode;
+        self.nonce_manager = if mode == NonceMode::Pending {
+            self.nonce_manager.with_pending_tag()
+        } else {
+            self.nonce_manager.without_pending_tag()
+        };
         self
     }
 
@@ -361,7 +480,7 @@ where
     ///
     /// After calling `close()`, any subsequent call to [`prepare`](Self::prepare)
     /// will immediately return `Err(TxManagerError::ChannelClosed)`.
-    /// In-flight sends waiting for a receipt or the next fee bump return
+    /// In-flight sends waiting for a receipt, the next fee bump or a reprice return
     /// `Err(TxManagerError::ChannelClosed)` immediately; a fee bump already in
     /// progress finishes its current step and observes shutdown before retrying.
     /// A transaction that was already published may still be mined after the
@@ -398,13 +517,16 @@ where
 
     /// Checks that `fee` does not exceed the configured ceiling relative to
     /// `suggested` (the raw provider estimate before enforced minimums).
-    const fn check_fee_limit(&self, fee: u128, suggested: u128) -> TxManagerResult<()> {
-        FeeCalculator::check_limits(
-            fee,
-            suggested,
-            self.config.fee_limit_multiplier,
-            self.config.fee_limit_threshold,
-        )
+    ///
+    /// With [`NonceMode::ReplacePending`], the ceiling of
+    /// [`FeeCalculator::check_hard_limit`] applies instead, at any suggested fee.
+    fn check_fee_limit(&self, fee: u128, suggested: u128) -> TxManagerResult<()> {
+        let check = if self.nonce_mode == NonceMode::ReplacePending {
+            FeeCalculator::check_hard_limit
+        } else {
+            FeeCalculator::check_limits
+        };
+        check(fee, suggested, self.config.fee_limit_multiplier, self.config.fee_limit_threshold)
     }
 
     /// Constructs and signs a transaction, retrying on transient errors.
@@ -440,7 +562,7 @@ where
         candidate: &TxCandidate,
         fee_overrides: Option<FeeOverride>,
     ) -> TxManagerResult<PreparedTx> {
-        self.prepare_with_initial_caps(candidate, fee_overrides, None, None, None).await
+        self.prepare_with_initial_caps(candidate, fee_overrides, None, None, None, None).await
     }
 
     /// Internal variant of [`prepare`](Self::prepare) that optionally reuses
@@ -453,7 +575,8 @@ where
     ///
     /// When `nonce_override` is `Some(n)`, the same pre-assigned nonce is
     /// forwarded to every retry attempt (the nonce was already consumed from
-    /// the nonce manager, so it must be reused on retries).
+    /// the nonce manager, so it must be reused on retries). When `gas_limit` is
+    /// `Some`, it is used as it is, without estimating gas.
     async fn prepare_with_initial_caps(
         &self,
         candidate: &TxCandidate,
@@ -461,6 +584,7 @@ where
         mut initial_caps: Option<GasPriceCaps>,
         nonce_override: Option<u64>,
         cached_sidecar: Option<Arc<BlobTransactionSidecarEip7594>>,
+        gas_limit: Option<u64>,
     ) -> TxManagerResult<PreparedTx> {
         (|| {
             let caps = initial_caps.take();
@@ -472,8 +596,15 @@ where
                 if self.is_closed() {
                     return Err(TxManagerError::ChannelClosed);
                 }
-                self.craft_tx_with_caps(candidate, fee_overrides, caps, nonce_override, sidecar)
-                    .await
+                self.craft_tx_with_caps(
+                    candidate,
+                    fee_overrides,
+                    caps,
+                    nonce_override,
+                    sidecar,
+                    gas_limit,
+                )
+                .await
             }
         })
         .retry(
@@ -497,7 +628,8 @@ where
     ///   with the base fee enforced >= `config.min_basefee`
     /// - `raw_gas_fee_cap`: fee cap from the raw provider values before
     ///   enforcing minimums, used as the `suggested` baseline in
-    ///   [`FeeCalculator::check_limits`]
+    ///   [`FeeCalculator::check_limits`], or [`FeeCalculator::check_hard_limit`]
+    ///   with [`NonceMode::ReplacePending`]
     ///
     /// Blob transactions are priced by [`BlobFeePolicy`] instead, inside
     /// [`craft_tx`](Self::craft_tx) and [`prepare`](Self::prepare).
@@ -589,7 +721,8 @@ where
     /// Given the previous on-wire fees, applies
     /// [`FeeCalculator::update_fees`] to satisfy geth's tx-replacement
     /// rules and enforces the configured fee ceiling via
-    /// [`FeeCalculator::check_limits`]. Blob transactions are replaced with
+    /// [`FeeCalculator::check_limits`], or [`FeeCalculator::check_hard_limit`]
+    /// with [`NonceMode::ReplacePending`]. Blob transactions are replaced with
     /// [`BlobFeePolicy::replacement`] instead.
     ///
     /// The returned [`BumpedFees`] carries the fresh [`GasPriceCaps`] so
@@ -632,7 +765,8 @@ where
     /// Steps:
     /// 1. Query gas price caps via [`suggest_gas_price_caps`](Self::suggest_gas_price_caps)
     /// 2. Apply fee overrides as a floor (`max(network_fee, override)`)
-    /// 3. Check fee limits via [`FeeCalculator::check_limits`]
+    /// 3. Check fee limits via [`FeeCalculator::check_limits`], or
+    ///    [`FeeCalculator::check_hard_limit`] with [`NonceMode::ReplacePending`]
     ///
     ///    A blob transaction is priced by [`BlobFeePolicy::fees`] from the
     ///    current base fee and blob base fee instead, with the fee overrides
@@ -664,7 +798,7 @@ where
         candidate: &TxCandidate,
         fee_overrides: Option<FeeOverride>,
     ) -> TxManagerResult<PreparedTx> {
-        self.craft_tx_with_caps(candidate, fee_overrides, None, None, None).await
+        self.craft_tx_with_caps(candidate, fee_overrides, None, None, None, None).await
     }
 
     /// Internal variant of [`craft_tx`](Self::craft_tx) that optionally uses
@@ -673,6 +807,8 @@ where
     /// When `nonce_override` is `Some(n)`, the provided nonce is used directly
     /// without acquiring one from the [`NonceManager`]. This is used by
     /// [`send_async`] to honour pre-assigned nonces for call-order guarantees.
+    ///
+    /// When `gas_limit` is `Some`, it is used as it is instead of estimating gas.
     async fn craft_tx_with_caps(
         &self,
         candidate: &TxCandidate,
@@ -680,6 +816,7 @@ where
         caps: Option<GasPriceCaps>,
         nonce_override: Option<u64>,
         cached_sidecar: Option<Arc<BlobTransactionSidecarEip7594>>,
+        gas_limit: Option<u64>,
     ) -> TxManagerResult<PreparedTx> {
         let is_blob = candidate.is_blob();
 
@@ -790,18 +927,23 @@ where
         // reject sidecar data in `eth_estimateGas`. Versioned hashes and
         // `max_fee_per_blob_gas` remain so intrinsic-gas accounting is
         // correct.
-        let sidecar_stash = tx_request.sidecar.take();
-        let estimated = RuntimeTimeout::run(
-            &self.runtime,
-            self.config.network_timeout,
-            self.provider.estimate_gas(tx_request.clone()),
-        )
-        .await
-        .map_err(|_| self.rpc_error("estimate_gas timed out"))?
-        .map_err(|e| self.classify_and_record_rpc(&e))?;
-        tx_request.sidecar = sidecar_stash;
-        let gas_floor = fee_overrides.as_ref().map_or(0, |fo| fo.gas_limit_floor);
-        let gas_limit = candidate.gas_limit.max(gas_floor).max(estimated);
+        let gas_limit = match gas_limit {
+            Some(gas_limit) => gas_limit,
+            None => {
+                let sidecar_stash = tx_request.sidecar.take();
+                let estimated = RuntimeTimeout::run(
+                    &self.runtime,
+                    self.config.network_timeout,
+                    self.provider.estimate_gas(tx_request.clone()),
+                )
+                .await
+                .map_err(|_| self.rpc_error("estimate_gas timed out"))?
+                .map_err(|e| self.classify_and_record_rpc(&e))?;
+                tx_request.sidecar = sidecar_stash;
+                let gas_floor = fee_overrides.as_ref().map_or(0, |fo| fo.gas_limit_floor);
+                candidate.gas_limit.max(gas_floor).max(estimated)
+            }
+        };
         tx_request = tx_request.with_gas_limit(gas_limit);
 
         // Step 6: Assign nonce.
@@ -870,6 +1012,133 @@ where
         }
     }
 
+    /// Signs the first version of a send that may replace a version this manager left
+    /// pending, see [`with_nonce_mode`](Self::with_nonce_mode).
+    ///
+    /// Without a recorded version, the first version is prepared as any other, with
+    /// [`prepare_with_initial_caps`](Self::prepare_with_initial_caps). Otherwise
+    /// [`prepare_over_last_published`](Self::prepare_over_last_published) prices it
+    /// over the recorded version. Only once it is signed:
+    ///
+    /// * a record at another nonce is dropped, since the nonce moved past it or was
+    ///   fetched again lower;
+    /// * pricing over the record is counted as [`PendingTxReplacement::Priced`];
+    /// * a replacement over the fee ceiling is counted as
+    ///   [`PendingTxReplacement::FeeLimit`], and its fee limit error is returned with
+    ///   the version, priced from fresh fees. The record is kept: the version is a
+    ///   single probe of whether the recorded one is still pending, see
+    ///   [`send_event_loop`](Self::send_event_loop).
+    async fn prepare_first_version(
+        &self,
+        candidate: &TxCandidate,
+        nonce_override: Option<u64>,
+        replaces_pending_tx: bool,
+    ) -> TxManagerResult<(PreparedTx, Option<TxManagerError>)> {
+        let last_published = if replaces_pending_tx {
+            *self.last_published_tx.lock().expect("last published tx mutex poisoned")
+        } else {
+            None
+        };
+        let Some(last_published) = last_published else {
+            let prepared = self
+                .prepare_with_initial_caps(candidate, None, None, nonce_override, None, None)
+                .await?;
+            return Ok((prepared, None));
+        };
+        let (pending_nonce, pending_tip_cap, pending_fee_cap) = last_published;
+        let (prepared, fee_limit) =
+            self.prepare_over_last_published(candidate, last_published).await?;
+        if prepared.nonce != pending_nonce {
+            *self.last_published_tx.lock().expect("last published tx mutex poisoned") = None;
+        } else if let Some(error) = &fee_limit {
+            warn!(
+                error = %error,
+                nonce = pending_nonce,
+                pending_tip_cap = %pending_tip_cap,
+                pending_fee_cap = %pending_fee_cap,
+                "replacing the transaction left pending at this nonce exceeds the fee limit, probing at fresh fees",
+            );
+            self.metrics.record_pending_tx_replacement(PendingTxReplacement::FeeLimit);
+        } else {
+            info!(
+                nonce = pending_nonce,
+                pending_tip_cap = %pending_tip_cap,
+                pending_fee_cap = %pending_fee_cap,
+                "replacing the transaction left pending at this nonce",
+            );
+            self.metrics.record_pending_tx_replacement(PendingTxReplacement::Priced);
+        }
+        Ok((prepared, fee_limit))
+    }
+
+    /// Signs a regular transaction at the next nonce of the nonce manager, priced to
+    /// replace `last_published`, the `(nonce, gas_tip_cap, gas_fee_cap)` of the version
+    /// this manager last published, when that is its nonce.
+    ///
+    /// The replacement fees are those of [`FeeCalculator::update_fees`] over
+    /// `last_published` from fresh fees, which keep the base fee headroom of
+    /// [`FeeCalculator::calc_gas_fee_cap`]. When they exceed the fee ceiling, the version
+    /// is priced from the fresh fees instead and the fee limit error is returned with it.
+    /// At another nonce, it is priced from the fresh fees.
+    ///
+    /// The nonce is taken before signing, so it is held, as in
+    /// [`craft_tx`](Self::craft_tx), across gas estimation too, and rolled back if the
+    /// attempt fails or is dropped. Transient errors are retried like
+    /// [`prepare`](Self::prepare).
+    async fn prepare_over_last_published(
+        &self,
+        candidate: &TxCandidate,
+        last_published: (u64, u128, u128),
+    ) -> TxManagerResult<(PreparedTx, Option<TxManagerError>)> {
+        let (pending_nonce, pending_tip_cap, pending_fee_cap) = last_published;
+        (|| async {
+            if self.is_closed() {
+                return Err(TxManagerError::ChannelClosed);
+            }
+            let caps = self.suggest_gas_price_caps().await?;
+            let nonce = self.nonce_manager.next_nonce().await?.rollback_on_drop();
+            let mut fee_overrides = None;
+            let mut fee_limit = None;
+            if nonce.nonce() == pending_nonce {
+                let base_fee =
+                    FeeCalculator::base_fee_from_caps(caps.gas_fee_cap, caps.gas_tip_cap);
+                let (tip_cap, fee_cap) = FeeCalculator::update_fees(
+                    pending_tip_cap,
+                    pending_fee_cap,
+                    caps.gas_tip_cap,
+                    base_fee,
+                    false,
+                );
+                match self.check_fee_limit(fee_cap, caps.raw_gas_fee_cap) {
+                    Ok(()) => fee_overrides = Some(FeeOverride::new(tip_cap, fee_cap)),
+                    Err(error) => fee_limit = Some(error),
+                }
+            }
+            let prepared = self
+                .craft_tx_with_caps(
+                    candidate,
+                    fee_overrides,
+                    Some(caps),
+                    Some(nonce.nonce()),
+                    None,
+                    None,
+                )
+                .await?;
+            nonce.commit();
+            Ok((prepared, fee_limit))
+        })
+        .retry(
+            ConstantBuilder::default()
+                .with_delay(Self::PREPARE_RETRY_DELAY)
+                .with_max_times(Self::PREPARE_MAX_RETRIES),
+        )
+        .when(|e: &TxManagerError| e.is_retryable())
+        .notify(|err, dur| {
+            warn!(error = %err, delay = ?dur, "retrying craft_tx");
+        })
+        .await
+    }
+
     /// Main send event loop that drives a transaction from publication to
     /// onchain confirmation.
     ///
@@ -911,6 +1180,9 @@ where
     ///   leaking a nonce from the nonce manager's internal counter. A signed or
     ///   pre-reserved nonce is returned to the reuse pool only if
     ///   [`SendState::can_return_nonce`] is still `true`.
+    /// * **[`NonceMode::ReplacePending`]**: a `send()` that never published resets
+    ///   the cache, since a transaction left pending at its nonce may have been mined
+    ///   meanwhile; see [`with_nonce_mode`](Self::with_nonce_mode).
     /// * **Post-publish errors** (other than timeout): the nonce is neither
     ///   reset nor returned to the reuse pool, because a transaction may still
     ///   be pending and re-fetching the `latest` nonce or reissuing the nonce
@@ -936,6 +1208,18 @@ where
     /// Returns the confirmed [`TransactionReceipt`] on success, or a
     /// [`TxManagerError`] on critical errors, timeout, or manager shutdown.
     async fn send_tx(&self, candidate: TxCandidate, nonce_override: Option<u64>) -> SendResponse {
+        // Read once, so the whole send follows one decision.
+        let replaces_pending_tx = self.replaces_pending_tx(&candidate, nonce_override);
+        // Held until the send returns or is dropped.
+        let _replacing_send = if replaces_pending_tx {
+            let Ok(guard) = Arc::clone(&self.replacing_send).try_lock_owned() else {
+                warn!("another send replacing pending transactions is in flight");
+                return Err(TxManagerError::ConcurrentSend);
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let send_state = Arc::new(SendState::new(self.config.safe_abort_nonce_too_low_count)?);
         let mut drop_guard =
             self.nonce_manager.guard_unpublished_nonce(Arc::clone(&send_state), nonce_override);
@@ -961,12 +1245,12 @@ where
 
         // Wrap the event loop in a send timeout if configured.
         let result = if self.config.tx_send_timeout.is_zero() {
-            self.send_event_loop(&candidate, &send_state, nonce_override).await
+            self.send_event_loop(&candidate, &send_state, nonce_override, replaces_pending_tx).await
         } else {
             RuntimeTimeout::run(
                 &self.runtime,
                 self.config.tx_send_timeout,
-                self.send_event_loop(&candidate, &send_state, nonce_override),
+                self.send_event_loop(&candidate, &send_state, nonce_override, replaces_pending_tx),
             )
             .await
             .unwrap_or_else(|_| {
@@ -992,10 +1276,34 @@ where
             self.metrics.record_tx_failed();
         }
 
-        if Self::should_reset_nonce_on_send_error(&result, &send_state, nonce_override) {
-            // Two policies (see should_reset_nonce_on_send_error):
-            // • SendTimeout — always reset when `nonce_override` is `None` so
-            //   the next send resynchronizes with chain state.
+        // A confirmed send consumed its nonce and every lower one, so no version
+        // published at them can be replaced any more.
+        if replaces_pending_tx
+            && result.is_ok()
+            && let Some(nonce) = send_state.assigned_nonce()
+        {
+            let mut last_published =
+                self.last_published_tx.lock().expect("last published tx mutex poisoned");
+            if last_published.is_some_and(|(published_nonce, _, _)| published_nonce <= nonce) {
+                *last_published = None;
+            }
+        }
+
+        if Self::should_reset_nonce_on_send_error(
+            &result,
+            &send_state,
+            nonce_override,
+            replaces_pending_tx,
+        ) {
+            // Three policies when `nonce_override` is `None` (see
+            // should_reset_nonce_on_send_error):
+            // • SendTimeout — always reset so the next send resynchronizes
+            //   with chain state.
+            // • Other errors of a send that may replace a pending transaction
+            //   (`NonceMode::ReplacePending`) — reset when nothing was
+            //   published, even after signing, since a pending transaction at
+            //   the nonce may have been mined meanwhile; such sends never run
+            //   concurrently, so the cache cannot rewind past another send.
             // • Other errors — reset only when no nonce was ever signed, so
             //   the cache cannot rewind past a nonce another task is using.
             self.nonce_manager.reset().await;
@@ -1003,7 +1311,10 @@ where
 
         // Return nonces that never reached the mempool so they can be
         // reissued. `send_async` reserves its nonce up front, `send` records
-        // the one it signed with.
+        // the one it signed with. This also runs after a reset: the next fetch
+        // prunes a returned nonce the chain has passed and drops one the cursor
+        // reissues, but keeps a recycled one below the `send_async` high-water
+        // mark, which the reset alone would leave as a gap.
         if let Some(n) = nonce_override.or_else(|| send_state.assigned_nonce())
             && Self::should_return_reserved_nonce(&result, &send_state)
         {
@@ -1019,6 +1330,7 @@ where
         result: &TxManagerResult<T>,
         send_state: &SendState,
         nonce_override: Option<u64>,
+        replaces_pending_tx: bool,
     ) -> bool {
         match result {
             Ok(_) => false,
@@ -1029,6 +1341,10 @@ where
             // Always reset on timeout so the next send resynchronizes with
             // chain state after an unconfirmed send timeout.
             Err(TxManagerError::SendTimeout) => true,
+            // A transaction left pending at the nonce may have been mined meanwhile.
+            // Sends never run concurrently in this mode, so fetching the nonce again
+            // cannot rewind past another send's nonce.
+            Err(_) if replaces_pending_tx => !send_state.has_published(),
             // Reset only when this send never signed a nonce. A signed nonce
             // goes back to the reuse pool instead, so a concurrent `send()`
             // cannot rewind the cache past an in-flight higher nonce while a
@@ -1064,19 +1380,23 @@ where
     ///
     /// When a blob transaction lands, [`BlobFeePolicy`] and the metrics record the
     /// `max_priority_fee_per_gas` of the version that landed.
+    ///
+    /// `replaces_pending_tx` is [`replaces_pending_tx`](Self::replaces_pending_tx) for
+    /// this send.
     async fn send_event_loop(
         &self,
         candidate: &TxCandidate,
         send_state: &Arc<SendState>,
         nonce_override: Option<u64>,
+        replaces_pending_tx: bool,
     ) -> TxManagerResult<ConfirmedTx> {
         // Initial transaction preparation runs before entering the receipt/bump
         // select loop. The returned PreparedTx carries the actual on-wire fees,
         // eliminating the need for a separate suggest_gas_price_caps() call.
         // A revert is only an error here. During a fee bump it usually means a published
         // version already executed, and `try_fee_bump` reports it as a warning.
-        let prepared = self
-            .prepare_with_initial_caps(candidate, None, None, nonce_override, None)
+        let (prepared, fee_limit) = self
+            .prepare_first_version(candidate, nonce_override, replaces_pending_tx)
             .await
             .inspect_err(|error| {
                 if matches!(error, TxManagerError::ExecutionReverted { .. }) {
@@ -1084,7 +1404,20 @@ where
                 }
             })?;
         send_state.record_assigned_nonce(prepared.nonce);
-        let prepared = self.publish_version(candidate, send_state, prepared, false).await?;
+        // A version priced from fresh fees because replacing the recorded one exceeds the
+        // fee limit is a single probe: a refusal as underpriced means the recorded version
+        // is still pending, and repricing could not replace it within the limit.
+        let reprices = replaces_pending_tx && fee_limit.is_none();
+        let prepared = self
+            .publish_version(candidate, send_state, prepared, false, reprices)
+            .await
+            .map_err(|error| match fee_limit {
+                Some(fee_limit) if error == TxManagerError::ReplacementUnderpriced => fee_limit,
+                _ => error,
+            })?;
+        if replaces_pending_tx {
+            self.record_last_published(&prepared);
+        }
         let mut bump = BumpState::new(prepared);
 
         // Receipt delivery channel — mpsc because fee bumps may spawn
@@ -1133,6 +1466,9 @@ where
             };
 
             self.try_fee_bump(candidate, send_state, &receipt_tx, &mut bump).await;
+            if replaces_pending_tx {
+                self.record_last_published(&bump.prepared);
+            }
             // Even a failed publication must wait a full interval before another bump.
             bump_ticker = self.runtime.interval(self.config.resubmission_timeout);
             bump_ticker.next().await;
@@ -1158,6 +1494,24 @@ where
             );
         }
         Ok(confirmed)
+    }
+
+    /// Whether a send of `candidate` may replace a version this manager left pending
+    /// at its nonce: [`NonceMode::ReplacePending`], a regular transaction, and a nonce
+    /// assigned by the manager rather than reserved in advance. A nonce reserved in
+    /// advance is never that of a transaction a timed-out send left pending.
+    fn replaces_pending_tx(&self, candidate: &TxCandidate, nonce_override: Option<u64>) -> bool {
+        nonce_override.is_none()
+            && !candidate.is_blob()
+            && self.nonce_mode == NonceMode::ReplacePending
+    }
+
+    /// Records `prepared` as the last version published at its nonce, which the next
+    /// send at that nonce replaces, see
+    /// [`prepare_first_version`](Self::prepare_first_version).
+    fn record_last_published(&self, prepared: &PreparedTx) {
+        *self.last_published_tx.lock().expect("last published tx mutex poisoned") =
+            Some((prepared.nonce, prepared.gas_tip_cap, prepared.gas_fee_cap));
     }
 
     /// Performs a fee bump attempt and applies the result to the tracked state.
@@ -1229,24 +1583,12 @@ where
             self.replace_blob_tx(candidate, old_tx).await?
         } else {
             let bumped = self.increase_gas_price(old_tx.gas_tip_cap, old_tx.gas_fee_cap).await?;
-
-            // Rebuild transaction with bumped fees as overrides and the fresh
-            // caps to avoid a redundant provider round-trip.
-            // Reuse the exact nonce from the transaction being replaced via
-            // nonce_override, rather than resetting the nonce manager.
-            // Resetting would corrupt nonces pre-reserved by concurrent
-            // send_async() tasks.
-            self.prepare_with_initial_caps(
-                candidate,
-                Some(bumped.to_fee_override(old_tx.gas_limit)),
-                Some(bumped.caps),
-                Some(old_tx.nonce),
-                None,
-            )
-            .await?
+            // Estimating gas again lets `try_fee_bump` see that a published version
+            // already executed.
+            self.replace_regular_tx(candidate, old_tx, &bumped, false).await?
         };
 
-        let prepared = self.publish_version(candidate, send_state, prepared, true).await?;
+        let prepared = self.publish_version(candidate, send_state, prepared, true, false).await?;
 
         // Record the bump and log only after the transaction has been
         // successfully published to avoid inflating the count on failure.
@@ -1284,6 +1626,23 @@ where
     /// reached the node, so it is returned as published: the send polls its receipt,
     /// replaces it in the next fee bump, and keeps its nonce.
     ///
+    /// When `reprices` is set, which only the first version of a send with a nonce
+    /// assigned by the manager and [`NonceMode::ReplacePending`] does, a version of a
+    /// regular transaction that the node refuses as
+    /// [`TxManagerError::ReplacementUnderpriced`] is replaced by
+    /// [`reprice_pending_replacement`](Self::reprice_pending_replacement). This lets a
+    /// send replace a transaction left pending at its nonce by an earlier send that
+    /// timed out. The replacements stop with [`TxManagerError::FeeLimitExceeded`] once
+    /// the bumped fees exceed the fee ceiling, or with the refusal once
+    /// [`Self::MAX_INITIAL_REPRICES`] replacements were refused. Other fee refusals
+    /// ([`TxManagerError::Underpriced`], [`TxManagerError::FeeTooLow`],
+    /// [`TxManagerError::MaxFeePerGasTooLow`]) mean the fees are below a node minimum
+    /// or the base fee, not below a pending transaction, so they are returned: the
+    /// first version was just priced from fresh node fees, and the caller decides
+    /// whether to send again. The publish helpers
+    /// already treat an already-known transaction as published, so the send follows
+    /// it. Every other error of a regular transaction, except no answer, is returned.
+    ///
     /// A blob transaction that the node refuses for its fees is replaced right
     /// away by [`replace_blob_tx`](Self::replace_blob_tx), from the refused fees,
     /// until a version is accepted or no replacement exists within the upper bound
@@ -1303,21 +1662,18 @@ where
         send_state: &SendState,
         mut prepared: PreparedTx,
         is_replacement: bool,
+        reprices: bool,
     ) -> TxManagerResult<PreparedTx> {
         let mut record_blob_replacement = is_replacement;
         let mut remaining_retries = self.config.publish_max_retries;
+        let mut remaining_reprices = Self::MAX_INITIAL_REPRICES;
         let mut is_retry = false;
         // Whether a publish of this blob version got no answer. It may then be in a mempool,
         // so it is no longer replaced here.
         let mut unanswered = false;
         loop {
             if is_retry {
-                if self.is_closed() {
-                    return Err(TxManagerError::ChannelClosed);
-                }
-                if let Some(err) = send_state.critical_error_at(self.runtime.now()) {
-                    return Err(err);
-                }
+                self.check_send_continues(send_state)?;
             }
             is_retry = true;
             let result = if is_replacement {
@@ -1327,10 +1683,22 @@ where
                     .await
             };
             if !candidate.is_blob() {
-                return match result {
-                    Ok(_) | Err(TxManagerError::NoAnswer) => Ok(prepared),
-                    Err(error) => Err(error),
-                };
+                match result {
+                    Ok(_) | Err(TxManagerError::NoAnswer) => return Ok(prepared),
+                    Err(TxManagerError::ReplacementUnderpriced) if reprices => {
+                        if remaining_reprices == 0 {
+                            self.metrics
+                                .record_pending_tx_replacement(PendingTxReplacement::Exhausted);
+                            return Err(TxManagerError::ReplacementUnderpriced);
+                        }
+                        remaining_reprices -= 1;
+                        prepared = self
+                            .reprice_pending_replacement(candidate, send_state, &prepared)
+                            .await?;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             match result {
                 Ok(_) => {}
@@ -1370,6 +1738,65 @@ where
         }
     }
 
+    /// Signs the replacement of `refused`, the first version of the regular transaction
+    /// `candidate` that the node refused as [`TxManagerError::ReplacementUnderpriced`],
+    /// after waiting `publish_retry_delay`, with the fees of
+    /// [`increase_gas_price`](Self::increase_gas_price) over `refused`.
+    ///
+    /// Before and after the wait, and during it for [`close`](Self::close), a closed
+    /// manager or a critical error of `send_state` ends the send without pricing or
+    /// signing a replacement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TxManagerError::FeeLimitExceeded`], counted as
+    /// [`PendingTxReplacement::FeeLimit`], when the bumped fees exceed the fee ceiling,
+    /// which is that of [`FeeCalculator::check_hard_limit`] with
+    /// [`NonceMode::ReplacePending`]; the error that ends the send; or the error of the
+    /// preparation. A signed replacement is counted as
+    /// [`PendingTxReplacement::Repriced`].
+    async fn reprice_pending_replacement(
+        &self,
+        candidate: &TxCandidate,
+        send_state: &SendState,
+        refused: &PreparedTx,
+    ) -> TxManagerResult<PreparedTx> {
+        self.check_send_continues(send_state)?;
+        info!(
+            delay = ?self.config.publish_retry_delay,
+            "transaction underpriced for the one pending at its nonce, raising its fees",
+        );
+        tokio::select! {
+            () = self.runtime.sleep(self.config.publish_retry_delay) => {}
+            () = self.closed.cancelled() => return Err(TxManagerError::ChannelClosed),
+        }
+        self.check_send_continues(send_state)?;
+        let bumped = self
+            .increase_gas_price(refused.gas_tip_cap, refused.gas_fee_cap)
+            .await
+            .inspect_err(|error| {
+                if matches!(error, TxManagerError::FeeLimitExceeded { .. }) {
+                    self.metrics.record_pending_tx_replacement(PendingTxReplacement::FeeLimit);
+                }
+            })?;
+        // The gas limit of `refused`, estimated for this candidate, holds; estimating gas
+        // again would revert once the pending transaction is mined, which the node
+        // reports as a too-low nonce instead.
+        let prepared = self.replace_regular_tx(candidate, refused, &bumped, true).await?;
+        self.metrics.record_pending_tx_replacement(PendingTxReplacement::Repriced);
+        Ok(prepared)
+    }
+
+    /// Returns the error that ends a send before its next publish attempt: the manager
+    /// was closed, or `send_state` reports a critical error, such as an expired mempool
+    /// deadline.
+    fn check_send_continues(&self, send_state: &SendState) -> TxManagerResult<()> {
+        if self.is_closed() {
+            return Err(TxManagerError::ChannelClosed);
+        }
+        send_state.critical_error_at(self.runtime.now()).map_or(Ok(()), Err)
+    }
+
     /// Signs the replacement of `old`, a version of the blob transaction
     /// `candidate`, with the fees of [`BlobFeePolicy::replacement`] as a floor over
     /// the policy's fees at the current L1 prices, the same nonce and a gas limit no
@@ -1391,6 +1818,42 @@ where
             None,
             Some(old.nonce),
             old.sidecar.clone(),
+            None,
+        )
+        .await
+    }
+
+    /// Signs the replacement of `old`, a version of the regular transaction
+    /// `candidate`, with `bumped`, the fees of
+    /// [`increase_gas_price`](Self::increase_gas_price) for `old`, as a floor and the
+    /// same nonce.
+    ///
+    /// The bumped fees are passed as overrides to
+    /// [`prepare_with_initial_caps`](Self::prepare_with_initial_caps) with their fresh
+    /// caps, to avoid a redundant provider round-trip. The nonce of `old` is reused
+    /// through `nonce_override` rather than by resetting the nonce manager, which
+    /// would corrupt nonces pre-reserved by concurrent `send_async` tasks.
+    ///
+    /// With `reuse_gas_limit`, the gas limit of `old` is reused without estimating
+    /// gas. Otherwise gas is estimated again, with the gas limit of `old` as a floor.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the preparation.
+    async fn replace_regular_tx(
+        &self,
+        candidate: &TxCandidate,
+        old: &PreparedTx,
+        bumped: &BumpedFees,
+        reuse_gas_limit: bool,
+    ) -> TxManagerResult<PreparedTx> {
+        self.prepare_with_initial_caps(
+            candidate,
+            Some(bumped.to_fee_override(old.gas_limit)),
+            Some(bumped.caps),
+            Some(old.nonce),
+            None,
+            reuse_gas_limit.then_some(old.gas_limit),
         )
         .await
     }
@@ -1928,10 +2391,10 @@ mod tests {
     };
 
     use alloy_consensus::{
-        Eip658Value, Receipt, ReceiptEnvelope, ReceiptWithBloom, SignableTransaction, TxEip1559,
-        TxEip4844, TxEip4844WithSidecar,
+        Eip658Value, Receipt, ReceiptEnvelope, ReceiptWithBloom, SignableTransaction,
+        Transaction as _, TxEip1559, TxEip4844, TxEip4844WithSidecar,
     };
-    use alloy_eips::{Encodable2718, eip4844::Blob};
+    use alloy_eips::{BlockNumberOrTag, Decodable2718, Encodable2718, eip4844::Blob};
     use alloy_json_rpc::{RequestPacket, ResponsePacket};
     use alloy_network::EthereumWallet;
     use alloy_node_bindings::Anvil;
@@ -1965,8 +2428,9 @@ mod tests {
 
     use super::{PreparedTx, SimpleTxManager, TxEnvelope};
     use crate::{
-        BlobFeePolicy, BlobTxBuilder, GasPriceCaps, NonceManager, NoopTxMetrics, SendOutcome,
-        SendState, TxCandidate, TxManager, TxManagerConfig, TxManagerError, metrics::MockTxMetrics,
+        BlobFeePolicy, BlobTxBuilder, FeeCalculator, GasPriceCaps, NonceManager, NonceMode,
+        NoopTxMetrics, PendingTxReplacement, SendOutcome, SendState, TxCandidate, TxManager,
+        TxManagerConfig, TxManagerError, metrics::MockTxMetrics,
     };
 
     async fn setup() -> (SimpleTxManager<RootProvider>, alloy_node_bindings::AnvilInstance) {
@@ -2018,6 +2482,200 @@ mod tests {
         let manager = if pending { manager.with_pending_nonce() } else { manager };
 
         assert_eq!(manager.nonce_manager().next_nonce().await.unwrap().nonce(), expected_nonce);
+    }
+
+    /// Waits until Anvil's pending block holds a transaction to `to`.
+    async fn wait_for_pending_tx_to(provider: &RootProvider, to: Address) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let block = provider
+                    .get_block_by_number(BlockNumberOrTag::Pending)
+                    .full()
+                    .await
+                    .expect("should fetch the pending block")
+                    .expect("anvil serves a pending block");
+                if block.transactions.into_transactions().any(|tx| tx.to() == Some(to)) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the transaction should reach the mempool within 10 s");
+    }
+
+    // A send that times out after publishing leaves its transaction pending. The
+    // next send must reuse that nonce so it can replace the stuck transaction; a
+    // `pending` nonce source would skip past it and queue behind it instead.
+    #[rstest]
+    #[case::latest_reuses_the_stuck_nonce(false, 0)]
+    #[case::pending_queues_behind_it(true, 1)]
+    #[tokio::test]
+    async fn send_after_a_timed_out_publish_reuses_its_nonce(
+        #[case] pending: bool,
+        #[case] expected_nonce: u64,
+    ) {
+        let anvil = Anvil::new().arg("--no-mining").spawn();
+        let provider = RootProvider::new_http(anvil.endpoint_url());
+        let signer: PrivateKeySigner = anvil.keys()[0].clone().into();
+        let config = TxManagerConfig {
+            tx_send_timeout: Duration::from_secs(2),
+            resubmission_timeout: Duration::from_secs(60),
+            ..TxManagerConfig::default()
+        };
+        let manager = SimpleTxManager::from_wallet(
+            provider.clone(),
+            EthereumWallet::from(signer.clone()),
+            config,
+            anvil.chain_id(),
+            Arc::new(NoopTxMetrics),
+        )
+        .await
+        .unwrap();
+        let manager = if pending { manager.with_pending_nonce() } else { manager };
+
+        let candidate = TxCandidate {
+            to: Some(Address::with_last_byte(0x42)),
+            value: U256::from(1),
+            gas_limit: 21_000,
+            ..Default::default()
+        };
+        let error = manager.send(candidate).await.unwrap_err();
+        assert!(matches!(error, TxManagerError::SendTimeout), "{error:?}");
+        assert_eq!(
+            provider.get_transaction_count(signer.address()).pending().await.unwrap(),
+            1,
+            "the timed-out transaction must still be pending"
+        );
+
+        assert_eq!(manager.nonce_manager().next_nonce().await.unwrap().nonce(), expected_nonce);
+    }
+
+    // The next send reuses the nonce of a timed-out transaction still pending at the same
+    // fees. With `NonceMode::ReplacePending` it signs its first version over the recorded
+    // fees of the stuck transaction and replaces it, which then never lands. Without it,
+    // the node refuses the send as underpriced and the refusal is returned as before.
+    #[rstest]
+    #[case::opted_in(true)]
+    #[case::default(false)]
+    #[tokio::test]
+    async fn a_send_replaces_a_timed_out_transaction_pending_at_its_nonce(
+        #[case] replaces_pending_tx: bool,
+    ) {
+        let anvil = Anvil::new().arg("--no-mining").spawn();
+        let provider = RootProvider::new_http(anvil.endpoint_url());
+        let signer: PrivateKeySigner = anvil.keys()[0].clone().into();
+        let config = TxManagerConfig {
+            num_confirmations: 1,
+            tx_send_timeout: Duration::from_secs(2),
+            resubmission_timeout: Duration::from_secs(60),
+            receipt_query_interval: Duration::from_millis(100),
+            ..TxManagerConfig::default()
+        };
+        let manager = SimpleTxManager::from_wallet(
+            provider.clone(),
+            EthereumWallet::from(signer.clone()),
+            config,
+            anvil.chain_id(),
+            Arc::new(NoopTxMetrics),
+        )
+        .await
+        .unwrap();
+        let manager = if replaces_pending_tx {
+            manager.with_nonce_mode(NonceMode::ReplacePending)
+        } else {
+            manager
+        };
+        let candidate = |to: u8| TxCandidate {
+            to: Some(Address::with_last_byte(to)),
+            value: U256::from(1),
+            gas_limit: 21_000,
+            ..Default::default()
+        };
+
+        let error = manager.send(candidate(0x42)).await.unwrap_err();
+        assert!(matches!(error, TxManagerError::SendTimeout), "{error:?}");
+        if !replaces_pending_tx {
+            let error = manager.send(candidate(0x43)).await.unwrap_err();
+            assert_eq!(error, TxManagerError::ReplacementUnderpriced);
+            return;
+        }
+
+        let replacement = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.send(candidate(0x43)).await }
+        });
+        // Mine only once the replacement is in the mempool.
+        wait_for_pending_tx_to(&provider, Address::with_last_byte(0x43)).await;
+        provider.raw_request::<_, String>("evm_mine".into(), ()).await.unwrap();
+
+        let receipt = replacement.await.unwrap().expect("the replacement must confirm");
+        assert!(receipt.status());
+        assert_eq!(receipt.to, Some(Address::with_last_byte(0x43)));
+        let landed = provider.get_transaction_by_hash(receipt.transaction_hash).await.unwrap();
+        assert_eq!(landed.unwrap().nonce(), 0, "the replacement must take the stuck nonce");
+        assert_eq!(
+            provider.get_transaction_count(signer.address()).pending().await.unwrap(),
+            1,
+            "the stuck transaction must be gone from the mempool"
+        );
+    }
+
+    // A send through a clone with a short deadline times out and leaves its transaction
+    // pending; the next send through the original manager reuses that nonce and replaces
+    // it in its first publish, from the version the clone recorded.
+    #[tokio::test]
+    async fn a_timed_out_clone_leaves_its_nonce_to_the_original_manager() {
+        let anvil = Anvil::new().arg("--no-mining").spawn();
+        let provider = RootProvider::new_http(anvil.endpoint_url());
+        let signer: PrivateKeySigner = anvil.keys()[0].clone().into();
+        let config = TxManagerConfig {
+            num_confirmations: 1,
+            tx_send_timeout: Duration::from_secs(600),
+            resubmission_timeout: Duration::from_secs(60),
+            receipt_query_interval: Duration::from_millis(100),
+            ..TxManagerConfig::default()
+        };
+        let manager = SimpleTxManager::from_wallet(
+            provider.clone(),
+            EthereumWallet::from(signer.clone()),
+            config,
+            anvil.chain_id(),
+            Arc::new(NoopTxMetrics),
+        )
+        .await
+        .unwrap()
+        .with_nonce_mode(NonceMode::ReplacePending);
+        let mut short = manager.clone();
+        short.config.tx_send_timeout = Duration::from_secs(2);
+        let candidate = |to: u8| TxCandidate {
+            to: Some(Address::with_last_byte(to)),
+            value: U256::from(1),
+            gas_limit: 21_000,
+            ..Default::default()
+        };
+
+        let started = std::time::Instant::now();
+        let error = short.send(candidate(0x42)).await.unwrap_err();
+        assert!(matches!(error, TxManagerError::SendTimeout), "{error:?}");
+        assert!(started.elapsed() < Duration::from_secs(30), "the clone's deadline must apply");
+        assert_eq!(
+            provider.get_transaction_count(signer.address()).pending().await.unwrap(),
+            1,
+            "the timed-out transaction must still be pending"
+        );
+
+        let next = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.send(candidate(0x43)).await }
+        });
+        wait_for_pending_tx_to(&provider, Address::with_last_byte(0x43)).await;
+        provider.raw_request::<_, String>("evm_mine".into(), ()).await.unwrap();
+
+        let receipt = next.await.unwrap().expect("the original manager's send must confirm");
+        assert_eq!(receipt.to, Some(Address::with_last_byte(0x43)));
+        let landed = provider.get_transaction_by_hash(receipt.transaction_hash).await.unwrap();
+        assert_eq!(landed.unwrap().nonce(), 0, "the original must reuse the clone's nonce");
     }
 
     #[derive(Debug, Clone)]
@@ -2580,6 +3238,9 @@ mod tests {
                 closed: CancellationToken::new(),
                 metrics: Arc::new(NoopTxMetrics),
                 blob_fee_policy: BlobFeePolicy::new(1, 1, 90),
+                nonce_mode: NonceMode::Latest,
+                last_published_tx: Arc::new(Mutex::new(None)),
+                replacing_send: Arc::default(),
             };
 
             let confirmed = SimpleTxManager::<_>::wait_mined_using_runtime(
@@ -2670,6 +3331,9 @@ mod tests {
                 closed: CancellationToken::new(),
                 metrics: Arc::new(NoopTxMetrics),
                 blob_fee_policy: BlobFeePolicy::new(1, 1, 90),
+                nonce_mode: NonceMode::Latest,
+                last_published_tx: Arc::new(Mutex::new(None)),
+                replacing_send: Arc::default(),
             };
             let send_state = Arc::new(SendState::new(3).expect("send state should be valid"));
             let (receipt_tx, receipt_rx) = mpsc::channel(1);
@@ -2752,6 +3416,955 @@ mod tests {
                 );
                 ctx.sleep(Duration::from_nanos(1)).await;
             }
+        });
+    }
+
+    /// Pushes the responses that sign the first version of a regular transaction with a
+    /// 1 gwei tip over a 1 gwei base fee (a 3 gwei fee cap) and nonce 0, then refuses its
+    /// publish with `refusal`.
+    fn push_refused_first_regular_tx(asserter: &Asserter, block: &Block, refusal: &'static str) {
+        asserter.push_success(&1u64);
+        asserter.push_success(&1_000_000_000u128);
+        asserter.push_success(&Some(block));
+        asserter.push_success(&21_000u64);
+        asserter.push_success(&0u64);
+        asserter.push_failure_msg(refusal);
+    }
+
+    /// Pushes the responses of one reprice of a regular transaction at the fees of
+    /// [`push_refused_first_regular_tx`], whose publish is refused with `refusal`. A
+    /// reprice reuses the gas limit, so it estimates no gas.
+    fn push_refused_reprice(asserter: &Asserter, block: &Block, refusal: &'static str) {
+        asserter.push_success(&1_000_000_000u128);
+        asserter.push_success(&Some(block));
+        asserter.push_failure_msg(refusal);
+    }
+
+    fn one_gwei_base_fee_block() -> Block {
+        let mut block: Block = Block::default();
+        block.header.base_fee_per_gas = Some(1_000_000_000);
+        block
+    }
+
+    // Each reprice of a first regular transaction refused as underpriced for the one
+    // pending at its nonce waits `publish_retry_delay`, and the reprice bound ends them
+    // before the default fee limit does.
+    #[test]
+    fn a_first_regular_tx_refused_as_replacement_underpriced_is_repriced_with_backoff() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let asserter = Asserter::new();
+            let block = one_gwei_base_fee_block();
+            push_refused_first_regular_tx(&asserter, &block, "replacement transaction underpriced");
+            for _ in 0..SimpleTxManager::<RootProvider>::MAX_INITIAL_REPRICES {
+                push_refused_reprice(&asserter, &block, "replacement transaction underpriced");
+            }
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx.clone(),
+                ProviderBuilder::new().connect_mocked_client(asserter.clone()),
+                EthereumWallet::from(PrivateKeySigner::random()),
+                TxManagerConfig::default(),
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager")
+            .with_nonce_mode(NonceMode::ReplacePending);
+
+            let result = manager
+                .send(TxCandidate { to: Some(Address::with_last_byte(0x42)), ..Default::default() })
+                .await;
+
+            assert_eq!(result.unwrap_err(), TxManagerError::ReplacementUnderpriced);
+            assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+            let reprices = u32::try_from(SimpleTxManager::<RootProvider>::MAX_INITIAL_REPRICES)
+                .expect("reprice bound fits in u32");
+            assert_eq!(ctx.now(), manager.config.publish_retry_delay * reprices);
+        });
+    }
+
+    // Reprices respect the fee limit of regular fee bumps: with a 3 gwei suggested fee
+    // cap at `fee_limit_threshold` and a multiplier of 2, seven 10% raises stay within
+    // 6 gwei and the eighth is never sent.
+    #[test]
+    fn repricing_a_first_regular_tx_stops_at_the_fee_limit() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let asserter = Asserter::new();
+            let block = one_gwei_base_fee_block();
+            push_refused_first_regular_tx(&asserter, &block, "replacement transaction underpriced");
+            for _ in 0..7 {
+                push_refused_reprice(&asserter, &block, "replacement transaction underpriced");
+            }
+            asserter.push_success(&1_000_000_000u128);
+            asserter.push_success(&Some(&block));
+            let config = TxManagerConfig {
+                fee_limit_multiplier: 2,
+                fee_limit_threshold: 3_000_000_000,
+                ..TxManagerConfig::default()
+            };
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx.clone(),
+                ProviderBuilder::new().connect_mocked_client(asserter.clone()),
+                EthereumWallet::from(PrivateKeySigner::random()),
+                config,
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager")
+            .with_nonce_mode(NonceMode::ReplacePending);
+
+            let result = manager
+                .send(TxCandidate { to: Some(Address::with_last_byte(0x42)), ..Default::default() })
+                .await;
+
+            assert!(
+                matches!(
+                    result,
+                    Err(TxManagerError::FeeLimitExceeded { ceiling: 6_000_000_000, .. })
+                ),
+                "{result:?}"
+            );
+            assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+        });
+    }
+
+    // On a low-fee network, enforced minimums lift the fees far above the suggested fee
+    // cap, and on a zero-fee network the suggested fee cap is zero. Below
+    // `fee_limit_threshold` the ceiling is `fee_limit_threshold` itself, so the reprice is
+    // signed and published instead of failing the fee limit; its refusal here ends the
+    // send.
+    #[rstest]
+    #[case::min_tip_cap_above_raw_fees(10_000_000, 50_000_000, 1_000_000_000)]
+    #[case::zero_fee_network(0, 0, 0)]
+    fn low_fee_networks_reprice_a_first_regular_tx(
+        #[case] raw_tip_cap: u128,
+        #[case] raw_base_fee: u64,
+        #[case] min_tip_cap: u128,
+    ) {
+        Runner::start(Config::seeded(0), move |ctx| async move {
+            let asserter = Asserter::new();
+            let mut block: Block = Block::default();
+            block.header.base_fee_per_gas = Some(raw_base_fee);
+            asserter.push_success(&1u64);
+            asserter.push_success(&raw_tip_cap);
+            asserter.push_success(&Some(&block));
+            asserter.push_success(&21_000u64);
+            asserter.push_success(&0u64);
+            asserter.push_failure_msg("replacement transaction underpriced");
+            asserter.push_success(&raw_tip_cap);
+            asserter.push_success(&Some(&block));
+            asserter.push_failure_msg("transaction underpriced");
+            let config = TxManagerConfig { min_tip_cap, ..TxManagerConfig::default() };
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx.clone(),
+                ProviderBuilder::new().connect_mocked_client(asserter.clone()),
+                EthereumWallet::from(PrivateKeySigner::random()),
+                config,
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager")
+            .with_nonce_mode(NonceMode::ReplacePending);
+
+            let result = manager
+                .send(TxCandidate { to: Some(Address::with_last_byte(0x42)), ..Default::default() })
+                .await;
+
+            assert_eq!(result.unwrap_err(), TxManagerError::Underpriced);
+            assert!(asserter.read_q().is_empty(), "the reprice should be published");
+        });
+    }
+
+    /// Transport over a mocked client that records the raw transaction of every
+    /// `eth_sendRawTransaction` request, so a test can check the fees of each published
+    /// version; the mocked client answers requests without exposing them.
+    #[derive(Debug, Clone)]
+    struct RecordingPublishes {
+        inner: MockTransport,
+        published: Arc<Mutex<Vec<Bytes>>>,
+    }
+
+    impl RecordingPublishes {
+        /// A provider over `asserter`, and the raw transactions it publishes.
+        fn provider(asserter: &Asserter) -> (RootProvider, Arc<Mutex<Vec<Bytes>>>) {
+            let published = Arc::default();
+            let transport = Self {
+                inner: MockTransport::new(asserter.clone()),
+                published: Arc::clone(&published),
+            };
+            (RootProvider::new(RpcClient::new(transport, true)), published)
+        }
+
+        /// The `(max_priority_fee_per_gas, max_fee_per_gas)` of each published version.
+        fn fees(published: &Mutex<Vec<Bytes>>) -> Vec<(u128, u128)> {
+            published
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|raw| {
+                    match TxEnvelope::decode_2718(&mut raw.as_ref()).expect("valid envelope") {
+                        TxEnvelope::Eip1559(signed) => {
+                            (signed.tx().max_priority_fee_per_gas, signed.tx().max_fee_per_gas)
+                        }
+                        other => panic!("expected EIP-1559, got {other:?}"),
+                    }
+                })
+                .collect()
+        }
+    }
+
+    impl tower::Service<RequestPacket> for RecordingPublishes {
+        type Response = ResponsePacket;
+        type Error = TransportError;
+        type Future = TransportFut<'static>;
+
+        fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.inner.poll_ready(cx)
+        }
+
+        fn call(&mut self, request: RequestPacket) -> Self::Future {
+            for request in request.requests() {
+                if request.method() == "eth_sendRawTransaction" {
+                    let params = request.params().expect("a publish has params").get();
+                    let (raw,): (Bytes,) =
+                        serde_json::from_str(params).expect("a publish sends one raw tx");
+                    self.published.lock().unwrap().push(raw);
+                }
+            }
+            self.inner.call(request)
+        }
+    }
+
+    const GWEI: u128 = 1_000_000_000;
+
+    /// Pushes the responses that sign a send at nonce 0 priced from a 1 gwei tip over
+    /// `block`. A send priced over a recorded version (`over_record`) takes its nonce
+    /// before estimating gas; any other send takes it after.
+    fn push_signing(asserter: &Asserter, block: &Block, over_record: bool) {
+        asserter.push_success(&GWEI);
+        asserter.push_success(&Some(block));
+        if over_record {
+            asserter.push_success(&0u64);
+            asserter.push_success(&21_000u64);
+        } else {
+            asserter.push_success(&21_000u64);
+            asserter.push_success(&0u64);
+        }
+    }
+
+    /// Pushes the responses of a send at nonce 0 priced from a 1 gwei tip over `block`,
+    /// whose publish is accepted and whose receipt is still missing when it times out.
+    fn push_timed_out_send(asserter: &Asserter, block: &Block, over_record: bool) {
+        push_signing(asserter, block, over_record);
+        asserter.push_success(&B256::with_last_byte(1));
+        asserter.push_success(&1u64);
+        asserter.push_success(&Option::<TransactionReceipt>::None);
+    }
+
+    /// Pushes the responses of a send at nonce 0 priced from a 1 gwei tip over `block`,
+    /// whose publish is accepted and confirmed in block 10 at the first receipt poll.
+    fn push_confirmed_send(asserter: &Asserter, block: &Block, over_record: bool) {
+        let (receipt, mined_block) = mined_receipt(B256::with_last_byte(2), 10);
+        push_signing(asserter, block, over_record);
+        asserter.push_success(&B256::with_last_byte(2));
+        asserter.push_success(&10u64);
+        asserter.push_success(&Some(&receipt));
+        asserter.push_success(&Some(&mined_block));
+    }
+
+    /// Metrics for regular sends that expect `replacements`, in any order, and accept
+    /// every other metric.
+    fn replacement_metrics(replacements: &[PendingTxReplacement]) -> MockTxMetrics {
+        let mut metrics = blob_send_metrics();
+        metrics.expect_record_tx_failed().return_const(());
+        for outcome in PendingTxReplacement::ALL {
+            let times = replacements.iter().filter(|&&r| r == outcome).count();
+            if times > 0 {
+                metrics
+                    .expect_record_pending_tx_replacement()
+                    .with(eq(outcome))
+                    .times(times)
+                    .return_const(());
+            }
+        }
+        metrics
+    }
+
+    /// A manager over `provider` that replaces pending transactions, with sends that time
+    /// out after 10 s and poll their receipt every 600 s.
+    async fn replacing_manager(
+        ctx: &Context,
+        provider: RootProvider,
+        config: TxManagerConfig,
+        metrics: MockTxMetrics,
+    ) -> SimpleTxManager<RootProvider, Context> {
+        SimpleTxManager::from_wallet_with_runtime(
+            ctx.clone(),
+            provider,
+            EthereumWallet::from(PrivateKeySigner::random()),
+            TxManagerConfig {
+                num_confirmations: 1,
+                tx_send_timeout: Duration::from_secs(10),
+                resubmission_timeout: Duration::from_secs(600),
+                receipt_query_interval: Duration::from_secs(600),
+                ..config
+            },
+            1,
+            Arc::new(metrics),
+        )
+        .await
+        .expect("should construct manager")
+        .with_nonce_mode(NonceMode::ReplacePending)
+    }
+
+    // A send that times out after publishing leaves its version recorded, so the next
+    // send at the same nonce signs its first version over it from the fees it already
+    // fetched and replaces the pending transaction with a single publish: no second fee
+    // fetch, no refusal, no reprice delay and no new gas estimate.
+    #[test]
+    fn a_send_after_a_timeout_replaces_the_pending_tx_in_one_publish() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let block = one_gwei_base_fee_block();
+            let asserter = Asserter::new();
+            asserter.push_success(&1u64);
+            push_timed_out_send(&asserter, &block, false);
+            push_confirmed_send(&asserter, &block, true);
+            let (provider, published) = RecordingPublishes::provider(&asserter);
+            let manager = replacing_manager(
+                &ctx,
+                provider,
+                TxManagerConfig::default(),
+                replacement_metrics(&[PendingTxReplacement::Priced]),
+            )
+            .await;
+            let candidate = |to: u8| TxCandidate {
+                to: Some(Address::with_last_byte(to)),
+                ..Default::default()
+            };
+
+            let error = manager.send(candidate(0x42)).await.unwrap_err();
+            assert_eq!(error, TxManagerError::SendTimeout);
+            let timed_out_at = ctx.now();
+
+            let confirmed = manager.send(candidate(0x43)).await.expect("the send should confirm");
+
+            assert_eq!(confirmed.block_number, Some(10));
+            assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+            assert_eq!(ctx.now(), timed_out_at, "no reprice backoff should run");
+            assert_eq!(
+                RecordingPublishes::fees(&published),
+                vec![
+                    (GWEI, 3 * GWEI),
+                    (
+                        FeeCalculator::calc_threshold_value(GWEI, false),
+                        FeeCalculator::calc_threshold_value(3 * GWEI, false),
+                    ),
+                ],
+                "the replacement must bump over the timed-out version",
+            );
+        });
+    }
+
+    // Each send after a timeout bumps over the version the previous one left pending,
+    // but never past `max(fee_limit_threshold, fee_limit_multiplier × suggested)`, even
+    // below `fee_limit_threshold`. Once the next bump would exceed it, the send publishes
+    // once at fresh fees to probe whether that version is still pending. The node refuses
+    // the probe as underpriced, so the send fails at the fee limit at once, without
+    // repricing, and keeps the record; the next send probes once again.
+    #[test]
+    fn consecutive_timeouts_stop_bumping_at_the_fee_ceiling() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let block = one_gwei_base_fee_block();
+            let asserter = Asserter::new();
+            asserter.push_success(&1u64);
+            push_timed_out_send(&asserter, &block, false);
+            push_timed_out_send(&asserter, &block, true);
+            for _ in 0..2 {
+                push_signing(&asserter, &block, true);
+                asserter.push_failure_msg("replacement transaction underpriced");
+            }
+            let (provider, published) = RecordingPublishes::provider(&asserter);
+            let ceiling = 3_500_000_000;
+            let config = TxManagerConfig {
+                fee_limit_multiplier: 1,
+                fee_limit_threshold: ceiling,
+                ..TxManagerConfig::default()
+            };
+            let manager = replacing_manager(
+                &ctx,
+                provider,
+                config,
+                replacement_metrics(&[
+                    PendingTxReplacement::Priced,
+                    PendingTxReplacement::FeeLimit,
+                    PendingTxReplacement::FeeLimit,
+                ]),
+            )
+            .await;
+            let candidate =
+                TxCandidate { to: Some(Address::with_last_byte(0x42)), ..Default::default() };
+
+            for _ in 0..2 {
+                let error = manager.send(candidate.clone()).await.unwrap_err();
+                assert_eq!(error, TxManagerError::SendTimeout);
+            }
+            let probed_at = ctx.now();
+            for _ in 0..2 {
+                let error = manager.send(candidate.clone()).await.unwrap_err();
+                assert_eq!(error, TxManagerError::FeeLimitExceeded { fee: 3_630_000_000, ceiling });
+                assert_eq!(
+                    *manager.last_published_tx.lock().unwrap(),
+                    Some((0, 1_100_000_000, 3_300_000_000)),
+                    "the probe must keep the record of the pending version",
+                );
+            }
+
+            assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+            assert_eq!(ctx.now(), probed_at, "no reprice backoff should run");
+            let fees = RecordingPublishes::fees(&published);
+            assert_eq!(
+                fees,
+                vec![
+                    (GWEI, 3 * GWEI),
+                    (1_100_000_000, 3_300_000_000),
+                    (GWEI, 3 * GWEI),
+                    (GWEI, 3 * GWEI),
+                ],
+                "each probe must publish exactly once",
+            );
+            assert!(fees.iter().all(|&(_, fee_cap)| fee_cap <= ceiling));
+        });
+    }
+
+    // A pending version with a high tip relative to its base fee, replaced after the base
+    // fee rose, gets the fee cap of `FeeCalculator::update_fees`: the bumped tip over the
+    // fresh base fee with its headroom, not only the replacement bump of the old fee cap.
+    #[test]
+    fn a_replacement_keeps_base_fee_headroom_over_a_high_tip_pending_tx() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let mut low: Block = Block::default();
+            low.header.base_fee_per_gas = Some(GWEI as u64);
+            let mut risen: Block = Block::default();
+            risen.header.base_fee_per_gas = Some(7 * GWEI as u64);
+            let asserter = Asserter::new();
+            asserter.push_success(&1u64);
+            // A 10 gwei tip over a 1 gwei base fee: a 12 gwei fee cap.
+            asserter.push_success(&(10 * GWEI));
+            asserter.push_success(&Some(&low));
+            asserter.push_success(&21_000u64);
+            asserter.push_success(&0u64);
+            asserter.push_success(&B256::with_last_byte(1));
+            asserter.push_success(&1u64);
+            asserter.push_success(&Option::<TransactionReceipt>::None);
+            // A 1 gwei tip over a 7 gwei base fee, priced over the pending version.
+            let (receipt, mined_block) = mined_receipt(B256::with_last_byte(2), 10);
+            asserter.push_success(&GWEI);
+            asserter.push_success(&Some(&risen));
+            asserter.push_success(&0u64);
+            asserter.push_success(&21_000u64);
+            asserter.push_success(&B256::with_last_byte(2));
+            asserter.push_success(&10u64);
+            asserter.push_success(&Some(&receipt));
+            asserter.push_success(&Some(&mined_block));
+            let (provider, published) = RecordingPublishes::provider(&asserter);
+            let manager = replacing_manager(
+                &ctx,
+                provider,
+                TxManagerConfig::default(),
+                replacement_metrics(&[PendingTxReplacement::Priced]),
+            )
+            .await;
+            let candidate =
+                TxCandidate { to: Some(Address::with_last_byte(0x42)), ..Default::default() };
+
+            let error = manager.send(candidate.clone()).await.unwrap_err();
+            assert_eq!(error, TxManagerError::SendTimeout);
+            manager.send(candidate).await.expect("the send should confirm");
+
+            assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+            let expected = FeeCalculator::update_fees(10 * GWEI, 12 * GWEI, GWEI, 7 * GWEI, false);
+            assert_eq!(expected, (11 * GWEI, 25 * GWEI));
+            assert_eq!(
+                RecordingPublishes::fees(&published),
+                vec![(10 * GWEI, 12 * GWEI), expected]
+            );
+        });
+    }
+
+    // Only a send prices over the recorded version: `craft_tx` and `prepare` price from
+    // fresh fees, keep the record and count no replacement.
+    #[test]
+    fn craft_tx_and_prepare_ignore_the_recorded_version() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let block = one_gwei_base_fee_block();
+            let asserter = Asserter::new();
+            asserter.push_success(&1u64);
+            push_signing(&asserter, &block, false);
+            push_signing(&asserter, &block, false);
+            let manager = replacing_manager(
+                &ctx,
+                mocked(&asserter),
+                TxManagerConfig::default(),
+                replacement_metrics(&[]),
+            )
+            .await;
+            *manager.last_published_tx.lock().unwrap() = Some((0, 5 * GWEI, 20 * GWEI));
+            let candidate =
+                TxCandidate { to: Some(Address::with_last_byte(0x42)), ..Default::default() };
+
+            let crafted = manager.craft_tx(&candidate, None).await.expect("should craft");
+            manager.nonce_manager().reset().await;
+            let prepared = manager.prepare(&candidate, None).await.expect("should prepare");
+
+            assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+            for tx in [crafted, prepared] {
+                assert_eq!((tx.nonce, tx.gas_tip_cap, tx.gas_fee_cap), (0, GWEI, 3 * GWEI));
+            }
+            assert_eq!(*manager.last_published_tx.lock().unwrap(), Some((0, 5 * GWEI, 20 * GWEI)));
+        });
+    }
+
+    // A send that may replace a pending transaction fails at once while another one is in
+    // flight through any clone, and a cancelled send lets the next one run.
+    #[test]
+    fn an_overlapping_replacing_send_fails_until_the_first_is_cancelled() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let asserter = Asserter::new();
+            asserter.push_success(&1u64);
+            push_signing(&asserter, &one_gwei_base_fee_block(), false);
+            asserter.push_success(&B256::with_last_byte(1));
+            let manager = replacing_manager(
+                &ctx,
+                mocked(&asserter),
+                TxManagerConfig::default(),
+                replacement_metrics(&[]),
+            )
+            .await;
+            let candidate =
+                TxCandidate { to: Some(Address::with_last_byte(0x42)), ..Default::default() };
+
+            let mut first = Box::pin(manager.send(candidate.clone()));
+            assert!(futures::poll!(first.as_mut()).is_pending(), "the send waits for its receipt");
+            let clone = manager.clone();
+            for handle in [&manager, &clone] {
+                let error = handle.send(candidate.clone()).await.unwrap_err();
+                assert_eq!(error, TxManagerError::ConcurrentSend);
+            }
+
+            drop(first);
+            assert!(manager.replacing_send.try_lock().is_ok(), "cancellation must release it");
+        });
+    }
+
+    // A send that times out after a fee bump left its bumped version pending, so the next
+    // send bumps over that version, not over the first one.
+    #[test]
+    fn a_timeout_after_a_fee_bump_replaces_the_latest_version() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let block = one_gwei_base_fee_block();
+            let asserter = Asserter::new();
+            asserter.push_success(&1u64);
+            push_timed_out_send(&asserter, &block, false);
+            // The fee bump fetches fees, estimates gas again and publishes; its receipt
+            // poller finds nothing before the send times out.
+            asserter.push_success(&GWEI);
+            asserter.push_success(&Some(&block));
+            asserter.push_success(&21_000u64);
+            asserter.push_success(&B256::with_last_byte(3));
+            asserter.push_success(&1u64);
+            asserter.push_success(&Option::<TransactionReceipt>::None);
+            push_confirmed_send(&asserter, &block, true);
+            let (provider, published) = RecordingPublishes::provider(&asserter);
+            let config = TxManagerConfig {
+                tx_send_timeout: Duration::from_secs(8),
+                resubmission_timeout: Duration::from_secs(5),
+                safe_abort_nonce_too_low_count: 200,
+                ..TxManagerConfig::default()
+            };
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx.clone(),
+                provider,
+                EthereumWallet::from(PrivateKeySigner::random()),
+                TxManagerConfig {
+                    num_confirmations: 1,
+                    receipt_query_interval: Duration::from_secs(600),
+                    ..config
+                },
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager")
+            .with_nonce_mode(NonceMode::ReplacePending);
+            let candidate =
+                TxCandidate { to: Some(Address::with_last_byte(0x42)), ..Default::default() };
+
+            let error = manager.send(candidate.clone()).await.unwrap_err();
+            assert_eq!(error, TxManagerError::SendTimeout);
+            manager.send(candidate).await.expect("the send should confirm");
+
+            assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+            assert_eq!(
+                RecordingPublishes::fees(&published),
+                vec![
+                    (GWEI, 3 * GWEI),
+                    (1_100_000_000, 3_300_000_000),
+                    (1_210_000_000, 3_630_000_000),
+                ],
+            );
+        });
+    }
+
+    // A version recorded during a fee spike may never have reached the node or may have
+    // left the mempool. Once fees settle, replacing it would exceed the fee ceiling, so
+    // the next send probes at fresh fees instead of failing every send at that nonce,
+    // and confirms once the node accepts the probe.
+    #[test]
+    fn a_stale_timed_out_tx_over_the_fee_limit_falls_back_to_fresh_fees() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let mut spike: Block = Block::default();
+            spike.header.base_fee_per_gas = Some(100_000_000_000);
+            let asserter = Asserter::new();
+            asserter.push_success(&1u64);
+            push_timed_out_send(&asserter, &spike, false);
+            push_confirmed_send(&asserter, &one_gwei_base_fee_block(), true);
+            let (provider, published) = RecordingPublishes::provider(&asserter);
+            let manager = replacing_manager(
+                &ctx,
+                provider,
+                TxManagerConfig::default(),
+                replacement_metrics(&[PendingTxReplacement::FeeLimit]),
+            )
+            .await;
+            let candidate =
+                TxCandidate { to: Some(Address::with_last_byte(0x42)), ..Default::default() };
+
+            let error = manager.send(candidate.clone()).await.unwrap_err();
+            assert_eq!(error, TxManagerError::SendTimeout);
+            manager.send(candidate).await.expect("the send should confirm at fresh fees");
+
+            assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+            assert_eq!(
+                RecordingPublishes::fees(&published),
+                vec![(GWEI, 201 * GWEI), (GWEI, 3 * GWEI)],
+            );
+        });
+    }
+
+    // A replacement that fails before publishing may have lost to the pending transaction
+    // it tried to replace, mined meanwhile at the same nonce. The nonce is then fetched
+    // again instead of being handed to the next send.
+    #[rstest]
+    #[case::mined_before_the_reprice_publish("nonce too low")]
+    #[case::refused_for_another_reason("execution reverted")]
+    fn a_failed_reprice_does_not_reuse_its_nonce(#[case] refusal: &'static str) {
+        Runner::start(Config::seeded(0), move |ctx| async move {
+            let asserter = Asserter::new();
+            let block = one_gwei_base_fee_block();
+            push_refused_first_regular_tx(&asserter, &block, "replacement transaction underpriced");
+            push_refused_reprice(&asserter, &block, refusal);
+            asserter.push_success(&1u64);
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx.clone(),
+                ProviderBuilder::new().connect_mocked_client(asserter.clone()),
+                EthereumWallet::from(PrivateKeySigner::random()),
+                TxManagerConfig::default(),
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager")
+            .with_nonce_mode(NonceMode::ReplacePending);
+
+            let result = manager
+                .send(TxCandidate { to: Some(Address::with_last_byte(0x42)), ..Default::default() })
+                .await;
+
+            assert!(result.is_err(), "{result:?}");
+            assert_eq!(manager.nonce_manager().next_nonce().await.unwrap().nonce(), 1);
+            assert!(asserter.read_q().is_empty(), "the nonce should be fetched from the chain");
+        });
+    }
+
+    // A replacing send that fails without publishing both resets the nonce manager and
+    // returns its nonce. The reset alone would lose a recycled nonce below the high-water
+    // mark of `send_async` reservations, leaving a gap no later send fills.
+    #[test]
+    fn a_failed_replacing_send_returns_a_recycled_nonce_after_the_reset() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let asserter = Asserter::new();
+            asserter.push_success(&1u64);
+            asserter.push_success(&0u64);
+            asserter.push_success(&GWEI);
+            asserter.push_success(&Some(&one_gwei_base_fee_block()));
+            asserter.push_success(&21_000u64);
+            asserter.push_failure_msg("transaction underpriced");
+            asserter.push_success(&0u64);
+            let manager = replacing_manager(
+                &ctx,
+                mocked(&asserter),
+                TxManagerConfig::default(),
+                replacement_metrics(&[]),
+            )
+            .await;
+            // A failed `send_async` hands back its reserved nonce, below the high-water mark.
+            let reserved = manager.nonce_manager().reserve_nonce().await.unwrap();
+            manager.nonce_manager().return_reserved_nonce(reserved).await;
+
+            let error = manager
+                .send(TxCandidate { to: Some(Address::with_last_byte(0x42)), ..Default::default() })
+                .await
+                .unwrap_err();
+
+            assert_eq!(error, TxManagerError::Underpriced);
+            assert_eq!(manager.nonce_manager().next_nonce().await.unwrap().nonce(), reserved);
+            assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+        });
+    }
+
+    // Retrying the same candidate after a restart signs the very transaction still pending
+    // at its nonce; the node reports it as already known. The send must follow it to its
+    // receipt instead of failing.
+    #[test]
+    fn a_first_regular_tx_already_known_is_followed() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let (receipt, mined_block) = mined_receipt(B256::with_last_byte(1), 10);
+            let asserter = Asserter::new();
+            push_refused_first_regular_tx(&asserter, &one_gwei_base_fee_block(), "already known");
+            asserter.push_success(&10u64);
+            asserter.push_success(&Some(&receipt));
+            asserter.push_success(&Some(&mined_block));
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx.clone(),
+                ProviderBuilder::new().connect_mocked_client(asserter.clone()),
+                EthereumWallet::from(PrivateKeySigner::random()),
+                TxManagerConfig { num_confirmations: 1, ..TxManagerConfig::default() },
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager")
+            .with_nonce_mode(NonceMode::ReplacePending);
+
+            let confirmed = manager
+                .send(TxCandidate { to: Some(Address::with_last_byte(0x42)), ..Default::default() })
+                .await
+                .expect("the send should follow the known transaction");
+
+            assert_eq!(confirmed.block_number, Some(10));
+            assert!(asserter.read_q().is_empty(), "every mocked response should be used");
+        });
+    }
+
+    // A send with a nonce reserved in advance never replaces a pending transaction: a
+    // refusal of its fees is returned without a reprice.
+    #[test]
+    fn a_send_async_refused_as_replacement_underpriced_is_not_repriced() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let asserter = Asserter::new();
+            asserter.push_success(&1u64);
+            asserter.push_success(&0u64);
+            asserter.push_success(&1_000_000_000u128);
+            asserter.push_success(&Some(&one_gwei_base_fee_block()));
+            asserter.push_success(&21_000u64);
+            asserter.push_failure_msg("replacement transaction underpriced");
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx.clone(),
+                ProviderBuilder::new().connect_mocked_client(asserter.clone()),
+                EthereumWallet::from(PrivateKeySigner::random()),
+                TxManagerConfig::default(),
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager")
+            .with_nonce_mode(NonceMode::ReplacePending);
+
+            let result = manager
+                .send_async(TxCandidate {
+                    to: Some(Address::with_last_byte(0x42)),
+                    ..Default::default()
+                })
+                .await
+                .await;
+
+            assert_eq!(result.unwrap_err(), TxManagerError::ReplacementUnderpriced);
+            assert!(asserter.read_q().is_empty(), "no reprice should be requested");
+            assert_eq!(ctx.now(), Duration::ZERO, "no reprice backoff should run");
+        });
+    }
+
+    // The nonce mode is configuration of a manager handle: setting it returns a manager
+    // with that mode and leaves clones made before unchanged, while clones made after
+    // copy it.
+    #[tokio::test]
+    async fn the_nonce_mode_applies_to_the_returned_manager_and_later_clones() {
+        let asserter = Asserter::new();
+        asserter.push_success(&1u64);
+        let manager = SimpleTxManager::from_wallet(
+            ProviderBuilder::new().connect_mocked_client(asserter),
+            EthereumWallet::from(PrivateKeySigner::random()),
+            TxManagerConfig::default(),
+            1,
+            Arc::new(NoopTxMetrics),
+        )
+        .await
+        .expect("should construct manager");
+        let earlier = manager.clone();
+
+        let manager = manager.with_nonce_mode(NonceMode::ReplacePending);
+        let later = manager.clone();
+
+        assert_eq!(earlier.nonce_mode, NonceMode::Latest);
+        assert_eq!(manager.nonce_mode, NonceMode::ReplacePending);
+        assert_eq!(later.nonce_mode, NonceMode::ReplacePending);
+    }
+
+    // The mode alone decides the nonce block tag: a mode set after `Pending` clears the
+    // `pending` tag, so `ReplacePending` reuses the nonce of a stuck transaction.
+    #[rstest]
+    #[case::latest(NonceMode::Latest, false)]
+    #[case::pending(NonceMode::Pending, true)]
+    #[case::replace_pending(NonceMode::ReplacePending, false)]
+    #[tokio::test]
+    async fn the_last_nonce_mode_decides_the_pending_tag(
+        #[case] last: NonceMode,
+        #[case] uses_pending_tag: bool,
+    ) {
+        let asserter = Asserter::new();
+        asserter.push_success(&1u64);
+        let manager = SimpleTxManager::from_wallet(
+            ProviderBuilder::new().connect_mocked_client(asserter),
+            EthereumWallet::from(PrivateKeySigner::random()),
+            TxManagerConfig::default(),
+            1,
+            Arc::new(NoopTxMetrics),
+        )
+        .await
+        .expect("should construct manager")
+        .with_pending_nonce()
+        .with_nonce_mode(last);
+
+        assert_eq!(manager.nonce_mode, last);
+        assert_eq!(manager.nonce_manager.uses_pending_tag(), uses_pending_tag);
+    }
+
+    // Closing the manager while a reprice waits `publish_retry_delay` ends the send right
+    // away, without fetching fees or signing the replacement.
+    #[test]
+    fn close_during_a_reprice_delay_ends_the_send() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let asserter = Asserter::new();
+            push_refused_first_regular_tx(
+                &asserter,
+                &one_gwei_base_fee_block(),
+                "replacement transaction underpriced",
+            );
+            let config = TxManagerConfig {
+                publish_retry_delay: Duration::from_secs(10),
+                ..TxManagerConfig::default()
+            };
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx.clone(),
+                ProviderBuilder::new().connect_mocked_client(asserter.clone()),
+                EthereumWallet::from(PrivateKeySigner::random()),
+                config,
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager")
+            .with_nonce_mode(NonceMode::ReplacePending);
+            let mut send = Box::pin(manager.send(TxCandidate {
+                to: Some(Address::with_last_byte(0x42)),
+                ..Default::default()
+            }));
+            assert!(futures::poll!(&mut send).is_pending());
+            ctx.sleep(Duration::from_secs(1)).await;
+            assert!(futures::poll!(&mut send).is_pending());
+            assert!(asserter.read_q().is_empty(), "the first version should be refused");
+
+            manager.close();
+
+            assert_eq!(futures::poll!(&mut send), Poll::Ready(Err(TxManagerError::ChannelClosed)));
+            assert_eq!(ctx.now(), Duration::from_secs(1));
+        });
+    }
+
+    // A mempool deadline that expires while a reprice waits ends the send once the wait
+    // is over, before fetching fees or signing the replacement: the mocked provider has
+    // no answer for either.
+    #[test]
+    fn a_mempool_deadline_expiring_during_a_reprice_delay_ends_the_send() {
+        Runner::start(Config::seeded(0), |ctx| async move {
+            let asserter = Asserter::new();
+            push_refused_first_regular_tx(
+                &asserter,
+                &one_gwei_base_fee_block(),
+                "replacement transaction underpriced",
+            );
+            let config = TxManagerConfig {
+                publish_retry_delay: Duration::from_secs(10),
+                tx_not_in_mempool_timeout: Duration::from_secs(5),
+                ..TxManagerConfig::default()
+            };
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx.clone(),
+                ProviderBuilder::new().connect_mocked_client(asserter.clone()),
+                EthereumWallet::from(PrivateKeySigner::random()),
+                config,
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager")
+            .with_nonce_mode(NonceMode::ReplacePending);
+
+            let result = manager
+                .send(TxCandidate { to: Some(Address::with_last_byte(0x42)), ..Default::default() })
+                .await;
+
+            assert_eq!(result.unwrap_err(), TxManagerError::MempoolDeadlineExpired);
+            assert_eq!(ctx.now(), Duration::from_secs(10));
+        });
+    }
+
+    // Only a refusal against a transaction pending at the same nonce is repriced. A fee
+    // below the node minimum or the base fee is returned without any further request.
+    #[rstest]
+    #[case::fee_too_low("fee too low", TxManagerError::FeeTooLow)]
+    #[case::below_base_fee(
+        "max fee per gas less than block base fee",
+        TxManagerError::MaxFeePerGasTooLow
+    )]
+    #[case::underpriced("transaction underpriced", TxManagerError::Underpriced)]
+    fn other_fee_refusals_of_a_first_regular_tx_are_not_repriced(
+        #[case] refusal: &'static str,
+        #[case] expected: TxManagerError,
+    ) {
+        Runner::start(Config::seeded(0), move |ctx| async move {
+            let asserter = Asserter::new();
+            push_refused_first_regular_tx(&asserter, &one_gwei_base_fee_block(), refusal);
+            let manager = SimpleTxManager::from_wallet_with_runtime(
+                ctx.clone(),
+                ProviderBuilder::new().connect_mocked_client(asserter.clone()),
+                EthereumWallet::from(PrivateKeySigner::random()),
+                TxManagerConfig::default(),
+                1,
+                Arc::new(NoopTxMetrics),
+            )
+            .await
+            .expect("should construct manager")
+            .with_nonce_mode(NonceMode::ReplacePending);
+
+            let result = manager
+                .send(TxCandidate { to: Some(Address::with_last_byte(0x42)), ..Default::default() })
+                .await;
+
+            assert_eq!(result.unwrap_err(), expected);
+            assert!(asserter.read_q().is_empty(), "no reprice should be requested");
+            assert_eq!(ctx.now(), Duration::ZERO, "no reprice backoff should run");
         });
     }
 
@@ -3928,23 +5541,46 @@ mod tests {
     // ── should_reset_nonce_on_send_error ───────────────────────────────
 
     #[rstest]
-    #[case::error_before_first_publish(false, Err(TxManagerError::SendTimeout), None, true)]
-    #[case::non_timeout_error_after_publish(true, Err(TxManagerError::ChannelClosed), None, false)]
-    #[case::timeout_after_publish(true, Err(TxManagerError::SendTimeout), None, true)]
-    #[case::success(false, Ok(()), None, false)]
-    #[case::nonce_too_high_no_override(false, Err(TxManagerError::NonceTooHigh), None, true)]
-    #[case::nonce_too_high_with_override(false, Err(TxManagerError::NonceTooHigh), Some(42), false)]
-    #[case::nonce_override_timeout(false, Err(TxManagerError::SendTimeout), Some(42), false)]
+    #[case::error_before_first_publish(false, Err(TxManagerError::SendTimeout), None, false, true)]
+    #[case::non_timeout_error_after_publish(
+        true,
+        Err(TxManagerError::ChannelClosed),
+        None,
+        false,
+        false
+    )]
+    #[case::timeout_after_publish(true, Err(TxManagerError::SendTimeout), None, false, true)]
+    #[case::success(false, Ok(()), None, false, false)]
+    #[case::nonce_too_high_no_override(false, Err(TxManagerError::NonceTooHigh), None, false, true)]
+    #[case::nonce_too_high_with_override(
+        false,
+        Err(TxManagerError::NonceTooHigh),
+        Some(42),
+        false,
+        false
+    )]
+    #[case::nonce_override_timeout(false, Err(TxManagerError::SendTimeout), Some(42), false, false)]
     #[case::nonce_override_pre_publish_error(
         false,
         Err(TxManagerError::ChannelClosed),
         Some(42),
+        false,
         false
     )]
+    #[case::replace_pending_unpublished(
+        false,
+        Err(TxManagerError::ReplacementUnderpriced),
+        None,
+        true,
+        true
+    )]
+    #[case::replace_pending_published(true, Err(TxManagerError::ChannelClosed), None, true, false)]
+    #[case::replace_pending_success(true, Ok(()), None, true, false)]
     fn should_reset_nonce_on_send_error(
         #[case] has_publish: bool,
         #[case] result: crate::TxManagerResult<()>,
         #[case] nonce_override: Option<u64>,
+        #[case] replaces_pending_tx: bool,
         #[case] expected: bool,
     ) {
         let send_state = crate::SendState::new(3).expect("should create send state");
@@ -3952,12 +5588,16 @@ mod tests {
             // Publishing is only reachable once a nonce has been signed.
             send_state.record_assigned_nonce(0);
             send_state.record_publish();
+        } else if replaces_pending_tx {
+            // A signed but unpublished nonce is still fetched again in this mode.
+            send_state.record_assigned_nonce(0);
         }
         assert_eq!(
             SimpleTxManager::<RootProvider>::should_reset_nonce_on_send_error(
                 &result,
                 &send_state,
                 nonce_override,
+                replaces_pending_tx,
             ),
             expected,
         );
@@ -3974,6 +5614,7 @@ mod tests {
                 &result,
                 &send_state,
                 None,
+                false,
             ),
             "resetting would rewind the cache past a concurrent in-flight send nonce",
         );
@@ -4425,7 +6066,7 @@ mod tests {
         };
 
         let prepared = manager
-            .prepare_with_initial_caps(&candidate, None, Some(caps), None, None)
+            .prepare_with_initial_caps(&candidate, None, Some(caps), None, None, None)
             .await
             .expect("should prepare tx using supplied caps");
         let tx = decode_eip1559(&prepared);

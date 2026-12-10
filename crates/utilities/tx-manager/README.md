@@ -16,6 +16,10 @@ confirmation.
 - **`TxManager`** — trait defining the public API (`send`, `send_async`, `sender_address`).
 - **`SimpleTxManager`** — default `TxManager` implementation. Handles gas estimation,
   nonce management, signing, submission with fee bumps, and receipt polling.
+- **`NonceMode`** — how a manager's sends pick a nonce: `Latest` (default), `Pending`, or
+  `ReplacePending`, which replaces a transaction a timed-out send left pending at the nonce,
+  within the fee ceiling of `FeeCalculator::check_hard_limit`. Set it with
+  `SimpleTxManager::with_nonce_mode` before cloning the manager; clones copy it.
 - **`TxCandidate`** — input to the send pipeline (calldata, recipient, gas limit, value,
   optional blobs).
 - **`PreparedTx`** — signed transaction bytes, canonical hash, and the fees, gas limit,
@@ -56,6 +60,7 @@ confirmation.
 - **`UnpublishedNonceGuard`** — synchronous drop guard used by `send_tx` to queue an unpublished
   nonce for reuse if a send future is dropped mid-flight.
 - **`NonceState`** — snapshot of the current nonce state.
+
 
 ### Send state
 

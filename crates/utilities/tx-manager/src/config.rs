@@ -104,6 +104,8 @@ pub struct TxManagerConfig {
     /// Maximum fee multiplier applied to the suggested gas price.
     pub fee_limit_multiplier: u64,
     /// Minimum suggested fee (in wei) at which the fee-limit check activates.
+    /// With [`NonceMode::ReplacePending`](crate::NonceMode::ReplacePending) the
+    /// check always applies, and this is the lowest fee ceiling instead.
     pub fee_limit_threshold: u128,
     /// Minimum tip cap (in wei) to use for regular (non-blob) transactions.
     pub min_tip_cap: u128,
