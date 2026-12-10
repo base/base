@@ -79,5 +79,4 @@ writer = [
 	"dep:humantime",
 	"remote-client",
 	"tokio/rt-multi-thread",
-	"tokio/signal",
 ]

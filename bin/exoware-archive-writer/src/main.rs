@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use base_cli_utils::LogConfig;
+use base_cli_utils::{LogConfig, RuntimeManager};
 use base_exoware_archive::ArchiveWriterArgs;
 use clap::Parser;
 
@@ -21,14 +21,15 @@ struct Cli {
     writer: ArchiveWriterArgs,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Err(err) = LogConfig::from(cli.log).init_tracing_subscriber() {
         eprintln!("base-exoware-archive-writer failed to initialize tracing: {err}");
         return ExitCode::FAILURE;
     }
-    if let Err(err) = cli.writer.run().await {
+    if let Err(err) = RuntimeManager::new().run_until_shutdown(|cancel| async move {
+        cli.writer.run(cancel.cancelled_owned()).await.map_err(Into::into)
+    }) {
         eprintln!("base-exoware-archive-writer failed: {err}");
         return ExitCode::FAILURE;
     }

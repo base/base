@@ -756,7 +756,6 @@ impl RemoteBlockSource {
                 .await
             {
                 Ok(raw) => raw,
-                Err((ArchiveError::LimitExceeded { .. }, _)) if first < last => return Ok(None),
                 Err((ArchiveError::LimitExceeded { reason }, _)) => {
                     limit_exceeded_count += 1;
                     limit_exceeded_reason.get_or_insert(reason);
@@ -830,6 +829,9 @@ impl RemoteBlockSource {
                 block: first,
                 earliest: earliest_pruned.unwrap_or_else(|| first.saturating_add(1)),
             });
+        }
+        if first < last && limit_exceeded_count > 0 {
+            return Ok(None);
         }
         if let Some(reason) = limit_exceeded_reason
             && limit_exceeded_count > 0
@@ -1312,10 +1314,14 @@ impl ArchiveWriterArgs {
     }
 
     /// Connects to Exoware and the upstream full-node pool, running the standalone writer until
-    /// Ctrl-C.
+    /// `shutdown` resolves.
     ///
-    /// Callers (such as `bin/exoware-archive-writer`) own tracing subscriber initialization.
-    pub async fn run(self) -> Result<(), ArchiveError> {
+    /// Callers (such as `bin/exoware-archive-writer`) own tracing subscriber initialization and OS
+    /// signal wiring (`SIGINT` and `SIGTERM`).
+    pub async fn run(
+        self,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), ArchiveError> {
         let chain_spec = self.chain_spec()?;
         let chain_id = chain_spec.inner.chain.id();
         let genesis_hash = chain_spec.inner.genesis_hash();
@@ -1358,11 +1364,7 @@ impl ArchiveWriterArgs {
         );
         let writer =
             ArchiveWriter { store, source, verifier, config, options, provision: self.provision };
-        writer
-            .run_until(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
-            .await
+        writer.run_until(shutdown).await
     }
 }
 
@@ -1922,7 +1924,7 @@ mod tests {
 
                 let source = Arc::new(
                     RemoteBlockSource::connect(
-                        &[dead_url, wrong_chain_url, lagging_url, pruned_url, tight_url],
+                        &[dead_url, wrong_chain_url, lagging_url, pruned_url, tight_url.clone()],
                         fixture.verifier(),
                         chain_id,
                         genesis_hash,
@@ -1950,6 +1952,41 @@ mod tests {
                     tight_hits.load(Ordering::Relaxed) > 2,
                     "tight response cap must trigger automatic batch bisection"
                 );
+
+                // Multi-node LimitExceeded failover: a tightly capped first upstream must fail
+                // over to a normal peer before bisecting, serving the full range in one call.
+                let (full_url, full_hits, stop_full, _) = spawn_export_server(
+                    Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                    chain_id,
+                    genesis_hash,
+                    ExportServerConfig::default(),
+                )
+                .await;
+                let tight_before = tight_hits.load(Ordering::Relaxed);
+                let mixed_cap_src = RemoteBlockSource::connect(
+                    &[tight_url.clone(), full_url],
+                    fixture.verifier(),
+                    chain_id,
+                    genesis_hash,
+                    RemoteBlockSourceOptions::default(),
+                )
+                .unwrap();
+                let unbisected = mixed_cap_src
+                    .fetch_blocks(0, TEST_N - 1, None)
+                    .await
+                    .expect("full-cap peer must serve the whole range without bisecting");
+                assert_eq!(unbisected.len(), TEST_N as usize);
+                assert_eq!(
+                    tight_hits.load(Ordering::Relaxed) - tight_before,
+                    1,
+                    "tight upstream should be tried once before failing over to full-cap peer"
+                );
+                assert_eq!(
+                    full_hits.load(Ordering::Relaxed),
+                    1,
+                    "full-cap peer must serve the full range in one request without bisecting"
+                );
+                let _ = stop_full.send(());
 
                 // Kill node 4; segment 2 (blocks 16..=23) fails over to pruned node 3!
                 let _ = stop_tight.send(());

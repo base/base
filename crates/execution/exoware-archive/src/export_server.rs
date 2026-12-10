@@ -19,7 +19,7 @@ use std::{
 use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
 use axum::{
-    Router,
+    Extension, Router,
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, Request, State},
     http::{
@@ -145,6 +145,12 @@ impl ExportServerConfig {
     }
 }
 
+/// Request arrival timestamp attached by [`ExportServerState::guard_middleware`] so
+/// [`ExportServer`] derives multi-block assembly budgets from total request elapsed time rather
+/// than post-permit-wait time.
+#[derive(Debug, Clone, Copy)]
+pub struct ExportRequestStart(pub Instant);
+
 /// Drop guard signaling a running blocking export loop to stop when its HTTP request times out or
 /// is cancelled by client disconnect.
 #[derive(Debug)]
@@ -191,7 +197,7 @@ impl<B: BlockSource> ExportServerState<B> {
     /// before reading any request body bytes.
     pub async fn guard_middleware(
         State(state): State<Arc<Self>>,
-        request: Request,
+        mut request: Request,
         next: Next,
     ) -> Response {
         if !ArchiveServerConfig::authorize_headers(
@@ -200,6 +206,8 @@ impl<B: BlockSource> ExportServerState<B> {
         ) {
             return ArchiveServerState::<ExowareStore>::error_response(WireError::Unauthorized);
         }
+        let started = Instant::now();
+        request.extensions_mut().insert(ExportRequestStart(started));
         let timeout = state.config.request_timeout;
         match tokio::time::timeout(timeout, async {
             let _permit = state.concurrency.acquire().await.map_err(|_| WireError::Store {
@@ -395,8 +403,10 @@ impl<B: BlockSource> ExportServer<B> {
 
     async fn blocks_handler(
         State(state): State<Arc<ExportServerState<B>>>,
+        started: Option<Extension<ExportRequestStart>>,
         body: Bytes,
     ) -> Response {
+        let request_start = started.map_or_else(Instant::now, |Extension(s)| s.0);
         let req = match BlockRangeRequest::decode(&body) {
             Ok(req) => req,
             Err(err) => {
@@ -433,16 +443,32 @@ impl<B: BlockSource> ExportServer<B> {
         let source = Arc::clone(&state.source);
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel_guard = ExportCancelGuard { cancelled: Arc::clone(&cancelled) };
-        let range_budget = (req.from < req.to).then(|| {
-            state
+        let range_deadline = (req.from < req.to).then(|| {
+            let total_budget = state
                 .config
                 .request_timeout
                 .saturating_mul(9)
                 .checked_div(10)
                 .unwrap_or(Duration::ZERO)
-                .max(Duration::from_millis(1))
+                .max(Duration::from_millis(1));
+            request_start + total_budget
         });
-        let range_deadline = range_budget.map(|budget| Instant::now() + budget);
+        let remaining_budget = if let Some(deadline) = range_deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return ArchiveServerState::<ExowareStore>::error_response(
+                    WireError::LimitExceeded {
+                        reason: format!(
+                            "export range {}..={} exceeded request assembly budget while waiting for capacity",
+                            req.from, req.to
+                        ),
+                    },
+                );
+            }
+            Some(remaining)
+        } else {
+            None
+        };
         let load_task = tokio::task::spawn_blocking(move || {
             Self::load_finalized_range(
                 source.as_ref(),
@@ -453,14 +479,14 @@ impl<B: BlockSource> ExportServer<B> {
                 &cancelled,
             )
         });
-        let joined = match range_budget {
+        let joined = match remaining_budget {
             Some(budget) => match tokio::time::timeout(budget, load_task).await {
                 Ok(joined) => joined,
                 Err(_) => {
                     return ArchiveServerState::<ExowareStore>::error_response(
                         WireError::LimitExceeded {
                             reason: format!(
-                                "export range {}..={} exceeded {budget:?} assembly budget",
+                                "export range {}..={} exceeded assembly budget",
                                 req.from, req.to
                             ),
                         },
@@ -585,7 +611,11 @@ impl<B: BlockSource> ExportServer<B> {
 
 #[cfg(test)]
 mod tests {
+    use alloy_consensus::Header;
+    use alloy_primitives::Address;
     use axum::http::{HeaderMap, header::AUTHORIZATION};
+    use base_archive::{AccountChange, BlockBody, LocalAvailability, StorageChange};
+    use base_common_consensus::BaseReceipt;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
@@ -597,6 +627,39 @@ mod tests {
         BearerToken, EXPORT_TOKEN_ENV,
         test_utils::{ChainFixture, FixtureNode},
     };
+
+    struct SlowBodyNode {
+        inner: Arc<FixtureNode>,
+        per_block_delay: Duration,
+    }
+
+    impl BlockSource for SlowBodyNode {
+        fn finalized_block_number(&self) -> Result<Option<u64>, ArchiveError> {
+            self.inner.finalized_block_number()
+        }
+        fn availability(&self) -> Result<LocalAvailability, ArchiveError> {
+            self.inner.availability()
+        }
+        fn header(&self, number: u64) -> Result<Option<Header>, ArchiveError> {
+            self.inner.header(number)
+        }
+        fn body(&self, number: u64) -> Result<Option<BlockBody>, ArchiveError> {
+            std::thread::sleep(self.per_block_delay);
+            self.inner.body(number)
+        }
+        fn receipts(&self, number: u64) -> Result<Option<Vec<BaseReceipt>>, ArchiveError> {
+            self.inner.receipts(number)
+        }
+        fn senders(&self, number: u64) -> Result<Option<Vec<Address>>, ArchiveError> {
+            self.inner.senders(number)
+        }
+        fn account_changes(&self, number: u64) -> Result<Vec<AccountChange>, ArchiveError> {
+            self.inner.account_changes(number)
+        }
+        fn storage_changes(&self, number: u64) -> Result<Vec<StorageChange>, ArchiveError> {
+            self.inner.storage_changes(number)
+        }
+    }
 
     #[test]
     fn export_server_bearer_auth_and_redacted_debug() {
@@ -820,5 +883,74 @@ mod tests {
 
         let _ = stop_tx2.send(());
         let _ = tokio::time::timeout(Duration::from_secs(2), task2).await;
+
+        // Multi-block assembly budget counts concurrency-permit wait time from request arrival so
+        // waiting for a permit returns typed 400 LimitExceeded before guard_middleware fires 503.
+        let slow_node = Arc::new(SlowBodyNode {
+            inner: Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+            per_block_delay: Duration::from_millis(250),
+        });
+        let queued = ExportServer::new(
+            slow_node,
+            fixture.chain_spec.chain.id(),
+            fixture.blocks[0].hash(),
+            ExportServerConfig {
+                max_concurrent_requests: 1,
+                request_timeout: Duration::from_millis(1_000),
+                ..ExportServerConfig::default()
+            },
+        );
+        let held_conc = Arc::clone(&queued.state.concurrency)
+            .acquire_owned()
+            .await
+            .expect("acquire sole concurrency permit");
+        let queued_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let queued_addr = queued_listener.local_addr().expect("addr");
+        let (stop_tx3, stop_rx3) = oneshot::channel::<()>();
+        let task3 = tokio::spawn(async move {
+            let _ = queued
+                .serve(queued_listener, async {
+                    let _ = stop_rx3.await;
+                })
+                .await;
+        });
+
+        let multi_body = BlockRangeRequest { from: 0, to: 4 }.encode();
+        let mut queued_stream = TcpStream::connect(queued_addr).await.expect("connect");
+        let queued_header = format!(
+            "POST /v1/export/blocks HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            multi_body.len()
+        );
+        queued_stream.write_all(queued_header.as_bytes()).await.expect("write header");
+        queued_stream.write_all(&multi_body).await.expect("write body");
+        // Hold the sole permit for 200ms of the 1000ms timeout (90% assembly budget = 900ms from
+        // arrival). Without counting wait time, the post-permit 900ms budget would expire at
+        // 1100ms, losing to guard_middleware's 1000ms 503 timeout.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(held_conc);
+        let mut q_buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), queued_stream.read_to_end(&mut q_buf))
+            .await
+            .expect("LimitExceeded arrives before guard_middleware 503 timeout")
+            .expect("read");
+        let split = q_buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP response header/body separator");
+        let q_line =
+            String::from_utf8_lossy(&q_buf[..split]).lines().next().unwrap_or("").to_string();
+        assert!(
+            q_line.starts_with("HTTP/1.1 400 "),
+            "multi-block request whose permit wait + read exceeded 90% budget must return 400 LimitExceeded, got {q_line}"
+        );
+        let wire_err =
+            WireError::decode(&q_buf[split + 4..]).expect("decode LimitExceeded wire error");
+        assert!(
+            matches!(wire_err, WireError::LimitExceeded { .. }),
+            "expected WireError::LimitExceeded, got {wire_err:?}"
+        );
+
+        let _ = stop_tx3.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), task3).await;
     }
 }
