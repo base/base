@@ -619,6 +619,24 @@ mod tests {
         assert_eq!(admit(&world, &mut pool, &TestTx { conds: pooled, ..tx }), Admission::Held);
     }
 
+    /// The validity signature binds the predicates as a set, so the same ones in another order
+    /// are the same transaction.
+    #[test]
+    fn a_resend_with_the_same_predicates_in_another_order_is_held() {
+        let (world, mut pool) = setup(Config::default(), &[ALICE]);
+        let mut tx = TestTx::new(0, ALICE, 0);
+        tx.conds = vec![
+            Cond { subject: Subject::Balance(ALICE), op: Op::Gt, value: U256::ZERO },
+            Cond { subject: Subject::Nonce(ALICE), op: Op::Lt, value: U256::from(5) },
+        ];
+        assert_eq!(admit(&world, &mut pool, &tx), Admission::Held);
+
+        tx.conds.reverse();
+        assert_eq!(admit(&world, &mut pool, &tx), Admission::Held);
+        tx.conds.push(tx.conds[0]);
+        assert_eq!(admit(&world, &mut pool, &tx), Admission::NotNow(NotNow::OtherPredicates));
+    }
+
     #[test]
     fn rewind_restores_the_nonce_and_parks_the_lane() {
         let (mut world, mut pool) = setup(Config::default(), &[ALICE]);

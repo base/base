@@ -106,8 +106,18 @@ impl<T> Pool<T> {
     /// Admission proper.
     fn insert(&mut self, checked: Checked<T>, fx: &mut Effects<T>) -> Admission {
         if let Some(&id) = self.by_hash.get(&checked.facts().hash()) {
-            let pooled = self.entries[id].conds.iter().filter(|live| live.kind == CondKind::User);
-            return if pooled.map(|live| live.pred).eq(checked.facts().preds().iter().copied()) {
+            // Compared as the validity signature binds them (`Validity::signing_hash`): as a
+            // set, duplicates kept, whatever the order they come in.
+            let mut pooled: Vec<Predicate> = self.entries[id]
+                .conds
+                .iter()
+                .filter(|live| live.kind == CondKind::User)
+                .map(|live| live.pred)
+                .collect();
+            let mut preds = checked.facts().preds().to_vec();
+            pooled.sort_unstable();
+            preds.sort_unstable();
+            return if pooled == preds {
                 Admission::Held
             } else {
                 Admission::NotNow(NotNow::OtherPredicates)

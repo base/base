@@ -227,7 +227,7 @@ impl Cond {
 /// A comparison in normal form. Ordered tests share one threshold form, so a change of the
 /// value from `a` to `b` flips exactly the ordered tests whose threshold is in `(min, max]`, and
 /// the equality tests on `a` or `b`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Test {
     /// `x < t`
     Below(U256),
@@ -262,7 +262,7 @@ impl Test {
 
 /// A condition in the form the pool stores: one field of one value, and a test on it that
 /// depends on the value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Predicate {
     /// The value read.
     pub key: Key,

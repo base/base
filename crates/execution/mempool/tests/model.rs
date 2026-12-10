@@ -12,8 +12,8 @@ use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, TxHash, U256};
 use base_mempool::{
     AccountState, Admission, Block, BudgetLimits, COND_BYTES, CodeHash, Cond, Config, Effects, Env,
-    Field, Final, Key, NotNow, Op, Pool, Prices, Ratio, Removal, Status, StorageSlot, Subject,
-    Wait, Waits, Wakeable, Window,
+    Field, Final, Key, NotNow, Op, Pool, Predicate, Prices, Ratio, Removal, Status, StorageSlot,
+    Subject, Wait, Waits, Wakeable, Window,
     test_utils::{Edits, TestTx, World},
 };
 use proptest::prelude::*;
@@ -149,6 +149,18 @@ fn checks(tx: &TestTx) -> Vec<Check> {
         .chain((until != u64::MAX).then_some(Check::Until(until)))
         .chain(tx.conds.iter().filter(|cond| !always(cond)).copied().map(Check::User))
         .collect()
+}
+
+/// A transaction's conditions as the pool compares the same bytes sent with other ones, and as
+/// the validity signature binds them: in normal form, as a multiset. The normal form is the one
+/// piece of the pool the model takes, since the rule is written on it.
+fn user_predicates(tx: &TestTx) -> Vec<Predicate> {
+    sorted(
+        tx.conds
+            .iter()
+            .flat_map(|cond| cond.predicates().expect("a condition that can hold"))
+            .collect(),
+    )
 }
 
 fn cost(tx: &TestTx, account: Address, prices: &Prices) -> U256 {
@@ -334,8 +346,12 @@ impl Model {
     /// Admits `tx`.
     fn admit(&mut self, world: &World, tx: &TestTx, stale: bool) -> (Admission, Removed) {
         let refuse = |admission| (admission, Vec::new());
-        if self.txs.iter().any(|other| other.tx.hash() == tx.hash()) {
-            return refuse(Admission::Held);
+        if let Some(pooled) = self.txs.iter().find(|other| other.tx.hash() == tx.hash()) {
+            return refuse(if user_predicates(&pooled.tx) == user_predicates(tx) {
+                Admission::Held
+            } else {
+                Admission::NotNow(NotNow::OtherPredicates)
+            });
         }
         if stale {
             return refuse(Admission::Stale);
@@ -637,10 +653,12 @@ enum Action {
         pick: usize,
         stale: bool,
     },
-    /// A transaction ever submitted comes again, as one the pool dropped to check again does.
+    /// A transaction ever submitted comes again, as one the pool dropped to check again does:
+    /// with its conditions in reverse order, or with those of the transaction `conds_of` picks.
     Again {
         pick: usize,
         stale: bool,
+        conds_of: Option<usize>,
     },
     /// The builder refused a transaction ever submitted.
     Refuse {
@@ -753,8 +771,12 @@ fn action() -> impl Strategy<Value = Action> {
         1 => env_spec().prop_map(Action::Env),
         1 => (any::<usize>(), prop::bool::weighted(0.2))
             .prop_map(|(pick, stale)| Action::LeftOut { pick, stale }),
-        2 => (any::<usize>(), prop::bool::weighted(0.1))
-            .prop_map(|(pick, stale)| Action::Again { pick, stale }),
+        2 => (
+            any::<usize>(),
+            prop::bool::weighted(0.1),
+            prop::option::weighted(0.3, any::<usize>()),
+        )
+            .prop_map(|(pick, stale, conds_of)| Action::Again { pick, stale, conds_of }),
         1 => any::<usize>().prop_map(|pick| Action::Refuse { pick }),
     ]
 }
@@ -1056,11 +1078,16 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 model.left_out(&world, parent, hash);
                 (pool.left_out(parent, hash), Admission::Held, Vec::new())
             }
-            Action::Again { pick, stale } => {
-                let Some(tx) = (!history.is_empty()).then(|| history[pick % history.len()].clone())
+            Action::Again { pick, stale, conds_of } => {
+                let Some(mut tx) =
+                    (!history.is_empty()).then(|| history[pick % history.len()].clone())
                 else {
                     continue;
                 };
+                match conds_of {
+                    Some(other) => tx.conds = history[other % history.len()].conds.clone(),
+                    None => tx.conds.reverse(),
+                }
                 let checked = if stale { world.check_at(&tx, stale_at) } else { world.check(&tx) };
                 let (admission, removed) = model.admit(&world, &tx, stale);
                 let (answer, fx) = pool.admit(checked);
