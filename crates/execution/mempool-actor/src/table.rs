@@ -75,14 +75,11 @@ pub struct Records {
 }
 
 impl Records {
-    /// Records a transaction the pool just added, Parked until an effect says otherwise. It
-    /// may already be recorded: the pool adds a transaction again after checking it again.
+    /// Records a transaction the pool just added, Parked until an effect says otherwise.
     fn insert(&mut self, tx: &Arc<PooledTx>) {
         let hash = tx.hash();
-        let record = TxRecord { tx: Arc::clone(tx), status: Status::Parked };
-        if self.by_hash.insert(hash, record).is_none() {
-            self.by_sender.entry(tx.sender()).or_default().push(hash);
-        }
+        self.by_hash.insert(hash, TxRecord { tx: Arc::clone(tx), status: Status::Parked });
+        self.by_sender.entry(tx.sender()).or_default().push(hash);
     }
 
     /// Sets or drops a transaction's wake record, filed under the key it waits on.
