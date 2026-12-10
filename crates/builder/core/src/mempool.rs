@@ -78,9 +78,10 @@ impl MempoolFlag {
 /// own checks on validity predicates, as the RPC does an insert, and admits each page as it
 /// admits live traffic. Admission is idempotent, so the pool ends with the union of the peers'
 /// pools. It admits a page only once the pool's head has reached the block the peer served it
-/// at: a restarted node imports the chain after it starts, and a check against an older state
-/// refuses what the peer's state funds or allows. A peer that fails, or refuses because it is
-/// not loaded itself, is skipped. With no peer, or none that serves, the pool starts empty.
+/// at (within [`REQUEST_TIMEOUT`], otherwise the peer is retried after the cooldown): a restarted
+/// node imports the chain after it starts, and a check against an older state refuses what the
+/// peer's state funds or allows. A peer that fails, or refuses because it is not loaded itself,
+/// is skipped. With no peer, or none that serves, the pool starts empty.
 ///
 /// Once loaded, it loads every peer again each time the pool asks for it
 /// ([`Mempool::ask_reload`]): when the node sending transactions reports it lost some for this
@@ -169,9 +170,20 @@ impl MempoolLoader {
         loop {
             let request = client.request::<_, MempoolSnapshot>("base_mempoolSnapshot", (after,));
             let page = tokio::time::timeout(REQUEST_TIMEOUT, request).await??;
-            while self.mempool.head().id().number < page.head {
-                tokio::time::sleep(Self::HEAD_POLL).await;
-            }
+            tokio::time::timeout(REQUEST_TIMEOUT, async {
+                while self.mempool.head().id().number < page.head {
+                    tokio::time::sleep(Self::HEAD_POLL).await;
+                }
+            })
+            .await
+            .map_err(|_| {
+                eyre::eyre!(
+                    "pool head {} did not reach peer head {} within {}s",
+                    self.mempool.head().id().number,
+                    page.head,
+                    REQUEST_TIMEOUT.as_secs(),
+                )
+            })?;
             let (admissible, refusing): (Vec<_>, Vec<_>) =
                 page.txs.iter().partition(|tx| self.admissible(tx));
             if !refusing.is_empty() {
