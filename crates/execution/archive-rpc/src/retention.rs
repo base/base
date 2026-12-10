@@ -158,6 +158,38 @@ impl RetentionCache {
                 || self.refresh(read).incomplete(number, needs))
     }
 
+    /// Routes a transaction-hash read that returned `null` locally, refreshing retention before
+    /// accepting [`HashMiss::Local`] when `lookup_pruning` is configured so the first
+    /// `TransactionLookup` prune cannot hide behind a warm cache.
+    ///
+    /// Returns `(route, lookup_pruned)`.
+    pub fn hash_miss(
+        &self,
+        pooled: bool,
+        located: Option<u64>,
+        indexed: bool,
+        lookup_pruning: bool,
+        read: impl Fn() -> LocalRetention,
+    ) -> (HashMiss, bool) {
+        if pooled {
+            return (HashMiss::Local, false);
+        }
+        if let Some(number) = located {
+            return (HashMiss::Mined(number), false);
+        }
+        if indexed {
+            return (HashMiss::Archive, false);
+        }
+        let cached = self.get(&read);
+        if cached.tx_lookup_pruned.is_some() {
+            return (HashMiss::Archive, true);
+        }
+        if lookup_pruning && self.refresh(read).tx_lookup_pruned.is_some() {
+            return (HashMiss::Archive, true);
+        }
+        (HashMiss::Local, false)
+    }
+
     /// Reads fresh retention immediately, bypassing the TTL, and updates the cache.
     pub fn refresh(&self, read: impl FnOnce() -> LocalRetention) -> LocalRetention {
         let retention = read();
@@ -292,5 +324,35 @@ mod tests {
         let expired = NegativeTxCache::new(NonZeroUsize::new(2).unwrap(), Duration::ZERO);
         expired.record(a);
         assert!(!expired.contains(a), "expired entry is evicted on lookup");
+    }
+
+    #[test]
+    fn hash_miss_refreshes_stale_checkpoint_when_lookup_pruning_enabled() {
+        let cache = RetentionCache::new(Duration::from_secs(60));
+        let reads = Cell::new(0u64);
+        let pruned = Cell::new(None);
+        let read = || {
+            reads.set(reads.get() + 1);
+            LocalRetention { tx_lookup_pruned: pruned.get(), ..Default::default() }
+        };
+
+        // Prime cache while lookup is unpruned.
+        assert_eq!(cache.get(read).tx_lookup_pruned, None);
+        assert_eq!(reads.get(), 1);
+
+        // Lookup pruner now advances past block 10 while cache is still warm.
+        pruned.set(Some(10));
+
+        // When lookup pruning is off, warm cache keeps HashMiss::Local without re-reading.
+        assert_eq!(cache.hash_miss(false, None, false, false, read), (HashMiss::Local, false));
+        assert_eq!(reads.get(), 1, "lookup_pruning=false must reuse warm cache");
+
+        // When lookup pruning is on, hash_miss refreshes before accepting HashMiss::Local.
+        assert_eq!(cache.hash_miss(false, None, false, true, read), (HashMiss::Archive, true));
+        assert_eq!(reads.get(), 2, "lookup_pruning=true must refresh stale unpruned checkpoint");
+
+        // Once cached as pruned, subsequent misses hit the warm cache with zero extra reads.
+        assert_eq!(cache.hash_miss(false, None, false, true, read), (HashMiss::Archive, true));
+        assert_eq!(reads.get(), 2, "cached pruned checkpoint needs no extra read");
     }
 }
