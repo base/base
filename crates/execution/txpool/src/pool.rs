@@ -1734,10 +1734,13 @@ where
             .pool
             .write()
             .take_classification(canonical, DORMANCY_CLASSIFICATION_CHUNK)
-            .filter(|candidates| !candidates.is_empty())
         else {
             return;
         };
+        if first.is_empty() {
+            self.validity.pool.write().end_classification(canonical);
+            return;
+        }
         let state = match self.validator().validator().client().state_by_block_hash(canonical.hash)
         {
             Ok(state) => state,
@@ -1759,7 +1762,7 @@ where
                     })
                     .filter(|chunk| !chunk.is_empty())
                 else {
-                    return;
+                    break;
                 };
                 let dormant = chunk
                     .iter()
@@ -1780,6 +1783,7 @@ where
                     .collect();
                 pool.write().install_classification(canonical, dormant);
             }
+            pool.write().end_classification(canonical);
         }));
     }
 
@@ -7972,6 +7976,30 @@ mod tests {
             let mut classified = vec![mid_build, between_builds];
             classified.sort();
             assert_eq!(woken, classified);
+        }
+
+        /// A transaction admitted after the tip's pass ended waits for the next tip's pass, even
+        /// when canonical maintenance reaches the tip again.
+        #[tokio::test]
+        async fn an_admission_after_the_tip_pass_ended_waits_for_the_next_tip() {
+            let (pool, client) = pool_dormancy_pool();
+            let tip = seal_canonical_tip(&pool);
+            commit_block(&pool, 1, Vec::new(), Vec::new());
+            pool.finish_dormancy_pass().await;
+            let admitted = add(&pool, gated(transaction(&client, true), slot_is_one())).await;
+
+            canonical_update(&pool, 1, Vec::new(), Vec::new(), PoolUpdateKind::Reorg);
+            pool.finish_dormancy_pass().await;
+            let no_writes = TransitionState::default();
+            let build = pool.begin_dormancy_build(tip, 2, Some(&no_writes)).unwrap();
+            assert!(offered(&pool, &build).contains(&admitted));
+
+            let next_tip = canonical_block(&pool, 2).hash();
+            build.seal(next_tip);
+            commit_block(&pool, 2, Vec::new(), Vec::new());
+            pool.finish_dormancy_pass().await;
+            let build = pool.begin_dormancy_build(next_tip, 3, Some(&no_writes)).unwrap();
+            assert!(!offered(&pool, &build).contains(&admitted));
         }
 
         /// Transactions a sealed build parks while still queued do not stop a pass short of the

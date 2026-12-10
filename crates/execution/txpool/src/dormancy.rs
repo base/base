@@ -217,6 +217,9 @@ pub(crate) struct Dormancy {
     pub classified_mid_build: B256Set,
     /// The last block this node sealed; `None` before a seal and after a discard.
     pub tip: Option<BlockNumHash>,
+    /// The last tip whose classification pass ended; nothing installs for it after that, so the
+    /// fence stops recording once it equals `tip`.
+    pub classified_tip: Option<BlockNumHash>,
     /// The build that owns the index.
     pub owner: Option<u64>,
     /// Builds started so far, which is the latest one's id.
@@ -236,6 +239,12 @@ impl Dormancy {
 
     pub(crate) fn is_dormant(&self, hash: &TxHash) -> bool {
         self.entries.contains_key(hash)
+    }
+
+    /// Whether the owning build's writes must be fenced: a classification pass for the tip may
+    /// still install.
+    pub(crate) fn fences_writes(&self) -> bool {
+        self.tip.is_some() && self.classified_tip != self.tip
     }
 
     pub(crate) fn lane_root(&self, lane_id: &LaneId) -> Option<TxHash> {
