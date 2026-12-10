@@ -368,7 +368,7 @@ where
             block_timestamp: block.timestamp(),
             base_fee: block.base_fee_per_gas(),
         };
-        self.record_replay_block(Arc::clone(&block));
+        self.record_replay_block(&block);
         Ok(Some((source, block, bal)))
     }
 }

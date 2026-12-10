@@ -108,7 +108,7 @@ where
         if !block_id.is_pending()
             && let Ok(Some(block)) = &result
         {
-            self.record_replay_block(Arc::clone(block));
+            self.record_replay_block(block);
         }
         result
     }
@@ -146,7 +146,7 @@ where
         if !block_id.is_pending()
             && let Ok(Some((block, _))) = &result
         {
-            self.record_replay_block(Arc::clone(block));
+            self.record_replay_block(block);
         }
         result
     }

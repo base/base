@@ -12,7 +12,7 @@ use std::{
     fmt,
     num::NonZeroUsize,
     sync::{
-        Arc, PoisonError,
+        Arc, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -47,8 +47,13 @@ use crate::BaseEthApi;
 pub const RECENT_REPLAY_BLOCKS: NonZeroUsize = NonZeroUsize::new(256).expect("non-zero");
 
 /// Per-task cache of the most recently loaded recovered block awaiting a speculative trace replay.
+///
+/// Stores [`Weak`] references so non-trace requests (`eth_getBlockBy*`, `eth_getBlockReceipts`,
+/// finished tasks) never pin full blocks or sender vectors in memory once the caller drops its
+/// [`Arc`]; active trace handlers still hold the strong [`Arc`] across
+/// `spawn_with_state_at_block(block.parent_hash(), ...)`.
 pub type ReplayBlockCache<B> =
-    std::sync::Mutex<lru::LruCache<tokio::task::Id, Arc<RecoveredBlock<B>>>>;
+    std::sync::Mutex<lru::LruCache<tokio::task::Id, Weak<RecoveredBlock<B>>>>;
 
 /// EVM opcode steps between cancellation and deadline checks inside a speculative transaction.
 /// Must be a power of two so the step mask stays branch-free.
@@ -290,15 +295,19 @@ impl<N: RpcNodeCore, Rpc: RpcConvert> BaseEthApi<N, Rpc> {
             .build()
     }
 
-    /// Records `block` as the most recently loaded block for the current Tokio task so an
-    /// immediate `spawn_with_state_at_block(block.parent_hash(), ...)` on the same task can pass
-    /// it for speculative replay.
-    pub fn record_replay_block(&self, block: Arc<RecoveredBlock<ProviderBlock<N::Provider>>>) {
+    /// Records a weak reference to `block` for the current Tokio task so an immediate
+    /// `spawn_with_state_at_block(block.parent_hash(), ...)` on the same task can upgrade and pass
+    /// it for speculative replay without pinning blocks after the caller returns.
+    pub fn record_replay_block(&self, block: &Arc<RecoveredBlock<ProviderBlock<N::Provider>>>) {
         if self.pruned_history().is_none() {
             return;
         }
         if let Some(id) = tokio::task::try_id() {
-            self.inner.replay_blocks.lock().unwrap_or_else(PoisonError::into_inner).put(id, block);
+            self.inner
+                .replay_blocks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .put(id, Arc::downgrade(block));
         }
     }
 
@@ -313,15 +322,21 @@ impl<N: RpcNodeCore, Rpc: RpcConvert> BaseEthApi<N, Rpc> {
         }
     }
 
-    /// Consumes the current Tokio task's recorded replay block if `at` names its parent hash.
+    /// Consumes the current Tokio task's recorded replay block if the caller still holds it alive
+    /// and `at` names its parent hash.
     pub fn take_replay_block(
         &self,
         at: BlockId,
     ) -> Option<Arc<RecoveredBlock<ProviderBlock<N::Provider>>>> {
         self.pruned_history()?;
         let id = tokio::task::try_id()?;
-        let block =
-            self.inner.replay_blocks.lock().unwrap_or_else(PoisonError::into_inner).pop(&id)?;
+        let block = self
+            .inner
+            .replay_blocks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop(&id)?
+            .upgrade()?;
         matches!(at, BlockId::Hash(h) if h.block_hash == block.parent_hash()).then_some(block)
     }
 }
@@ -852,8 +867,23 @@ mod tests {
                 "replay block must be consumed once"
             );
 
+            // Dropping the caller's Arc releases the block immediately; ReplayBlockCache holds
+            // only a Weak reference and never pins full blocks after a non-trace request finishes.
+            let unique = Arc::new(RecoveredBlock::clone(&block_task));
+            api_task.record_replay_block(&unique);
+            assert_eq!(
+                Arc::strong_count(&unique),
+                1,
+                "replay cache must not hold a strong Arc to the block"
+            );
+            drop(unique);
+            assert!(
+                api_task.take_replay_block(block_task.parent_hash().into()).is_none(),
+                "dropped block must not be pinned or returned for replay"
+            );
+
             // Concurrent task must NOT inherit block 1 loaded by another task.
-            let _ = api_task.recovered_block(BlockId::number(1)).await.expect("ok").unwrap();
+            let _held = api_task.recovered_block(BlockId::number(1)).await.expect("ok").unwrap();
             let other_api = api_task.clone();
             let other_parent: BlockId = block_task.parent_hash().into();
             let cross_task = tokio::spawn(async move { other_api.take_replay_block(other_parent) })
@@ -873,7 +903,7 @@ mod tests {
 
             // Requesting the block's own hash (e.g. eth_simulateV1 / eth_callMany at end of block)
             // must NOT match parent_hash and must clear the slot.
-            let _ = api_task.recovered_block(BlockId::number(1)).await.expect("ok").unwrap();
+            let _held = api_task.recovered_block(BlockId::number(1)).await.expect("ok").unwrap();
             assert!(
                 api_task.take_replay_block(block_task.hash().into()).is_none(),
                 "block's own hash must not match parent_hash"
