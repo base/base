@@ -13,6 +13,7 @@ use base_archive::{
 use base_common_consensus::{BaseBlock, BaseReceipt, BaseTxEnvelope};
 use reth_db_api::{tables, transaction::DbTx};
 use reth_primitives_traits::Account;
+use reth_provider::{StaticFileProviderFactory, StaticFileSegment};
 use reth_prune_types::PruneSegment;
 use reth_storage_api::{
     BlockIdReader, BlockNumReader, BlockReader, ChangeSetReader, DBProvider,
@@ -100,6 +101,29 @@ impl<P: ArchiveProvider> ProviderSource<P> {
             );
         }
         Ok(Self { provider, unproven_finalized: Arc::new(Mutex::new(unproven)) })
+    }
+
+    /// Lowest block each table can safely export, applying the `+1` pruned-changeset boundary
+    /// margin and storage-v2 static-file lowest range starts so neither the in-process exporter
+    /// nor the read-only export server can serve empty changesets for expired blocks.
+    pub fn export_availability(&self) -> Result<LocalAvailability, ArchiveError>
+    where
+        P: StaticFileProviderFactory,
+    {
+        let mut availability = self.availability()?;
+        for changes in [&mut availability.account_changes, &mut availability.storage_changes] {
+            if *changes > 0 {
+                *changes = changes.saturating_add(1);
+            }
+        }
+        let files = self.provider.static_file_provider();
+        if let Some(lowest) = files.get_lowest_range_start(StaticFileSegment::AccountChangeSets) {
+            availability.account_changes = availability.account_changes.max(lowest);
+        }
+        if let Some(lowest) = files.get_lowest_range_start(StaticFileSegment::StorageChangeSets) {
+            availability.storage_changes = availability.storage_changes.max(lowest);
+        }
+        Ok(availability)
     }
 
     /// Verifies that the node can anchor archive reads at `archived`: canonical hash matches

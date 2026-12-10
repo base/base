@@ -19,7 +19,7 @@ use base_exoware_archive::ExportServer;
 use base_node_runner::{BaseNodeExtension, FromExtensionConfig, NodeHooks};
 use lru::LruCache;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
-use reth_provider::{StaticFileProviderFactory, StaticFileSegment};
+use reth_provider::StaticFileProviderFactory;
 use reth_rpc_eth_api::QueryLimits;
 use reth_storage_api::DatabaseProviderFactory;
 use tokio::sync::{Semaphore, watch};
@@ -94,26 +94,8 @@ impl ArchiveExtension {
     where
         P: ArchiveProvider + StaticFileProviderFactory,
     {
-        let gap = |family, earliest| ArchiveError::ExportGap { block: next, family, earliest };
-        let mut availability = source.availability()?;
-        for changes in [&mut availability.account_changes, &mut availability.storage_changes] {
-            if *changes > 0 {
-                *changes = changes.saturating_add(1);
-            }
-        }
-        if let Some((family, earliest)) = availability.first_missing(next) {
-            return Err(gap(family, earliest));
-        }
-        let files = source.provider.static_file_provider();
-        for (segment, family) in [
-            (StaticFileSegment::AccountChangeSets, "account changesets"),
-            (StaticFileSegment::StorageChangeSets, "storage changesets"),
-        ] {
-            if let Some(lowest) = files.get_lowest_range_start(segment)
-                && lowest > next
-            {
-                return Err(gap(family, lowest));
-            }
+        if let Some((family, earliest)) = source.export_availability()?.first_missing(next) {
+            return Err(ArchiveError::ExportGap { block: next, family, earliest });
         }
         Ok(())
     }

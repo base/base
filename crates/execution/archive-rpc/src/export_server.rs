@@ -17,7 +17,7 @@ use base_exoware_archive::{
     DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST, DEFAULT_MAX_RESPONSE_BYTES, EXPORT_TOKEN_ENV,
     ExportServerConfig, MAX_EXPORT_BLOCKS_PER_REQUEST,
 };
-use reth_provider::{StaticFileProviderFactory, StaticFileSegment};
+use reth_provider::StaticFileProviderFactory;
 use reth_prune_types::{PruneMode, PruneModes, PruneSegment};
 use reth_storage_api::DatabaseProviderFactory;
 
@@ -367,20 +367,7 @@ where
     }
 
     fn availability(&self) -> Result<LocalAvailability, ArchiveError> {
-        let mut availability = self.inner.availability()?;
-        for changes in [&mut availability.account_changes, &mut availability.storage_changes] {
-            if *changes > 0 {
-                *changes = changes.saturating_add(1);
-            }
-        }
-        let files = self.inner.provider.static_file_provider();
-        if let Some(lowest) = files.get_lowest_range_start(StaticFileSegment::AccountChangeSets) {
-            availability.account_changes = availability.account_changes.max(lowest);
-        }
-        if let Some(lowest) = files.get_lowest_range_start(StaticFileSegment::StorageChangeSets) {
-            availability.storage_changes = availability.storage_changes.max(lowest);
-        }
-        Ok(availability)
+        self.inner.export_availability()
     }
 
     fn header(&self, number: u64) -> Result<Option<Header>, ArchiveError> {

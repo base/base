@@ -706,21 +706,32 @@ impl RemoteBlockSource {
         Ok(blocks)
     }
 
-    /// Returns `true` when `err` represents a server-side or client-side request timeout so
-    /// multi-block batches that exceed every upstream's deadline can bisect automatically.
-    pub fn is_timeout_error(err: &ArchiveError) -> bool {
+    /// Returns `true` when `err` represents a server-side export request timeout (proving the
+    /// upstream is reachable but could not assemble the range within its deadline) so multi-block
+    /// batches can bisect without amplifying blackholed client timeouts.
+    pub fn is_server_timeout_error(err: &ArchiveError) -> bool {
         matches!(
             err,
             ArchiveError::Store { reason, .. }
-                if reason.contains("timeout") || reason.contains("timed out")
+                if reason.contains("export server request timeout")
+        )
+    }
+
+    /// Returns `true` when `err` represents a client-side request timeout (such as a blackholed
+    /// upstream socket).
+    pub fn is_client_timeout_error(err: &ArchiveError) -> bool {
+        matches!(
+            err,
+            ArchiveError::Store { reason, .. }
+                if reason.contains("timed out")
         )
     }
 
     /// Attempts to fetch and verify one chunk `first..=last` from the upstream pool.
     ///
     /// Returns `Ok(None)` when the chunk should be bisected after a `LimitExceeded` response or
-    /// after all upstreams fail with at least one timeout on a multi-block request
-    /// (`first < last`).
+    /// after server-side range-assembly timeouts with no definitive non-timeout failures on a
+    /// multi-block request (`first < last`).
     async fn try_fetch_chunk(
         &self,
         first: u64,
@@ -741,12 +752,16 @@ impl RemoteBlockSource {
         let mut parent_mismatch: Option<(B256, B256)> = None;
         let mut limit_exceeded_count = 0usize;
         let mut limit_exceeded_reason: Option<String> = None;
-        let mut timeout_count = 0usize;
+        let mut server_timeout_count = 0usize;
+        let mut client_timeout_count = 0usize;
         let mut last_err: Option<ArchiveError> = None;
 
         for idx in self.candidate_order() {
             let deadline = Instant::now() + self.options.timeout;
             if let Err(err) = self.ensure_identity(idx, deadline).await {
+                if Self::is_client_timeout_error(&err) {
+                    client_timeout_count += 1;
+                }
                 warn!(
                     upstream = %self.upstreams[idx].label,
                     error = %err,
@@ -787,8 +802,10 @@ impl RemoteBlockSource {
                     continue;
                 }
                 Err((err, _)) => {
-                    if Self::is_timeout_error(&err) {
-                        timeout_count += 1;
+                    if Self::is_server_timeout_error(&err) {
+                        server_timeout_count += 1;
+                    } else if Self::is_client_timeout_error(&err) {
+                        client_timeout_count += 1;
                     }
                     warn!(
                         upstream = %self.upstreams[idx].label,
@@ -845,7 +862,14 @@ impl RemoteBlockSource {
                 earliest: earliest_pruned.unwrap_or_else(|| first.saturating_add(1)),
             });
         }
-        if first < last && timeout_count > 0 {
+        if first < last
+            && server_timeout_count > 0
+            && client_timeout_count == 0
+            && pruned_count == 0
+            && not_archived_count == 0
+            && parent_mismatch_count == 0
+            && limit_exceeded_count == 0
+        {
             return Ok(None);
         }
         if let Some(reason) = limit_exceeded_reason
@@ -2073,6 +2097,53 @@ mod tests {
                     "multi-block timeout must trigger bisection into <= 2-block chunks"
                 );
                 timeout_task.abort();
+
+                // Mixed [blackholed client timeout, pruned] pool must NOT bisect on the
+                // client-side timeout (otherwise it would wait N*timeout across 511 sub-chunks).
+                let blackhole_hits = Arc::new(AtomicUsize::new(0));
+                let blackhole_router = Router::new().route(
+                    ROUTE_EXPORT_STATUS,
+                    get({
+                        let hits = Arc::clone(&blackhole_hits);
+                        move || {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                hits.fetch_add(1, Ordering::Relaxed);
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                (StatusCode::OK, Bytes::new())
+                            }
+                        }
+                    }),
+                );
+                let (blackhole_url, blackhole_task) = spawn_router(blackhole_router).await;
+                let mixed_pruned_node = Arc::new(FixtureNode::new(Arc::clone(&fixture)));
+                mixed_pruned_node.availability.lock().unwrap().storage_changes = 16;
+                let (mixed_pruned_url, _, stop_mixed_pruned, _) = spawn_export_server(
+                    mixed_pruned_node,
+                    chain_id,
+                    genesis_hash,
+                    ExportServerConfig::default(),
+                )
+                .await;
+                let mixed_src = RemoteBlockSource::connect(
+                    &[blackhole_url, mixed_pruned_url],
+                    fixture.verifier(),
+                    chain_id,
+                    genesis_hash,
+                    RemoteBlockSourceOptions {
+                        timeout: Duration::from_millis(80),
+                        ..RemoteBlockSourceOptions::default()
+                    },
+                )
+                .unwrap();
+                assert!(mixed_src.fetch_blocks(0, TEST_N - 1, None).await.is_err());
+                assert_eq!(
+                    blackhole_hits.load(Ordering::Relaxed),
+                    1,
+                    "blackholed upstream mixed with pruned upstream must fail fast without bisecting"
+                );
+                blackhole_task.abort();
+                let _ = stop_mixed_pruned.send(());
 
                 // Single-block LimitExceeded cannot be bisected: it must NOT penalize healthy
                 // upstreams and must halt SegmentPublisher::run_until with a terminal
