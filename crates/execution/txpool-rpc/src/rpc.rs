@@ -8,9 +8,10 @@ use base_common_consensus::BASE_TX_TYPE_ID;
 use base_common_genesis::RollupConfig;
 use base_execution_rpc::SequencerClient;
 use base_execution_txpool::{
-    BasePooledTransaction, DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES,
-    TransactionValidity, ValidityAuthorization, ValidityPoolFullReason, ValidityPredicate,
-    ValiditySignatureMetrics, ValiditySignatureMode, deserialize_bounded_predicates,
+    BasePooledTransaction, BasePooledTx, DEFAULT_MAX_VALIDITY_EXPIRY_SECS,
+    DEFAULT_MAX_VALIDITY_PREDICATES, TransactionValidity, ValidityAuthorization,
+    ValidityPoolFullReason, ValidityPredicate, ValiditySignatureMetrics, ValiditySignatureMode,
+    deserialize_bounded_predicates,
 };
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -120,6 +121,7 @@ pub trait AdminTxPoolApi {
 pub struct TransactionStatusApiImpl<Pool: TransactionPool> {
     sequencer_client: Option<HttpClient>,
     pool: Pool,
+    local_validity_ingress: bool,
 }
 
 /// Structured JSON-RPC `error.data` payload returned with `-32003` when
@@ -400,10 +402,8 @@ where
 impl<Pool: TransactionPool + 'static> TransactionStatusApiImpl<Pool> {
     /// Creates a new transaction status API instance.
     ///
-    /// A transaction in the local pool is always reported as known. If `sequencer_url` is
-    /// provided, queries for transactions missing from the local pool are forwarded to the
-    /// sequencer, so a node that admits some transactions locally before forwarding them (such
-    /// as validity transactions waiting on a nonce gap) still reports the ones it holds.
+    /// If `sequencer_url` is provided, transaction status queries are forwarded to the
+    /// sequencer. Otherwise, the local transaction pool is used.
     pub fn new(
         sequencer_url: Option<String>,
         pool: Pool,
@@ -416,21 +416,49 @@ impl<Pool: TransactionPool + 'static> TransactionStatusApiImpl<Pool> {
             None
         };
 
-        Ok(Self { sequencer_client, pool })
+        Ok(Self { sequencer_client, pool, local_validity_ingress: false })
+    }
+
+    /// Reports validity transactions held in the local pool as known instead of asking the
+    /// sequencer.
+    ///
+    /// Only nodes that admit `base_sendRawTransactionValidity` submissions into their own pool
+    /// and forward them to builders later should enable this. Their sequencer has not seen a
+    /// validity transaction that is still waiting to be forwarded, for example behind a nonce
+    /// gap. The sequencer stays authoritative for every other transaction.
+    #[must_use]
+    pub const fn with_local_validity_ingress(mut self) -> Self {
+        self.local_validity_ingress = true;
+        self
+    }
+
+    /// Returns whether the local pool holds `tx_hash` as a validity transaction this node
+    /// admitted for forwarding.
+    fn holds_local_validity_transaction(&self, tx_hash: &TxHash) -> bool
+    where
+        Pool::Transaction: BasePooledTx,
+    {
+        self.local_validity_ingress
+            && self
+                .pool
+                .get(tx_hash)
+                .is_some_and(|tx| !tx.transaction.validity_conditions().is_empty())
     }
 }
 
 #[async_trait]
-impl<Pool: TransactionPool + 'static> TransactionStatusApiServer
-    for TransactionStatusApiImpl<Pool>
+impl<Pool> TransactionStatusApiServer for TransactionStatusApiImpl<Pool>
+where
+    Pool: TransactionPool<Transaction: BasePooledTx> + 'static,
 {
     async fn transaction_status(&self, tx_hash: TxHash) -> RpcResult<TransactionStatusResponse> {
-        if self.pool.contains(&tx_hash) {
+        let Some(ref sequencer_client) = self.sequencer_client else {
+            let status = if self.pool.contains(&tx_hash) { Status::Known } else { Status::Unknown };
+            return Ok(TransactionStatusResponse { status });
+        };
+        if self.holds_local_validity_transaction(&tx_hash) {
             return Ok(TransactionStatusResponse { status: Status::Known });
         }
-        let Some(ref sequencer_client) = self.sequencer_client else {
-            return Ok(TransactionStatusResponse { status: Status::Unknown });
-        };
 
         sequencer_client
             .request::<TransactionStatusResponse, _>("base_transactionStatus", rpc_params![tx_hash])
@@ -1607,9 +1635,56 @@ mod tests {
         );
     }
 
+    /// Funds a fresh sender on `client` and returns it.
+    fn funded_signer(client: &IngressClient) -> PrivateKeySigner {
+        let signer = PrivateKeySigner::random();
+        client.add_account(
+            signer.address(),
+            ExtendedAccount::new(0, U256::from(1_000_000_000_000_000_000u64)),
+        );
+        signer
+    }
+
+    /// Adds an ordinary transaction, as `eth_sendRawTransaction` would, and returns its hash.
+    async fn pool_ordinary_transaction(pool: &IngressPool, client: &IngressClient) -> TxHash {
+        let raw = signed_eip1559(&funded_signer(client), 0, 1_000);
+        let tx = BasePooledTransaction::recover_raw_transaction(raw.as_ref())
+            .expect("should decode ordinary transaction");
+        pool.add_transaction(TransactionOrigin::External, tx)
+            .await
+            .expect("should be able to add ordinary transaction")
+            .hash
+    }
+
+    /// Admits a validity transaction through local `base_sendRawTransactionValidity` ingress
+    /// and returns its hash.
+    async fn admit_validity_transaction(pool: &IngressPool, client: &IngressClient) -> TxHash {
+        let (processor, transaction_sender) = BatchTxProcessor::new(pool.clone(), 8);
+        tokio::spawn(processor);
+        let module = SendRawTransactionValidityApiServer::into_rpc(
+            SendRawTransactionValidityApiImpl::new(client.clone(), transaction_sender),
+        );
+        let response =
+            submit_validity(&module, signed_eip1559(&funded_signer(client), 0, 1_000)).await;
+        let hash: TxHash = serde_json::from_value(response["result"].clone())
+            .expect("validity transaction should be admitted");
+        assert!(pool.contains(&hash));
+        hash
+    }
+
+    /// A sequencer that has seen no transaction.
+    fn sequencer_reporting_unknown(sequencer: &MockServer) -> httpmock::Mock<'_> {
+        sequencer.mock(|when, then| {
+            when.method(POST).path("/");
+            then.status(200).header("content-type", "application/json").json_body(
+                json!({"jsonrpc": "2.0", "id": 0, "result": {"status": Status::Unknown}}),
+            );
+        })
+    }
+
     #[tokio::test]
     async fn test_transaction_status() -> eyre::Result<()> {
-        let pool = testing_pool();
+        let (pool, client) = single_slot_validity_pool();
         let rpc =
             TransactionStatusApiImpl::new(None, pool.clone()).expect("should be able to init rpc");
 
@@ -1620,25 +1695,16 @@ mod tests {
             .status;
         assert_eq!(Status::Unknown, result);
 
-        let tx = MockTransaction::eip1559();
-        let hash = *tx.hash();
-
-        let before = rpc
-            .transaction_status(hash)
-            .await
-            .expect("should be able to fetch transaction status")
-            .status;
-        pool.add_transaction(TransactionOrigin::Local, tx)
-            .await
-            .expect("should be able to add local transaction");
-        let after = rpc
-            .transaction_status(hash)
-            .await
-            .expect("should be able to fetch transaction status")
-            .status;
-
-        assert_eq!(Status::Unknown, before);
-        assert_eq!(Status::Known, after);
+        let ordinary = pool_ordinary_transaction(&pool, &client).await;
+        let validity = admit_validity_transaction(&pool, &client).await;
+        for hash in [ordinary, validity] {
+            let status = rpc
+                .transaction_status(hash)
+                .await
+                .expect("should be able to fetch transaction status")
+                .status;
+            assert_eq!(Status::Known, status);
+        }
 
         Ok(())
     }
@@ -1655,8 +1721,11 @@ mod tests {
             then.status(500);
         });
 
-        let rpc = TransactionStatusApiImpl::new(Some(sequencer.base_url()), testing_pool())
-            .expect("should be able to init rpc");
+        let rpc = TransactionStatusApiImpl::new(
+            Some(sequencer.base_url()),
+            single_slot_validity_pool().0,
+        )
+        .expect("should be able to init rpc");
 
         let status = rpc.transaction_status(tx).await;
         assert!(status.is_err());
@@ -1672,8 +1741,11 @@ mod tests {
         let unknown_tx = TxHash::random();
 
         let sequencer = MockServer::start();
-        let rpc = TransactionStatusApiImpl::new(Some(sequencer.base_url()), testing_pool())
-            .expect("should be able to init rpc");
+        let rpc = TransactionStatusApiImpl::new(
+            Some(sequencer.base_url()),
+            single_slot_validity_pool().0,
+        )
+        .expect("should be able to init rpc");
 
         let response = |id: u8, status: Status| {
             json!({
@@ -1721,24 +1793,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_remote_status_reports_locally_held_transaction() -> eyre::Result<()> {
-        let pool = testing_pool();
+    async fn forwarding_node_reports_locally_admitted_validity_transaction_as_known() {
+        let (pool, client) = single_slot_validity_pool();
         let sequencer = MockServer::start();
-        // The sequencer has not seen any transaction, e.g. one held locally behind a nonce gap.
-        let sequencer_mock = sequencer.mock(|when, then| {
-            when.method(POST).path("/");
-            then.status(200).header("content-type", "application/json").json_body(
-                json!({"jsonrpc": "2.0", "id": 0, "result": {"status": Status::Unknown}}),
-            );
-        });
+        let sequencer_mock = sequencer_reporting_unknown(&sequencer);
         let rpc = TransactionStatusApiImpl::new(Some(sequencer.base_url()), pool.clone())
-            .expect("should be able to init rpc");
+            .expect("should be able to init rpc")
+            .with_local_validity_ingress();
 
-        let tx = MockTransaction::eip1559();
-        let hash = *tx.hash();
-        pool.add_transaction(TransactionOrigin::Private, tx)
-            .await
-            .expect("should be able to add private transaction");
+        let hash = admit_validity_transaction(&pool, &client).await;
 
         let status = rpc
             .transaction_status(hash)
@@ -1747,8 +1810,45 @@ mod tests {
             .status;
         assert_eq!(Status::Known, status);
         sequencer_mock.assert_calls(0);
+    }
 
-        Ok(())
+    #[tokio::test]
+    async fn forwarding_node_returns_sequencer_status_for_pooled_ordinary_transaction() {
+        let (pool, client) = single_slot_validity_pool();
+        let sequencer = MockServer::start();
+        let sequencer_mock = sequencer_reporting_unknown(&sequencer);
+        let rpc = TransactionStatusApiImpl::new(Some(sequencer.base_url()), pool.clone())
+            .expect("should be able to init rpc")
+            .with_local_validity_ingress();
+
+        let hash = pool_ordinary_transaction(&pool, &client).await;
+
+        let status = rpc
+            .transaction_status(hash)
+            .await
+            .expect("should be able to fetch transaction status")
+            .status;
+        assert_eq!(Status::Unknown, status);
+        sequencer_mock.assert_calls(1);
+    }
+
+    #[tokio::test]
+    async fn query_node_returns_sequencer_status_for_pooled_validity_transaction() {
+        let (pool, client) = single_slot_validity_pool();
+        let sequencer = MockServer::start();
+        let sequencer_mock = sequencer_reporting_unknown(&sequencer);
+        let rpc = TransactionStatusApiImpl::new(Some(sequencer.base_url()), pool.clone())
+            .expect("should be able to init rpc");
+
+        let hash = admit_validity_transaction(&pool, &client).await;
+
+        let status = rpc
+            .transaction_status(hash)
+            .await
+            .expect("should be able to fetch transaction status")
+            .status;
+        assert_eq!(Status::Unknown, status);
+        sequencer_mock.assert_calls(1);
     }
 
     #[tokio::test]

@@ -18,6 +18,10 @@ pub struct TxPoolRpcConfig {
     /// Sequencer RPC endpoint for transaction status proxying.
     /// If None, queries the local transaction pool.
     pub sequencer_rpc: Option<String>,
+    /// Whether this node admits `base_sendRawTransactionValidity` submissions into its own pool
+    /// and forwards them to builders. Such a node reports validity transactions it still holds
+    /// as known rather than asking the sequencer, which has not seen them yet.
+    pub local_validity_ingress: bool,
 }
 
 /// Extension that registers the `TxPool` RPC modules (`AdminTxPoolApi` and `TransactionStatusApi`).
@@ -28,12 +32,16 @@ pub struct TxPoolRpcExtension {
 
 impl BaseNodeExtension for TxPoolRpcExtension {
     fn apply(self: Box<Self>, builder: NodeHooks) -> NodeHooks {
-        let sequencer_rpc = self.config.sequencer_rpc;
+        let config = self.config;
 
         builder.add_rpc_module(move |ctx: &mut BaseRpcContext<'_>| {
             // Register Base transaction pool APIs.
-            let status_api = TransactionStatusApiImpl::new(sequencer_rpc, ctx.pool().clone())
-                .expect("Failed to create transaction status API");
+            let mut status_api =
+                TransactionStatusApiImpl::new(config.sequencer_rpc, ctx.pool().clone())
+                    .expect("Failed to create transaction status API");
+            if config.local_validity_ingress {
+                status_api = status_api.with_local_validity_ingress();
+            }
             ctx.modules.merge_configured(TransactionStatusApiServer::into_rpc(status_api))?;
 
             // Register AdminTxPoolApi

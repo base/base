@@ -398,9 +398,17 @@ impl InProcessClient {
     fn build_extensions(config: &InProcessClientConfig) -> Vec<Box<dyn BaseNodeExtension>> {
         let mut extensions: Vec<Box<dyn BaseNodeExtension>> = Vec::new();
 
+        // Validity submissions are admitted locally only when the node forwards them.
+        let local_validity_ingress =
+            config.tx_forwarding_config.as_ref().is_some_and(|tx_fwd_config| {
+                tx_fwd_config.enabled && !tx_fwd_config.builder_urls.is_empty()
+            });
+
         // TxPool RPC extension (management + status APIs)
-        let txpool_rpc_config =
-            TxPoolRpcConfig { sequencer_rpc: Some(config.builder_rpc_url.clone()) };
+        let txpool_rpc_config = TxPoolRpcConfig {
+            sequencer_rpc: Some(config.builder_rpc_url.clone()),
+            local_validity_ingress,
+        };
         extensions.push(Box::new(TxPoolRpcExtension::from_config(txpool_rpc_config)));
 
         // TxPool tracing extension (tracing disabled for client)
@@ -410,7 +418,7 @@ impl InProcessClient {
 
         // TxForwarding extension (optional - forwards txs to builder RPC)
         if let Some(ref tx_fwd_config) = config.tx_forwarding_config {
-            if tx_fwd_config.enabled && !tx_fwd_config.builder_urls.is_empty() {
+            if local_validity_ingress {
                 extensions.push(Box::new(SendRawTransactionValidityExtension::from_config(
                     SendRawTransactionValidityConfig {
                         validity_signature_mode: config.validity_signature_mode,
