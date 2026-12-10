@@ -410,11 +410,13 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
             let blocks = source.load_range(first, last, expected_parent)?;
-            for block in &blocks {
-                verifier.verify_block(block).map_err(|e| ArchiveError::InvalidBlock {
-                    block: block.number(),
-                    reason: e.to_string(),
-                })?;
+            if !source.verifies_blocks_on_load() {
+                for block in &blocks {
+                    verifier.verify_block(block).map_err(|e| ArchiveError::InvalidBlock {
+                        block: block.number(),
+                        reason: e.to_string(),
+                    })?;
+                }
             }
             Ok(blocks)
         })

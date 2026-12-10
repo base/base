@@ -78,6 +78,15 @@ pub trait BlockSource: Send + Sync + 'static {
     /// Storage before-values of block `number`.
     fn storage_changes(&self, number: u64) -> Result<Vec<StorageChange>, ArchiveError>;
 
+    /// Whether [`Self::load_range`] already verifies every returned block with [`BlockVerifier`].
+    ///
+    /// Defaults to `false` so local sources are verified by callers such as `SegmentPublisher`.
+    /// Pooled remote sources that verify batches before accepting an upstream return `true` to
+    /// avoid running ECDSA sender recovery and root hashing twice per block.
+    fn verifies_blocks_on_load(&self) -> bool {
+        false
+    }
+
     /// Reads consecutive blocks `first..=last`, checking availability before and after the read.
     ///
     /// When `expected_parent` is `Some(hash)`, pooled remote block sources verify that
@@ -125,6 +134,10 @@ impl BlockSource for Arc<dyn BlockSource> {
 
     fn storage_changes(&self, number: u64) -> Result<Vec<StorageChange>, ArchiveError> {
         (**self).storage_changes(number)
+    }
+
+    fn verifies_blocks_on_load(&self) -> bool {
+        (**self).verifies_blocks_on_load()
     }
 
     fn load_range(

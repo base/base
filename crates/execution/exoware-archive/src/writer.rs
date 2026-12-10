@@ -976,6 +976,10 @@ impl BlockSource for RemoteBlockSource {
         Ok(self.block_on(self.fetch_single_block(number))??.storage_changes)
     }
 
+    fn verifies_blocks_on_load(&self) -> bool {
+        true
+    }
+
     fn load_range(
         &self,
         first: u64,
