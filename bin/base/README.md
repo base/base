@@ -2,6 +2,73 @@
 
 Unified Base node binary.
 
+## Flags
+
+`base rpc`, `base mempool`, `base sequencer`, `base follow`, `base execution`, and `base consensus`
+accept only a Base-chosen set of execution, consensus, and (for `sequencer`) builder flags.
+`-h`/`--help` lists the curated flags needed to run a node; `--help-all` adds the advanced flags,
+such as metering and upgrade-signal settings. Transaction pool limits apply only on `base mempool`
+and `base sequencer`, transaction forwarding flags only on `base mempool`, follow flags only on
+`base follow`, and proofs-history flags (`--proofs-history`, `--proofs-history.*`) on `base follow`
+and `base execution`. `base sequencer` also supports every `--builder.*` flag. Standalone
+`base execution` and `base consensus` keep their Engine API transport flags (`--authrpc.*`,
+`--auth-ipc*`, `--l2.engine.*`); the integrated commands reject them because consensus calls
+execution in memory. Any other flag is rejected, whether it comes from the command line or its
+environment variable. The node refuses to start and prints one error that lists every unsupported
+flag, along with any command that supports it. The full lists live in `src/surface.rs`.
+
+Flag names start with the layer or feature they configure, such as `--execution.rpc.*`,
+`--consensus.rpc.*`, `--execution.p2p.*`, `--consensus.p2p.*`, `--sequencer.*`, and `--txpool.*`. On/off switches end
+in `.enabled`. The old spellings are still accepted as hidden aliases, on every node command that
+has the flag:
+
+| Old                                              | New                                                  |
+| ------------------------------------------------ | ---------------------------------------------------- |
+| `--http`, `--http.*`, `--ws`, `--ws.*`, `--ipcpath` | `--execution.rpc.http`, `--execution.rpc.http.*`, `--execution.rpc.ws`, `--execution.rpc.ws.*`, `--execution.rpc.ipc.path` |
+| `--rpc.*` (execution), such as `--rpc.gascap`      | `--execution.rpc.*`, such as `--execution.rpc.gascap` |
+| `--port`, `--addr`, `--nat`, `--bootnodes`, `--trusted-peers`, `--max-peers` | `--execution.p2p.port`, `--execution.p2p.addr`, and so on |
+| `--discovery.*`, `--p2p-secret-key`, `--disable-discovery` | `--execution.p2p.discovery.*`, `--execution.p2p.secret-key`, `--execution.p2p.disable-discovery` |
+| `--p2p.*`                                        | `--consensus.p2p.*`                                  |
+| `--rpc.addr`, `--rpc.port`, `--rpc.*` (consensus) | `--consensus.rpc.addr`, `--consensus.rpc.port`, `--consensus.rpc.*` |
+| `--p2p.sequencer.*`, `--p2p.signer.*`, `--conductor.*` | `--sequencer.*`, `--sequencer.signer.*`, `--sequencer.conductor.*` |
+| `--rollup.txpool-*`, `--rollup.mempool-*`        | `--txpool.*`                                         |
+| `--rollup.validity-*`                            | `--txpool.validity-*`                                |
+| `--enable-metering`, `--enable-shadow-indexer`, `--enable-tx-forwarding` | `--metering.enabled`, `--shadow-indexer.enabled`, `--tx-forwarding.enabled` |
+| `--builder-rpc-urls`, `--rollup.payer`, `--rollup.payer-enabled` | `--tx-forwarding.builder-urls`, `--payer.url`, `--payer.enabled` |
+| `--tx-forwarding-*`                              | `--tx-forwarding.*`                                  |
+| `--transaction-event-journal-path`               | `--transaction-event-journal.path`                   |
+| `--validity-*`, `--execution-chain`              | `--validity.*`, `--execution.chain`                  |
+| `--l1-eth-rpc`, `--l1-beacon`, `--l1-*`, `--l2-config-file`, `--l2-trust-rpc` | `--l1.rpc`, `--l1.beacon`, `--l1.*`, `--l2.config-file`, `--l2.trust-rpc` |
+| `--l2-engine-*`                                  | `--l2.engine.*`                                      |
+| `--source-l2-rpc`, `--l2-rpc-url`                | `--follow.source-rpc`, `--follow.local-rpc`          |
+| `--rollup.sequencer`, `--rollup.sequencer-headers`, `--min-suggested-priority-fee` | `--execution.rpc.sequencer`, `--execution.rpc.sequencer-headers`, `--execution.rpc.min-suggested-priority-fee` |
+| `--logs-otlp*`, `--tracing-otlp*`                | `--logs.otlp*`, `--tracing.otlp*`                    |
+
+The execution-layer renames skip `base consensus` and `base bootnode`, whose `--port` and `--nat`
+mean something else. On `base consensus`, `--port` (and `--rpc.port`) rename to
+`--consensus.rpc.port`.
+
+Supported flags keep their existing environment variables, such as `BASE_NODE_L1_ETH_RPC` for
+`--l1.rpc` and `BASE_CHAIN` for `--chain`. `BASE_NODE_NETWORK` is rejected on node commands so
+operators cannot silently fall back to Mainnet; use `--chain` or `BASE_CHAIN` instead. Supported
+flags without one take `BASE_` plus the flag name in upper case, with `.` and `-` turned into `_`,
+for example `BASE_EXECUTION_RPC_HTTP_API`. Names that would end in `_PORT` end in `_PORT_NUMBER`
+instead, such as `BASE_EXECUTION_RPC_HTTP_PORT_NUMBER`, because Kubernetes sets `<SERVICE>_PORT` to
+`tcp://<ip>:<port>` for every Service.
+
+Prometheus metrics are configured uniformly across all commands with `--metrics.enabled`,
+`--metrics.addr`, and `--metrics.port` (default `0.0.0.0:9090`). On commands with an embedded
+execution node (`rpc`, `mempool`, `sequencer`, `follow`, `execution`, `dev`), these flags drive
+reth's Prometheus endpoint (which serves both execution and consensus metrics, plus
+`/debug/pprof/heap` when built with `jemalloc-prof`). The legacy `--metrics <IP:PORT>` flag stays
+accepted as a hidden fallback when `--metrics.enabled` is not set. `--metrics.interval` applies
+only to standalone-metrics commands (`consensus`, `bootnode`, `batcher`), since embedded execution
+nodes collect metrics on scrape.
+
+Consensus calls the embedded execution node's Engine API in memory, so Engine API transport
+flags such as `--authrpc.port`, `--authrpc.jwtsecret`, `--l2.engine.jwt-secret`, and
+`--l2.engine.timeout` are rejected too, with an error that explains why.
+
 ## OTLP Tracing
 
 Unified commands, including `rpc`, `follow`, and `sequencer`, support the same
@@ -10,12 +77,12 @@ OTLP span-export options as the standalone nodes. Set
 `grpc`), and `OTEL_SERVICE_NAME`, or use their CLI equivalents:
 
 ```text
-base rpc --tracing-otlp=http://localhost:4317 --tracing-otlp-protocol=grpc --tracing-otlp.filter=info,reth=debug
+base rpc --tracing.otlp=http://localhost:4317 --tracing.otlp.protocol=grpc --tracing.otlp.filter=info,reth=debug
 ```
 
-Tracing flags work before or after the subcommand. `--tracing-otlp.filter`
+Tracing flags work before or after the subcommand. `--tracing.otlp.filter`
 controls exported spans independently of stdout/file logging verbosity, and
-`--tracing-otlp.sample-ratio` controls sampling. Export is disabled unless an
+`--tracing.otlp.sample-ratio` controls sampling. Export is disabled unless an
 endpoint is configured; HTTP endpoints use `/v1/traces` and gRPC endpoints use
 the collector address without that path.
 
@@ -46,30 +113,43 @@ handlers in memory, with no socket, IPC, or JWT in between. Engine API calls als
 encoding; L2 reads, such as block queries, are still dispatched as JSON-RPC into the auth module.
 
 The execution CLI surface is shared with the standalone execution binaries through
-`base-execution-cli`. `base rpc` intentionally filters out flags for roles it does not run, including
-sequencer, builder, conductor, and transaction-forwarding options.
+`base-execution-cli`. `base rpc` intentionally rejects flags for roles it does not run, including
+sequencer, builder, conductor, transaction pool, and transaction-forwarding options. A query node
+forwards each submitted transaction to the sequencer before it keeps a local copy, so pool limits
+do not change what it sends upstream.
 
 Supported forms:
 
 ```text
-base rpc
-base --chain sepolia rpc
-base -c sepolia rpc
-base --chain zeronet rpc
-base --chain dev rpc
-base --chain ./chain.toml rpc
-base -c ./chain.toml rpc
+base rpc --l1.rpc <url> --l1.beacon <url>
+base rpc --chain sepolia --l1.rpc <url> --l1.beacon <url>
+base rpc -c 84532 --l1.rpc <url> --l1.beacon <url>
+base rpc --chain ./chain.toml --l1.rpc <url> --l1.beacon <url>
 ```
 
-The command also accepts an execution chain override when the root `--chain` selection is used only
+The command also accepts an execution chain override when the `--chain` selection is used only
 for consensus chain resolution:
 
 ```text
-base rpc --execution-chain dev
+base rpc --execution.chain dev
 ```
 
-The command also accepts metering flags such as `--enable-metering` for trusted local devnet
+The command also accepts metering flags such as `--metering.enabled` for trusted local devnet
 simulation nodes.
+
+## `base mempool`
+
+`base mempool` runs the same embedded execution and consensus nodes as `base rpc`, and forwards
+its transaction pool to builders with `base_insertValidatedTransactions`. Forwarding is always on,
+so `--tx-forwarding.builder-urls` is required. The command adds the transaction pool and validity
+pool limits (`--txpool.*`) and the forwarding tuning flags (`--tx-forwarding.*`) to the `base rpc`
+flags.
+
+```text
+base mempool --l1.rpc <url> --l1.beacon <url> --tx-forwarding.builder-urls <url>[,<url>...]
+```
+
+`--enable-tx-forwarding` and `--tx-forwarding.enabled` are still accepted and have no effect.
 
 ## `base sequencer`
 
@@ -80,31 +160,32 @@ calls also skip JSON-RPC encoding; L2 reads are still dispatched as JSON-RPC int
 
 The command accepts the shared execution flags, builder flags, and sequencer consensus flags. It
 requires L1 execution and beacon RPC endpoints, and sequencer mode requires a signing key provided
-by one of `--p2p.sequencer.key`, `--p2p.sequencer.key.path`, or `--p2p.signer.endpoint`.
+by one of `--sequencer.key`, `--sequencer.key.path`, or `--sequencer.signer.endpoint`.
 
 Supported forms:
 
 ```text
-base sequencer --l1-eth-rpc <url> --l1-beacon <url> --p2p.sequencer.key.path <path>
-base --chain sepolia sequencer --l1-eth-rpc <url> --l1-beacon <url> --p2p.signer.endpoint <url>
-base --chain dev sequencer --l1-eth-rpc <url> --l1-beacon <url> --p2p.sequencer.key.path <path>
-base --chain ./chain.toml sequencer --l1-eth-rpc <url> --l1-beacon <url> --p2p.sequencer.key.path <path>
+base sequencer --l1.rpc <url> --l1.beacon <url> --sequencer.key.path <path>
+base sequencer --chain sepolia --l1.rpc <url> --l1.beacon <url> --sequencer.signer.endpoint <url>
+base sequencer --chain ./chain.toml --l1.rpc <url> --l1.beacon <url> --sequencer.key.path <path>
 ```
 
 Useful sequencer-specific flags include:
 
 - `--sequencer.stopped` starts the process with sequencing disabled until the admin API starts it.
-  It is implied by `--conductor.rpc`: a conductor-managed sequencer always starts stopped and
-  waits for the conductor to start it.
+  It is implied by `--sequencer.conductor.rpc`: a conductor-managed sequencer always starts stopped
+  and waits for the conductor to start it.
 - `--sequencer.recover` enables recovery mode and forces empty block production.
-- `--conductor.rpc` enables conductor-backed leader checks.
-- `--conductor.binary-commit` uses the conductor binary commit endpoint.
+- `--sequencer.conductor.rpc` enables conductor-backed leader checks.
+- `--sequencer.conductor.binary-commit` uses the conductor binary commit endpoint.
 - `--builder.transaction-events.enabled` journals the builder's transaction events. Because the
   consensus node runs in the same process, the journal is gated on its own `admin_sequencerActive`
-  (requires `--rpc.enable-admin`) without setting `--builder.transaction-events.consensus-url`.
+  (requires `--consensus.rpc.enable-admin`) without setting
+  `--builder.transaction-events.consensus-url`.
   The gate starts closed and opens on the first `true` answer, so a restarted standby journals
   nothing while its consensus node comes up.
-  With the admin API or RPC server disabled, an ephemeral `--rpc.port 0`, and no explicit URL,
+  With the admin API or RPC server disabled, an ephemeral `--consensus.rpc.port 0`, and no
+  explicit URL,
   startup logs a warning and every sequencer journals, standbys included. The gate covers every
   event the process journals, including `TXPOOL_SEND_RAW_TRANSACTION*` for transactions submitted
   to the sequencer directly.
@@ -142,7 +223,7 @@ as any account. Startup prints endpoints and the starting head; database repair 
 rebuilds can take time before sequencing starts.
 
 ```sh
-just devnet snapshot run --dir "$HOME/data/my-devnet" --http.port 9545 --ws.port 9546
+just devnet snapshot run --dir "$HOME/data/my-devnet" --execution.rpc.http.port 9545 --execution.rpc.ws.port 9546
 # Direct binary usage; mainnet is the default.
 target/release/base dev --dir "$HOME/data/my-devnet"
 # For another supported chain, select the same chain for download and run.
@@ -272,23 +353,23 @@ JWT-authenticated Engine API. Base's own fleets use the integrated `rpc` and `se
 `--authrpc.addr`/`--authrpc.port` (default `127.0.0.1:8551`). Pass `--authrpc.jwtsecret <path>`
 to use a shared secret; without it, a secret is generated at `<datadir>/jwt.hex`. A configured
 `--upgrade-signal.contract` requires `--upgrade-signal.l1-rpc`. For chains without a built-in
-chainspec, pass a genesis file with `--execution-chain <genesis.json>`.
+chainspec, pass a genesis file with `--execution.chain <genesis.json>`.
 
 `base consensus` accepts the standalone consensus flags, including `--mode` (default `validator`). It
-requires `--l1-eth-rpc`, `--l1-beacon`, and `--l2-engine-rpc`. Pass the execution client's secret
-with `--l2-engine-jwt-secret <path>` or `--l2-engine-jwt-encoded <hex>`.
+requires `--l1.rpc`, `--l1.beacon`, and `--l2.engine.rpc`. Pass the execution client's secret with
+`--l2.engine.jwt-secret <path>` or `--l2.engine.jwt-encoded <hex>`.
 
 Pair the two halves:
 
 ```text
 openssl rand -hex 32 > /tmp/jwt.hex
-base --chain sepolia execution --datadir ./el --authrpc.jwtsecret /tmp/jwt.hex
-base --chain sepolia consensus --l1-eth-rpc <url> --l1-beacon <url> \
-  --l2-engine-rpc http://127.0.0.1:8551 --l2-engine-jwt-secret /tmp/jwt.hex
+base execution --chain sepolia --datadir ./el --authrpc.jwtsecret /tmp/jwt.hex
+base consensus --chain sepolia --l1.rpc <url> --l1.beacon <url> \
+  --l2.engine.rpc http://127.0.0.1:8551 --l2.engine.jwt-secret /tmp/jwt.hex
 ```
 
 To use a third-party consensus client, point it at the `base execution` auth endpoint and JWT
-secret. To use a third-party execution client, point `base consensus --l2-engine-rpc` at that
+secret. To use a third-party execution client, point `base consensus --l2.engine.rpc` at that
 client's authenticated Engine API and pass its JWT secret.
 
 ## `base update`
@@ -307,9 +388,16 @@ base update --update-installer
 
 ## Chain Selection
 
+`--chain`/`-c` (or `BASE_CHAIN`) goes after `rpc`, `mempool`, `sequencer`, `follow`, `execution`,
+`consensus`, or `bootnode`. The older `base --chain <chain> <command>` form is still accepted and
+takes precedence over `BASE_CHAIN`; passing `--chain` both before and after the subcommand is an
+error.
+
 Chain selection supports:
 
 - built-in names: `mainnet`, `sepolia`, `zeronet`, `dev`
+- canonical chain names: `base`, `base-sepolia`, `base-zeronet`
+- built-in L2 chain IDs: `8453`, `84532`, `763360`, `84538453`
 - TOML files for custom chains:
 
 ```toml

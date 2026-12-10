@@ -73,6 +73,7 @@ macro_rules! define_metrics_args {
 
             /// The IP address to use for Prometheus metrics.
             #[arg(
+                id = "metrics_addr",
                 long = "metrics.addr",
                 global = true,
                 default_value = "0.0.0.0",
