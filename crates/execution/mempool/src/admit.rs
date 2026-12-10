@@ -319,8 +319,12 @@ impl<T> Pool<T> {
             let other = self.order.standing(&entry.place);
             if other >= standing {
                 // No rank lifts a Parked newcomer above a Ready transaction, nor above the
-                // rank of its lane's earlier transactions.
-                if other.ready != standing.ready {
+                // rank of its lane's earlier transactions. A fee cap below the base fee is what
+                // keeps a newcomer out, not its tip: raised to the base fee, it may be Ready and
+                // pass every Parked transaction whatever its tip.
+                if other.ready != standing.ready
+                    || facts.fees().max_fee_per_gas < u128::from(self.env.base_fee)
+                {
                     return full(None);
                 }
                 let needed = other.rank + 1;
@@ -331,11 +335,10 @@ impl<T> Pool<T> {
                     let previous = txs.get(before.checked_sub(1)?)?;
                     Some(self.entries[*previous].terms.rank(self.env.base_fee))
                 });
-                // A floor at or below zero is set by a fee cap under the base fee: no tip
-                // names it.
+                // With its fee cap at the base fee or above, the newcomer ranks at least 0 unless
+                // its lane caps it, so a floor at or below 0 meets the ceiling test.
                 return full(
-                    (needed > 0 && ceiling.is_none_or(|ceiling| ceiling >= needed))
-                        .then(|| needed.unsigned_abs()),
+                    ceiling.is_none_or(|ceiling| ceiling >= needed).then(|| needed.unsigned_abs()),
                 );
             }
             if room.frees(id) || Some(entry.lane) == lane {

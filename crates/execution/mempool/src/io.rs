@@ -37,9 +37,9 @@ pub enum NotNow {
         /// a transaction that needs more room may need more, and a higher fee cap that the
         /// account cannot fund parks it. `None` when no tip of its own can make room: it would
         /// still not be Ready while the room is held by Ready transactions, an earlier
-        /// transaction of its lane ranks too low, the transaction it must outrank has a fee cap
-        /// below the base fee (the refusal is about its own fee cap, and a tip of 0 would not
-        /// admit it), or the scan ends first.
+        /// transaction of its lane ranks too low, its own fee cap is below the base fee (raised
+        /// to the base fee, it may be Ready and admitted whatever its tip), or the scan ends
+        /// first.
         min_tip: Option<u128>,
     },
     /// It takes a slot held by a transaction it does not outbid.

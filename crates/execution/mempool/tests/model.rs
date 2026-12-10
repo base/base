@@ -438,7 +438,10 @@ impl Model {
                 let Some(left) = scan.checked_sub(1) else { break };
                 scan = left;
                 if current.standing[i] >= standing {
-                    if current.standing[i].0 == standing.0 {
+                    // Below the base fee, its fee cap keeps it out, not its tip.
+                    if current.standing[i].0 == standing.0
+                        && tx.max_fee >= u128::from(world.env.base_fee)
+                    {
                         needed = Some(current.standing[i].1 + 1);
                     }
                     break;
@@ -467,8 +470,8 @@ impl Model {
                     .filter(|i| self.txs[*i].nonce() < newcomer.nonce())
                     .max_by_key(|i| self.txs[*i].nonce())
                     .map(|i| current.standing[i].1);
-                let min_tip = (needed > 0 && ceiling.is_none_or(|ceiling| ceiling >= needed))
-                    .then(|| needed.unsigned_abs());
+                let min_tip =
+                    ceiling.is_none_or(|ceiling| ceiling >= needed).then(|| needed.unsigned_abs());
                 return refuse(Admission::NotNow(NotNow::PoolFull { min_tip }));
             }
         }

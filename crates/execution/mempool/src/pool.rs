@@ -1096,6 +1096,31 @@ mod tests {
         );
     }
 
+    /// A newcomer Parked by its fee cap alone gets no floor: with its cap raised to the base
+    /// fee it is Ready and passes a Parked transaction of any tip.
+    #[test]
+    fn a_newcomer_below_the_base_fee_names_no_tip() {
+        let config = Config {
+            regular: BudgetLimits { max_count: 1, max_bytes: usize::MAX },
+            ..Config::default()
+        };
+        let (world, mut pool) = setup(config, &[ALICE, CAROL]);
+        let base_fee = u128::from(world.env.base_fee);
+        // Parked behind the gap at Alice's nonce 0.
+        let mut gapped = TestTx::new(0, ALICE, 1);
+        gapped.tip = 5;
+        assert_eq!(admit(&world, &mut pool, &gapped), Admission::Held);
+        let mut newcomer = TestTx::new(1, CAROL, 0);
+        (newcomer.max_fee, newcomer.tip) = (base_fee - 1, 1);
+        assert_eq!(
+            admit(&world, &mut pool, &newcomer),
+            Admission::NotNow(NotNow::PoolFull { min_tip: None })
+        );
+        let mut raised = TestTx::new(2, CAROL, 0);
+        (raised.max_fee, raised.tip) = (base_fee + 1, 1);
+        assert_eq!(admit(&world, &mut pool, &raised), Admission::Held);
+    }
+
     #[test]
     fn lane_suffixes_count_toward_the_eviction_scan() {
         let attempt = |max_eviction_scan| {
