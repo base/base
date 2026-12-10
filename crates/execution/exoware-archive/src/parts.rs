@@ -160,6 +160,25 @@ impl PartAssembly {
         self.next.map(|part| ArchiveKey::block_part(self.family, self.number, part))
     }
 
+    /// Bytes accumulated so far across the base row and any pushed continuation parts.
+    pub const fn assembled_len(&self) -> usize {
+        if self.value.is_empty() { self.base.len() } else { self.value.len() }
+    }
+
+    /// Remaining value bytes allowed before exceeding [`ValueParts::max_assembled_bytes`].
+    pub const fn remaining_bytes(&self) -> usize {
+        self.parts.max_assembled_bytes.saturating_sub(self.assembled_len())
+    }
+
+    /// Maximum legal continuation parts remaining from [`Self::next_part`], bounded by both the
+    /// remaining byte budget (including a final terminating part) and the `u16` part ceiling.
+    pub const fn max_remaining_parts(&self) -> usize {
+        let Some(next) = self.next else { return 0 };
+        let by_budget = (self.remaining_bytes() / self.parts.part_len).saturating_add(1);
+        let by_index = ((u16::MAX - next) as usize).saturating_add(1);
+        if by_budget < by_index { by_budget } else { by_index }
+    }
+
     /// Appends continuation part `part`. Fails when the value is already complete, when `part`
     /// is out of order, when the part exceeds `part_len`, or when total bytes exceed
     /// `max_assembled_bytes`.

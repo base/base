@@ -12,7 +12,8 @@
 //! non-corrupt store, checked on demand by [`crate::SegmentAuditor`].
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
+    ops::ControlFlow,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -131,8 +132,6 @@ pub struct ArchiveRequest<Sess> {
     pub snapshot: Option<ArchiveSnapshot>,
     /// Lowest block read (`u64::MAX` before any read).
     pub lowest_block: AtomicU64,
-    /// Header hashes of segments verified by parent-hash linkage in this request.
-    pub segment_hashes: Mutex<HashMap<u64, Arc<Vec<B256>>>>,
     /// Whether [`Self::snapshot`] came from an earlier request's [`ArchiveHead`].
     pub cached_head: bool,
 }
@@ -220,21 +219,52 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         }
     }
 
-    /// Starts a request from the highest marker read now, in a session floored at the last
-    /// head's sequence, and records it as the reader's head.
+    /// Updates [`Self::head`] monotonically from an observed `(highest, observed_floor)` pair so
+    /// out-of-order refreshes never overwrite a newer marker or sequence floor, and returns the
+    /// resulting head.
+    pub fn record_head(
+        &self,
+        highest: Option<HighestMarker>,
+        observed: Option<u64>,
+    ) -> ArchiveHead {
+        let mut guard = self.head.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        let next = guard.map_or_else(
+            || ArchiveHead { read_at: now, highest, floor: highest.and(observed) },
+            |current| match (current.highest, highest) {
+                (Some(cur), Some(new)) if new.segment < cur.segment => current,
+                (Some(_), None) => current,
+                (Some(cur), Some(new)) if new.segment == cur.segment => ArchiveHead {
+                    read_at: now,
+                    highest: Some(cur),
+                    floor: current.floor.or(observed),
+                },
+                (None, None) => ArchiveHead { read_at: now, highest: None, floor: current.floor },
+                (_, Some(new)) => ArchiveHead {
+                    read_at: now,
+                    highest: Some(new),
+                    floor: observed.max(current.floor),
+                },
+            },
+        );
+        *guard = Some(next);
+        next
+    }
+
+    /// Starts a request from the highest marker read now, opens its dependent session at the
+    /// newly observed marker floor, and records the head monotonically.
     pub async fn begin_fresh(&self) -> Result<ArchiveRequest<S::Session>, ArchiveError> {
         ArchiveMetrics::requests().increment(1);
-        let last = *self.head.lock().unwrap_or_else(PoisonError::into_inner);
-        let session = self.archive.store.fixed_session(last.and_then(|head| head.floor));
-        let highest = ExowareArchive::<S>::highest_marker(&session).await?;
-        let floor = match last {
-            Some(last) if last.highest.map(|h| h.segment) == highest.map(|h| h.segment) => {
-                last.floor
-            }
-            _ => session.observed().max(last.and_then(|head| head.floor)),
+        let last_floor =
+            self.head.lock().unwrap_or_else(PoisonError::into_inner).and_then(|h| h.floor);
+        let probe = self.archive.store.fixed_session(last_floor);
+        let highest = ExowareArchive::<S>::highest_marker(&probe).await?;
+        let head = self.record_head(highest, probe.observed());
+        let session = if head.floor == last_floor {
+            probe
+        } else {
+            self.archive.store.fixed_session(head.floor)
         };
-        let head = ArchiveHead { read_at: Instant::now(), highest, floor };
-        *self.head.lock().unwrap_or_else(PoisonError::into_inner) = Some(head);
         Ok(self.request_at(session, head, false))
     }
 
@@ -253,7 +283,6 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
                 earliest_segment: self.config.earliest_segment(Some(highest.segment)),
             }),
             lowest_block: AtomicU64::new(u64::MAX),
-            segment_hashes: Mutex::default(),
             cached_head,
         }
     }
@@ -348,40 +377,53 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         Self::read_parts(session, ValueParts::default().assemble(family, number, base)?).await
     }
 
-    /// Completes `assembly` with one range read of its remaining continuation parts.
+    /// Completes `assembly` by streaming at most [`PartAssembly::max_remaining_parts`]
+    /// continuation rows directly into `assembly`, stopping as soon as the value terminates or
+    /// exceeds the assembled byte cap.
     pub async fn read_parts(
         session: &S::Session,
         mut assembly: PartAssembly,
     ) -> Result<Bytes, ArchiveError> {
         let Some(next) = assembly.next_part() else { return assembly.finish() };
         let (family, number) = (assembly.family, assembly.number);
-        let rows = session
-            .range(
+        let max_parts = assembly.max_remaining_parts();
+        let end_part =
+            next.saturating_add(max_parts.saturating_sub(1).min(usize::from(u16::MAX)) as u16);
+        session
+            .range_visit(
                 &ArchiveKey::block_part(family, number, next),
-                &ArchiveKey::block_part(family, number, u16::MAX),
-                usize::from(u16::MAX),
-                RangeMode::Forward,
+                &ArchiveKey::block_part(family, number, end_part),
+                max_parts,
+                &mut |key, value| {
+                    if assembly.next_part().is_none() {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    let part = ArchiveKey::part(&key)
+                        .filter(|_| {
+                            ArchiveKey::family(&key) == Some(family)
+                                && ArchiveKey::number(&key) == Some(number)
+                        })
+                        .ok_or_else(|| {
+                            ArchiveError::unavailable(
+                                family.domain(),
+                                "part range returned a foreign key",
+                            )
+                        })?;
+                    assembly.push(part, &value)?;
+                    if assembly.next_part().is_none() {
+                        Ok(ControlFlow::Break(()))
+                    } else {
+                        Ok(ControlFlow::Continue(()))
+                    }
+                },
             )
             .await?;
-        for (key, value) in rows {
-            if assembly.next_part().is_none() {
-                break;
-            }
-            let part = ArchiveKey::part(&key)
-                .filter(|_| {
-                    ArchiveKey::family(&key) == Some(family)
-                        && ArchiveKey::number(&key) == Some(number)
-                })
-                .ok_or_else(|| {
-                    ArchiveError::unavailable(family.domain(), "part range returned a foreign key")
-                })?;
-            assembly.push(part, &value)?;
-        }
         assembly.finish()
     }
 
-    /// Reads the `family` values of blocks `first..=last` via paginated range scans,
-    /// reassembling continuation parts in-stream (and past the end for block `last`).
+    /// Reads the `family` values of blocks `first..=last` one range page at a time, streaming
+    /// each row directly into [`PartAssembly`] (and completing any tail continuation for block
+    /// `last`).
     pub async fn block_range_in(
         &self,
         request: &ArchiveRequest<S::Session>,
@@ -392,35 +434,61 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         if first > last {
             return Err(ArchiveError::LimitExceeded { reason: "from is above to".to_string() });
         }
-        let start = ArchiveKey::block(family, first);
         let end = ArchiveKey::block(family, last);
-        let page = (last - first + 1) as usize;
-        let rows = ExowareArchive::<S>::range_all(&request.session, &start, &end, page).await?;
+        let page = ((last - first + 1) as usize).max(1);
         let parts = ValueParts::default();
         let mut out = Vec::with_capacity(page);
         let mut current: Option<PartAssembly> = None;
-        for (key, value) in rows {
-            let number = ArchiveKey::number(&key)
-                .filter(|n| (first..=last).contains(n) && ArchiveKey::family(&key) == Some(family))
-                .ok_or_else(|| {
-                    ArchiveError::unavailable(family.domain(), "block range returned a foreign key")
-                })?;
-            match ArchiveKey::part(&key) {
-                None => {
-                    if let Some(done) = current.take() {
-                        out.push((done.number, done.finish()?));
+        let mut from = ArchiveKey::block(family, first);
+        loop {
+            let mut seen = 0usize;
+            let mut last_key: Option<Bytes> = None;
+            request
+                .session
+                .range_visit(&from, &end, page, &mut |key, value| {
+                    seen += 1;
+                    last_key = Some(key.clone());
+                    let number = ArchiveKey::number(&key)
+                        .filter(|n| {
+                            (first..=last).contains(n) && ArchiveKey::family(&key) == Some(family)
+                        })
+                        .ok_or_else(|| {
+                            ArchiveError::unavailable(
+                                family.domain(),
+                                "block range returned a foreign key",
+                            )
+                        })?;
+                    match ArchiveKey::part(&key) {
+                        None => {
+                            if let Some(done) = current.take() {
+                                out.push((done.number, done.finish()?));
+                            }
+                            current = Some(parts.assemble(family, number, value)?);
+                        }
+                        Some(part) => match current.as_mut().filter(|a| a.number == number) {
+                            Some(assembly) => assembly.push(part, &value)?,
+                            None => {
+                                return Err(ArchiveError::unavailable(
+                                    family.domain(),
+                                    format!(
+                                        "continuation part {part} of block {number} has no base row"
+                                    ),
+                                ));
+                            }
+                        },
                     }
-                    current = Some(parts.assemble(family, number, value)?);
-                }
-                Some(part) => match current.as_mut().filter(|a| a.number == number) {
-                    Some(assembly) => assembly.push(part, &value)?,
-                    None => {
-                        return Err(ArchiveError::unavailable(
-                            family.domain(),
-                            format!("continuation part {part} of block {number} has no base row"),
-                        ));
-                    }
-                },
+                    Ok(ControlFlow::Continue(()))
+                })
+                .await?;
+            if seen < page {
+                break;
+            }
+            let Some(last_seen) = last_key else { break };
+            let mut next = last_seen.to_vec();
+            next.push(0);
+            from = next.into();
+            if from > end {
+                break;
             }
         }
         if let Some(assembly) = current {
@@ -430,14 +498,10 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         Ok(out)
     }
 
-    /// Verifies a fetched header for block `number` against the cached canonical hash, the
-    /// node's canonical hash, or segment linkage to the marker, and caches the verified hash.
-    pub async fn verify_header(
-        &self,
-        request: &ArchiveRequest<S::Session>,
-        number: u64,
-        header: &Header,
-    ) -> Result<B256, ArchiveError> {
+    /// Verifies a fetched header for block `number` against the cached canonical hash or the
+    /// node's own canonical hash. Never falls back to an unverified store marker and never
+    /// caches a hash that did not come from the node.
+    pub async fn verify_header(&self, number: u64, header: &Header) -> Result<B256, ArchiveError> {
         let hash = header.hash_slow();
         if header.number != number {
             return Err(ArchiveError::unavailable(
@@ -451,9 +515,10 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
             _ => match self.node.canonical_hash(number).await? {
                 Some(canonical) => (canonical, false),
                 None => {
-                    let segment = self.config.segment_of(number);
-                    let hashes = self.segment_hashes(request, segment).await?;
-                    (hashes[(number - self.config.first_block(segment)) as usize], false)
+                    return Err(ArchiveError::unavailable(
+                        ArchiveDomain::Header,
+                        format!("canonical hash for block {number} is unavailable on the node"),
+                    ));
                 }
             },
         };
@@ -472,14 +537,13 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
     /// Decodes and verifies header and body rows for `number`.
     async fn decode_and_verify_header_body(
         &self,
-        request: &ArchiveRequest<S::Session>,
         number: u64,
         raw_header: &[u8],
         raw_body: &[u8],
     ) -> Result<(Header, B256, BlockBody), ArchiveError> {
         let header = BlockCodec::decode_header(raw_header).map_err(Self::integrity)?;
         let body = BlockCodec::decode_body(raw_body).map_err(Self::integrity)?;
-        let hash = self.verify_header(request, number, &header).await?;
+        let hash = self.verify_header(number, &header).await?;
         self.verifier.verify_body(&header, &body)?;
         Ok((header, hash, body))
     }
@@ -487,72 +551,16 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
     /// Decodes and verifies header, body, and receipt rows for `number`.
     async fn decode_and_verify_header_body_receipts(
         &self,
-        request: &ArchiveRequest<S::Session>,
         number: u64,
         raw_header: &[u8],
         raw_body: &[u8],
         raw_receipts: &[u8],
     ) -> Result<(Header, B256, BlockBody, Vec<BaseReceipt>), ArchiveError> {
         let (header, hash, body) =
-            self.decode_and_verify_header_body(request, number, raw_header, raw_body).await?;
+            self.decode_and_verify_header_body(number, raw_header, raw_body).await?;
         let receipts = BlockCodec::decode_receipts(raw_receipts).map_err(Self::integrity)?;
         self.verifier.verify_receipts(&header, body.transactions.len(), &receipts)?;
         Ok((header, hash, body, receipts))
-    }
-
-    /// Header hashes of `segment`, verified by parent linkage up to the segment's marker.
-    pub async fn segment_hashes(
-        &self,
-        request: &ArchiveRequest<S::Session>,
-        segment: u64,
-    ) -> Result<Arc<Vec<B256>>, ArchiveError> {
-        if let Some(hashes) =
-            request.segment_hashes.lock().unwrap_or_else(PoisonError::into_inner).get(&segment)
-        {
-            return Ok(Arc::clone(hashes));
-        }
-        let marker = match request.snapshot {
-            Some(s) if s.highest_segment == segment => s.marker,
-            _ => {
-                ExowareArchive::<S>::marker(&request.session, segment).await?.ok_or_else(|| {
-                    ArchiveError::unavailable(
-                        ArchiveDomain::Marker,
-                        format!("marker {segment} is missing"),
-                    )
-                })?
-            }
-        };
-        let first = self.config.first_block(segment);
-        let last = self.config.last_block(segment);
-        let rows = self.block_range_in(request, Family::Header, first, last).await?;
-        if rows.len() as u64 != self.config.blocks_per_segment {
-            return Err(ArchiveError::unavailable(
-                ArchiveDomain::Header,
-                format!(
-                    "segment {segment} has {} of {} headers",
-                    rows.len(),
-                    self.config.blocks_per_segment
-                ),
-            ));
-        }
-        let headers = rows
-            .iter()
-            .map(|(_, value)| BlockCodec::decode_header(value))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(Self::integrity)?;
-        if headers.first().map(|h| h.number) != Some(first) {
-            return Err(ArchiveError::unavailable(
-                ArchiveDomain::Header,
-                format!("segment {segment} starts at the wrong block"),
-            ));
-        }
-        let hashes = Arc::new(BlockVerifier::verify_linkage(&headers, marker.last_hash)?);
-        request
-            .segment_hashes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(segment, Arc::clone(&hashes));
-        Ok(hashes)
     }
 
     /// Reads and verifies the header of block `number`.
@@ -567,7 +575,7 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
             &Self::require_block_row(&request.session, raw, Family::Header, number).await?,
         )
         .map_err(Self::integrity)?;
-        let hash = self.verify_header(request, number, &header).await?;
+        let hash = self.verify_header(number, &header).await?;
         Ok((header, hash))
     }
 
@@ -594,7 +602,7 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
             Self::require_block_row(session, values.next().flatten(), Family::Header, number),
             Self::require_block_row(session, values.next().flatten(), Family::Body, number),
         )?;
-        self.decode_and_verify_header_body(request, number, &raw_header, &raw_body).await
+        self.decode_and_verify_header_body(number, &raw_header, &raw_body).await
     }
 
     /// In the Regolith window, checks every deposit receipt's `deposit_nonce` against the
@@ -636,7 +644,7 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
             }))
             .await?;
         let (header, hash, body, receipts) = self
-            .decode_and_verify_header_body_receipts(request, number, &rows[0], &rows[1], &rows[2])
+            .decode_and_verify_header_body_receipts(number, &rows[0], &rows[1], &rows[2])
             .await?;
         let senders = BlockCodec::decode_senders(&rows[3]).map_err(Self::integrity)?;
         self.verifier.verify_senders(number, &body.transactions, &senders)?;
@@ -681,13 +689,7 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
                 }
             }
             let (header, _, body, receipts) = self
-                .decode_and_verify_header_body_receipts(
-                    request,
-                    number,
-                    &header.1,
-                    &body.1,
-                    &receipts.1,
-                )
+                .decode_and_verify_header_body_receipts(number, &header.1, &body.1, &receipts.1)
                 .await?;
             if self.verifier.deposit_nonce_uncovered(header.timestamp)
                 && receipts.iter().any(|r| matches!(r, BaseReceipt::Deposit(_)))
@@ -718,32 +720,46 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         family: Family,
         hash: B256,
     ) -> Result<Option<(u64, Bytes)>, ArchiveError> {
-        let Some(snapshot) = request.snapshot else { return Ok(None) };
-        let cache_key = CacheKey::Locator(family, hash);
-        if let Some(CacheEntry::Locator(segment, value)) = self.cache.get(&cache_key)
-            && segment >= snapshot.earliest_segment
-        {
-            request.touch(self.config.first_block(segment));
-            return Ok(Some((segment, value)));
-        }
-        let rows = request
-            .session
-            .range(
-                &ArchiveKey::build(family, hash.as_slice(), snapshot.earliest_segment),
-                &ArchiveKey::build(family, hash.as_slice(), snapshot.highest_segment),
-                1,
-                RangeMode::Forward,
-            )
-            .await?;
-        let found = match rows.into_iter().next() {
-            Some(row) => Some(row),
+        let found = match request.snapshot {
+            Some(snapshot) => {
+                let cache_key = CacheKey::Locator(family, hash);
+                if let Some(CacheEntry::Locator(segment, value)) = self.cache.get(&cache_key)
+                    && segment >= snapshot.earliest_segment
+                {
+                    request.touch(self.config.first_block(segment));
+                    return Ok(Some((segment, value)));
+                }
+                let rows = request
+                    .session
+                    .range(
+                        &ArchiveKey::build(family, hash.as_slice(), snapshot.earliest_segment),
+                        &ArchiveKey::build(family, hash.as_slice(), snapshot.highest_segment),
+                        1,
+                        RangeMode::Forward,
+                    )
+                    .await?;
+                match rows.into_iter().next() {
+                    Some(row) => Some(row),
+                    None if request.cached_head => self.locate_past(request, family, hash).await?,
+                    None => None,
+                }
+            }
             None if request.cached_head => self.locate_past(request, family, hash).await?,
             None => None,
         };
         let Some((key, value)) = found else {
             // A concurrent prune can delete a locator, turning a hit into a miss. Touch the
             // earliest searched block so `conclude` rejects the miss if retention moved past it.
-            request.touch(self.config.first_block(snapshot.earliest_segment));
+            let earliest = request.snapshot.map(|s| s.earliest_segment).or_else(|| {
+                self.head
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .and_then(|h| h.highest)
+                    .map(|h| self.config.earliest_segment(Some(h.segment)))
+            });
+            if let Some(earliest) = earliest {
+                request.touch(self.config.first_block(earliest));
+            }
             return Ok(None);
         };
         let segment = ArchiveKey::number(&key)
@@ -752,29 +768,44 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
                 ArchiveError::unavailable(family.domain(), "locator range returned a foreign key")
             })?;
         let bytes = CACHE_ENTRY_OVERHEAD + value.len();
-        self.cache.insert(cache_key, CacheEntry::Locator(segment, value.clone()), bytes);
+        self.cache.insert(
+            CacheKey::Locator(family, hash),
+            CacheEntry::Locator(segment, value.clone()),
+            bytes,
+        );
         Ok(Some((segment, value)))
     }
 
-    /// For a request started from a cached head: checks segments published after that head.
+    /// For a request started from a cached head (including a cached empty head): refreshes the
+    /// highest marker monotonically and searches newly published segments in a dependent session
+    /// floored at the newly observed marker sequence.
     pub async fn locate_past(
         &self,
         request: &ArchiveRequest<S::Session>,
         family: Family,
         hash: B256,
     ) -> Result<Option<(Bytes, Bytes)>, ArchiveError> {
-        let Some(snapshot) = request.snapshot else { return Ok(None) };
-        let Some(highest) = ExowareArchive::<S>::highest_marker(&request.session)
-            .await?
-            .filter(|highest| highest.segment > snapshot.highest_segment)
-        else {
+        let search_from = request.snapshot.map_or(self.config.start_segment, |snapshot| {
+            snapshot.highest_segment.saturating_add(1)
+        });
+        let probe_floor = self
+            .head
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .and_then(|h| h.floor)
+            .max(request.session.observed());
+        let probe = self.archive.store.fixed_session(probe_floor);
+        let highest = ExowareArchive::<S>::highest_marker(&probe).await?;
+        let head = self.record_head(highest, probe.observed());
+        let Some(head_highest) = head.highest else { return Ok(None) };
+        if head_highest.segment < search_from {
             return Ok(None);
-        };
-        let rows = request
-            .session
+        }
+        let dependent = self.archive.store.fixed_session(head.floor);
+        let rows = dependent
             .range(
-                &ArchiveKey::build(family, hash.as_slice(), snapshot.highest_segment + 1),
-                &ArchiveKey::build(family, hash.as_slice(), highest.segment),
+                &ArchiveKey::build(family, hash.as_slice(), search_from),
+                &ArchiveKey::build(family, hash.as_slice(), head_highest.segment),
                 1,
                 RangeMode::Forward,
             )
@@ -1307,8 +1338,8 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
     }
 
     /// Wildcard candidates: blocks whose verified header carries a non-empty `logs_bloom`.
-    /// Each header is verified against its canonical hash or segment linkage before trusting a
-    /// zero bloom so a tampered header cannot silently drop matching logs.
+    /// Each header is verified against its node-supplied canonical hash before trusting a zero
+    /// bloom so a tampered header cannot silently drop matching logs.
     pub async fn bloom_candidates(
         &self,
         request: &ArchiveRequest<S::Session>,
@@ -1328,7 +1359,7 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
             }
             for (number, value) in rows {
                 let header = BlockCodec::decode_header(&value).map_err(Self::integrity)?;
-                self.verify_header(request, number, &header).await?;
+                self.verify_header(number, &header).await?;
                 if header.logs_bloom != Bloom::ZERO {
                     out.push(header.number);
                     if out.len() > self.limits.max_log_candidates {
@@ -1520,7 +1551,6 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
             )?;
             let (header, block_hash, body, receipts) = self
                 .decode_and_verify_header_body_receipts(
-                    request,
                     number,
                     &raw_header,
                     &raw_body,
@@ -1555,13 +1585,18 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         Ok(out)
     }
 
-    /// Runs `op` inside a `begin` + `conclude` lifecycle.
+    /// Runs `op` inside a `begin` + `conclude` lifecycle, retrying once from a fresh head if a
+    /// cached-head request hits [`ArchiveError::NotArchived`].
     async fn with_request<T>(
         &self,
-        op: impl AsyncFnOnce(&ArchiveRequest<S::Session>) -> Result<T, ArchiveError>,
+        op: impl Clone + AsyncFnOnce(&ArchiveRequest<S::Session>) -> Result<T, ArchiveError>,
     ) -> Result<T, ArchiveError> {
-        let request = self.begin().await?;
-        let result = op(&request).await;
+        let mut request = self.begin().await?;
+        let mut result = op.clone()(&request).await;
+        if request.cached_head && matches!(result, Err(ArchiveError::NotArchived { .. })) {
+            request = self.begin_fresh().await?;
+            result = op(&request).await;
+        }
         self.conclude(&request, result).await
     }
 
@@ -1621,10 +1656,16 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
 
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
+    use std::{
+        future::Future,
+        sync::atomic::{AtomicBool, AtomicUsize},
+    };
 
     use alloy_consensus::Transaction;
+    use async_trait::async_trait;
     use base_common_consensus::DepositReceiptExt;
+    use exoware_sdk::prune_policy::PrunePolicy;
+    use tokio::sync::Notify;
 
     use super::*;
     use crate::{
@@ -1749,8 +1790,7 @@ mod tests {
                 [AuditFinding::BlockInvalid { block: 10, .. }]
             ));
 
-            // 2. Tampered header with zeroed logs_bloom rejected on wildcard bloom scan
-            //    (both with local canonical hashes and with pruned canonical hashes via linkage).
+            // 2. Tampered header with zeroed logs_bloom rejected on wildcard bloom scan.
             let mut zeroed_bloom = fixture.blocks[3].header.clone();
             assert_ne!(zeroed_bloom.logs_bloom, Bloom::ZERO, "block 3 emits logs");
             zeroed_bloom.logs_bloom = Bloom::ZERO;
@@ -1763,17 +1803,13 @@ mod tests {
                 .await
                 .unwrap();
             let wildcard = LogFilter { from: 1, to: 5, ..Default::default() };
-            assert!(matches!(
-                r.logs(&wildcard).await,
-                Err(ArchiveError::Unavailable { domain: ArchiveDomain::Header, .. })
-            ));
-            let pruned_node = FixtureNode::new(Arc::clone(&fixture));
-            *pruned_node.serve_canonical_hashes.lock().unwrap() = false;
-            let r_pruned = reader(archive.clone(), pruned_node).await;
-            assert!(matches!(
-                r_pruned.logs(&wildcard).await,
-                Err(ArchiveError::Unavailable { domain: ArchiveDomain::Header, .. })
-            ));
+            assert!(
+                matches!(
+                    r.logs(&wildcard).await,
+                    Err(ArchiveError::Unavailable { domain: ArchiveDomain::Header, .. })
+                ),
+                "wildcard bloom scan must reject tampered header with zeroed bloom"
+            );
 
             // 3. Regolith deposit-nonce corruption passes receipt root but is rejected on read.
             let mut corrupt_receipts = fixture.blocks[1].receipts.clone();
@@ -2230,6 +2266,784 @@ mod tests {
                 r.block_number_by_hash(fake_hash).await,
                 Err(ArchiveError::Unavailable { domain: ArchiveDomain::BlockHash, .. })
             ));
+        })
+        .await;
+    }
+
+    /// Hand-rolled [`NodeState`] wrapper so tests can flip `canonical_hash(target)` dynamically
+    /// across requests on the same reader while delegating all other blocks and state to
+    /// [`FixtureNode`].
+    struct OverrideHashNode {
+        inner: FixtureNode,
+        target: u64,
+        override_hash: Mutex<Option<Option<B256>>>,
+    }
+
+    #[async_trait]
+    impl NodeState for OverrideHashNode {
+        async fn canonical_hash(&self, number: u64) -> Result<Option<B256>, ArchiveError> {
+            if number == self.target
+                && let Some(override_hash) = *self.override_hash.lock().unwrap()
+            {
+                return Ok(override_hash);
+            }
+            self.inner.canonical_hash(number).await
+        }
+
+        async fn account_at(
+            &self,
+            block: u64,
+            address: Address,
+        ) -> Result<Option<AccountInfo>, ArchiveError> {
+            self.inner.account_at(block, address).await
+        }
+
+        async fn storage_at(
+            &self,
+            block: u64,
+            address: Address,
+            slot: B256,
+        ) -> Result<U256, ArchiveError> {
+            self.inner.storage_at(block, address, slot).await
+        }
+
+        async fn bytecode(&self, code_hash: B256) -> Result<Option<AlloyBytes>, ArchiveError> {
+            self.inner.bytecode(code_hash).await
+        }
+    }
+
+    /// When the node has no canonical hash for a block, `verify_header` must return `Unavailable`
+    /// and never cache the store's marker hash or dependent block, so a later different canonical
+    /// hash from the node is still enforced.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn missing_canonical_hash_is_refused_and_not_cached() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture_config(&fixture, TEST_N, 0, None);
+            let archive = sim.archive("no-canonical/", &config).await;
+            publish_through(&archive, &fixture, config, 0).await;
+
+            let node = Arc::new(OverrideHashNode {
+                inner: FixtureNode::new(Arc::clone(&fixture)),
+                target: 3,
+                override_hash: Mutex::new(Some(None)),
+            });
+            let r = ArchiveReader::open(
+                archive,
+                fixture.verifier(),
+                Arc::clone(&node),
+                fixture.chain_spec.chain().id(),
+                fixture.blocks[0].hash(),
+                ReaderLimits::default(),
+            )
+            .await
+            .unwrap();
+
+            // 1. Node returns None: header and block reads fail and neither cache entry is filled.
+            assert!(
+                matches!(
+                    r.block(3).await,
+                    Err(ArchiveError::Unavailable { domain: ArchiveDomain::Header, .. })
+                ),
+                "block read must fail when node has no canonical hash"
+            );
+            assert!(
+                r.cache.get(&CacheKey::HeaderHash(3)).is_none(),
+                "unverified store hash must not populate canonical header cache"
+            );
+            assert!(
+                r.cache.get(&CacheKey::Block(3)).is_none(),
+                "unverified block must not populate verified block cache"
+            );
+
+            // 2. Node later returns a different canonical hash: must still reject the stored block.
+            *node.override_hash.lock().unwrap() = Some(Some(B256::repeat_byte(0xee)));
+            assert!(
+                matches!(
+                    r.block(3).await,
+                    Err(ArchiveError::Unavailable { domain: ArchiveDomain::Header, .. })
+                ),
+                "different canonical hash from node must reject stored header"
+            );
+
+            // 3. Once the node serves the matching canonical hash, the read succeeds and caches.
+            *node.override_hash.lock().unwrap() = None;
+            let block = r.block(3).await.expect("matching canonical hash verifies block");
+            assert_eq!(block.hash, fixture.blocks[3].header.hash_slow());
+        })
+        .await;
+    }
+
+    /// Shared state for [`LaggingReplicaStore`].
+    #[derive(Debug)]
+    struct LaggingReplicaState {
+        inner: Arc<ExowareStore>,
+        /// Minimum floor required to observe rows belonging to segments `>= lagging_from_seg`.
+        required_floor: Mutex<Option<u64>>,
+        /// First segment hidden from sessions with `floor < required_floor`.
+        lagging_from_seg: AtomicU64,
+        /// Sequence number reported by marker reads once `required_floor` is set.
+        marker_observed: AtomicU64,
+    }
+
+    /// Hand-rolled lagging-replica store wrapper that simulates a query replica lagging behind
+    /// marker publication unless the session passes the observed marker floor. Needed because
+    /// the test controls per-session floor visibility across trait methods.
+    #[derive(Debug, Clone)]
+    struct LaggingReplicaStore(Arc<LaggingReplicaState>);
+
+    impl LaggingReplicaState {
+        fn is_lagging(&self, floor: Option<u64>) -> bool {
+            let Some(req) = *self.required_floor.lock().unwrap() else { return false };
+            floor.is_none_or(|f| f < req)
+        }
+
+        fn key_in_lagging_segment(&self, key: &Bytes) -> bool {
+            let from_seg = self.lagging_from_seg.load(Ordering::Acquire);
+            let Some(family) = ArchiveKey::family(key) else { return false };
+            if matches!(family, Family::Config | Family::Marker) {
+                return false;
+            }
+            let Some(num) = ArchiveKey::number(key) else { return false };
+            let seg = if family.keyed_by_block() { num / TEST_N } else { num };
+            seg >= from_seg
+        }
+    }
+
+    #[derive(Debug)]
+    struct LaggingReplicaSession {
+        store: Arc<LaggingReplicaState>,
+        inner: crate::ExowareSession,
+        floor: Option<u64>,
+        observed: AtomicU64,
+        has_observed: AtomicBool,
+    }
+
+    #[async_trait]
+    impl StoreSession for LaggingReplicaSession {
+        async fn get(&self, key: &Bytes) -> Result<Option<Bytes>, ArchiveError> {
+            if self.store.is_lagging(self.floor) && self.store.key_in_lagging_segment(key) {
+                return Ok(None);
+            }
+            self.inner.get(key).await
+        }
+
+        async fn get_many(&self, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>, ArchiveError> {
+            let mut out = self.inner.get_many(keys).await?;
+            if self.store.is_lagging(self.floor) {
+                for (key, slot) in keys.iter().zip(out.iter_mut()) {
+                    if self.store.key_in_lagging_segment(key) {
+                        *slot = None;
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        async fn range(
+            &self,
+            start: &Bytes,
+            end: &Bytes,
+            limit: usize,
+            mode: RangeMode,
+        ) -> Result<Vec<(Bytes, Bytes)>, ArchiveError> {
+            let rows = self.inner.range(start, end, limit, mode).await?;
+            if ArchiveKey::family(start) == Some(Family::Marker) {
+                let obs = self.store.marker_observed.load(Ordering::Acquire);
+                self.observed.store(obs, Ordering::Release);
+                self.has_observed.store(true, Ordering::Release);
+                return Ok(rows);
+            }
+            if self.store.is_lagging(self.floor) {
+                return Ok(rows
+                    .into_iter()
+                    .filter(|(k, _)| !self.store.key_in_lagging_segment(k))
+                    .collect());
+            }
+            Ok(rows)
+        }
+
+        async fn range_visit(
+            &self,
+            start: &Bytes,
+            end: &Bytes,
+            limit: usize,
+            visit: &mut (dyn FnMut(Bytes, Bytes) -> Result<ControlFlow<()>, ArchiveError> + Send),
+        ) -> Result<(), ArchiveError> {
+            let lagging = self.store.is_lagging(self.floor);
+            let store = Arc::clone(&self.store);
+            self.inner
+                .range_visit(start, end, limit, &mut |key, value| {
+                    if lagging && store.key_in_lagging_segment(&key) {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    visit(key, value)
+                })
+                .await
+        }
+
+        async fn range_within(
+            &self,
+            start: &Bytes,
+            end: &Bytes,
+            limit: usize,
+            max_bytes: usize,
+        ) -> Result<(Vec<(Bytes, Bytes)>, bool), ArchiveError> {
+            let (rows, stopped) = self.inner.range_within(start, end, limit, max_bytes).await?;
+            if self.store.is_lagging(self.floor) {
+                let filtered = rows
+                    .into_iter()
+                    .filter(|(k, _)| !self.store.key_in_lagging_segment(k))
+                    .collect();
+                return Ok((filtered, stopped));
+            }
+            Ok((rows, stopped))
+        }
+
+        fn calls(&self) -> u64 {
+            self.inner.calls()
+        }
+
+        fn observed(&self) -> Option<u64> {
+            if self.has_observed.load(Ordering::Acquire) {
+                Some(self.observed.load(Ordering::Acquire))
+            } else {
+                self.inner.observed()
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ArchiveStore for LaggingReplicaStore {
+        type Session = LaggingReplicaSession;
+
+        fn session(&self) -> Self::Session {
+            LaggingReplicaSession {
+                store: Arc::clone(&self.0),
+                inner: self.0.inner.session(),
+                floor: None,
+                observed: AtomicU64::new(0),
+                has_observed: AtomicBool::new(false),
+            }
+        }
+
+        fn fixed_session(&self, floor: Option<u64>) -> Self::Session {
+            LaggingReplicaSession {
+                store: Arc::clone(&self.0),
+                inner: self.0.inner.fixed_session(None),
+                floor,
+                observed: AtomicU64::new(0),
+                has_observed: AtomicBool::new(false),
+            }
+        }
+
+        async fn put(&self, rows: &[(Bytes, Bytes)]) -> Result<u64, ArchiveError> {
+            self.0.inner.put(rows).await
+        }
+
+        async fn prune(&self, policies: &[PrunePolicy]) -> Result<(), ArchiveError> {
+            self.0.inner.prune(policies).await
+        }
+
+        fn key_prefix_len(&self) -> usize {
+            self.0.inner.key_prefix_len()
+        }
+    }
+
+    /// Shared state for [`OutOfOrderHeadStore`].
+    #[derive(Debug)]
+    struct OutOfOrderHeadState {
+        inner: Arc<ExowareStore>,
+        seg0_marker: Bytes,
+        seg1_marker: Bytes,
+        marker_calls: AtomicUsize,
+        first_started: Arc<Notify>,
+        release_first: Arc<Notify>,
+    }
+
+    /// Hand-rolled store wrapper that scripts two concurrent `highest_marker` calls to finish out
+    /// of order, proving `begin_fresh` updates `ArchiveReader::head` monotonically.
+    #[derive(Debug, Clone)]
+    struct OutOfOrderHeadStore(Arc<OutOfOrderHeadState>);
+
+    #[derive(Debug)]
+    struct OutOfOrderHeadSession {
+        store: Arc<OutOfOrderHeadState>,
+        inner: crate::ExowareSession,
+        observed: Mutex<Option<u64>>,
+    }
+
+    #[async_trait]
+    impl StoreSession for OutOfOrderHeadSession {
+        async fn get(&self, key: &Bytes) -> Result<Option<Bytes>, ArchiveError> {
+            self.inner.get(key).await
+        }
+
+        async fn get_many(&self, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>, ArchiveError> {
+            self.inner.get_many(keys).await
+        }
+
+        async fn range(
+            &self,
+            start: &Bytes,
+            end: &Bytes,
+            limit: usize,
+            mode: RangeMode,
+        ) -> Result<Vec<(Bytes, Bytes)>, ArchiveError> {
+            if ArchiveKey::family(start) == Some(Family::Marker) {
+                let idx = self.store.marker_calls.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    // Older refresh sees segment 0 at floor 10, then stalls until the newer refresh
+                    // completes with segment 1 at floor 20.
+                    self.store.first_started.notify_one();
+                    self.store.release_first.notified().await;
+                    *self.observed.lock().unwrap() = Some(10);
+                    return Ok(vec![(ArchiveKey::marker(0), self.store.seg0_marker.clone())]);
+                }
+                *self.observed.lock().unwrap() = Some(20);
+                return Ok(vec![(ArchiveKey::marker(1), self.store.seg1_marker.clone())]);
+            }
+            self.inner.range(start, end, limit, mode).await
+        }
+
+        async fn range_visit(
+            &self,
+            start: &Bytes,
+            end: &Bytes,
+            limit: usize,
+            visit: &mut (dyn FnMut(Bytes, Bytes) -> Result<ControlFlow<()>, ArchiveError> + Send),
+        ) -> Result<(), ArchiveError> {
+            self.inner.range_visit(start, end, limit, visit).await
+        }
+
+        async fn range_within(
+            &self,
+            start: &Bytes,
+            end: &Bytes,
+            limit: usize,
+            max_bytes: usize,
+        ) -> Result<(Vec<(Bytes, Bytes)>, bool), ArchiveError> {
+            self.inner.range_within(start, end, limit, max_bytes).await
+        }
+
+        fn calls(&self) -> u64 {
+            self.inner.calls()
+        }
+
+        fn observed(&self) -> Option<u64> {
+            *self.observed.lock().unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl ArchiveStore for OutOfOrderHeadStore {
+        type Session = OutOfOrderHeadSession;
+
+        fn session(&self) -> Self::Session {
+            OutOfOrderHeadSession {
+                store: Arc::clone(&self.0),
+                inner: self.0.inner.session(),
+                observed: Mutex::default(),
+            }
+        }
+
+        fn fixed_session(&self, _floor: Option<u64>) -> Self::Session {
+            OutOfOrderHeadSession {
+                store: Arc::clone(&self.0),
+                inner: self.0.inner.fixed_session(None),
+                observed: Mutex::default(),
+            }
+        }
+
+        async fn put(&self, rows: &[(Bytes, Bytes)]) -> Result<u64, ArchiveError> {
+            self.0.inner.put(rows).await
+        }
+
+        async fn prune(&self, policies: &[PrunePolicy]) -> Result<(), ArchiveError> {
+            self.0.inner.prune(policies).await
+        }
+
+        fn key_prefix_len(&self) -> usize {
+            self.0.inner.key_prefix_len()
+        }
+    }
+
+    /// `begin_fresh` and `locate_past` must open their dependent session at the newly observed
+    /// marker floor so the first read after publication does not hit a lagging replica, and
+    /// out-of-order refreshes must never regress `ArchiveReader::head`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn begin_fresh_and_locate_past_use_new_floor_and_monotonic_head() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture_config(&fixture, TEST_N, 0, None);
+            let archive = sim.archive("floor-lag/", &config).await;
+            publish_through(&archive, &fixture, config, 0).await;
+
+            // 1. Lagging replica on first read after segment 1 publication (begin_fresh & locate_past).
+            let replica_state = Arc::new(LaggingReplicaState {
+                inner: Arc::clone(&archive.store),
+                required_floor: Mutex::new(None),
+                lagging_from_seg: AtomicU64::new(1),
+                marker_observed: AtomicU64::new(10),
+            });
+            let r = ArchiveReader::open(
+                ExowareArchive::new(Arc::new(LaggingReplicaStore(Arc::clone(&replica_state)))),
+                fixture.verifier(),
+                Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                fixture.chain_spec.chain().id(),
+                fixture.blocks[0].hash(),
+                ReaderLimits {
+                    head_ttl: Duration::from_secs(60),
+                    cache_bytes: 0,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+            // Prime cached head at segment 0 (floor 10).
+            let _ = r.block(0).await.expect("segment 0 readable");
+            assert_eq!(r.head.lock().unwrap().unwrap().floor, Some(10));
+
+            // Publish segment 1; replica now hides segment 1 rows unless floor >= 200.
+            publish_through(&archive, &fixture, config, 1).await;
+            replica_state.marker_observed.store(200, Ordering::Release);
+            *replica_state.required_floor.lock().unwrap() = Some(200);
+
+            // `locate_past` from the cached segment-0 request must find seg 1's tx via floor 200.
+            let tx_in_seg1 = fixture.blocks[8].body.transactions[0].tx_hash();
+            let cached_req = r.begin().await.unwrap();
+            assert!(cached_req.cached_head);
+            assert_eq!(cached_req.snapshot.unwrap().highest_segment, 0);
+            let located = r
+                .locate_transaction_in(&cached_req, tx_in_seg1)
+                .await
+                .expect("locate_past succeeds against lagging replica");
+            assert_eq!(
+                located,
+                Some((8, 0)),
+                "locate_past must open dependent session at newly observed floor 200"
+            );
+
+            // Reset a fresh reader primed at seg 0 (floor 10) and test `begin_fresh` directly.
+            let replica2_state = Arc::new(LaggingReplicaState {
+                inner: Arc::clone(&archive.store),
+                required_floor: Mutex::new(Some(200)),
+                lagging_from_seg: AtomicU64::new(1),
+                marker_observed: AtomicU64::new(200),
+            });
+            let r2 = ArchiveReader::open(
+                ExowareArchive::new(Arc::new(LaggingReplicaStore(Arc::clone(&replica2_state)))),
+                fixture.verifier(),
+                Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                fixture.chain_spec.chain().id(),
+                fixture.blocks[0].hash(),
+                ReaderLimits { cache_bytes: 0, ..Default::default() },
+            )
+            .await
+            .unwrap();
+            // Seed head at seg 0 / floor 10 before calling begin_fresh.
+            let seg0_marker = ExowareArchive::<ExowareStore>::marker(&archive.store.session(), 0)
+                .await
+                .unwrap()
+                .unwrap();
+            r2.record_head(Some(HighestMarker { segment: 0, marker: seg0_marker }), Some(10));
+            let fresh = r2.begin_fresh().await.expect("begin_fresh reads new marker");
+            let block8 = r2
+                .block_in(&fresh, 8)
+                .await
+                .expect("first read after begin_fresh must use newly observed floor 200");
+            assert_eq!(block8.header.number, 8);
+
+            // 2. Out-of-order refreshes must never overwrite a newer head with an older one.
+            let seg1_marker = ExowareArchive::<ExowareStore>::marker(&archive.store.session(), 1)
+                .await
+                .unwrap()
+                .unwrap();
+            let ooo = Arc::new(OutOfOrderHeadState {
+                inner: Arc::clone(&archive.store),
+                seg0_marker: Bytes::from(seg0_marker.encode()),
+                seg1_marker: Bytes::from(seg1_marker.encode()),
+                marker_calls: AtomicUsize::new(0),
+                first_started: Arc::new(Notify::new()),
+                release_first: Arc::new(Notify::new()),
+            });
+            let r_ooo = Arc::new(
+                ArchiveReader::open(
+                    ExowareArchive::new(Arc::new(OutOfOrderHeadStore(Arc::clone(&ooo)))),
+                    fixture.verifier(),
+                    Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                    fixture.chain_spec.chain().id(),
+                    fixture.blocks[0].hash(),
+                    ReaderLimits::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            let r_first = Arc::clone(&r_ooo);
+            let first_task = tokio::spawn(async move { r_first.begin_fresh().await.unwrap() });
+            ooo.first_started.notified().await;
+
+            // Second refresh completes first with segment 1 / floor 20.
+            let second = r_ooo.begin_fresh().await.unwrap();
+            assert_eq!(second.snapshot.unwrap().highest_segment, 1);
+            assert_eq!(r_ooo.head.lock().unwrap().unwrap().floor, Some(20));
+
+            // Release the older refresh (segment 0 / floor 10) and verify head does not regress.
+            ooo.release_first.notify_one();
+            let _ = first_task.await.unwrap();
+            let final_head = r_ooo.head.lock().unwrap().unwrap();
+            assert_eq!(
+                final_head.highest.map(|h| h.segment),
+                Some(1),
+                "stale refresh must not overwrite newer segment 1 with segment 0"
+            );
+            assert_eq!(
+                final_head.floor,
+                Some(20),
+                "stale refresh must not regress floor from 20 back to 10"
+            );
+        })
+        .await;
+    }
+
+    /// A cached empty head must not cause false hash misses after the first segment is published.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cached_empty_head_refreshes_across_first_marker() {
+        bounded(async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture_config(&fixture, TEST_N, 0, None);
+            let archive = sim.archive("empty-head/", &config).await;
+
+            let r = reader_with(
+                archive.clone(),
+                FixtureNode::new(Arc::clone(&fixture)),
+                ReaderLimits { head_ttl: Duration::from_secs(60), ..Default::default() },
+            )
+            .await;
+
+            let tx_hash = fixture.blocks[1].body.transactions[0].tx_hash();
+            let block_hash = fixture.blocks[1].header.hash_slow();
+
+            // Prime the cached empty head while no segments are published yet.
+            assert_eq!(r.transaction_by_hash(tx_hash).await.unwrap(), None);
+            assert_eq!(r.head.lock().unwrap().unwrap().highest, None);
+
+            // Publish segment 0 while the empty head is still well within head_ttl.
+            publish_through(&archive, &fixture, config, 0).await;
+
+            let found_tx = r
+                .transaction_by_hash(tx_hash)
+                .await
+                .expect("lookup succeeds")
+                .expect("cached empty head must refresh and find tx in first segment");
+            assert_eq!(found_tx.block_number, 1);
+
+            // Reset to a fresh reader with cached empty head and also verify block_number_by_hash.
+            let r2 = reader_with(
+                sim.archive("empty-head-2/", &config).await,
+                FixtureNode::new(Arc::clone(&fixture)),
+                ReaderLimits { head_ttl: Duration::from_secs(60), ..Default::default() },
+            )
+            .await;
+            assert_eq!(r2.block_number_by_hash(block_hash).await.unwrap(), None);
+            publish_through(&r2.archive, &fixture, config, 0).await;
+            assert_eq!(
+                r2.block_number_by_hash(block_hash).await.unwrap(),
+                Some(1),
+                "cached empty head must refresh and find block hash in first segment"
+            );
+        })
+        .await;
+    }
+
+    /// Hand-rolled streaming session yielding an oversized chain of continuation parts so tests
+    /// can assert `read_parts` and `block_range_in` abort at the byte/part cap without draining
+    /// the entire stream.
+    #[derive(Debug)]
+    struct OversizedStreamSession {
+        rows: Vec<(Bytes, Bytes)>,
+        streamed: Arc<AtomicUsize>,
+        last_limit: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl StoreSession for OversizedStreamSession {
+        async fn get(&self, _key: &Bytes) -> Result<Option<Bytes>, ArchiveError> {
+            Ok(None)
+        }
+
+        async fn get_many(&self, _keys: &[Bytes]) -> Result<Vec<Option<Bytes>>, ArchiveError> {
+            Ok(Vec::new())
+        }
+
+        async fn range(
+            &self,
+            _start: &Bytes,
+            _end: &Bytes,
+            _limit: usize,
+            _mode: RangeMode,
+        ) -> Result<Vec<(Bytes, Bytes)>, ArchiveError> {
+            panic!("oversized continuation test must stream via range_visit, not buffer range()");
+        }
+
+        async fn range_visit(
+            &self,
+            start: &Bytes,
+            end: &Bytes,
+            limit: usize,
+            visit: &mut (dyn FnMut(Bytes, Bytes) -> Result<ControlFlow<()>, ArchiveError> + Send),
+        ) -> Result<(), ArchiveError> {
+            self.last_limit.store(limit, Ordering::Relaxed);
+            let mut emitted = 0usize;
+            for (k, v) in &self.rows {
+                if k < start || k > end {
+                    continue;
+                }
+                if emitted >= limit {
+                    break;
+                }
+                emitted += 1;
+                self.streamed.fetch_add(1, Ordering::Relaxed);
+                if visit(k.clone(), v.clone())?.is_break() {
+                    break;
+                }
+            }
+            Ok(())
+        }
+
+        async fn range_within(
+            &self,
+            _start: &Bytes,
+            _end: &Bytes,
+            _limit: usize,
+            _max_bytes: usize,
+        ) -> Result<(Vec<(Bytes, Bytes)>, bool), ArchiveError> {
+            Ok((Vec::new(), false))
+        }
+
+        fn calls(&self) -> u64 {
+            0
+        }
+
+        fn observed(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    /// Oversized continuation streams must fail at the assembled byte cap without reading the
+    /// remainder of the stream in both `read_parts` and `block_range_in`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oversized_continuation_stream_stops_at_cap() {
+        bounded(async {
+            let full_part = Bytes::from(vec![0xab; VALUE_PART_LEN]);
+            let total_parts = 40u16;
+
+            // 1. Direct `read_parts` with 40 continuation parts after a full base row.
+            let mut part_rows = Vec::with_capacity(usize::from(total_parts));
+            for part in 1..=total_parts {
+                part_rows.push((ArchiveKey::block_part(Family::Body, 0, part), full_part.clone()));
+            }
+            let streamed = Arc::new(AtomicUsize::new(0));
+            let last_limit = Arc::new(AtomicUsize::new(0));
+            let session = OversizedStreamSession {
+                rows: part_rows,
+                streamed: Arc::clone(&streamed),
+                last_limit: Arc::clone(&last_limit),
+            };
+            let assembly = ValueParts::default().assemble(Family::Body, 0, full_part.clone()).unwrap();
+            let max_legal = assembly.max_remaining_parts();
+            let err = ArchiveReader::<DummyStore, FixtureNode>::read_parts(&session, assembly)
+                .await
+                .expect_err("oversized continuation chain must fail");
+            assert!(
+                matches!(err, ArchiveError::Unavailable { domain: ArchiveDomain::Body, .. }),
+                "expected Unavailable for Body, got {err:?}"
+            );
+            assert_eq!(
+                last_limit.load(Ordering::Relaxed),
+                max_legal,
+                "read_parts must cap store range limit from remaining byte budget"
+            );
+            let read_count = streamed.load(Ordering::Relaxed);
+            assert!(
+                read_count <= max_legal && read_count < usize::from(total_parts),
+                "read_parts must stop at the byte/part cap ({max_legal}), read {read_count} of {total_parts}"
+            );
+
+            // 2. `block_range_in` over blocks 0..=2 where block 0 has 40 full continuation parts.
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture_config(&fixture, TEST_N, 0, None);
+            let archive = sim.archive("range-cap/", &config).await;
+            let r = reader(archive, FixtureNode::new(Arc::clone(&fixture))).await;
+
+            let mut range_rows = Vec::with_capacity(usize::from(total_parts) + 3);
+            range_rows.push((ArchiveKey::block(Family::Body, 0), full_part.clone()));
+            for part in 1..=total_parts {
+                range_rows.push((ArchiveKey::block_part(Family::Body, 0, part), full_part.clone()));
+            }
+            range_rows.push((ArchiveKey::block(Family::Body, 1), Bytes::from_static(b"ok1")));
+            range_rows.push((ArchiveKey::block(Family::Body, 2), Bytes::from_static(b"ok2")));
+
+            let range_streamed = Arc::new(AtomicUsize::new(0));
+            let range_session = OversizedStreamSession {
+                rows: range_rows,
+                streamed: Arc::clone(&range_streamed),
+                last_limit: Arc::new(AtomicUsize::new(0)),
+            };
+            #[derive(Debug)]
+            struct DummyStore;
+            #[async_trait]
+            impl ArchiveStore for DummyStore {
+                type Session = OversizedStreamSession;
+                fn session(&self) -> Self::Session {
+                    unreachable!()
+                }
+                fn fixed_session(&self, _floor: Option<u64>) -> Self::Session {
+                    unreachable!()
+                }
+                async fn put(&self, _rows: &[(Bytes, Bytes)]) -> Result<u64, ArchiveError> {
+                    unreachable!()
+                }
+                async fn prune(&self, _policies: &[PrunePolicy]) -> Result<(), ArchiveError> {
+                    unreachable!()
+                }
+                fn key_prefix_len(&self) -> usize {
+                    0
+                }
+            }
+            let streaming_reader = ArchiveReader {
+                archive: ExowareArchive::new(Arc::new(DummyStore)),
+                config: r.config,
+                verifier: r.verifier.clone(),
+                node: Arc::clone(&r.node),
+                limits: r.limits,
+                cache: ReadCache::new(0),
+                head: Mutex::default(),
+            };
+            let req = ArchiveRequest {
+                session: range_session,
+                snapshot: None,
+                lowest_block: AtomicU64::new(u64::MAX),
+                cached_head: false,
+            };
+            let err = streaming_reader
+                .block_range_in(&req, Family::Body, 0, 2)
+                .await
+                .expect_err("oversized block_range_in must fail at assembled byte cap");
+            assert!(
+                matches!(err, ArchiveError::Unavailable { domain: ArchiveDomain::Body, .. }),
+                "expected Unavailable for Body, got {err:?}"
+            );
+            let range_count = range_streamed.load(Ordering::Relaxed);
+            assert!(
+                range_count <= max_legal + 1 && range_count < usize::from(total_parts),
+                "block_range_in must stop at the cap without reading all {total_parts} parts, read {range_count}"
+            );
         })
         .await;
     }
