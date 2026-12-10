@@ -467,9 +467,8 @@ impl Model {
                     .filter(|i| self.txs[*i].nonce() < newcomer.nonce())
                     .max_by_key(|i| self.txs[*i].nonce())
                     .map(|i| current.standing[i].1);
-                let min_tip = ceiling
-                    .is_none_or(|ceiling| ceiling >= needed)
-                    .then(|| needed.max(0).unsigned_abs());
+                let min_tip = (needed > 0 && ceiling.is_none_or(|ceiling| ceiling >= needed))
+                    .then(|| needed.unsigned_abs());
                 return refuse(Admission::NotNow(NotNow::PoolFull { min_tip }));
             }
         }

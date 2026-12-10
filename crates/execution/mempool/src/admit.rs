@@ -331,10 +331,11 @@ impl<T> Pool<T> {
                     let previous = txs.get(before.checked_sub(1)?)?;
                     Some(self.entries[*previous].terms.rank(self.env.base_fee))
                 });
+                // A floor at or below zero is set by a fee cap under the base fee: no tip
+                // names it.
                 return full(
-                    ceiling
-                        .is_none_or(|ceiling| ceiling >= needed)
-                        .then(|| needed.max(0).unsigned_abs()),
+                    (needed > 0 && ceiling.is_none_or(|ceiling| ceiling >= needed))
+                        .then(|| needed.unsigned_abs()),
                 );
             }
             if room.frees(id) || Some(entry.lane) == lane {

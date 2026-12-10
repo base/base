@@ -1075,6 +1075,27 @@ mod tests {
         );
     }
 
+    /// A budget full of a transaction whose fee cap is below the base fee sets a floor no tip
+    /// names: a newcomer that ranks lower is refused without one.
+    #[test]
+    fn a_full_pool_below_the_base_fee_names_no_tip() {
+        let config = Config {
+            regular: BudgetLimits { max_count: 1, max_bytes: usize::MAX },
+            ..Config::default()
+        };
+        let (world, mut pool) = setup(config, &[ALICE, CAROL]);
+        let base_fee = u128::from(world.env.base_fee);
+        let mut bottom = TestTx::new(0, ALICE, 0);
+        (bottom.max_fee, bottom.tip) = (base_fee - 2, 1);
+        assert_eq!(admit(&world, &mut pool, &bottom), Admission::Held);
+        let mut newcomer = TestTx::new(1, CAROL, 0);
+        (newcomer.max_fee, newcomer.tip) = (base_fee - 3, 1);
+        assert_eq!(
+            admit(&world, &mut pool, &newcomer),
+            Admission::NotNow(NotNow::PoolFull { min_tip: None })
+        );
+    }
+
     #[test]
     fn lane_suffixes_count_toward_the_eviction_scan() {
         let attempt = |max_eviction_scan| {
