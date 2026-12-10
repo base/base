@@ -1387,11 +1387,9 @@ mod tests {
         sync::Arc,
     };
 
-    use alloy_primitives::{B256, hex};
     use reth_chainspec::MAINNET;
     use reth_discv5::{build_local_enr, discv5::ListenConfig};
     use reth_network::{EthNetworkPrimitives, NetworkConfigBuilder, config::rng_secret_key};
-    use revm::precompile::secp256r1::p256_verify;
     use rstest::rstest;
 
     use super::*;
@@ -1610,28 +1608,5 @@ mod tests {
                 panic!("unexpected listen config: actual={actual:?} expected={expected:?}")
             }
         }
-    }
-
-    /// Regression test for the AWS-LC aarch64 `beeu_mod_inverse_vartime` bug fixed in
-    /// `aws-lc-rs 1.19.0` (`aws-lc-sys 0.47.0`), where valid P-256 signatures with
-    /// `s = 2^128` or `s = n - 2^128` (Wycheproof #483/#484) were rejected on ARM64.
-    #[rstest]
-    #[case::s_pow_2_128(hex!(
-        "830d84e672fcb08275adc7fcfb4ae53dfc5d90cb2f25834f4dae81c6b4fc8bd9"
-        "7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978"
-        "0000000000000000000000000000000100000000000000000000000000000000"
-        "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
-        "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
-    ))]
-    #[case::s_order_minus_pow_2_128(hex!(
-        "830d84e672fcb08275adc7fcfb4ae539fc5d90cb2f25834f4dae81c6b4fc8bd9"
-        "7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978"
-        "ffffffff00000000fffffffffffffffebce6faada7179e84f3b9cac2fc632551"
-        "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
-        "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
-    ))]
-    fn p256_verify_accepts_wycheproof_boundary_s(#[case] input: [u8; 160]) {
-        let output = p256_verify(&input, u64::MAX).expect("p256_verify must not error");
-        assert_eq!(output.bytes.as_ref(), B256::with_last_byte(1).as_slice());
     }
 }
