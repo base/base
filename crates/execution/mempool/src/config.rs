@@ -20,14 +20,14 @@ pub struct Config {
     pub regular: BudgetLimits,
     /// Limits of the validity budget.
     pub validity: BudgetLimits,
-    /// Most transactions one account sends. The default, 16, is reth's per sender
-    /// (`--txpool.max-account-slots`); it is also the depth of the account's nonce lane.
+    /// Most transactions that charge one account, as sender or sponsor. It bounds the work of
+    /// one account event: admission and every funding change walk all of an account's charges.
+    /// That walk costs about 0.1 µs per charge whatever their number (`account_charges` bench), so
+    /// the default, 1,024, bounds one admission on the busiest account at about 34 µs: the actor
+    /// still admits more than 25,000 transactions a second on that account alone. A smaller cap
+    /// refuses honest traffic: at 16, the most a sender could queue, it refused 26-32% of the
+    /// load offered at 1.2 times what blocks hold in a sustained run.
     pub max_account_txs: NonZeroUsize,
-    /// Most transactions one account sponsors. A count cap bounds the work of one account
-    /// event: admission and every funding change sort and walk all of an account's charges. A
-    /// sponsor serves many senders at once, so the sender cap would bound its throughput
-    /// instead. The default, 1,024, is a working value until that work is measured.
-    pub max_sponsor_txs: NonZeroUsize,
     /// Percentage by which a replacement must raise both the fee cap and the tip cap.
     pub replacement_bump_percent: u32,
     /// Most entries an eviction looks at before refusing the newcomer.
@@ -39,8 +39,7 @@ impl Default for Config {
         Self {
             regular: BudgetLimits { max_count: 100_000, max_bytes: 256 << 20 },
             validity: BudgetLimits { max_count: 40_000, max_bytes: 128 << 20 },
-            max_account_txs: NonZeroUsize::new(16).unwrap(),
-            max_sponsor_txs: NonZeroUsize::new(1024).unwrap(),
+            max_account_txs: NonZeroUsize::new(1024).unwrap(),
             replacement_bump_percent: 10,
             max_eviction_scan: 1024,
         }

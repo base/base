@@ -32,10 +32,12 @@ impl MempoolFlag {
     /// Starts the new mempool on the node of `ctx`, with `workers` check workers, as this
     /// flag asks, and a [`MempoolLoader`] that loads the pools of `peers` through the builder
     /// RPC's `checks`. It applies the node's admission policy, as the node's own pool does: the
-    /// most transactions one account may have pooled, the largest transaction, the most gas one
-    /// transaction may reserve, and the smallest tip. The signature policy over validity
-    /// predicates is the builder RPC's alone, so the check leaves it off. An error starting it
-    /// stops the node.
+    /// largest transaction, the most gas one transaction may reserve, and the smallest tip. The
+    /// most transactions one account may have pooled is the pool's own (`max_account_txs` in
+    /// [`MempoolConfig::pool`]): the node's `--txpool.max-account-slots` does not bound the
+    /// transactions sent to its RPC, which its own pool takes as local. The signature policy
+    /// over validity predicates is the builder RPC's alone, so the check leaves it off. An error
+    /// starting it stops the node.
     pub fn start<Node>(
         self,
         ctx: &BuilderContext<Node>,
@@ -53,8 +55,6 @@ impl MempoolFlag {
         let mut config =
             MempoolConfig { workers, ..MempoolConfig::new(ctx.chain_spec().chain_id()) };
         config.check.max_tx_bytes = txpool.max_tx_input_bytes;
-        config.pool.max_account_txs = NonZeroUsize::new(txpool.max_account_slots)
-            .ok_or_else(|| eyre::eyre!("--txpool.max-account-slots must be at least 1"))?;
         config.check.max_tx_gas = txpool.max_tx_gas_limit;
         config.check.min_priority_fee = txpool.minimum_priority_fee.unwrap_or_default();
         let mempool = RethMempool::start(ctx.provider().clone(), ctx.task_executor(), config)?;

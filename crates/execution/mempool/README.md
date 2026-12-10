@@ -32,14 +32,13 @@ rules read nothing else.
   (`NotNow::InsufficientFunds`), as execution would refuse it at the head. Past that, for each
   account, the charges of every pooled transaction (Ready or Parked, in any role) are summed in
   arrival order, nonce order within a lane; those the balance does not cover wait.
-- **Account caps.** An account sends at most `max_account_txs` pooled transactions and
-  sponsors at most `max_sponsor_txs`: every admission and funding change walks all of an
-  account's charges, and a sponsor serves many senders at once.
+- **Account cap.** At most `max_account_txs` pooled transactions charge one account, as sender
+  or sponsor: every admission and funding change walks all of an account's charges.
 - **Order.** One fee order per budget, read from the top by the builder and from the bottom by
   eviction, Parked first. Evicting a transaction takes the rest of its lane, in any budget and
   at an account cap too, so eviction never opens a nonce gap; every entry an eviction looks
-  at, lane suffixes included, counts toward its scan limit. At an account cap, the victim is
-  taken in the same role, outside the newcomer's lane when possible. A base-fee move re-files only the
+  at, lane suffixes included, counts toward its scan limit. At the account cap, the victim is
+  a Parked transaction charging the account, outside the newcomer's lane when possible. A base-fee move re-files only the
   transactions whose rank formula changes.
 - **Conditions.** Every condition is indexed by the value it reads and the threshold where its
   truth flips, so a block visits only the conditions its changes flip.

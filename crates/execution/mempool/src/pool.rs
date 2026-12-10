@@ -987,16 +987,17 @@ mod tests {
 
     #[test]
     fn account_cap_eviction_takes_the_victim_lane_suffix() {
-        let config = Config { max_sponsor_txs: NonZeroUsize::new(1).unwrap(), ..Config::default() };
+        let config = Config { max_account_txs: NonZeroUsize::new(2).unwrap(), ..Config::default() };
         let (world, mut pool) = setup(config, &[ALICE, BOB, CAROL]);
         // Alice sponsors Bob's nonce 0, which waits below the base fee; Bob's nonce 1 waits
-        // behind it.
+        // behind it. Alice's own Ready transaction brings her to the cap.
         let mut sponsored = TestTx::new(0, BOB, 0);
         sponsored.sponsor = Some(ALICE);
         sponsored.max_fee = 1;
         sponsored.tip = 0;
         admit(&world, &mut pool, &sponsored);
         admit(&world, &mut pool, &TestTx::new(1, BOB, 1));
+        admit(&world, &mut pool, &TestTx::new(3, ALICE, 0));
         let mut newcomer = TestTx::new(2, CAROL, 0);
         newcomer.sponsor = Some(ALICE);
         let (admission, fx) = admit_fx(&world, &mut pool, &newcomer);
@@ -1022,23 +1023,24 @@ mod tests {
         assert_eq!(removed(&fx), vec![(tx_hash(0), Removal::Expired)]);
     }
 
-    /// A sponsor has a cap of its own: its 17th sponsored transaction is admitted where a
-    /// sender's 17th is not.
+    /// The cap counts every transaction charging an account, as sender or as sponsor: one cap
+    /// bounds the work of the account's events whatever its role.
     #[test]
-    fn a_sponsor_has_its_own_cap() {
-        let senders: Vec<Address> = (1..=17).map(Address::repeat_byte).collect();
-        let (world, mut pool) = setup(Config::default(), &[&senders[..], &[ALICE]].concat());
-        for (id, sender) in senders.iter().enumerate() {
-            let mut tx = TestTx::new(id as u64, *sender, 0);
+    fn the_account_cap_counts_every_role() {
+        let config = Config { max_account_txs: NonZeroUsize::new(3).unwrap(), ..Config::default() };
+        let (world, mut pool) = setup(config, &[ALICE, BOB, CAROL, DAVE]);
+        for (id, sender) in [BOB, CAROL].into_iter().enumerate() {
+            let mut tx = TestTx::new(id as u64, sender, 0);
             tx.sponsor = Some(ALICE);
             assert_eq!(admit(&world, &mut pool, &tx), Admission::Held, "sponsored {id}");
         }
-        for nonce in 0..16 {
-            let tx = TestTx::new(100 + nonce, ALICE, nonce);
-            assert_eq!(admit(&world, &mut pool, &tx), Admission::Held, "sent {nonce}");
-        }
-        let seventeenth = TestTx::new(116, ALICE, 16);
-        assert_eq!(admit(&world, &mut pool, &seventeenth), Admission::NotNow(NotNow::AccountFull));
+        assert_eq!(admit(&world, &mut pool, &TestTx::new(2, ALICE, 0)), Admission::Held);
+        // Every transaction charging Alice is Ready: nothing to evict.
+        let gapped = TestTx::new(3, ALICE, 2);
+        assert_eq!(admit(&world, &mut pool, &gapped), Admission::NotNow(NotNow::AccountFull));
+        let mut sponsored = TestTx::new(4, DAVE, 0);
+        sponsored.sponsor = Some(ALICE);
+        assert_eq!(admit(&world, &mut pool, &sponsored), Admission::NotNow(NotNow::AccountFull));
     }
 
     #[test]

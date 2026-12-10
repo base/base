@@ -87,11 +87,7 @@ impl<T> Pool<T> {
         for (index, account) in self.accounts.iter() {
             ensure!(self.account_ids.get(&account.address) == Some(&index), "account index");
             ensure!(!account.charged.is_empty(), "empty account {:?}", account.address);
-            for role in [0, 1] {
-                let held = account.charged.iter().filter(|(_, index)| usize::from(*index) == role);
-                let cap = [self.config.max_account_txs, self.config.max_sponsor_txs][role];
-                ensure!(held.count() <= cap.get(), "account cap");
-            }
+            ensure!(account.charged.len() <= self.config.max_account_txs.get(), "account cap");
             for key in [Key::Balance(account.address), Key::Nonce(account.address)] {
                 if let Some(value) = self.watches.value(key) {
                     let state = match key {
