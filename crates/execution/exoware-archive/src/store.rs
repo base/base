@@ -3,6 +3,7 @@
 use std::{
     fmt,
     num::NonZeroUsize,
+    ops::ControlFlow,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -50,6 +51,18 @@ pub trait StoreSession: Send + Sync {
         limit: usize,
         mode: RangeMode,
     ) -> Result<Vec<(Bytes, Bytes)>, ArchiveError>;
+
+    /// Streams the inclusive range `[start, end]` forward (up to `limit` rows, one row per
+    /// frame), invoking `visit` on each row until the stream finishes, `visit` returns
+    /// [`ControlFlow::Break`], or `visit` returns an error. Dropping the stream early stops
+    /// reading further rows from the store.
+    async fn range_visit(
+        &self,
+        start: &Bytes,
+        end: &Bytes,
+        limit: usize,
+        visit: &mut (dyn FnMut(Bytes, Bytes) -> Result<ControlFlow<()>, ArchiveError> + Send),
+    ) -> Result<(), ArchiveError>;
 
     /// Reads the inclusive range `[start, end]` forward, stopping once the keys and values
     /// read pass `max_bytes` (the row that passes it is dropped). Returns the rows kept and
@@ -308,6 +321,39 @@ impl StoreSession for ExowareSession {
         .await
     }
 
+    /// Streams one row per frame into `visit` and drops the stream immediately on break or error.
+    async fn range_visit(
+        &self,
+        start: &Bytes,
+        end: &Bytes,
+        limit: usize,
+        visit: &mut (dyn FnMut(Bytes, Bytes) -> Result<ControlFlow<()>, ArchiveError> + Send),
+    ) -> Result<(), ArchiveError> {
+        self.count();
+        let timeout = self.timeout;
+        tokio::time::timeout(timeout, async {
+            let mut stream = self
+                .session
+                .range_stream_with_mode(start, end, limit, 1, RangeMode::Forward)
+                .await
+                .map_err(|e| {
+                    ArchiveError::store("range", ExowareStore::redact_userinfo(&e.to_string()))
+                })?;
+            while let Some(chunk) = stream.next_chunk().await.map_err(|e| {
+                ArchiveError::store("range", ExowareStore::redact_userinfo(&e.to_string()))
+            })? {
+                for (key, value) in chunk.rows {
+                    if visit(key, value)?.is_break() {
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| ArchiveError::store("range", format!("timed out after {timeout:?}")))?
+    }
+
     /// Streams one row per frame and stops consuming the stream at the byte budget.
     async fn range_within(
         &self,
@@ -316,26 +362,20 @@ impl StoreSession for ExowareSession {
         limit: usize,
         max_bytes: usize,
     ) -> Result<(Vec<(Bytes, Bytes)>, bool), ArchiveError> {
-        self.count();
-        ExowareStore::bounded(self.timeout, "range", async {
-            let mut stream = self
-                .session
-                .range_stream_with_mode(start, end, limit, 1, RangeMode::Forward)
-                .await?;
-            let mut rows = Vec::new();
-            let mut bytes = 0usize;
-            while let Some(chunk) = stream.next_chunk().await? {
-                for (key, value) in chunk.rows {
-                    bytes = bytes.saturating_add(key.len() + value.len());
-                    if bytes > max_bytes {
-                        return Ok((rows, true));
-                    }
-                    rows.push((key, value));
-                }
+        let mut rows = Vec::new();
+        let mut bytes = 0usize;
+        let mut stopped = false;
+        self.range_visit(start, end, limit, &mut |key, value| {
+            bytes = bytes.saturating_add(key.len() + value.len());
+            if bytes > max_bytes {
+                stopped = true;
+                return Ok(ControlFlow::Break(()));
             }
-            Ok::<_, exoware_sdk::ClientError>((rows, false))
+            rows.push((key, value));
+            Ok(ControlFlow::Continue(()))
         })
-        .await
+        .await?;
+        Ok((rows, stopped))
     }
 
     fn calls(&self) -> u64 {
