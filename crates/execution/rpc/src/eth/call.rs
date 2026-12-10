@@ -343,24 +343,11 @@ where
                 StateProviderDatabase::new((&state).into_evm_state_provider()),
                 overrides,
             )?;
-            // Mirror `transact_call_at`, so an estimate resolves `BLOCKHASH` the same way the call
-            // it estimates does. `estimate_gas_with` applies the block overrides itself, so carry
-            // the hidden hashes in them.
-            let overrides = match overrides.block.take() {
-                Some(block_overrides) => {
-                    let pinned = block_overrides.block_hash.as_ref();
-                    let call_block = block_overrides
-                        .number
-                        .unwrap_or_else(|| evm_env.block_env.number())
-                        .saturating_to::<u64>();
-                    let hidden = HiddenBlockHashes::new(state_block, call_block, pinned);
-                    EvmOverrides::new(
-                        overrides.state,
-                        Some(Box::new(hidden.into_block_overrides(*block_overrides))),
-                    )
-                }
-                None => overrides,
-            };
+            // Resolve `BLOCKHASH` like `transact_call_at`, so an estimate takes the same branch as
+            // the call it estimates.
+            if let Some(block) = overrides.block.as_deref_mut() {
+                HiddenBlockHashes::new(state_block).normalize(evm_env.block_env.number(), block);
+            }
             EstimateCall::estimate_gas_with(
                 &this,
                 evm_env,
@@ -402,14 +389,13 @@ where
                 if cancel.is_cancelled() {
                     return Err(EthApiError::InternalEthError.into());
                 }
-                let overrides = this.forecast_overrides(forecast, &mut db, overrides)?;
-                let pinned_hashes =
-                    overrides.block.as_ref().and_then(|block| block.block_hash.clone());
+                let mut overrides = this.forecast_overrides(forecast, &mut db, overrides)?;
+                if let Some(block) = overrides.block.as_deref_mut() {
+                    HiddenBlockHashes::new(state_block)
+                        .normalize(evm_env.block_env.number(), block);
+                }
                 let (evm_env, tx_env) =
                     this.prepare_call_env(evm_env, request, &mut db, overrides)?;
-                let call_block = evm_env.block_env.number().saturating_to::<u64>();
-                HiddenBlockHashes::new(state_block, call_block, pinned_hashes.as_ref())
-                    .apply(&mut db);
                 this.transact(&mut db, evm_env, tx_env)
             })
             .await;

@@ -228,13 +228,12 @@ impl TxBaseGasEstimator {
                 let mut evm_env = evm_env;
                 // Block overrides first (mutating the block env), then state, so
                 // the simulation matches the standard call path's ordering.
-                let pinned = overrides.block.as_ref().and_then(|block| block.block_hash.clone());
-                if let Some(block) = overrides.block.take() {
+                if let Some(mut block) = overrides.block.take() {
+                    // Resolve `BLOCKHASH` above the state block as the standard call does.
+                    HiddenBlockHashes::new(state_block)
+                        .normalize(evm_env.block_env.number, &mut block);
                     apply_block_overrides(*block, &mut db, &mut evm_env.block_env);
                 }
-                // Resolve `BLOCKHASH` above the state block as the standard call does.
-                let call_block = evm_env.block_env.number.saturating_to::<u64>();
-                HiddenBlockHashes::new(state_block, call_block, pinned.as_ref()).apply(&mut db);
                 if let Some(forecast) = forecast {
                     overrides = forecast
                         .state_overrides(this.provider().chain_spec().as_ref(), &mut db, overrides)

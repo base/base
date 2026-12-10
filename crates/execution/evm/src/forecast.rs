@@ -56,6 +56,10 @@ impl BasePendingForecast {
     /// Also returns the number of the block whose state `BlockId` selects. It equals the
     /// environment's block number except for pending derived from latest, whose environment is
     /// the successor of the state block.
+    ///
+    /// An actual pending block's state is selected by its hash rather than the `pending` tag, so
+    /// a pending block replaced after the environment was read fails the state lookup instead of
+    /// pairing this environment with another block's state.
     pub async fn evm_env_at<Eth>(
         eth: &Eth,
         at: BlockId,
@@ -72,13 +76,13 @@ impl BasePendingForecast {
         }
 
         let PendingBlockEnv { evm_env, origin } = eth.pending_block_env_and_cfg()?;
-        let state_at = origin.state_block_id();
         let parent = match origin {
             PendingBlockEnvOrigin::ActualPending(block, _) => {
-                return Ok((evm_env, state_at, block.header().number(), None));
+                return Ok((evm_env, BlockId::hash(block.hash()), block.header().number(), None));
             }
             PendingBlockEnvOrigin::DerivedFromLatest(parent) => parent,
         };
+        let state_at = BlockId::hash(parent.hash());
         let state_block = parent.number();
         let forecast = Self::successor(eth.provider().chain_spec().as_ref(), state_block)
             .map_err(RethError::other)
