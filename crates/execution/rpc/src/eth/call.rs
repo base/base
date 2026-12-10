@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+#[cfg(feature = "pruned-history")]
+use std::sync::Arc;
 
 use alloy_consensus::BlockHeader;
 use alloy_evm::{
@@ -41,9 +43,9 @@ use revm::{
 };
 use revm_inspectors::transfer::TransferInspector;
 
-#[cfg(feature = "pruned-history")]
-use crate::ExecutionKind;
 use crate::{BaseEthApi, BaseEthApiError, eth::RpcNodeCore};
+#[cfg(feature = "pruned-history")]
+use crate::{ExecutionKind, SpeculativePass};
 
 /// Rejects base fees that the execution environment cannot represent.
 fn ensure_base_fee_fits(overrides: Option<&BlockOverrides>) -> Result<(), EthApiError> {
@@ -378,8 +380,60 @@ where
         let guard = CancelOnDrop::default();
         let cancel = guard.clone();
         let (evm_env, at, forecast) = BasePendingForecast::evm_env_at(self, at).await?;
-        let result = self
-            .call_with_state_at_block(at, move |this, mut db| {
+        #[cfg(feature = "pruned-history")]
+        let result = {
+            if self.pruned_history().is_some() && !at.is_pending() && !at.is_latest() {
+                // Share inputs via `Arc` so local hits drop `pass` first and unwrap with zero
+                // clones; only archived calls that launch speculative passes clone.
+                let shared = Arc::new((evm_env, request, overrides));
+                let pass_inputs = Arc::clone(&shared);
+                let pass: SpeculativePass<Self> =
+                    Arc::new(move |this: Self, mut db: StateCacheDb| {
+                        let (evm_env, request, overrides) = pass_inputs.as_ref();
+                        let Ok(overrides) =
+                            this.forecast_overrides(forecast, &mut db, overrides.clone())
+                        else {
+                            return;
+                        };
+                        if let Ok((evm_env, tx_env)) = this.prepare_call_env(
+                            evm_env.clone(),
+                            request.clone(),
+                            &mut db,
+                            overrides,
+                        ) {
+                            let _ = this.transact(&mut db, evm_env, tx_env);
+                        }
+                    });
+                let run = move |this: Self, mut db: StateCacheDb| {
+                    let _permit = permit;
+                    if cancel.is_cancelled() {
+                        return Err(EthApiError::InternalEthError.into());
+                    }
+                    let (evm_env, request, overrides) =
+                        Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone());
+                    let overrides = this.forecast_overrides(forecast, &mut db, overrides)?;
+                    let (evm_env, tx_env) =
+                        this.prepare_call_env(evm_env, request, &mut db, overrides)?;
+                    this.transact(&mut db, evm_env, tx_env)
+                };
+                self.speculative_execution_task(at, ExecutionKind::Call, run, Some(pass)).await
+            } else {
+                let run = move |this: Self, mut db: StateCacheDb| {
+                    let _permit = permit;
+                    if cancel.is_cancelled() {
+                        return Err(EthApiError::InternalEthError.into());
+                    }
+                    let overrides = this.forecast_overrides(forecast, &mut db, overrides)?;
+                    let (evm_env, tx_env) =
+                        this.prepare_call_env(evm_env, request, &mut db, overrides)?;
+                    this.transact(&mut db, evm_env, tx_env)
+                };
+                self.speculative_execution_task(at, ExecutionKind::Call, run, None).await
+            }
+        };
+        #[cfg(not(feature = "pruned-history"))]
+        let result = {
+            let run = move |this: Self, mut db: StateCacheDb| {
                 let _permit = permit;
                 if cancel.is_cancelled() {
                     return Err(EthApiError::InternalEthError.into());
@@ -388,8 +442,9 @@ where
                 let (evm_env, tx_env) =
                     this.prepare_call_env(evm_env, request, &mut db, overrides)?;
                 this.transact(&mut db, evm_env, tx_env)
-            })
-            .await;
+            };
+            self.call_with_state_at_block(at, run).await
+        };
         drop(guard);
         result
     }

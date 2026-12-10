@@ -38,6 +38,26 @@ pub trait ArchiveStateSession: Send + Sync + fmt::Debug + 'static {
             warn!(domain = domain.name(), reason = %reason, "archive answer rejected");
         }
     }
+
+    /// Returns `true` if this session supports speculative read-ahead warming.
+    fn supports_speculation(&self) -> bool {
+        false
+    }
+
+    /// Returns an already-resolved account value for `address` without doing I/O, if known.
+    fn known_account(&self, _address: Address) -> Option<Option<AccountInfo>> {
+        None
+    }
+
+    /// Returns an already-resolved storage slot value for `(address, key)` without doing I/O, if
+    /// known.
+    fn known_storage(&self, _address: Address, _key: B256) -> Option<U256> {
+        None
+    }
+
+    /// Warms `(address, slot)` into this session's cache ahead of the main execution, recording
+    /// [`ArchiveMetrics::speculative_reads`] or [`ArchiveMetrics::speculative_reads_unneeded`].
+    async fn warm_key(&self, _address: Address, _slot: Option<B256>) {}
 }
 
 /// Verified historical chain reader implemented by external archive backends (for example

@@ -6,7 +6,7 @@ mod pruned;
 #[cfg(feature = "pruned-history")]
 pub use pruned::{
     ExecutionKind, PrunedHistory, PrunedHistoryAlreadySet, PrunedHistoryError, PrunedHistoryFor,
-    PrunedState, TransactionLocation,
+    PrunedState, SpeculativePass, Speculator, TransactionLocation,
 };
 pub mod receipt;
 pub mod transaction;

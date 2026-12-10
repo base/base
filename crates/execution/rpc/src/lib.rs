@@ -32,7 +32,8 @@ pub use eth::{BaseEthApi, BaseEthApiBuilder, BaseReceiptBuilder, BaseTimeCache};
 #[cfg(feature = "pruned-history")]
 pub use eth::{
     CachedBal, ExecutionKind, LocatedTransaction, PrunedHistory, PrunedHistoryAlreadySet,
-    PrunedHistoryError, PrunedHistoryFor, PrunedState, TransactionLocation,
+    PrunedHistoryError, PrunedHistoryFor, PrunedState, SpeculativePass, Speculator,
+    TransactionLocation,
 };
 pub use metrics::{DebugApiExtMetrics, DebugApis, EthApiExtMetrics, SequencerMetrics};
 #[cfg(feature = "client")]

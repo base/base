@@ -64,6 +64,8 @@ pub struct PrunedState {
     pub conclude: BoxFuture<'static, Result<(), PrunedHistoryError>>,
     /// When the whole execution, from start through conclusion, must finish.
     pub deadline: Instant,
+    /// Guessed state for speculative passes run alongside the real execution, if offered.
+    pub speculator: Option<Arc<dyn Speculator>>,
 }
 
 impl fmt::Debug for PrunedState {
@@ -71,6 +73,18 @@ impl fmt::Debug for PrunedState {
         f.debug_struct("PrunedState").field("deadline", &self.deadline).finish_non_exhaustive()
     }
 }
+
+/// Guessed state for speculative passes of an execution over pruned state. Each pass runs the
+/// same execution against guessed values to discover and launch archive reads concurrently ahead
+/// of the real execution; its result is discarded.
+pub trait Speculator: Send + Sync + 'static {
+    /// Returns guessed state for the next pass after previous pass's reads settle, or `None`
+    /// once the execution concludes, no new reads were started, or the pass cap is reached.
+    fn next_pass(&self) -> Option<StateProviderBox>;
+}
+
+/// Closure re-executing a call as a speculative pass against guessed state.
+pub type SpeculativePass<Api> = Arc<dyn Fn(Api, StateCacheDb) + Send + Sync>;
 
 /// What an execution over pruned state does, which selects its time budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -120,9 +134,9 @@ pub type TransactionLocation = (u64, B256, u64);
 #[error("a pruned-history hook is already installed")]
 pub struct PrunedHistoryAlreadySet;
 
-enum LocalAttempt<R, F> {
+enum LocalAttempt<R, F, P> {
     Ran(R),
-    Refused { f: F, number: u64, hash: B256 },
+    Refused { f: F, pass: P, number: u64, hash: B256 },
 }
 
 impl<N: RpcNodeCore, Rpc: RpcConvert> BaseEthApi<N, Rpc> {
@@ -282,32 +296,59 @@ where
         F: FnOnce(Self, StateCacheDb) -> Result<R, <Self as EthApiTypes>::Error> + Send + 'static,
         R: Send + 'static,
     {
+        self.speculative_execution_task(at, kind, f, None)
+    }
+
+    /// Executes `f` of `kind` over state at `at`, running `pass` speculatively alongside `f`
+    /// when the hook supplies a [`Speculator`].
+    pub fn speculative_execution_task<F, R>(
+        &self,
+        at: BlockId,
+        kind: ExecutionKind,
+        f: F,
+        pass: Option<SpeculativePass<Self>>,
+    ) -> impl Future<Output = Result<R, <Self as EthApiTypes>::Error>> + Send
+    where
+        F: FnOnce(Self, StateCacheDb) -> Result<R, <Self as EthApiTypes>::Error> + Send + 'static,
+        R: Send + 'static,
+    {
         let at = self.normalize_block_id(at);
         let hook = self.pruned_history().filter(|_| !at.is_pending() && !at.is_latest()).cloned();
         let this = self.clone();
         async move {
             let Some(hook) = hook else {
+                drop(pass);
                 return this.spawn_blocking_io_with_state(at, Self::over_state(f)).await;
             };
             let started = Instant::now();
-            let (f, number, hash) = match this.local_attempt(at, f).await? {
+            let (f, pass, number, hash) = match this.local_attempt(at, f, pass).await? {
                 LocalAttempt::Ran(result) => return Ok(result),
-                LocalAttempt::Refused { f, number, hash } => (f, number, hash),
+                LocalAttempt::Refused { f, pass, number, hash } => (f, pass, number, hash),
             };
-            let state =
+            let mut state =
                 hook.state_at(number, hash, kind, started).await.map_err(Self::pruned_error)?;
+            if let (Some(speculator), Some(pass)) = (state.speculator.take(), pass) {
+                let api = this.clone();
+                drop(tokio::task::spawn_blocking(move || {
+                    while let Some(guessed) = speculator.next_pass() {
+                        pass(api.clone(), Self::execution_db(guessed));
+                    }
+                }));
+            }
             this.archived_task(number, state, f).await
         }
     }
 
-    fn local_attempt<F, R>(
+    fn local_attempt<F, R, P>(
         &self,
         at: BlockId,
         f: F,
-    ) -> impl Future<Output = Result<LocalAttempt<R, F>, <Self as EthApiTypes>::Error>> + Send
+        pass: P,
+    ) -> impl Future<Output = Result<LocalAttempt<R, F, P>, <Self as EthApiTypes>::Error>> + Send
     where
         F: FnOnce(Self, StateCacheDb) -> Result<R, <Self as EthApiTypes>::Error> + Send + 'static,
         R: Send + 'static,
+        P: Send + 'static,
     {
         self.spawn_blocking_io(move |this: Self| {
             let local = this.provider().state_by_block_id(at).and_then(|state| {
@@ -318,9 +359,12 @@ where
                 Ok(state)
             });
             match local {
-                Ok(state) => Ok(LocalAttempt::Ran(f(this, Self::execution_db(state))?)),
+                Ok(state) => {
+                    drop(pass);
+                    Ok(LocalAttempt::Ran(f(this, Self::execution_db(state))?))
+                }
                 Err(err) if Self::refuses_pruned_state(&err) => match this.canonical_block(at)? {
-                    Some((number, hash)) => Ok(LocalAttempt::Refused { f, number, hash }),
+                    Some((number, hash)) => Ok(LocalAttempt::Refused { f, pass, number, hash }),
                     None => Err(<Self as EthApiTypes>::Error::from_eth_err(err)),
                 },
                 Err(err) => Err(<Self as EthApiTypes>::Error::from_eth_err(err)),
@@ -441,6 +485,7 @@ mod tests {
                     state: Box::new(archived_state()),
                     conclude: Box::pin(async move { conclusion }),
                     deadline: started + Duration::from_secs(5),
+                    speculator: None,
                 })
             })
         }
@@ -528,6 +573,7 @@ mod tests {
                         state: Box::new(archived_state()),
                         conclude: Box::pin(async move { conclusion }),
                         deadline,
+                        speculator: None,
                     };
                     api.archived_task(1, state, move |_, mut db| {
                         if !delay.is_zero() {
