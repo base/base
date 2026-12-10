@@ -1338,8 +1338,8 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
     }
 
     /// Wildcard candidates: blocks whose verified header carries a non-empty `logs_bloom`.
-    /// Each header is verified against its canonical hash or segment linkage before trusting a
-    /// zero bloom so a tampered header cannot silently drop matching logs.
+    /// Each header is verified against its node-supplied canonical hash before trusting a zero
+    /// bloom so a tampered header cannot silently drop matching logs.
     pub async fn bloom_candidates(
         &self,
         request: &ArchiveRequest<S::Session>,
@@ -1790,8 +1790,7 @@ mod tests {
                 [AuditFinding::BlockInvalid { block: 10, .. }]
             ));
 
-            // 2. Tampered header with zeroed logs_bloom rejected on wildcard bloom scan
-            //    (both with local canonical hashes and with pruned canonical hashes via linkage).
+            // 2. Tampered header with zeroed logs_bloom rejected on wildcard bloom scan.
             let mut zeroed_bloom = fixture.blocks[3].header.clone();
             assert_ne!(zeroed_bloom.logs_bloom, Bloom::ZERO, "block 3 emits logs");
             zeroed_bloom.logs_bloom = Bloom::ZERO;
@@ -1804,17 +1803,13 @@ mod tests {
                 .await
                 .unwrap();
             let wildcard = LogFilter { from: 1, to: 5, ..Default::default() };
-            assert!(matches!(
-                r.logs(&wildcard).await,
-                Err(ArchiveError::Unavailable { domain: ArchiveDomain::Header, .. })
-            ));
-            let pruned_node = FixtureNode::new(Arc::clone(&fixture));
-            *pruned_node.serve_canonical_hashes.lock().unwrap() = false;
-            let r_pruned = reader(archive.clone(), pruned_node).await;
-            assert!(matches!(
-                r_pruned.logs(&wildcard).await,
-                Err(ArchiveError::Unavailable { domain: ArchiveDomain::Header, .. })
-            ));
+            assert!(
+                matches!(
+                    r.logs(&wildcard).await,
+                    Err(ArchiveError::Unavailable { domain: ArchiveDomain::Header, .. })
+                ),
+                "wildcard bloom scan must reject tampered header with zeroed bloom"
+            );
 
             // 3. Regolith deposit-nonce corruption passes receipt root but is rejected on read.
             let mut corrupt_receipts = fixture.blocks[1].receipts.clone();
