@@ -9,7 +9,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -18,23 +18,38 @@ use alloy_consensus::Sealed;
 use alloy_eips::{Decodable2718, Encodable2718};
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_rpc_client::RpcClient;
-use base_archive_rpc::{ArchiveArgs, ArchiveExtension, ExowareArchiveArgs};
+use axum::{
+    Router,
+    body::Body,
+    extract::State,
+    http::{Request, StatusCode},
+    response::Response,
+};
+use base_archive::BlockVerifier;
+use base_archive_rpc::{ArchiveArgs, ArchiveExtension, ExowareArchiveArgs, RemoteArchiveArgs};
 use base_common_consensus::BaseTxEnvelope;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_execution_base_tx_rpc_node::TxBaseRpcExtension;
 use base_execution_chainspec::BaseChainSpec;
-use base_exoware_archive::{ArchiveKey, ArchiveStore, ExowareArchive, ExowareStore};
+use base_exoware_archive::{
+    ArchiveConfig, ArchiveKey, ArchiveServer, ArchiveServerConfig, ArchiveStore,
+    CONTENT_TYPE_BINARY, ExowareArchive, ExowareExporter, ExowareStore, LogsResponse,
+    PublisherOptions, ROUTE_BLOCK, ROUTE_LOGS, ROUTE_STATE_RESOLVE, ReaderLimits,
+    ResolveStateResponse, StateChangeLookup, StateLookupValue,
+};
 use base_node_runner::test_utils::{
     L1_BLOCK_INFO_DEPOSIT_TX, LocalNodeRetention, RethRpcModule, RpcModuleSelection, TestHarness,
 };
 use base_protocol::BaseTimeUpdateTx;
 use base_test_utils::{Account, build_test_genesis};
+use reth_chainspec::EthChainSpec;
 use reth_node_core::args::{PruningArgs, StaticFilesArgs};
 use reth_prune_types::PruneSegment;
 use reth_storage_api::{
     BlockReader, PruneCheckpointReader, TransactionsProvider, errors::ProviderError,
 };
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 const PRUNED_HISTORY: i64 = 4444;
 const BLOCKS_PER_SEGMENT: u64 = 8;
@@ -119,6 +134,20 @@ fn archive_args(url: &str, export: bool) -> ArchiveArgs {
             archive_exoware_min_retention_margin: RETENTION_MARGIN,
             ..ExowareArchiveArgs::default()
         },
+        ..ArchiveArgs::default()
+    }
+}
+
+fn remote_archive_args(url: &str, token: &str) -> ArchiveArgs {
+    ArchiveArgs {
+        remote: RemoteArchiveArgs {
+            archive_remote_url: Some(url.to_string()),
+            archive_remote_timeout: Duration::from_secs(2),
+            archive_remote_min_retention_blocks: BLOCKS_PER_SEGMENT + RETENTION_MARGIN,
+            auth_token_override: Some(token.to_string()),
+            ..RemoteArchiveArgs::default()
+        },
+        ..ArchiveArgs::default()
     }
 }
 
@@ -483,4 +512,284 @@ async fn pending_hash_polling_skips_the_store() {
     })
     .await
     .expect("test timed out");
+}
+
+struct TamperState {
+    mode: AtomicU8,
+    h2_requests: AtomicUsize,
+}
+
+async fn tamper_middleware(
+    State(state): State<Arc<TamperState>>,
+    req: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    if req.version() == axum::http::Version::HTTP_2 {
+        state.h2_requests.fetch_add(1, Ordering::SeqCst);
+    }
+    let path = req.uri().path().to_string();
+    match state.mode.load(Ordering::SeqCst) {
+        1 if path == ROUTE_BLOCK => {
+            // Substitute a request for block 2 so the server returns cryptographically valid
+            // block 2 rows for a block 1 query; only local canonical_hash(1) rejects it.
+            let (parts, _) = req.into_parts();
+            let substituted = Request::from_parts(
+                parts,
+                Body::from(base_exoware_archive::BlockRequest { number: 2 }.encode()),
+            );
+            next.run(substituted).await
+        }
+        2 if path == ROUTE_STATE_RESOLVE => {
+            let forged = ResolveStateResponse {
+                values: vec![StateLookupValue::Storage(StateChangeLookup::UnchangedAt {
+                    head_block: 87,
+                    head_hash: B256::repeat_byte(0xEE),
+                })],
+            }
+            .encode();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(axum::http::header::CONTENT_TYPE, CONTENT_TYPE_BINARY)
+                .body(Body::from(forged))
+                .expect("forged response")
+        }
+        3 if path == ROUTE_LOGS => {
+            let omitted = LogsResponse { blocks: Vec::new() }.encode();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(axum::http::header::CONTENT_TYPE, CONTENT_TYPE_BINARY)
+                .body(Body::from(omitted))
+                .expect("omitted response")
+        }
+        4 => Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .body(Body::empty())
+            .expect("401 response"),
+        _ => next.run(req).await,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pruned_remote_node_serves_eth_data_and_state_via_standalone_reader() {
+    tokio::time::timeout(E2E_TIMEOUT, async {
+        let (simulator, sim_url) = exoware_simulator::open_temp().await.expect("simulator starts");
+        let store = Arc::new(
+            ExowareStore::connect(&sim_url, NAMESPACE, Duration::from_secs(5)).expect("store"),
+        );
+        let chain_spec = Arc::new(BaseChainSpec::from_genesis(build_test_genesis()));
+        let token = "e2e-standalone-reader-token";
+        let server = ArchiveServer::lazy(
+            Arc::clone(&store),
+            BlockVerifier::new(Arc::clone(&chain_spec)),
+            chain_spec.chain().id(),
+            chain_spec.genesis_hash(),
+            ArchiveServerConfig {
+                auth_token: Some(token.to_string()),
+                reader_limits: ReaderLimits::default(),
+                request_timeout: Duration::from_secs(5),
+                retry_after: Duration::from_millis(100),
+                max_concurrent_requests: 64,
+                ..ArchiveServerConfig::default()
+            },
+        );
+        let tamper = Arc::new(TamperState {
+            mode: AtomicU8::new(0),
+            h2_requests: AtomicUsize::new(0),
+        });
+        let router: Router = server.router().layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&tamper),
+            tamper_middleware,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let reader_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let harness = archive_node(
+            Arc::clone(&chain_spec),
+            short_retention(),
+            remote_archive_args(&reader_url, token),
+        )
+        .await;
+        let client = harness.rpc_client().expect("rpc client");
+
+        let (contract, tx_hashes) = build_active_blocks(&harness).await;
+        // Build two additional non-empty blocks (7 and 8) that are never queried pre-prune so
+        // they are absent from reth's in-memory block cache when testing remote tampering/auth.
+        for extra in 1..=2u64 {
+            let num = ACTIVE_BLOCKS + extra;
+            let (extra_call, _) =
+                contract_call(contract, 200 + extra, ACTIVE_BLOCKS * 2 + extra - 1);
+            harness
+                .build_block_from_transactions(vec![
+                    l1_info_deposit(num),
+                    base_time_deposit(num),
+                    extra_call,
+                ])
+                .await
+                .expect("uncached active block");
+        }
+        harness
+            .advance_chain(BLOCKS_PER_SEGMENT * 2 - (ACTIVE_BLOCKS + 2))
+            .await
+            .expect("advance");
+
+        let provider = harness.blockchain_provider();
+        let blocks: Vec<(u64, B256)> = (1..=ACTIVE_BLOCKS)
+            .map(|n| {
+                let block = provider.block_by_number(n).expect("read").expect("block exists");
+                (n, block.header.hash_slow())
+            })
+            .collect();
+
+        let requests = eth_requests(&blocks, &tx_hashes, contract);
+        let mut expected = Vec::with_capacity(requests.len());
+        for (method, params) in &requests {
+            let val = call(&client, method, params.clone()).await;
+            assert!(
+                val.get("code").is_none() && val.get("transport").is_none() && !val.is_null(),
+                "{method} {params} must succeed before pruning, got {val}"
+            );
+            expected.push(val);
+        }
+
+        // Run a background exporter populating Exoware (independent of the remote reader node).
+        let exporter = Box::new(ExowareExporter {
+            store: Arc::clone(&store),
+            verifier: BlockVerifier::new(Arc::clone(&chain_spec)),
+            config: ArchiveConfig::new(
+                chain_spec.chain().id(),
+                chain_spec.genesis_hash(),
+                BLOCKS_PER_SEGMENT,
+                0,
+                None,
+            )
+            .expect("config"),
+            options: PublisherOptions::default(),
+            provision: true,
+        });
+        let (hold_tx, _hold_rx) = watch::channel(None);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let exporter_task = tokio::spawn(ArchiveExtension::export(
+            exporter,
+            provider.clone(),
+            hold_tx,
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+
+        wait_for_segment(&store, 0).await;
+        while harness.latest_block().number < TIP {
+            harness.advance_chain(BLOCKS_PER_SEGMENT).await.expect("advance");
+            let head = harness.latest_block().number;
+            wait_for_segment(&store, head / BLOCKS_PER_SEGMENT - 2).await;
+        }
+
+        // Add one retained block with a matching log to test cross-boundary log queries.
+        let head = harness.latest_block().number;
+        let (retained_call, _) = contract_call(contract, 999, ACTIVE_BLOCKS * 2 + 2);
+        harness
+            .build_block_from_transactions(vec![
+                l1_info_deposit(head + 1),
+                base_time_deposit(head + 1),
+                retained_call,
+            ])
+            .await
+            .expect("retained block");
+        let retained_num = head + 1;
+
+        assert!(
+            matches!(provider.block_by_number(1), Err(ProviderError::BlockExpired { .. })),
+            "block 1 body must be pruned locally"
+        );
+
+        // Post-prune exact JSON parity served over HTTP/2 from the standalone reader.
+        for ((method, params), pre_prune) in requests.iter().zip(&expected) {
+            let post_prune = call(&client, method, params.clone()).await;
+            assert_eq!(
+                &post_prune, pre_prune,
+                "{method} {params} remote post-prune response diverged from pre-prune"
+            );
+        }
+        assert!(
+            tamper.h2_requests.load(Ordering::SeqCst) > 0,
+            "remote reader traffic must use HTTP/2"
+        );
+
+        // Cross-boundary eth_getFilterLogs spanning remote archived + local retained blocks.
+        let filter_id = call(
+            &client,
+            "eth_newFilter",
+            json!([{ "fromBlock": "0x1", "toBlock": format!("0x{retained_num:x}"), "address": contract }]),
+        )
+        .await;
+        let filter_logs = call(&client, "eth_getFilterLogs", json!([filter_id])).await;
+        let filter_arr = filter_logs.as_array().expect("filter logs array");
+        assert_eq!(
+            filter_arr.len() as u64,
+            ACTIVE_BLOCKS + 3,
+            "eth_getFilterLogs returns remote archived + local retained logs"
+        );
+
+        // Tamper 1: standalone reader substitutes valid block 2 rows for an uncached pruned
+        // non-empty block 7 request -> local canonical_hash(7) verification rejects it with 4444.
+        tamper.mode.store(1, Ordering::SeqCst);
+        let forged_block = call(&client, "eth_getBlockByNumber", json!(["0x7", true])).await;
+        assert_eq!(
+            forged_block["code"],
+            json!(PRUNED_HISTORY),
+            "wrong block substituted by standalone reader must fail closed: {forged_block}"
+        );
+
+        // Tamper 2: standalone reader forges UnchangedAt head_hash -> local canonical_hash check
+        // refuses to read node state at an unverified anchor.
+        tamper.mode.store(2, Ordering::SeqCst);
+        let forged_head = call(&client, "eth_getStorageAt", json!([contract, "0x1", "0x1"])).await;
+        assert_eq!(
+            forged_head["code"],
+            json!(PRUNED_HISTORY),
+            "forged UnchangedAt head hash must fail closed: {forged_head}"
+        );
+
+        // Tamper 3: standalone reader omits blocks from a wildcard log query -> client rejects
+        // incomplete response instead of returning empty logs.
+        tamper.mode.store(3, Ordering::SeqCst);
+        let omitted_logs =
+            call(&client, "eth_getLogs", json!([{ "fromBlock": "0x1", "toBlock": "0x3" }])).await;
+        assert_eq!(
+            omitted_logs["code"],
+            json!(PRUNED_HISTORY),
+            "omitted wildcard logs must fail closed: {omitted_logs}"
+        );
+
+        // Tamper 4: unauthorized / credential mismatch on uncached non-empty block 8 -> pruned
+        // read returns 4444, unknown tx hash stays null.
+        tamper.mode.store(4, Ordering::SeqCst);
+        let unauth_read = call(&client, "eth_getBlockByNumber", json!(["0x8", true])).await;
+        assert_eq!(
+            unauth_read["code"],
+            json!(PRUNED_HISTORY),
+            "unauthorized remote reader must fail closed: {unauth_read}"
+        );
+        let unknown = B256::repeat_byte(0xCD);
+        assert_eq!(
+            call(&client, "eth_getTransactionReceipt", json!([unknown])).await,
+            Value::Null,
+            "unknown hash stays null on remote auth failure"
+        );
+
+        // Recovery: restoring the honest standalone reader immediately serves block 7 cleanly.
+        tamper.mode.store(0, Ordering::SeqCst);
+        let recovered = call(&client, "eth_getBlockByNumber", json!(["0x7", true])).await;
+        assert_eq!(recovered["number"], json!("0x7"), "honest block 7 served after tamper clears");
+
+        let _ = stop_tx.send(());
+        let _ = exporter_task.await;
+        server_task.abort();
+        simulator.abort();
+    })
+    .await
+    .expect("remote e2e test timed out");
 }

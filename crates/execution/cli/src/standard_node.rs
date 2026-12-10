@@ -1625,17 +1625,38 @@ mod tests {
             }
         );
         StandardBaseRethNode::runner(args).expect("runner builds with archive flags");
+
+        let remote_args = CommandParser::<StandardNodeArgs>::parse_from([
+            "reth",
+            "--archive.remote.url",
+            "https://archive-reader.internal:8443",
+            "--archive.remote.min-retention-blocks",
+            "128",
+        ])
+        .args;
+        assert!(remote_args.archive.enabled());
+        assert_eq!(
+            remote_args.archive.remote,
+            base_archive_rpc::RemoteArchiveArgs {
+                archive_remote_url: Some("https://archive-reader.internal:8443".to_string()),
+                archive_remote_min_retention_blocks: 128,
+                ..base_archive_rpc::RemoteArchiveArgs::default()
+            }
+        );
+        StandardBaseRethNode::runner(remote_args).expect("runner builds with remote archive flags");
     }
 
     #[cfg(not(feature = "exoware-archive"))]
     #[test]
     fn test_standard_node_args_omits_exoware_flags_when_feature_disabled() {
-        let err = CommandParser::<StandardNodeArgs>::try_parse_from([
-            "reth",
-            "--archive.exoware.url",
-            "http://127.0.0.1:9000",
-        ])
-        .expect_err("exoware flags must be absent when feature is off");
-        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+        for flag in ["--archive.exoware.url", "--archive.remote.url"] {
+            let err = CommandParser::<StandardNodeArgs>::try_parse_from([
+                "reth",
+                flag,
+                "http://127.0.0.1:9000",
+            ])
+            .expect_err("exoware and remote flags must be absent when feature is off");
+            assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+        }
     }
 }

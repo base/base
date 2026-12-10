@@ -22,6 +22,14 @@ Block-family values of at least `VALUE_PART_LEN` (`32 MiB`) split across continu
 - Every request runs at one archive snapshot (`ArchiveHead`, optionally reused within `head_ttl`) on a fixed-floor session, and concludes by rereading the highest marker when retention is enabled so concurrent prunes return `ArchiveError::Pruned` rather than partial answers.
 - Headers, bodies, receipts, senders, Regolith deposit nonces, and wildcard log bloom scans are verified against canonical hashes or segment parent-hash linkage before returning.
 - `ReadCache` bounds cross-request decoded changesets, state postings, verified header hashes, locators, and verified blocks by estimated resident bytes (default `256 MiB`). `prefetch_in` loads bounded changeset windows ahead of historical execution.
+- Pure store-only state resolution (`StateChangeLookup`, `NoNodeState`, `account_change_in`, `storage_change_in`) resolves historical changes without requiring a local reth `NodeState`, returning `UnchangedAt { head_block, head_hash }` when a key is unchanged through the archive head.
+
+## Standalone Remote Reader (`remote-server` / `remote-client`)
+
+Two off-by-default Cargo features decouple the store-side reader from remote execution nodes over a versioned, bounds-checked binary HTTP/2 protocol:
+
+- **`remote-server`** exposes `ArchiveServer<S: ArchiveStore>` (embeddable via `ArchiveServer::router()` against an in-process store handle, or runnable standalone as the `base-exoware-archive-reader` binary against loopback `ExowareStore`) with zero reth node dependencies, stateless pinned execution snapshots, batched concurrent state lookups, constant-time Bearer auth from `BASE_ARCHIVE_READER_TOKEN`, concurrency limiting, and per-request timeouts.
+- **`remote-client`** exposes `RemoteHistoryReader` and `RemoteStateSession` (balanced HTTP/2 connections, streaming response caps, prefetched changeset windows, and coalesced batched `warm_key` resolution) so remote execution nodes verify every block, receipt, sender, log, and archive-head hash locally while keeping their own `NodeState` and EVM execution.
 
 ## CAS-Free Publication and Auditing
 

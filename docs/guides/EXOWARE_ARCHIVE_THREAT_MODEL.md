@@ -10,20 +10,21 @@ The archive stack separates backend-agnostic node integration from storage-speci
 | --- | --- | --- |
 | `base-archive` | Backend-agnostic port traits (`HistoryReader`, `ArchiveStateSession`, `HistoryExporter`, `HistoryBackfiller`), `BlockSource`/`NodeState`, canonical chain-history domain types, `BlockVerifier`, and shared `base_archive_*` metrics. | Zero storage SDK dependencies. Centralizes canonical header/body/receipt/sender/Regolith-nonce verification so every backend enforces the same cryptographic checks. |
 | `base-archive-rpc` | Backend-agnostic node integration: `ArchiveBackend` registry, `RetentionCache`/`RetentionRequirements`, `ProviderSource`, `ArchiveExEx`, `ArchiveEth`, `ArchiveExecutor`, `ArchiveHistory`, `ArchiveBackfill`, and `ArchiveSpeculator`. | Compiles and runs without any specific storage backend enabled. Isolates each backend behind a small Cargo feature adapter (for example `exoware`, or a future R2 + SlateDB backend). |
-| `base-exoware-archive` | Exoware-specific KV/range wire format (`0x00`–`0x1f`), continuation splitting/reassembly, `ExowareStore`, `SegmentPublisher`, `SegmentAuditor`, `ArchiveReader`, `ReadCache`, and `base_exoware_archive_*` store metrics. | Implements `base-archive` traits for Exoware KV/range storage (`--features exoware-archive`). Other external backends (such as S3/R2 object blobs + SlateDB indexes) own their own storage format, fencing, and caching while reusing `base-archive` and `base-archive-rpc` unchanged. |
+| `base-exoware-archive` | Exoware-specific KV/range wire format (`0x00`–`0x1f`), continuation splitting/reassembly, `ExowareStore`, `SegmentPublisher`, `SegmentAuditor`, `ArchiveReader`, `ReadCache`, `base_exoware_archive_*` store metrics, and optional standalone HTTP/2 remote reader (`remote-server` / `remote-client`). | Implements `base-archive` traits for Exoware KV/range storage (`--features exoware-archive`), either directly against Exoware or via a colocated standalone reader (`ArchiveServer` / `RemoteHistoryReader`) over HTTP/2. Other external backends (such as S3/R2 object blobs + SlateDB indexes) own their own storage format, fencing, and caching while reusing `base-archive` and `base-archive-rpc` unchanged. |
 
 ## System Scope and Trust Boundaries
 
-The archive spans four actors across three trust boundaries:
+The archive spans five actors across four trust boundaries:
 
 | Actor | Privilege | Trust assumption |
 | --- | --- | --- |
 | Local execution node (`base-reth-node` / `base`) | Holds canonical headers (never pruned), recent state/bodies/receipts, and `LastFinalizedBlock`. | **Trusted.** Anchors header verification and serves unpruned history locally. |
+| Standalone remote reader (`ArchiveServer` / `base-exoware-archive-reader`, optional) | Colocated on the Exoware host with read-only store access (in-process `ArchiveStore` or loopback `ExowareStore`) and optional `BASE_ARCHIVE_READER_TOKEN`. Zero reth node dependencies. | **Partially trusted (same as store).** Serves raw canonical block/log/changeset rows and `StateChangeLookup` results over versioned binary HTTP/2. Remote nodes verify all block/receipt/sender/log/head-hash responses locally against their own `NodeState` and `BlockVerifier`. |
 | Exoware store and query replicas | External KV service holding immutable segment rows (`0x01`–`0x15`), config (`0x00`), and markers (`0x1f`). Unconditional `Put` (no compare-and-swap). | **Partially trusted.** Block data is cryptographically verified per read against canonical headers; state changesets and index posting completeness rely on store integrity plus periodic `SegmentAuditor` checks. |
 | Exporters (live `SegmentPublisher` and offline `archive-backfill`) | Hold `EXOWARE_API_KEY` write credentials. Multiple live exporters may share a namespace. | **Trusted for honest encoding, unfenced against each other.** Deterministic rows and quarantine checks detect divergence; credentials do not cryptographically fence a rogue writer. |
 | Public JSON-RPC callers | Issue arbitrary `eth_*`, `debug_*`, and `trace_*` requests over HTTP/WS. | **Untrusted.** Can target pruned ranges, non-canonical hashes, wide filters, and expensive EVM calls. |
 
-The entire feature is gated behind the compile-time Cargo features `archive` / `exoware-archive` (both off by default) and the runtime flag `--archive.exoware.url` (unset by default), so default builds carry zero archive dependencies, RPC overrides, or network egress.
+The entire feature is gated behind the compile-time Cargo features `archive` / `exoware-archive` (both off by default) and runtime backend flags (`--archive.exoware.url` or `--archive.remote.url`, both unset by default), so default builds carry zero archive dependencies, RPC overrides, or network egress.
 
 ## Cryptographic Verification Matrix
 
@@ -102,8 +103,8 @@ Untrusted RPC callers can attempt CPU, memory, store-call, or connection amplifi
 
 ### T7: Credential and Endpoint Exposure
 
-- `EXOWARE_API_KEY` is read strictly from the environment by `exoware-sdk`, never accepted as a CLI argument (preventing `/proc/<pid>/cmdline` and shell-history leaks) and never logged.
-- Store URLs are never logged verbatim and any embedded userinfo is stripped from connection error messages.
+- `EXOWARE_API_KEY` (direct store access) and `BASE_ARCHIVE_READER_TOKEN` (standalone reader Bearer auth) are read strictly from environment variables, never accepted as CLI arguments (preventing `/proc/<pid>/cmdline` and shell-history leaks) and never logged.
+- Store and remote reader URLs are never logged verbatim; embedded userinfo is rejected by `RemoteHttpClient` and stripped from connection error messages.
 - No live endpoints, buckets, or tokens are committed in code, tests, or docs.
 
 ### T8: Chain Identity and Format Mismatches
@@ -119,3 +120,14 @@ Untrusted RPC callers can attempt CPU, memory, store-call, or connection amplifi
 - **Unsupported RPCs over pruned history:** `eth_estimateGas` (Base's estimate override bypasses `PrunedHistory`), `eth_createAccessList`, `trace_filter`, `debug_storageRangeAt`, `eth_getProof`, `eth_simulateV1` with `--rpc.compute-state-root-for-eth-simulate` enabled (requires `state_root_with_updates`), and state/storage root or witness queries return errors or remain local-only.
 - **Pre-Ecotone `SELFDESTRUCT`:** Pinned reth's static-file changeset writer ignores `wiped` flags; slots not explicitly touched during pre-Ecotone self-destruction may be absent from archived storage changesets.
 - **Config mutation mid-run:** `ArchiveReader` reads `0x00` once at open; replacing a namespace with a different `blocks_per_segment` requires restarting readers.
+
+### T10: Standalone Remote Reader Boundary (HTTP/2 over WAN)
+
+Deploying `ArchiveServer` (embedded inside the Exoware process via `ArchiveServer::router()` over any `ArchiveStore`, or run as `base-exoware-archive-reader` over loopback `ExowareStore`) lets pruned `base-reth-node` instances anywhere read archived history over HTTP/2 (`--archive.remote.url`) without direct store access or WAN per-key round trips. This introduces an HTTP/2 network boundary between the execution node and the reader host.
+
+- **Transport security and authentication:** Cross-network deployments must terminate TLS (`https://`, with optional private root CA via `--archive.remote.ca-cert`) or traverse an encrypted tunnel, and configure a shared secret via `BASE_ARCHIVE_READER_TOKEN`. The server checks `Authorization: Bearer <token>` in constant time (`constant_time_eq`) on every `/v1/*` endpoint except `/v1/health`. The client refuses embedded URL credentials, disables HTTP redirects (`redirect::Policy::none()`) to block SSRF and Bearer-token exfiltration, and logs a warning if a Bearer token is used over non-loopback `http://`.
+- **Untrusted server response bounds:** `RemoteHttpClient` enforces `--archive.remote.max-response-bytes` (default `64 MiB`) incrementally while streaming chunks so a malicious or misconfigured server cannot OOM a node before decoding. The versioned binary protocol (`WIRE_PROTOCOL_VERSION = 1`) bounds-checks every count, length prefix, and trailing byte before allocating, and caps batch keys (`128`), block ranges (`2,048`), wildcard log spans (`2,048`), and prefetch windows (`4 MiB` / `64` blocks).
+- **Local cryptographic verification preserved:** The standalone reader has zero reth node dependencies and returns raw canonical rows plus `StateChangeLookup` (`Changed` vs `UnchangedAt { head_block, head_hash }`). Every remote node verifies headers against its own `NodeState::canonical_hash`, runs `BlockVerifier` locally on bodies, receipts, senders, Regolith deposit nonces, and positive tx locators, verifies zero-bloom headers and exact block-range coverage on wildcard `eth_getLogs`, verifies `UnchangedAt { head_block, head_hash }` against local `canonical_hash(head_block)` before falling back to local `NodeState`, and executes EVM/speculative passes locally. Forged or incomplete responses fail closed as JSON-RPC `4444`.
+- **Residual state and omission trust:** Just as in T2, a compromised standalone reader (or store) can forge `0x14`/`0x15` before-values, omit `0x03`/`0x04`/`0x05`/`0x02` postings/locators, or claim `UnchangedAt` for a modified key. Restrict reader access to authorized nodes over TLS with Bearer authentication and protect the colocated reader host with the same trust level as the store.
+- **Server-side DoS and stateless snapshot bounds:** `ArchiveServer` stores zero per-client session state (stateless `StateSnapshot` tokens are echoed back on `/v1/state/resolve` and `/v1/state/conclude`, preserving T4 retention-prune safety across requests), caps request bodies at `1 MiB`, bounds concurrent in-flight handlers with a semaphore (`--max-concurrent-requests`, default `256`), enforces per-request timeouts (`--request-timeout`, default `5s`), and bounds cross-request memory in one shared `ReadCache` (`--cache-bytes`, default `256 MiB`).
+

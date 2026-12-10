@@ -84,6 +84,8 @@ base-execution-base-tx-rpc-node.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 base-node-runner = { workspace = true, features = ["test-utils"] }
+axum = { workspace = true, features = ["tokio", "http1", "http2"] }
+base-exoware-archive = { workspace = true, features = ["remote-server"] }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
 
 [[test]]
@@ -92,7 +94,11 @@ required-features = ["exoware"]
 
 [features]
 default = []
-exoware = [ "dep:base-exoware-archive", "dep:humantime" ]
+exoware = [
+	"base-exoware-archive/remote-client",
+	"dep:base-exoware-archive",
+	"dep:humantime",
+]
 metrics = [
 	"base-archive/metrics",
 	"base-exoware-archive?/metrics",

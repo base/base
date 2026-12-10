@@ -153,6 +153,24 @@ impl BlockCodec {
         Ok(raw.chunks_exact(20).map(Address::from_slice).collect())
     }
 
+    /// Encodes already-sorted, duplicate-free account changes into the canonical fixed-width row.
+    pub fn encode_sorted_account_changes(sorted: &[AccountChange]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(sorted.len() * ACCOUNT_CHANGE_LEN);
+        for change in sorted {
+            out.extend_from_slice(change.address.as_slice());
+            match change.before {
+                Some(info) => {
+                    out.push(1);
+                    out.extend_from_slice(&info.nonce.to_be_bytes());
+                    out.extend_from_slice(&info.balance.to_be_bytes::<32>());
+                    out.extend_from_slice(info.code_hash.as_slice());
+                }
+                None => out.extend_from_slice(&[0u8; ACCOUNT_CHANGE_LEN - 20]),
+            }
+        }
+        out
+    }
+
     /// Encodes account changes, sorting them by address. Duplicate addresses are an error:
     /// changesets are keyed by address.
     pub fn encode_account_changes(
@@ -167,20 +185,7 @@ impl BlockCodec {
                 reason: format!("duplicate account change for {}", dup[0].address),
             });
         }
-        let mut out = Vec::with_capacity(sorted.len() * ACCOUNT_CHANGE_LEN);
-        for change in &sorted {
-            out.extend_from_slice(change.address.as_slice());
-            match change.before {
-                Some(info) => {
-                    out.push(1);
-                    out.extend_from_slice(&info.nonce.to_be_bytes());
-                    out.extend_from_slice(&info.balance.to_be_bytes::<32>());
-                    out.extend_from_slice(info.code_hash.as_slice());
-                }
-                None => out.extend_from_slice(&[0u8; ACCOUNT_CHANGE_LEN - 20]),
-            }
-        }
-        Ok(out)
+        Ok(Self::encode_sorted_account_changes(&sorted))
     }
 
     /// Decodes account changes, requiring strictly increasing addresses and canonical absent
@@ -210,6 +215,17 @@ impl BlockCodec {
         Ok(out)
     }
 
+    /// Encodes already-sorted, duplicate-free storage changes into the canonical fixed-width row.
+    pub fn encode_sorted_storage_changes(sorted: &[StorageChange]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(sorted.len() * STORAGE_CHANGE_LEN);
+        for change in sorted {
+            out.extend_from_slice(change.address.as_slice());
+            out.extend_from_slice(change.slot.as_slice());
+            out.extend_from_slice(&change.before.to_be_bytes::<32>());
+        }
+        out
+    }
+
     /// Encodes storage changes, sorting them by `(address, slot)`. Duplicates are an error.
     pub fn encode_storage_changes(
         block: u64,
@@ -225,13 +241,7 @@ impl BlockCodec {
                 reason: format!("duplicate storage change for {} {}", dup[0].address, dup[0].slot),
             });
         }
-        let mut out = Vec::with_capacity(sorted.len() * STORAGE_CHANGE_LEN);
-        for change in &sorted {
-            out.extend_from_slice(change.address.as_slice());
-            out.extend_from_slice(change.slot.as_slice());
-            out.extend_from_slice(&change.before.to_be_bytes::<32>());
-        }
-        Ok(out)
+        Ok(Self::encode_sorted_storage_changes(&sorted))
     }
 
     /// Decodes storage changes, requiring strictly increasing `(address, slot)`.

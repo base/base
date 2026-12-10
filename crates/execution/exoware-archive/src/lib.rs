@@ -77,12 +77,46 @@ pub use reader::{
     ArchiveHead, ArchiveReader, ArchiveRequest, ArchiveSnapshot, DEFAULT_CACHE_BYTES,
     DEFAULT_HEAD_TTL, DEFAULT_MAX_LOG_ALTERNATIVES, DEFAULT_MAX_LOG_CANDIDATES,
     DEFAULT_PREFETCH_BLOCKS, DEFAULT_PREFETCH_BYTES, HEADER_PAGE, LOG_BLOCKS_PER_READ,
-    LOG_CHUNKS_IN_FLIGHT, LOG_POSTINGS_IN_FLIGHT, ReaderLimits,
+    LOG_CHUNKS_IN_FLIGHT, LOG_POSTINGS_IN_FLIGHT, NoNodeState, RawBlockRows,
+    RawBlockWithReceiptsRows, RawLogBlockRows, ReaderLimits, StateChangeLookup,
 };
 
 mod handle;
 pub use handle::{
     DynNodeState, ExowareHistoryReader, ExowareReaderOptions, ExowareStateSession, OpenAttemptGuard,
+};
+
+mod protocol;
+pub use protocol::{
+    BlockRangeRequest, BlockRequest, BlockResponse, BlocksWithReceiptsResponse,
+    CONTENT_TYPE_BINARY, ConcludeStateRequest, DEFAULT_MAX_RESPONSE_BYTES, HashRequest,
+    LogsRequest, LogsResponse, MAX_BLOCKS_WITH_RECEIPTS, MAX_ERROR_BODY_BYTES,
+    MAX_ERROR_REASON_BYTES, MAX_PREFETCH_WINDOW_BLOCKS, MAX_PREFETCH_WINDOW_BYTES,
+    MAX_REQUEST_BODY_BYTES, MAX_STATE_BATCH_KEYS, MAX_WILDCARD_LOG_BLOCKS, OpenStateRequest,
+    OpenStateResponse, READER_TOKEN_ENV, ROUTE_BLOCK, ROUTE_BLOCKS_WITH_RECEIPTS, ROUTE_CONFIG,
+    ROUTE_HEALTH, ROUTE_LOGS, ROUTE_STATE_CONCLUDE, ROUTE_STATE_OPEN, ROUTE_STATE_RESOLVE,
+    ROUTE_TX_BY_HASH, ROUTE_TX_LOCATION, ResolveStateRequest, ResolveStateResponse, StateLookupKey,
+    StateLookupValue, StateSnapshot, TxByHashResponse, TxLocationResponse, WIRE_PROTOCOL_VERSION,
+    WireError, WireReader, WireWriter,
+};
+
+#[cfg(feature = "remote-server")]
+mod server;
+#[cfg(feature = "remote-server")]
+pub use server::{
+    ArchiveServer, ArchiveServerArgs, ArchiveServerConfig, ArchiveServerState,
+    DEFAULT_SERVER_LISTEN_ADDR, DEFAULT_SERVER_MAX_CONCURRENT_REQUESTS,
+    DEFAULT_SERVER_REQUEST_TIMEOUT, DEFAULT_SERVER_RETRY_AFTER, DEFAULT_SERVER_STORE_CONNECTIONS,
+    STATE_BATCH_CONCURRENCY,
+};
+
+#[cfg(feature = "remote-client")]
+mod remote;
+#[cfg(feature = "remote-client")]
+pub use remote::{
+    DEFAULT_REMOTE_CONNECTIONS, MAX_REMOTE_CONNECTIONS, PendingWarm, RemoteHistoryReader,
+    RemoteHttpClient, RemoteReaderOptions, RemoteStateSession, WARM_COALESCE_WINDOW,
+    WarmLeaderGuard, WarmQueue,
 };
 
 #[cfg(test)]

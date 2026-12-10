@@ -21,6 +21,11 @@ pub use exoware::{
     ExowareArchiveArgs,
 };
 
+#[cfg(feature = "exoware")]
+mod remote;
+#[cfg(feature = "exoware")]
+pub use remote::{DEFAULT_REMOTE_MIN_RETENTION_BLOCKS, RemoteArchiveArgs};
+
 mod args;
 pub use args::ArchiveArgs;
 
