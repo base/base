@@ -5009,6 +5009,7 @@ dependencies = [
  "exoware-sdk",
  "exoware-simulator",
  "futures",
+ "lru 0.16.4",
  "metrics",
  "roaring",
  "rustls 0.23.43",

@@ -15,6 +15,14 @@ Every logical key begins with `FORMAT_VERSION` (`1`) and a family tag byte under
 
 Block-family values of at least `VALUE_PART_LEN` (`32 MiB`) split across continuation keys `gen ‖ family ‖ n ‖ part:u16be` (`part >= 1`), ending with the first part shorter than `VALUE_PART_LEN`. Reassembly caps total value size at `MAX_ASSEMBLED_VALUE_BYTES` (`256 MiB`) to bound reader memory.
 
+## Verified Reader and Cache
+
+`ArchiveReader` serves cryptographically verified historical blocks, headers, transactions, receipts, logs, and state (accounts, storage slots, bytecode) from published segments:
+
+- Every request runs at one archive snapshot (`ArchiveHead`, optionally reused within `head_ttl`) on a fixed-floor session, and concludes by rereading the highest marker when retention is enabled so concurrent prunes return `ArchiveError::Pruned` rather than partial answers.
+- Headers, bodies, receipts, senders, Regolith deposit nonces, and wildcard log bloom scans are verified against canonical hashes or segment parent-hash linkage before returning.
+- `ReadCache` bounds cross-request decoded changesets, state postings, verified header hashes, locators, and verified blocks by estimated resident bytes (default `256 MiB`). `prefetch_in` loads bounded changeset windows ahead of historical execution.
+
 ## CAS-Free Publication and Auditing
 
 `SegmentPublisher` streams finalized segments in bounded batches (`export_batch_blocks`, default `256`) and computes the marker's per-family SHA-256 `SegmentDigest` incrementally:

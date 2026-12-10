@@ -94,6 +94,12 @@ pub struct FaultyStore<S> {
     pub read_failures: Arc<AtomicUsize>,
     /// Read failures armed once a scripted `Put` fault fires.
     pub read_failures_after_put_fault: AtomicUsize,
+    /// Recorded `get` keys.
+    pub gets: Arc<Mutex<Vec<Bytes>>>,
+    /// Recorded `get_many` batch sizes.
+    pub get_manys: Arc<Mutex<Vec<usize>>>,
+    /// Recorded `range` / `range_within` `(start, end)` bounds.
+    pub ranges: Arc<Mutex<Vec<(Bytes, Bytes)>>>,
     /// Optional barrier waited on before the first `Put`.
     pub first_put_barrier: Option<Arc<tokio::sync::Barrier>>,
 }
@@ -107,6 +113,9 @@ impl<S: ArchiveStore> FaultyStore<S> {
             puts: AtomicUsize::new(0),
             read_failures: Arc::new(AtomicUsize::new(0)),
             read_failures_after_put_fault: AtomicUsize::new(0),
+            gets: Arc::default(),
+            get_manys: Arc::default(),
+            ranges: Arc::default(),
             first_put_barrier: None,
         }
     }
@@ -131,15 +140,36 @@ impl<S: ArchiveStore> FaultyStore<S> {
     pub fn put_count(&self) -> usize {
         self.puts.load(Ordering::Relaxed)
     }
+
+    /// Drains and returns recorded `get` keys.
+    pub fn take_gets(&self) -> Vec<Bytes> {
+        std::mem::take(&mut *self.gets.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Drains and returns recorded `get_many` batch sizes.
+    pub fn take_get_manys(&self) -> Vec<usize> {
+        std::mem::take(&mut *self.get_manys.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Drains and returns recorded `range` bounds.
+    pub fn take_ranges(&self) -> Vec<(Bytes, Bytes)> {
+        std::mem::take(&mut *self.ranges.lock().unwrap_or_else(PoisonError::into_inner))
+    }
 }
 
-/// Session wrapper enforcing [`FaultyStore::read_failures`].
+/// Session wrapper enforcing [`FaultyStore::read_failures`] and recording reads.
 #[derive(Debug)]
 pub struct FaultySession<Sess> {
     /// Inner session.
     pub inner: Sess,
     /// Shared failure budget.
     pub read_failures: Arc<AtomicUsize>,
+    /// Shared `get` log.
+    pub gets: Arc<Mutex<Vec<Bytes>>>,
+    /// Shared `get_many` log.
+    pub get_manys: Arc<Mutex<Vec<usize>>>,
+    /// Shared `range` log.
+    pub ranges: Arc<Mutex<Vec<(Bytes, Bytes)>>>,
 }
 
 impl<Sess: StoreSession> FaultySession<Sess> {
@@ -157,11 +187,13 @@ impl<Sess: StoreSession> FaultySession<Sess> {
 #[async_trait]
 impl<Sess: StoreSession> StoreSession for FaultySession<Sess> {
     async fn get(&self, key: &Bytes) -> Result<Option<Bytes>, ArchiveError> {
+        self.gets.lock().unwrap_or_else(PoisonError::into_inner).push(key.clone());
         self.maybe_fail("get")?;
         self.inner.get(key).await
     }
 
     async fn get_many(&self, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>, ArchiveError> {
+        self.get_manys.lock().unwrap_or_else(PoisonError::into_inner).push(keys.len());
         self.maybe_fail("get_many")?;
         self.inner.get_many(keys).await
     }
@@ -173,6 +205,10 @@ impl<Sess: StoreSession> StoreSession for FaultySession<Sess> {
         limit: usize,
         mode: RangeMode,
     ) -> Result<Vec<(Bytes, Bytes)>, ArchiveError> {
+        self.ranges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((start.clone(), end.clone()));
         self.maybe_fail("range")?;
         self.inner.range(start, end, limit, mode).await
     }
@@ -184,6 +220,10 @@ impl<Sess: StoreSession> StoreSession for FaultySession<Sess> {
         limit: usize,
         max_bytes: usize,
     ) -> Result<(Vec<(Bytes, Bytes)>, bool), ArchiveError> {
+        self.ranges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((start.clone(), end.clone()));
         self.maybe_fail("range")?;
         self.inner.range_within(start, end, limit, max_bytes).await
     }
@@ -205,6 +245,9 @@ impl<S: ArchiveStore> ArchiveStore for FaultyStore<S> {
         FaultySession {
             inner: self.inner.session(),
             read_failures: Arc::clone(&self.read_failures),
+            gets: Arc::clone(&self.gets),
+            get_manys: Arc::clone(&self.get_manys),
+            ranges: Arc::clone(&self.ranges),
         }
     }
 
@@ -212,6 +255,9 @@ impl<S: ArchiveStore> ArchiveStore for FaultyStore<S> {
         FaultySession {
             inner: self.inner.fixed_session(floor),
             read_failures: Arc::clone(&self.read_failures),
+            gets: Arc::clone(&self.gets),
+            get_manys: Arc::clone(&self.get_manys),
+            ranges: Arc::clone(&self.ranges),
         }
     }
 
@@ -349,4 +395,36 @@ pub async fn publish_through<S: ArchiveStore>(
     for segment in config.start_segment..=last_segment {
         p.publish_segment(segment).await.expect("publish segment");
     }
+}
+
+/// Opens an [`crate::ArchiveReader`] for `node` with `head_ttl = Duration::ZERO`.
+pub async fn reader<S: ArchiveStore>(
+    archive: ExowareArchive<S>,
+    node: FixtureNode,
+) -> crate::ArchiveReader<S, FixtureNode> {
+    reader_with(
+        archive,
+        node,
+        crate::ReaderLimits { head_ttl: Duration::ZERO, ..Default::default() },
+    )
+    .await
+}
+
+/// Opens an [`crate::ArchiveReader`] for `node` with custom `limits`.
+pub async fn reader_with<S: ArchiveStore>(
+    archive: ExowareArchive<S>,
+    node: FixtureNode,
+    limits: crate::ReaderLimits,
+) -> crate::ArchiveReader<S, FixtureNode> {
+    let fixture = Arc::clone(&node.fixture);
+    crate::ArchiveReader::open(
+        archive,
+        fixture.verifier(),
+        Arc::new(node),
+        fixture.chain_spec.chain.id(),
+        fixture.blocks[0].hash(),
+        limits,
+    )
+    .await
+    .expect("reader opens")
 }
