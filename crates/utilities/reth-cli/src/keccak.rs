@@ -6,10 +6,13 @@
 /// improve hit rates across block execution and trie hashing.
 pub const KECCAK_CACHE_ENTRIES: usize = 1 << 19;
 
+/// Minimum supported entry count for `alloy-primitives`'s `fixed-cache`-backed Keccak cache.
+pub const MIN_KECCAK_CACHE_ENTRIES: usize = 4;
+
 /// Environment variable overriding the global Keccak-256 cache entry count.
 ///
-/// When set to a non-empty value, must parse as a non-zero power of two (for example
-/// `131072`, `524288`, or `1048576`).
+/// When set to a non-empty value, must parse as a power of two at least
+/// [`MIN_KECCAK_CACHE_ENTRIES`] (for example `131072`, `524288`, or `1048576`).
 pub const KECCAK_CACHE_ENTRIES_ENV: &str = "BASE_KECCAK_CACHE_ENTRIES";
 
 /// Global Keccak-256 cache initialization for Base execution layer binaries.
@@ -20,7 +23,8 @@ impl KeccakCache {
     /// Parses a [`KECCAK_CACHE_ENTRIES_ENV`] value into a validated cache entry count.
     ///
     /// Returns [`KECCAK_CACHE_ENTRIES`] when `raw` is `None` or blank. Rejects values
-    /// that do not parse as a non-zero power of two, as required by `fixed-cache`.
+    /// that do not parse as a power of two at least [`MIN_KECCAK_CACHE_ENTRIES`], as
+    /// required by `fixed-cache`.
     pub fn parse_entries(raw: Option<&str>) -> Result<usize, String> {
         let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(KECCAK_CACHE_ENTRIES);
@@ -28,13 +32,13 @@ impl KeccakCache {
 
         let entries = trimmed.parse::<usize>().map_err(|err| {
             format!(
-                "invalid {KECCAK_CACHE_ENTRIES_ENV}={trimmed:?}: {err} (expected a non-zero power of two)"
+                "invalid {KECCAK_CACHE_ENTRIES_ENV}={trimmed:?}: {err} (expected a power of two >= {MIN_KECCAK_CACHE_ENTRIES})"
             )
         })?;
 
-        if !entries.is_power_of_two() {
+        if entries < MIN_KECCAK_CACHE_ENTRIES || !entries.is_power_of_two() {
             return Err(format!(
-                "invalid {KECCAK_CACHE_ENTRIES_ENV}={entries}: must be a non-zero power of two"
+                "invalid {KECCAK_CACHE_ENTRIES_ENV}={entries}: must be a power of two >= {MIN_KECCAK_CACHE_ENTRIES}"
             ));
         }
 
@@ -46,7 +50,8 @@ impl KeccakCache {
     ///
     /// ### Panics
     ///
-    /// Panics if [`KECCAK_CACHE_ENTRIES_ENV`] is set to an invalid or non-power-of-two value.
+    /// Panics if [`KECCAK_CACHE_ENTRIES_ENV`] is set to an invalid value or a value that is
+    /// not a power of two at least [`MIN_KECCAK_CACHE_ENTRIES`].
     pub fn configured_entries() -> usize {
         match std::env::var(KECCAK_CACHE_ENTRIES_ENV) {
             Ok(raw) => Self::parse_entries(Some(&raw)).unwrap_or_else(|err| panic!("{err}")),
@@ -62,12 +67,12 @@ impl KeccakCache {
     /// `keccak-cache-global` feature is enabled.
     ///
     /// Must be called before the first `keccak256` call in the process. No-op when the
-    /// `keccak-cache-global` feature is disabled.
+    /// `keccak-cache-global` feature is disabled (still validates [`KECCAK_CACHE_ENTRIES_ENV`]).
     ///
     /// ### Panics
     ///
-    /// Panics if the `keccak-cache-global` feature is enabled and either
-    /// [`KECCAK_CACHE_ENTRIES_ENV`] is invalid or the global cache was already initialized.
+    /// Panics if [`KECCAK_CACHE_ENTRIES_ENV`] is invalid or if the `keccak-cache-global`
+    /// feature is enabled and the global cache was already initialized.
     pub fn init_keccak_cache() {
         let entries = Self::configured_entries();
         #[cfg(feature = "keccak-cache-global")]
@@ -105,14 +110,16 @@ mod tests {
 
     #[test]
     fn parse_entries_accepts_powers_of_two() {
-        assert_eq!(KeccakCache::parse_entries(Some("1")), Ok(1));
+        assert_eq!(KeccakCache::parse_entries(Some("4")), Ok(4));
         assert_eq!(KeccakCache::parse_entries(Some("131072")), Ok(131_072));
         assert_eq!(KeccakCache::parse_entries(Some(" 1048576 ")), Ok(1_048_576));
     }
 
     #[test]
-    fn parse_entries_rejects_invalid_and_non_powers_of_two() {
+    fn parse_entries_rejects_invalid_too_small_and_non_powers_of_two() {
         assert!(KeccakCache::parse_entries(Some("0")).is_err());
+        assert!(KeccakCache::parse_entries(Some("1")).is_err());
+        assert!(KeccakCache::parse_entries(Some("2")).is_err());
         assert!(KeccakCache::parse_entries(Some("100")).is_err());
         assert!(KeccakCache::parse_entries(Some("-1")).is_err());
         assert!(KeccakCache::parse_entries(Some("abc")).is_err());

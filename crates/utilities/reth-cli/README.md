@@ -6,7 +6,7 @@ Reth-specific CLI utilities for Base execution layer binaries.
 
 - **`init_reth!`**: Initializes Reth's global version metadata for P2P identification and logging.
 - **`init_engine!`**: Sets Reth engine persistence defaults sized for 200ms blocks.
-- **`init_keccak_cache!`**: Sizes `alloy-primitives`'s global Keccak-256 cache to 524,288 entries (~64 `MiB`) by default, overridable via `BASE_KECCAK_CACHE_ENTRIES` (must be a non-zero power of two).
+- **`init_keccak_cache!`**: Sizes `alloy-primitives`'s global Keccak-256 cache to 524,288 entries (~64 `MiB`) by default, overridable via `BASE_KECCAK_CACHE_ENTRIES` (must be a power of two >= 4).
 - **Snapshot manifests**: Provides the Base-owned archive generator shared by the execution node's
   `snapshot-manifest` command and the snapshotter sidecar. Existing archives can be reused without
   recompression after verifying their uncompressed BLAKE3 hashes.
