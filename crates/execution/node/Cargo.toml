@@ -106,6 +106,7 @@ reth-node-builder = { workspace = true, features = ["test-utils"] }
 alloy-eips.workspace = true
 criterion = { workspace = true, features = ["html_reports"] }
 base-common-evm.workspace = true
+revm = { workspace = true, features = ["p256-aws-lc-rs"] }
 
 [[bench]]
 name = "provider"
