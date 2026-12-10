@@ -1193,7 +1193,7 @@ pub struct ArchiveWriterArgs {
     )]
     pub source_urls: Vec<String>,
 
-    /// Chain identity (`base` / `mainnet`, `base-sepolia` / `sepolia`, `zeronet`, `devnet`).
+    /// Chain identity (`base` / `mainnet`, `base-sepolia` / `sepolia`, `base-zeronet` / `zeronet`, `dev`).
     #[arg(long = "chain", default_value = "base", value_name = "CHAIN")]
     pub chain: String,
 
@@ -1350,22 +1350,14 @@ impl ArchiveWriterArgs {
         Ok(namespace.to_string())
     }
 
-    /// Resolves `--chain` into a [`BaseChainSpec`].
+    /// Resolves `--chain` into a [`BaseChainSpec`] via [`BaseChainSpec::parse_chain`].
     pub fn chain_spec(&self) -> Result<Arc<BaseChainSpec>, ArchiveError> {
-        let spec = match self.chain.as_str() {
-            "base" | "mainnet" | "base-mainnet" => BaseChainSpec::mainnet(),
-            "sepolia" | "base-sepolia" => BaseChainSpec::sepolia(),
-            "zeronet" | "base-zeronet" => BaseChainSpec::zeronet(),
-            "devnet" | "base-devnet" => BaseChainSpec::devnet(),
-            other => {
-                return Err(ArchiveError::InvalidConfig {
-                    reason: format!(
-                        "unsupported --chain {other:?}; expected base, base-sepolia, zeronet, or devnet"
-                    ),
-                });
-            }
-        };
-        Ok(Arc::new(spec))
+        BaseChainSpec::parse_chain(&self.chain).ok_or_else(|| ArchiveError::InvalidConfig {
+            reason: format!(
+                "unsupported --chain {:?}; expected base, mainnet, base-sepolia, sepolia, base-zeronet, zeronet, or dev",
+                self.chain
+            ),
+        })
     }
 
     /// Builds the expected [`ArchiveConfig`] for `chain_id` and `genesis_hash`.
