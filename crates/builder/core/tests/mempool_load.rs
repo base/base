@@ -1,10 +1,16 @@
 //! A starting copy loads its peers' pools. It admits the pool of every peer that serves it,
 //! page by page, skipping one that does not, and only then serves its own, so a starting copy
 //! never loads another starting one. A loaded copy loads again when a gap is reported to it, at
-//! most once per cooldown.
+//! most once per cooldown, and loads a peer that did not serve again after the cooldown.
 
 use core::{net::Ipv4Addr, time::Duration};
-use std::sync::Arc;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Instant,
+};
 
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, TxHash, U256, keccak256};
@@ -23,6 +29,11 @@ use base_mempool_actor::{Mempool, MempoolMode};
 use base_mempool_rpc::{
     InsertResponse, MempoolSnapshot, TransactionValidity, ValidatedTransaction, ValidityOperator,
     ValidityPredicate, WireVerdict,
+};
+use jsonrpsee::{
+    RpcModule,
+    server::{Server, ServerHandle},
+    types::ErrorObjectOwned,
 };
 use url::Url;
 
@@ -176,50 +187,84 @@ async fn a_loader_pages_every_peer_that_serves() -> eyre::Result<()> {
             checks,
             cooldown: MempoolLoader::RELOAD_COOLDOWN,
         };
-        async move { tokio::time::timeout(Duration::from_secs(30), loader.load()).await }
+        async move { tokio::time::timeout(Duration::from_secs(30), loader.load(&loader.peers)).await }
     };
 
     let silent = peer(get_available_port())?;
-    assert!(!load(vec![silent, peer(a_port)?]).await?, "the silent peer did not serve");
+    let failed = load(vec![silent.clone(), peer(a_port)?]).await?;
+    assert_eq!(failed, vec![silent], "the silent peer did not serve");
     let ready = Some(Status::Ready);
     assert_eq!(statuses(&pool, &on_a), vec![ready, ready, Some(Status::Parked), ready]);
     assert_eq!(statuses(&pool, &on_d), vec![None]);
 
-    assert!(load(vec![peer(a_port)?, peer(d_port)?]).await?);
+    assert!(load(vec![peer(a_port)?, peer(d_port)?]).await?.is_empty());
     assert_eq!(statuses(&pool, &on_d), vec![ready], "a peer after one that served is asked too");
     assert_eq!(statuses(&pool, &on_a), vec![ready; 4], "the union fills alice's gap");
     Ok(())
 }
 
-/// A load that a peer did not serve is done again after the cooldown, unasked, until every peer
-/// serves: here one stays silent, and what A takes in after the first load still arrives.
+/// A peer that serves `txs` as one page, counting its requests, after failing the first
+/// `fails` of them.
+struct FakePeer {
+    url: Url,
+    requests: Arc<AtomicUsize>,
+    _server: ServerHandle,
+}
+
+impl FakePeer {
+    async fn start(txs: Vec<ValidatedTransaction>, fails: usize) -> eyre::Result<Self> {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let mut module = RpcModule::new((Arc::clone(&requests), txs));
+        module.register_method("base_mempoolSnapshot", move |_, peer, _| {
+            if peer.0.fetch_add(1, Ordering::SeqCst) < fails {
+                return Err(ErrorObjectOwned::owned(-32000, "unavailable", None::<()>));
+            }
+            Ok(MempoolSnapshot { txs: peer.1.clone(), next: None })
+        })?;
+        let server = Server::builder().build("127.0.0.1:0").await?;
+        let url = format!("http://{}", server.local_addr()?).parse()?;
+        Ok(Self { url, requests, _server: server.start(module) })
+    }
+
+    fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+}
+
+/// The peers that did not serve a load are loaded again after the cooldown, unasked, and only
+/// they: a peer that served is not paged again until a reload is asked for.
 #[tokio::test]
-async fn a_load_a_peer_did_not_serve_is_done_again() -> eyre::Result<()> {
-    let a_port = get_available_port();
-    let (a, _) = copy(Vec::new(), Some(a_port)).await?;
-    let a_driver = a.driver().await?;
-    a_driver.build_new_block().await?;
+async fn a_peer_that_did_not_serve_is_loaded_again_alone() -> eyre::Result<()> {
     let (target, pool) = copy(Vec::new(), None).await?;
-    target.driver().await?.build_new_block().await?;
+    let driver = target.driver().await?;
+    driver.build_new_block().await?;
+    let missed = vec![wire(&driver, &funded_signer(), 0, Vec::new()).await];
+    let (serving, flaky) =
+        (FakePeer::start(Vec::new(), 0).await?, FakePeer::start(missed.clone(), 1).await?);
+    let cooldown = Duration::from_millis(500);
     let loader = MempoolLoader {
         mempool: pool.clone(),
-        peers: vec![peer(a_port)?, peer(get_available_port())?],
+        peers: vec![serving.url.clone(), flaky.url.clone()],
         checks: BuilderApiExtensionConfig::default(),
-        cooldown: Duration::from_secs(1),
+        cooldown,
     };
+    let started = Instant::now();
     let reloads = tokio::spawn(loader.run());
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    let missed = vec![wire(&a_driver, &funded_signer(), 0, Vec::new()).await];
-    assert!(holds(&a_driver, &missed).await?, "A holds it");
     for _ in 0..100 {
         if pool.len() == 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert_eq!(statuses(&pool, &missed), vec![Some(Status::Ready)], "loaded from the flaky peer");
+    assert!(started.elapsed() >= cooldown, "the second request waited for the cooldown");
+    tokio::time::sleep(2 * cooldown).await;
     reloads.abort();
-    assert_eq!(statuses(&pool, &missed), vec![Some(Status::Ready)], "loaded from A again");
+    assert_eq!(
+        (serving.requests(), flaky.requests()),
+        (1, 2),
+        "only the failed peer is asked again"
+    );
     Ok(())
 }
 
