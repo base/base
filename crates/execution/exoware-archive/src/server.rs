@@ -41,16 +41,16 @@ use tokio::{
 use tracing::{info, warn};
 
 use crate::{
-    ArchiveReader, ArchiveRequest, ArchiveSnapshot, ArchiveStore, BlockRangeRequest, BlockRequest,
-    BlockResponse, BlocksWithReceiptsResponse, CONTENT_TYPE_BINARY, ConcludeStateRequest,
-    DEFAULT_CACHE_BYTES, DEFAULT_NAMESPACE, DEFAULT_STORE_TIMEOUT, ExowareArchive, ExowareMetrics,
-    ExowareStore, HashRequest, LogsRequest, LogsResponse, MAX_BLOCKS_WITH_RECEIPTS,
+    ArchiveReader, ArchiveRequest, ArchiveStore, BlockRangeRequest, BlockRequest, BlockResponse,
+    BlocksWithReceiptsResponse, CONTENT_TYPE_BINARY, ConcludeStateRequest, DEFAULT_CACHE_BYTES,
+    DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_NAMESPACE, DEFAULT_STORE_TIMEOUT, ExowareArchive,
+    ExowareMetrics, ExowareStore, HashRequest, LogsRequest, LogsResponse, MAX_BLOCKS_WITH_RECEIPTS,
     MAX_PREFETCH_WINDOW_BLOCKS, MAX_PREFETCH_WINDOW_BYTES, MAX_REQUEST_BODY_BYTES,
     MAX_STATE_BATCH_KEYS, MAX_WILDCARD_LOG_BLOCKS, NoNodeState, OpenAttemptGuard, OpenStateRequest,
     OpenStateResponse, READER_TOKEN_ENV, ROUTE_BLOCK, ROUTE_BLOCKS_WITH_RECEIPTS, ROUTE_CONFIG,
     ROUTE_HEALTH, ROUTE_LOGS, ROUTE_STATE_CONCLUDE, ROUTE_STATE_OPEN, ROUTE_STATE_RESOLVE,
     ROUTE_TX_BY_HASH, ROUTE_TX_LOCATION, ReaderLimits, ResolveStateRequest, ResolveStateResponse,
-    SegmentMarker, StateLookupKey, StateLookupValue, StateSnapshot, StoreSession, TxByHashResponse,
+    StateLookupKey, StateLookupValue, StateSnapshot, StoreSession, TxByHashResponse,
     TxLocationResponse, WireError,
 };
 
@@ -85,6 +85,8 @@ pub struct ArchiveServerConfig {
     pub max_concurrent_requests: usize,
     /// Maximum accepted HTTP request body size in bytes.
     pub max_request_bytes: usize,
+    /// Maximum encoded HTTP response body size in bytes.
+    pub max_response_bytes: usize,
     /// Maximum changeset prefetch window bytes allowed on [`ROUTE_STATE_OPEN`].
     pub max_prefetch_bytes: usize,
     /// Maximum changeset prefetch blocks allowed on [`ROUTE_STATE_OPEN`].
@@ -103,6 +105,7 @@ impl fmt::Debug for ArchiveServerConfig {
             .field("retry_after", &self.retry_after)
             .field("max_concurrent_requests", &self.max_concurrent_requests)
             .field("max_request_bytes", &self.max_request_bytes)
+            .field("max_response_bytes", &self.max_response_bytes)
             .field("max_prefetch_bytes", &self.max_prefetch_bytes)
             .field("max_prefetch_blocks", &self.max_prefetch_blocks)
             .field("max_wildcard_log_blocks", &self.max_wildcard_log_blocks)
@@ -119,6 +122,7 @@ impl Default for ArchiveServerConfig {
             retry_after: DEFAULT_SERVER_RETRY_AFTER,
             max_concurrent_requests: DEFAULT_SERVER_MAX_CONCURRENT_REQUESTS,
             max_request_bytes: MAX_REQUEST_BODY_BYTES,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             max_prefetch_bytes: MAX_PREFETCH_WINDOW_BYTES,
             max_prefetch_blocks: MAX_PREFETCH_WINDOW_BLOCKS,
             max_wildcard_log_blocks: MAX_WILDCARD_LOG_BLOCKS,
@@ -310,6 +314,15 @@ impl<S: ArchiveStore> ArchiveServerState<S> {
         })
         .await;
         match outcome {
+            Ok(Ok(body)) if body.len() > self.config.max_response_bytes => {
+                Self::error_response(WireError::LimitExceeded {
+                    reason: format!(
+                        "response size {} exceeds {}-byte limit",
+                        body.len(),
+                        self.config.max_response_bytes
+                    ),
+                })
+            }
             Ok(Ok(body)) => Self::ok_response(body),
             Ok(Err(err)) => Self::error_response(err),
             Err(_) => Self::error_response(WireError::Store {
@@ -470,9 +483,17 @@ impl<S: ArchiveStore> ArchiveServer<S> {
                         ),
                     });
                 }
+                let max_response_bytes = state.config.max_response_bytes;
                 let blocks = state
                     .request(async |reader, request| {
-                        reader.raw_blocks_with_receipts_in(request, req.from, req.to).await
+                        reader
+                            .raw_blocks_with_receipts_in(
+                                request,
+                                req.from,
+                                req.to,
+                                max_response_bytes,
+                            )
+                            .await
                     })
                     .await
                     .map_err(WireError::from_archive)?;
@@ -566,9 +587,18 @@ impl<S: ArchiveStore> ArchiveServer<S> {
                     .map_err(|err| WireError::InvalidConfig { reason: err.to_string() })?;
                 let max_logs = req.max_logs.map(|m| usize::try_from(m).unwrap_or(usize::MAX));
                 let max_wildcard = state.config.max_wildcard_log_blocks;
+                let max_response_bytes = state.config.max_response_bytes;
                 let blocks = state
                     .request(async |reader, request| {
-                        reader.raw_logs_in(request, &req.filter, max_logs, max_wildcard).await
+                        reader
+                            .raw_logs_in(
+                                request,
+                                &req.filter,
+                                max_logs,
+                                max_wildcard,
+                                max_response_bytes,
+                            )
+                            .await
                     })
                     .await
                     .map_err(WireError::from_archive)?;
@@ -586,9 +616,13 @@ impl<S: ArchiveStore> ArchiveServer<S> {
             .handle(&headers, || async {
                 let req = OpenStateRequest::decode(&body)
                     .map_err(|err| WireError::InvalidConfig { reason: err.to_string() })?;
-                let prefetch_bytes =
-                    (req.prefetch_bytes as usize).min(state.config.max_prefetch_bytes);
-                let prefetch_blocks = req.prefetch_blocks.min(state.config.max_prefetch_blocks);
+                let prefetch_bytes = (req.prefetch_bytes as usize)
+                    .min(state.config.max_prefetch_bytes)
+                    .min(MAX_PREFETCH_WINDOW_BYTES);
+                let prefetch_blocks = req
+                    .prefetch_blocks
+                    .min(state.config.max_prefetch_blocks)
+                    .min(MAX_PREFETCH_WINDOW_BLOCKS);
                 let resp = state
                     .request(async |reader, request| {
                         let header = reader.raw_header_in(request, req.number).await?;
@@ -655,23 +689,16 @@ impl<S: ArchiveStore> ArchiveServer<S> {
                 let reader = state.reader().await.map_err(WireError::from_archive)?;
                 let values = match req.snapshot {
                     Some(snap) => {
-                        if snap.head_block != reader.config.last_block(snap.highest_segment) {
-                            return Err(WireError::InvalidConfig {
-                                reason: "state snapshot head_block does not match highest_segment"
-                                    .to_string(),
-                            });
-                        }
-                        let archive_snapshot = ArchiveSnapshot {
-                            highest_segment: snap.highest_segment,
-                            marker: SegmentMarker {
-                                last_hash: snap.head_hash,
-                                row_count: 0,
-                                digest: B256::ZERO,
-                            },
-                            earliest_segment: snap.earliest_segment,
-                        };
                         let request = reader
-                            .snapshot_request(archive_snapshot, snap.store_floor)
+                            .verified_snapshot_request(
+                                snap.highest_segment,
+                                snap.earliest_segment,
+                                snap.head_block,
+                                snap.head_hash,
+                                req.base,
+                                snap.store_floor,
+                            )
+                            .await
                             .map_err(WireError::from_archive)?;
                         let res = ArchiveServerState::resolve_keys(
                             reader.as_ref(),
@@ -734,8 +761,9 @@ impl<S: ArchiveStore> ArchiveServer<S> {
                 let req = ConcludeStateRequest::decode(&body)
                     .map_err(|err| WireError::InvalidConfig { reason: err.to_string() })?;
                 let reader = state.reader().await.map_err(WireError::from_archive)?;
+                let effective_floor = req.store_floor.max(reader.head_floor());
                 let request = ArchiveRequest {
-                    session: reader.archive.store.fixed_session(req.store_floor),
+                    session: reader.archive.store.fixed_session(effective_floor),
                     snapshot: None,
                     lowest_block: std::sync::atomic::AtomicU64::new(req.lowest_block),
                     segment_hashes: Mutex::default(),
@@ -818,18 +846,31 @@ pub struct ArchiveServerArgs {
     )]
     pub max_concurrent_requests: usize,
 
-    /// Maximum changeset prefetch window bytes allowed per `open_state` call.
+    /// Maximum encoded HTTP response body size in bytes.
+    #[arg(
+        long = "max-response-bytes",
+        default_value_t = DEFAULT_MAX_RESPONSE_BYTES,
+        value_parser = Self::parse_nonzero_usize,
+        value_name = "BYTES"
+    )]
+    pub max_response_bytes: usize,
+
+    /// Maximum changeset prefetch window bytes allowed per `open_state` call (capped at
+    /// [`MAX_PREFETCH_WINDOW_BYTES`]).
     #[arg(
         long = "max-prefetch-bytes",
         default_value_t = MAX_PREFETCH_WINDOW_BYTES,
+        value_parser = Self::parse_max_prefetch_bytes,
         value_name = "BYTES"
     )]
     pub max_prefetch_bytes: usize,
 
-    /// Maximum changeset prefetch window blocks allowed per `open_state` call.
+    /// Maximum changeset prefetch window blocks allowed per `open_state` call (capped at
+    /// [`MAX_PREFETCH_WINDOW_BLOCKS`]).
     #[arg(
         long = "max-prefetch-blocks",
         default_value_t = MAX_PREFETCH_WINDOW_BLOCKS,
+        value_parser = Self::parse_max_prefetch_blocks,
         value_name = "BLOCKS"
     )]
     pub max_prefetch_blocks: u64,
@@ -841,6 +882,24 @@ impl ArchiveServerArgs {
         let value: usize = raw.parse().map_err(|err| format!("invalid integer {raw:?}: {err}"))?;
         if value == 0 {
             return Err("value must be at least 1".to_string());
+        }
+        Ok(value)
+    }
+
+    /// Parses `--max-prefetch-bytes` bounded by [`MAX_PREFETCH_WINDOW_BYTES`].
+    pub fn parse_max_prefetch_bytes(raw: &str) -> Result<usize, String> {
+        let value: usize = raw.parse().map_err(|err| format!("invalid integer {raw:?}: {err}"))?;
+        if value > MAX_PREFETCH_WINDOW_BYTES {
+            return Err(format!("value must be at most {MAX_PREFETCH_WINDOW_BYTES}"));
+        }
+        Ok(value)
+    }
+
+    /// Parses `--max-prefetch-blocks` bounded by [`MAX_PREFETCH_WINDOW_BLOCKS`].
+    pub fn parse_max_prefetch_blocks(raw: &str) -> Result<u64, String> {
+        let value: u64 = raw.parse().map_err(|err| format!("invalid integer {raw:?}: {err}"))?;
+        if value > MAX_PREFETCH_WINDOW_BLOCKS {
+            return Err(format!("value must be at most {MAX_PREFETCH_WINDOW_BLOCKS}"));
         }
         Ok(value)
     }
@@ -901,6 +960,7 @@ impl ArchiveServerArgs {
             },
             request_timeout: self.request_timeout,
             max_concurrent_requests: self.max_concurrent_requests,
+            max_response_bytes: self.max_response_bytes,
             max_prefetch_bytes: self.max_prefetch_bytes,
             max_prefetch_blocks: self.max_prefetch_blocks,
             auth_token,
@@ -965,6 +1025,7 @@ impl Default for ArchiveServerArgs {
             cache_bytes: DEFAULT_CACHE_BYTES,
             store_connections: DEFAULT_SERVER_STORE_CONNECTIONS,
             max_concurrent_requests: DEFAULT_SERVER_MAX_CONCURRENT_REQUESTS,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             max_prefetch_bytes: MAX_PREFETCH_WINDOW_BYTES,
             max_prefetch_blocks: MAX_PREFETCH_WINDOW_BLOCKS,
         }
@@ -1044,6 +1105,18 @@ mod tests {
             ),
             (
                 vec!["--store-url", "http://127.0.0.1:8080", "--max-concurrent-requests", "0"],
+                ValueValidation,
+            ),
+            (
+                vec!["--store-url", "http://127.0.0.1:8080", "--max-response-bytes", "0"],
+                ValueValidation,
+            ),
+            (
+                vec!["--store-url", "http://127.0.0.1:8080", "--max-prefetch-blocks", "65"],
+                ValueValidation,
+            ),
+            (
+                vec!["--store-url", "http://127.0.0.1:8080", "--max-prefetch-bytes", "16777217"],
                 ValueValidation,
             ),
         ] {

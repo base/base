@@ -218,19 +218,20 @@ impl RemoteHttpClient {
         matches!(host, Some("localhost" | "127.0.0.1" | "[::1]" | "::1"))
     }
 
-    /// Reads a response body incrementally, failing immediately if total bytes exceed `limit`.
+    /// Reads a response body incrementally, failing immediately with
+    /// [`ArchiveError::LimitExceeded`] if total bytes exceed `limit`.
     async fn read_bounded_body(
         mut response: reqwest::Response,
-        domain: ArchiveDomain,
         limit: usize,
     ) -> Result<Bytes, ArchiveError> {
         if let Some(declared) = response.content_length()
             && declared > limit as u64
         {
-            return Err(ArchiveError::unavailable(
-                domain,
-                format!("remote response declares {declared} bytes, exceeding {limit}-byte limit"),
-            ));
+            return Err(ArchiveError::LimitExceeded {
+                reason: format!(
+                    "remote response declares {declared} bytes, exceeding {limit}-byte limit"
+                ),
+            });
         }
         let capacity = response
             .content_length()
@@ -241,10 +242,9 @@ impl RemoteHttpClient {
             ArchiveError::store("remote", ExowareStore::redact_userinfo(&err.to_string()))
         })? {
             if out.len().saturating_add(chunk.len()) > limit {
-                return Err(ArchiveError::unavailable(
-                    domain,
-                    format!("remote response exceeded {limit}-byte limit"),
-                ));
+                return Err(ArchiveError::LimitExceeded {
+                    reason: format!("remote response exceeded {limit}-byte limit"),
+                });
             }
             out.extend_from_slice(&chunk);
         }
@@ -258,7 +258,6 @@ impl RemoteHttpClient {
         method: Method,
         route: &str,
         body: Option<Bytes>,
-        domain: ArchiveDomain,
         deadline: Instant,
     ) -> Result<(Bytes, Version), (ArchiveError, bool)> {
         let client = &self.clients[self.next.fetch_add(1, Ordering::Relaxed) % self.clients.len()];
@@ -280,14 +279,13 @@ impl RemoteHttpClient {
             let status = response.status();
             let version = response.version();
             if status == StatusCode::OK {
-                let bytes = Self::read_bounded_body(response, domain, self.max_response_bytes)
+                let bytes = Self::read_bounded_body(response, self.max_response_bytes)
                     .await
                     .map_err(|err| (err, false))?;
                 return Ok((bytes, version));
             }
-            let err_bytes = Self::read_bounded_body(response, domain, MAX_ERROR_BODY_BYTES)
-                .await
-                .unwrap_or_default();
+            let err_bytes =
+                Self::read_bounded_body(response, MAX_ERROR_BODY_BYTES).await.unwrap_or_default();
             if let Ok(wire_err) = WireError::decode(&err_bytes) {
                 return Err(wire_err.into_archive());
             }
@@ -311,10 +309,9 @@ impl RemoteHttpClient {
         method: Method,
         route: &str,
         body: Option<Bytes>,
-        domain: ArchiveDomain,
         deadline: Instant,
     ) -> Result<Bytes, (ArchiveError, bool)> {
-        self.call_with_version(method, route, body, domain, deadline).await.map(|(bytes, _)| bytes)
+        self.call_with_version(method, route, body, deadline).await.map(|(bytes, _)| bytes)
     }
 }
 
@@ -449,13 +446,7 @@ impl RemoteStateSession {
         };
         let body = self
             .client
-            .call(
-                Method::POST,
-                ROUTE_STATE_RESOLVE,
-                Some(req.encode()),
-                ArchiveDomain::StateHistory,
-                self.deadline,
-            )
+            .call(Method::POST, ROUTE_STATE_RESOLVE, Some(req.encode()), self.deadline)
             .await
             .map_err(|(err, _)| err)?;
         let resp = ResolveStateResponse::decode(&body)
@@ -628,13 +619,7 @@ impl ArchiveStateSession for RemoteStateSession {
                 store_floor: self.snapshot.store_floor,
             };
             self.client
-                .call(
-                    Method::POST,
-                    ROUTE_STATE_CONCLUDE,
-                    Some(req.encode()),
-                    ArchiveDomain::Marker,
-                    self.deadline,
-                )
+                .call(Method::POST, ROUTE_STATE_CONCLUDE, Some(req.encode()), self.deadline)
                 .await
                 .map_err(|(err, _)| err)?;
         }
@@ -822,7 +807,7 @@ impl RemoteHistoryReader {
                 let result = async {
                     let raw = self
                         .client
-                        .call(Method::GET, ROUTE_CONFIG, None, ArchiveDomain::Config, deadline)
+                        .call(Method::GET, ROUTE_CONFIG, None, deadline)
                         .await
                         .map_err(|(err, _)| err)?;
                     let config = ArchiveConfig::decode(&raw).map_err(Self::integrity)?;
@@ -965,13 +950,7 @@ impl RemoteHistoryReader {
         };
         let raw = self
             .client
-            .call(
-                Method::POST,
-                ROUTE_STATE_RESOLVE,
-                Some(req.encode()),
-                ArchiveDomain::StateHistory,
-                deadline,
-            )
+            .call(Method::POST, ROUTE_STATE_RESOLVE, Some(req.encode()), deadline)
             .await
             .map_err(|(err, _)| err)?;
         let resp = ResolveStateResponse::decode(&raw).map_err(Self::integrity)?;
@@ -1064,13 +1043,7 @@ impl HistoryReader for RemoteHistoryReader {
             self.config(deadline).await?;
             let raw = self
                 .client
-                .call(
-                    Method::POST,
-                    ROUTE_BLOCK,
-                    Some(BlockRequest { number }.encode()),
-                    ArchiveDomain::Body,
-                    deadline,
-                )
+                .call(Method::POST, ROUTE_BLOCK, Some(BlockRequest { number }.encode()), deadline)
                 .await
                 .map_err(|(err, _)| err)?;
             let resp = BlockResponse::decode(&raw).map_err(Self::integrity)?;
@@ -1098,7 +1071,6 @@ impl HistoryReader for RemoteHistoryReader {
                     Method::POST,
                     ROUTE_BLOCKS_WITH_RECEIPTS,
                     Some(BlockRangeRequest { from, to }.encode()),
-                    ArchiveDomain::Receipts,
                     deadline,
                 )
                 .await
@@ -1163,13 +1135,7 @@ impl HistoryReader for RemoteHistoryReader {
         }
         let raw = match self
             .client
-            .call(
-                Method::POST,
-                ROUTE_TX_BY_HASH,
-                Some(HashRequest { hash }.encode()),
-                ArchiveDomain::TxHash,
-                deadline,
-            )
+            .call(Method::POST, ROUTE_TX_BY_HASH, Some(HashRequest { hash }.encode()), deadline)
             .await
         {
             Ok(raw) => raw,
@@ -1213,13 +1179,7 @@ impl HistoryReader for RemoteHistoryReader {
         }
         let raw = match self
             .client
-            .call(
-                Method::POST,
-                ROUTE_TX_LOCATION,
-                Some(HashRequest { hash }.encode()),
-                ArchiveDomain::TxHash,
-                deadline,
-            )
+            .call(Method::POST, ROUTE_TX_LOCATION, Some(HashRequest { hash }.encode()), deadline)
             .await
         {
             Ok(raw) => raw,
@@ -1279,13 +1239,7 @@ impl HistoryReader for RemoteHistoryReader {
             };
             let raw = self
                 .client
-                .call(
-                    Method::POST,
-                    ROUTE_LOGS,
-                    Some(req.encode()),
-                    ArchiveDomain::LogIndex,
-                    deadline,
-                )
+                .call(Method::POST, ROUTE_LOGS, Some(req.encode()), deadline)
                 .await
                 .map_err(|(err, _)| err)?;
             let resp = LogsResponse::decode(&raw).map_err(Self::integrity)?;
@@ -1524,13 +1478,7 @@ impl HistoryReader for RemoteHistoryReader {
             };
             let raw = self
                 .client
-                .call(
-                    Method::POST,
-                    ROUTE_STATE_OPEN,
-                    Some(req.encode()),
-                    ArchiveDomain::StateHistory,
-                    deadline,
-                )
+                .call(Method::POST, ROUTE_STATE_OPEN, Some(req.encode()), deadline)
                 .await
                 .map_err(|(err, _)| err)?;
             let resp = OpenStateResponse::decode(&raw).map_err(Self::integrity)?;
@@ -1714,7 +1662,6 @@ mod tests {
                     Method::GET,
                     ROUTE_CONFIG,
                     None,
-                    ArchiveDomain::Config,
                     Instant::now() + Duration::from_secs(5),
                 )
                 .await
@@ -2014,11 +1961,9 @@ mod tests {
                 reader.block(7).await,
                 Err(ArchiveError::Unavailable { domain: ArchiveDomain::Header, .. })
             ));
-            // 4. Oversized response aborted before buffering past max_response_bytes.
-            assert!(matches!(
-                reader.block(8).await,
-                Err(ArchiveError::Unavailable { domain: ArchiveDomain::Body, .. })
-            ));
+            // 4. Oversized response aborted before buffering past max_response_bytes as
+            // `LimitExceeded` (mapped to INVALID_PARAMS, not a 4444 integrity fault).
+            assert!(matches!(reader.block(8).await, Err(ArchiveError::LimitExceeded { .. })));
             // 5. Forged tx locator pointing at a different tx fails closed (`HashLookup::Failed`).
             assert!(matches!(
                 reader.transaction_by_hash(B256::repeat_byte(0xAA)).await,
@@ -2114,6 +2059,188 @@ mod tests {
                 ),
                 "conclude must fail with Pruned after retention moves past segment 0"
             );
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    /// A malicious `/v1/state/resolve` caller sending a forged `StateSnapshot` past the
+    /// published archive head or with a mismatched tip hash is rejected before reading or
+    /// populating the shared `ReadCache`, so later published segments still resolve truthfully.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forged_future_snapshot_rejected_and_does_not_poison_read_cache() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture_config(&fixture, TEST_N, 0, None);
+            let archive = sim.archive("remote-poison/", &config).await;
+            // Publish only segments 0..=2 (blocks 0..=23). `contracts[1]` `SPARSE_SLOT`
+            // changes at blocks 8, 12, 31 (seg 3), and 32 (seg 4); value at block 15 is 12.
+            publish_through(&archive, &fixture, config, 2).await;
+
+            let standalone = Arc::new(
+                ArchiveReader::open(
+                    archive.clone(),
+                    fixture.verifier(),
+                    Arc::new(NoNodeState),
+                    fixture.chain_spec.chain.id(),
+                    fixture.blocks[0].hash(),
+                    ReaderLimits { head_ttl: Duration::ZERO, ..Default::default() },
+                )
+                .await
+                .expect("standalone opens"),
+            );
+            let server = ArchiveServer::new(standalone, ArchiveServerConfig::default());
+            let (url, _task) = spawn_router(server.router()).await;
+
+            let client =
+                RemoteHttpClient::connect(&url, &RemoteReaderOptions::default()).expect("client");
+            let deadline = Instant::now() + Duration::from_secs(5);
+
+            // 1. Forged future `highest_segment = 4` (archive head is 2) must be rejected.
+            let forged_future = ResolveStateRequest {
+                snapshot: Some(StateSnapshot {
+                    highest_segment: 4,
+                    head_block: config.last_block(4),
+                    head_hash: fixture.blocks[config.last_block(4) as usize].hash(),
+                    earliest_segment: 0,
+                    store_floor: None,
+                }),
+                fresh: false,
+                base: 15,
+                account_frontier: 15,
+                storage_frontier: 15,
+                keys: vec![StateLookupKey::Storage(fixture.contracts[1], SPARSE_SLOT)],
+            };
+            let err = client
+                .call(Method::POST, ROUTE_STATE_RESOLVE, Some(forged_future.encode()), deadline)
+                .await
+                .expect_err("forged future snapshot must be rejected");
+            assert!(
+                matches!(err.0, ArchiveError::InvalidConfig { .. }),
+                "expected InvalidConfig for future snapshot, got {:?}",
+                err.0
+            );
+
+            // 2. Forged live-tip `head_hash` at `highest_segment = 2` must also be rejected.
+            let forged_hash = ResolveStateRequest {
+                snapshot: Some(StateSnapshot {
+                    highest_segment: 2,
+                    head_block: config.last_block(2),
+                    head_hash: B256::repeat_byte(0xFF),
+                    earliest_segment: 0,
+                    store_floor: None,
+                }),
+                fresh: false,
+                base: 15,
+                account_frontier: 15,
+                storage_frontier: 15,
+                keys: vec![StateLookupKey::Storage(fixture.contracts[1], SPARSE_SLOT)],
+            };
+            let err = client
+                .call(Method::POST, ROUTE_STATE_RESOLVE, Some(forged_hash.encode()), deadline)
+                .await
+                .expect_err("forged tip head_hash must be rejected");
+            assert!(
+                matches!(err.0, ArchiveError::InvalidConfig { .. }),
+                "expected InvalidConfig for mismatched tip head_hash, got {:?}",
+                err.0
+            );
+
+            // Now publish segments 3..=4 (containing the real changes at blocks 31 and 32).
+            publish_through(&archive, &fixture, config, 4).await;
+
+            // An honest remote reader must resolve `SPARSE_SLOT` at block 15 to 12 (the
+            // before-value recorded in segment 3), proving the shared `ReadCache` was not
+            // poisoned with an empty `KeyPostings { to: 4 }` entry.
+            let reader = RemoteHistoryReader::connect(
+                &url,
+                Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                fixture.verifier(),
+                fixture.chain_spec.chain.id(),
+                fixture.blocks[0].hash(),
+                RemoteReaderOptions {
+                    retry_after: Duration::ZERO,
+                    ..RemoteReaderOptions::default()
+                },
+            )
+            .expect("reader builds");
+            assert_eq!(
+                reader.storage_at(fixture.contracts[1], SPARSE_SLOT, 15).await.unwrap(),
+                U256::from(12),
+                "honest read after later segments publish must not see poisoned cache"
+            );
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    /// Server-side `max_response_bytes` aborts oversized `blocks_with_receipts` and `logs`
+    /// queries early with `ArchiveError::LimitExceeded` (rather than buffering unbounded rows or
+    /// surfacing a `4444` integrity fault).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_response_size_cap_returns_limit_exceeded() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture_config(&fixture, TEST_N, 0, None);
+            let archive = sim.archive("remote-cap/", &config).await;
+            publish_through(&archive, &fixture, config, 2).await;
+
+            let standalone = Arc::new(
+                ArchiveReader::open(
+                    archive.clone(),
+                    fixture.verifier(),
+                    Arc::new(NoNodeState),
+                    fixture.chain_spec.chain.id(),
+                    fixture.blocks[0].hash(),
+                    ReaderLimits::default(),
+                )
+                .await
+                .expect("standalone opens"),
+            );
+            // Large enough for `/v1/config` (57 bytes), small enough to trip on multi-block reads.
+            let server = ArchiveServer::new(
+                standalone,
+                ArchiveServerConfig { max_response_bytes: 512, ..ArchiveServerConfig::default() },
+            );
+            let (url, _task) = spawn_router(server.router()).await;
+
+            let reader = RemoteHistoryReader::connect(
+                &url,
+                Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                fixture.verifier(),
+                fixture.chain_spec.chain.id(),
+                fixture.blocks[0].hash(),
+                RemoteReaderOptions {
+                    retry_after: Duration::ZERO,
+                    ..RemoteReaderOptions::default()
+                },
+            )
+            .expect("reader builds");
+
+            assert!(matches!(
+                reader.blocks_with_receipts(1, 10).await,
+                Err(ArchiveError::LimitExceeded { .. })
+            ));
+            assert!(matches!(
+                reader.logs(&LogFilter { from: 1, to: 10, ..Default::default() }, None).await,
+                Err(ArchiveError::LimitExceeded { .. })
+            ));
+            assert!(matches!(
+                reader
+                    .logs(
+                        &LogFilter {
+                            from: 1,
+                            to: 20,
+                            addresses: vec![fixture.contracts[0]],
+                            topics: Default::default(),
+                        },
+                        None,
+                    )
+                    .await,
+                Err(ArchiveError::LimitExceeded { .. })
+            ));
         })
         .await
         .expect("test timed out");

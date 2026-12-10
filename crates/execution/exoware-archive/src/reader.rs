@@ -358,6 +358,77 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         }
     }
 
+    /// Verifies a client-supplied remote state snapshot against the server's published head
+    /// (using the cached head fast path and refreshing once if `highest_segment` is newer) and
+    /// builds a pinned [`ArchiveRequest`] whose session floor is at least the server's observed
+    /// head floor.
+    ///
+    /// Rejects future `highest_segment`, mismatched head hashes at the live tip, pruned snapshots,
+    /// and downgraded floors so remote callers cannot poison the shared [`ReadCache`].
+    pub async fn verified_snapshot_request(
+        &self,
+        highest_segment: u64,
+        earliest_segment: u64,
+        head_block: u64,
+        head_hash: B256,
+        base: u64,
+        floor: Option<u64>,
+    ) -> Result<ArchiveRequest<S::Session>, ArchiveError> {
+        let valid_layout = highest_segment
+            .checked_add(1)
+            .and_then(|next| next.checked_mul(self.config.blocks_per_segment))
+            .is_some();
+        if !valid_layout
+            || head_block != self.config.last_block(highest_segment)
+            || earliest_segment > highest_segment
+            || earliest_segment != self.config.earliest_segment(Some(highest_segment))
+        {
+            return Err(ArchiveError::InvalidConfig {
+                reason: "state snapshot does not match archive segment bounds".to_string(),
+            });
+        }
+        let mut current = self.begin().await?;
+        let needs_refresh =
+            current.snapshot.is_none_or(|head| head.highest_segment < highest_segment);
+        if needs_refresh && current.cached_head {
+            current = self.begin_fresh().await?;
+        }
+        let Some(head) = current.snapshot else {
+            return Err(ArchiveError::InvalidConfig {
+                reason: "state snapshot highest_segment exceeds empty archive".to_string(),
+            });
+        };
+        if highest_segment > head.highest_segment {
+            return Err(ArchiveError::InvalidConfig {
+                reason: format!(
+                    "state snapshot highest_segment {highest_segment} exceeds published archive head {}",
+                    head.highest_segment
+                ),
+            });
+        }
+        if highest_segment == head.highest_segment && head_hash != head.marker.last_hash {
+            return Err(ArchiveError::InvalidConfig {
+                reason: "state snapshot head_hash does not match published archive head"
+                    .to_string(),
+            });
+        }
+        let earliest_block = self.config.first_block(head.earliest_segment);
+        if highest_segment < head.earliest_segment {
+            return Err(ArchiveError::Pruned { block: head_block, earliest: earliest_block });
+        }
+        if base < earliest_block {
+            return Err(ArchiveError::Pruned { block: base, earliest: earliest_block });
+        }
+        let server_floor = current.session.observed().max(self.head_floor());
+        let effective_floor = floor.max(server_floor);
+        let snapshot = ArchiveSnapshot {
+            highest_segment,
+            marker: SegmentMarker { last_hash: head_hash, row_count: 0, digest: B256::ZERO },
+            earliest_segment,
+        };
+        self.snapshot_request(snapshot, effective_floor)
+    }
+
     /// Reconstructs a pinned request from a previously returned [`ArchiveSnapshot`] and optional
     /// store floor (used by stateless remote state sessions). Validates that the snapshot matches
     /// this archive's config layout and does not overflow block arithmetic.
@@ -1871,87 +1942,119 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
     /// Reads raw canonical header, body, and receipt rows for blocks `first..=last` without
     /// consulting [`Self::node`], attaching `(senders, account_changes)` on Regolith-window blocks
     /// with deposit receipts so remote callers can verify them locally.
+    ///
+    /// Fetches blocks in bounded chunks and fails early with [`ArchiveError::LimitExceeded`] once
+    /// accumulated encoded response bytes exceed `max_response_bytes`.
     pub async fn raw_blocks_with_receipts_in(
         &self,
         request: &ArchiveRequest<S::Session>,
         first: u64,
         last: u64,
+        max_response_bytes: usize,
     ) -> Result<Vec<RawBlockWithReceiptsRows>, ArchiveError> {
         if first > last {
             return Err(ArchiveError::LimitExceeded { reason: "from is above to".to_string() });
         }
         self.check_range(request, first)?;
         self.check_range(request, last)?;
-        let (headers, bodies, receipts) = tokio::try_join!(
-            self.block_range_in(request, Family::Header, first, last),
-            self.block_range_in(request, Family::Body, first, last),
-            self.block_range_in(request, Family::Receipts, first, last),
-        )?;
-        let mut out = Vec::with_capacity((last - first + 1) as usize);
-        for (number, ((header_row, body_row), receipts_row)) in
-            (first..=last).zip(headers.into_iter().zip(bodies).zip(receipts))
-        {
-            for (family, found) in [
-                (Family::Header, header_row.0),
-                (Family::Body, body_row.0),
-                (Family::Receipts, receipts_row.0),
-            ] {
-                if found != number {
-                    return Err(ArchiveError::unavailable(
-                        family.domain(),
-                        format!("row for block {number} is missing"),
-                    ));
+        let total = last - first + 1;
+        let mut out = Vec::with_capacity(total.min(LOG_BLOCKS_PER_READ as u64) as usize);
+        let mut encoded_bytes = 5usize; // version (1) + vec len (4)
+        let mut chunk_start = first;
+        while chunk_start <= last {
+            let chunk_end = last.min(chunk_start.saturating_add(LOG_BLOCKS_PER_READ as u64 - 1));
+            let chunk_len = chunk_end - chunk_start + 1;
+            let (headers, bodies, receipts) = tokio::try_join!(
+                self.block_range_in(request, Family::Header, chunk_start, chunk_end),
+                self.block_range_in(request, Family::Body, chunk_start, chunk_end),
+                self.block_range_in(request, Family::Receipts, chunk_start, chunk_end),
+            )?;
+            let mut count = 0u64;
+            for (number, ((header_row, body_row), receipts_row)) in
+                (chunk_start..=chunk_end).zip(headers.into_iter().zip(bodies).zip(receipts))
+            {
+                for (family, found) in [
+                    (Family::Header, header_row.0),
+                    (Family::Body, body_row.0),
+                    (Family::Receipts, receipts_row.0),
+                ] {
+                    if found != number {
+                        return Err(ArchiveError::unavailable(
+                            family.domain(),
+                            format!("row for block {number} is missing"),
+                        ));
+                    }
                 }
-            }
-            let header = BlockCodec::decode_header(&header_row.1).map_err(Self::integrity)?;
-            let regolith_proof = if self.verifier.deposit_nonce_uncovered(header.timestamp) {
-                let decoded_receipts =
-                    BlockCodec::decode_receipts(&receipts_row.1).map_err(Self::integrity)?;
-                if decoded_receipts.iter().any(|r| matches!(r, BaseReceipt::Deposit(_))) {
-                    let mut values = request
-                        .session
-                        .get_many(&[
-                            ArchiveKey::block(Family::Senders, number),
-                            ArchiveKey::block(Family::AccountChanges, number),
-                        ])
-                        .await?
-                        .into_iter();
-                    let session = &request.session;
-                    let (senders, changes) = tokio::try_join!(
-                        Self::require_block_row(
-                            session,
-                            values.next().flatten(),
-                            Family::Senders,
-                            number
-                        ),
-                        Self::require_block_row(
-                            session,
-                            values.next().flatten(),
-                            Family::AccountChanges,
-                            number
-                        ),
-                    )?;
-                    Some((senders, changes))
+                let header = BlockCodec::decode_header(&header_row.1).map_err(Self::integrity)?;
+                let regolith_proof = if self.verifier.deposit_nonce_uncovered(header.timestamp) {
+                    let decoded_receipts =
+                        BlockCodec::decode_receipts(&receipts_row.1).map_err(Self::integrity)?;
+                    if decoded_receipts.iter().any(|r| matches!(r, BaseReceipt::Deposit(_))) {
+                        let mut values = request
+                            .session
+                            .get_many(&[
+                                ArchiveKey::block(Family::Senders, number),
+                                ArchiveKey::block(Family::AccountChanges, number),
+                            ])
+                            .await?
+                            .into_iter();
+                        let session = &request.session;
+                        let (senders, changes) = tokio::try_join!(
+                            Self::require_block_row(
+                                session,
+                                values.next().flatten(),
+                                Family::Senders,
+                                number
+                            ),
+                            Self::require_block_row(
+                                session,
+                                values.next().flatten(),
+                                Family::AccountChanges,
+                                number
+                            ),
+                        )?;
+                        Some((senders, changes))
+                    } else {
+                        None
+                    }
                 } else {
                     None
+                };
+                // Wire size: number (8) + 3 length-prefixed blobs (12) + regolith flag (1) +
+                // optional 2 length-prefixed blobs (8).
+                let regolith_len =
+                    regolith_proof.as_ref().map_or(0, |(s, c)| 8 + s.len() + c.len());
+                let item_bytes = 21usize
+                    .saturating_add(header_row.1.len())
+                    .saturating_add(body_row.1.len())
+                    .saturating_add(receipts_row.1.len())
+                    .saturating_add(regolith_len);
+                encoded_bytes = encoded_bytes.saturating_add(item_bytes);
+                if encoded_bytes > max_response_bytes {
+                    return Err(ArchiveError::LimitExceeded {
+                        reason: format!(
+                            "blocks-with-receipts response exceeds {max_response_bytes}-byte limit"
+                        ),
+                    });
                 }
-            } else {
-                None
-            };
-            out.push(RawBlockWithReceiptsRows {
-                number,
-                header: header_row.1,
-                body: body_row.1,
-                receipts: receipts_row.1,
-                regolith_proof,
-            });
-        }
-        if out.len() as u64 != last - first + 1 {
-            let missing = first + out.len() as u64;
-            return Err(ArchiveError::unavailable(
-                ArchiveDomain::Header,
-                format!("rows for block {missing} are missing"),
-            ));
+                out.push(RawBlockWithReceiptsRows {
+                    number,
+                    header: header_row.1,
+                    body: body_row.1,
+                    receipts: receipts_row.1,
+                    regolith_proof,
+                });
+                count += 1;
+            }
+            if count != chunk_len {
+                let missing = chunk_start + count;
+                return Err(ArchiveError::unavailable(
+                    ArchiveDomain::Header,
+                    format!("rows for block {missing} are missing"),
+                ));
+            }
+            let Some(next) = chunk_end.checked_add(1) else { break };
+            chunk_start = next;
         }
         Ok(out)
     }
@@ -1961,13 +2064,15 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
     /// For wildcard filters, returns every block in `filter.from..=filter.to` (header-only when
     /// `logs_bloom == 0`, full `(header, body, receipts)` otherwise) up to `max_wildcard_blocks`,
     /// so remote callers verify every header's bloom locally. For indexed filters, resolves
-    /// postings locally and returns only blocks with at least one matching log.
+    /// postings locally and returns only blocks with at least one matching log. Fails early with
+    /// [`ArchiveError::LimitExceeded`] once accumulated response bytes exceed `max_response_bytes`.
     pub async fn raw_logs_in(
         &self,
         request: &ArchiveRequest<S::Session>,
         filter: &LogFilter,
         max_logs: Option<usize>,
         max_wildcard_blocks: u64,
+        max_response_bytes: usize,
     ) -> Result<Vec<RawLogBlockRows>, ArchiveError> {
         if filter.from > filter.to {
             return Err(ArchiveError::LimitExceeded { reason: "from is above to".to_string() });
@@ -1984,7 +2089,15 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
             });
         }
         if filter.is_wildcard() {
-            return self.raw_wildcard_logs_in(request, filter, max_logs, max_wildcard_blocks).await;
+            return self
+                .raw_wildcard_logs_in(
+                    request,
+                    filter,
+                    max_logs,
+                    max_wildcard_blocks,
+                    max_response_bytes,
+                )
+                .await;
         }
         let candidates = self.posting_candidates(request, filter).await?;
         if candidates.len() > self.limits.max_log_candidates {
@@ -2003,6 +2116,7 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         let mut chunks = futures::stream::iter(reads).buffered(LOG_CHUNKS_IN_FLIGHT);
         let mut out = Vec::new();
         let mut matched = 0usize;
+        let mut encoded_bytes = 5usize; // version (1) + vec len (4)
         while let Some(chunk) = chunks.next().await {
             for (block, count) in chunk? {
                 matched = matched.saturating_add(count);
@@ -2010,6 +2124,16 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
                     && matched > max
                 {
                     return Err(ArchiveError::TooManyLogs { max, crossing: block.number });
+                }
+                let item_bytes = 13usize
+                    .saturating_add(block.header.len())
+                    .saturating_add(block.body.as_ref().map_or(0, |b| 4 + b.len()))
+                    .saturating_add(block.receipts.as_ref().map_or(0, |r| 4 + r.len()));
+                encoded_bytes = encoded_bytes.saturating_add(item_bytes);
+                if encoded_bytes > max_response_bytes {
+                    return Err(ArchiveError::LimitExceeded {
+                        reason: format!("logs response exceeds {max_response_bytes}-byte limit"),
+                    });
                 }
                 out.push(block);
             }
@@ -2024,6 +2148,7 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         filter: &LogFilter,
         max_logs: Option<usize>,
         max_wildcard_blocks: u64,
+        max_response_bytes: usize,
     ) -> Result<Vec<RawLogBlockRows>, ArchiveError> {
         let total_span = filter.to.saturating_sub(filter.from).saturating_add(1);
         if total_span > max_wildcard_blocks {
@@ -2034,6 +2159,7 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
         let mut out = Vec::new();
         let mut non_empty_candidates = 0usize;
         let mut matched = 0usize;
+        let mut encoded_bytes = 5usize; // version (1) + vec len (4)
         let mut start = filter.from;
         while start <= filter.to {
             let end = filter.to.min(start.saturating_add(HEADER_PAGE - 1));
@@ -2061,6 +2187,12 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
                         format!("row for block {number} holds header {}", header.number),
                     ));
                 }
+                encoded_bytes = encoded_bytes.saturating_add(13 + raw_header.len());
+                if encoded_bytes > max_response_bytes {
+                    return Err(ArchiveError::LimitExceeded {
+                        reason: format!("logs response exceeds {max_response_bytes}-byte limit"),
+                    });
+                }
                 let has_logs = header.logs_bloom != Bloom::ZERO;
                 if has_logs {
                     non_empty_candidates += 1;
@@ -2084,6 +2216,17 @@ impl<S: ArchiveStore, N: NodeState + ?Sized> ArchiveReader<S, N> {
             let mut body_stream = futures::stream::iter(body_reads).buffered(LOG_CHUNKS_IN_FLIGHT);
             while let Some(chunk) = body_stream.next().await {
                 for (number, body, receipts) in chunk? {
+                    encoded_bytes = encoded_bytes
+                        .saturating_add(8)
+                        .saturating_add(body.len())
+                        .saturating_add(receipts.len());
+                    if encoded_bytes > max_response_bytes {
+                        return Err(ArchiveError::LimitExceeded {
+                            reason: format!(
+                                "logs response exceeds {max_response_bytes}-byte limit"
+                            ),
+                        });
+                    }
                     fetched.insert(number, (body, receipts));
                 }
             }
