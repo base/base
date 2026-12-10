@@ -206,6 +206,7 @@ impl BaseNodeExtension for ArchiveExtension {
                     executor,
                     budgets: rpc_backend.execution_budgets(),
                     negative_tx_hashes: Arc::clone(&negative_tx_hashes),
+                    lookup_pruning,
                 }))
                 .map_err(|_| eyre::eyre!("pruned history hook already installed"))?;
             info!(backend = rpc_backend.name(), "starting archive-backed eth RPC");

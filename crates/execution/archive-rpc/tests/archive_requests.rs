@@ -156,10 +156,13 @@ async fn counted(client: &RpcClient, method: &'static str, params: Value) -> (Va
     (value, archive_requests() - before)
 }
 
-/// Every archive-routed `eth_` method at block 1 (number-addressed), over state, bodies,
-/// receipts, and fee history.
-fn routed_requests() -> Vec<(&'static str, Value)> {
+/// Every archive-routed `eth_`, `debug_`, and `trace_` method at block 1, over state, bodies,
+/// receipts, fee history, calls, and traces.
+fn routed_requests(deposit: B256) -> Vec<(&'static str, Value)> {
     let alice = base_test_utils::Account::Alice.address();
+    // `L1Block.number()`, which reads the contract's storage.
+    let l1_number =
+        json!({ "to": "0x4200000000000000000000000000000000000015", "input": "0x8381f58a" });
     vec![
         ("eth_getBlockByNumber", json!(["0x1", true])),
         ("eth_getBlockReceipts", json!(["0x1"])),
@@ -171,6 +174,14 @@ fn routed_requests() -> Vec<(&'static str, Value)> {
         // Starts at genesis (block 0) so reth's in-memory FeeHistoryCache (whose lower bound
         // starts at block 1) misses and forces the block/receipt path.
         ("eth_feeHistory", json!(["0x2", "0x1", [10.0, 50.0, 90.0]])),
+        ("eth_call", json!([l1_number, "0x1"])),
+        (
+            "eth_callMany",
+            json!([[{ "transactions": [l1_number] }], { "blockNumber": "0x1", "transactionIndex": 1 }]),
+        ),
+        ("trace_block", json!(["0x1"])),
+        ("debug_traceBlockByNumber", json!(["0x1", {}])),
+        ("debug_traceTransaction", json!([deposit, {}])),
     ]
 }
 
@@ -230,10 +241,11 @@ async fn block_reads_over_pruned_bodies_make_one_archive_request() {
                 .await
                 .expect("deposit block");
         }
+        let deposit = alloy_primitives::keccak256(l1_info_deposit(1));
         let (unpruned, requests) = counted_block(&client, 1, true).await;
         assert_eq!(requests, 0, "a retained block makes no archive request");
         let mut retained = Vec::new();
-        for (method, params) in routed_requests() {
+        for (method, params) in routed_requests(deposit) {
             let (value, requests) = counted(&client, method, params.clone()).await;
             assert!(
                 value.get("code").is_none() && !value.is_null(),
@@ -258,7 +270,7 @@ async fn block_reads_over_pruned_bodies_make_one_archive_request() {
         let (archived, requests) = counted_block(&client, 1, true).await;
         assert_eq!(archived, unpruned, "the archive serves block 1 with every deposit field");
         assert_eq!(requests, 1, "full = true over pruned bodies makes one archive request");
-        for ((method, params), before) in routed_requests().into_iter().zip(&retained) {
+        for ((method, params), before) in routed_requests(deposit).into_iter().zip(&retained) {
             let (value, requests) = counted(&client, method, params.clone()).await;
             assert_eq!(
                 &value, before,
