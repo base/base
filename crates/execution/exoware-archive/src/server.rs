@@ -11,6 +11,7 @@ use std::{
     future::Future,
     hint::black_box,
     net::SocketAddr,
+    pin::pin,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -21,12 +22,13 @@ use std::{
 use alloy_primitives::B256;
 use axum::{
     Router,
-    body::Bytes,
-    extract::{DefaultBodyLimit, State},
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Request, State},
     http::{
         HeaderMap, StatusCode,
         header::{AUTHORIZATION, CONTENT_TYPE},
     },
+    middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -34,11 +36,17 @@ use base_archive::{ArchiveError, BlockVerifier};
 use base_execution_chainspec::BaseChainSpec;
 use clap::Parser;
 use futures::StreamExt;
+use hyper::{body::Incoming, service::service_fn};
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+    server::{conn::auto::Builder as ConnBuilder, graceful::GracefulShutdown},
+};
 use tokio::{
     net::TcpListener,
     sync::{OnceCell, Semaphore},
 };
-use tracing::{info, warn};
+use tower::ServiceExt;
+use tracing::{debug, info, warn};
 
 use crate::{
     ArchiveReader, ArchiveRequest, ArchiveStore, BlockRangeRequest, BlockRequest, BlockResponse,
@@ -63,6 +71,9 @@ pub const DEFAULT_SERVER_RETRY_AFTER: Duration = Duration::from_secs(2);
 /// Default concurrent request limit on [`ArchiveServer`].
 pub const DEFAULT_SERVER_MAX_CONCURRENT_REQUESTS: usize = 256;
 
+/// Default maximum live TCP connections accepted simultaneously by [`ArchiveServer::serve`].
+pub const DEFAULT_SERVER_MAX_CONNECTIONS: usize = 1_024;
+
 /// Default concurrent key resolutions per batched [`ROUTE_STATE_RESOLVE`] request.
 pub const STATE_BATCH_CONCURRENCY: usize = 32;
 
@@ -77,12 +88,16 @@ pub const DEFAULT_SERVER_STORE_CONNECTIONS: usize = 8;
 pub struct ArchiveServerConfig {
     /// Exoware reader limits and cross-request cache budget.
     pub reader_limits: ReaderLimits,
-    /// Per-request deadline covering concurrency wait and store reads.
+    /// Per-request deadline covering body reads, concurrency wait, and store reads (also used as
+    /// the HTTP/1 header read timeout).
     pub request_timeout: Duration,
     /// Backoff before retrying a failed lazy archive open.
     pub retry_after: Duration,
-    /// Maximum HTTP requests executed concurrently by the server.
+    /// Maximum HTTP requests executed concurrently by the server (also caps HTTP/2 concurrent
+    /// streams per connection).
     pub max_concurrent_requests: usize,
+    /// Maximum live TCP connections accepted simultaneously by [`ArchiveServer::serve`].
+    pub max_connections: usize,
     /// Maximum accepted HTTP request body size in bytes.
     pub max_request_bytes: usize,
     /// Maximum encoded HTTP response body size in bytes.
@@ -104,6 +119,7 @@ impl fmt::Debug for ArchiveServerConfig {
             .field("request_timeout", &self.request_timeout)
             .field("retry_after", &self.retry_after)
             .field("max_concurrent_requests", &self.max_concurrent_requests)
+            .field("max_connections", &self.max_connections)
             .field("max_request_bytes", &self.max_request_bytes)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("max_prefetch_bytes", &self.max_prefetch_bytes)
@@ -121,6 +137,7 @@ impl Default for ArchiveServerConfig {
             request_timeout: DEFAULT_SERVER_REQUEST_TIMEOUT,
             retry_after: DEFAULT_SERVER_RETRY_AFTER,
             max_concurrent_requests: DEFAULT_SERVER_MAX_CONCURRENT_REQUESTS,
+            max_connections: DEFAULT_SERVER_MAX_CONNECTIONS,
             max_request_bytes: MAX_REQUEST_BODY_BYTES,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             max_prefetch_bytes: MAX_PREFETCH_WINDOW_BYTES,
@@ -297,24 +314,43 @@ impl<S: ArchiveStore> ArchiveServerState<S> {
         Ok(values)
     }
 
-    /// Authorizes, bounds concurrency and timeout, executes `op`, and formats the binary response.
-    pub async fn handle<F, Fut>(&self, headers: &HeaderMap, op: F) -> Response
+    /// Middleware enforced on all protected routes before any request body bytes are read:
+    /// checks Bearer authentication immediately, then bounds concurrency permit acquisition,
+    /// body streaming, and handler execution under [`ArchiveServerConfig::request_timeout`].
+    pub async fn guard_middleware(
+        State(state): State<Arc<Self>>,
+        request: Request,
+        next: Next,
+    ) -> Response {
+        if !state.config.authorize(request.headers()) {
+            return Self::error_response(WireError::Unauthorized);
+        }
+        let timeout = state.config.request_timeout;
+        match tokio::time::timeout(timeout, async {
+            let _permit = state.concurrency.acquire().await.map_err(|_| WireError::Store {
+                reason: "archive server shutting down".to_string(),
+            })?;
+            Ok::<Response, WireError>(next.run(request).await)
+        })
+        .await
+        {
+            Ok(Ok(response)) => response,
+            Ok(Err(err)) => Self::error_response(err),
+            Err(_) => Self::error_response(WireError::Store {
+                reason: format!("server request timeout of {timeout:?} exceeded"),
+            }),
+        }
+    }
+
+    /// Executes `op`, enforces [`ArchiveServerConfig::max_response_bytes`], and formats the
+    /// binary HTTP response.
+    pub async fn respond<F, Fut>(&self, op: F) -> Response
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Bytes, WireError>>,
     {
-        if !self.config.authorize(headers) {
-            return Self::error_response(WireError::Unauthorized);
-        }
-        let outcome = tokio::time::timeout(self.config.request_timeout, async {
-            let _permit = self.concurrency.acquire().await.map_err(|_| WireError::Store {
-                reason: "archive server shutting down".to_string(),
-            })?;
-            op().await
-        })
-        .await;
-        match outcome {
-            Ok(Ok(body)) if body.len() > self.config.max_response_bytes => {
+        match op().await {
+            Ok(body) if body.len() > self.config.max_response_bytes => {
                 Self::error_response(WireError::LimitExceeded {
                     reason: format!(
                         "response size {} exceeds {}-byte limit",
@@ -323,14 +359,8 @@ impl<S: ArchiveStore> ArchiveServerState<S> {
                     ),
                 })
             }
-            Ok(Ok(body)) => Self::ok_response(body),
-            Ok(Err(err)) => Self::error_response(err),
-            Err(_) => Self::error_response(WireError::Store {
-                reason: format!(
-                    "server request timeout of {:?} exceeded",
-                    self.config.request_timeout
-                ),
-            }),
+            Ok(body) => Self::ok_response(body),
+            Err(err) => Self::error_response(err),
         }
     }
 
@@ -401,10 +431,13 @@ impl<S: ArchiveStore> ArchiveServer<S> {
 
     /// Builds the [`Router`] serving all `/v1/*` archive endpoints (embeddable inside an existing
     /// host server or passed directly to [`Self::serve`]).
+    ///
+    /// Bearer authentication, concurrency limiting, and per-request timeouts execute in middleware
+    /// before request body extraction so unauthenticated or slow callers cannot consume permits or
+    /// buffer request bodies unboundedly.
     pub fn router(self) -> Router {
         let max_request_bytes = self.state.config.max_request_bytes;
-        Router::new()
-            .route(ROUTE_HEALTH, get(Self::health))
+        let protected = Router::new()
             .route(ROUTE_CONFIG, get(Self::config_handler))
             .route(ROUTE_BLOCK, post(Self::block_handler))
             .route(ROUTE_BLOCKS_WITH_RECEIPTS, post(Self::blocks_with_receipts_handler))
@@ -415,28 +448,83 @@ impl<S: ArchiveStore> ArchiveServer<S> {
             .route(ROUTE_STATE_RESOLVE, post(Self::state_resolve_handler))
             .route(ROUTE_STATE_CONCLUDE, post(Self::state_conclude_handler))
             .layer(DefaultBodyLimit::max(max_request_bytes))
-            .with_state(self.state)
+            .layer(from_fn_with_state(
+                Arc::clone(&self.state),
+                ArchiveServerState::<S>::guard_middleware,
+            ))
+            .with_state(self.state);
+        Router::new()
+            .route(ROUTE_HEALTH, get(Self::health))
+            .layer(DefaultBodyLimit::max(0))
+            .merge(protected)
     }
 
-    /// Serves HTTP/2 (`h2c`) and HTTP/1.1 requests on `listener` until `shutdown` resolves.
+    /// Serves HTTP/2 (`h2c`) and HTTP/1.1 requests on `listener` until `shutdown` resolves,
+    /// bounding live TCP connections, HTTP/1 header read time, and HTTP/2 concurrent streams.
     pub async fn serve(
         self,
         listener: TcpListener,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
-        axum::serve(listener, self.router()).with_graceful_shutdown(shutdown).await
+        let max_connections = self.state.config.max_connections.max(1);
+        let max_concurrent_streams =
+            self.state.config.max_concurrent_requests.clamp(1, u32::MAX as usize) as u32;
+        let request_timeout = self.state.config.request_timeout;
+        let router = self.router();
+        let conn_permits = Arc::new(Semaphore::new(max_connections));
+        let graceful = GracefulShutdown::new();
+        let mut shutdown = pin!(shutdown);
+
+        loop {
+            let (stream, _peer) = tokio::select! {
+                () = &mut shutdown => break,
+                accepted = listener.accept() => match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        warn!(error = %err, "archive server accept error");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                },
+            };
+            let Ok(permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
+                warn!(max_connections, "archive server connection limit reached; dropping socket");
+                drop(stream);
+                continue;
+            };
+            let _ = stream.set_nodelay(true);
+            let mut builder = ConnBuilder::new(TokioExecutor::new());
+            builder.http1().timer(TokioTimer::new()).header_read_timeout(request_timeout);
+            builder
+                .http2()
+                .timer(TokioTimer::new())
+                .max_concurrent_streams(max_concurrent_streams)
+                .keep_alive_interval(Some(Duration::from_secs(30)))
+                .keep_alive_timeout(Duration::from_secs(10));
+            let svc_router = router.clone();
+            let service = service_fn(move |req: axum::http::Request<Incoming>| {
+                svc_router.clone().oneshot(req.map(Body::new))
+            });
+            let conn = builder.serve_connection(TokioIo::new(stream), service).into_owned();
+            let fut = graceful.watch(conn);
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(err) = fut.await {
+                    debug!(error = %err, "archive server connection closed");
+                }
+            });
+        }
+        let _ = tokio::time::timeout(request_timeout, graceful.shutdown()).await;
+        Ok(())
     }
 
     async fn health() -> impl IntoResponse {
         (StatusCode::OK, "ok")
     }
 
-    async fn config_handler(
-        State(state): State<Arc<ArchiveServerState<S>>>,
-        headers: HeaderMap,
-    ) -> Response {
+    async fn config_handler(State(state): State<Arc<ArchiveServerState<S>>>) -> Response {
         state
-            .handle(&headers, || async {
+            .respond(|| async {
                 let reader = state.reader().await.map_err(WireError::from_archive)?;
                 Ok(Bytes::from(reader.config.encode()))
             })
@@ -445,11 +533,10 @@ impl<S: ArchiveStore> ArchiveServer<S> {
 
     async fn block_handler(
         State(state): State<Arc<ArchiveServerState<S>>>,
-        headers: HeaderMap,
         body: Bytes,
     ) -> Response {
         state
-            .handle(&headers, || async {
+            .respond(|| async {
                 let req = BlockRequest::decode(&body)
                     .map_err(|err| WireError::InvalidConfig { reason: err.to_string() })?;
                 let block = state
@@ -463,11 +550,10 @@ impl<S: ArchiveStore> ArchiveServer<S> {
 
     async fn blocks_with_receipts_handler(
         State(state): State<Arc<ArchiveServerState<S>>>,
-        headers: HeaderMap,
         body: Bytes,
     ) -> Response {
         state
-            .handle(&headers, || async {
+            .respond(|| async {
                 let req = BlockRangeRequest::decode(&body)
                     .map_err(|err| WireError::InvalidConfig { reason: err.to_string() })?;
                 if req.from > req.to {
@@ -504,11 +590,10 @@ impl<S: ArchiveStore> ArchiveServer<S> {
 
     async fn tx_by_hash_handler(
         State(state): State<Arc<ArchiveServerState<S>>>,
-        headers: HeaderMap,
         body: Bytes,
     ) -> Response {
         state
-            .handle(&headers, || async {
+            .respond(|| async {
                 let req = HashRequest::decode(&body)
                     .map_err(|err| WireError::InvalidConfig { reason: err.to_string() })?;
                 let resolved = AtomicBool::new(false);
@@ -541,11 +626,10 @@ impl<S: ArchiveStore> ArchiveServer<S> {
 
     async fn tx_location_handler(
         State(state): State<Arc<ArchiveServerState<S>>>,
-        headers: HeaderMap,
         body: Bytes,
     ) -> Response {
         state
-            .handle(&headers, || async {
+            .respond(|| async {
                 let req = HashRequest::decode(&body)
                     .map_err(|err| WireError::InvalidConfig { reason: err.to_string() })?;
                 let resolved = AtomicBool::new(false);
@@ -578,11 +662,10 @@ impl<S: ArchiveStore> ArchiveServer<S> {
 
     async fn logs_handler(
         State(state): State<Arc<ArchiveServerState<S>>>,
-        headers: HeaderMap,
         body: Bytes,
     ) -> Response {
         state
-            .handle(&headers, || async {
+            .respond(|| async {
                 let req = LogsRequest::decode(&body)
                     .map_err(|err| WireError::InvalidConfig { reason: err.to_string() })?;
                 let max_logs = req.max_logs.map(|m| usize::try_from(m).unwrap_or(usize::MAX));
@@ -609,11 +692,10 @@ impl<S: ArchiveStore> ArchiveServer<S> {
 
     async fn state_open_handler(
         State(state): State<Arc<ArchiveServerState<S>>>,
-        headers: HeaderMap,
         body: Bytes,
     ) -> Response {
         state
-            .handle(&headers, || async {
+            .respond(|| async {
                 let req = OpenStateRequest::decode(&body)
                     .map_err(|err| WireError::InvalidConfig { reason: err.to_string() })?;
                 let prefetch_bytes = (req.prefetch_bytes as usize)
@@ -666,11 +748,10 @@ impl<S: ArchiveStore> ArchiveServer<S> {
 
     async fn state_resolve_handler(
         State(state): State<Arc<ArchiveServerState<S>>>,
-        headers: HeaderMap,
         body: Bytes,
     ) -> Response {
         state
-            .handle(&headers, || async {
+            .respond(|| async {
                 let req = ResolveStateRequest::decode(&body)
                     .map_err(|err| WireError::InvalidConfig { reason: err.to_string() })?;
                 if req.keys.is_empty() || req.keys.len() > MAX_STATE_BATCH_KEYS {
@@ -753,11 +834,10 @@ impl<S: ArchiveStore> ArchiveServer<S> {
 
     async fn state_conclude_handler(
         State(state): State<Arc<ArchiveServerState<S>>>,
-        headers: HeaderMap,
         body: Bytes,
     ) -> Response {
         state
-            .handle(&headers, || async {
+            .respond(|| async {
                 let req = ConcludeStateRequest::decode(&body)
                     .map_err(|err| WireError::InvalidConfig { reason: err.to_string() })?;
                 let reader = state.reader().await.map_err(WireError::from_archive)?;
@@ -837,7 +917,8 @@ pub struct ArchiveServerArgs {
     )]
     pub store_connections: usize,
 
-    /// Maximum concurrent incoming reader requests.
+    /// Maximum concurrent incoming reader requests (also caps HTTP/2 concurrent streams per
+    /// connection).
     #[arg(
         long = "max-concurrent-requests",
         default_value_t = DEFAULT_SERVER_MAX_CONCURRENT_REQUESTS,
@@ -845,6 +926,15 @@ pub struct ArchiveServerArgs {
         value_name = "N"
     )]
     pub max_concurrent_requests: usize,
+
+    /// Maximum live TCP connections accepted simultaneously.
+    #[arg(
+        long = "max-connections",
+        default_value_t = DEFAULT_SERVER_MAX_CONNECTIONS,
+        value_parser = Self::parse_nonzero_usize,
+        value_name = "N"
+    )]
+    pub max_connections: usize,
 
     /// Maximum encoded HTTP response body size in bytes.
     #[arg(
@@ -960,6 +1050,7 @@ impl ArchiveServerArgs {
             },
             request_timeout: self.request_timeout,
             max_concurrent_requests: self.max_concurrent_requests,
+            max_connections: self.max_connections,
             max_response_bytes: self.max_response_bytes,
             max_prefetch_bytes: self.max_prefetch_bytes,
             max_prefetch_blocks: self.max_prefetch_blocks,
@@ -968,14 +1059,10 @@ impl ArchiveServerArgs {
         }
     }
 
-    /// Initializes default env-filter tracing and serves the standalone reader until Ctrl-C.
+    /// Connects to Exoware and serves the standalone reader until Ctrl-C.
+    ///
+    /// Callers (such as `bin/exoware-archive-reader`) own tracing subscriber initialization.
     pub async fn run(self) -> Result<(), ArchiveError> {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-            )
-            .try_init();
         let chain_spec = self.chain_spec()?;
         let auth_token = Self::read_env_token()?;
         let auth_enabled = auth_token.is_some();
@@ -1025,6 +1112,7 @@ impl Default for ArchiveServerArgs {
             cache_bytes: DEFAULT_CACHE_BYTES,
             store_connections: DEFAULT_SERVER_STORE_CONNECTIONS,
             max_concurrent_requests: DEFAULT_SERVER_MAX_CONCURRENT_REQUESTS,
+            max_connections: DEFAULT_SERVER_MAX_CONNECTIONS,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             max_prefetch_bytes: MAX_PREFETCH_WINDOW_BYTES,
             max_prefetch_blocks: MAX_PREFETCH_WINDOW_BLOCKS,
@@ -1035,6 +1123,11 @@ impl Default for ArchiveServerArgs {
 #[cfg(test)]
 mod tests {
     use clap::error::ErrorKind::{UnknownArgument, ValueValidation};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        sync::oneshot,
+    };
 
     use super::*;
 
@@ -1108,6 +1201,10 @@ mod tests {
                 ValueValidation,
             ),
             (
+                vec!["--store-url", "http://127.0.0.1:8080", "--max-connections", "0"],
+                ValueValidation,
+            ),
+            (
                 vec!["--store-url", "http://127.0.0.1:8080", "--max-response-bytes", "0"],
                 ValueValidation,
             ),
@@ -1126,5 +1223,126 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.kind(), kind, "flags={flags:?}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pre_body_auth_timeout_and_header_slowloris_guards() {
+        let store = Arc::new(
+            ExowareStore::connect("http://127.0.0.1:1", DEFAULT_NAMESPACE, DEFAULT_STORE_TIMEOUT)
+                .expect("store"),
+        );
+        let chain_spec = Arc::new(BaseChainSpec::devnet());
+        let chain_id = chain_spec.inner.chain.id();
+        let genesis_hash = chain_spec.inner.genesis_hash();
+        let server = ArchiveServer::lazy(
+            store,
+            BlockVerifier::new(chain_spec),
+            chain_id,
+            genesis_hash,
+            ArchiveServerConfig {
+                request_timeout: Duration::from_millis(200),
+                max_concurrent_requests: 1,
+                max_connections: 16,
+                auth_token: Some("top-secret".to_string()),
+                ..ArchiveServerConfig::default()
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = server
+                .serve(listener, async {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+
+        // 1. Unauthenticated stalled body must be rejected immediately with 401 BEFORE reading
+        //    body bytes or waiting for `request_timeout`.
+        {
+            let start = Instant::now();
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            stream
+                .write_all(
+                    b"POST /v1/block HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100000\r\n\r\n",
+                )
+                .await
+                .expect("write");
+            let mut buf = [0u8; 512];
+            let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+                .await
+                .expect("401 must arrive promptly without waiting for body")
+                .expect("read");
+            let response = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                response.starts_with("HTTP/1.1 401 "),
+                "expected immediate 401 Unauthorized, got: {response:?}"
+            );
+            assert!(
+                start.elapsed() < Duration::from_millis(150),
+                "unauthenticated rejection waited {:?} instead of failing before body read",
+                start.elapsed()
+            );
+        }
+
+        // 2. Authenticated stalled body must be aborted by `request_timeout` (not hang forever)
+        //    and release its concurrency permit.
+        {
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            stream
+                .write_all(
+                    b"POST /v1/block HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer top-secret\r\nContent-Length: 100000\r\n\r\n",
+                )
+                .await
+                .expect("write");
+            let mut buf = [0u8; 512];
+            let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+                .await
+                .expect("stalled authenticated body must time out")
+                .expect("read");
+            let response = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                response.starts_with("HTTP/1.1 503 "),
+                "expected 503 timeout on stalled body, got: {response:?}"
+            );
+        }
+
+        // 3. Incomplete HTTP/1 headers (slowloris) are closed by hyper's `header_read_timeout`.
+        {
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            stream.write_all(b"POST /v1/block HTTP/1.1\r\nHost: local").await.expect("write");
+            let mut buf = [0u8; 128];
+            let res = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+                .await
+                .expect("incomplete headers must close via header_read_timeout");
+            assert!(
+                matches!(res, Ok(0) | Err(_)),
+                "expected EOF or reset on header slowloris, got {res:?}"
+            );
+        }
+
+        // 4. Server remains healthy and concurrency permit was released.
+        {
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            stream
+                .write_all(
+                    b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write");
+            let mut resp = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut resp))
+                .await
+                .expect("health responds promptly")
+                .expect("read");
+            assert!(
+                String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 "),
+                "expected 200 on health after slowloris tests"
+            );
+        }
+
+        let _ = stop_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 }

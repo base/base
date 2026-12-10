@@ -9,11 +9,6 @@ homepage.workspace = true
 repository.workspace = true
 publish = false
 
-[[bin]]
-name = "base-exoware-archive-reader"
-path = "src/bin/base_exoware_archive_reader.rs"
-required-features = ["remote-server"]
-
 [lints]
 workspace = true
 
@@ -41,11 +36,13 @@ tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 
 # remote transport (optional)
 http = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
 humantime = { workspace = true, optional = true }
+tower = { workspace = true, features = ["util"], optional = true }
 clap = { workspace = true, features = ["derive"], optional = true }
 axum = { workspace = true, features = ["tokio", "http1", "http2"], optional = true }
 reqwest = { workspace = true, features = ["http2", "rustls-no-provider"], optional = true }
-tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"], optional = true }
+hyper-util = { workspace = true, features = ["server-auto", "server-graceful", "service", "tokio"], optional = true }
 
 # misc
 lru.workspace = true
@@ -58,7 +55,7 @@ rustls = { workspace = true, features = ["ring"] }
 [dev-dependencies]
 exoware-simulator.workspace = true
 base-archive = { workspace = true, features = ["test-utils"] }
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
 [features]
 default = []
@@ -69,7 +66,9 @@ remote-server = [
 	"dep:base-execution-chainspec",
 	"dep:clap",
 	"dep:humantime",
-	"dep:tracing-subscriber",
+	"dep:hyper",
+	"dep:hyper-util",
+	"dep:tower",
 	"tokio/net",
 	"tokio/rt-multi-thread",
 	"tokio/signal",
