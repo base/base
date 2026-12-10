@@ -23,7 +23,12 @@ pub enum CheckJob {
     },
     /// Transactions the pool checks again: those an input changed the check of, those a block
     /// a reorg abandons had removed, and every transaction after a resync.
-    Recheck(Vec<Arc<PooledTx>>),
+    Recheck {
+        /// The transactions.
+        txs: Vec<Arc<PooledTx>>,
+        /// Checks of this batch that already came back stale.
+        stale: usize,
+    },
 }
 
 /// The jobs waiting for a worker.
@@ -57,10 +62,10 @@ impl CheckQueue {
     }
 
     /// Queues pooled transactions to check again.
-    pub fn recheck(&self, txs: Vec<Arc<PooledTx>>) {
+    pub fn recheck(&self, txs: Vec<Arc<PooledTx>>, stale: usize) {
         let mut jobs = self.jobs.lock();
         if !jobs.stopping {
-            jobs.rechecks.push_back(CheckJob::Recheck(txs));
+            jobs.rechecks.push_back(CheckJob::Recheck { txs, stale });
             self.wake.notify_one();
         }
     }
@@ -122,21 +127,21 @@ impl Worker {
                 CheckJob::Submit { txs, received, reply } => {
                     let _ = reply.send(self.check(txs, received));
                 }
-                CheckJob::Recheck(txs) => self.recheck(txs),
+                CheckJob::Recheck { txs, stale } => self.recheck(txs, stale),
             }
         }
     }
 
     /// Checks pooled transactions again at the pool's head and posts the results to the
     /// actor, without waiting for it.
-    pub fn recheck(&self, txs: Vec<Arc<PooledTx>>) {
+    pub fn recheck(&self, txs: Vec<Arc<PooledTx>>, stale: usize) {
         let head = *self.shared.head.lock();
         let results = self.shared.chain.state(head.id().hash).map(|state| {
             txs.iter()
                 .map(|tx| self.shared.check.check(&head, &*state, tx.resubmission()))
                 .collect()
         });
-        self.shared.mailbox.rechecked(Rechecked { at: head.id(), txs, results });
+        self.shared.mailbox.rechecked(Rechecked { at: head.id(), txs, stale, results });
     }
 
     /// Checks and admits `txs`, received at `received`, one verdict each, in order.
@@ -220,8 +225,8 @@ mod tests {
     fn rechecks_go_first_and_stopping_refuses_everything() {
         let queue = CheckQueue::default();
         assert!(queue.submit(job()).is_ok());
-        queue.recheck(Vec::new());
-        assert!(matches!(queue.next(), Some(CheckJob::Recheck(_))));
+        queue.recheck(Vec::new(), 0);
+        assert!(matches!(queue.next(), Some(CheckJob::Recheck { .. })));
         assert!(matches!(queue.next(), Some(CheckJob::Submit { .. })));
 
         queue.stop();

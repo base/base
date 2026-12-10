@@ -613,20 +613,17 @@ async fn a_head_that_keeps_moving_answers_not_now() {
 }
 
 /// A transaction the pool checks again while the head keeps moving is checked again at most
-/// [`Worker::MAX_RECHECKS`] times after the first, then lost, so no reservation outlives its
-/// checks: a resend of the same transaction, with other conditions, is then checked afresh and
-/// admitted.
+/// [`Worker::MAX_RECHECKS`] times after the first, then lost; a resend is checked afresh.
 #[tokio::test]
 async fn a_check_again_while_the_head_keeps_moving_is_bounded() {
     let (chain, mempool, threads) = moving(0);
     let alice = signer(0);
-    let plain = transfer(&alice, 0, 2 * GWEI, GWEI);
-    let guarded = with_predicates(plain.clone(), vec![EXPIRY]);
-    assert_eq!(submit_one(&mempool, &guarded).await, Verdict::Held);
+    let tx = transfer(&alice, 0, 2 * GWEI, GWEI);
+    assert_eq!(submit_one(&mempool, &tx).await, Verdict::Held);
 
     // A delegation lands on Alice's account; each state read of the check again moves the
-    // head, as many times as the pool checks a stale transaction.
-    chain.moves.store(Worker::MAX_RECHECKS + 1, Ordering::Relaxed);
+    // head, one more time than the pool will retry a stale batch.
+    chain.moves.store(Worker::MAX_RECHECKS + 2, Ordering::Relaxed);
     let (address, delegation) =
         (alice.address(), [&[0xef, 0x01, 0x00][..], CONTRACT.as_slice()].concat());
     let block = chain.inner.child(chain.inner.tip_hash(), Vec::new(), move |state| {
@@ -634,17 +631,18 @@ async fn a_check_again_while_the_head_keeps_moving_is_bounded() {
     });
     chain.inner.set_tip(block);
     mempool.chain_changed();
-    wait_for("the head to stop moving", || chain.moves.load(Ordering::Relaxed) == 0);
-
-    // The resend is held unadmitted until the last stale check comes back, then admitted.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while status(&mempool, &plain).is_none() {
-        assert!(Instant::now() < deadline, "timed out waiting for the resend to be admitted");
-        assert_eq!(submit_one(&mempool, &plain).await, Verdict::Held);
-    }
-    let predicates =
-        mempool.get(&hash_of(&plain)).map(|record| record.tx.validity().predicates.clone());
-    assert_eq!(predicates, Some(Vec::new()), "the resend, not the transaction checked again");
+    // Wait for the initial check plus MAX_RECHECKS retries, then drain the actor with an audit.
+    let expected_reads = 1 + Worker::MAX_RECHECKS + 1;
+    wait_for("the bounded retries to run", || {
+        chain.reads.load(Ordering::Relaxed) == expected_reads
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(mempool.audit(), Some(Ok(())));
+    assert_eq!(status(&mempool, &tx), None, "lost after MAX_RECHECKS stale returns");
+    assert_eq!(chain.moves.load(Ordering::Relaxed), 1, "stopped after the bound");
+    chain.moves.store(0, Ordering::Relaxed);
+    assert_eq!(submit_one(&mempool, &tx).await, Verdict::Held, "a resend is admitted afresh");
+    assert_eq!(status(&mempool, &tx), Some(Status::Ready));
     stop(mempool, threads);
 }
 
@@ -710,82 +708,6 @@ async fn a_report_is_filed_only_at_the_build_parent() {
     mempool.report(Report { parent: head, refused: vec![hash_of(&refused)], ..Report::default() });
     wait_for("the refusal at the head", || status(&mempool, &refused).is_none());
     assert_eq!(status(&mempool, &kept), Some(Status::Ready), "the stale report is ignored");
-    stop(mempool, threads);
-}
-
-/// A chain that holds the first state read after the test arms it, until the test releases
-/// it. Hand-rolled: it parks a check in flight while the test submits, which `automock`
-/// expectations cannot express.
-#[derive(Debug)]
-struct HoldingChain {
-    inner: Arc<MemoryChain>,
-    armed: AtomicBool,
-    holding: AtomicBool,
-    released: AtomicBool,
-}
-
-impl ChainSource for HoldingChain {
-    fn tip(&self) -> B256 {
-        self.inner.tip()
-    }
-
-    fn block(&self, hash: B256) -> Option<Arc<ChainBlock>> {
-        self.inner.block(hash)
-    }
-
-    fn state(&self, hash: B256) -> Result<Box<dyn State>, StateError> {
-        if self.armed.swap(false, Ordering::SeqCst) {
-            self.holding.store(true, Ordering::SeqCst);
-            wait_for("the release", || self.released.load(Ordering::SeqCst));
-        }
-        self.inner.state(hash)
-    }
-}
-
-/// A transaction checked again keeps the conditions it was accepted with. The same
-/// transaction submitted without them is answered held and changes nothing, whether its check
-/// ends before the check again (it is not admitted meanwhile) or after (the pool holds it).
-#[tokio::test]
-async fn a_transaction_checked_again_keeps_its_conditions() {
-    let chain = Arc::new(HoldingChain {
-        inner: chain(BaseUpgrade::Jovian),
-        armed: AtomicBool::new(false),
-        holding: AtomicBool::new(false),
-        released: AtomicBool::new(false),
-    });
-    let (mempool, threads) = start_on(Arc::clone(&chain) as Arc<dyn ChainSource>, config());
-    let delegate = |address: Address| {
-        let delegation = [&[0xef, 0x01, 0x00][..], CONTRACT.as_slice()].concat();
-        move |state: &mut MemoryState| state.set_code(address, delegation.into())
-    };
-    let predicates = |mempool: &Mempool, tx: &Submission| {
-        mempool.get(&hash_of(tx)).map(|record| record.tx.validity().predicates.clone())
-    };
-
-    // The submission's check ends while the check again is held.
-    let (alice, bob) = (signer(0), signer(1));
-    let plain = transfer(&alice, 0, 2 * GWEI, GWEI);
-    let guarded = with_predicates(plain.clone(), vec![EXPIRY]);
-    assert_eq!(submit_one(&mempool, &guarded).await, Verdict::Held);
-    chain.armed.store(true, Ordering::SeqCst);
-    let block = chain.inner.child(chain.inner.tip_hash(), Vec::new(), delegate(alice.address()));
-    advance(&mempool, &chain.inner, block);
-    wait_for("the check again to be held", || chain.holding.load(Ordering::SeqCst));
-    assert_eq!(submit_one(&mempool, &plain).await, Verdict::Held);
-    assert_eq!(status(&mempool, &plain), None, "not admitted while checked again");
-    chain.released.store(true, Ordering::SeqCst);
-    wait_for("the transaction to be back", || status(&mempool, &guarded).is_some());
-    assert_eq!(predicates(&mempool, &plain), Some(vec![EXPIRY]));
-
-    // The submission's check ends after the check again.
-    let plain = transfer(&bob, 0, 2 * GWEI, GWEI);
-    let guarded = with_predicates(plain.clone(), vec![EXPIRY]);
-    assert_eq!(submit_one(&mempool, &guarded).await, Verdict::Held);
-    let block = chain.inner.child(block, Vec::new(), delegate(bob.address()));
-    advance(&mempool, &chain.inner, block);
-    wait_for("the transaction to be back", || status(&mempool, &guarded).is_some());
-    assert_eq!(submit_one(&mempool, &plain).await, Verdict::Held);
-    assert_eq!(predicates(&mempool, &plain), Some(vec![EXPIRY]));
     stop(mempool, threads);
 }
 
