@@ -744,8 +744,10 @@ async fn a_request_holds_at_most_the_largest_submission() {
     let leader = Fake::start("a", true).await;
     let ingress = ingress(&[&leader], &[], LIMITS).await;
     let client = connect(&ingress);
+    // Zero bytes of input: the intrinsic gas of nonzero ones would exceed the gas limit, and a
+    // copy would refuse the transaction.
     let sized = |input: usize| {
-        let input = Bytes::from(vec![1u8; input]);
+        let input = Bytes::from(vec![0u8; input]);
         transfer_with_input(&signer(0), 0, 2 * GWEI, GWEI, 5_000_000, input).raw
     };
     // The input's length prefixes grow with it, so the first guess is corrected once.
