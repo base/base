@@ -56,8 +56,9 @@ impl MempoolFlag {
         // the head gets no pool transaction.
         eyre::ensure!(
             ctx.config().engine.memory_block_buffer_target() > 0,
-            "--mempool.mode on needs --engine.memory-block-buffer-target above 0: the mempool reads \
-             the head from the blocks the node holds in memory"
+            "--mempool.mode on needs --engine.memory-block-buffer-target above 0 (unset, it is at \
+             most --engine.persistence-threshold): the mempool reads the head from the blocks the \
+             node holds in memory"
         );
         let txpool = &ctx.config().txpool;
         let mut config =
