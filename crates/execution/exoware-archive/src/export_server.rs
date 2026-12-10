@@ -13,7 +13,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use alloy_eips::BlockNumHash;
@@ -433,17 +433,43 @@ impl<B: BlockSource> ExportServer<B> {
         let source = Arc::clone(&state.source);
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel_guard = ExportCancelGuard { cancelled: Arc::clone(&cancelled) };
-        let payload = match tokio::task::spawn_blocking(move || {
+        let range_budget = (req.from < req.to).then(|| {
+            state
+                .config
+                .request_timeout
+                .saturating_mul(9)
+                .checked_div(10)
+                .unwrap_or(Duration::ZERO)
+                .max(Duration::from_millis(1))
+        });
+        let range_deadline = range_budget.map(|budget| Instant::now() + budget);
+        let load_task = tokio::task::spawn_blocking(move || {
             Self::load_finalized_range(
                 source.as_ref(),
                 req.from,
                 req.to,
                 max_response_bytes,
+                range_deadline,
                 &cancelled,
             )
-        })
-        .await
-        {
+        });
+        let joined = match range_budget {
+            Some(budget) => match tokio::time::timeout(budget, load_task).await {
+                Ok(joined) => joined,
+                Err(_) => {
+                    return ArchiveServerState::<ExowareStore>::error_response(
+                        WireError::LimitExceeded {
+                            reason: format!(
+                                "export range {}..={} exceeded {budget:?} assembly budget",
+                                req.from, req.to
+                            ),
+                        },
+                    );
+                }
+            },
+            None => load_task.await,
+        };
+        let payload = match joined {
             Ok(Ok(payload)) => payload,
             Ok(Err(err)) => {
                 return ArchiveServerState::<ExowareStore>::error_response(
@@ -496,12 +522,14 @@ impl<B: BlockSource> ExportServer<B> {
 
     /// Reads and encodes finalized blocks `from..=to` directly into a single wire buffer,
     /// enforcing finality, before/after availability checks, sender signature recovery fallback,
-    /// cancellation, and incremental response byte bounds without double-buffering.
+    /// cancellation, optional multi-block assembly deadline, and incremental response byte bounds
+    /// without double-buffering.
     pub fn load_finalized_range(
         source: &B,
         from: u64,
         to: u64,
         max_response_bytes: usize,
+        deadline: Option<Instant>,
         cancelled: &AtomicBool,
     ) -> Result<Bytes, ArchiveError> {
         let finalized_opt = source.finalized_block_number()?;
@@ -532,6 +560,13 @@ impl<B: BlockSource> ExportServer<B> {
                 return Err(ArchiveError::store("export", "request cancelled"));
             }
             let number = block.number();
+            if from < to && deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(ArchiveError::LimitExceeded {
+                    reason: format!(
+                        "export range {from}..={to} exceeded assembly budget at block {number}"
+                    ),
+                });
+            }
             let raw = RawExportBlock::encode_block(&block)?;
             total_bytes = total_bytes.saturating_add(raw.encoded_len());
             if total_bytes > max_response_bytes {
@@ -550,8 +585,6 @@ impl<B: BlockSource> ExportServer<B> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use axum::http::{HeaderMap, header::AUTHORIZATION};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -612,14 +645,28 @@ mod tests {
         // Unfinalized range rejected cleanly.
         let cancel = AtomicBool::new(false);
         assert!(matches!(
-            ExportServer::load_finalized_range(node.as_ref(), 0, 11, 64 * 1024 * 1024, &cancel),
+            ExportServer::load_finalized_range(
+                node.as_ref(),
+                0,
+                11,
+                64 * 1024 * 1024,
+                None,
+                &cancel
+            ),
             Err(ArchiveError::NotArchived { block: 11, highest: Some(10) })
         ));
 
         // Pruned block rejected with LocalDataPruned.
         node.availability.lock().unwrap().storage_changes = 5;
         assert!(matches!(
-            ExportServer::load_finalized_range(node.as_ref(), 4, 8, 64 * 1024 * 1024, &cancel),
+            ExportServer::load_finalized_range(
+                node.as_ref(),
+                4,
+                8,
+                64 * 1024 * 1024,
+                None,
+                &cancel
+            ),
             Err(ArchiveError::LocalDataPruned {
                 table: "storage changesets",
                 block: 4,
@@ -630,15 +677,34 @@ mod tests {
 
         // Tight max_response_bytes fails with LimitExceeded before encoding all blocks.
         assert!(matches!(
-            ExportServer::load_finalized_range(node.as_ref(), 0, 10, 128, &cancel),
+            ExportServer::load_finalized_range(node.as_ref(), 0, 10, 128, None, &cancel),
+            Err(ArchiveError::LimitExceeded { .. })
+        ));
+
+        // Expired multi-block assembly deadline returns typed LimitExceeded so the writer bisects.
+        assert!(matches!(
+            ExportServer::load_finalized_range(
+                node.as_ref(),
+                0,
+                10,
+                64 * 1024 * 1024,
+                Some(Instant::now()),
+                &cancel,
+            ),
             Err(ArchiveError::LimitExceeded { .. })
         ));
 
         // Sender table pruned -> recovers senders cleanly from signatures.
         node.availability.lock().unwrap().senders = 100;
-        let encoded =
-            ExportServer::load_finalized_range(node.as_ref(), 4, 6, 64 * 1024 * 1024, &cancel)
-                .expect("finalized range succeeds with sender recovery");
+        let encoded = ExportServer::load_finalized_range(
+            node.as_ref(),
+            4,
+            6,
+            64 * 1024 * 1024,
+            None,
+            &cancel,
+        )
+        .expect("finalized range succeeds with sender recovery");
         let resp = ExportBlocksResponse::decode(&encoded).expect("decode streamed wire response");
         assert_eq!(resp.finalized, BlockNumHash::new(10, fixture.blocks[10].hash()));
         assert_eq!(resp.blocks.len(), 3);

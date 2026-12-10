@@ -706,32 +706,11 @@ impl RemoteBlockSource {
         Ok(blocks)
     }
 
-    /// Returns `true` when `err` represents a server-side export request timeout (proving the
-    /// upstream is reachable but could not assemble the range within its deadline) so multi-block
-    /// batches can bisect without amplifying blackholed client timeouts.
-    pub fn is_server_timeout_error(err: &ArchiveError) -> bool {
-        matches!(
-            err,
-            ArchiveError::Store { reason, .. }
-                if reason.contains("export server request timeout")
-        )
-    }
-
-    /// Returns `true` when `err` represents a client-side request timeout (such as a blackholed
-    /// upstream socket).
-    pub fn is_client_timeout_error(err: &ArchiveError) -> bool {
-        matches!(
-            err,
-            ArchiveError::Store { reason, .. }
-                if reason.contains("timed out")
-        )
-    }
-
     /// Attempts to fetch and verify one chunk `first..=last` from the upstream pool.
     ///
-    /// Returns `Ok(None)` when the chunk should be bisected after a `LimitExceeded` response or
-    /// after server-side range-assembly timeouts with no definitive non-timeout failures on a
-    /// multi-block request (`first < last`).
+    /// Returns `Ok(None)` when the chunk should be bisected after a typed `LimitExceeded`
+    /// response (wire byte cap or server multi-block assembly budget) on a multi-block request
+    /// (`first < last`).
     async fn try_fetch_chunk(
         &self,
         first: u64,
@@ -752,16 +731,11 @@ impl RemoteBlockSource {
         let mut parent_mismatch: Option<(B256, B256)> = None;
         let mut limit_exceeded_count = 0usize;
         let mut limit_exceeded_reason: Option<String> = None;
-        let mut server_timeout_count = 0usize;
-        let mut client_timeout_count = 0usize;
         let mut last_err: Option<ArchiveError> = None;
 
         for idx in self.candidate_order() {
             let deadline = Instant::now() + self.options.timeout;
             if let Err(err) = self.ensure_identity(idx, deadline).await {
-                if Self::is_client_timeout_error(&err) {
-                    client_timeout_count += 1;
-                }
                 warn!(
                     upstream = %self.upstreams[idx].label,
                     error = %err,
@@ -802,11 +776,6 @@ impl RemoteBlockSource {
                     continue;
                 }
                 Err((err, _)) => {
-                    if Self::is_server_timeout_error(&err) {
-                        server_timeout_count += 1;
-                    } else if Self::is_client_timeout_error(&err) {
-                        client_timeout_count += 1;
-                    }
                     warn!(
                         upstream = %self.upstreams[idx].label,
                         first,
@@ -861,16 +830,6 @@ impl RemoteBlockSource {
                 block: first,
                 earliest: earliest_pruned.unwrap_or_else(|| first.saturating_add(1)),
             });
-        }
-        if first < last
-            && server_timeout_count > 0
-            && client_timeout_count == 0
-            && pruned_count == 0
-            && not_archived_count == 0
-            && parent_mismatch_count == 0
-            && limit_exceeded_count == 0
-        {
-            return Ok(None);
         }
         if let Some(reason) = limit_exceeded_reason
             && limit_exceeded_count > 0
@@ -2008,73 +1967,89 @@ mod tests {
                     assert!(auditor.audit_segment(seg).await.unwrap().is_clean());
                 }
 
-                // Timeout-driven bisection: an upstream whose server-side deadline expires on
-                // multi-block ranges (`span > 2`) must still make progress by bisecting down to
-                // smaller chunks instead of retrying the full batch forever.
-                let timeout_blocks = Arc::new(fixture.blocks.clone());
+                // Server assembly-budget bisection: a real ExportServer whose per-block read cost
+                // exceeds its multi-block assembly budget returns typed WireError::LimitExceeded,
+                // so RemoteBlockSource bisects down to smaller chunks and finishes without string
+                // matching or stalling.
+                struct SlowBlockNode {
+                    inner: Arc<FixtureNode>,
+                    per_block_delay: Duration,
+                }
+                impl BlockSource for SlowBlockNode {
+                    fn finalized_block_number(&self) -> Result<Option<u64>, ArchiveError> {
+                        self.inner.finalized_block_number()
+                    }
+                    fn availability(&self) -> Result<LocalAvailability, ArchiveError> {
+                        self.inner.availability()
+                    }
+                    fn header(&self, number: u64) -> Result<Option<Header>, ArchiveError> {
+                        self.inner.header(number)
+                    }
+                    fn body(&self, number: u64) -> Result<Option<BlockBody>, ArchiveError> {
+                        std::thread::sleep(self.per_block_delay);
+                        self.inner.body(number)
+                    }
+                    fn receipts(
+                        &self,
+                        number: u64,
+                    ) -> Result<Option<Vec<BaseReceipt>>, ArchiveError> {
+                        self.inner.receipts(number)
+                    }
+                    fn senders(&self, number: u64) -> Result<Option<Vec<Address>>, ArchiveError> {
+                        self.inner.senders(number)
+                    }
+                    fn account_changes(
+                        &self,
+                        number: u64,
+                    ) -> Result<Vec<AccountChange>, ArchiveError> {
+                        self.inner.account_changes(number)
+                    }
+                    fn storage_changes(
+                        &self,
+                        number: u64,
+                    ) -> Result<Vec<StorageChange>, ArchiveError> {
+                        self.inner.storage_changes(number)
+                    }
+                }
+                let slow_node = Arc::new(SlowBlockNode {
+                    inner: Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                    per_block_delay: Duration::from_millis(35),
+                });
+                let slow_cfg = ExportServerConfig {
+                    request_timeout: Duration::from_millis(120),
+                    ..ExportServerConfig::default()
+                };
                 let timeout_hits = Arc::new(AtomicUsize::new(0));
-                let timeout_router = Router::new()
-                    .route(
-                        ROUTE_EXPORT_STATUS,
-                        get({
-                            let blocks = Arc::clone(&timeout_blocks);
-                            move || {
-                                let blocks = Arc::clone(&blocks);
-                                async move {
-                                    let last = blocks.last().unwrap();
-                                    let resp = ExportStatusResponse {
-                                        chain_id,
-                                        genesis_hash,
-                                        finalized: Some(BlockNumHash::new(
-                                            last.number(),
-                                            last.hash(),
-                                        )),
-                                        availability: LocalAvailability::default(),
-                                    };
-                                    (StatusCode::OK, resp.encode())
-                                }
+                let slow_server = ExportServer::new(
+                    slow_node,
+                    chain_id,
+                    genesis_hash,
+                    slow_cfg.clone(),
+                );
+                let slow_router = slow_server.router().layer(axum::middleware::from_fn({
+                    let hits = Arc::clone(&timeout_hits);
+                    move |req: axum::http::Request<axum::body::Body>,
+                          next: axum::middleware::Next| {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            if req.uri().path() == ROUTE_EXPORT_BLOCKS {
+                                hits.fetch_add(1, Ordering::Relaxed);
                             }
-                        }),
-                    )
-                    .route(
-                        ROUTE_EXPORT_BLOCKS,
-                        post({
-                            let blocks = Arc::clone(&timeout_blocks);
-                            let hits = Arc::clone(&timeout_hits);
-                            move |body: Bytes| {
-                                let blocks = Arc::clone(&blocks);
-                                let hits = Arc::clone(&hits);
-                                async move {
-                                    hits.fetch_add(1, Ordering::Relaxed);
-                                    let req = BlockRangeRequest::decode(&body).unwrap();
-                                    if req.to.saturating_sub(req.from) >= 2 {
-                                        return (
-                                            StatusCode::SERVICE_UNAVAILABLE,
-                                            crate::WireError::Store {
-                                                reason:
-                                                    "export server request timeout of 10s exceeded"
-                                                        .to_string(),
-                                            }
-                                            .encode(),
-                                        );
-                                    }
-                                    let last = blocks.last().unwrap();
-                                    let out = (req.from..=req.to)
-                                        .map(|n| {
-                                            RawExportBlock::encode_block(&blocks[n as usize])
-                                                .unwrap()
-                                        })
-                                        .collect();
-                                    let resp = ExportBlocksResponse {
-                                        finalized: BlockNumHash::new(last.number(), last.hash()),
-                                        blocks: out,
-                                    };
-                                    (StatusCode::OK, resp.encode())
-                                }
-                            }
-                        }),
-                    );
-                let (timeout_url, timeout_task) = spawn_router(timeout_router).await;
+                            next.run(req).await
+                        }
+                    }
+                }));
+                let slow_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                let timeout_url = format!("http://{}", slow_listener.local_addr().expect("addr"));
+                let (stop_slow, stop_slow_rx) = oneshot::channel::<()>();
+                let slow_transport = slow_cfg.transport_config();
+                tokio::spawn(async move {
+                    let _ = slow_transport
+                        .serve_router(slow_router, slow_listener, async move {
+                            let _ = stop_slow_rx.await;
+                        })
+                        .await;
+                });
                 let timeout_src = RemoteBlockSource::connect(
                     &[timeout_url],
                     fixture.verifier(),
@@ -2086,17 +2061,17 @@ mod tests {
                 let bisected = timeout_src
                     .fetch_blocks(0, TEST_N - 1, None)
                     .await
-                    .expect("timeout on multi-block batch must bisect and succeed");
+                    .expect("assembly budget expiry on multi-block batch must bisect and succeed");
                 assert_eq!(bisected.len(), TEST_N as usize);
                 assert_eq!(
                     bisected.last().unwrap().hash(),
                     fixture.blocks[(TEST_N - 1) as usize].hash()
                 );
                 assert!(
-                    timeout_hits.load(Ordering::Relaxed) > 4,
-                    "multi-block timeout must trigger bisection into <= 2-block chunks"
+                    timeout_hits.load(Ordering::Relaxed) > 2,
+                    "multi-block assembly budget must trigger typed LimitExceeded bisection"
                 );
-                timeout_task.abort();
+                let _ = stop_slow.send(());
 
                 // Mixed [blackholed client timeout, pruned] pool must NOT bisect on the
                 // client-side timeout (otherwise it would wait N*timeout across 511 sub-chunks).
