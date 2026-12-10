@@ -17,6 +17,7 @@ use alloy_primitives::{Address, B256, U256, map::HashMap};
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{BasePooledTransaction, CoinbaseTip, DepositReceiptExt};
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
+use base_common_flz::tx_estimated_size_fjord_bytes;
 use base_execution_base_tx::{IntrinsicGas, TxBaseGasSchedule};
 use base_mempool::{Key, LaneKey, Predicate, Standing, StorageSlot, Wakeable};
 use base_mempool_actor::{BuildAttributes, BuildView, Candidate, Mempool, Report, Waiters};
@@ -278,14 +279,16 @@ where
         let block_number =
             builder.evm_mut().block().number().try_into().expect("block number must fit in u64");
         let block_timestamp = self.attributes().timestamp();
-        // No transaction needs less gas than the lowest intrinsic gas of any type: the EVM's base
-        // cost, or a Base transaction's base cost plus its sender's authentication.
-        let min_tx_gas = builder
-            .evm_mut()
-            .cfg_env()
-            .gas_params
-            .tx_base_stipend()
-            .min(TxBaseGasSchedule::AA_BASE_COST + TxBaseGasSchedule::K1_AUTH_COST);
+        // The smallest transaction the protocol allows: the lowest intrinsic gas of any type
+        // active at this block (the EVM's base cost, or a Base transaction's base cost plus its
+        // sender's authentication), and the floor of the estimated compressed size, which an
+        // empty encoding gets.
+        let mut min_tx_gas = builder.evm_mut().cfg_env().gas_params.tx_base_stipend();
+        if self.chain_spec.is_feature_active_at_timestamp(BaseFeature::TxBase, block_timestamp) {
+            min_tx_gas =
+                min_tx_gas.min(TxBaseGasSchedule::AA_BASE_COST + TxBaseGasSchedule::K1_AUTH_COST);
+        }
+        let min_tx_da_size = tx_estimated_size_fjord_bytes(&[]);
 
         let parent = self.parent().hash();
         let attributes = self.mempool_attributes(builder);
@@ -325,8 +328,18 @@ where
             if can_finalize_early && self.cancel.is_finalization_requested() {
                 break;
             }
-            // The block is full: no candidate left, Ready or woken, can fit.
-            if info.cumulative_gas_used.saturating_add(min_tx_gas) > block_gas_limit {
+            // The block is full: not even the smallest transaction fits it, so no candidate left,
+            // Ready or woken, can. The uncompressed size is not part of the test: the protocol
+            // puts no floor on a transaction's encoded length, and filling a block by size costs
+            // the gas of what it includes.
+            if info.is_tx_over_limits(
+                min_tx_da_size,
+                block_gas_limit,
+                tx_da_limit,
+                block_da_limit,
+                min_tx_gas,
+                da_footprint_gas_scalar,
+            ) {
                 break;
             }
             let pooled = &candidate.tx;
@@ -614,5 +627,208 @@ where
             return Ok(Some(()));
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use alloy_consensus::Header;
+    use alloy_primitives::{B256, U256};
+    use base_common_chains::BaseUpgrade;
+    use base_common_consensus::{BaseTxEnvelope, Predeploys};
+    use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
+    use base_execution_evm::BaseEvmConfig;
+    use base_mempool_actor::{
+        ChainSource, Mempool, MempoolConfig, Verdict,
+        test_utils::{
+            CHAIN_ID, EXPIRY, GWEI, MemoryChain, hash_of, signer, transfer, with_predicates,
+        },
+    };
+    use base_mempool_check::{Submission, test_utils::MemoryState};
+    use base_observability_events::{
+        TransactionEvent, TransactionEventCapture, TransactionEventProducer, TransactionEventType,
+    };
+    use reth_basic_payload_builder::PayloadConfig;
+    use reth_ethereum_forks::ForkCondition;
+    use reth_evm::execute::{BlockBuilder, BlockExecutor};
+    use reth_payload_builder::PayloadId;
+    use reth_primitives_traits::SealedHeader;
+    use reth_revm::db::State;
+    use revm::{
+        database::{InMemoryDB, TransitionState},
+        state::AccountInfo,
+    };
+    use tokio::runtime::Runtime;
+
+    use super::tx_estimated_size_fjord_bytes;
+    use crate::{
+        BasePayloadBuilderAttributes,
+        builder::{BasePayloadBuilderCtx, ExecutionInfo},
+        config::BaseBuilderConfig,
+        payload::EthPayloadBuilderAttributes,
+    };
+
+    const TRANSFER_GAS: u64 = 21_000;
+    const DENIM_TIMESTAMP: u64 = 1;
+
+    /// One build from a mempool holding `txs`, each from a sender funded at the mempool's head.
+    /// The block's state funds only the senders in `funded`.
+    struct Build {
+        ctx: BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>,
+        txs: Vec<Submission>,
+        funded: Vec<u64>,
+    }
+
+    impl Build {
+        /// Two plain transfers paying the best tips, then one validity-gated transfer, in the
+        /// block's order, on a block with `gas_limit`.
+        fn two_then_validity(gas_limit: u64) -> Self {
+            let txs = vec![
+                transfer(&signer(0), 0, 10 * GWEI, 3),
+                transfer(&signer(1), 0, 10 * GWEI, 2),
+                with_predicates(transfer(&signer(2), 0, 10 * GWEI, 1), vec![EXPIRY]),
+            ];
+            Self { ctx: Self::context(gas_limit), txs, funded: vec![0, 1, 2] }
+        }
+
+        /// A Denim payload context whose block has `gas_limit`, with no transaction type newer
+        /// than Denim active.
+        fn context(gas_limit: u64) -> BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec> {
+            let chain_spec = Arc::new(
+                BaseChainSpecBuilder::base_mainnet()
+                    .with_fork(BaseUpgrade::Denim, ForkCondition::Timestamp(DENIM_TIMESTAMP))
+                    .build(),
+            );
+            let parent =
+                Arc::new(SealedHeader::seal_slow(Header { gas_limit, ..Default::default() }));
+            let payload_id = PayloadId::new([0; 8]);
+            let attributes = BasePayloadBuilderAttributes::<BaseTxEnvelope> {
+                payload_attributes: EthPayloadBuilderAttributes {
+                    id: payload_id,
+                    parent: parent.hash(),
+                    timestamp: DENIM_TIMESTAMP,
+                    parent_beacon_block_root: Some(B256::ZERO),
+                    ..Default::default()
+                },
+                gas_limit: Some(gas_limit),
+                ..Default::default()
+            };
+            BasePayloadBuilderCtx {
+                evm_config: BaseEvmConfig::base(Arc::clone(&chain_spec)),
+                builder_config: BaseBuilderConfig::default(),
+                chain_spec,
+                config: PayloadConfig::new(parent, attributes, payload_id),
+                cancel: Default::default(),
+                best_payload: None,
+            }
+        }
+
+        /// Runs the build and returns how many transactions it included and the events it
+        /// journaled.
+        fn run(mut self) -> (usize, Vec<TransactionEvent>) {
+            let capture = TransactionEventCapture::install();
+            let mut genesis = MemoryState::default();
+            let mut db = InMemoryDB::default();
+            for n in 0..self.txs.len() as u64 {
+                genesis.fund(signer(n).address(), U256::from(u128::MAX));
+            }
+            for n in &self.funded {
+                db.insert_account_info(
+                    signer(*n).address(),
+                    AccountInfo { balance: U256::from(u128::MAX), ..Default::default() },
+                );
+            }
+            let chain = Arc::new(MemoryChain::new(genesis, BaseUpgrade::Jovian, &[]));
+            let (mempool, threads) = Mempool::start(
+                MempoolConfig::new(CHAIN_ID),
+                Arc::clone(&chain) as Arc<dyn ChainSource>,
+            )
+            .expect("the mempool starts");
+            let verdicts =
+                Runtime::new().expect("a runtime").block_on(mempool.submit(self.txs.clone()));
+            assert_eq!(verdicts, vec![Verdict::Held; self.txs.len()]);
+            let parent = self.ctx.config.parent_header.header().clone();
+            self.ctx.config.parent_header = Arc::new(SealedHeader::new(parent, chain.tip_hash()));
+
+            let mut state = State::builder().with_database(db).with_bundle_update().build();
+            state.load_cache_account(Predeploys::L1_BLOCK_INFO).expect("in-memory load");
+            let mut builder = self.ctx.block_builder(&mut state).expect("block builder");
+            let mut info = ExecutionInfo::default();
+            self.ctx
+                .execute_mempool_transactions(
+                    &mut info,
+                    &mut builder,
+                    &mempool,
+                    &TransitionState::default(),
+                )
+                .expect("in-memory execution cannot fail");
+            let included = builder.executor().receipts().len();
+            mempool.stop();
+            threads.join().expect("the mempool threads end");
+            (included, capture.events())
+        }
+    }
+
+    /// The events the builder journaled for `tx`.
+    fn events_of(events: &[TransactionEvent], tx: &Submission) -> Vec<TransactionEventType> {
+        let hash = hash_of(tx);
+        events
+            .iter()
+            .filter(|event| {
+                event.producer == TransactionEventProducer::BaseBuilder
+                    && event.tx_hash == Some(hash)
+            })
+            .map(|event| event.event_type)
+            .collect()
+    }
+
+    /// The estimated compressed size of each of `txs`, which counts toward the block's DA limit.
+    fn da_sizes(txs: &[Submission]) -> Vec<u64> {
+        txs.iter().map(|tx| tx_estimated_size_fjord_bytes(&tx.raw)).collect()
+    }
+
+    /// A block with gas left for no transfer stops the walk, even with gas left for a Base
+    /// transaction's floor, when no Base transaction is active: the validity candidate after
+    /// the block filled is never looked at, so it gets no event.
+    #[test]
+    fn a_block_full_by_gas_stops_the_walk() {
+        let build = Build::two_then_validity(2 * TRANSFER_GAS + TRANSFER_GAS - 1);
+        let validity = build.txs[2].clone();
+
+        let (included, events) = build.run();
+
+        assert_eq!(included, 2);
+        assert_eq!(events_of(&events, &validity), []);
+    }
+
+    /// A block with DA room left for no transaction stops the walk, with gas to spare.
+    #[test]
+    fn a_block_full_by_da_stops_the_walk() {
+        let build = Build::two_then_validity(10 * TRANSFER_GAS);
+        let da = da_sizes(&build.txs);
+        let room = da[0] + da[1] + tx_estimated_size_fjord_bytes(&[]) - 1;
+        build.ctx.builder_config.da_config.set_max_block_size(room);
+        let validity = build.txs[2].clone();
+
+        let (included, events) = build.run();
+
+        assert_eq!(included, 2);
+        assert_eq!(events_of(&events, &validity), []);
+    }
+
+    /// A transaction that still fits the block is included: the walk stops only once the
+    /// smallest transaction cannot fit.
+    #[test]
+    fn a_transaction_that_fits_the_rest_of_the_block_is_included() {
+        let build = Build::two_then_validity(3 * TRANSFER_GAS);
+        build.ctx.builder_config.da_config.set_max_block_size(da_sizes(&build.txs).iter().sum());
+        let validity = build.txs[2].clone();
+
+        let (included, events) = build.run();
+
+        assert_eq!(included, 3);
+        assert_eq!(events_of(&events, &validity), [TransactionEventType::BuilderAccepted]);
     }
 }

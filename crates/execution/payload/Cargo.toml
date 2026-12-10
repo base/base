@@ -35,6 +35,7 @@ reth-revm = { workspace = true, features = ["witness"] }
 # op-reth
 base-bundles.workspace = true
 base-metrics.workspace = true
+base-common-flz.workspace = true
 base-common-evm.workspace = true
 base-execution-evm.workspace = true
 base-execution-txpool.workspace = true
