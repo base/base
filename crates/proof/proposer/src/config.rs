@@ -1,6 +1,6 @@
 //! Configuration types and validation for the proposer.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 
 use alloy_primitives::Address;
 use base_cli_utils::{LogConfig, MetricsConfig};
@@ -53,6 +53,8 @@ pub struct ProposerConfig {
     pub tx_manager: Option<base_tx_manager::TxManagerConfig>,
     /// Maximum number of concurrent RPC calls during the recovery scan.
     pub recovery_scan_concurrency: usize,
+    /// Maximum number of proof ranges dispatched ahead of the confirmed tip.
+    pub max_in_flight_proofs: NonZeroUsize,
 }
 
 impl ProposerConfig {
@@ -152,6 +154,7 @@ impl ProposerConfig {
             signing,
             tx_manager,
             recovery_scan_concurrency: proposer.recovery_scan_concurrency.get(),
+            max_in_flight_proofs: proposer.max_in_flight_proofs,
         })
     }
 }
@@ -199,6 +202,7 @@ mod tests {
         let mut cli = minimal_cli();
         cli.proposer.rpc_max_retries = 7;
         cli.proposer.recovery_scan_concurrency = 4.try_into().unwrap();
+        cli.proposer.max_in_flight_proofs = NonZeroUsize::new(3).unwrap();
         cli.admin.admin_enabled = true;
 
         let config = ProposerConfig::from_cli(cli).unwrap();
@@ -207,6 +211,7 @@ mod tests {
         assert_eq!(config.game_type, 1);
         assert_eq!(config.retry.max_attempts, Some(7));
         assert_eq!(config.recovery_scan_concurrency, 4);
+        assert_eq!(config.max_in_flight_proofs.get(), 3);
         assert_eq!(config.admin_addr.unwrap().port(), 8545);
         assert!(matches!(config.signing, Some(base_tx_manager::SignerConfig::Local { .. })));
         assert!(config.tx_manager.is_some());
