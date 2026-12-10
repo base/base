@@ -1132,6 +1132,54 @@ mod tests {
         assert!(status(&pool, 0).unwrap().1.contains(Wait::Funds));
     }
 
+    /// Funding sums the L1 data fee of every transaction charging an account, not only the
+    /// gas: two nonces each affordable alone, whose gas the balance covers together but not
+    /// their L1 data fees, leave the second one waiting for funds.
+    #[test]
+    fn funding_sums_the_rollup_fees_of_every_charge() {
+        let mut world = World::new();
+        world.env.prices =
+            Prices { l1: Ratio { num: U256::from(10), den: NonZeroU64::MIN }, ..Prices::ZERO };
+        let mut pool = Pool::new(Config::default(), world.head, world.env);
+        let gas_cost = U256::from(21_000u64 * 100);
+        let l1_fee = U256::from(100u64 * 10);
+        let balance = gas_cost * U256::from(2) + l1_fee + l1_fee / U256::from(2);
+        let state = AccountState { balance, ..Default::default() };
+        extend(&mut world, &mut pool, accounts(&[(ALICE, state)]));
+        for nonce in 0..2 {
+            let mut tx = TestTx::new(nonce, ALICE, nonce);
+            tx.l1_units = 100;
+            assert_eq!(admit(&world, &mut pool, &tx), Admission::Held);
+        }
+        assert_eq!(ready(&pool), vec![tx_hash(0)]);
+        assert!(status(&pool, 1).unwrap().1.contains(Wait::Funds));
+    }
+
+    /// A replacement is funded once the transaction it replaces no longer charges the sponsor,
+    /// and against every other transaction the sponsor pays for.
+    #[test]
+    fn a_sponsored_replacement_is_funded_after_its_own_release() {
+        for (replacement_fee, funded) in [(40, true), (50, false)] {
+            let (mut world, mut pool) = setup(Config::default(), &[]);
+            let state = AccountState { balance: U256::from(21_000u64 * 100), ..Default::default() };
+            extend(&mut world, &mut pool, accounts(&[(BOB, state)]));
+            let sponsored = |id, sender, max_fee, tip| {
+                let mut tx = TestTx::new(id, sender, 0);
+                (tx.sponsor, tx.max_fee, tx.tip) = (Some(BOB), max_fee, tip);
+                tx
+            };
+            assert_eq!(admit(&world, &mut pool, &sponsored(0, ALICE, 60, 10)), Admission::Held);
+            assert_eq!(admit(&world, &mut pool, &sponsored(1, CAROL, 30, 10)), Admission::Held);
+
+            let replacement = sponsored(2, CAROL, replacement_fee, 20);
+            let (admission, fx) = admit_fx(&world, &mut pool, &replacement);
+            assert_eq!(admission, Admission::Held);
+            assert_eq!(removed(&fx), vec![(tx_hash(1), Removal::Replaced)]);
+            let waits = status(&pool, 2).unwrap().1;
+            assert_eq!(!waits.contains(Wait::Funds), funded, "fee {replacement_fee}");
+        }
+    }
+
     /// Only the first Parked transaction of a lane, waiting only on user conditions on state
     /// keys, can be woken by a block's writes. It is filed under its first unmet condition, and
     /// moves to the next once a block meets that one.
