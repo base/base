@@ -17,6 +17,10 @@ reth-prune-types.workspace = true
 reth-cli-commands.workspace = true
 base-common-chains.workspace = true
 base-snapshot-manifest.workspace = true
+alloy-primitives = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[features]
+keccak-cache-global = [ "alloy-primitives/keccak-cache-global", "dep:alloy-primitives" ]
