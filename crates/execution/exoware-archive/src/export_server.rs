@@ -6,9 +6,9 @@
 //! timeout, connection, per-IP, and idle-timeout hardening as [`crate::ArchiveServer`].
 
 use std::{
-    convert::Infallible,
     fmt,
     future::Future,
+    io,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -35,10 +35,11 @@ use tokio::{net::TcpListener, sync::Semaphore};
 
 use crate::{
     ArchiveServerConfig, ArchiveServerState, BlockCodec, BlockRangeRequest, BlockRequest,
-    CONTENT_TYPE_BINARY, DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST, DEFAULT_MAX_RESPONSE_BYTES,
-    ExowareStore, ExportBlocksResponse, ExportHeaderResponse, ExportStatusResponse,
-    MAX_EXPORT_BLOCKS_PER_REQUEST, MAX_REQUEST_BODY_BYTES, ROUTE_EXPORT_BLOCKS,
-    ROUTE_EXPORT_HEADER, ROUTE_EXPORT_STATUS, ROUTE_HEALTH, RawExportBlock, WireError,
+    CONTENT_TYPE_BINARY, ConnectionActivity, DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST,
+    DEFAULT_MAX_RESPONSE_BYTES, ExowareStore, ExportBlocksResponse, ExportHeaderResponse,
+    ExportStatusResponse, MAX_EXPORT_BLOCKS_PER_REQUEST, MAX_REQUEST_BODY_BYTES,
+    ROUTE_EXPORT_BLOCKS, ROUTE_EXPORT_HEADER, ROUTE_EXPORT_STATUS, ROUTE_HEALTH, RawExportBlock,
+    WireError,
 };
 
 /// Default per-request wall-clock deadline enforced by [`ExportServer`].
@@ -404,6 +405,7 @@ impl<B: BlockSource> ExportServer<B> {
     async fn blocks_handler(
         State(state): State<Arc<ExportServerState<B>>>,
         started: Option<Extension<ExportRequestStart>>,
+        activity: Option<Extension<Arc<ConnectionActivity>>>,
         body: Bytes,
     ) -> Response {
         let request_start = started.map_or_else(Instant::now, |Extension(s)| s.0);
@@ -517,8 +519,11 @@ impl<B: BlockSource> ExportServer<B> {
             });
         }
         // Release surplus permits above the actual encoded size immediately, and hold the
-        // remaining permit across zero-copy chunk yields so slow readers keep their byte budget
-        // accounted for until the response drains or the connection drops.
+        // remaining permit plus a connection in-flight guard across bounded zero-copy chunk
+        // delivery. Per-chunk stall timeout (`request_timeout`) and whole-stream ceiling
+        // (`2 * max(idle_timeout, request_timeout)`) free the byte budget even if a peer stops
+        // reading with a zero HTTP/2 window, while keeping honest slow transfers in-flight so
+        // `idle_timeout` does not cut them off mid-body.
         let mut bytes_permit = bytes_permit;
         let used_kib = payload.len().div_ceil(1024).max(1).min(reserve_kib as usize);
         let stream_permit = if let Some(held) = bytes_permit.split(used_kib) {
@@ -528,15 +533,69 @@ impl<B: BlockSource> ExportServer<B> {
             bytes_permit
         };
         let payload_len = payload.len();
-        let body = Body::from_stream(futures::stream::unfold(
-            (payload, stream_permit),
-            |(mut remaining, permit)| async move {
-                if remaining.is_empty() {
-                    return None;
-                }
+        let stream_in_flight = activity.map(|Extension(act)| act.start_request(false));
+        let chunk_timeout = state.config.request_timeout.max(Duration::from_millis(1));
+        let stream_timeout = state
+            .config
+            .idle_timeout
+            .saturating_mul(2)
+            .max(state.config.request_timeout.saturating_mul(2))
+            .max(Duration::from_millis(1));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let feeder_timed_out = Arc::clone(&timed_out);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+        tokio::spawn(async move {
+            let _permit = stream_permit;
+            let _in_flight = stream_in_flight;
+            let total_deadline = tokio::time::Instant::now() + stream_timeout;
+            let mut remaining = payload;
+            while !remaining.is_empty() {
                 let take = remaining.len().min(EXPORT_STREAM_CHUNK_BYTES);
                 let chunk = remaining.split_to(take);
-                Some((Ok::<Bytes, Infallible>(chunk), (remaining, permit)))
+                let step_deadline =
+                    (tokio::time::Instant::now() + chunk_timeout).min(total_deadline);
+                match tokio::time::timeout_at(step_deadline, tx.send(chunk)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return,
+                    Err(_) => {
+                        feeder_timed_out.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+            }
+            // Wait for the transport to pull the final buffered chunk before releasing the
+            // byte-budget permit and in-flight guard.
+            let final_deadline = (tokio::time::Instant::now() + chunk_timeout).min(total_deadline);
+            if tokio::time::timeout_at(final_deadline, tx.reserve()).await.is_err() {
+                feeder_timed_out.store(true, Ordering::Release);
+            }
+        });
+        let body = Body::from_stream(futures::stream::unfold(
+            (rx, timed_out, false),
+            |(mut rx, timed_out, done)| async move {
+                if done {
+                    return None;
+                }
+                if timed_out.load(Ordering::Acquire) {
+                    return Some((
+                        Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "export response stream timed out waiting for client",
+                        )),
+                        (rx, timed_out, true),
+                    ));
+                }
+                match rx.recv().await {
+                    Some(_) | None if timed_out.load(Ordering::Acquire) => Some((
+                        Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "export response stream timed out waiting for client",
+                        )),
+                        (rx, timed_out, true),
+                    )),
+                    Some(chunk) => Some((Ok(chunk), (rx, timed_out, false))),
+                    None => None,
+                }
             },
         ));
         let mut response = Response::new(body);
@@ -613,7 +672,10 @@ impl<B: BlockSource> ExportServer<B> {
 mod tests {
     use alloy_consensus::Header;
     use alloy_primitives::Address;
-    use axum::http::{HeaderMap, header::AUTHORIZATION};
+    use axum::{
+        body::to_bytes,
+        http::{HeaderMap, Method, header::AUTHORIZATION},
+    };
     use base_archive::{AccountChange, BlockBody, LocalAvailability, StorageChange};
     use base_common_consensus::BaseReceipt;
     use tokio::{
@@ -621,6 +683,7 @@ mod tests {
         net::TcpStream,
         sync::oneshot,
     };
+    use tower::ServiceExt;
 
     use super::*;
     use crate::{
@@ -952,5 +1015,86 @@ mod tests {
 
         let _ = stop_tx3.send(());
         let _ = tokio::time::timeout(Duration::from_secs(2), task3).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn export_stream_tracks_in_flight_and_releases_permits_on_slow_reader_timeout() {
+        let fixture = Arc::new(ChainFixture::standard());
+        let server = ExportServer::new(
+            Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+            fixture.chain_spec.chain.id(),
+            fixture.blocks[0].hash(),
+            ExportServerConfig {
+                request_timeout: Duration::from_millis(120),
+                idle_timeout: Duration::from_millis(200),
+                max_response_bytes: 64 * 1024,
+                max_in_flight_response_bytes: 64 * 1024,
+                ..ExportServerConfig::default()
+            },
+        );
+        let in_flight_bytes = Arc::clone(&server.state.in_flight_bytes);
+        let full_permits = in_flight_bytes.available_permits();
+        let router = server.router();
+        let activity = Arc::new(ConnectionActivity::default());
+
+        // 1. A stalled client that never polls the streamed response holds both the byte permit
+        //    and connection in-flight guard immediately, then automatically releases both once the
+        //    per-chunk stall timeout expires, and any late read fails with an error.
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri(ROUTE_EXPORT_BLOCKS)
+            .body(Body::from(BlockRangeRequest { from: 0, to: 4 }.encode()))
+            .expect("build request");
+        req.extensions_mut().insert(Arc::clone(&activity));
+        let stalled_resp = router.clone().oneshot(req).await.expect("oneshot");
+        assert_eq!(stalled_resp.status(), StatusCode::OK);
+        assert!(
+            in_flight_bytes.available_permits() < full_permits,
+            "active response stream must hold its in-flight byte permit"
+        );
+        assert_eq!(
+            activity.in_flight.load(Ordering::Acquire),
+            1,
+            "active response stream must keep connection in_flight > 0 past handler return"
+        );
+
+        // Hold stalled_resp unpolled until the stream feeder's stall timeout fires.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while in_flight_bytes.available_permits() < full_permits
+                || activity.in_flight.load(Ordering::Acquire) > 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stalled stream must release byte permit and in_flight guard on timeout");
+
+        assert!(
+            to_bytes(stalled_resp.into_body(), 1024 * 1024).await.is_err(),
+            "reading a timed-out export stream must fail instead of returning stale bytes"
+        );
+
+        // 2. An honest reader drains the full body and releases both permit and in-flight guard.
+        let mut ok_req = Request::builder()
+            .method(Method::POST)
+            .uri(ROUTE_EXPORT_BLOCKS)
+            .body(Body::from(BlockRangeRequest { from: 0, to: 4 }.encode()))
+            .expect("build request");
+        ok_req.extensions_mut().insert(Arc::clone(&activity));
+        let ok_resp = router.oneshot(ok_req).await.expect("oneshot");
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(activity.in_flight.load(Ordering::Acquire), 1);
+        let bytes = to_bytes(ok_resp.into_body(), 1024 * 1024).await.expect("drain full body");
+        let decoded = ExportBlocksResponse::decode(&bytes).expect("decode exported blocks");
+        assert_eq!(decoded.blocks.len(), 5);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while in_flight_bytes.available_permits() < full_permits
+                || activity.in_flight.load(Ordering::Acquire) > 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("completed stream must release byte permit and in_flight guard");
     }
 }

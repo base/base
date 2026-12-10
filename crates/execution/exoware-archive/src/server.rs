@@ -268,9 +268,10 @@ impl ArchiveServerConfig {
             let svc_activity = Arc::clone(&activity);
             let svc_auth = Arc::clone(&auth_cfg);
             let svc_router = router.clone();
-            let service = service_fn(move |req: axum::http::Request<Incoming>| {
+            let service = service_fn(move |mut req: axum::http::Request<Incoming>| {
                 let authorized = svc_auth.authorize(req.headers());
                 let guard = svc_activity.start_request(authorized);
+                req.extensions_mut().insert(Arc::clone(&svc_activity));
                 let fut = svc_router.clone().oneshot(req.map(Body::new));
                 async move {
                     let _guard = guard;
