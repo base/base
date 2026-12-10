@@ -14,7 +14,7 @@ mod engine;
 pub use engine::Engine;
 
 mod keccak;
-pub use keccak::{KECCAK_CACHE_ENTRIES, KeccakCache};
+pub use keccak::{KECCAK_CACHE_ENTRIES, KECCAK_CACHE_ENTRIES_ENV, KeccakCache};
 
 mod snapshots;
 pub use base_snapshot_manifest::{
