@@ -5,7 +5,8 @@ Cargo silently skips a patch whose version is not in the graph, so a crate can
 still build from crates.io without zkVM precompile acceleration. This rejects
 unused patches, any resolved copy of a patched crate (at any version) whose
 source is not an sp1-patches git repository, and any guest binary missing the
-required feature flags (`alloy-primitives/tiny-keccak`, `revm-precompile/bn`).
+required feature flags (`alloy-primitives/tiny-keccak`,
+`alloy-primitives/map-foldhash`, `revm-precompile/bn`).
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from pathlib import Path
 SP1_PATCHES_SOURCE = "git+https://github.com/sp1-patches/"
 REQUIRED_GUEST_FEATURES: dict[str, dict[str, set[str]]] = {
     "range": {
-        "alloy-primitives": {"tiny-keccak"},
+        "alloy-primitives": {"map-foldhash", "tiny-keccak"},
         "revm-precompile": {"bn"},
     },
     "aggregation": {
@@ -88,12 +89,25 @@ def main() -> int:
     manifest = tomllib.loads(manifest_path.read_text())
     lock = tomllib.loads((workspace / "Cargo.lock").read_text())
 
-    patched = {
-        spec.get("package", name) for name, spec in manifest["patch"]["crates-io"].items()
+    git_patched = {
+        spec.get("package", name)
+        for name, spec in manifest["patch"]["crates-io"].items()
+        if "git" in spec
+    }
+    path_patched = {
+        spec.get("package", name)
+        for name, spec in manifest["patch"]["crates-io"].items()
+        if "path" in spec
+    }
+    other_patched = {
+        spec.get("package", name)
+        for name, spec in manifest["patch"]["crates-io"].items()
+        if "git" not in spec and "path" not in spec
     }
     errors: list[str] = []
-    if not patched:
-        errors.append("no [patch.crates-io] entries found")
+    if not git_patched:
+        errors.append("no sp1-patches [patch.crates-io] git entries found")
+    errors += [f"unsupported [patch.crates-io] entry: {name}" for name in sorted(other_patched)]
     errors += [
         f"unused patch: {entry['name']} {entry['version']}"
         for entry in lock.get("patch", {}).get("unused", [])
@@ -101,8 +115,13 @@ def main() -> int:
     errors += [
         f"{package['name']} {package['version']} resolves to {package.get('source', 'a path')}"
         for package in lock["package"]
-        if package["name"] in patched
+        if package["name"] in git_patched
         and not package.get("source", "").startswith(SP1_PATCHES_SOURCE)
+    ]
+    errors += [
+        f"{package['name']} {package['version']} resolves to {package['source']} instead of a local path patch"
+        for package in lock["package"]
+        if package["name"] in path_patched and "source" in package
     ]
     errors += check_guest_features(manifest_path)
 

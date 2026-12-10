@@ -4,7 +4,7 @@
 #[cfg(target_os = "zkvm")]
 sp1_zkvm::entrypoint!(main);
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use alloy_consensus::Header;
 use alloy_primitives::{B256, Bytes, keccak256};
@@ -16,6 +16,11 @@ use base_proof_zk_utils::{
 use sha2::{Digest, Sha256};
 
 /// Aggregation program entry point.
+///
+/// Note: this guest shares the succinct workspace's `[patch.crates-io]` `foldhash` shim but does
+/// not install a global hash seed because it never constructs any `alloy`/`hashbrown` hash map.
+/// Adding any `foldhash`-backed map here will panic at runtime unless
+/// `foldhash::fast::RandomState::install_global_seed` is called first from committed input.
 pub fn main() {
     // Read in the public values corresponding to each range proof.
     let agg_inputs = sp1_zkvm::io::read::<AggregationInputs>();
@@ -55,8 +60,9 @@ pub fn main() {
         sp1_lib::verify::verify_sp1_proof(&agg_inputs.multi_block_vkey, &pv_digest.into());
     });
 
-    // Create a map of each l1 head in the [`BootInfoStruct`]'s to booleans
-    let mut l1_heads_map: HashMap<B256, bool> =
+    // Create a map of each l1 head in the [`BootInfoStruct`]'s to booleans.
+    // Use `BTreeMap` so the aggregation guest relies on zero unseeded hash maps.
+    let mut l1_heads_map: BTreeMap<B256, bool> =
         agg_inputs.boot_infos.iter().map(|boot_info| (boot_info.l1Head, false)).collect();
 
     // Iterate through the headers in reverse order. The headers should be sequentially linked and

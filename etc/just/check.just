@@ -10,17 +10,22 @@ all: format clippy udeps deny
 # Checks formatting
 format:
     cargo +nightly fmt --all -- --check
+    cargo +nightly fmt --manifest-path {{justfile_directory()}}/crates/proof/zk/programs/succinct/Cargo.toml --all -- --check
+
+# Lints the SP1 guest foldhash shim (excluded from the root workspace)
+clippy-succinct-foldhash:
+    cargo clippy --locked --manifest-path {{justfile_directory()}}/crates/proof/zk/programs/succinct/Cargo.toml -p foldhash --all-features --all-targets -- -D warnings
 
 # Checks clippy
-clippy: _build-contracts
+clippy: _build-contracts clippy-succinct-foldhash
     {{_elf_stub}} cargo clippy --workspace --all-features --all-targets -- -D warnings
 
 # Checks clippy with ci profile
-clippy-ci: _build-contracts
+clippy-ci: _build-contracts clippy-succinct-foldhash
     {{_elf_stub}} cargo clippy --locked --workspace --all-features --all-targets --profile ci -- -D warnings
 
 # Checks clippy for only affected packages with ci profile
-clippy-affected-ci base="main": _build-contracts
+clippy-affected-ci base="main": _build-contracts clippy-succinct-foldhash
     #!/usr/bin/env bash
     set -euo pipefail
     pkg_args_output="$(python3 {{justfile_directory()}}/etc/scripts/local/affected-crates.py {{ base }} --cargo-args)"

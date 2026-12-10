@@ -1643,8 +1643,6 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 [[package]]
 name = "foldhash"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "funty"
@@ -2651,8 +2649,10 @@ version = "0.0.0"
 dependencies = [
  "alloy-primitives",
  "base-proof",
+ "base-proof-preimage",
  "base-proof-succinct-range-utils",
  "base-proof-zk-utils",
+ "foldhash",
  "revm-precompile",
  "rkyv",
  "sp1-zkvm",
