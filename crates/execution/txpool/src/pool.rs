@@ -661,6 +661,15 @@ where
         }
     }
 
+    /// Whether `sender`, recording `external_cost` in the validity pool, holds protocol-pool
+    /// transactions that a lower pending base fee could promote without any event naming it.
+    /// A non-zero cost already has the sender resynced on every fee change, so only a zero-cost
+    /// sender needs the lookup.
+    fn holds_parked_protocol_transactions(&self, sender: Address, external_cost: U512) -> bool {
+        external_cost.is_zero()
+            && self.protocol_pool.get_highest_transaction_by_sender(sender).is_some()
+    }
+
     /// Refreshes external-store pending fee commitments for each sender in `senders` currently
     /// held by the validity pool, publishing any resulting pending/queued transitions.
     fn sync_validity_external_costs(&self, senders: impl IntoIterator<Item = Address>) {
@@ -678,7 +687,9 @@ where
         };
         for sender in affected {
             let external_cost = self.external_sender_fee_cost(sender, None);
+            let holds_parked = self.holds_parked_protocol_transactions(sender, external_cost);
             let mut validity = self.validity.pool.write();
+            validity.set_holds_parked_protocol_transactions(sender, holds_parked);
             let update = validity.set_external_sender_fee_cost(sender, external_cost);
             self.publish_lane_update(&self.validity, &validity, &update);
         }
@@ -756,8 +767,10 @@ where
                 continue;
             }
             let external_cost = self.external_sender_fee_cost(lane_id.0, None);
+            let holds_parked = self.holds_parked_protocol_transactions(lane_id.0, external_cost);
             touched_senders.remove(&lane_id.0);
             let mut validity = self.validity.pool.write();
+            validity.set_holds_parked_protocol_transactions(lane_id.0, holds_parked);
             let update =
                 validity.set_lane_cursor_with_external_cost(lane_id, target, external_cost);
             self.publish_lane_update(&self.validity, &validity, &update);
@@ -1752,6 +1765,14 @@ where
                     if store == PoolStore::Validity {
                         self.sync_validity_external_costs([sender]);
                     }
+                }
+                if store == PoolStore::Validity {
+                    let holds_parked =
+                        self.holds_parked_protocol_transactions(sender, external_fee_cost);
+                    self.validity
+                        .pool
+                        .write()
+                        .set_holds_parked_protocol_transactions(sender, holds_parked);
                 }
                 self.register_block_expiry(inserted_hash, block_expiry_bound, replaced_hash);
                 match store {
@@ -2766,8 +2787,18 @@ where
     type Block = <TransactionValidationTaskExecutor<BaseTransactionValidator<Client, T, Evm>> as TransactionValidator>::Block;
 
     fn set_block_info(&self, info: BlockInfo) {
+        let fees_before = self.protocol_pool.block_info();
         self.protocol_pool.set_block_info(info);
         self.sync_base_fee();
+        let fees_after = self.protocol_pool.block_info();
+        // The protocol pool re-sorted its transactions between pending and parked on the new fees.
+        if fees_before.pending_basefee != fees_after.pending_basefee
+            || fees_before.pending_blob_fee != fees_after.pending_blob_fee
+        {
+            let _admission_guard = self.protocol_admission_lock.lock();
+            let senders = self.validity.pool.read().fee_sensitive_senders();
+            self.sync_validity_external_costs(senders);
+        }
     }
 
     fn on_canonical_state_change(
@@ -2858,13 +2889,13 @@ where
             // reported account nonces may move an anchor back; the mined
             // transactions' nonces are lower bounds and stay forward-only.
             let _admission_guard = self.protocol_admission_lock.lock();
-            if !changed_balances.is_empty() {
-                let mut validity = self.validity.pool.write();
-                let update = validity.apply_balance_updates(changed_balances);
-                self.publish_lane_update(&self.validity, &validity, &update);
-            }
+            let balance_senders = if changed_balances.is_empty() {
+                Vec::new()
+            } else {
+                self.validity.pool.write().record_balance_updates(changed_balances)
+            };
             if reorg || fees_changed {
-                external_senders.extend(self.validity.pool.read().senders_with_external_cost());
+                external_senders.extend(self.validity.pool.read().fee_sensitive_senders());
             }
             external_senders.extend(changed_nonces.iter().map(|(address, _)| *address));
             let account_lanes = changed_nonces
@@ -2881,6 +2912,11 @@ where
                 self.sync_validity_lanes(touched_lanes, false);
             }
             self.sync_validity_external_costs(external_senders);
+            if !balance_senders.is_empty() {
+                let mut validity = self.validity.pool.write();
+                let update = validity.refresh_fee_affordability(balance_senders);
+                self.publish_lane_update(&self.validity, &validity, &update);
+            }
         }
         self.expire_due(UnixMillis::from_millis(now_ms));
         self.expire_by_block(block_number);
@@ -2895,13 +2931,12 @@ where
         // dropped reservation cannot be recreated from an older validation
         // snapshot after reth publishes the transaction.
         let _admission_guard = self.protocol_admission_lock.lock();
-        for store in self.lane_stores() {
-            let mut pool = store.pool.write();
-            let update = pool.apply_balance_updates(
-                accounts.iter().map(|account| (account.address, account.balance)),
-            );
-            self.publish_lane_update(store, &pool, &update);
-        }
+        let balances = || accounts.iter().map(|account| (account.address, account.balance));
+        // The sidecar does not enforce cumulative fee cost, so recording is all it needs. Validity
+        // senders are re-evaluated once the protocol pool has re-sorted their runs, below.
+        self.sidecar.pool.write().record_balance_updates(balances());
+        let validity_balance_senders =
+            self.validity.pool.write().record_balance_updates(balances());
         let mut dropped = self.validity.pool.read().unaffordable_transactions(
             accounts.iter().map(|account| (account.address, account.balance)),
         );
@@ -2938,6 +2973,9 @@ where
         // The protocol pool re-sorted these senders' runs and took their
         // reported nonces as-is; validity lanes behind them follow.
         self.sync_validity_lanes(validity_lanes, true);
+        let mut validity = self.validity.pool.write();
+        let update = validity.refresh_fee_affordability(validity_balance_senders);
+        self.publish_lane_update(&self.validity, &validity, &update);
     }
 
     fn delete_blob(&self, tx: B256) {
@@ -9510,6 +9548,88 @@ mod tests {
         assert!(matches!(ch2_events.next().await, Some(TransactionEvent::Queued)));
         assert!(is_pending(&pool2, std0) && is_queued(&pool2, ch2));
         assert_eq!(best_hashes(&pool2), vec![std0]);
+    }
+
+    #[tokio::test]
+    async fn base_fee_drop_promoting_a_parked_protocol_tx_requeues_the_validity_tx_it_overdraws() {
+        // A lower pending base fee promotes a parked protocol-pool transaction without any event
+        // naming its sender. The sender's pending fee cost across both pools must still fit its
+        // balance, whichever store it entered first and whichever path delivered the new fee.
+        for (drifted, protocol_first) in [(false, true), (true, false)] {
+            let (pool, client) = build_integration_pool();
+            pool.set_block_info(BlockInfo { pending_basefee: 3_000, ..pool.block_info() });
+            let sender = signer();
+            let parked_tx = signed_1559_with_fees(&sender, 0, 1_000, 1_000);
+            let validity_tx = validity_base_tx(&sender, U256::from(1), 0, 4_000);
+            // Covers either transaction alone, never both.
+            let balance = (*parked_tx.cost()).max(*validity_tx.cost());
+            client.add_account(sender.address(), ExtendedAccount::new(0, balance));
+            let parked = *parked_tx.hash();
+            let validity = *validity_tx.hash();
+
+            if protocol_first {
+                add(&pool, parked_tx.clone()).await;
+            }
+            let mut events = pool
+                .add_transaction_and_subscribe(TransactionOrigin::External, validity_tx)
+                .await
+                .unwrap();
+            assert!(matches!(events.next().await, Some(TransactionEvent::Pending)));
+            if !protocol_first {
+                add(&pool, parked_tx).await;
+            }
+            assert!(in_protocol_pool(&pool, parked) && !is_pending(&pool, parked));
+            assert!(is_pending(&pool, validity));
+
+            if drifted {
+                pool.set_block_info(BlockInfo { pending_basefee: 0, ..pool.block_info() });
+            } else {
+                canonical_update(&pool, 1, Vec::new(), Vec::new(), PoolUpdateKind::Commit);
+            }
+
+            assert!(is_pending(&pool, parked), "drifted: {drifted}");
+            assert!(
+                is_queued(&pool, validity) && !is_pending(&pool, validity),
+                "drifted: {drifted}"
+            );
+            assert_eq!(best_hashes(&pool), vec![parked]);
+            assert!(matches!(events.next().await, Some(TransactionEvent::Queued)));
+        }
+    }
+
+    #[tokio::test]
+    async fn block_spending_a_draining_head_keeps_its_still_affordable_validity_successor_pending()
+    {
+        let (pool, client) = build_integration_pool();
+        let sender = signer();
+        let head_tx = signed_1559_with_fees(&sender, 0, 2_000, 2_000);
+        let successor_tx = validity_1559(&sender, 1, 2_000);
+        let successor_cost = *successor_tx.cost();
+        client.add_account(
+            sender.address(),
+            ExtendedAccount::new(0, *head_tx.cost() + successor_cost),
+        );
+        let head = add(&pool, head_tx).await;
+        let successor = *successor_tx.hash();
+        let mut events = pool
+            .add_transaction_and_subscribe(TransactionOrigin::External, successor_tx)
+            .await
+            .unwrap();
+        assert!(matches!(events.next().await, Some(TransactionEvent::Pending)));
+
+        // The block mines the head and spends its cost; what is left still covers the successor,
+        // which is executable before and after the block and so is never announced as queued.
+        canonical_update(
+            &pool,
+            1,
+            vec![ChangedAccount { address: sender.address(), nonce: 1, balance: successor_cost }],
+            vec![head],
+            PoolUpdateKind::Commit,
+        );
+
+        assert!(is_pending(&pool, successor));
+        assert_eq!(best_hashes(&pool), vec![successor]);
+        assert!(events.next().now_or_never().is_none());
     }
 
     #[tokio::test]

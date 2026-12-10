@@ -354,6 +354,10 @@ struct SidecarUsage {
     /// Summed `sender_fee_cost()` of pending transactions in external stores (protocol pool
     /// and sidecar) for senders currently present in this pool.
     external_sender_fee_costs: HashMap<Address, U512>,
+    /// Senders present in this pool that record no external fee cost yet hold protocol-pool
+    /// transactions, which a lower pending base fee can promote without any event naming the
+    /// sender.
+    parked_protocol_holders: HashSet<Address>,
     /// Advanced by every batch of balance updates, so a balance read during
     /// validation can be ordered against them.
     balance_epoch: u64,
@@ -395,6 +399,7 @@ impl SidecarUsage {
                 self.sender_balances.remove(&sender);
                 self.sender_fee_balances.remove(&sender);
                 self.external_sender_fee_costs.remove(&sender);
+                self.parked_protocol_holders.remove(&sender);
                 self.sender_hashes.remove(&sender);
                 self.applied_backing.remove(&sender);
                 self.backing_changes.remove(&sender);
@@ -487,8 +492,12 @@ impl SidecarUsage {
         self.external_sender_fee_costs.get(sender).copied().unwrap_or_default()
     }
 
-    fn senders_with_external_cost(&self) -> Vec<Address> {
-        self.external_sender_fee_costs.keys().copied().collect()
+    fn fee_sensitive_senders(&self) -> Vec<Address> {
+        self.external_sender_fee_costs
+            .keys()
+            .chain(&self.parked_protocol_holders)
+            .copied()
+            .collect()
     }
 }
 
@@ -1613,9 +1622,24 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             && !self.usage.has_sender(sender)
     }
 
-    /// Returns the senders currently carrying non-zero external-store fee commitments.
-    pub(crate) fn senders_with_external_cost(&self) -> Vec<Address> {
-        self.usage.senders_with_external_cost()
+    /// Returns the senders whose external fee cost a pending base-fee change can move: those with
+    /// non-zero external-store fee commitments, and those holding parked protocol-pool
+    /// transactions a lower base fee can promote.
+    pub(crate) fn fee_sensitive_senders(&self) -> Vec<Address> {
+        self.usage.fee_sensitive_senders()
+    }
+
+    /// Records whether `sender`, at zero external fee cost, holds parked protocol-pool
+    /// transactions; see [`Self::fee_sensitive_senders`].
+    pub(crate) fn set_holds_parked_protocol_transactions(&mut self, sender: Address, holds: bool) {
+        if !self.enforce_cumulative_fee_cost || !self.usage.has_sender(&sender) {
+            return;
+        }
+        if holds {
+            self.usage.parked_protocol_holders.insert(sender);
+        } else {
+            self.usage.parked_protocol_holders.remove(&sender);
+        }
     }
 
     /// Sums `sender_fee_cost()` over `sender`'s currently pending transactions in this pool,
@@ -2529,15 +2553,42 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         &mut self,
         updates: impl IntoIterator<Item = (Address, U256)>,
     ) -> LaneUpdate<T> {
-        let mut lane_update = LaneUpdate::default();
-        for sender in self.usage.apply_balance_updates(updates) {
+        let senders = self.record_balance_updates(updates);
+        self.refresh_fee_affordability(senders)
+    }
+
+    /// Records sender balances, and the coinbase tip backing they decide, without re-evaluating
+    /// cumulative fee affordability. Returns the senders recorded.
+    ///
+    /// A caller about to recompute these senders' external fee cost refreshes them afterwards
+    /// with [`Self::refresh_fee_affordability`], so no classification derived from the new
+    /// balance and a stale external cost is ever published.
+    pub(crate) fn record_balance_updates(
+        &mut self,
+        updates: impl IntoIterator<Item = (Address, U256)>,
+    ) -> Vec<Address> {
+        let senders = self.usage.apply_balance_updates(updates);
+        for &sender in &senders {
             self.refresh_tip_backing(sender);
-            if self.enforce_cumulative_fee_cost {
-                let was_pending = self.snapshot_sender_pending(&sender);
-                lane_update.extend(self.refresh_sender_affordability(sender, &was_pending, None));
-            }
         }
-        lane_update
+        senders
+    }
+
+    /// Re-evaluates the cumulative fee affordability of each of `senders` against its recorded
+    /// balance and external fee cost.
+    pub(crate) fn refresh_fee_affordability(
+        &mut self,
+        senders: impl IntoIterator<Item = Address>,
+    ) -> LaneUpdate<T> {
+        let mut update = LaneUpdate::default();
+        if !self.enforce_cumulative_fee_cost {
+            return update;
+        }
+        for sender in senders {
+            let was_pending = self.snapshot_sender_pending(&sender);
+            update.extend(self.refresh_sender_affordability(sender, &was_pending, None));
+        }
+        update
     }
 
     /// Records the sender balance a validation read after observing balance
