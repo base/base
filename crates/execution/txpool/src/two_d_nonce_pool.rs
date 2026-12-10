@@ -2237,6 +2237,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         Some(candidates)
     }
 
+    /// The tip to classify the queue against, while anything is queued.
+    pub(crate) fn classification_tip(&self) -> Option<BlockNumHash> {
+        self.dormancy.tip.filter(|_| !self.dormancy.queue.is_empty())
+    }
+
     /// Makes each of `dormant`, which a classification taken at `tip` found
     /// failing its predicate for the block after it, dormant, unless the tip
     /// changed since or the owning build wrote the location it reads.
@@ -2248,15 +2253,19 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         if self.dormancy.tip != Some(tip) {
             return;
         }
+        let dormant_before = self.dormancy.len();
+        let after_snapshot = *self.dormancy.owner_snapshot_taken.get_mut();
         for (hash, predicate) in dormant {
             if self.dormancy.fence.get_mut().voids(&predicate) {
                 continue;
             }
             self.make_dormant(hash, predicate, tip.number.saturating_add(1));
-            if *self.dormancy.owner_snapshot_taken.get_mut() && self.dormancy.is_dormant(&hash) {
+            if after_snapshot && self.dormancy.is_dormant(&hash) {
                 self.dormancy.classified_mid_build.insert(hash);
             }
         }
+        let installed = self.dormancy.len().saturating_sub(dormant_before);
+        ValidityPoolMetrics::record_dormancy_classified(installed, after_snapshot);
         ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
     }
 
@@ -4540,6 +4549,29 @@ mod tests {
             }
             pool.install_classification(tip, vec![(hash, slot_is_one())]);
             assert_eq!(pool.dormancy.is_dormant(&hash), dormant);
+        }
+
+        /// A transaction taken before the owning build's snapshot but classified after it may be
+        /// in that snapshot, so the build's commit wakes it without returning it.
+        #[rstest]
+        #[case::before_the_snapshot(false)]
+        #[case::after_the_snapshot(true)]
+        fn a_commit_returns_only_what_was_classified_before_the_snapshot(
+            #[case] after_the_snapshot: bool,
+        ) {
+            let (mut pool, tip) = pool_with_tip();
+            let hash = admit(&mut pool, &signer(), 1_000);
+            pool.take_classification(tip, usize::MAX).unwrap();
+            let no_writes = TransitionState::default();
+            let build = pool.begin_build(tip.hash, 2, Some(&no_writes)).unwrap();
+            if after_the_snapshot {
+                let _ = pool.best_transactions(BaseOrdering::coinbase_tip(), 0, true);
+            }
+            pool.install_classification(tip, vec![(hash, slot_is_one())]);
+
+            let woken = hashes(&pool.wake_for_commit(build, &[hash]));
+            assert_eq!(woken, if after_the_snapshot { Vec::new() } else { vec![hash] });
+            assert!(!pool.dormancy.is_dormant(&hash));
         }
 
         #[test]

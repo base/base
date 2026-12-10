@@ -231,13 +231,15 @@ rolled out.
 - **Classify on admission.** So that no build pays for a newly admitted transaction the tip cannot
   run, a nonce-free transaction or anchored lane root admitted while the index has a tip queues
   for classification; nothing queues without a tip, and a transaction leaving the pool or becoming
-  dormant leaves the queue. When canonical pool maintenance reaches the tip's block and no pass is
-  running, it takes at most `DORMANCY_CLASSIFICATION_BUDGET` queued transactions that could still
-  be dormant, dropping any that no longer could and leaving the rest for a later pass,
-  `DORMANCY_CLASSIFICATION_CHUNK` at a time, and evaluates their predicates for the block after
-  the tip against the tip's state on a blocking thread, outside the pool's locks; each chunk
-  installs before the next is taken, and the pass stops once the tip moves. Each one whose predicate fails, short of expiring, then becomes dormant as if the
-  owning build had parked it, unless the tip changed or was discarded since the pass started, or
+  dormant leaves the queue. Classification runs continuously while the tip is current: whenever
+  a validity admission or a canonical block finds the queue non-empty and no pass running, a pass
+  starts on a blocking thread and evaluates queued transactions that could still be dormant,
+  dropping any that no longer could, `DORMANCY_CLASSIFICATION_CHUNK` at a time, for the block
+  after the tip against the tip's state, outside the pool's locks. Each chunk installs before the
+  next is taken, so admissions during a pass join it, and the pass ends once the queue is empty or
+  the tip moves. While the tip's state is unavailable (sealed but not yet canonical) no pass
+  starts and the queue waits. Each one whose predicate fails, short of expiring, then becomes
+  dormant as if the owning build had parked it, unless the tip changed or was discarded since the pass started, or
   the owning build wrote a location the predicate reads (touching an account counts as writing its
   balance and nonce). Past `DORMANCY_FENCE_CAPACITY` written locations every location counts as
   written, so the pass installs nothing. Every taken transaction leaves the queue, whether or not
@@ -257,8 +259,12 @@ rolled out.
 - **Removal.** Removing, replacing, evicting or mining a dormant transaction, or anything else
   that changes its lane's root, drops it from the index.
 
-`txpool.validity.dormant_transactions` gauges the index after each seal or discard, and
-`txpool.validity.dormancy_discards` counts discards of a non-empty index.
+`txpool.validity.dormant_transactions` gauges the index after each seal or discard,
+`txpool.validity.dormancy_discards` counts discards of a non-empty index, and
+`txpool.validity.dormancy_classified{snapshot="before"|"after"}` counts classification installs
+made before or after the owning build took its snapshot; only `before` saves that build any work.
+The end-to-end check is the native builder's in-build
+`base_builder.validity_predicate_evaluations_total{outcome="not_satisfied"}` rate.
 
 ## Usage
 
