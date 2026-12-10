@@ -5,7 +5,7 @@
 mod args;
 pub use args::{
     DEFAULT_CALL_BUDGET, DEFAULT_MIN_RETENTION_MARGIN, DEFAULT_SEGMENT_BLOCKS,
-    DEFAULT_TRACE_BUDGET, ExowareArchiveArgs,
+    DEFAULT_STORE_CONNECTIONS, DEFAULT_TRACE_BUDGET, ExowareArchiveArgs,
 };
 
 mod backfill;

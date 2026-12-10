@@ -20,6 +20,10 @@ pub const DEFAULT_SEGMENT_BLOCKS: u64 = 8_192;
 /// state.
 pub const DEFAULT_CALL_BUDGET: Duration = Duration::from_secs(5);
 
+/// Default `--archive.exoware.connections`. One shared connection made small reads queue
+/// behind large responses under concurrent load.
+pub const DEFAULT_STORE_CONNECTIONS: usize = 8;
+
 /// Default `--archive.exoware.trace-budget`: the whole budget of one trace or block replay over
 /// archived state.
 pub const DEFAULT_TRACE_BUDGET: Duration = Duration::from_secs(10);
@@ -222,7 +226,7 @@ pub struct ExowareArchiveArgs {
     #[arg(
         long = "archive.exoware.connections",
         id = "archive_exoware_connections",
-        default_value_t = 0,
+        default_value_t = DEFAULT_STORE_CONNECTIONS,
         requires = "archive_exoware_url"
     )]
     pub archive_exoware_connections: usize,
@@ -249,7 +253,7 @@ impl Default for ExowareArchiveArgs {
             archive_exoware_speculative_passes: DEFAULT_SPECULATIVE_PASSES,
             archive_exoware_speculative_reads: DEFAULT_SPECULATIVE_READS,
             archive_exoware_cache_bytes: DEFAULT_CACHE_BYTES,
-            archive_exoware_connections: 0,
+            archive_exoware_connections: DEFAULT_STORE_CONNECTIONS,
         }
     }
 }
@@ -438,7 +442,7 @@ mod tests {
             "--archive.exoware.cache-bytes",
             "2048",
             "--archive.exoware.connections",
-            "8",
+            "2",
         ])
         .expect("all flags parse");
         assert_eq!(
@@ -462,7 +466,7 @@ mod tests {
                 archive_exoware_speculative_passes: 2,
                 archive_exoware_speculative_reads: 8,
                 archive_exoware_cache_bytes: 2048,
-                archive_exoware_connections: 8,
+                archive_exoware_connections: 2,
             },
             "every flag lands in its field"
         );
@@ -479,6 +483,7 @@ mod tests {
             off.archive_exoware_min_retention_margin, 4_096,
             "the retention margin defaults to 4096 blocks"
         );
+        assert_eq!(off.archive_exoware_connections, 8, "eight store connections by default");
         assert_eq!(
             off.archive_exoware_prefetch_bytes,
             4 * 1024 * 1024,

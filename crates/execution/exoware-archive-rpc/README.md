@@ -34,7 +34,7 @@ Without `--archive.exoware.url` it is a no-op and the node is unchanged.
 | `--archive.exoware.speculative-passes` | 4 | Most speculative passes of one execution over archived state (see "Execution reads" below); 0 runs none |
 | `--archive.exoware.prefetch-bytes` | 4194304 | Bytes of changesets one execution over archived state prefetches; 0 reads every key of an execution by the point path, without the reader cache or speculative passes (see "Execution reads" below) |
 | `--archive.exoware.cache-bytes` | 268435456 | Bytes of the reader's cache shared by all requests: decoded changeset rows, state postings, verified header hashes, verified blocks and hash locators; 0 turns it off (see "Execution reads" below) |
-| `--archive.exoware.connections` | 0 | Independent HTTP/2 connections to the store, each request sent on the one with the fewest responses in progress; 0 keeps the store client's default transport (one pooled client). Above 0 the store must speak HTTP/2 (h2c or ALPN `h2`) |
+| `--archive.exoware.connections` | 8 | Independent HTTP/2 connections to the store, each request sent on the one with the fewest responses in progress, so small reads do not queue behind large responses on one connection; 0 keeps the store client's default transport (one pooled client). Above 0 the store must speak HTTP/2 (h2c or ALPN `h2`) |
 
 The node refuses to start when the archive cannot cover its retention. The archive's head `H`
 trails the node's head by the finality lag plus up to one segment, blocks above `H` are not
