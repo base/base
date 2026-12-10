@@ -249,7 +249,7 @@ mod tests {
     use tokio::{sync::oneshot, time};
 
     use super::*;
-    use crate::QueuedNetworkEngineClient;
+    use crate::{NetworkDiscovery, QueuedNetworkEngineClient};
 
     fn network_fixture(
         first_tick: time::Instant,
@@ -269,8 +269,10 @@ mod tests {
         let maintenance_timer = || time::interval_at(first_tick, Duration::from_secs(60));
         let transport = NetworkHandler {
             gossip,
-            discovery: Discv5Handler::new(8453, discovery_tx),
-            enr_receiver,
+            discovery: Some(NetworkDiscovery {
+                handler: Discv5Handler::new(8453, discovery_tx),
+                enr_receiver,
+            }),
             unsafe_block_signer_sender,
             peer_score_inspector: maintenance_timer(),
             gater_pruner: maintenance_timer(),
