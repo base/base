@@ -81,12 +81,14 @@ impl MempoolFlag {
 /// chain, as live traffic does. A peer that fails, or refuses because it is not loaded
 /// itself, is skipped. With no peer, or none that serves, the pool starts empty.
 ///
-/// Once loaded, it loads again each time the pool asks for it ([`Mempool::ask_reload`]): when
-/// the node sending transactions reports it lost some for this copy. A transaction the pool
-/// holds is answered at once, so a reload checks only what the pool lacks. After each reload it
-/// rests for its cooldown; asks meanwhile make one more reload after it. A load that a peer did
-/// not serve is done again after the cooldown, asked or not: that peer may hold what the pool
-/// lacks.
+/// Once loaded, it loads every peer again each time the pool asks for it
+/// ([`Mempool::ask_reload`]): when the node sending transactions reports it lost some for this
+/// copy. A transaction the pool holds is answered at once, so a reload checks only what the
+/// pool lacks. After each reload it rests for its cooldown; asks meanwhile make one more reload
+/// after it. The peers that did not serve a load are loaded again after the cooldown, asked or
+/// not, until they serve: they may hold what the pool lacks. Only a failed request counts: a
+/// transaction the pool answered not now during a load, because its head moved or its state
+/// read failed, is not asked for again.
 #[derive(Debug)]
 pub struct MempoolLoader {
     /// The node's pool.
@@ -110,23 +112,33 @@ impl MempoolLoader {
             self.mempool.mark_loaded();
             return;
         }
-        let mut served = self.load().await;
+        let mut failed = self.load(&self.peers).await;
         self.mempool.mark_loaded();
         loop {
-            if served {
+            let peers = if failed.is_empty() {
                 self.mempool.reload_asked().await;
+                info!("reloading the mempool peers' pools");
+                self.peers.clone()
+            } else {
+                tokio::time::sleep(self.cooldown).await;
+                info!(
+                    peers = failed.len(),
+                    "loading again the pools of the peers that did not serve"
+                );
+                failed
+            };
+            failed = self.load(&peers).await;
+            if failed.is_empty() {
+                tokio::time::sleep(self.cooldown).await;
             }
-            info!("reloading the mempool peers' pools");
-            served = self.load().await;
-            tokio::time::sleep(self.cooldown).await;
         }
     }
 
-    /// Loads the pool of every peer that serves it, once. Returns whether every peer did.
+    /// Loads the pool of each of `peers` that serves it, once. Returns the peers that did not.
     /// [`Self::run`] is the loop; this is public so a test can run one load.
-    pub async fn load(&self) -> bool {
-        let mut served = true;
-        for peer in &self.peers {
+    pub async fn load(&self, peers: &[Url]) -> Vec<Url> {
+        let mut failed = Vec::new();
+        for peer in peers {
             let start = Instant::now();
             match self.load_from(peer).await {
                 Ok((held, refused)) => {
@@ -135,11 +147,11 @@ impl MempoolLoader {
                 }
                 Err(error) => {
                     warn!(peer = %peer, error = %error, "mempool peer did not serve: loading again after the cooldown");
-                    served = false;
+                    failed.push(peer.clone());
                 }
             }
         }
-        served
+        failed
     }
 
     /// Admits the pool of `peer`. Returns how many transactions the pool holds and refused.
