@@ -46,7 +46,9 @@ use reth_primitives_traits::{
     Block, HeaderTy, RecoveredBlock, SealedHeader, SealedHeaderFor, SignedTransaction, TxTy,
     WithEncoded, header::HeaderMut,
 };
-use reth_storage_api::{BlockReader, StateProvider, StateProviderBox, StateProviderFactory};
+use reth_storage_api::{
+    BlockReader, StateProvider, StateProviderBox, StateProviderFactory, errors::ProviderResult,
+};
 use reth_tasks::{CancelOnDrop, Runtime};
 use reth_transaction_pool::{
     BestTransactionsAttributes, PoolTransaction, TransactionPool, ValidPoolTransaction,
@@ -183,7 +185,8 @@ impl<Pool, Client, Evm, Attrs> BasePayloadBuilder<Pool, Client, Evm, Attrs> {
 impl<Pool, Client, Evm, N, Attrs> BasePayloadBuilder<Pool, Client, Evm, Attrs>
 where
     Pool: TransactionPool<Transaction: BasePooledTx<Consensus = N::SignedTx>> + Clone,
-    Client: StateProviderFactory + ChainSpecProvider<ChainSpec: Upgrades> + BlockReader,
+    Client:
+        StateProviderFactory + ChainSpecProvider<ChainSpec: Upgrades> + BlockReader + Clone + 'static,
     N: PayloadPrimitives,
     Evm: ConfigureEvm<
             Primitives = N,
@@ -255,10 +258,11 @@ where
         if self.config.deferred_state_root.as_ref().is_some_and(|service| {
             service.controlled(ctx.attributes().timestamp(), ctx.parent().number() + 1)
         }) {
-            // Transfer an owned, hash-pinned snapshot to detached work, never the borrowed
-            // provider used by the inner build. Execution and proof views stay unchanged.
-            builder =
-                builder.with_root_snapshot(self.client.state_by_block_hash(ctx.parent().hash())?);
+            // Open the hash-pinned parent snapshot lazily when the root worker starts the job so
+            // queued deferred jobs do not pin long-lived MDBX read transactions while waiting.
+            let client = self.client.clone();
+            let parent_hash = ctx.parent().hash();
+            builder = builder.with_root_snapshot(move || client.state_by_block_hash(parent_hash));
         }
 
         if ctx.attributes().no_tx_pool() {
@@ -312,7 +316,8 @@ where
 impl<Pool, Client, Evm, N, Attrs> PayloadBuilder for BasePayloadBuilder<Pool, Client, Evm, Attrs>
 where
     N: PayloadPrimitives,
-    Client: StateProviderFactory + ChainSpecProvider<ChainSpec: Upgrades> + BlockReader + Clone,
+    Client:
+        StateProviderFactory + ChainSpecProvider<ChainSpec: Upgrades> + BlockReader + Clone + 'static,
     Pool: ParkableTransactionPool<Transaction: BasePooledTx<Consensus = N::SignedTx>>,
     Evm: ConfigureEvm<
             Primitives = N,
@@ -409,9 +414,9 @@ pub struct Builder<'a, Txs> {
     evict_permanently_rejected: Box<dyn FnOnce(Vec<TxHash>) + 'a>,
     /// Carries resting validity transactions between builds; used from Denim on.
     resting_predicates: Option<RestingPredicateStore>,
-    /// Owned hash-pinned parent snapshot for detached active root computation.
+    /// Lazy hash-pinned parent snapshot opener for detached active root computation.
     #[debug(skip)]
-    root_snapshot: Option<StateProviderBox>,
+    root_snapshot: Option<Arc<dyn Fn() -> ProviderResult<StateProviderBox> + Send + Sync>>,
 }
 
 impl<'a, Txs> Builder<'a, Txs> {
@@ -446,9 +451,12 @@ impl<'a, Txs> Builder<'a, Txs> {
 }
 
 impl<Txs> Builder<'_, Txs> {
-    /// Transfers an owned parent-state snapshot for active post-finalization root work.
-    pub fn with_root_snapshot(mut self, snapshot: StateProviderBox) -> Self {
-        self.root_snapshot = Some(snapshot);
+    /// Registers a lazy hash-pinned parent-state opener for active post-finalization root work.
+    pub fn with_root_snapshot(
+        mut self,
+        open_snapshot: impl Fn() -> ProviderResult<StateProviderBox> + Send + Sync + 'static,
+    ) -> Self {
+        self.root_snapshot = Some(Arc::new(open_snapshot));
         self
     }
 
@@ -587,7 +595,6 @@ impl<Txs> Builder<'_, Txs> {
             .filter(|service| service.controlled(ctx.attributes().timestamp(), block_num));
         let deferred = serial_control
             .filter(|service| service.active(ctx.attributes().timestamp(), block_num));
-        let root_snapshot = root_snapshot.map(|snapshot| Arc::new(Mutex::new(snapshot)));
         let commitment = if let Some(service) = deferred {
             if root_snapshot.is_none() {
                 return Err(PayloadBuilderError::other(crate::PostStateRootManager::error(
@@ -609,11 +616,11 @@ impl<Txs> Builder<'_, Txs> {
                     "committed ancestor root is no longer retained",
                 )));
             } else {
-                let snapshot =
-                    root_snapshot.as_ref().expect("active snapshot checked above").clone();
+                let open_snapshot =
+                    Arc::clone(root_snapshot.as_ref().expect("active snapshot checked above"));
                 let data = manager
                     .enqueue(Box::new(move || {
-                        let snapshot = snapshot.lock();
+                        let snapshot = open_snapshot()?;
                         let root = snapshot.state_root(HashedPostState::default())?;
                         let withdrawals_root = PostStateRootData::compute_withdrawals_root(
                             snapshot.as_ref(),
@@ -707,14 +714,11 @@ impl<Txs> Builder<'_, Txs> {
         // S/R use the same owned serial provider worker and finalized hash input as D. Their
         // temporary assembly root is never exposed: complete actual data before final sealing.
         let serial_data = if let Some(service) = serial_control.filter(|_| deferred.is_none()) {
-            let snapshot = root_snapshot
-                .as_ref()
-                .ok_or_else(|| {
-                    PayloadBuilderError::other(crate::PostStateRootManager::error(
-                        "serial builder requires an owned parent snapshot",
-                    ))
-                })?
-                .clone();
+            let open_snapshot = Arc::clone(root_snapshot.as_ref().ok_or_else(|| {
+                PayloadBuilderError::other(crate::PostStateRootManager::error(
+                    "serial builder requires an owned parent snapshot",
+                ))
+            })?);
             let hashed = Arc::clone(&hashed_state);
             let data = service
                 .manager()?
@@ -722,7 +726,7 @@ impl<Txs> Builder<'_, Txs> {
                     crate::metrics::PostStateRootMetrics::current_roots_started("builder")
                         .increment(1);
                     let start = Instant::now();
-                    let snapshot = snapshot.lock();
+                    let snapshot = open_snapshot()?;
                     let (root, updates) = snapshot.state_root_with_updates((*hashed).clone())?;
                     let withdrawals_root =
                         PostStateRootData::compute_withdrawals_root(snapshot.as_ref(), &hashed)?;
@@ -790,7 +794,7 @@ impl<Txs> Builder<'_, Txs> {
 
         // create the executed block data
         if let Some(service) = deferred {
-            let snapshot = root_snapshot.ok_or_else(|| {
+            let open_snapshot = root_snapshot.ok_or_else(|| {
                 PayloadBuilderError::other(crate::PostStateRootManager::error(
                     "missing owned deferred root snapshot",
                 ))
@@ -806,7 +810,7 @@ impl<Txs> Builder<'_, Txs> {
             service.manager()?.enqueue_builder(key, Box::new(move || {
                 crate::metrics::PostStateRootMetrics::current_roots_started("builder").increment(1);
                 let start = Instant::now();
-                let snapshot = snapshot.lock();
+                let snapshot = open_snapshot()?;
                 let (root, updates) = snapshot.state_root_with_updates((*hashed).clone())?;
                 let withdrawals_root = PostStateRootData::compute_withdrawals_root(snapshot.as_ref(), &hashed)?;
                 crate::metrics::PostStateRootMetrics::calculation_duration().record(start.elapsed().as_secs_f64());

@@ -258,8 +258,8 @@ impl Fixture {
         Txs: ParkablePayloadTransactions<Pooled = BasePooledTransaction> + Send + Sync,
     {
         let provider = BlockchainProvider::new(self.factory.clone()).unwrap();
-        let proof = provider.state_by_block_hash(self.parent.hash()).unwrap();
-        let snapshot = provider.state_by_block_hash(self.parent.hash()).unwrap();
+        let parent_hash = self.parent.hash();
+        let proof = provider.state_by_block_hash(parent_hash).unwrap();
         let id = PayloadId::new([0; 8]);
         let attributes = BasePayloadBuilderAttributes {
             payload_attributes: EthPayloadBuilderAttributes {
@@ -292,7 +292,7 @@ impl Fixture {
             best_payload: None,
         };
         let outcome = Builder::new(|_, _| candidates)
-            .with_root_snapshot(snapshot)
+            .with_root_snapshot(move || provider.state_by_block_hash(parent_hash))
             .build(
                 StateProviderDatabase::new((&proof).into_evm_state_provider()),
                 proof.as_ref(),
@@ -2521,8 +2521,8 @@ fn deferred_withdrawals_root_lags_message_passer_storage_changes() {
                        timestamp: u64,
                        tx: BaseTxEnvelope| {
         let provider = BlockchainProvider::new(factory.clone()).unwrap();
-        let proof = provider.state_by_block_hash(parent.hash()).unwrap();
-        let snapshot = provider.state_by_block_hash(parent.hash()).unwrap();
+        let parent_hash = parent.hash();
+        let proof = provider.state_by_block_hash(parent_hash).unwrap();
         let id = PayloadId::new([number as u8; 8]);
         let attributes = BasePayloadBuilderAttributes {
             payload_attributes: EthPayloadBuilderAttributes {
@@ -2552,7 +2552,7 @@ fn deferred_withdrawals_root_lags_message_passer_storage_changes() {
         match Builder::new(|_, _| {
             NoopPayloadTransactions::<Arc<ValidPoolTransaction<BasePooledTransaction>>>::default()
         })
-        .with_root_snapshot(snapshot)
+        .with_root_snapshot(move || provider.state_by_block_hash(parent_hash))
         .build(
             StateProviderDatabase::new((&proof).into_evm_state_provider()),
             proof.as_ref(),

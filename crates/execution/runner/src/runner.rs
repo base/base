@@ -255,9 +255,13 @@ impl<SB: PayloadServiceBuilder> BaseNodeRunner<SB> {
         });
 
         let builder = hooks.apply_to(builder);
-        let launcher = builder
-            .engine_api_launcher()
-            .with_backfill(crate::DeferredStateRootBackfillBuilder { admission });
+        let mut launcher = builder.engine_api_launcher();
+        if let Some(admission) = &admission {
+            launcher.engine_tree_config =
+                admission.configure_tree_config(launcher.engine_tree_config);
+        }
+        let launcher =
+            launcher.with_backfill(crate::DeferredStateRootBackfillBuilder { admission });
         let handle = match builder.launch_with(launcher).await {
             Ok(handle) => handle,
             Err(error) => {

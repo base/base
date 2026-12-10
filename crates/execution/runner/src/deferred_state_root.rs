@@ -22,7 +22,10 @@ use base_node_core::args::RollupArgs;
 use eyre::{Result, ensure};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_db::{Database, Tables, tables_to_generic, transaction::DbTx};
-use reth_engine_tree::backfill::{BackfillAction, BackfillEvent, BackfillSync, PipelineSync};
+use reth_engine_tree::{
+    backfill::{BackfillAction, BackfillEvent, BackfillSync, PipelineSync},
+    tree::TreeConfig,
+};
 use reth_node_builder::{
     NodeConfig,
     sync::{BackfillContext, BackfillSyncBuilder, PipelineBackfill},
@@ -36,6 +39,7 @@ use reth_provider::{
 };
 use reth_stages_types::StageId;
 use serde::{Deserialize, Serialize};
+use tracing::info;
 
 /// Immutable snapshot provenance recorded independently from resettable store directories.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -366,6 +370,55 @@ impl DeferredStateRootAdmission {
             snapshot,
             trusted_restore: args.deferred_state_root_trusted_restore,
         }))
+    }
+
+    /// Aligns Reth's in-memory persistence buffer with the deferred commitment lag so persistence
+    /// only flushes blocks whose deferred post-state roots have already landed.
+    ///
+    /// Leaves `persistence_threshold == 0` untouched so explicit synchronous-persistence configs
+    /// (such as tests reading each block back from disk) preserve their behavior.
+    pub fn configure_tree_config(&self, config: TreeConfig) -> TreeConfig {
+        if self.service.cohort != PostStateRootCohort::Deferred {
+            return config;
+        }
+        let persistence_threshold = config.persistence_threshold();
+        if persistence_threshold == 0 {
+            return config;
+        }
+        let lag = self.service.lag;
+        let current_buffer = config.memory_block_buffer_target();
+        if current_buffer >= lag {
+            return config;
+        }
+        let masking = config.num_state_masking_blocks();
+        let min_threshold = if masking == 0 {
+            lag
+        } else {
+            lag.saturating_add(masking).saturating_add(1)
+        };
+        let new_threshold = persistence_threshold.max(min_threshold);
+        let backpressure_headroom = config
+            .persistence_backpressure_threshold()
+            .saturating_sub(persistence_threshold)
+            .max(1);
+        let new_backpressure = config
+            .persistence_backpressure_threshold()
+            .max(new_threshold.saturating_add(backpressure_headroom));
+        info!(
+            target: "base-runner",
+            lag = %lag,
+            previous_buffer = %current_buffer,
+            memory_block_buffer_target = %lag,
+            previous_threshold = %persistence_threshold,
+            persistence_threshold = %new_threshold,
+            persistence_backpressure_threshold = %new_backpressure,
+            num_state_masking_blocks = %masking,
+            "raised engine memory block buffer target to match deferred state root lag"
+        );
+        config
+            .with_persistence_backpressure_threshold(new_backpressure)
+            .with_persistence_threshold(new_threshold)
+            .with_memory_block_buffer_target(lag)
     }
 
     /// Reads MDBX only through RO provider transactions on the caller-owned environment,
@@ -1038,5 +1091,59 @@ mod tests {
             "experimental snapshots must be unpruned",
             "pruned snapshots stay refused without the trusted restore acknowledgement"
         );
+    }
+
+    #[test]
+    fn configure_tree_config_aligns_buffer_with_deferred_lag() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config(&directory.path().join("lag20"));
+        let admission = DeferredStateRootAdmission::preflight(
+            &config,
+            &RollupArgs { root_experiment_lag: 20, ..args() },
+            0,
+        )
+        .unwrap()
+        .unwrap();
+
+        // Explicit synchronous persistence (threshold 0) is left untouched.
+        let sync = admission.configure_tree_config(
+            TreeConfig::default().with_persistence_threshold(0).with_memory_block_buffer_target(0),
+        );
+        assert_eq!(sync.persistence_threshold(), 0);
+        assert_eq!(sync.memory_block_buffer_target(), 0);
+
+        // Small threshold with masking disabled raises buffer and threshold to lag while
+        // preserving backpressure headroom.
+        let small = TreeConfig::default()
+            .with_persistence_threshold(0)
+            .with_persistence_backpressure_threshold(16)
+            .with_persistence_threshold(2)
+            .with_memory_block_buffer_target(2);
+        let adjusted_small = admission.configure_tree_config(small);
+        assert_eq!(adjusted_small.memory_block_buffer_target(), 20);
+        assert_eq!(adjusted_small.persistence_threshold(), 20);
+        assert_eq!(adjusted_small.persistence_backpressure_threshold(), 34);
+
+        // Default TreeConfig (threshold 50, masking 30, buffer 5) satisfies Reth's
+        // masking + buffer < threshold invariant after raising buffer to lag 20.
+        let adjusted_default = admission.configure_tree_config(TreeConfig::default());
+        assert_eq!(adjusted_default.memory_block_buffer_target(), 20);
+        assert_eq!(adjusted_default.persistence_threshold(), 51);
+        assert_eq!(adjusted_default.persistence_backpressure_threshold(), 101);
+        assert!(
+            adjusted_default.num_state_masking_blocks()
+                + adjusted_default.memory_block_buffer_target()
+                < adjusted_default.persistence_threshold()
+        );
+
+        // Buffer already >= lag is left unchanged.
+        let already_wide = TreeConfig::default()
+            .with_persistence_threshold(0)
+            .with_persistence_backpressure_threshold(100)
+            .with_persistence_threshold(50)
+            .with_memory_block_buffer_target(25);
+        let untouched = admission.configure_tree_config(already_wide);
+        assert_eq!(untouched.memory_block_buffer_target(), 25);
+        assert_eq!(untouched.persistence_threshold(), 50);
     }
 }
