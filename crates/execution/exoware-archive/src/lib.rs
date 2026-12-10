@@ -121,5 +121,35 @@ pub use remote::{
     WarmLeaderGuard, WarmQueue,
 };
 
+mod export_protocol;
+pub use export_protocol::{
+    DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST, EXPORT_TOKEN_ENV, ExportBlocksResponse,
+    ExportHeaderResponse, ExportStatusResponse, MAX_EXPORT_BLOCKS_PER_REQUEST, ROUTE_EXPORT_BLOCKS,
+    ROUTE_EXPORT_HEADER, ROUTE_EXPORT_STATUS, RawExportBlock,
+};
+
+#[cfg(feature = "export-server")]
+mod export_server;
+#[cfg(feature = "export-server")]
+pub use export_server::{
+    DEFAULT_EXPORT_SERVER_IDLE_TIMEOUT, DEFAULT_EXPORT_SERVER_MAX_CONCURRENT_REQUESTS,
+    DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS, DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS_PER_IP,
+    DEFAULT_EXPORT_SERVER_REQUEST_TIMEOUT, ExportCancelGuard, ExportServer, ExportServerConfig,
+    ExportServerState,
+};
+
+#[cfg(feature = "remote-client")]
+mod writer;
+#[cfg(feature = "writer")]
+pub use writer::{
+    ArchiveWriter, ArchiveWriterArgs, DEFAULT_WRITER_POLL_INTERVAL, DEFAULT_WRITER_SEGMENT_BLOCKS,
+    DEFAULT_WRITER_STORE_CONNECTIONS,
+};
+#[cfg(feature = "remote-client")]
+pub use writer::{
+    DEFAULT_EXPORT_CONNECTIONS_PER_NODE, DEFAULT_EXPORT_REQUEST_TIMEOUT, DEFAULT_UPSTREAM_COOLDOWN,
+    MAX_EXPORT_CONNECTIONS_PER_NODE, RemoteBlockSource, RemoteBlockSourceOptions, UpstreamNode,
+};
+
 #[cfg(test)]
 pub mod test_utils;

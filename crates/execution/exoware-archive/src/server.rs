@@ -194,6 +194,170 @@ impl ArchiveServerConfig {
         }
         black_box(diff) == 0
     }
+
+    /// Serves `router` over HTTP/2 (`h2c`) and HTTP/1.1 on `listener` until `shutdown` resolves,
+    /// enforcing the connection, per-IP, first-authenticated-request, idle, HTTP/1 header, and
+    /// HTTP/2 stream bounds configured on `self`.
+    pub async fn serve_router(
+        &self,
+        router: Router,
+        listener: TcpListener,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
+        let max_connections = self.max_connections.max(1);
+        let max_connections_per_ip = self.max_connections_per_ip.min(max_connections);
+        let max_concurrent_streams =
+            self.max_concurrent_requests.clamp(1, u32::MAX as usize) as u32;
+        let request_timeout = self.request_timeout;
+        let idle_timeout = self.idle_timeout;
+        let first_request_timeout = request_timeout.min(idle_timeout);
+        let auth_cfg = Arc::new(self.clone());
+        let conn_permits = Arc::new(Semaphore::new(max_connections));
+        let ip_limiter = Arc::new(IpConnectionLimiter::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (close_tx, close_rx) = watch::channel(());
+        let mut shutdown = pin!(shutdown);
+
+        loop {
+            let (stream, peer) = tokio::select! {
+                () = &mut shutdown => break,
+                accepted = listener.accept() => match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        warn!(error = %err, "archive server accept error");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                },
+            };
+            let Ok(permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
+                warn!(max_connections, "archive server connection limit reached; dropping socket");
+                drop(stream);
+                continue;
+            };
+            let ip_guard = if max_connections_per_ip > 0 {
+                let Some(guard) = ip_limiter.try_acquire(peer.ip(), max_connections_per_ip) else {
+                    warn!(
+                        peer_ip = %peer.ip(),
+                        max_connections_per_ip,
+                        "archive server per-IP connection limit reached; dropping socket"
+                    );
+                    drop(stream);
+                    continue;
+                };
+                Some(guard)
+            } else {
+                None
+            };
+            let _ = stream.set_nodelay(true);
+            let mut builder = ConnBuilder::new(TokioExecutor::new());
+            builder.http1().timer(TokioTimer::new()).header_read_timeout(request_timeout);
+            builder
+                .http2()
+                .timer(TokioTimer::new())
+                .max_concurrent_streams(max_concurrent_streams)
+                .keep_alive_interval(Some(Duration::from_secs(30)))
+                .keep_alive_timeout(Duration::from_secs(10));
+            let activity = Arc::new(ConnectionActivity::default());
+            let svc_activity = Arc::clone(&activity);
+            let svc_auth = Arc::clone(&auth_cfg);
+            let svc_router = router.clone();
+            let service = service_fn(move |req: axum::http::Request<Incoming>| {
+                let authorized = svc_auth.authorize(req.headers());
+                let guard = svc_activity.start_request(authorized);
+                let fut = svc_router.clone().oneshot(req.map(Body::new));
+                async move {
+                    let _guard = guard;
+                    fut.await
+                }
+            });
+            let conn = builder.serve_connection(TokioIo::new(stream), service).into_owned();
+            let mut conn_shutdown = shutdown_rx.clone();
+            let conn_close_guard = close_rx.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ip_guard = ip_guard;
+                let _close_guard = conn_close_guard;
+                let first_deadline = tokio::time::Instant::now() + first_request_timeout;
+                let mut conn = pin!(conn);
+                let mut drain_gracefully = false;
+                loop {
+                    if *conn_shutdown.borrow() {
+                        drain_gracefully = true;
+                        break;
+                    }
+                    let mut notified = pin!(activity.changed.notified());
+                    notified.as_mut().enable();
+                    if !activity.authenticated.load(Ordering::Acquire) {
+                        tokio::select! {
+                            res = &mut conn => {
+                                if let Err(err) = res {
+                                    debug!(error = %err, "archive server connection closed");
+                                }
+                                break;
+                            }
+                            _ = conn_shutdown.changed() => {
+                                drain_gracefully = true;
+                                break;
+                            }
+                            () = &mut notified => {}
+                            () = tokio::time::sleep_until(first_deadline) => {
+                                debug!("closing unauthenticated or silent archive server connection");
+                                break;
+                            }
+                        }
+                    } else if activity.in_flight.load(Ordering::Acquire) > 0 {
+                        tokio::select! {
+                            res = &mut conn => {
+                                if let Err(err) = res {
+                                    debug!(error = %err, "archive server connection closed");
+                                }
+                                break;
+                            }
+                            _ = conn_shutdown.changed() => {
+                                drain_gracefully = true;
+                                break;
+                            }
+                            () = &mut notified => {}
+                        }
+                    } else {
+                        tokio::select! {
+                            res = &mut conn => {
+                                if let Err(err) = res {
+                                    debug!(error = %err, "archive server connection closed");
+                                }
+                                break;
+                            }
+                            _ = conn_shutdown.changed() => {
+                                drain_gracefully = true;
+                                break;
+                            }
+                            () = &mut notified => {}
+                            () = tokio::time::sleep(idle_timeout) => {
+                                debug!("gracefully draining idle archive server connection");
+                                drain_gracefully = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if drain_gracefully {
+                    conn.as_mut().graceful_shutdown();
+                    match tokio::time::timeout(request_timeout, &mut conn).await {
+                        Ok(Err(err)) => {
+                            debug!(error = %err, "archive server connection drain error");
+                        }
+                        Err(_) => debug!("archive server graceful connection drain timed out"),
+                        Ok(Ok(())) => {}
+                    }
+                }
+            });
+        }
+        let _ = shutdown_tx.send(true);
+        drop(close_rx);
+        let _ = tokio::time::timeout(request_timeout, close_tx.closed()).await;
+        Ok(())
+    }
 }
 
 /// Shared state backing an [`ArchiveServer`] router.
@@ -562,160 +726,9 @@ impl<S: ArchiveStore> ArchiveServer<S> {
         listener: TcpListener,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
-        let max_connections = self.state.config.max_connections.max(1);
-        let max_connections_per_ip = self.state.config.max_connections_per_ip.min(max_connections);
-        let max_concurrent_streams =
-            self.state.config.max_concurrent_requests.clamp(1, u32::MAX as usize) as u32;
-        let request_timeout = self.state.config.request_timeout;
-        let idle_timeout = self.state.config.idle_timeout;
-        let first_request_timeout = request_timeout.min(idle_timeout);
-        let auth_state = Arc::clone(&self.state);
+        let config = self.state.config.clone();
         let router = self.router();
-        let conn_permits = Arc::new(Semaphore::new(max_connections));
-        let ip_limiter = Arc::new(IpConnectionLimiter::default());
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (close_tx, close_rx) = watch::channel(());
-        let mut shutdown = pin!(shutdown);
-
-        loop {
-            let (stream, peer) = tokio::select! {
-                () = &mut shutdown => break,
-                accepted = listener.accept() => match accepted {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        warn!(error = %err, "archive server accept error");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                },
-            };
-            let Ok(permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
-                warn!(max_connections, "archive server connection limit reached; dropping socket");
-                drop(stream);
-                continue;
-            };
-            let ip_guard = if max_connections_per_ip > 0 {
-                let Some(guard) = ip_limiter.try_acquire(peer.ip(), max_connections_per_ip) else {
-                    warn!(
-                        peer_ip = %peer.ip(),
-                        max_connections_per_ip,
-                        "archive server per-IP connection limit reached; dropping socket"
-                    );
-                    drop(stream);
-                    continue;
-                };
-                Some(guard)
-            } else {
-                None
-            };
-            let _ = stream.set_nodelay(true);
-            let mut builder = ConnBuilder::new(TokioExecutor::new());
-            builder.http1().timer(TokioTimer::new()).header_read_timeout(request_timeout);
-            builder
-                .http2()
-                .timer(TokioTimer::new())
-                .max_concurrent_streams(max_concurrent_streams)
-                .keep_alive_interval(Some(Duration::from_secs(30)))
-                .keep_alive_timeout(Duration::from_secs(10));
-            let activity = Arc::new(ConnectionActivity::default());
-            let svc_activity = Arc::clone(&activity);
-            let svc_auth = Arc::clone(&auth_state);
-            let svc_router = router.clone();
-            let service = service_fn(move |req: axum::http::Request<Incoming>| {
-                let authorized = svc_auth.config.authorize(req.headers());
-                let guard = svc_activity.start_request(authorized);
-                let fut = svc_router.clone().oneshot(req.map(Body::new));
-                async move {
-                    let _guard = guard;
-                    fut.await
-                }
-            });
-            let conn = builder.serve_connection(TokioIo::new(stream), service).into_owned();
-            let mut conn_shutdown = shutdown_rx.clone();
-            let conn_close_guard = close_rx.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                let _ip_guard = ip_guard;
-                let _close_guard = conn_close_guard;
-                let first_deadline = tokio::time::Instant::now() + first_request_timeout;
-                let mut conn = pin!(conn);
-                let mut drain_gracefully = false;
-                loop {
-                    if *conn_shutdown.borrow() {
-                        drain_gracefully = true;
-                        break;
-                    }
-                    let mut notified = pin!(activity.changed.notified());
-                    notified.as_mut().enable();
-                    if !activity.authenticated.load(Ordering::Acquire) {
-                        tokio::select! {
-                            res = &mut conn => {
-                                if let Err(err) = res {
-                                    debug!(error = %err, "archive server connection closed");
-                                }
-                                break;
-                            }
-                            _ = conn_shutdown.changed() => {
-                                drain_gracefully = true;
-                                break;
-                            }
-                            () = &mut notified => {}
-                            () = tokio::time::sleep_until(first_deadline) => {
-                                debug!("closing unauthenticated or silent archive server connection");
-                                break;
-                            }
-                        }
-                    } else if activity.in_flight.load(Ordering::Acquire) > 0 {
-                        tokio::select! {
-                            res = &mut conn => {
-                                if let Err(err) = res {
-                                    debug!(error = %err, "archive server connection closed");
-                                }
-                                break;
-                            }
-                            _ = conn_shutdown.changed() => {
-                                drain_gracefully = true;
-                                break;
-                            }
-                            () = &mut notified => {}
-                        }
-                    } else {
-                        tokio::select! {
-                            res = &mut conn => {
-                                if let Err(err) = res {
-                                    debug!(error = %err, "archive server connection closed");
-                                }
-                                break;
-                            }
-                            _ = conn_shutdown.changed() => {
-                                drain_gracefully = true;
-                                break;
-                            }
-                            () = &mut notified => {}
-                            () = tokio::time::sleep(idle_timeout) => {
-                                debug!("gracefully draining idle archive server connection");
-                                drain_gracefully = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if drain_gracefully {
-                    conn.as_mut().graceful_shutdown();
-                    match tokio::time::timeout(request_timeout, &mut conn).await {
-                        Ok(Err(err)) => {
-                            debug!(error = %err, "archive server connection drain error");
-                        }
-                        Err(_) => debug!("archive server graceful connection drain timed out"),
-                        Ok(Ok(())) => {}
-                    }
-                }
-            });
-        }
-        let _ = shutdown_tx.send(true);
-        drop(close_rx);
-        let _ = tokio::time::timeout(request_timeout, close_tx.closed()).await;
-        Ok(())
+        config.serve_router(router, listener, shutdown).await
     }
 
     async fn health() -> impl IntoResponse {

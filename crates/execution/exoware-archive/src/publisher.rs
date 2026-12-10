@@ -391,12 +391,15 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
         (first..=last).step_by(size as usize).map(move |start| (start, last.min(start + size - 1)))
     }
 
-    /// Loads and verifies blocks `first..=last` on the blocking pool. Optional `slot` is held
-    /// until the blocking task finishes so concurrent backfill shutdown drains cleanly.
+    /// Loads and verifies blocks `first..=last` on the blocking pool. When `expected_parent` is
+    /// `Some(hash)`, pooled remote block sources reject upstreams whose first block does not
+    /// extend `hash`. Optional `slot` is held until the blocking task finishes so concurrent
+    /// backfill shutdown drains cleanly.
     pub fn spawn_load(
         &self,
         first: u64,
         last: u64,
+        expected_parent: Option<B256>,
         slot: Option<Arc<OwnedSemaphorePermit>>,
     ) -> JoinHandle<Result<Vec<BlockData>, ArchiveError>>
     where
@@ -406,7 +409,7 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
         let verifier = self.verifier.clone();
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            let blocks = SegmentLoader::load_range(source.as_ref(), first, last)?;
+            let blocks = source.load_range(first, last, expected_parent)?;
             for block in &blocks {
                 verifier.verify_block(block).map_err(|e| ArchiveError::InvalidBlock {
                     block: block.number(),
@@ -510,6 +513,12 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
     {
         let session = self.archive.store.session();
         let stored = ExowareArchive::<S>::marker(&session, segment).await?;
+        let initial_parent =
+            if anchor == RowAnchor::PredecessorMarker && segment > self.config.start_segment {
+                ExowareArchive::<S>::marker(&session, segment - 1).await?.map(|m| m.last_hash)
+            } else {
+                None
+            };
         let prefix_len = self.archive.store.key_prefix_len();
         let first_block = self.config.first_block(segment);
         let mut builder = SegmentBuilder::new(&self.config, segment);
@@ -518,15 +527,18 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
         let mut batches = self.batches(segment).peekable();
         let mut next_load: Option<JoinHandle<Result<Vec<BlockData>, ArchiveError>>> = None;
         while let Some((first, last)) = batches.next() {
-            let load =
-                next_load.take().unwrap_or_else(|| self.spawn_load(first, last, slot.clone()));
+            let expected_parent =
+                if first == first_block { initial_parent } else { builder.parent };
+            let load = next_load
+                .take()
+                .unwrap_or_else(|| self.spawn_load(first, last, expected_parent, slot.clone()));
             let blocks = load.await.map_err(|e| ArchiveError::Local {
                 reason: format!("segment build task failed: {e}"),
             })??;
             if loading == BatchLoading::Prefetch
                 && let Some(&(next_first, next_last)) = batches.peek()
             {
-                next_load = Some(self.spawn_load(next_first, next_last, slot.clone()));
+                next_load = Some(self.spawn_load(next_first, next_last, None, slot.clone()));
             }
             let (next, rows, parent) = self.encode_batch(builder, blocks, slot.clone()).await?;
             builder = next;

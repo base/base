@@ -19,7 +19,8 @@ Default builds omit `base-archive-rpc` and `base-exoware-archive` completely. Ad
 
 - **`ArchiveBackend` & `RetentionRequirements`:** Storage-agnostic backend contract and shared node-pruning safety validation.
 - **`ExowareArchiveArgs` & `RemoteArchiveArgs`:** Feature-gated `ArchiveBackend` adapters for direct Exoware store access (`--archive.exoware.*`) and remote HTTP/2 reads from a colocated standalone `ArchiveServer` (`--archive.remote.*`, with optional Bearer auth via `BASE_ARCHIVE_READER_TOKEN`).
-- **`ArchiveArgs` & `ArchiveExtension`:** Umbrella CLI arguments and `BaseNodeExtension` wiring `ArchiveEth` and `ArchiveExEx` over `Arc<dyn HistoryReader>` and `Box<dyn HistoryExporter>`.
+- **`ExportServerArgs` & `ExportSource`:** Feature-gated (`exoware`) read-only HTTP/2 export endpoint (`--archive.export-server.listen`, Bearer auth via `BASE_ARCHIVE_EXPORT_TOKEN`) serving finalized blocks, receipts, senders, and exact changesets to `base-exoware-archive-writer` without enabling in-process export or installing `ArchiveExEx`, composable alongside `--archive.remote.*` or reader-only `--archive.exoware.*`.
+- **`ArchiveArgs` & `ArchiveExtension`:** Umbrella CLI arguments and `BaseNodeExtension` wiring `ArchiveEth`, `ArchiveExEx`, and the optional read-only `ExportServer` over `Arc<dyn HistoryReader>` and `Box<dyn HistoryExporter>`.
 - **`ArchiveEth` & `ArchiveConverter`:** Local-first, archive-on-prune overrides for blocks, transactions, receipts, logs, filters (`eth_getFilterLogs`), `eth_feeHistory`, and point state reads.
 - **`ProviderSource` & `RetentionCache`:** Reth provider adapter implementing `BlockSource` and `NodeState`, exact `LastFinalizedBlock` checking, and TTL-cached retention boundaries.
 - **`ArchiveExEx`:** Prune-hold `ExEx` releasing pruning up to the highest anchored archive head.

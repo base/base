@@ -1,0 +1,2202 @@
+//! Standalone archive writer sidecar and pooled multi-node [`BlockSource`] client.
+//!
+//! [`RemoteBlockSource`] pulls finalized blocks, receipts, senders, and exact account/storage
+//! changesets over HTTP/2 from one or more upstream full nodes running [`crate::ExportServer`],
+//! handling automatic failover/rotation, chain-identity checks, [`BlockVerifier`] cryptographic
+//! verification, parent-hash chaining, response-size bisection, and optional multi-node hash
+//! quorum. [`ArchiveWriter`] wires [`RemoteBlockSource`] directly into [`ExowareExporter`] so a
+//! single standalone process owns all external-archive writes without duplicating publishing logic
+//! or holding an in-node `ExEx` WAL.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fmt,
+    future::Future,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+#[cfg(feature = "writer")]
+use std::{fs, path::PathBuf, sync::Arc};
+
+use alloy_consensus::Header;
+use alloy_primitives::{Address, B256};
+#[cfg(feature = "writer")]
+use base_archive::HistoryExporter;
+use base_archive::{
+    AccountChange, ArchiveDomain, ArchiveError, BlockBody, BlockData, BlockSource, BlockVerifier,
+    LocalAvailability, StorageChange,
+};
+use base_common_consensus::BaseReceipt;
+#[cfg(feature = "writer")]
+use base_execution_chainspec::BaseChainSpec;
+#[cfg(feature = "writer")]
+use clap::Parser;
+use http::Method;
+use reqwest::Url;
+#[cfg(feature = "writer")]
+use tokio::sync::watch;
+#[cfg(feature = "writer")]
+use tracing::info;
+use tracing::warn;
+
+#[cfg(feature = "writer")]
+use crate::{
+    ArchiveConfig, DEFAULT_EXPORT_BATCH_BLOCKS, DEFAULT_NAMESPACE, DEFAULT_PRUNE_GRACE_SEGMENTS,
+    DEFAULT_STORE_TIMEOUT, ExowareExporter, MAX_BLOCKS_PER_SEGMENT, PublisherOptions,
+};
+use crate::{
+    BlockCodec, BlockRangeRequest, BlockRequest, DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST,
+    DEFAULT_MAX_RESPONSE_BYTES, EXPORT_TOKEN_ENV, ExowareStore, ExportBlocksResponse,
+    ExportHeaderResponse, ExportStatusResponse, MAX_EXPORT_BLOCKS_PER_REQUEST, ROUTE_EXPORT_BLOCKS,
+    ROUTE_EXPORT_HEADER, ROUTE_EXPORT_STATUS, RemoteHttpClient, RemoteReaderOptions,
+};
+
+/// Default per-request timeout when fetching blocks or status from an upstream full node.
+pub const DEFAULT_EXPORT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default HTTP/2 connections maintained per upstream full node.
+pub const DEFAULT_EXPORT_CONNECTIONS_PER_NODE: usize = 2;
+
+/// Maximum HTTP/2 connections allowed per upstream full node.
+pub const MAX_EXPORT_CONNECTIONS_PER_NODE: usize = 16;
+
+/// Default cooldown applied to an upstream full node after a transport, auth, identity, or
+/// verification failure before retrying it ahead of healthy peers.
+pub const DEFAULT_UPSTREAM_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// Default blocks per segment (`N = 8192`, matching live `base-archive/`).
+#[cfg(feature = "writer")]
+pub const DEFAULT_WRITER_SEGMENT_BLOCKS: u64 = 8_192;
+
+/// Default balanced HTTP/2 connections from the standalone writer to the Exoware store.
+#[cfg(feature = "writer")]
+pub const DEFAULT_WRITER_STORE_CONNECTIONS: usize = 4;
+
+/// Default idle poll interval while waiting for the next segment to finalize.
+#[cfg(feature = "writer")]
+pub const DEFAULT_WRITER_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Runtime options for [`RemoteBlockSource`].
+#[derive(Clone)]
+pub struct RemoteBlockSourceOptions {
+    /// Per-request timeout when talking to an upstream full node.
+    pub timeout: Duration,
+    /// Hard client-side cap on any single upstream HTTP response body in bytes.
+    pub max_response_bytes: usize,
+    /// Maximum consecutive blocks requested per [`ROUTE_EXPORT_BLOCKS`] call.
+    pub max_blocks_per_request: u64,
+    /// Balanced HTTP/2 connections opened per upstream full node (`1..=16`).
+    pub connections_per_node: usize,
+    /// Minimum number of distinct upstream full nodes that must agree on each batch's terminal
+    /// canonical block hash (`1..=upstreams.len()`).
+    pub quorum: usize,
+    /// Duration an upstream node is deprioritized after transport, auth, identity, or
+    /// verification failure.
+    pub cooldown: Duration,
+    /// Allow plaintext `http://` to non-loopback hosts (only safe over an encrypted tunnel).
+    pub allow_insecure_http: bool,
+    /// Optional shared Bearer token sent as `Authorization: Bearer <token>`.
+    pub auth_token: Option<String>,
+    /// Optional PEM root CA certificate for verifying private TLS upstream full nodes.
+    pub ca_cert_pem: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for RemoteBlockSourceOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteBlockSourceOptions")
+            .field("timeout", &self.timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("max_blocks_per_request", &self.max_blocks_per_request)
+            .field("connections_per_node", &self.connections_per_node)
+            .field("quorum", &self.quorum)
+            .field("cooldown", &self.cooldown)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
+            .field("ca_cert_pem", &self.ca_cert_pem.as_ref().map(|_| "<pem>"))
+            .finish()
+    }
+}
+
+impl Default for RemoteBlockSourceOptions {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_EXPORT_REQUEST_TIMEOUT,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_blocks_per_request: DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST,
+            connections_per_node: DEFAULT_EXPORT_CONNECTIONS_PER_NODE,
+            quorum: 1,
+            cooldown: DEFAULT_UPSTREAM_COOLDOWN,
+            allow_insecure_http: false,
+            auth_token: None,
+            ca_cert_pem: None,
+        }
+    }
+}
+
+/// One upstream full node in a [`RemoteBlockSource`] pool.
+#[derive(Debug)]
+pub struct UpstreamNode {
+    /// Normalized redacted endpoint label for diagnostics (never carries credentials).
+    pub label: String,
+    /// Hardened HTTP/2 client pool targeting this node's export server.
+    pub client: RemoteHttpClient,
+    /// Whether `/v1/export/status` has confirmed matching `(chain_id, genesis_hash)`.
+    pub verified_identity: AtomicBool,
+    /// Timestamp until which this node is deprioritized behind healthy peers.
+    pub cooldown_until: Mutex<Option<Instant>>,
+}
+
+/// Pooled HTTP/2 [`BlockSource`] reading verified finalized blocks and changesets from one or more
+/// upstream full nodes with automatic failover, round-robin rotation, and optional hash quorum.
+pub struct RemoteBlockSource {
+    /// Configured upstream full nodes (at least one, deduplicated by normalized endpoint).
+    pub upstreams: Vec<UpstreamNode>,
+    /// Rotating starting index across healthy upstreams.
+    pub preferred: AtomicUsize,
+    /// Canonical body, receipt, sender, and Regolith deposit-nonce verifier.
+    pub verifier: BlockVerifier,
+    /// Expected chain ID checked against every upstream's `/v1/export/status`.
+    pub chain_id: u64,
+    /// Expected genesis hash checked against every upstream's `/v1/export/status` and block 0.
+    pub genesis_hash: B256,
+    /// Transport, batching, quorum, and failover options.
+    pub options: RemoteBlockSourceOptions,
+}
+
+impl fmt::Debug for RemoteBlockSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteBlockSource")
+            .field("upstreams", &self.upstreams.len())
+            .field("chain_id", &self.chain_id)
+            .field("genesis_hash", &self.genesis_hash)
+            .field("options", &self.options)
+            .finish()
+    }
+}
+
+impl RemoteBlockSource {
+    /// Connects to a pool of one or more upstream full-node export endpoints.
+    pub fn connect(
+        urls: &[String],
+        verifier: BlockVerifier,
+        chain_id: u64,
+        genesis_hash: B256,
+        options: RemoteBlockSourceOptions,
+    ) -> Result<Self, ArchiveError> {
+        if urls.is_empty() {
+            return Err(ArchiveError::InvalidConfig {
+                reason: "at least one --source-url is required".to_string(),
+            });
+        }
+        if options.quorum == 0 || options.quorum > urls.len() {
+            return Err(ArchiveError::InvalidConfig {
+                reason: format!(
+                    "quorum {} must be between 1 and the number of unique source URLs ({})",
+                    options.quorum,
+                    urls.len()
+                ),
+            });
+        }
+        if options.max_blocks_per_request == 0
+            || options.max_blocks_per_request > MAX_EXPORT_BLOCKS_PER_REQUEST
+        {
+            return Err(ArchiveError::InvalidConfig {
+                reason: format!(
+                    "max_blocks_per_request {} must be in 1..={MAX_EXPORT_BLOCKS_PER_REQUEST}",
+                    options.max_blocks_per_request
+                ),
+            });
+        }
+        if options.max_response_bytes == 0 {
+            return Err(ArchiveError::InvalidConfig {
+                reason: "max_response_bytes must be greater than 0".to_string(),
+            });
+        }
+
+        let http_options = RemoteReaderOptions {
+            budget: options.timeout,
+            max_response_bytes: options.max_response_bytes,
+            connections: options.connections_per_node.clamp(1, MAX_EXPORT_CONNECTIONS_PER_NODE),
+            allow_insecure_http: options.allow_insecure_http,
+            auth_token: options.auth_token.clone(),
+            ca_cert_pem: options.ca_cert_pem.clone(),
+            ..RemoteReaderOptions::default()
+        };
+
+        let mut seen = HashSet::with_capacity(urls.len());
+        let mut upstreams = Vec::with_capacity(urls.len());
+        for raw_url in urls {
+            let normalized = Self::normalize_endpoint(raw_url)?;
+            if !seen.insert(normalized.clone()) {
+                return Err(ArchiveError::InvalidConfig {
+                    reason: format!(
+                        "duplicate upstream source URL {normalized}; each --source-url must be distinct"
+                    ),
+                });
+            }
+            let client = RemoteHttpClient::connect_with_labels(
+                raw_url,
+                &http_options,
+                EXPORT_TOKEN_ENV,
+                "--allow-insecure-http",
+            )?;
+            upstreams.push(UpstreamNode {
+                label: normalized,
+                client,
+                verified_identity: AtomicBool::new(false),
+                cooldown_until: Mutex::default(),
+            });
+        }
+
+        Ok(Self {
+            upstreams,
+            preferred: AtomicUsize::new(0),
+            verifier,
+            chain_id,
+            genesis_hash,
+            options,
+        })
+    }
+
+    /// Normalizes a URL into a canonical credential-free endpoint key (`scheme://host:port/path`)
+    /// for duplicate rejection and safe diagnostics.
+    pub fn normalize_endpoint(raw: &str) -> Result<String, ArchiveError> {
+        let parsed = Url::parse(raw).map_err(|err| ArchiveError::InvalidConfig {
+            reason: format!(
+                "invalid upstream source URL: {}",
+                ExowareStore::redact_userinfo(&err.to_string())
+            ),
+        })?;
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| ArchiveError::InvalidConfig {
+                reason: "upstream source URL is missing a host".to_string(),
+            })?
+            .to_ascii_lowercase();
+        let port = parsed.port_or_known_default().unwrap_or(0);
+        let path = parsed.path().trim_end_matches('/');
+        Ok(format!("{scheme}://{host}:{port}{path}"))
+    }
+
+    /// Returns upstream indices ordered with healthy nodes first (starting at [`Self::preferred`])
+    /// and cooled-down nodes last as a fallback.
+    pub fn candidate_order(&self) -> Vec<usize> {
+        let len = self.upstreams.len();
+        let start = self.preferred.load(Ordering::Relaxed) % len;
+        let now = Instant::now();
+        let mut healthy = Vec::with_capacity(len);
+        let mut cooled = Vec::new();
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            let in_cooldown = self.upstreams[idx]
+                .cooldown_until
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some_and(|until| until > now);
+            if in_cooldown {
+                cooled.push(idx);
+            } else {
+                healthy.push(idx);
+            }
+        }
+        healthy.extend(cooled);
+        healthy
+    }
+
+    /// Deprioritizes upstream `idx` for [`RemoteBlockSourceOptions::cooldown`].
+    pub fn mark_unhealthy(&self, idx: usize) {
+        if !self.options.cooldown.is_zero() {
+            *self.upstreams[idx].cooldown_until.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(Instant::now() + self.options.cooldown);
+        }
+    }
+
+    /// Clears any cooldown on upstream `idx`.
+    pub fn clear_unhealthy(&self, idx: usize) {
+        *self.upstreams[idx].cooldown_until.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Queries `/v1/export/status` on upstream `idx` and verifies its `(chain_id, genesis_hash)`.
+    pub async fn fetch_status_from(
+        &self,
+        idx: usize,
+        deadline: Instant,
+    ) -> Result<ExportStatusResponse, ArchiveError> {
+        let node = &self.upstreams[idx];
+        let raw = node
+            .client
+            .call(Method::GET, ROUTE_EXPORT_STATUS, None, deadline)
+            .await
+            .map_err(|(err, _)| err)?;
+        let status = ExportStatusResponse::decode(&raw)?;
+        if status.chain_id != self.chain_id || status.genesis_hash != self.genesis_hash {
+            node.verified_identity.store(false, Ordering::Relaxed);
+            return Err(ArchiveError::LinkDisabled {
+                reason: format!(
+                    "upstream {} chain ({}, {}) does not match expected ({}, {})",
+                    node.label,
+                    status.chain_id,
+                    status.genesis_hash,
+                    self.chain_id,
+                    self.genesis_hash
+                ),
+            });
+        }
+        node.verified_identity.store(true, Ordering::Relaxed);
+        Ok(status)
+    }
+
+    /// Ensures upstream `idx` has passed chain-identity verification at least once.
+    async fn ensure_identity(&self, idx: usize, deadline: Instant) -> Result<(), ArchiveError> {
+        if self.upstreams[idx].verified_identity.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.fetch_status_from(idx, deadline).await.map(|_| ())
+    }
+
+    /// Queries `/v1/export/status` across the pool and returns the pool's finalized block number
+    /// (highest across healthy upstreams when `quorum == 1`, or the `quorum`-th highest finalized
+    /// height when `quorum >= 2`).
+    pub async fn fetch_finalized(&self) -> Result<Option<u64>, ArchiveError> {
+        let deadline = Instant::now() + self.options.timeout;
+        let results = futures::future::join_all(
+            (0..self.upstreams.len())
+                .map(|idx| async move { (idx, self.fetch_status_from(idx, deadline).await) }),
+        )
+        .await;
+        let mut healthy_responses = 0usize;
+        let mut finalized_heights = Vec::new();
+        let mut last_err = None;
+        for (idx, res) in results {
+            match res {
+                Ok(status) => {
+                    self.clear_unhealthy(idx);
+                    healthy_responses += 1;
+                    if let Some(head) = status.finalized {
+                        finalized_heights.push(head.number);
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        upstream = %self.upstreams[idx].label,
+                        error = %err,
+                        "upstream status check failed"
+                    );
+                    self.mark_unhealthy(idx);
+                    last_err = Some(err);
+                }
+            }
+        }
+        if healthy_responses < self.options.quorum {
+            return Err(ArchiveError::store(
+                "upstream",
+                format!(
+                    "only {healthy_responses} of {} required upstream nodes responded cleanly (last error: {})",
+                    self.options.quorum,
+                    last_err.map_or_else(|| "none".to_string(), |e| e.to_string())
+                ),
+            ));
+        }
+        finalized_heights.sort_unstable_by(|a, b| b.cmp(a));
+        Ok(finalized_heights.get(self.options.quorum - 1).copied())
+    }
+
+    /// Queries `/v1/export/status` across the pool and returns the [`LocalAvailability`] of the
+    /// healthy upstream with the lowest complete-block floor.
+    pub async fn fetch_availability(&self) -> Result<LocalAvailability, ArchiveError> {
+        let deadline = Instant::now() + self.options.timeout;
+        let results = futures::future::join_all(
+            (0..self.upstreams.len())
+                .map(|idx| async move { (idx, self.fetch_status_from(idx, deadline).await) }),
+        )
+        .await;
+        let mut best: Option<(u64, LocalAvailability)> = None;
+        let mut last_err = None;
+        for (idx, res) in results {
+            match res {
+                Ok(status) => {
+                    self.clear_unhealthy(idx);
+                    let floor = Self::availability_floor(&status.availability);
+                    if best.is_none_or(|(best_floor, _)| floor < best_floor) {
+                        best = Some((floor, status.availability));
+                    }
+                }
+                Err(err) => {
+                    self.mark_unhealthy(idx);
+                    last_err = Some(err);
+                }
+            }
+        }
+        best.map(|(_, avail)| avail).ok_or_else(|| {
+            last_err.unwrap_or_else(|| ArchiveError::store("upstream", "no upstream nodes healthy"))
+        })
+    }
+
+    /// Earliest complete block an upstream with `avail` can serve (ignoring optional senders,
+    /// which are recovered from signatures when pruned).
+    pub fn availability_floor(avail: &LocalAvailability) -> u64 {
+        avail
+            .headers
+            .max(avail.bodies)
+            .max(avail.receipts)
+            .max(avail.account_changes)
+            .max(avail.storage_changes)
+    }
+
+    /// Fetches and verifies one finalized header from upstream `idx`.
+    async fn fetch_header_from(
+        &self,
+        idx: usize,
+        number: u64,
+        deadline: Instant,
+    ) -> Result<Header, ArchiveError> {
+        self.ensure_identity(idx, deadline).await?;
+        let raw = self.upstreams[idx]
+            .client
+            .call(
+                Method::POST,
+                ROUTE_EXPORT_HEADER,
+                Some(BlockRequest { number }.encode()),
+                deadline,
+            )
+            .await
+            .map_err(|(err, _)| err)?;
+        let resp = ExportHeaderResponse::decode(&raw)?;
+        let header = BlockCodec::decode_header(&resp.header)?;
+        if header.number != number {
+            return Err(ArchiveError::unavailable(
+                ArchiveDomain::Header,
+                format!("upstream returned header {} for requested block {number}", header.number),
+            ));
+        }
+        if number == 0 && header.hash_slow() != self.genesis_hash {
+            return Err(ArchiveError::unavailable(
+                ArchiveDomain::Header,
+                format!(
+                    "upstream genesis header {} does not match expected {}",
+                    header.hash_slow(),
+                    self.genesis_hash
+                ),
+            ));
+        }
+        Ok(header)
+    }
+
+    /// Resolves a quorum-agreed finalized `(Header, B256)` for block `number` across distinct
+    /// upstream full nodes.
+    async fn resolve_quorum_header(&self, number: u64) -> Result<(Header, B256), ArchiveError> {
+        let deadline = Instant::now() + self.options.timeout;
+        let results =
+            futures::future::join_all((0..self.upstreams.len()).map(|idx| async move {
+                (idx, self.fetch_header_from(idx, number, deadline).await)
+            }))
+            .await;
+        let mut counts: HashMap<B256, (usize, Header)> = HashMap::new();
+        let mut last_err = None;
+        for (idx, res) in results {
+            match res {
+                Ok(header) => {
+                    let hash = header.hash_slow();
+                    let entry = counts.entry(hash).or_insert((0, header));
+                    entry.0 += 1;
+                    if entry.0 >= self.options.quorum {
+                        return Ok((entry.1.clone(), hash));
+                    }
+                }
+                Err(err @ (ArchiveError::NotArchived { .. } | ArchiveError::Pruned { .. })) => {
+                    last_err = Some(err);
+                }
+                Err(err) => {
+                    warn!(
+                        upstream = %self.upstreams[idx].label,
+                        block = number,
+                        error = %err,
+                        "upstream header quorum probe failed"
+                    );
+                    self.mark_unhealthy(idx);
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(ArchiveError::store(
+            "quorum",
+            format!(
+                "no canonical hash for block {number} reached quorum {} across {} upstreams (distinct hashes seen: {}, last error: {})",
+                self.options.quorum,
+                self.upstreams.len(),
+                counts.len(),
+                last_err.map_or_else(|| "none".to_string(), |e| e.to_string())
+            ),
+        ))
+    }
+
+    /// Fetches a verified finalized header for `number`, enforcing quorum when `quorum >= 2`.
+    pub async fn fetch_header(&self, number: u64) -> Result<Option<Header>, ArchiveError> {
+        if self.options.quorum >= 2 {
+            return self.resolve_quorum_header(number).await.map(|(header, _)| Some(header));
+        }
+        let mut all_not_archived = true;
+        let mut last_err = None;
+        for idx in self.candidate_order() {
+            let deadline = Instant::now() + self.options.timeout;
+            match self.fetch_header_from(idx, number, deadline).await {
+                Ok(header) => {
+                    self.clear_unhealthy(idx);
+                    return Ok(Some(header));
+                }
+                Err(ArchiveError::NotArchived { .. }) => {}
+                Err(err) => {
+                    all_not_archived = false;
+                    warn!(
+                        upstream = %self.upstreams[idx].label,
+                        block = number,
+                        error = %err,
+                        "upstream header fetch failed; failing over"
+                    );
+                    self.mark_unhealthy(idx);
+                    last_err = Some(err);
+                }
+            }
+        }
+        if all_not_archived {
+            return Ok(None);
+        }
+        Err(last_err.unwrap_or_else(|| ArchiveError::store("upstream", "header fetch failed")))
+    }
+
+    /// Decodes and cryptographically verifies every block in `resp` for `first..=last`, enforcing
+    /// finality, genesis identity, parent-hash chaining, [`BlockVerifier`] checks, and any
+    /// terminal hash anchors (`resp.finalized` and optional `quorum_last_hash`).
+    pub fn verify_chunk(
+        &self,
+        first: u64,
+        last: u64,
+        expected_parent: Option<B256>,
+        quorum_last_hash: Option<B256>,
+        resp: ExportBlocksResponse,
+    ) -> Result<Vec<BlockData>, ArchiveError> {
+        if resp.finalized.number < last {
+            return Err(ArchiveError::NotFinalized {
+                segment: 0,
+                last_block: last,
+                finalized: Some(resp.finalized.number),
+            });
+        }
+        let expected_len =
+            usize::try_from(last.saturating_sub(first).saturating_add(1)).map_err(|_| {
+                ArchiveError::LimitExceeded { reason: "block range overflow".to_string() }
+            })?;
+        if resp.blocks.len() != expected_len {
+            return Err(ArchiveError::unavailable(
+                ArchiveDomain::Body,
+                format!(
+                    "upstream returned {} blocks for {first}..={last} (expected {expected_len})",
+                    resp.blocks.len()
+                ),
+            ));
+        }
+        let mut blocks = Vec::with_capacity(expected_len);
+        let mut prev_hash = expected_parent;
+        for (offset, raw) in resp.blocks.into_iter().enumerate() {
+            let expected_number = first + offset as u64;
+            let block = raw.decode_block()?;
+            if block.number() != expected_number {
+                return Err(ArchiveError::unavailable(
+                    ArchiveDomain::Header,
+                    format!(
+                        "upstream returned block {} where {expected_number} was expected",
+                        block.number()
+                    ),
+                ));
+            }
+            let hash = block.hash();
+            if expected_number == 0 && hash != self.genesis_hash {
+                return Err(ArchiveError::unavailable(
+                    ArchiveDomain::Header,
+                    format!(
+                        "upstream block 0 hash {hash} does not match genesis {}",
+                        self.genesis_hash
+                    ),
+                ));
+            }
+            if let Some(expected) = prev_hash
+                && block.header.parent_hash != expected
+            {
+                return Err(ArchiveError::unavailable(
+                    ArchiveDomain::Header,
+                    format!(
+                        "upstream block {expected_number} parent {} does not match canonical hash {expected}",
+                        block.header.parent_hash
+                    ),
+                ));
+            }
+            self.verifier.verify_block(&block)?;
+            prev_hash = Some(hash);
+            blocks.push(block);
+        }
+        let last_hash = prev_hash.ok_or_else(|| {
+            ArchiveError::unavailable(ArchiveDomain::Body, "empty block batch returned")
+        })?;
+        if last == resp.finalized.number && last_hash != resp.finalized.hash {
+            return Err(ArchiveError::unavailable(
+                ArchiveDomain::Header,
+                format!(
+                    "upstream block {last} hash {last_hash} does not match reported finalized hash {}",
+                    resp.finalized.hash
+                ),
+            ));
+        }
+        if let Some(quorum_hash) = quorum_last_hash
+            && last_hash != quorum_hash
+        {
+            return Err(ArchiveError::unavailable(
+                ArchiveDomain::Header,
+                format!(
+                    "upstream block {last} hash {last_hash} disagrees with quorum hash {quorum_hash}"
+                ),
+            ));
+        }
+        Ok(blocks)
+    }
+
+    /// Attempts to fetch and verify one chunk `first..=last` from the upstream pool.
+    ///
+    /// Returns `Ok(None)` when the chunk should be bisected after a `LimitExceeded` response on a
+    /// multi-block request (`first < last`).
+    async fn try_fetch_chunk(
+        &self,
+        first: u64,
+        last: u64,
+        expected_parent: Option<B256>,
+    ) -> Result<Option<Vec<BlockData>>, ArchiveError> {
+        let quorum_last_hash = if self.options.quorum >= 2 {
+            Some(self.resolve_quorum_header(last).await?.1)
+        } else {
+            None
+        };
+
+        let mut pruned_count = 0usize;
+        let mut earliest_pruned: Option<u64> = None;
+        let mut not_archived_count = 0usize;
+        let mut highest_seen: Option<u64> = None;
+        let mut last_err: Option<ArchiveError> = None;
+
+        for idx in self.candidate_order() {
+            let deadline = Instant::now() + self.options.timeout;
+            if let Err(err) = self.ensure_identity(idx, deadline).await {
+                warn!(
+                    upstream = %self.upstreams[idx].label,
+                    error = %err,
+                    "upstream identity verification failed; failing over"
+                );
+                self.mark_unhealthy(idx);
+                last_err = Some(err);
+                continue;
+            }
+            let raw = match self.upstreams[idx]
+                .client
+                .call(
+                    Method::POST,
+                    ROUTE_EXPORT_BLOCKS,
+                    Some(BlockRangeRequest { from: first, to: last }.encode()),
+                    deadline,
+                )
+                .await
+            {
+                Ok(raw) => raw,
+                Err((ArchiveError::LimitExceeded { .. }, _)) if first < last => return Ok(None),
+                Err((ArchiveError::Pruned { earliest, .. }, _)) => {
+                    pruned_count += 1;
+                    earliest_pruned =
+                        Some(earliest_pruned.map_or(earliest, |cur| cur.min(earliest)));
+                    continue;
+                }
+                Err((ArchiveError::NotArchived { highest, .. }, _)) => {
+                    not_archived_count += 1;
+                    if let Some(h) = highest {
+                        highest_seen = Some(highest_seen.map_or(h, |cur| cur.max(h)));
+                    }
+                    continue;
+                }
+                Err((err, _)) => {
+                    warn!(
+                        upstream = %self.upstreams[idx].label,
+                        first,
+                        last,
+                        error = %err,
+                        "upstream block batch request failed; failing over"
+                    );
+                    self.mark_unhealthy(idx);
+                    last_err = Some(err);
+                    continue;
+                }
+            };
+            let verified = ExportBlocksResponse::decode(&raw).and_then(|resp| {
+                self.verify_chunk(first, last, expected_parent, quorum_last_hash, resp)
+            });
+            match verified {
+                Ok(blocks) => {
+                    self.clear_unhealthy(idx);
+                    self.preferred.store((idx + 1) % self.upstreams.len(), Ordering::Relaxed);
+                    return Ok(Some(blocks));
+                }
+                Err(err) => {
+                    warn!(
+                        upstream = %self.upstreams[idx].label,
+                        first,
+                        last,
+                        error = %err,
+                        "upstream returned invalid or divergent blocks; penalizing and failing over"
+                    );
+                    self.mark_unhealthy(idx);
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        if pruned_count == self.upstreams.len() {
+            return Err(ArchiveError::LocalDataPruned {
+                table: "upstream",
+                block: first,
+                earliest: earliest_pruned.unwrap_or_else(|| first.saturating_add(1)),
+            });
+        }
+        if not_archived_count > 0 && last_err.is_none() && pruned_count == 0 {
+            return Err(ArchiveError::NotArchived { block: last, highest: highest_seen });
+        }
+        Err(ArchiveError::store(
+            "upstream",
+            format!(
+                "no upstream node served verified blocks {first}..={last} (pruned={pruned_count}, lagging={not_archived_count}, last error: {})",
+                last_err.map_or_else(|| "none".to_string(), |e| e.to_string())
+            ),
+        ))
+    }
+
+    /// Fetches and verifies consecutive finalized blocks `first..=last`, chunking to
+    /// [`RemoteBlockSourceOptions::max_blocks_per_request`] and automatically bisecting any batch
+    /// that exceeds response byte limits.
+    pub async fn fetch_blocks(
+        &self,
+        first: u64,
+        last: u64,
+        expected_parent: Option<B256>,
+    ) -> Result<Vec<BlockData>, ArchiveError> {
+        if first > last {
+            return Err(ArchiveError::InvalidConfig {
+                reason: format!("invalid block range {first}..={last}"),
+            });
+        }
+        let step = self.options.max_blocks_per_request.clamp(1, MAX_EXPORT_BLOCKS_PER_REQUEST);
+        let mut queue = VecDeque::new();
+        let mut cursor = first;
+        while cursor <= last {
+            let end = last.min(cursor.saturating_add(step - 1));
+            queue.push_back((cursor, end));
+            let Some(next) = end.checked_add(1) else { break };
+            cursor = next;
+        }
+
+        let mut out = Vec::with_capacity(last.saturating_sub(first).saturating_add(1) as usize);
+        let mut current_parent = expected_parent;
+        while let Some((chunk_first, chunk_last)) = queue.pop_front() {
+            match self.try_fetch_chunk(chunk_first, chunk_last, current_parent).await? {
+                Some(blocks) => {
+                    if let Some(last_block) = blocks.last() {
+                        current_parent = Some(last_block.hash());
+                    }
+                    out.extend(blocks);
+                }
+                None => {
+                    let mid = chunk_first + (chunk_last - chunk_first) / 2;
+                    queue.push_front((mid + 1, chunk_last));
+                    queue.push_front((chunk_first, mid));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetches one verified block, returning `Ok(None)` when no upstream has finalized it yet.
+    async fn fetch_single_block(&self, number: u64) -> Result<Option<BlockData>, ArchiveError> {
+        match self.fetch_blocks(number, number, None).await {
+            Ok(mut blocks) => Ok(blocks.pop()),
+            Err(ArchiveError::NotArchived { .. }) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Bridges an async upstream operation onto the active Tokio runtime (called from
+    /// [`crate::SegmentPublisher`]'s `spawn_blocking` tasks).
+    fn block_on<T>(&self, fut: impl Future<Output = T>) -> Result<T, ArchiveError> {
+        let handle = tokio::runtime::Handle::try_current().map_err(|err| ArchiveError::Local {
+            reason: format!("remote block source requires a tokio runtime: {err}"),
+        })?;
+        Ok(handle.block_on(fut))
+    }
+}
+
+impl BlockSource for RemoteBlockSource {
+    fn finalized_block_number(&self) -> Result<Option<u64>, ArchiveError> {
+        self.block_on(self.fetch_finalized())?
+    }
+
+    fn availability(&self) -> Result<LocalAvailability, ArchiveError> {
+        self.block_on(self.fetch_availability())?
+    }
+
+    fn header(&self, number: u64) -> Result<Option<Header>, ArchiveError> {
+        self.block_on(self.fetch_header(number))?
+    }
+
+    fn body(&self, number: u64) -> Result<Option<BlockBody>, ArchiveError> {
+        Ok(self.block_on(self.fetch_single_block(number))??.map(|b| b.body))
+    }
+
+    fn receipts(&self, number: u64) -> Result<Option<Vec<BaseReceipt>>, ArchiveError> {
+        Ok(self.block_on(self.fetch_single_block(number))??.map(|b| b.receipts))
+    }
+
+    fn senders(&self, number: u64) -> Result<Option<Vec<Address>>, ArchiveError> {
+        Ok(self.block_on(self.fetch_single_block(number))??.map(|b| b.senders))
+    }
+
+    fn account_changes(&self, number: u64) -> Result<Vec<AccountChange>, ArchiveError> {
+        Ok(self
+            .block_on(self.fetch_single_block(number))??
+            .map_or_else(Vec::new, |b| b.account_changes))
+    }
+
+    fn storage_changes(&self, number: u64) -> Result<Vec<StorageChange>, ArchiveError> {
+        Ok(self
+            .block_on(self.fetch_single_block(number))??
+            .map_or_else(Vec::new, |b| b.storage_changes))
+    }
+
+    fn load_range(
+        &self,
+        first: u64,
+        last: u64,
+        expected_parent: Option<B256>,
+    ) -> Result<Vec<BlockData>, ArchiveError> {
+        self.block_on(self.fetch_blocks(first, last, expected_parent))?
+    }
+}
+
+/// Standalone single-writer archive exporter delegating publication to [`ExowareExporter`] over a
+/// pooled [`RemoteBlockSource`].
+#[cfg(feature = "writer")]
+#[derive(Debug)]
+pub struct ArchiveWriter {
+    /// Connected Exoware store namespace.
+    pub store: Arc<ExowareStore>,
+    /// Pooled upstream full-node block source.
+    pub source: Arc<RemoteBlockSource>,
+    /// Canonical block verifier.
+    pub verifier: BlockVerifier,
+    /// Expected archive configuration.
+    pub config: ArchiveConfig,
+    /// Publisher batching, retry, and retention options.
+    pub options: PublisherOptions,
+    /// Whether to provision the config row on startup if absent.
+    pub provision: bool,
+}
+
+#[cfg(feature = "writer")]
+impl ArchiveWriter {
+    /// Runs the standalone writer until `shutdown` resolves or a terminal error occurs, reusing
+    /// [`ExowareExporter`] for config provisioning, idempotent marker checks, publishing, and
+    /// retention pruning.
+    pub async fn run_until(
+        self,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), ArchiveError> {
+        let (archived_tx, _archived_rx) = watch::channel(None);
+        let exporter: Box<dyn HistoryExporter> = Box::new(ExowareExporter {
+            store: self.store,
+            verifier: self.verifier,
+            config: self.config,
+            options: self.options,
+            provision: self.provision,
+        });
+        let source: Arc<dyn BlockSource> = self.source;
+        exporter.run(source, Box::new(|_| Ok(())), archived_tx, Box::pin(shutdown)).await
+    }
+}
+
+/// CLI arguments for the standalone Exoware archive writer sidecar (`base-exoware-archive-writer`).
+///
+/// Secrets are read exclusively from environment variables (`EXOWARE_API_KEY` for Exoware writes
+/// and optional `BASE_ARCHIVE_EXPORT_TOKEN` for upstream full-node export server Bearer auth).
+#[cfg(feature = "writer")]
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[command(next_help_heading = "Standalone archive writer")]
+pub struct ArchiveWriterArgs {
+    /// Exoware store URL to write archived segments into.
+    #[arg(long = "store-url", value_name = "URL")]
+    pub store_url: String,
+
+    /// Key namespace inside Exoware (lowercase letters, digits, and `-`, ending in `/`).
+    #[arg(
+        long = "namespace",
+        default_value = DEFAULT_NAMESPACE,
+        value_parser = Self::parse_namespace,
+        value_name = "NAMESPACE"
+    )]
+    pub namespace: String,
+
+    /// Upstream full-node export server URL(s) (`https://...` or loopback `http://...`). Pass
+    /// multiple times or comma-separated for automatic failover and rotation.
+    #[arg(
+        long = "source-url",
+        required = true,
+        num_args = 1..,
+        value_delimiter = ',',
+        value_name = "URL"
+    )]
+    pub source_urls: Vec<String>,
+
+    /// Chain identity (`base` / `mainnet`, `base-sepolia` / `sepolia`, `zeronet`, `devnet`).
+    #[arg(long = "chain", default_value = "base", value_name = "CHAIN")]
+    pub chain: String,
+
+    /// Optional PEM root CA certificate file for verifying private TLS upstream full nodes.
+    #[arg(long = "ca-cert", value_name = "PATH")]
+    pub ca_cert: Option<PathBuf>,
+
+    /// Allow plaintext `http://` to non-loopback upstream full nodes (only safe over an encrypted
+    /// private tunnel). Loopback `http://127.0.0.1` / `http://localhost` is always allowed.
+    #[arg(long = "allow-insecure-http", default_value_t = false)]
+    pub allow_insecure_http: bool,
+
+    /// Minimum distinct upstream full nodes that must agree on each batch's terminal canonical
+    /// block hash before publishing (`1..=source_urls.len()`).
+    #[arg(
+        long = "quorum",
+        default_value_t = 1,
+        value_parser = Self::parse_nonzero_usize,
+        value_name = "N"
+    )]
+    pub quorum: usize,
+
+    /// Write the archive config row (`0x00`) at startup if absent. An existing row must match.
+    #[arg(long = "provision", default_value_t = false)]
+    pub provision: bool,
+
+    /// Blocks per segment (`1..=65536`; default `8192` matches live `base-archive/`).
+    #[arg(
+        long = "segment-blocks",
+        default_value_t = DEFAULT_WRITER_SEGMENT_BLOCKS,
+        value_parser = clap::value_parser!(u64).range(1..=MAX_BLOCKS_PER_SEGMENT),
+        value_name = "BLOCKS"
+    )]
+    pub segment_blocks: u64,
+
+    /// First archived block; must be a multiple of `--segment-blocks`.
+    #[arg(long = "start-block", default_value_t = 0, value_name = "BLOCK")]
+    pub start_block: u64,
+
+    /// Most recent segments to retain in Exoware; older segments are pruned. Unset keeps all.
+    #[arg(
+        long = "retain-segments",
+        value_parser = clap::value_parser!(u64).range(1..),
+        value_name = "N"
+    )]
+    pub retain_segments: Option<u64>,
+
+    /// Grace segments kept below the earliest served segment before physical deletion.
+    #[arg(
+        long = "prune-grace-segments",
+        default_value_t = DEFAULT_PRUNE_GRACE_SEGMENTS,
+        value_parser = clap::value_parser!(u64).range(1..),
+        value_name = "N"
+    )]
+    pub prune_grace_segments: u64,
+
+    /// Blocks loaded, verified, encoded, and written per streaming batch.
+    #[arg(
+        long = "export-batch-blocks",
+        default_value_t = DEFAULT_EXPORT_BATCH_BLOCKS,
+        value_parser = clap::value_parser!(u64).range(1..=MAX_BLOCKS_PER_SEGMENT),
+        value_name = "BLOCKS"
+    )]
+    pub export_batch_blocks: u64,
+
+    /// Per-call timeout to the Exoware store.
+    #[arg(
+        long = "store-timeout",
+        default_value = "5s",
+        value_parser = humantime::parse_duration,
+        value_name = "DURATION"
+    )]
+    pub store_timeout: Duration,
+
+    /// Balanced HTTP/2 connections to the Exoware store; `0` uses the SDK default.
+    #[arg(
+        long = "store-connections",
+        default_value_t = DEFAULT_WRITER_STORE_CONNECTIONS,
+        value_name = "N"
+    )]
+    pub store_connections: usize,
+
+    /// Per-request timeout when querying upstream full-node export servers.
+    #[arg(
+        long = "source-timeout",
+        default_value = "15s",
+        value_parser = humantime::parse_duration,
+        value_name = "DURATION"
+    )]
+    pub source_timeout: Duration,
+
+    /// Independent HTTP/2 connections maintained per upstream full node (`1..=16`).
+    #[arg(
+        long = "source-connections",
+        default_value_t = DEFAULT_EXPORT_CONNECTIONS_PER_NODE,
+        value_parser = Self::parse_source_connections,
+        value_name = "N"
+    )]
+    pub source_connections: usize,
+
+    /// Hard client-side cap on any single upstream full-node HTTP response body in bytes.
+    #[arg(
+        long = "max-source-response-bytes",
+        default_value_t = DEFAULT_MAX_RESPONSE_BYTES,
+        value_parser = Self::parse_nonzero_usize,
+        value_name = "BYTES"
+    )]
+    pub max_source_response_bytes: usize,
+
+    /// Maximum consecutive blocks requested per upstream `/v1/export/blocks` call (`1..=1024`).
+    #[arg(
+        long = "max-blocks-per-request",
+        default_value_t = DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST,
+        value_parser = clap::value_parser!(u64).range(1..=MAX_EXPORT_BLOCKS_PER_REQUEST),
+        value_name = "BLOCKS"
+    )]
+    pub max_blocks_per_request: u64,
+
+    /// Idle poll interval while waiting for the next segment to finalize.
+    #[arg(
+        long = "poll-interval",
+        default_value = "2s",
+        value_parser = humantime::parse_duration,
+        value_name = "DURATION"
+    )]
+    pub poll_interval: Duration,
+
+    /// Cooldown duration applied to an upstream full node after an error or verification failure.
+    #[arg(
+        long = "upstream-cooldown",
+        default_value = "10s",
+        value_parser = humantime::parse_duration,
+        value_name = "DURATION"
+    )]
+    pub upstream_cooldown: Duration,
+}
+
+#[cfg(feature = "writer")]
+impl ArchiveWriterArgs {
+    /// Parses a strictly positive `usize`.
+    pub fn parse_nonzero_usize(raw: &str) -> Result<usize, String> {
+        let value: usize = raw.parse().map_err(|err| format!("invalid integer {raw:?}: {err}"))?;
+        if value == 0 {
+            return Err("value must be at least 1".to_string());
+        }
+        Ok(value)
+    }
+
+    /// Parses `--source-connections` in `1..=MAX_EXPORT_CONNECTIONS_PER_NODE`.
+    pub fn parse_source_connections(raw: &str) -> Result<usize, String> {
+        let value: usize = raw.parse().map_err(|err| format!("invalid integer {raw:?}: {err}"))?;
+        if value == 0 || value > MAX_EXPORT_CONNECTIONS_PER_NODE {
+            return Err(format!(
+                "source connections must be between 1 and {MAX_EXPORT_CONNECTIONS_PER_NODE}, got {value}"
+            ));
+        }
+        Ok(value)
+    }
+
+    /// Parses and validates `--namespace`.
+    pub fn parse_namespace(namespace: &str) -> Result<String, ArchiveError> {
+        ExowareStore::validate_namespace(namespace)?;
+        Ok(namespace.to_string())
+    }
+
+    /// Reads optional [`EXPORT_TOKEN_ENV`] from the environment, rejecting an explicitly empty or
+    /// non-UTF-8 value so misconfigured auth never silently turns off.
+    pub fn read_env_token() -> Result<Option<String>, ArchiveError> {
+        match std::env::var(EXPORT_TOKEN_ENV) {
+            Ok(token) => Self::parse_env_token(Some(token)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(ArchiveError::InvalidConfig {
+                reason: format!("{EXPORT_TOKEN_ENV} must be valid UTF-8"),
+            }),
+        }
+    }
+
+    /// Validates an optional raw environment token string.
+    pub fn parse_env_token(raw: Option<String>) -> Result<Option<String>, ArchiveError> {
+        match raw {
+            None => Ok(None),
+            Some(token) if token.is_empty() => Err(ArchiveError::InvalidConfig {
+                reason: format!("{EXPORT_TOKEN_ENV} is set but empty"),
+            }),
+            Some(token) => Ok(Some(token)),
+        }
+    }
+
+    /// Resolves `--chain` into a [`BaseChainSpec`].
+    pub fn chain_spec(&self) -> Result<Arc<BaseChainSpec>, ArchiveError> {
+        let spec = match self.chain.as_str() {
+            "base" | "mainnet" | "base-mainnet" => BaseChainSpec::mainnet(),
+            "sepolia" | "base-sepolia" => BaseChainSpec::sepolia(),
+            "zeronet" | "base-zeronet" => BaseChainSpec::zeronet(),
+            "devnet" | "base-devnet" => BaseChainSpec::devnet(),
+            other => {
+                return Err(ArchiveError::InvalidConfig {
+                    reason: format!(
+                        "unsupported --chain {other:?}; expected base, base-sepolia, zeronet, or devnet"
+                    ),
+                });
+            }
+        };
+        Ok(Arc::new(spec))
+    }
+
+    /// Builds the expected [`ArchiveConfig`] for `chain_id` and `genesis_hash`.
+    pub fn archive_config(
+        &self,
+        chain_id: u64,
+        genesis_hash: B256,
+    ) -> Result<ArchiveConfig, ArchiveError> {
+        if self.segment_blocks == 0 || !self.start_block.is_multiple_of(self.segment_blocks) {
+            return Err(ArchiveError::InvalidConfig {
+                reason: format!(
+                    "--start-block {} is not a multiple of --segment-blocks {}",
+                    self.start_block, self.segment_blocks
+                ),
+            });
+        }
+        ArchiveConfig::new(
+            chain_id,
+            genesis_hash,
+            self.segment_blocks,
+            self.start_block / self.segment_blocks,
+            self.retain_segments,
+        )
+    }
+
+    /// Builds [`PublisherOptions`] from these CLI arguments.
+    pub fn publisher_options(&self) -> PublisherOptions {
+        PublisherOptions {
+            idle_interval: self.poll_interval,
+            prune_grace_segments: self.prune_grace_segments,
+            export_batch_blocks: self.export_batch_blocks,
+            ..PublisherOptions::default()
+        }
+    }
+
+    /// Builds [`RemoteBlockSourceOptions`] from these CLI arguments and loaded secrets/certs.
+    pub const fn source_options(
+        &self,
+        auth_token: Option<String>,
+        ca_cert_pem: Option<Vec<u8>>,
+    ) -> RemoteBlockSourceOptions {
+        RemoteBlockSourceOptions {
+            timeout: self.source_timeout,
+            max_response_bytes: self.max_source_response_bytes,
+            max_blocks_per_request: self.max_blocks_per_request,
+            connections_per_node: self.source_connections,
+            quorum: self.quorum,
+            cooldown: self.upstream_cooldown,
+            allow_insecure_http: self.allow_insecure_http,
+            auth_token,
+            ca_cert_pem,
+        }
+    }
+
+    /// Connects to Exoware and the upstream full-node pool, running the standalone writer until
+    /// Ctrl-C.
+    ///
+    /// Callers (such as `bin/exoware-archive-writer`) own tracing subscriber initialization.
+    pub async fn run(self) -> Result<(), ArchiveError> {
+        let chain_spec = self.chain_spec()?;
+        let chain_id = chain_spec.inner.chain.id();
+        let genesis_hash = chain_spec.inner.genesis_hash();
+        let config = self.archive_config(chain_id, genesis_hash)?;
+        let options = self.publisher_options();
+        options.validate()?;
+        let auth_token = Self::read_env_token()?;
+        let auth_enabled = auth_token.is_some();
+        let ca_cert_pem = self
+            .ca_cert
+            .as_ref()
+            .map(|path| {
+                fs::read(path).map_err(|err| ArchiveError::InvalidConfig {
+                    reason: format!("failed to read --ca-cert {}: {err}", path.display()),
+                })
+            })
+            .transpose()?;
+        let verifier = BlockVerifier::new(chain_spec);
+        let source = Arc::new(RemoteBlockSource::connect(
+            &self.source_urls,
+            verifier.clone(),
+            chain_id,
+            genesis_hash,
+            self.source_options(auth_token, ca_cert_pem),
+        )?);
+        let store = Arc::new(ExowareStore::connect_with(
+            &self.store_url,
+            &self.namespace,
+            self.store_timeout,
+            self.store_connections,
+        )?);
+        info!(
+            namespace = %self.namespace,
+            chain_id,
+            upstreams = source.upstreams.len(),
+            quorum = self.quorum,
+            auth_enabled,
+            provision = self.provision,
+            "starting standalone Exoware archive writer"
+        );
+        let writer =
+            ArchiveWriter { store, source, verifier, config, options, provision: self.provision };
+        writer
+            .run_until(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+    }
+}
+
+#[cfg(feature = "writer")]
+impl Default for ArchiveWriterArgs {
+    fn default() -> Self {
+        Self {
+            store_url: "http://127.0.0.1:8080".to_string(),
+            namespace: DEFAULT_NAMESPACE.to_string(),
+            source_urls: vec!["http://127.0.0.1:8561".to_string()],
+            chain: "base".to_string(),
+            ca_cert: None,
+            allow_insecure_http: false,
+            quorum: 1,
+            provision: false,
+            segment_blocks: DEFAULT_WRITER_SEGMENT_BLOCKS,
+            start_block: 0,
+            retain_segments: None,
+            prune_grace_segments: DEFAULT_PRUNE_GRACE_SEGMENTS,
+            export_batch_blocks: DEFAULT_EXPORT_BATCH_BLOCKS,
+            store_timeout: DEFAULT_STORE_TIMEOUT,
+            store_connections: DEFAULT_WRITER_STORE_CONNECTIONS,
+            source_timeout: DEFAULT_EXPORT_REQUEST_TIMEOUT,
+            source_connections: DEFAULT_EXPORT_CONNECTIONS_PER_NODE,
+            max_source_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_blocks_per_request: DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST,
+            poll_interval: DEFAULT_WRITER_POLL_INTERVAL,
+            upstream_cooldown: DEFAULT_UPSTREAM_COOLDOWN,
+        }
+    }
+}
+
+#[cfg(all(test, any(feature = "writer", feature = "export-server")))]
+mod tests {
+    #[cfg(feature = "writer")]
+    use clap::error::ErrorKind::{UnknownArgument, ValueValidation};
+
+    #[cfg(feature = "writer")]
+    use super::*;
+
+    #[cfg(feature = "writer")]
+    #[test]
+    fn writer_cli_args_enforce_https_quorum_dedup_and_reject_secret_flags() {
+        let single = ArchiveWriterArgs::try_parse_from([
+            "base-exoware-archive-writer",
+            "--store-url",
+            "http://127.0.0.1:8080",
+            "--source-url",
+            "http://127.0.0.1:8561",
+            "--chain",
+            "base-sepolia",
+            "--provision",
+        ])
+        .expect("single loopback source parses");
+        assert_eq!(single.source_urls, vec!["http://127.0.0.1:8561"]);
+        assert_eq!(single.chain_spec().unwrap().inner.chain.id(), 84532);
+        assert!(single.provision);
+
+        let multi = ArchiveWriterArgs::try_parse_from([
+            "base-exoware-archive-writer",
+            "--store-url",
+            "http://127.0.0.1:8080",
+            "--source-url",
+            "https://node-a.internal:8561,https://node-b.internal:8561",
+            "--source-url",
+            "https://node-c.internal:8561",
+            "--quorum",
+            "2",
+            "--segment-blocks",
+            "64",
+            "--start-block",
+            "128",
+        ])
+        .expect("multi-node comma + repeated source URLs parse");
+        assert_eq!(multi.source_urls.len(), 3);
+        assert_eq!(multi.quorum, 2);
+        assert_eq!(multi.archive_config(8453, B256::ZERO).unwrap().start_segment, 2);
+
+        let base_flags =
+            ["--store-url", "http://127.0.0.1:8080", "--source-url", "http://127.0.0.1:8561"];
+        for (extra, kind) in [
+            (vec!["--token", "secret"], UnknownArgument),
+            (vec!["--api-key", "secret"], UnknownArgument),
+            (vec!["--export-token", "secret"], UnknownArgument),
+            (vec!["--namespace", "bad-ns"], ValueValidation),
+            (vec!["--quorum", "0"], ValueValidation),
+            (vec!["--source-connections", "0"], ValueValidation),
+            (vec!["--source-connections", "17"], ValueValidation),
+            (vec!["--max-blocks-per-request", "0"], ValueValidation),
+            (vec!["--max-blocks-per-request", "1025"], ValueValidation),
+            (vec!["--max-source-response-bytes", "0"], ValueValidation),
+        ] {
+            let err = ArchiveWriterArgs::try_parse_from(
+                ["base-exoware-archive-writer"].into_iter().chain(base_flags).chain(extra),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), kind);
+        }
+
+        // Unaligned start-block rejected.
+        let unaligned = ArchiveWriterArgs {
+            segment_blocks: 64,
+            start_block: 100,
+            ..ArchiveWriterArgs::default()
+        };
+        assert!(matches!(
+            unaligned.archive_config(8453, B256::ZERO),
+            Err(ArchiveError::InvalidConfig { .. })
+        ));
+        assert!(ArchiveWriterArgs::parse_env_token(Some(String::new())).is_err());
+
+        // RemoteBlockSource enforces HTTPS on non-loopback, rejects duplicates & invalid quorum,
+        // and redacts auth_token in Debug.
+        let verifier = BlockVerifier::new(Arc::new(BaseChainSpec::devnet()));
+        assert!(matches!(
+            RemoteBlockSource::connect(
+                &["http://10.0.0.5:8561".to_string()],
+                verifier.clone(),
+                1,
+                B256::ZERO,
+                RemoteBlockSourceOptions::default(),
+            ),
+            Err(ArchiveError::InvalidConfig { .. })
+        ));
+        assert!(
+            RemoteBlockSource::connect(
+                &["http://10.0.0.5:8561".to_string()],
+                verifier.clone(),
+                1,
+                B256::ZERO,
+                RemoteBlockSourceOptions {
+                    allow_insecure_http: true,
+                    ..RemoteBlockSourceOptions::default()
+                },
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            RemoteBlockSource::connect(
+                &[
+                    "https://node-a.internal:8561".to_string(),
+                    "https://NODE-A.INTERNAL:8561/".to_string(),
+                ],
+                verifier.clone(),
+                1,
+                B256::ZERO,
+                RemoteBlockSourceOptions { quorum: 2, ..RemoteBlockSourceOptions::default() },
+            ),
+            Err(ArchiveError::InvalidConfig { .. })
+        ));
+        assert!(matches!(
+            RemoteBlockSource::connect(
+                &["http://127.0.0.1:8561".to_string()],
+                verifier,
+                1,
+                B256::ZERO,
+                RemoteBlockSourceOptions { quorum: 2, ..RemoteBlockSourceOptions::default() },
+            ),
+            Err(ArchiveError::InvalidConfig { .. })
+        ));
+        let opts = RemoteBlockSourceOptions {
+            auth_token: Some("writer-top-secret".to_string()),
+            ..RemoteBlockSourceOptions::default()
+        };
+        let debug = format!("{opts:?}");
+        assert!(!debug.contains("writer-top-secret"), "auth_token must be redacted in Debug");
+        assert!(debug.contains("<redacted>"));
+    }
+
+    #[cfg(all(feature = "export-server", feature = "writer"))]
+    mod integration {
+        use alloy_eips::BlockNumHash;
+        use axum::{
+            Router,
+            body::Bytes,
+            extract::State,
+            http::StatusCode,
+            routing::{get, post},
+        };
+        use base_common_consensus::DepositReceiptExt;
+        use tokio::{net::TcpListener, sync::oneshot};
+
+        use super::*;
+        use crate::{
+            ArchiveStore, ExowareArchive, ExportServer, ExportServerConfig, RawExportBlock,
+            SegmentAuditor, StepOutcome,
+            test_utils::{
+                ChainFixture, FaultKind, FaultyStore, FixtureNode, PutFault, PutMatch, TEST_N,
+                TEST_TIMEOUT, TestSimulator, dump, fast_options, fixture_config, publisher,
+            },
+        };
+
+        async fn spawn_export_server(
+            node: Arc<FixtureNode>,
+            chain_id: u64,
+            genesis_hash: B256,
+            config: ExportServerConfig,
+        ) -> (String, Arc<AtomicUsize>, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&hits);
+            let server = ExportServer::new(node, chain_id, genesis_hash, config.clone());
+            let router = server.router().layer(axum::middleware::from_fn(
+                move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
+                    let counted = Arc::clone(&counted);
+                    async move {
+                        if req.uri().path() == ROUTE_EXPORT_BLOCKS {
+                            counted.fetch_add(1, Ordering::Relaxed);
+                        }
+                        next.run(req).await
+                    }
+                },
+            ));
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let url = format!("http://{}", listener.local_addr().expect("addr"));
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            let transport = config.transport_config();
+            let task = tokio::spawn(async move {
+                let _ = transport
+                    .serve_router(router, listener, async move {
+                        let _ = stop_rx.await;
+                    })
+                    .await;
+            });
+            (url, hits, stop_tx, task)
+        }
+
+        async fn spawn_router(router: Router) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let url = format!("http://{}", listener.local_addr().expect("addr"));
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+            (url, task)
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn standalone_writer_matches_in_process_byte_for_byte_and_is_idempotent() {
+            tokio::time::timeout(TEST_TIMEOUT, async {
+                let sim = TestSimulator::start().await;
+                let fixture = Arc::new(ChainFixture::standard());
+                let config = fixture_config(&fixture, TEST_N, 0, None);
+                let chain_id = fixture.chain_spec.chain.id();
+                let genesis_hash = fixture.blocks[0].hash();
+
+                // Baseline: in-process SegmentPublisher over FixtureNode for segments 0..5.
+                let baseline = sim.archive("inproc/", &config).await;
+                let base_pub = publisher(
+                    baseline.clone(),
+                    Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                    fixture.verifier(),
+                    config,
+                    fast_options(),
+                )
+                .await;
+                for seg in 0..5 {
+                    base_pub.publish_segment(seg).await.unwrap();
+                }
+
+                // Standalone writer against two authenticated ExportServer upstreams with
+                // export_batch_blocks = 3 so rotation spans both nodes mid-segment.
+                let token = "writer-e2e-bearer-token".to_string();
+                let srv_cfg = ExportServerConfig {
+                    auth_token: Some(token.clone()),
+                    ..ExportServerConfig::default()
+                };
+                let (url_a, hits_a, stop_a, _task_a) = spawn_export_server(
+                    Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                    chain_id,
+                    genesis_hash,
+                    srv_cfg.clone(),
+                )
+                .await;
+                let (url_b, hits_b, stop_b, _task_b) = spawn_export_server(
+                    Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                    chain_id,
+                    genesis_hash,
+                    srv_cfg,
+                )
+                .await;
+
+                // Wrong Bearer token fails before writing a single row.
+                let unauth_archive = sim.archive("unauth/", &config).await;
+                let unauth_src = Arc::new(
+                    RemoteBlockSource::connect(
+                        std::slice::from_ref(&url_a),
+                        fixture.verifier(),
+                        chain_id,
+                        genesis_hash,
+                        RemoteBlockSourceOptions {
+                            auth_token: Some("wrong-token".to_string()),
+                            cooldown: Duration::from_millis(50),
+                            ..RemoteBlockSourceOptions::default()
+                        },
+                    )
+                    .unwrap(),
+                );
+                let unauth_pub = publisher(
+                    unauth_archive.clone(),
+                    unauth_src,
+                    fixture.verifier(),
+                    config,
+                    fast_options(),
+                )
+                .await;
+                assert!(unauth_pub.step().await.is_err());
+                assert_eq!(
+                    ExowareArchive::<ExowareStore>::highest_marker(&unauth_archive.store.session())
+                        .await
+                        .unwrap(),
+                    None
+                );
+
+                // Authorized writer publishes all 5 segments across both nodes.
+                let standalone_archive = sim.archive("standalone/", &config).await;
+                let source = Arc::new(
+                    RemoteBlockSource::connect(
+                        &[url_a.clone(), url_b.clone()],
+                        fixture.verifier(),
+                        chain_id,
+                        genesis_hash,
+                        RemoteBlockSourceOptions {
+                            auth_token: Some(token.clone()),
+                            ..RemoteBlockSourceOptions::default()
+                        },
+                    )
+                    .unwrap(),
+                );
+                let mut opts = fast_options();
+                opts.export_batch_blocks = 3;
+                let pub_standalone = publisher(
+                    standalone_archive.clone(),
+                    source,
+                    fixture.verifier(),
+                    config,
+                    opts,
+                )
+                .await;
+                for _ in 0..5 {
+                    assert!(matches!(
+                        pub_standalone.step().await.unwrap(),
+                        StepOutcome::Advanced { .. }
+                    ));
+                }
+                assert!(hits_a.load(Ordering::Relaxed) > 0, "upstream A served batches");
+                assert!(hits_b.load(Ordering::Relaxed) > 0, "upstream B served batches");
+                assert_eq!(
+                    dump(standalone_archive.store.as_ref()).await,
+                    dump(baseline.store.as_ref()).await,
+                    "standalone writer store must be byte-identical to in-process exporter"
+                );
+                let auditor =
+                    SegmentAuditor::new(standalone_archive.clone(), config, fixture.verifier());
+                for seg in 0..5 {
+                    assert!(auditor.audit_segment(seg).await.unwrap().is_clean());
+                }
+
+                // Idempotent restart on a switched upstream (Node B only): zero puts, zero fetches!
+                let hits_b_before = hits_b.load(Ordering::Relaxed);
+                let counting_store =
+                    Arc::new(FaultyStore::new(Arc::clone(&standalone_archive.store), vec![]));
+                let restart_src = Arc::new(
+                    RemoteBlockSource::connect(
+                        std::slice::from_ref(&url_b),
+                        fixture.verifier(),
+                        chain_id,
+                        genesis_hash,
+                        RemoteBlockSourceOptions {
+                            auth_token: Some(token.clone()),
+                            ..RemoteBlockSourceOptions::default()
+                        },
+                    )
+                    .unwrap(),
+                );
+                let restarted = publisher(
+                    ExowareArchive::new(Arc::clone(&counting_store)),
+                    restart_src,
+                    fixture.verifier(),
+                    config,
+                    opts,
+                )
+                .await;
+            let expected_finalized = Some(fixture.blocks.last().unwrap().number());
+                assert!(matches!(
+                    restarted.step().await.unwrap(),
+                    StepOutcome::Waiting { segment: 5, finalized } if finalized == expected_finalized
+                ));
+                assert_eq!(counting_store.put_count(), 0, "idempotent restart writes zero rows");
+                assert_eq!(
+                    hits_b.load(Ordering::Relaxed),
+                    hits_b_before,
+                    "idempotent restart fetches zero already-published blocks"
+                );
+
+                // Mid-segment crash recovery while switching from Node A (then killed) to Node B.
+                let crash_archive = sim.archive("crash-recover/", &config).await;
+                let faulty = Arc::new(FaultyStore::new(
+                    Arc::clone(&crash_archive.store),
+                    vec![
+                        PutFault { when: PutMatch::Index(2), kind: FaultKind::BeforeWrite },
+                        PutFault { when: PutMatch::Index(3), kind: FaultKind::BeforeWrite },
+                    ],
+                ));
+                let mut crash_opts = fast_options();
+                crash_opts.max_batch_rows = 4;
+                crash_opts.max_put_attempts = 2;
+                let src_a = Arc::new(
+                    RemoteBlockSource::connect(
+                        std::slice::from_ref(&url_a),
+                        fixture.verifier(),
+                        chain_id,
+                        genesis_hash,
+                        RemoteBlockSourceOptions {
+                            auth_token: Some(token.clone()),
+                            ..RemoteBlockSourceOptions::default()
+                        },
+                    )
+                    .unwrap(),
+                );
+                let pub_crash = publisher(
+                    ExowareArchive::new(faulty),
+                    src_a,
+                    fixture.verifier(),
+                    config,
+                    crash_opts,
+                )
+                .await;
+                assert!(pub_crash.step().await.is_err(), "mid-segment crash fails step");
+                assert_eq!(
+                    ExowareArchive::<ExowareStore>::highest_marker(&crash_archive.store.session())
+                        .await
+                        .unwrap(),
+                    None,
+                    "no marker committed after partial write"
+                );
+                // Shut down Node A completely and recover using [Node A (dead), Node B (live)].
+                let _ = stop_a.send(());
+                let (recover_stop_tx, recover_stop_rx) = oneshot::channel::<()>();
+                let recover_src = Arc::new(
+                    RemoteBlockSource::connect(
+                        &[url_a, url_b],
+                        fixture.verifier(),
+                        chain_id,
+                        genesis_hash,
+                        RemoteBlockSourceOptions {
+                            auth_token: Some(token),
+                            cooldown: Duration::from_secs(5),
+                            ..RemoteBlockSourceOptions::default()
+                        },
+                    )
+                    .unwrap(),
+                );
+                let writer = ArchiveWriter {
+                    store: Arc::clone(&crash_archive.store),
+                    source: recover_src,
+                    verifier: fixture.verifier(),
+                    config,
+                    options: fast_options(),
+                    provision: false,
+                };
+                let writer_task = tokio::spawn(writer.run_until(async move {
+                    let _ = recover_stop_rx.await;
+                }));
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if ExowareArchive::<ExowareStore>::highest_marker(
+                            &crash_archive.store.session(),
+                        )
+                        .await
+                        .unwrap()
+                        .is_some_and(|h| h.segment >= 4)
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .expect("ArchiveWriter recovers cleanly on Node B");
+                let _ = recover_stop_tx.send(());
+                writer_task.await.unwrap().unwrap();
+                assert_eq!(
+                    dump(crash_archive.store.as_ref()).await,
+                    dump(baseline.store.as_ref()).await,
+                    "crash recovery across switched upstream is byte-identical"
+                );
+                let _ = stop_b.send(());
+            })
+            .await
+            .expect("test timed out");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn multi_node_failover_handles_dead_wrong_chain_lagging_pruned_and_bisection() {
+            tokio::time::timeout(TEST_TIMEOUT, async {
+                let sim = TestSimulator::start().await;
+                let fixture = Arc::new(ChainFixture::standard());
+                let config = fixture_config(&fixture, TEST_N, 0, None);
+                let chain_id = fixture.chain_spec.chain.id();
+                let genesis_hash = fixture.blocks[0].hash();
+                let archive = sim.archive("failover/", &config).await;
+
+                // 0: dead port (bind and immediately drop).
+                let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
+                drop(dead_listener);
+
+                // 1: wrong chain_id.
+                let (wrong_chain_url, _, stop_wrong, _) = spawn_export_server(
+                    Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                    chain_id + 1,
+                    genesis_hash,
+                    ExportServerConfig::default(),
+                )
+                .await;
+
+                // 2: lagging finality (only finalized through block 3).
+                let lagging_node = Arc::new(FixtureNode::new(Arc::clone(&fixture)));
+                *lagging_node.finalized.lock().unwrap() = Some(3);
+                let (lagging_url, _, stop_lag, _) = spawn_export_server(
+                    lagging_node,
+                    chain_id,
+                    genesis_hash,
+                    ExportServerConfig::default(),
+                )
+                .await;
+
+                // 3: pruned node (only holds blocks >= 16, so cannot serve segments 0 or 1,
+                //    but CAN serve segment 2 once node 4 stops).
+                let pruned_node = Arc::new(FixtureNode::new(Arc::clone(&fixture)));
+                pruned_node.availability.lock().unwrap().storage_changes = 16;
+                let (pruned_url, pruned_hits, stop_pruned, _) = spawn_export_server(
+                    pruned_node,
+                    chain_id,
+                    genesis_hash,
+                    ExportServerConfig::default(),
+                )
+                .await;
+
+                // 4: healthy node with tight max_response_bytes forcing automatic bisection.
+                let single_max = fixture
+                    .blocks
+                    .iter()
+                    .map(|b| RawExportBlock::encode_block(b).unwrap().encoded_len())
+                    .max()
+                    .unwrap();
+                let tight_cfg = ExportServerConfig {
+                    max_response_bytes: ExportBlocksResponse::HEADER_OVERHEAD + single_max + 256,
+                    ..ExportServerConfig::default()
+                };
+                let (tight_url, tight_hits, stop_tight, _) = spawn_export_server(
+                    Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                    chain_id,
+                    genesis_hash,
+                    tight_cfg,
+                )
+                .await;
+
+                let source = Arc::new(
+                    RemoteBlockSource::connect(
+                        &[dead_url, wrong_chain_url, lagging_url, pruned_url, tight_url],
+                        fixture.verifier(),
+                        chain_id,
+                        genesis_hash,
+                        RemoteBlockSourceOptions {
+                            cooldown: Duration::from_secs(30),
+                            ..RemoteBlockSourceOptions::default()
+                        },
+                    )
+                    .unwrap(),
+                );
+                let p =
+                    publisher(archive.clone(), source, fixture.verifier(), config, fast_options())
+                        .await;
+
+                // Segments 0 and 1 succeed by failing over to node 4 and bisecting its tight cap.
+                assert!(matches!(
+                    p.step().await.unwrap(),
+                    StepOutcome::Advanced { segment: 0, .. }
+                ));
+                assert!(matches!(
+                    p.step().await.unwrap(),
+                    StepOutcome::Advanced { segment: 1, .. }
+                ));
+                assert!(
+                    tight_hits.load(Ordering::Relaxed) > 2,
+                    "tight response cap must trigger automatic batch bisection"
+                );
+
+                // Kill node 4; segment 2 (blocks 16..=23) fails over to pruned node 3!
+                let _ = stop_tight.send(());
+                assert!(matches!(
+                    p.step().await.unwrap(),
+                    StepOutcome::Advanced { segment: 2, .. }
+                ));
+                assert!(
+                    pruned_hits.load(Ordering::Relaxed) > 0,
+                    "segment 2 must fail over to node 3"
+                );
+
+                let auditor = SegmentAuditor::new(archive, config, fixture.verifier());
+                for seg in 0..3 {
+                    assert!(auditor.audit_segment(seg).await.unwrap().is_clean());
+                }
+
+                let _ = stop_wrong.send(());
+                let _ = stop_lag.send(());
+                let _ = stop_pruned.send(());
+            })
+            .await
+            .expect("test timed out");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn forged_and_divergent_upstreams_are_rejected_with_failover_and_quorum() {
+            tokio::time::timeout(TEST_TIMEOUT, async {
+                let sim = TestSimulator::start().await;
+                let fixture = Arc::new(ChainFixture::standard());
+                let config = fixture_config(&fixture, TEST_N, 0, None);
+                let chain_id = fixture.chain_spec.chain.id();
+                let genesis_hash = fixture.blocks[0].hash();
+
+                // Build forged block variants for testing every verification guard:
+                // - mode 1: forged body (swapped txs in block 9)
+                // - mode 2: forged Regolith deposit nonce in block 5 (passes receipt root!)
+                // - mode 3: forged sender in block 6
+                // - mode 4: divergent fork at block 8 (bad parent_hash != marker(0).last_hash,
+                //   otherwise syntactically valid header/body/receipts/senders!)
+                // - mode 5: valid-parent forged fork of segment 1 (block 8 links to marker 0,
+                //   but changes extra_data -> different hash, only caught by quorum >= 2!)
+                #[derive(Clone)]
+                struct RogueExport {
+                    mode: Arc<AtomicUsize>,
+                    chain_id: u64,
+                    genesis_hash: B256,
+                    blocks: Vec<BlockData>,
+                    forged_seg1_bad_parent: Vec<BlockData>,
+                    forged_seg1_quorum_fork: Vec<BlockData>,
+                }
+
+                let make_fork = |parent_hash: B256, tag: &[u8]| -> Vec<BlockData> {
+                    let mut fork = Vec::with_capacity(TEST_N as usize);
+                    let mut parent = parent_hash;
+                    for offset in 0..TEST_N {
+                        let mut b = fixture.blocks[(TEST_N + offset) as usize].clone();
+                        b.header.parent_hash = parent;
+                        b.header.extra_data = alloy_primitives::Bytes::copy_from_slice(tag);
+                        parent = b.hash();
+                        fork.push(b);
+                    }
+                    fork
+                };
+
+                let mode = Arc::new(AtomicUsize::new(1));
+                let rogue = Arc::new(RogueExport {
+                    mode: Arc::clone(&mode),
+                    chain_id,
+                    genesis_hash,
+                    blocks: fixture.blocks.clone(),
+                    forged_seg1_bad_parent: make_fork(B256::repeat_byte(0xAA), b"bad-parent"),
+                    forged_seg1_quorum_fork: make_fork(
+                        fixture.blocks[(TEST_N - 1) as usize].hash(),
+                        b"byzantine-fork",
+                    ),
+                });
+
+                let rogue_router = Router::new()
+                    .route(
+                        ROUTE_EXPORT_STATUS,
+                        get(|State(s): State<Arc<RogueExport>>| async move {
+                            let last = s.blocks.last().unwrap();
+                            let resp = ExportStatusResponse {
+                                chain_id: s.chain_id,
+                                genesis_hash: s.genesis_hash,
+                                finalized: Some(BlockNumHash::new(last.number(), last.hash())),
+                                availability: LocalAvailability::default(),
+                            };
+                            (StatusCode::OK, resp.encode())
+                        }),
+                    )
+                    .route(
+                        ROUTE_EXPORT_HEADER,
+                        post(|State(s): State<Arc<RogueExport>>, body: Bytes| async move {
+                            let req = BlockRequest::decode(&body).unwrap();
+                            let header = if s.mode.load(Ordering::SeqCst) == 5
+                                && (TEST_N..2 * TEST_N).contains(&req.number)
+                            {
+                                &s.forged_seg1_quorum_fork[(req.number - TEST_N) as usize].header
+                            } else {
+                                &s.blocks[req.number as usize].header
+                            };
+                            (
+                                StatusCode::OK,
+                                ExportHeaderResponse {
+                                    header: Bytes::from(BlockCodec::encode_header(header)),
+                                }
+                                .encode(),
+                            )
+                        }),
+                    )
+                    .route(
+                        ROUTE_EXPORT_BLOCKS,
+                        post(|State(s): State<Arc<RogueExport>>, body: Bytes| async move {
+                            let req = BlockRangeRequest::decode(&body).unwrap();
+                            let m = s.mode.load(Ordering::SeqCst);
+                            let mut out = Vec::new();
+                            for n in req.from..=req.to {
+                                let mut b = if m == 4 && (TEST_N..2 * TEST_N).contains(&n) {
+                                    s.forged_seg1_bad_parent[(n - TEST_N) as usize].clone()
+                                } else if m == 5 && (TEST_N..2 * TEST_N).contains(&n) {
+                                    s.forged_seg1_quorum_fork[(n - TEST_N) as usize].clone()
+                                } else {
+                                    s.blocks[n as usize].clone()
+                                };
+                                match m {
+                                    1 if n == 5 => {
+                                        b.body.transactions.swap(0, 1);
+                                    }
+                                    2 if n == 5 => {
+                                        b.receipts[0]
+                                            .as_deposit_receipt_mut()
+                                            .expect("deposit")
+                                            .deposit_nonce = Some(999);
+                                    }
+                                    3 if n == 6 => {
+                                        b.senders[0] = Address::repeat_byte(0xEE);
+                                    }
+                                    _ => {}
+                                }
+                                out.push(RawExportBlock::encode_block(&b).unwrap());
+                            }
+                            let last_block = s.blocks.last().unwrap();
+                            let resp = ExportBlocksResponse {
+                                finalized: BlockNumHash::new(
+                                    last_block.number(),
+                                    last_block.hash(),
+                                ),
+                                blocks: out,
+                            };
+                            (StatusCode::OK, resp.encode())
+                        }),
+                    )
+                    .with_state(rogue);
+
+                let (rogue_url, _rogue_task) = spawn_router(rogue_router).await;
+                let (honest1_url, _, stop_h1, _) = spawn_export_server(
+                    Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                    chain_id,
+                    genesis_hash,
+                    ExportServerConfig::default(),
+                )
+                .await;
+                let (honest2_url, _, stop_h2, _) = spawn_export_server(
+                    Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                    chain_id,
+                    genesis_hash,
+                    ExportServerConfig::default(),
+                )
+                .await;
+
+                // Modes 1 (forged body), 2 (forged Regolith nonce), 3 (forged sender):
+                // Rogue-only source rejects every attack; [rogue, honest1] fails over cleanly!
+                for attack_mode in [1usize, 2, 3] {
+                    mode.store(attack_mode, Ordering::SeqCst);
+                    let rogue_only = RemoteBlockSource::connect(
+                        std::slice::from_ref(&rogue_url),
+                        fixture.verifier(),
+                        chain_id,
+                        genesis_hash,
+                        RemoteBlockSourceOptions {
+                            cooldown: Duration::ZERO,
+                            ..RemoteBlockSourceOptions::default()
+                        },
+                    )
+                    .unwrap();
+                    assert!(
+                        rogue_only.fetch_blocks(0, TEST_N - 1, None).await.is_err(),
+                        "rogue mode {attack_mode} must be rejected"
+                    );
+
+                    let failover = RemoteBlockSource::connect(
+                        &[rogue_url.clone(), honest1_url.clone()],
+                        fixture.verifier(),
+                        chain_id,
+                        genesis_hash,
+                        RemoteBlockSourceOptions {
+                            cooldown: Duration::ZERO,
+                            ..RemoteBlockSourceOptions::default()
+                        },
+                    )
+                    .unwrap();
+                    let blocks = failover
+                        .fetch_blocks(0, TEST_N - 1, None)
+                        .await
+                        .expect("failover to honest1 succeeds");
+                    assert_eq!(blocks.last().unwrap().hash(), fixture.blocks[7].hash());
+                }
+
+                // Mode 4 (divergent fork not extending marker 0): rejected inside RemoteBlockSource
+                // and fails over to honest1 without quarantining SegmentPublisher!
+                let archive = sim.archive("divergent/", &config).await;
+                let honest_only = Arc::new(
+                    RemoteBlockSource::connect(
+                        std::slice::from_ref(&honest1_url),
+                        fixture.verifier(),
+                        chain_id,
+                        genesis_hash,
+                        RemoteBlockSourceOptions::default(),
+                    )
+                    .unwrap(),
+                );
+                let p0 = publisher(
+                    archive.clone(),
+                    honest_only,
+                    fixture.verifier(),
+                    config,
+                    fast_options(),
+                )
+                .await;
+                p0.publish_segment(0).await.unwrap();
+
+                mode.store(4, Ordering::SeqCst);
+                let pool_div = Arc::new(
+                    RemoteBlockSource::connect(
+                        &[rogue_url.clone(), honest1_url.clone()],
+                        fixture.verifier(),
+                        chain_id,
+                        genesis_hash,
+                        RemoteBlockSourceOptions::default(),
+                    )
+                    .unwrap(),
+                );
+                let p1 = publisher(
+                    archive.clone(),
+                    pool_div,
+                    fixture.verifier(),
+                    config,
+                    fast_options(),
+                )
+                .await;
+                assert!(matches!(
+                    p1.step().await.unwrap(),
+                    StepOutcome::Advanced { segment: 1, .. }
+                ));
+                let auditor = SegmentAuditor::new(archive, config, fixture.verifier());
+                assert!(auditor.audit_segment(1).await.unwrap().is_clean());
+
+                // Mode 5 (Byzantine fork extending marker 0):
+                // - 2-node split [rogue, honest1] with quorum=2 refuses to publish (0 rows written).
+                // - 3-node pool [rogue, honest1, honest2] with quorum=2 rejects rogue and publishes
+                //   the 2-of-3 honest segment 1!
+                mode.store(5, Ordering::SeqCst);
+                let split_archive = sim.archive("quorum-split/", &config).await;
+                let split_setup = publisher(
+                    split_archive.clone(),
+                    Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                    fixture.verifier(),
+                    config,
+                    fast_options(),
+                )
+                .await;
+                split_setup.publish_segment(0).await.unwrap();
+
+                let split_src = Arc::new(
+                    RemoteBlockSource::connect(
+                        &[rogue_url.clone(), honest1_url.clone()],
+                        fixture.verifier(),
+                        chain_id,
+                        genesis_hash,
+                        RemoteBlockSourceOptions {
+                            quorum: 2,
+                            ..RemoteBlockSourceOptions::default()
+                        },
+                    )
+                    .unwrap(),
+                );
+                let p_split = publisher(
+                    split_archive.clone(),
+                    split_src,
+                    fixture.verifier(),
+                    config,
+                    fast_options(),
+                )
+                .await;
+                assert!(p_split.step().await.is_err(), "1-vs-1 split must fail quorum=2");
+                assert_eq!(
+                    ExowareArchive::<ExowareStore>::highest_marker(&split_archive.store.session())
+                        .await
+                        .unwrap()
+                        .map(|h| h.segment),
+                    Some(0),
+                    "split quorum must not write segment 1"
+                );
+
+                let quorum_src = Arc::new(
+                    RemoteBlockSource::connect(
+                        &[rogue_url, honest1_url, honest2_url],
+                        fixture.verifier(),
+                        chain_id,
+                        genesis_hash,
+                        RemoteBlockSourceOptions {
+                            quorum: 2,
+                            ..RemoteBlockSourceOptions::default()
+                        },
+                    )
+                    .unwrap(),
+                );
+                let p_quorum = publisher(
+                    split_archive.clone(),
+                    quorum_src,
+                    fixture.verifier(),
+                    config,
+                    fast_options(),
+                )
+                .await;
+                assert!(matches!(
+                    p_quorum.step().await.unwrap(),
+                    StepOutcome::Advanced { segment: 1, .. }
+                ));
+                let auditor = SegmentAuditor::new(split_archive, config, fixture.verifier());
+                assert!(auditor.audit_segment(1).await.unwrap().is_clean());
+
+                let _ = stop_h1.send(());
+                let _ = stop_h2.send(());
+            })
+            .await
+            .expect("test timed out");
+        }
+    }
+}

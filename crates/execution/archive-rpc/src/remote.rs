@@ -433,6 +433,7 @@ mod tests {
                 archive_remote_url: Some("https://reader.internal:8443".to_string()),
                 ..RemoteArchiveArgs::default()
             },
+            ..ArchiveArgs::default()
         };
         assert!(both.enabled());
         assert!(matches!(both.backend(), Err(base_archive::ArchiveError::InvalidConfig { .. })));

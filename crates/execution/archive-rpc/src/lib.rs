@@ -26,6 +26,11 @@ mod remote;
 #[cfg(feature = "exoware")]
 pub use remote::{DEFAULT_REMOTE_MIN_RETENTION_BLOCKS, RemoteArchiveArgs};
 
+#[cfg(feature = "exoware")]
+mod export_server;
+#[cfg(feature = "exoware")]
+pub use export_server::{ExportServerArgs, ExportSource};
+
 mod args;
 pub use args::ArchiveArgs;
 

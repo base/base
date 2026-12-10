@@ -73,3 +73,12 @@ remote-server = [
 	"tokio/rt-multi-thread",
 	"tokio/signal",
 ]
+export-server = [ "remote-server" ]
+writer = [
+	"dep:base-execution-chainspec",
+	"dep:clap",
+	"dep:humantime",
+	"remote-client",
+	"tokio/rt-multi-thread",
+	"tokio/signal",
+]

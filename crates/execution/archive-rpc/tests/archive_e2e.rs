@@ -26,16 +26,19 @@ use axum::{
     response::Response,
 };
 use base_archive::BlockVerifier;
-use base_archive_rpc::{ArchiveArgs, ArchiveExtension, ExowareArchiveArgs, RemoteArchiveArgs};
+use base_archive_rpc::{
+    ArchiveArgs, ArchiveExtension, ExowareArchiveArgs, ExportServerArgs, RemoteArchiveArgs,
+};
 use base_common_consensus::BaseTxEnvelope;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_execution_base_tx_rpc_node::TxBaseRpcExtension;
 use base_execution_chainspec::BaseChainSpec;
 use base_exoware_archive::{
-    ArchiveConfig, ArchiveKey, ArchiveServer, ArchiveServerConfig, ArchiveStore,
+    ArchiveConfig, ArchiveKey, ArchiveServer, ArchiveServerConfig, ArchiveStore, ArchiveWriter,
     CONTENT_TYPE_BINARY, ExowareArchive, ExowareExporter, ExowareStore, LogsResponse,
     PublisherOptions, ROUTE_BLOCK, ROUTE_LOGS, ROUTE_STATE_RESOLVE, ReaderLimits,
-    ResolveStateResponse, StateChangeLookup, StateLookupValue,
+    RemoteBlockSource, RemoteBlockSourceOptions, ResolveStateResponse, SegmentAuditor,
+    StateChangeLookup, StateLookupValue,
 };
 use base_node_runner::test_utils::{
     L1_BLOCK_INFO_DEPOSIT_TX, LocalNodeRetention, RethRpcModule, RpcModuleSelection, TestHarness,
@@ -792,4 +795,238 @@ async fn pruned_remote_node_serves_eth_data_and_state_via_standalone_reader() {
     })
     .await
     .expect("remote e2e test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pruned_node_serves_export_endpoint_for_standalone_writer_while_reading_archive() {
+    tokio::time::timeout(E2E_TIMEOUT, async {
+        // 1. Prune safety: an export-server node refuses Full pruning at startup.
+        let mut full_prune = short_retention();
+        full_prune.pruning.storage_history_distance = None;
+        full_prune.pruning.storage_history_full = true;
+        let chain_spec = Arc::new(BaseChainSpec::from_genesis(build_test_genesis()));
+        let bad_args = ArchiveArgs {
+            export_server: ExportServerArgs {
+                archive_export_server_listen: Some("127.0.0.1:0".parse().unwrap()),
+                ..ExportServerArgs::default()
+            },
+            ..ArchiveArgs::default()
+        };
+        let err = TestHarness::builder()
+            .with_chain_spec(Arc::clone(&chain_spec))
+            .with_retention(full_prune)
+            .with_ext::<ArchiveExtension>(bad_args)
+            .build()
+            .await
+            .expect_err("export-server node with Full storage pruning must refuse to start");
+        assert!(
+            format!("{err:#}").contains("StorageHistory"),
+            "refusal must name StorageHistory: {err:#}"
+        );
+
+        // 2. Stand up Exoware simulator + standalone reader server.
+        let (simulator, sim_url) = exoware_simulator::open_temp().await.expect("simulator starts");
+        let store = Arc::new(
+            ExowareStore::connect(&sim_url, NAMESPACE, Duration::from_secs(5)).expect("store"),
+        );
+        let reader_token = "e2e-reader-bearer-token";
+        let export_token = "e2e-export-bearer-token";
+        let reader_server = ArchiveServer::lazy(
+            Arc::clone(&store),
+            BlockVerifier::new(Arc::clone(&chain_spec)),
+            chain_spec.chain().id(),
+            chain_spec.genesis_hash(),
+            ArchiveServerConfig {
+                auth_token: Some(reader_token.to_string()),
+                reader_limits: ReaderLimits::default(),
+                request_timeout: Duration::from_secs(5),
+                retry_after: Duration::from_millis(100),
+                ..ArchiveServerConfig::default()
+            },
+        );
+        let reader_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let reader_url = format!("http://{}", reader_listener.local_addr().expect("addr"));
+        let (reader_stop_tx, reader_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let reader_task = tokio::spawn(async move {
+            let _ = reader_server
+                .serve(reader_listener, async move {
+                    let _ = reader_stop_rx.await;
+                })
+                .await;
+        });
+
+        // Reserve an ephemeral port for the node's read-only --archive.export-server.listen.
+        let export_probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let export_addr = export_probe.local_addr().expect("addr");
+        drop(export_probe);
+        let export_url = format!("http://{export_addr}");
+
+        // 3. Launch a pruned full node with BOTH remote archive reader AND read-only export
+        //    server enabled simultaneously (and NO in-process exporter / NO ExEx WAL).
+        let mut combined_args = remote_archive_args(&reader_url, reader_token);
+        combined_args.export_server = ExportServerArgs {
+            archive_export_server_listen: Some(export_addr),
+            auth_token_override: Some(export_token.to_string()),
+            ..ExportServerArgs::default()
+        };
+        let harness = archive_node(Arc::clone(&chain_spec), short_retention(), combined_args).await;
+        let client = harness.rpc_client().expect("rpc client");
+
+        let (contract, tx_hashes) = build_active_blocks(&harness).await;
+        harness.advance_chain(BLOCKS_PER_SEGMENT * 2 - ACTIVE_BLOCKS).await.expect("advance");
+
+        let provider = harness.blockchain_provider();
+        let blocks: Vec<(u64, B256)> = (1..=ACTIVE_BLOCKS)
+            .map(|n| {
+                let block = provider.block_by_number(n).expect("read").expect("block exists");
+                (n, block.header.hash_slow())
+            })
+            .collect();
+        let requests = eth_requests(&blocks, &tx_hashes, contract);
+        let mut expected = Vec::with_capacity(requests.len());
+        for (method, params) in &requests {
+            let val = call(&client, method, params.clone()).await;
+            assert!(
+                val.get("code").is_none() && val.get("transport").is_none() && !val.is_null(),
+                "{method} {params} must succeed before pruning, got {val}"
+            );
+            expected.push(val);
+        }
+
+        // 4. Start standalone ArchiveWriter configured with a multi-node pool containing a dead
+        //    primary upstream + the live base-reth-node export endpoint (verifying automatic
+        //    failover + Bearer auth + HTTP/2 block/changeset export with zero in-process writer).
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dead_url = format!("http://{}", dead_listener.local_addr().expect("addr"));
+        drop(dead_listener);
+
+        let config = ArchiveConfig::new(
+            chain_spec.chain().id(),
+            chain_spec.genesis_hash(),
+            BLOCKS_PER_SEGMENT,
+            0,
+            None,
+        )
+        .expect("config");
+        let writer_source = Arc::new(
+            RemoteBlockSource::connect(
+                &[dead_url, export_url.clone()],
+                BlockVerifier::new(Arc::clone(&chain_spec)),
+                chain_spec.chain().id(),
+                chain_spec.genesis_hash(),
+                RemoteBlockSourceOptions {
+                    auth_token: Some(export_token.to_string()),
+                    cooldown: Duration::from_secs(30),
+                    ..RemoteBlockSourceOptions::default()
+                },
+            )
+            .expect("remote block source"),
+        );
+        let writer = ArchiveWriter {
+            store: Arc::clone(&store),
+            source: writer_source,
+            verifier: BlockVerifier::new(Arc::clone(&chain_spec)),
+            config,
+            options: PublisherOptions {
+                idle_interval: Duration::from_millis(50),
+                ..PublisherOptions::default()
+            },
+            provision: true,
+        };
+        let (writer_stop_tx, writer_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let writer_task = tokio::spawn(writer.run_until(async move {
+            let _ = writer_stop_rx.await;
+        }));
+
+        // Advance the node past local retention while the standalone writer archives segments.
+        wait_for_segment(&store, 0).await;
+        while harness.latest_block().number < TIP {
+            harness.advance_chain(BLOCKS_PER_SEGMENT).await.expect("advance");
+            let head = harness.latest_block().number;
+            wait_for_segment(&store, head / BLOCKS_PER_SEGMENT - 2).await;
+        }
+
+        assert!(
+            matches!(provider.block_by_number(1), Err(ProviderError::BlockExpired { .. })),
+            "block 1 body must be pruned locally"
+        );
+
+        // 5. Pruned node serves every covered RPC over standalone-writer-archived data with exact
+        //    JSON parity against pre-prune responses.
+        for ((method, params), pre_prune) in requests.iter().zip(&expected) {
+            let post_prune = call(&client, method, params.clone()).await;
+            assert_eq!(
+                &post_prune, pre_prune,
+                "{method} {params} post-prune response diverged when archived by standalone writer"
+            );
+        }
+
+        // 6. Stop writer, audit every published segment, and verify idempotent restart does not
+        //    corrupt or regress markers.
+        let _ = writer_stop_tx.send(());
+        writer_task.await.expect("writer joins").expect("writer stops cleanly");
+        let highest_before = ExowareArchive::<ExowareStore>::highest_marker(&store.session())
+            .await
+            .expect("read marker")
+            .expect("segments published");
+        let auditor = SegmentAuditor::new(
+            ExowareArchive::new(Arc::clone(&store)),
+            config,
+            BlockVerifier::new(Arc::clone(&chain_spec)),
+        );
+        for seg in 0..=highest_before.segment {
+            assert!(auditor.audit_segment(seg).await.expect("audit").is_clean(), "segment {seg}");
+        }
+
+        // Restart a fresh standalone writer against the already-populated store; it resumes at
+        // highest + 1 without rewriting or altering any committed segment.
+        let rerun_src = Arc::new(
+            RemoteBlockSource::connect(
+                std::slice::from_ref(&export_url),
+                BlockVerifier::new(Arc::clone(&chain_spec)),
+                chain_spec.chain().id(),
+                chain_spec.genesis_hash(),
+                RemoteBlockSourceOptions {
+                    auth_token: Some(export_token.to_string()),
+                    ..RemoteBlockSourceOptions::default()
+                },
+            )
+            .expect("rerun source"),
+        );
+        let rerun = ArchiveWriter {
+            store: Arc::clone(&store),
+            source: rerun_src,
+            verifier: BlockVerifier::new(Arc::clone(&chain_spec)),
+            config,
+            options: PublisherOptions {
+                idle_interval: Duration::from_millis(50),
+                ..PublisherOptions::default()
+            },
+            provision: true,
+        };
+        let (rerun_stop_tx, rerun_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let rerun_task = tokio::spawn(rerun.run_until(async move {
+            let _ = rerun_stop_rx.await;
+        }));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = rerun_stop_tx.send(());
+        rerun_task.await.expect("rerun joins").expect("rerun stops cleanly");
+        let highest_after = ExowareArchive::<ExowareStore>::highest_marker(&store.session())
+            .await
+            .expect("read marker")
+            .expect("segments present");
+        assert!(highest_after.segment >= highest_before.segment);
+        for seg in 0..=highest_after.segment {
+            assert!(
+                auditor.audit_segment(seg).await.expect("audit after rerun").is_clean(),
+                "segment {seg} clean after idempotent rerun"
+            );
+        }
+
+        let _ = reader_stop_tx.send(());
+        let _ = reader_task.await;
+        simulator.abort();
+    })
+    .await
+    .expect("standalone writer e2e test timed out");
 }

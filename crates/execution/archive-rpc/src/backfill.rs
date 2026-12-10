@@ -33,7 +33,8 @@ pub const MAX_BACKFILL_CONCURRENCY: u64 = 64;
     command(
         mut_arg("archive_exoware_export", |arg| arg.hide(true)),
         mut_arg("archive_exoware_prune_grace_segments", |arg| arg.hide(true)),
-        mut_arg("archive_exoware_min_retention_margin", |arg| arg.hide(true))
+        mut_arg("archive_exoware_min_retention_margin", |arg| arg.hide(true)),
+        mut_arg("archive_export_server_listen", |arg| arg.hide(true))
     )
 )]
 pub struct ArchiveBackfillArgs {
@@ -67,6 +68,13 @@ pub struct ArchiveBackfillArgs {
 impl ArchiveBackfillArgs {
     /// Resolves the configured [`ArchiveBackend`] and rejects live-exporter-only flags.
     pub fn validate(&self) -> Result<Arc<dyn ArchiveBackend>, BackfillError> {
+        #[cfg(feature = "exoware")]
+        if self.archive.export_server.enabled() {
+            return Err(BackfillError::Args(
+                "--archive.export-server.listen configures the live read-only export server and is not accepted by archive-backfill"
+                    .to_string(),
+            ));
+        }
         let backend = self.archive.backend()?.ok_or_else(|| {
             BackfillError::Args("an archive backend must be configured".to_string())
         })?;

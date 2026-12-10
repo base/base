@@ -31,6 +31,13 @@ Two off-by-default Cargo features decouple the store-side reader from remote exe
 - **`remote-server`** exposes `ArchiveServer<S: ArchiveStore>` (embeddable via `ArchiveServer::router()` against an in-process store handle, or runnable standalone as the `base-exoware-archive-reader` binary against loopback `ExowareStore`) with zero reth node dependencies, stateless pinned execution snapshots, batched concurrent state lookups, constant-time Bearer auth from `BASE_ARCHIVE_READER_TOKEN`, concurrency limiting, and per-request timeouts.
 - **`remote-client`** exposes `RemoteHistoryReader` and `RemoteStateSession` (balanced HTTP/2 connections, streaming response caps, prefetched changeset windows, and coalesced batched `warm_key` resolution) so remote execution nodes verify every block, receipt, sender, log, and archive-head hash locally while keeping their own `NodeState` and EVM execution.
 
+## Standalone Writer Sidecar (`export-server` / `writer`)
+
+Two additional off-by-default Cargo features decouple live archive publishing from full nodes so one standalone writer publishes idempotently from a pool of upstream nodes:
+
+- **`export-server`** exposes `ExportServer<B: BlockSource>` over `/v1/export/{status,header,blocks}` with constant-time Bearer auth (`BASE_ARCHIVE_EXPORT_TOKEN`), bounded HTTP/2 connections and response bytes, strict finality checks, and cancellation on client disconnect.
+- **`writer`** exposes `RemoteBlockSource` (multi-node round-robin failover, cooldowns, `BlockVerifier` + parent-hash chaining verification, automatic batch bisection on `LimitExceeded`, and optional `--quorum` header hash agreement) and `ArchiveWriter` / `ArchiveWriterArgs` (used by `bin/exoware-archive-writer` with zero reth node dependencies), delegating publication directly to `ExowareExporter` / `SegmentPublisher`.
+
 ## CAS-Free Publication and Auditing
 
 `SegmentPublisher` streams finalized segments in bounded batches (`export_batch_blocks`, default `256`) and computes the marker's per-family SHA-256 `SegmentDigest` incrementally:

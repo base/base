@@ -77,6 +77,21 @@ pub trait BlockSource: Send + Sync + 'static {
 
     /// Storage before-values of block `number`.
     fn storage_changes(&self, number: u64) -> Result<Vec<StorageChange>, ArchiveError>;
+
+    /// Reads consecutive blocks `first..=last`, checking availability before and after the read.
+    ///
+    /// When `expected_parent` is `Some(hash)`, pooled remote block sources verify that
+    /// `blocks[0].header.parent_hash == hash` and fail over to another upstream on mismatch.
+    /// Defaults to [`SegmentLoader::load_range`].
+    fn load_range(
+        &self,
+        first: u64,
+        last: u64,
+        expected_parent: Option<B256>,
+    ) -> Result<Vec<BlockData>, ArchiveError> {
+        let _ = expected_parent;
+        SegmentLoader::load_range(self, first, last)
+    }
 }
 
 impl BlockSource for Arc<dyn BlockSource> {
@@ -110,6 +125,15 @@ impl BlockSource for Arc<dyn BlockSource> {
 
     fn storage_changes(&self, number: u64) -> Result<Vec<StorageChange>, ArchiveError> {
         (**self).storage_changes(number)
+    }
+
+    fn load_range(
+        &self,
+        first: u64,
+        last: u64,
+        expected_parent: Option<B256>,
+    ) -> Result<Vec<BlockData>, ArchiveError> {
+        (**self).load_range(first, last, expected_parent)
     }
 }
 

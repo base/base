@@ -5105,6 +5105,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-exoware-archive-writer"
+version = "0.0.0"
+dependencies = [
+ "base-cli-utils",
+ "base-exoware-archive",
+ "clap",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "base-fee-jobs"
 version = "0.0.0"
 dependencies = [

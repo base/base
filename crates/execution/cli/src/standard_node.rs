@@ -1632,6 +1632,8 @@ mod tests {
             "https://archive-reader.internal:8443",
             "--archive.remote.min-retention-blocks",
             "128",
+            "--archive.export-server.listen",
+            "127.0.0.1:8561",
         ])
         .args;
         assert!(remote_args.archive.enabled());
@@ -1643,19 +1645,39 @@ mod tests {
                 ..base_archive_rpc::RemoteArchiveArgs::default()
             }
         );
-        StandardBaseRethNode::runner(remote_args).expect("runner builds with remote archive flags");
+        assert_eq!(
+            remote_args.archive.export_server.archive_export_server_listen,
+            Some("127.0.0.1:8561".parse().unwrap())
+        );
+        StandardBaseRethNode::runner(remote_args)
+            .expect("runner builds with remote archive reader and export server flags");
+
+        let export_only = CommandParser::<StandardNodeArgs>::parse_from([
+            "reth",
+            "--archive.export-server.listen",
+            "127.0.0.1:8561",
+        ])
+        .args;
+        assert!(export_only.archive.enabled());
+        assert!(export_only.archive.backend().unwrap().is_none());
+        StandardBaseRethNode::runner(export_only)
+            .expect("runner builds with standalone export server flag");
     }
 
     #[cfg(not(feature = "exoware-archive"))]
     #[test]
     fn test_standard_node_args_omits_exoware_flags_when_feature_disabled() {
-        for flag in ["--archive.exoware.url", "--archive.remote.url"] {
+        for flag in
+            ["--archive.exoware.url", "--archive.remote.url", "--archive.export-server.listen"]
+        {
             let err = CommandParser::<StandardNodeArgs>::try_parse_from([
                 "reth",
                 flag,
                 "http://127.0.0.1:9000",
             ])
-            .expect_err("exoware and remote flags must be absent when feature is off");
+            .expect_err(
+                "exoware, remote, and export-server flags must be absent when feature is off",
+            );
             assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
         }
     }

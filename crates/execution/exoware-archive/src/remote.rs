@@ -145,8 +145,24 @@ impl fmt::Debug for RemoteHttpClient {
 }
 
 impl RemoteHttpClient {
-    /// Connects a balanced HTTP/2 client pool to `url`.
+    /// Connects a balanced HTTP/2 client pool to a standalone reader `url`.
     pub fn connect(url: &str, options: &RemoteReaderOptions) -> Result<Self, ArchiveError> {
+        Self::connect_with_labels(
+            url,
+            options,
+            crate::READER_TOKEN_ENV,
+            "--archive.remote.allow-insecure-http",
+        )
+    }
+
+    /// Connects a balanced HTTP/2 client pool to `url`, naming `token_env` and `insecure_flag`
+    /// in validation errors.
+    pub fn connect_with_labels(
+        url: &str,
+        options: &RemoteReaderOptions,
+        token_env: &str,
+        insecure_flag: &str,
+    ) -> Result<Self, ArchiveError> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let parsed = Url::parse(url).map_err(|err| ArchiveError::InvalidConfig {
             reason: format!(
@@ -164,18 +180,21 @@ impl RemoteHttpClient {
         }
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return Err(ArchiveError::InvalidConfig {
-                reason: "remote archive URL must not embed credentials; set BASE_ARCHIVE_READER_TOKEN instead"
-                    .to_string(),
+                reason: format!(
+                    "remote archive URL must not embed credentials; set {token_env} instead"
+                ),
             });
         }
         if scheme == "http" && !Self::is_loopback_host(parsed.host_str()) {
             if !options.allow_insecure_http {
                 return Err(ArchiveError::InvalidConfig {
-                    reason: "plaintext http:// is only allowed for loopback hosts; use https:// or pass --archive.remote.allow-insecure-http for an encrypted private tunnel".to_string(),
+                    reason: format!(
+                        "plaintext http:// is only allowed for loopback hosts; use https:// or pass {insecure_flag} for an encrypted private tunnel"
+                    ),
                 });
             }
             warn!(
-                "remote archive reader connecting over plaintext http:// to a non-loopback host; ensure transport is protected by an encrypted tunnel"
+                "connecting over plaintext http:// to a non-loopback host; ensure transport is protected by an encrypted tunnel"
             );
         }
         let auth_header = match options.auth_token.as_deref() {
