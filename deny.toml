@@ -61,7 +61,10 @@ confidence-threshold = 0.8
 exceptions = []
 
 [bans]
-deny = ["reth"]
+deny = [
+    "reth",
+    { crate = "aws-lc-sys:<0.47.0", reason = "aarch64 P-256 beeu_mod_inverse_vartime bug causes ARM64 consensus split on Wycheproof #483/#484" },
+]
 multiple-versions = "deny"
 
 # Skip crates with multiple versions from upstream dependencies that we cannot control
