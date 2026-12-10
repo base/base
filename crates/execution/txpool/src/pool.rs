@@ -7973,6 +7973,32 @@ mod tests {
             classified.sort();
             assert_eq!(woken, classified);
         }
+
+        /// Transactions a sealed build parks while still queued do not stop a pass short of the
+        /// queued transactions behind them, however many of them there are.
+        #[tokio::test]
+        async fn a_pass_reaches_admissions_queued_behind_more_than_a_chunk_of_sealed_parks() {
+            let (pool, client) = pool_dormancy_pool();
+            let tip = seal_canonical_tip(&pool);
+            let behind = add(&pool, gated(transaction(&client, false), slot_is_one())).await;
+            let mut parked = Vec::new();
+            for _ in 0..=DORMANCY_CLASSIFICATION_CHUNK {
+                parked.push(add(&pool, gated(transaction(&client, false), slot_is_one())).await);
+            }
+            let no_writes = TransitionState::default();
+            let mut build = pool.begin_dormancy_build(tip, 2, Some(&no_writes)).unwrap();
+            for hash in parked {
+                build.park(hash, slot_is_one());
+            }
+            let next_tip = canonical_block(&pool, 2).hash();
+            build.seal(next_tip);
+
+            commit_block(&pool, 2, Vec::new(), Vec::new());
+
+            pool.finish_dormancy_pass().await;
+            let build = pool.begin_dormancy_build(next_tip, 3, Some(&no_writes)).unwrap();
+            assert!(!offered(&pool, &build).contains(&behind));
+        }
     }
 
     /// The diagnosed reason a validity transaction opted into with

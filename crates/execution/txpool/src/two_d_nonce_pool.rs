@@ -2201,6 +2201,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     fn make_dormant(&mut self, hash: TxHash, predicate: ValidityPredicate, block: u64) {
         let Some(slot) = self.dormant_slot(hash, &predicate) else { return };
         self.dormancy.park(hash, slot, predicate, block);
+        self.dormancy.queue.swap_remove(&hash);
         match slot {
             DormantSlot::Lane(lane_id) => self.refresh_lane_indexes(lane_id),
             DormantSlot::NonceFree(replay_id) => {
@@ -2212,7 +2213,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// Takes at most `budget` queued transactions to classify against the
     /// state of canonical block `canonical`, leaving the rest queued. `None`
     /// unless `canonical` is the tip. Only pooled transactions that are not
-    /// dormant and could be are returned.
+    /// dormant and could be are returned; the rest are dropped from the queue
+    /// without counting against `budget`, so an empty result means the queue
+    /// is empty.
     pub(crate) fn take_classification(
         &mut self,
         canonical: BlockNumHash,
@@ -2221,15 +2224,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         if self.dormancy.tip != Some(canonical) {
             return None;
         }
-        let taken: Vec<_> = (0..budget).map_while(|_| self.dormancy.queue.pop()).collect();
-        let candidates = taken
-            .into_iter()
-            .filter_map(|hash| self.hashes.get(&hash))
-            .filter(|transaction| {
+        let mut candidates = Vec::new();
+        while candidates.len() < budget
+            && let Some(hash) = self.dormancy.queue.pop()
+        {
+            if let Some(transaction) = self.hashes.get(&hash).filter(|transaction| {
                 !self.dormancy.is_dormant(transaction.hash()) && self.slot_of(transaction).is_some()
-            })
-            .cloned()
-            .collect();
+            }) {
+                candidates.push(Arc::clone(transaction));
+            }
+        }
         Some(candidates)
     }
 
@@ -4569,6 +4573,35 @@ mod tests {
                 pool.remove_transactions(&[queued]);
                 assert!(pool.dormancy.queue.is_empty());
             }
+        }
+
+        #[test]
+        fn a_transaction_a_sealed_build_parks_leaves_the_queue() {
+            let (mut pool, tip) = pool_with_tip();
+            let parked = admit(&mut pool, &signer(), 1_000);
+            let no_writes = TransitionState::default();
+
+            let build = pool.begin_build(tip.hash, 2, Some(&no_writes)).unwrap();
+            pool.seal_build(build, B256::repeat_byte(2), vec![(parked, slot_is_one())]);
+
+            assert!(pool.dormancy.is_dormant(&parked));
+            assert!(pool.dormancy.queue.is_empty());
+        }
+
+        /// A queued lane root left behind a gap, as a reorg leaves it, can no longer be dormant;
+        /// a take passes over it to the next queued transaction.
+        #[test]
+        fn a_take_skips_queued_transactions_that_can_no_longer_be_dormant() {
+            let (mut pool, tip) = pool_with_tip();
+            let eligible = admit(&mut pool, &signer(), 1_000);
+            let signer = signer();
+            let root = signed_channel_tx(&signer, U256::from(1), 1, 1_000)
+                .with_validity_predicates(vec![slot_is_one()]);
+            pool.insert_validated(valid_pool_transaction(root), 1).unwrap();
+            pool.set_lane_cursor((signer.address(), U256::from(1)), LaneCursor::at(0));
+
+            let taken = pool.take_classification(tip, 1).unwrap();
+            assert_eq!(hashes(&taken), vec![eligible]);
         }
     }
 }

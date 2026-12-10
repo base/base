@@ -230,9 +230,10 @@ rolled out.
   becomes the tip.
 - **Classify on admission.** So that no build pays for a newly admitted transaction the tip cannot
   run, a nonce-free transaction or anchored lane root admitted while the index has a tip queues
-  for classification; nothing queues without a tip, and a transaction leaving the pool leaves the
-  queue. When canonical pool maintenance reaches the tip's block and no pass is running, it takes
-  at most `DORMANCY_CLASSIFICATION_BUDGET` queued transactions, leaving the rest for a later pass,
+  for classification; nothing queues without a tip, and a transaction leaving the pool or becoming
+  dormant leaves the queue. When canonical pool maintenance reaches the tip's block and no pass is
+  running, it takes at most `DORMANCY_CLASSIFICATION_BUDGET` queued transactions that could still
+  be dormant, dropping any that no longer could and leaving the rest for a later pass,
   `DORMANCY_CLASSIFICATION_CHUNK` at a time, and evaluates their predicates for the block after
   the tip against the tip's state on a blocking thread, outside the pool's locks; each chunk
   installs before the next is taken, and the pass stops once the tip moves. Each one whose predicate fails, short of expiring, then becomes dormant as if the
