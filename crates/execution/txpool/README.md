@@ -231,14 +231,15 @@ rolled out.
 - **Classify on admission.** So that no build pays for a newly admitted transaction the tip cannot
   run, a nonce-free transaction or anchored lane root admitted while the index has a tip queues
   for classification; nothing queues without a tip, and a transaction leaving the pool or becoming
-  dormant leaves the queue. Classification runs continuously while the tip is current: whenever
-  a validity admission or a canonical block finds the queue non-empty and no pass running, a pass
-  starts on a blocking thread and evaluates queued transactions that could still be dormant,
-  dropping any that no longer could, `DORMANCY_CLASSIFICATION_CHUNK` at a time, for the block
-  after the tip against the tip's state, outside the pool's locks. Each chunk installs before the
-  next is taken, so admissions during a pass join it, and the pass ends once the queue is empty or
-  the tip moves. While the tip's state is unavailable (sealed but not yet canonical) no pass
-  starts and the queue waits. Each one whose predicate fails, short of expiring, then becomes
+  dormant leaves the queue. Classification runs continuously while the tip is current: each
+  validity admission and canonical block wakes the pool's one classifier thread, which evaluates
+  queued transactions that could still be dormant, dropping any that no longer could,
+  `DORMANCY_CLASSIFICATION_CHUNK` at a time, for the block after the tip against the tip's state,
+  outside the pool's locks. Each chunk installs before the next is taken, so admissions during a
+  pass join it, and the pass ends once the queue is empty or the tip moves. The thread keeps the
+  tip's state provider until the tip moves or a canonical block arrives. Once it finds the tip's
+  state unavailable (sealed but not yet inserted), only a canonical block makes it look again, and
+  the queue waits. Each one whose predicate fails, short of expiring, then becomes
   dormant as if the owning build had parked it, unless the tip changed or was discarded since the pass started, or
   the owning build wrote a location the predicate reads (touching an account counts as writing its
   balance and nonce). Past `DORMANCY_FENCE_CAPACITY` written locations every location counts as
