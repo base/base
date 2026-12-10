@@ -288,22 +288,26 @@ impl RemoteBlockSource {
         Ok(format!("{scheme}://{host}:{port}{path}"))
     }
 
+    /// Whether upstream `idx` is currently deprioritized in cooldown.
+    pub fn is_in_cooldown(&self, idx: usize) -> bool {
+        let now = Instant::now();
+        self.upstreams[idx]
+            .cooldown_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|until| until > now)
+    }
+
     /// Returns upstream indices ordered with healthy nodes first (starting at [`Self::preferred`])
     /// and cooled-down nodes last as a fallback.
     pub fn candidate_order(&self) -> Vec<usize> {
         let len = self.upstreams.len();
         let start = self.preferred.load(Ordering::Relaxed) % len;
-        let now = Instant::now();
         let mut healthy = Vec::with_capacity(len);
         let mut cooled = Vec::new();
         for offset in 0..len {
             let idx = (start + offset) % len;
-            let in_cooldown = self.upstreams[idx]
-                .cooldown_until
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_some_and(|until| until > now);
-            if in_cooldown {
+            if self.is_in_cooldown(idx) {
                 cooled.push(idx);
             } else {
                 healthy.push(idx);
@@ -367,6 +371,10 @@ impl RemoteBlockSource {
     /// Queries `/v1/export/status` across the pool and returns the pool's finalized block number
     /// (highest across healthy upstreams when `quorum == 1`, or the `quorum`-th highest finalized
     /// height when `quorum >= 2`).
+    ///
+    /// A passing `/v1/export/status` verifies chain identity only and never clears an upstream's
+    /// cooldown from a prior invalid block or header failure; non-cooled-down upstreams are
+    /// preferred whenever at least `quorum` answer cleanly.
     pub async fn fetch_finalized(&self) -> Result<Option<u64>, ArchiveError> {
         let deadline = Instant::now() + self.options.timeout;
         let results = futures::future::join_all(
@@ -375,15 +383,23 @@ impl RemoteBlockSource {
         )
         .await;
         let mut healthy_responses = 0usize;
-        let mut finalized_heights = Vec::new();
+        let mut healthy_heights = Vec::new();
+        let mut cooled_responses = 0usize;
+        let mut cooled_heights = Vec::new();
         let mut last_err = None;
         for (idx, res) in results {
             match res {
                 Ok(status) => {
-                    self.clear_unhealthy(idx);
-                    healthy_responses += 1;
-                    if let Some(head) = status.finalized {
-                        finalized_heights.push(head.number);
+                    if self.is_in_cooldown(idx) {
+                        cooled_responses += 1;
+                        if let Some(head) = status.finalized {
+                            cooled_heights.push(head.number);
+                        }
+                    } else {
+                        healthy_responses += 1;
+                        if let Some(head) = status.finalized {
+                            healthy_heights.push(head.number);
+                        }
                     }
                 }
                 Err(err) => {
@@ -397,22 +413,31 @@ impl RemoteBlockSource {
                 }
             }
         }
-        if healthy_responses < self.options.quorum {
+        let mut finalized_heights = if healthy_responses >= self.options.quorum {
+            healthy_heights
+        } else if healthy_responses + cooled_responses >= self.options.quorum {
+            healthy_heights.extend(cooled_heights);
+            healthy_heights
+        } else {
             return Err(ArchiveError::store(
                 "upstream",
                 format!(
-                    "only {healthy_responses} of {} required upstream nodes responded cleanly (last error: {})",
+                    "only {} of {} required upstream nodes responded cleanly (last error: {})",
+                    healthy_responses + cooled_responses,
                     self.options.quorum,
                     last_err.map_or_else(|| "none".to_string(), |e| e.to_string())
                 ),
             ));
-        }
+        };
         finalized_heights.sort_unstable_by(|a, b| b.cmp(a));
         Ok(finalized_heights.get(self.options.quorum - 1).copied())
     }
 
     /// Queries `/v1/export/status` across the pool and returns the [`LocalAvailability`] of the
     /// healthy upstream with the lowest complete-block floor.
+    ///
+    /// Does not clear cooldown on penalized upstreams, and prefers non-cooled-down upstreams when
+    /// any respond cleanly.
     pub async fn fetch_availability(&self) -> Result<LocalAvailability, ArchiveError> {
         let deadline = Instant::now() + self.options.timeout;
         let results = futures::future::join_all(
@@ -420,15 +445,17 @@ impl RemoteBlockSource {
                 .map(|idx| async move { (idx, self.fetch_status_from(idx, deadline).await) }),
         )
         .await;
-        let mut best: Option<(u64, LocalAvailability)> = None;
+        let mut best_healthy: Option<(u64, LocalAvailability)> = None;
+        let mut best_cooled: Option<(u64, LocalAvailability)> = None;
         let mut last_err = None;
         for (idx, res) in results {
             match res {
                 Ok(status) => {
-                    self.clear_unhealthy(idx);
                     let floor = Self::availability_floor(&status.availability);
-                    if best.is_none_or(|(best_floor, _)| floor < best_floor) {
-                        best = Some((floor, status.availability));
+                    let target =
+                        if self.is_in_cooldown(idx) { &mut best_cooled } else { &mut best_healthy };
+                    if target.is_none_or(|(best_floor, _)| floor < best_floor) {
+                        *target = Some((floor, status.availability));
                     }
                 }
                 Err(err) => {
@@ -437,7 +464,7 @@ impl RemoteBlockSource {
                 }
             }
         }
-        best.map(|(_, avail)| avail).ok_or_else(|| {
+        best_healthy.or(best_cooled).map(|(_, avail)| avail).ok_or_else(|| {
             last_err.unwrap_or_else(|| ArchiveError::store("upstream", "no upstream nodes healthy"))
         })
     }
@@ -1943,6 +1970,7 @@ mod tests {
                 #[derive(Clone)]
                 struct RogueExport {
                     mode: Arc<AtomicUsize>,
+                    blocks_hits: Arc<AtomicUsize>,
                     chain_id: u64,
                     genesis_hash: B256,
                     blocks: Vec<BlockData>,
@@ -1964,8 +1992,10 @@ mod tests {
                 };
 
                 let mode = Arc::new(AtomicUsize::new(1));
+                let rogue_blocks_hits = Arc::new(AtomicUsize::new(0));
                 let rogue = Arc::new(RogueExport {
                     mode: Arc::clone(&mode),
+                    blocks_hits: Arc::clone(&rogue_blocks_hits),
                     chain_id,
                     genesis_hash,
                     blocks: fixture.blocks.clone(),
@@ -2013,6 +2043,7 @@ mod tests {
                     .route(
                         ROUTE_EXPORT_BLOCKS,
                         post(|State(s): State<Arc<RogueExport>>, body: Bytes| async move {
+                            s.blocks_hits.fetch_add(1, Ordering::Relaxed);
                             let req = BlockRangeRequest::decode(&body).unwrap();
                             let m = s.mode.load(Ordering::SeqCst);
                             let mut out = Vec::new();
@@ -2107,6 +2138,50 @@ mod tests {
                         .expect("failover to honest1 succeeds");
                     assert_eq!(blocks.last().unwrap().hash(), fixture.blocks[7].hash());
                 }
+
+                // Cooldown persistence across /v1/export/status polls: once a rogue node is
+                // penalized for forged blocks, subsequent fetch_finalized / fetch_availability
+                // polls must NOT clear its cooldown, so the next round skips it even though
+                // round-robin preferred rotated back to index 0.
+                mode.store(1, Ordering::SeqCst);
+                rogue_blocks_hits.store(0, Ordering::Relaxed);
+                let cooled = RemoteBlockSource::connect(
+                    &[rogue_url.clone(), honest1_url.clone()],
+                    fixture.verifier(),
+                    chain_id,
+                    genesis_hash,
+                    RemoteBlockSourceOptions {
+                        cooldown: Duration::from_secs(30),
+                        ..RemoteBlockSourceOptions::default()
+                    },
+                )
+                .unwrap();
+                let first_round = cooled
+                    .fetch_blocks(0, TEST_N - 1, None)
+                    .await
+                    .expect("first round fails over to honest1");
+                assert_eq!(first_round.last().unwrap().hash(), fixture.blocks[7].hash());
+                assert_eq!(rogue_blocks_hits.load(Ordering::Relaxed), 1);
+                assert!(cooled.is_in_cooldown(0), "rogue node must be in cooldown");
+
+                let _ = cooled.fetch_finalized().await.expect("status finalized succeeds");
+                let _ = cooled.fetch_availability().await.expect("status availability succeeds");
+                assert!(
+                    cooled.is_in_cooldown(0),
+                    "/v1/export/status must not clear cooldown of a penalized upstream"
+                );
+                assert_eq!(cooled.candidate_order()[0], 1, "honest node stays prioritized");
+
+                let second_round = cooled
+                    .fetch_blocks(0, TEST_N - 1, None)
+                    .await
+                    .expect("second round succeeds directly from honest1");
+                assert_eq!(second_round.last().unwrap().hash(), fixture.blocks[7].hash());
+                assert_eq!(
+                    rogue_blocks_hits.load(Ordering::Relaxed),
+                    1,
+                    "penalized rogue node must not be re-queried for blocks during cooldown"
+                );
 
                 // Mode 4 (divergent fork not extending marker 0): rejected inside RemoteBlockSource
                 // and fails over to honest1 without quarantining SegmentPublisher!
