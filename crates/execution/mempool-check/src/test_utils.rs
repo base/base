@@ -143,6 +143,17 @@ impl<S: State + ?Sized> Database for StateDatabase<'_, S> {
     }
 }
 
+/// Why reading a head from state failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ReadHeadError {
+    /// The head cannot be checked at.
+    #[error(transparent)]
+    Head(#[from] HeadError),
+    /// Reading the rollup fee parameters failed.
+    #[error(transparent)]
+    State(#[from] StateError),
+}
+
 /// Reading a head from state, which a node does not need: it takes the head from the block's
 /// L1 info transaction. Tests read it to check that both agree.
 impl Head {
@@ -154,12 +165,12 @@ impl Head {
         timestamp_ms: u64,
         gas_limit: u64,
         upgrade: BaseUpgrade,
-    ) -> Result<Self, HeadError> {
+    ) -> Result<Self, ReadHeadError> {
         let info = L1BlockInfo::try_fetch(
             &mut StateDatabase(state),
             U256::from(id.number),
             BaseSpecId::new(upgrade),
         )?;
-        Self::from_l1_info(id, timestamp_ms, gas_limit, upgrade, &info)
+        Ok(Self::from_l1_info(id, timestamp_ms, gas_limit, upgrade, &info)?)
     }
 }
