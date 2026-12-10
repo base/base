@@ -172,6 +172,7 @@ impl BuilderApiServer for BuilderApiImpl {
         };
         // A transaction's JSON is longer than its raw bytes, so this page holds every
         // transaction the JSON bound below can take.
+        let head = mempool.head().id().number;
         let (records, mut next) = mempool.page(after, MAX_MESSAGE_BYTES);
         let (mut txs, mut bytes) = (Vec::with_capacity(records.len()), 0);
         for (taken, record) in records.iter().enumerate() {
@@ -184,7 +185,7 @@ impl BuilderApiServer for BuilderApiImpl {
             }
             txs.push(tx);
         }
-        Ok(MempoolSnapshot { txs, next })
+        Ok(MempoolSnapshot { txs, next, head })
     }
 }
 

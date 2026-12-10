@@ -1,6 +1,7 @@
 //! A starting copy loads its peers' pools. It admits the pool of every peer that serves it,
 //! page by page, skipping one that does not, and only then serves its own, so a starting copy
-//! never loads another starting one. A loaded copy loads again when a gap is reported to it, at
+//! never loads another starting one. It admits a page once its head reaches the block the peer
+//! served it at. A loaded copy loads again when a gap is reported to it, at
 //! most once per cooldown, and loads a peer that did not serve again after the cooldown.
 
 use core::{net::Ipv4Addr, time::Duration};
@@ -142,7 +143,8 @@ async fn a_starting_copy_loads_its_peers() -> eyre::Result<()> {
 
     let (b, b_pool) = copy(vec![peer(get_available_port())?, peer(port)?], None).await?;
     let b_driver = b.driver().await?;
-    // B loads at its genesis and skips the peer that does not answer.
+    // B loads once its head reaches A's, and skips the peer that does not answer.
+    b_driver.build_new_block().await?;
     wait_loaded(&b_pool).await;
     assert_eq!(statuses(&b_pool, &txs), held, "B holds what A holds, as A holds it");
     assert_eq!(b_pool.len(), txs.len());
@@ -203,8 +205,8 @@ async fn a_loader_pages_every_peer_that_serves() -> eyre::Result<()> {
     Ok(())
 }
 
-/// A peer that serves `txs` as one page, counting its requests, after failing the first
-/// `fails` of them.
+/// A peer that serves `txs` as one page at head `head`, counting its requests, after failing
+/// the first `fails` of them.
 struct FakePeer {
     url: Url,
     requests: Arc<AtomicUsize>,
@@ -212,14 +214,14 @@ struct FakePeer {
 }
 
 impl FakePeer {
-    async fn start(txs: Vec<ValidatedTransaction>, fails: usize) -> eyre::Result<Self> {
+    async fn start(txs: Vec<ValidatedTransaction>, head: u64, fails: usize) -> eyre::Result<Self> {
         let requests = Arc::new(AtomicUsize::new(0));
         let mut module = RpcModule::new((Arc::clone(&requests), txs));
         module.register_method("base_mempoolSnapshot", move |_, peer, _| {
             if peer.0.fetch_add(1, Ordering::SeqCst) < fails {
                 return Err(ErrorObjectOwned::owned(-32000, "unavailable", None::<()>));
             }
-            Ok(MempoolSnapshot { txs: peer.1.clone(), next: None })
+            Ok(MempoolSnapshot { txs: peer.1.clone(), next: None, head })
         })?;
         let server = Server::builder().build("127.0.0.1:0").await?;
         let url = format!("http://{}", server.local_addr()?).parse()?;
@@ -240,7 +242,7 @@ async fn a_peer_that_did_not_serve_is_loaded_again_alone() -> eyre::Result<()> {
     driver.build_new_block().await?;
     let missed = vec![wire(&driver, &funded_signer(), 0, Vec::new()).await];
     let (serving, flaky) =
-        (FakePeer::start(Vec::new(), 0).await?, FakePeer::start(missed.clone(), 1).await?);
+        (FakePeer::start(Vec::new(), 0, 0).await?, FakePeer::start(missed.clone(), 0, 1).await?);
     let cooldown = Duration::from_millis(500);
     let loader = MempoolLoader {
         mempool: pool.clone(),
@@ -265,6 +267,34 @@ async fn a_peer_that_did_not_serve_is_loaded_again_alone() -> eyre::Result<()> {
         (1, 2),
         "only the failed peer is asked again"
     );
+    Ok(())
+}
+
+/// A copy behind the head a peer served its pool at, as a restarted one importing the chain
+/// is, admits the page only once its own head reaches that block: checked against an older
+/// state, a transaction the peer's state funds or allows would be refused.
+#[tokio::test]
+async fn a_load_waits_for_the_head_the_peer_served_it_at() -> eyre::Result<()> {
+    let (target, pool) = copy(Vec::new(), None).await?;
+    let driver = target.driver().await?;
+    let txs = vec![wire(&driver, &funded_signer(), 0, Vec::new()).await];
+    let peer = FakePeer::start(txs.clone(), 2, 0).await?;
+    let loader = MempoolLoader {
+        mempool: pool.clone(),
+        peers: vec![peer.url.clone()],
+        checks: BuilderApiExtensionConfig::default(),
+        cooldown: MempoolLoader::RELOAD_COOLDOWN,
+    };
+    let load = tokio::spawn(async move { loader.load(&loader.peers).await });
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(peer.requests(), 1, "the page was served");
+    assert_eq!(statuses(&pool, &txs), vec![None], "nothing admitted at head 0");
+    driver.build_new_block().await?;
+    driver.build_new_block().await?;
+    let failed = tokio::time::timeout(Duration::from_secs(10), load).await??;
+    assert!(failed.is_empty());
+    assert_eq!(statuses(&pool, &txs), vec![Some(Status::Ready)], "admitted at head 2");
     Ok(())
 }
 

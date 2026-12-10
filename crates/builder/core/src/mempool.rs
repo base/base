@@ -1,10 +1,10 @@
 //! The flag that runs the new mempool, and its start on the node.
 
 use core::{num::NonZeroUsize, time::Duration};
-use std::time::Instant;
+use std::{collections::BTreeMap, time::Instant};
 
 use alloy_rpc_client::RpcClient;
-use base_mempool_actor::{Mempool, MempoolConfig, MempoolMode, Verdict};
+use base_mempool_actor::{Mempool, MempoolConfig, MempoolMode};
 use base_mempool_reth::{RethMempool, RethProvider};
 use base_mempool_rpc::{MempoolSnapshot, REQUEST_TIMEOUT, ValidatedTransaction};
 use reth_chainspec::EthChainSpec;
@@ -77,9 +77,10 @@ impl MempoolFlag {
 /// It asks every peer for its pool, page by page, holds each transaction to the builder RPC's
 /// own checks on validity predicates, as the RPC does an insert, and admits each page as it
 /// admits live traffic. Admission is idempotent, so the pool ends with the union of the peers'
-/// pools. A load at a head the node has not caught up on yet converges as the pool follows the
-/// chain, as live traffic does. A peer that fails, or refuses because it is not loaded
-/// itself, is skipped. With no peer, or none that serves, the pool starts empty.
+/// pools. It admits a page only once the pool's head has reached the block the peer served it
+/// at: a restarted node imports the chain after it starts, and a check against an older state
+/// refuses what the peer's state funds or allows. A peer that fails, or refuses because it is
+/// not loaded itself, is skipped. With no peer, or none that serves, the pool starts empty.
 ///
 /// Once loaded, it loads every peer again each time the pool asks for it
 /// ([`Mempool::ask_reload`]): when the node sending transactions reports it lost some for this
@@ -104,6 +105,10 @@ pub struct MempoolLoader {
 impl MempoolLoader {
     /// The rest after a reload before the next one.
     pub const RELOAD_COOLDOWN: Duration = Duration::from_secs(60);
+
+    /// How often a load waiting for the pool's head to reach a peer's looks at it again: well
+    /// under a block.
+    const HEAD_POLL: Duration = Duration::from_millis(50);
 
     /// Loads the pool and marks it loaded, then reloads it each time the pool asks, until the
     /// node stops.
@@ -141,9 +146,11 @@ impl MempoolLoader {
         for peer in peers {
             let start = Instant::now();
             match self.load_from(peer).await {
-                Ok((held, refused)) => {
+                Ok(verdicts) => {
                     let seconds = start.elapsed().as_secs_f64();
-                    info!(peer = %peer, held, refused, seconds, "mempool loaded a peer's pool");
+                    let held = verdicts.get("held").copied().unwrap_or_default();
+                    let refused = verdicts.values().sum::<usize>() - held;
+                    info!(peer = %peer, held, refused, ?verdicts, seconds, "mempool loaded a peer's pool");
                 }
                 Err(error) => {
                     warn!(peer = %peer, error = %error, "mempool peer did not serve: loading again after the cooldown");
@@ -154,25 +161,27 @@ impl MempoolLoader {
         failed
     }
 
-    /// Admits the pool of `peer`. Returns how many transactions the pool holds and refused.
-    async fn load_from(&self, peer: &Url) -> eyre::Result<(usize, usize)> {
+    /// Admits the pool of `peer`. Returns how many transactions got each kind of verdict
+    /// ([`Verdict::label`](base_mempool_actor::Verdict::label)), `rpc_checks` for those the builder RPC's checks refuse.
+    async fn load_from(&self, peer: &Url) -> eyre::Result<BTreeMap<&'static str, usize>> {
         let client = RpcClient::builder().http(peer.clone());
-        let (mut after, mut held, mut refused) = (None, 0, 0);
+        let (mut after, mut verdicts) = (None, BTreeMap::new());
         loop {
             let request = client.request::<_, MempoolSnapshot>("base_mempoolSnapshot", (after,));
             let page = tokio::time::timeout(REQUEST_TIMEOUT, request).await??;
+            while self.mempool.head().id().number < page.head {
+                tokio::time::sleep(Self::HEAD_POLL).await;
+            }
             let (admissible, refusing): (Vec<_>, Vec<_>) =
                 page.txs.iter().partition(|tx| self.admissible(tx));
-            refused += refusing.len();
+            if !refusing.is_empty() {
+                *verdicts.entry("rpc_checks").or_default() += refusing.len();
+            }
             let txs = admissible.into_iter().map(ValidatedTransaction::submission).collect();
             for verdict in self.mempool.submit(txs).await {
-                if verdict == Verdict::Held {
-                    held += 1;
-                } else {
-                    refused += 1;
-                }
+                *verdicts.entry(verdict.label()).or_default() += 1;
             }
-            let Some(next) = page.next else { return Ok((held, refused)) };
+            let Some(next) = page.next else { return Ok(verdicts) };
             eyre::ensure!(after < Some(next), "the peer's next page does not start past this one");
             after = Some(next);
         }

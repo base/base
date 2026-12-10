@@ -56,4 +56,26 @@ impl Verdict {
             Admission::Stale => None,
         }
     }
+
+    /// Its kind, for logs that count verdicts: the variant, and for a refusal by the pool or
+    /// the head, the reason.
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Held => "held",
+            Self::NotNow(Later::Pool(NotNow::AccountFull)) => "account_full",
+            Self::NotNow(Later::Pool(NotNow::PoolFull)) => "pool_full",
+            Self::NotNow(Later::Pool(NotNow::Underpriced)) => "underpriced",
+            Self::NotNow(
+                Later::Pool(NotNow::InsufficientFunds)
+                | Later::Head(Retryable::InsufficientFunds { .. }),
+            ) => "insufficient_funds",
+            Self::NotNow(Later::Head(_)) => "head",
+            Self::NotNow(Later::Stopping) => "stopping",
+            Self::NotNow(Later::State) => "state",
+            Self::NotNow(Later::HeadMoving) => "head_moving",
+            Self::Final(Refused::Pool(Final::SlotConsumed)) => "slot_consumed",
+            Self::Final(Refused::Pool(Final::Expired)) => "expired",
+            Self::Final(Refused::Invalid(_)) => "invalid",
+        }
+    }
 }

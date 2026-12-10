@@ -73,6 +73,9 @@ pub struct MempoolSnapshot {
     pub txs: Vec<ValidatedTransaction>,
     /// Where the next page starts, or `None` on the last page.
     pub next: Option<TxHash>,
+    /// The number of the copy's pool head when it served the page: its transactions were
+    /// checked against that block's state.
+    pub head: u64,
 }
 
 /// What `base_insertValidatedTransactionsV2` answers.
