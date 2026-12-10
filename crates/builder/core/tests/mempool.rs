@@ -185,7 +185,7 @@ async fn insert(
 /// The reason of a refusal.
 fn reason(verdict: &WireVerdict) -> &str {
     match verdict {
-        WireVerdict::NotNow(why) | WireVerdict::Final(why) => why,
+        WireVerdict::NotNow { reason, .. } | WireVerdict::Final { reason } => reason,
         WireVerdict::Held => panic!("a refusal, not {verdict:?}"),
     }
 }
@@ -354,10 +354,16 @@ async fn once_on_v2_answers_each_verdict_and_the_leader_bit() -> eyre::Result<()
         panic!("one verdict per transaction: {response:?}");
     };
     assert_eq!(held, &WireVerdict::Held);
-    assert!(matches!(foreign, WireVerdict::Final(why) if why.contains("chain")), "{foreign:?}");
-    assert!(matches!(broke, WireVerdict::NotNow(why) if why.contains("pay")), "{broke:?}");
     assert!(
-        matches!(unsigned, WireVerdict::Final(why) if why.contains("signature")),
+        matches!(foreign, WireVerdict::Final { reason } if reason.contains("chain")),
+        "{foreign:?}"
+    );
+    assert!(
+        matches!(broke, WireVerdict::NotNow { reason, .. } if reason.contains("pay")),
+        "{broke:?}"
+    );
+    assert!(
+        matches!(unsigned, WireVerdict::Final { reason } if reason.contains("signature")),
         "{unsigned:?}"
     );
 

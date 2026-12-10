@@ -16,7 +16,7 @@ use std::{
     },
 };
 
-use alloy_primitives::{Address, Bytes, Signature, TxHash, U256, keccak256};
+use alloy_primitives::{Address, Bytes, Signature, TxHash, U128, U256, keccak256};
 use alloy_signer::SignerSync;
 use base_mempool_actor::test_utils::{
     CHAIN_ID, GWEI, signer, transfer, transfer_with_gas, transfer_with_input,
@@ -45,7 +45,7 @@ use metrics_util::{
     CompositeKey, MetricKind,
     debugging::{DebugValue, DebuggingRecorder, Snapshotter},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -288,8 +288,14 @@ async fn the_leaders_verdict_answers_the_user() {
     let client = connect(&ingress);
     let (held, refused, later) = (tx(0), tx(1), tx(2));
     leader.script.verdicts.lock().unwrap().extend([
-        (keccak256(&refused), WireVerdict::Final("nonce too low".into())),
-        (keccak256(&later), WireVerdict::NotNow("insufficient funds".into())),
+        (keccak256(&refused), WireVerdict::Final { reason: "nonce too low".into() }),
+        (
+            keccak256(&later),
+            WireVerdict::NotNow {
+                reason: "insufficient funds".into(),
+                min_priority_fee_per_gas: None,
+            },
+        ),
     ]);
 
     assert_eq!(send(&client, &held).await, Ok(keccak256(&held)));
@@ -299,6 +305,35 @@ async fn the_leaders_verdict_answers_the_user() {
     let error = send(&client, &later).await.unwrap_err();
     assert_eq!((error.code(), status(&error).as_str()), (-32005, "notNow"));
     assert!(error.message().contains("insufficient funds"));
+}
+
+/// A refusal for a full pool tells the user the least priority fee that would have made room,
+/// as a hex quantity in `error.data`.
+#[tokio::test]
+async fn a_full_pool_names_the_priority_fee_that_makes_room() {
+    let leader = Fake::start("a", true).await;
+    let ingress = ingress(&[&leader], &[], LIMITS).await;
+    let raw = tx(0);
+    let reason = "the pool is full of transactions that rank at or above it";
+    leader.script.verdicts.lock().unwrap().insert(
+        keccak256(&raw),
+        WireVerdict::NotNow {
+            reason: reason.into(),
+            min_priority_fee_per_gas: Some(U128::from(1_000_000_001_u64)),
+        },
+    );
+
+    let error = send(&connect(&ingress), &raw).await.unwrap_err();
+    assert_eq!(error.code(), -32005);
+    assert_eq!(
+        error.message(),
+        format!("{reason}; retry later with a priority fee per gas of at least 1000000001 wei")
+    );
+    let data: Value = serde_json::from_str(error.data().expect("data").get()).unwrap();
+    assert_eq!(
+        data,
+        json!({ "status": "notNow", "reason": reason, "minPriorityFeePerGas": "0x3b9aca01" })
+    );
 }
 
 #[tokio::test]
@@ -344,7 +379,7 @@ async fn the_first_leader_answers_and_an_observer_never_does() {
         .verdicts
         .lock()
         .unwrap()
-        .insert(keccak256(&raw), WireVerdict::Final("observer".into()));
+        .insert(keccak256(&raw), WireVerdict::Final { reason: "observer".into() });
     let ingress = ingress(&[&sequencer], &[&observer], LIMITS).await;
     let client = connect(&ingress);
     assert_eq!(send(&client, &raw).await, Ok(keccak256(&raw)));
@@ -367,7 +402,11 @@ async fn of_two_copies_claiming_to_lead_the_first_to_answer_does() {
     let fast = Fake::start("fast", true).await;
     slow.script.delay_ms.store(150, Ordering::Relaxed);
     let raw = tx(0);
-    slow.script.verdicts.lock().unwrap().insert(keccak256(&raw), WireVerdict::Final("slow".into()));
+    slow.script
+        .verdicts
+        .lock()
+        .unwrap()
+        .insert(keccak256(&raw), WireVerdict::Final { reason: "slow".into() });
     let ingress = ingress(&[&slow, &fast], &[], LIMITS).await;
     let started = Instant::now();
     assert_eq!(send(&connect(&ingress), &raw).await, Ok(keccak256(&raw)));

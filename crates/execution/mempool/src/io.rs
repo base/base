@@ -27,7 +27,19 @@ pub enum NotNow {
     AccountFull,
     /// Its budget is full of transactions that rank at or above it.
     #[error("the pool is full of transactions that rank at or above it")]
-    PoolFull,
+    PoolFull {
+        /// The least rank per gas that would have made room at this head, within
+        /// [`Config::max_eviction_scan`](crate::Config::max_eviction_scan). For the client,
+        /// the least effective tip per gas, `min(maxPriorityFeePerGas, maxFeePerGas - base
+        /// fee)` plus any coinbase tip per gas, in wei: without a coinbase tip, a
+        /// `maxPriorityFeePerGas` of at least this and a `maxFeePerGas` of at least the base
+        /// fee plus this. It holds for a transaction of the same size and readiness, against
+        /// the pool as it was; a higher fee cap that the account cannot fund parks it.
+        /// `None` when no tip of its own can make room: it would still not be Ready while the
+        /// room is held by Ready transactions, an earlier transaction of its lane ranks too
+        /// low, or the scan ends first.
+        min_tip: Option<u128>,
+    },
     /// It takes a slot held by a transaction it does not outbid.
     #[error("it does not outbid the transaction holding its nonce or one-time id")]
     Underpriced,

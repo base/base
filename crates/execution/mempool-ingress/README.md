@@ -25,7 +25,10 @@ the transaction (reason `no_leader`, as during a handover). The user waits for t
 answer, or until each copy that may lead has answered or failed its call, within the 5 s call
 timeout. The transaction may be held, and resubmitting the same bytes is safe, since a copy
 answers a hash it holds without a check. `base_sendRawTransactionValidity` without predicates
-is refused, as a node refuses it.
+is refused, as a node refuses it. A `notNow` for a full pool adds `minPriorityFeePerGas`
+(hex, wei) when a fee can admit it: the least `min(maxPriorityFeePerGas, maxFeePerGas - base fee)`,
+plus any coinbase tip per gas, that would have made room at the leader then, for a transaction
+of the same size. It is not a quote.
 
 A forwarded read is `-32002` while no copy is known to lead (the last leader answered without
 leading, or failed). At most `MAX_READS` reads are in flight to the leader at once; more wait

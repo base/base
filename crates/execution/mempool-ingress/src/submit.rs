@@ -3,7 +3,7 @@
 use core::fmt;
 use std::{sync::Arc, time::Instant};
 
-use alloy_primitives::{Bytes, TxHash};
+use alloy_primitives::{Bytes, TxHash, U128};
 use base_mempool_check::Submission;
 use base_mempool_rpc::{
     TransactionValidity, ValidatedTransaction, ValidityPredicateError, WireVerdict,
@@ -44,7 +44,13 @@ pub enum Refusal {
     /// The leader refused it for good.
     Final(String),
     /// The leader refused it for now; the same bytes may be accepted later.
-    NotNow(String),
+    NotNow {
+        /// Why.
+        reason: String,
+        /// For a full pool, the least effective tip per gas, in wei, that would have made room
+        /// when the leader refused it, if a tip can.
+        min_priority_fee_per_gas: Option<U128>,
+    },
     /// No copy answered as the leader: none leads at the moment, or none that may lead could
     /// take it.
     NoLeader,
@@ -63,7 +69,7 @@ impl Refusal {
         match self {
             Self::Invalid(_) => "invalid",
             Self::Final(_) => "final",
-            Self::NotNow(_) => "not_now",
+            Self::NotNow { .. } => "not_now",
             Self::NoLeader => "no_leader",
         }
     }
@@ -76,7 +82,12 @@ impl fmt::Display for Refusal {
             Self::Invalid(reason) | Self::Final(reason) => {
                 write!(f, "transaction rejected: {reason}")
             }
-            Self::NotNow(reason) => write!(f, "{reason}; retry later"),
+            Self::NotNow { reason, min_priority_fee_per_gas: None } => {
+                write!(f, "{reason}; retry later")
+            }
+            Self::NotNow { reason, min_priority_fee_per_gas: Some(fee) } => {
+                write!(f, "{reason}; retry later with a priority fee per gas of at least {fee} wei")
+            }
             Self::NoLeader => write!(f, "no copy answered as the leader: {held}"),
         }
     }
@@ -85,14 +96,22 @@ impl fmt::Display for Refusal {
 impl From<Refusal> for ErrorObjectOwned {
     fn from(refusal: Refusal) -> Self {
         let message = refusal.to_string();
-        let (code, status, reason) = match refusal {
+        let (code, data) = match refusal {
             Refusal::Invalid(reason) | Refusal::Final(reason) => {
-                (Refusal::REJECTED, "final", reason)
+                (Refusal::REJECTED, json!({ "status": "final", "reason": reason }))
             }
-            Refusal::NotNow(reason) => (Refusal::LATER, "notNow", reason),
-            Refusal::NoLeader => (Refusal::UNKNOWN, "unknown", refusal.label().to_owned()),
+            Refusal::NotNow { reason, min_priority_fee_per_gas: None } => {
+                (Refusal::LATER, json!({ "status": "notNow", "reason": reason }))
+            }
+            Refusal::NotNow { reason, min_priority_fee_per_gas: Some(fee) } => (
+                Refusal::LATER,
+                json!({ "status": "notNow", "reason": reason, "minPriorityFeePerGas": fee }),
+            ),
+            Refusal::NoLeader => {
+                (Refusal::UNKNOWN, json!({ "status": "unknown", "reason": refusal.label() }))
+            }
         };
-        Self::owned(code, message, Some(json!({ "status": status, "reason": reason })))
+        Self::owned(code, message, Some(data))
     }
 }
 
@@ -142,8 +161,10 @@ impl Ingress {
         drop(reply);
         match verdicts.recv().await {
             Some(WireVerdict::Held) => Ok(hash),
-            Some(WireVerdict::NotNow(reason)) => Err(Refusal::NotNow(reason)),
-            Some(WireVerdict::Final(reason)) => Err(Refusal::Final(reason)),
+            Some(WireVerdict::NotNow { reason, min_priority_fee_per_gas }) => {
+                Err(Refusal::NotNow { reason, min_priority_fee_per_gas })
+            }
+            Some(WireVerdict::Final { reason }) => Err(Refusal::Final(reason)),
             None => Err(Refusal::NoLeader),
         }
     }

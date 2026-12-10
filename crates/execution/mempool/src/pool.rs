@@ -792,7 +792,10 @@ mod tests {
         admit(&world, &mut pool, &b);
         let mut equal = TestTx::new(2, CAROL, 0);
         equal.tip = 5;
-        assert_eq!(admit(&world, &mut pool, &equal), Admission::NotNow(NotNow::PoolFull));
+        assert_eq!(
+            admit(&world, &mut pool, &equal),
+            Admission::NotNow(NotNow::PoolFull { min_tip: Some(6) })
+        );
         let mut validity = TestTx::new(3, CAROL, 0);
         validity.tip = 90;
         validity.conds =
@@ -1006,6 +1009,50 @@ mod tests {
         );
     }
 
+    /// A refusal for a full budget names the least tip that makes room: one above the last
+    /// transaction the scan had to evict. One under it is refused the same way, and it is
+    /// admitted. A newcomer behind a lower-ranked transaction of its lane gets no tip.
+    #[test]
+    fn a_full_pool_names_the_tip_that_makes_room() {
+        let config = Config {
+            regular: BudgetLimits { max_count: 2, max_bytes: usize::MAX },
+            ..Config::default()
+        };
+        let (world, mut pool) = setup(config, &[ALICE, BOB, CAROL]);
+        for (id, sender, tip) in [(0, ALICE, 5), (1, BOB, 20)] {
+            let mut tx = TestTx::new(id, sender, 0);
+            tx.tip = tip;
+            admit(&world, &mut pool, &tx);
+        }
+        let attempt = |pool: &mut Pool<()>, id, max_fee, tip| {
+            let mut tx = TestTx::new(id, CAROL, 0);
+            tx.max_fee = max_fee;
+            tx.tip = tip;
+            admit_fx(&world, pool, &tx)
+        };
+        let full = |min_tip| Admission::NotNow(NotNow::PoolFull { min_tip: Some(min_tip) });
+        assert_eq!(attempt(&mut pool, 2, 100, 3).0, full(6));
+        // A fee cap 5 above the base fee of 10 caps the effective tip at 5.
+        assert_eq!(attempt(&mut pool, 3, 15, 15).0, full(6));
+        let (admission, fx) = attempt(&mut pool, 4, 16, 6);
+        assert_eq!(admission, Admission::Held);
+        assert_eq!(removed(&fx), vec![(tx_hash(0), Removal::Evicted)]);
+
+        let (world, mut pool) = setup(config, &[ALICE, CAROL]);
+        let mut low = TestTx::new(0, CAROL, 0);
+        low.tip = 1;
+        admit(&world, &mut pool, &low);
+        let mut other = TestTx::new(1, ALICE, 0);
+        other.tip = 5;
+        admit(&world, &mut pool, &other);
+        let mut next = TestTx::new(2, CAROL, 1);
+        next.tip = 50;
+        assert_eq!(
+            admit(&world, &mut pool, &next),
+            Admission::NotNow(NotNow::PoolFull { min_tip: None })
+        );
+    }
+
     #[test]
     fn lane_suffixes_count_toward_the_eviction_scan() {
         let attempt = |max_eviction_scan| {
@@ -1024,7 +1071,7 @@ mod tests {
             admit_fx(&world, &mut pool, &newcomer).0
         };
         // Freeing Alice's head takes her three transactions: three steps.
-        assert_eq!(attempt(2), Admission::NotNow(NotNow::PoolFull));
+        assert_eq!(attempt(2), Admission::NotNow(NotNow::PoolFull { min_tip: None }));
         assert_eq!(attempt(3), Admission::Held);
     }
 
@@ -1260,7 +1307,10 @@ mod tests {
         let (world, mut pool) = setup(config, &[ALICE, BOB]);
         let mut many = TestTx::new(0, ALICE, 0);
         many.conds = (0..64).map(condition).collect();
-        assert_eq!(admit(&world, &mut pool, &many), Admission::NotNow(NotNow::PoolFull));
+        assert_eq!(
+            admit(&world, &mut pool, &many),
+            Admission::NotNow(NotNow::PoolFull { min_tip: None })
+        );
     }
 
     /// A woken transaction a build left out is not wakeable again until it has been Ready at a

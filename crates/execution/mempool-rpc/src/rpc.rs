@@ -153,7 +153,7 @@ impl BuilderApiServer for BuilderApiImpl {
             .into_iter()
             .map(|answer| match answer {
                 Ok(verdict) => verdict.into(),
-                Err(error) => WireVerdict::Final(error.message().to_owned()),
+                Err(error) => WireVerdict::Final { reason: error.message().to_owned() },
             })
             .collect();
         Ok(InsertResponse { leader: self.leader.load(Ordering::Relaxed), verdicts })
@@ -363,7 +363,7 @@ mod tests {
     }
 
     fn reached_the_mempool(verdict: &WireVerdict) -> bool {
-        matches!(verdict, WireVerdict::NotNow(why) if why.contains("insufficient funds"))
+        matches!(verdict, WireVerdict::NotNow { reason, .. } if reason.contains("insufficient funds"))
     }
 
     #[tokio::test]
@@ -403,7 +403,7 @@ mod tests {
         let mut unsigned = tx.clone();
         unsigned.validity.validity_signature = None;
         let refused = verdict(&handler, unsigned).await;
-        assert!(matches!(&refused, WireVerdict::Final(why) if why.contains("signature")));
+        assert!(matches!(&refused, WireVerdict::Final { reason } if reason.contains("signature")));
 
         let mut ordinary = tx;
         ordinary.validity = TransactionValidity::default();
@@ -417,7 +417,7 @@ mod tests {
         tx.validity.validity_signature = None;
         tx.validity.validity = vec![tx.validity.validity[0].clone(); 3];
         let refused = verdict(&handler, tx).await;
-        assert!(matches!(&refused, WireVerdict::Final(why) if why.contains("too many")));
+        assert!(matches!(&refused, WireVerdict::Final { reason } if reason.contains("too many")));
     }
 
     /// The ingress verifies signatures; a copy only applies its rollout policy to their
@@ -467,7 +467,7 @@ mod tests {
             "unexpected" => tx.validity.validity.clear(),
             _ => unreachable!(),
         }
-        assert!(matches!(verdict(&handler, tx).await, WireVerdict::Final(_)));
+        assert!(matches!(verdict(&handler, tx).await, WireVerdict::Final { .. }));
         let snapshot = snapshotter.snapshot().into_vec();
         assert!(snapshot.iter().any(|(key, _, _, value)| {
             key.key().name() == "txpool.validity_signature.rejected"

@@ -1,5 +1,6 @@
-use alloy_primitives::{Address, Bytes, Signature, TxHash};
-use base_mempool_actor::Verdict;
+use alloy_primitives::{Address, Bytes, Signature, TxHash, U128};
+use base_mempool::NotNow;
+use base_mempool_actor::{Later, Verdict};
 use base_mempool_check::{PooledTx, Submission, Validity};
 use serde::{Deserialize, Serialize};
 
@@ -90,22 +91,38 @@ pub struct InsertResponse {
 
 /// The mempool's verdict on one transaction, with the reason of a refusal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", content = "reason", rename_all = "camelCase")]
+#[serde(tag = "status", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum WireVerdict {
     /// The mempool holds it.
     Held,
     /// Refused for now; the same bytes may be accepted later.
-    NotNow(String),
+    NotNow {
+        /// Why.
+        reason: String,
+        /// For a full pool, the least effective tip per gas that would have made room
+        /// ([`NotNow::PoolFull`]), when a tip can.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_priority_fee_per_gas: Option<U128>,
+    },
     /// Refused for good.
-    Final(String),
+    Final {
+        /// Why.
+        reason: String,
+    },
 }
 
 impl From<Verdict> for WireVerdict {
     fn from(verdict: Verdict) -> Self {
         match verdict {
             Verdict::Held => Self::Held,
-            Verdict::NotNow(why) => Self::NotNow(why.to_string()),
-            Verdict::Final(why) => Self::Final(why.to_string()),
+            Verdict::NotNow(why) => {
+                let min_priority_fee_per_gas = match why {
+                    Later::Pool(NotNow::PoolFull { min_tip }) => min_tip.map(U128::from),
+                    _ => None,
+                };
+                Self::NotNow { reason: why.to_string(), min_priority_fee_per_gas }
+            }
+            Verdict::Final(why) => Self::Final { reason: why.to_string() },
         }
     }
 }
@@ -167,8 +184,14 @@ mod tests {
             leader: true,
             verdicts: vec![
                 WireVerdict::Held,
-                WireVerdict::NotNow("the mempool is busy".to_owned()),
-                WireVerdict::Final("nonce too low".to_owned()),
+                WireVerdict::NotNow {
+                    reason: "the mempool is busy".to_owned(),
+                    min_priority_fee_per_gas: None,
+                },
+                WireVerdict::Final { reason: "nonce too low".to_owned() },
+                WireVerdict::from(Verdict::NotNow(Later::Pool(NotNow::PoolFull {
+                    min_tip: Some(1_000_000_001),
+                }))),
             ],
         };
         let json = serde_json::json!({
@@ -177,6 +200,11 @@ mod tests {
                 { "status": "held" },
                 { "status": "notNow", "reason": "the mempool is busy" },
                 { "status": "final", "reason": "nonce too low" },
+                {
+                    "status": "notNow",
+                    "reason": "the pool is full of transactions that rank at or above it",
+                    "minPriorityFeePerGas": "0x3b9aca01",
+                },
             ],
         });
         assert_eq!(serde_json::to_value(&response).unwrap(), json);

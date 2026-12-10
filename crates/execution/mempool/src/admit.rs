@@ -205,8 +205,8 @@ impl<T> Pool<T> {
             }
         }
 
-        if !self.make_room(&facts, lane, standing, &mut room) {
-            return Admission::NotNow(NotNow::PoolFull);
+        if let Err(why) = self.make_room(&facts, lane, standing, &mut room) {
+            return Admission::NotNow(why);
         }
 
         if let Some(old) = room.replaced {
@@ -280,13 +280,16 @@ impl<T> Pool<T> {
     /// below the victim. Every entry looked at, lane suffixes included, counts toward
     /// [`Config::max_eviction_scan`](crate::Config::max_eviction_scan), so a refusal costs at
     /// most that many steps.
+    ///
+    /// Short of room below the newcomer, the scan goes on above it as if it ranked higher, to
+    /// find the rank that would have made room: one above the last entry looked at.
     fn make_room(
         &self,
         facts: &Facts,
         lane: Option<LaneIdx>,
         standing: Standing,
         room: &mut Room,
-    ) -> bool {
+    ) -> Result<(), NotNow> {
         let budget = facts.budget();
         let limits = self.config.limits(budget);
         let mut usage = self.usage[budget.index()];
@@ -303,23 +306,31 @@ impl<T> Pool<T> {
             |usage: &Usage| usage.count <= limits.max_count && usage.bytes <= limits.max_bytes;
         room.freed.iter().for_each(|id| free(&mut usage, id));
         if fits(&usage) {
-            return true;
+            return Ok(());
         }
+        let full = |min_tip| Err(NotNow::PoolFull { min_tip });
         let mut scan = self.config.max_eviction_scan;
+        // The rank the newcomer needed, once the scan passed it.
+        let mut needed = None;
         let candidates =
             self.order.worst(budget, Status::Parked).chain(self.order.worst(budget, Status::Ready));
         for id in candidates {
-            let Some(left) = scan.checked_sub(1) else { return false };
+            let Some(left) = scan.checked_sub(1) else { return full(None) };
             scan = left;
             let entry = &self.entries[id];
-            if self.order.standing(&entry.place) >= standing {
-                return false;
+            let other = self.order.standing(&entry.place);
+            if other >= standing {
+                // No rank lifts a Parked newcomer above a Ready transaction.
+                if other.ready != standing.ready {
+                    return full(None);
+                }
+                needed = Some(other.rank + 1);
             }
             if room.frees(id) || Some(entry.lane) == lane {
                 continue;
             }
             let suffix = self.lane_suffix(id);
-            let Some(left) = scan.checked_sub(suffix.len() - 1) else { return false };
+            let Some(left) = scan.checked_sub(suffix.len() - 1) else { return full(None) };
             scan = left;
             for member in suffix {
                 if room.freed.insert(*member) {
@@ -328,10 +339,23 @@ impl<T> Pool<T> {
                 }
             }
             if fits(&usage) {
-                return true;
+                let Some(needed) = needed else { return Ok(()) };
+                // The newcomer ranks at most as its lane's earlier transactions do.
+                let nonce = facts.slot().nonce();
+                let ceiling = lane.and_then(|lane| {
+                    let txs = &self.lanes[lane].txs;
+                    let before = txs.partition_point(|other| self.entries[*other].nonce < nonce);
+                    let previous = txs.get(before.checked_sub(1)?)?;
+                    Some(self.entries[*previous].terms.rank(self.env.base_fee))
+                });
+                return full(
+                    ceiling
+                        .is_none_or(|ceiling| ceiling >= needed)
+                        .then(|| needed.max(0).unsigned_abs()),
+                );
             }
         }
-        false
+        full(None)
     }
 
     /// Adds `id` to the victims with every later transaction of its lane, so an eviction never
