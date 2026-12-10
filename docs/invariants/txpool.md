@@ -1,6 +1,6 @@
 # Transaction Pool Invariants
 
-These rules cover which transactions the Base pool admits, how it accounts for and selects them, and what it may forward to builders.
+These rules cover which transactions the Base pool admits, how it accounts for and selects them, and how it enforces submission restrictions and isolation when distributing them downstream.
 
 ## Admission authority
 
@@ -19,14 +19,14 @@ These rules cover which transactions the Base pool admits, how it accounts for a
 
 8. **Bounded pool capacity**: Charge each retained transaction and its attached data against the applicable capacity limits. An account's capacity must not grow with the number of nonce channels it opens. Conditional transactions under capacity pressure must not displace unrelated ordinary transactions. After insertion, removal, or rollback, capacity charges must match what the pool retains.
 9. **Bounded off-chain conditions**: Bound the work needed to evaluate any one conditional submission, including one received from a trusted service. A public conditional submission must specify a finite last eligible block. Once a canonical head exists, that height must fall within the admission window starting at the next buildable block.
-10. **Fee-payer limits**: Count each transaction subject to a payer limit once against its authorized payer. A fresh admission or a replacement that changes payer must fit the new payer's count limit and, where an aggregate fee budget applies, reserve its maximum fees from the remaining balance. A same-payer fee bump uses the existing count slot. If its new reservation does not fit, it may remain counted without a reservation, but the payer must still cover it individually. Removal, replacement, and rollback must leave counts and reservations consistent with the transactions retained.
+10. **Fee-payer limits**: Count each transaction subject to a payer limit once against its authorized payer. A fresh admission or a replacement that changes payer must fit the new payer's count limit and, where an aggregate fee budget applies, reserve its maximum fees from the remaining balance. A same-payer fee bump reuses the existing count slot and must still be individually covered by the payer. Removal, replacement, and rollback must leave counts and reservations consistent with the transactions retained.
 
 ## Canonical state and expiry
 
 11. **Canonical state governs eligibility**: Recheck or evict a transaction when a canonical change invalidates a balance, sender-code, sequence, or replay assumption on which its admission depends. A validation racing that change must not overwrite newer accounting or leave a consumed replay slot eligible. Mining a predecessor alone does not invalidate a still-valid successor. After a gap in canonical state updates, revalidate or drop affected transactions before relying on their earlier validation.
 12. **Protocol expiry follows the chain**: Use protocol block time and height, not the node's clock, to determine expiry. A sequenced transaction with a signed end time remains within its time window at that instant. A nonce-free transaction must execute before its end time. Check eligibility against the block being built. Evict time-expired transactions as canonical time advances, and evict a conditional transaction once its last eligible block has committed.
 
-## Forwarding boundaries
+## Propagation and downstream isolation
 
-13. **Forwarding preserves submission restrictions**: Do not announce a private submission or serve it to a public peer, even by hash. Forward it only to a trusted destination that keeps it private. Forward a conditional submission only with all its conditions and any attached sender signature, to a destination that preserves them.
-14. **Per-builder forwarding isolation**: Bound pending forwarding work separately for each builder. A slow or unreachable builder must not block pool admission or forwarding to healthy builders.
+13. **Propagation preserves submission restrictions**: Do not announce a private submission or serve it to a public peer, even by hash, and expose or propagate it only to trusted destinations that preserve its privacy. Propagate or serve a conditional submission only with all its conditions and any attached sender signature, to destinations that preserve them.
+14. **Downstream consumer isolation**: Bound queued or in-flight outbound work separately for each downstream consumer. A slow or unreachable consumer must not block pool admission or delivery to healthy consumers.
