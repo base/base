@@ -352,16 +352,24 @@ pub struct PendingWarm {
 pub struct WarmQueue {
     /// Keys waiting to be flushed.
     pub pending: Vec<PendingWarm>,
-    /// Whether a leader task is currently collecting or flushing pending keys.
+    /// Monotonic sequence number assigned to the next pushed entry.
+    pub next_seq: u64,
+    /// Sequence number of the frontmost entry still in [`Self::pending`]; any caller whose
+    /// `seq < drained_seq` has already been drained into an in-flight batch.
+    pub drained_seq: u64,
+    /// Whether a leader task is currently collecting the next batch before draining.
     pub leader_active: bool,
 }
 
-/// Aborts pending waiters cleanly if a batch leader task is cancelled mid-flush.
+/// Releases batch leadership and wakes remaining pending callers if a leader is cancelled while
+/// collecting a batch.
 #[derive(Debug)]
 pub struct WarmLeaderGuard<'a> {
     /// Queue protected by this leader.
     pub queue: &'a Mutex<WarmQueue>,
-    /// True until the leader observes an empty queue and exits normally.
+    /// Waiter handoff notifier woken if pending entries remain when leadership is released.
+    pub handoff: &'a Notify,
+    /// True until the leader drains its batch and releases leadership normally.
     pub active: bool,
 }
 
@@ -370,7 +378,9 @@ impl Drop for WarmLeaderGuard<'_> {
         if self.active {
             let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             queue.leader_active = false;
-            queue.pending.clear();
+            if !queue.pending.is_empty() {
+                self.handoff.notify_waiters();
+            }
         }
     }
 }
@@ -408,6 +418,8 @@ pub struct RemoteStateSession {
     pub warm_queue: Mutex<WarmQueue>,
     /// Wakes the active batch leader early once [`MAX_STATE_BATCH_KEYS`] keys accumulate.
     pub warm_full: Notify,
+    /// Wakes pending callers when batch leadership becomes available for remaining queued keys.
+    pub warm_handoff: Notify,
 }
 
 impl fmt::Debug for RemoteStateSession {
@@ -501,53 +513,108 @@ impl RemoteStateSession {
     }
 
     /// Resolves a single key through the coalescing speculative batch queue.
+    ///
+    /// Leadership covers only collecting and draining one batch (at most [`MAX_STATE_BATCH_KEYS`]
+    /// keys): once a leader drains its batch, it immediately hands off leadership to any remaining
+    /// queued callers and returns as soon as its own batch completes, so its `ReadMemo` cell never
+    /// stays locked across subsequent unrelated batches.
     async fn enqueue_warm(&self, key: StateLookupKey) -> Result<StateLookupValue, ArchiveError> {
-        let (tx, rx) = oneshot::channel();
-        let is_leader = {
+        let (tx, mut rx) = oneshot::channel();
+        let my_seq = {
             let mut queue = self.warm_queue.lock().unwrap_or_else(PoisonError::into_inner);
+            let seq = queue.next_seq;
+            queue.next_seq = queue.next_seq.saturating_add(1);
             queue.pending.push(PendingWarm { key, reply: tx });
             if queue.pending.len() >= MAX_STATE_BATCH_KEYS {
                 self.warm_full.notify_one();
             }
-            if queue.leader_active {
-                false
-            } else {
-                queue.leader_active = true;
-                true
-            }
+            seq
         };
-        if is_leader {
-            let mut guard = WarmLeaderGuard { queue: &self.warm_queue, active: true };
-            tokio::select! {
-                () = tokio::time::sleep(WARM_COALESCE_WINDOW) => {}
-                () = self.warm_full.notified() => {}
-            }
-            loop {
-                let batch = {
-                    let mut queue = self.warm_queue.lock().unwrap_or_else(PoisonError::into_inner);
-                    if queue.pending.is_empty() {
+
+        loop {
+            let notified = self.warm_handoff.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let action = {
+                let mut queue = self.warm_queue.lock().unwrap_or_else(PoisonError::into_inner);
+                if my_seq < queue.drained_seq {
+                    None
+                } else if !queue.leader_active {
+                    queue.leader_active = true;
+                    Some(true)
+                } else {
+                    Some(false)
+                }
+            };
+
+            match action {
+                None => break,
+                Some(false) => {
+                    tokio::select! {
+                        res = &mut rx => {
+                            return res.map_err(|_| {
+                                ArchiveError::store("remote", "speculative batch cancelled")
+                            })?;
+                        }
+                        () = &mut notified => {}
+                    }
+                }
+                Some(true) => {
+                    let mut guard = WarmLeaderGuard {
+                        queue: &self.warm_queue,
+                        handoff: &self.warm_handoff,
+                        active: true,
+                    };
+                    let full = self.warm_full.notified();
+                    tokio::pin!(full);
+                    full.as_mut().enable();
+                    let needs_coalesce = {
+                        let queue = self.warm_queue.lock().unwrap_or_else(PoisonError::into_inner);
+                        queue.pending.len() < MAX_STATE_BATCH_KEYS
+                    };
+                    if needs_coalesce {
+                        tokio::select! {
+                            () = tokio::time::sleep(WARM_COALESCE_WINDOW) => {}
+                            () = &mut full => {}
+                        }
+                    }
+                    let (mut batch, drained_seq) = {
+                        let mut queue =
+                            self.warm_queue.lock().unwrap_or_else(PoisonError::into_inner);
+                        let take = queue.pending.len().min(MAX_STATE_BATCH_KEYS);
+                        let batch = queue.pending.drain(..take).collect::<Vec<_>>();
+                        queue.drained_seq = queue.drained_seq.saturating_add(take as u64);
                         queue.leader_active = false;
                         guard.active = false;
+                        if !queue.pending.is_empty() {
+                            self.warm_handoff.notify_waiters();
+                        }
+                        (batch, queue.drained_seq)
+                    };
+                    batch.retain(|item| !item.reply.is_closed());
+                    if !batch.is_empty() {
+                        let keys: Vec<StateLookupKey> = batch.iter().map(|item| item.key).collect();
+                        match self.resolve_batch(&keys).await {
+                            Ok(values) => {
+                                for (item, value) in batch.into_iter().zip(values) {
+                                    let _ = item.reply.send(Ok(value));
+                                }
+                            }
+                            Err(err) => {
+                                for item in batch {
+                                    let _ = item.reply.send(Err(err.clone()));
+                                }
+                            }
+                        }
+                    }
+                    if my_seq < drained_seq {
                         break;
-                    }
-                    let take = queue.pending.len().min(MAX_STATE_BATCH_KEYS);
-                    queue.pending.drain(..take).collect::<Vec<_>>()
-                };
-                let keys: Vec<StateLookupKey> = batch.iter().map(|item| item.key).collect();
-                match self.resolve_batch(&keys).await {
-                    Ok(values) => {
-                        for (item, value) in batch.into_iter().zip(values) {
-                            let _ = item.reply.send(Ok(value));
-                        }
-                    }
-                    Err(err) => {
-                        for item in batch {
-                            let _ = item.reply.send(Err(err.clone()));
-                        }
                     }
                 }
             }
         }
+
         rx.await.map_err(|_| ArchiveError::store("remote", "speculative batch cancelled"))?
     }
 
@@ -1561,6 +1628,7 @@ impl HistoryReader for RemoteHistoryReader {
                 deadline,
                 warm_queue: Mutex::default(),
                 warm_full: Notify::new(),
+                warm_handoff: Notify::new(),
             }) as Arc<dyn ArchiveStateSession>)
         }
         .await;
@@ -1583,7 +1651,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        ArchiveServer, ArchiveServerConfig, NoNodeState, ReaderLimits,
+        ArchiveServer, ArchiveServerConfig, MAX_REQUEST_BODY_BYTES, NoNodeState, ReaderLimits,
         test_utils::{
             ChainFixture, FixtureNode, SPARSE_BLOCKS, SPARSE_SLOT, TEST_N, TEST_TIMEOUT,
             TestSimulator, fixture_config, publish_through,
@@ -2343,5 +2411,189 @@ mod tests {
         let tunnel_opts =
             RemoteReaderOptions { allow_insecure_http: true, ..RemoteReaderOptions::default() };
         assert!(RemoteHttpClient::connect("http://10.0.0.5:8560", &tunnel_opts).is_ok());
+    }
+
+    /// The `warm_key` batch leader must release its own `ReadMemo` cell as soon as its batch
+    /// resolves instead of blocking across subsequent batches, both when new keys arrive during
+    /// an in-flight batch and when a burst exceeds [`MAX_STATE_BATCH_KEYS`].
+    #[tokio::test(flavor = "multi_thread")]
+    async fn warm_key_leader_releases_cell_before_later_batches() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let sim = TestSimulator::start().await;
+            let fixture = Arc::new(ChainFixture::standard());
+            let config = fixture_config(&fixture, TEST_N, 0, None);
+            let archive = sim.archive("remote-handoff/", &config).await;
+            publish_through(&archive, &fixture, config, 4).await;
+
+            let standalone = Arc::new(
+                ArchiveReader::open(
+                    archive,
+                    fixture.verifier(),
+                    Arc::new(NoNodeState),
+                    fixture.chain_spec.chain.id(),
+                    fixture.blocks[0].hash(),
+                    ReaderLimits { head_ttl: Duration::ZERO, ..Default::default() },
+                )
+                .await
+                .expect("standalone opens"),
+            );
+            let server = ArchiveServer::new(standalone, ArchiveServerConfig::default());
+
+            #[derive(Default)]
+            struct BatchGate {
+                hits: AtomicUsize,
+                batch1_started: Notify,
+                release_batch1: Notify,
+                batch2_started: Notify,
+                release_batch2: Notify,
+                batch3_addrs: Mutex<Vec<Address>>,
+                batch4_started: Notify,
+                release_batch4: Notify,
+            }
+            let gate = Arc::new(BatchGate::default());
+            let gate_mw = Arc::clone(&gate);
+            let router = server.router().layer(axum::middleware::from_fn(
+                move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
+                    let gate = Arc::clone(&gate_mw);
+                    async move {
+                        let req = if req.uri().path() == ROUTE_STATE_RESOLVE {
+                            let hit = gate.hits.fetch_add(1, Ordering::SeqCst) + 1;
+                            match hit {
+                                1 => {
+                                    gate.batch1_started.notify_one();
+                                    gate.release_batch1.notified().await;
+                                    req
+                                }
+                                2 => {
+                                    gate.batch2_started.notify_one();
+                                    gate.release_batch2.notified().await;
+                                    req
+                                }
+                                3 => {
+                                    let (parts, body) = req.into_parts();
+                                    let bytes = axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES)
+                                        .await
+                                        .expect("read batch3 body");
+                                    let decoded =
+                                        ResolveStateRequest::decode(&bytes).expect("decode batch3");
+                                    let addrs: Vec<Address> = decoded
+                                        .keys
+                                        .iter()
+                                        .filter_map(|k| match k {
+                                            StateLookupKey::Account(a) => Some(*a),
+                                            StateLookupKey::Storage(_, _) => None,
+                                        })
+                                        .collect();
+                                    *gate.batch3_addrs.lock().unwrap() = addrs;
+                                    axum::http::Request::from_parts(
+                                        parts,
+                                        axum::body::Body::from(bytes),
+                                    )
+                                }
+                                4 => {
+                                    gate.batch4_started.notify_one();
+                                    gate.release_batch4.notified().await;
+                                    req
+                                }
+                                _ => req,
+                            }
+                        } else {
+                            req
+                        };
+                        next.run(req).await
+                    }
+                },
+            ));
+            let (url, server_task) = spawn_router(router).await;
+
+            let reader = RemoteHistoryReader::connect(
+                &url,
+                Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+                fixture.verifier(),
+                fixture.chain_spec.chain.id(),
+                fixture.blocks[0].hash(),
+                RemoteReaderOptions {
+                    prefetch_blocks: 0,
+                    prefetch_bytes: 0,
+                    ..RemoteReaderOptions::default()
+                },
+            )
+            .expect("reader builds");
+            let session = reader
+                .open_state(5, fixture.blocks[5].hash(), Instant::now() + Duration::from_secs(30))
+                .await
+                .expect("open_state");
+
+            // 1. Key arrives while batch 1 is in flight: releasing batch 1 must unblock the
+            //    leader's key even while batch 2 remains gated at the server.
+            let addr1 = fixture.depositor;
+            let addr2 = Address::repeat_byte(0xAA);
+            let s1 = Arc::clone(&session);
+            let warm1 = tokio::spawn(async move { s1.warm_key(addr1, None).await });
+            gate.batch1_started.notified().await;
+
+            let s2 = Arc::clone(&session);
+            let warm2 = tokio::spawn(async move { s2.warm_key(addr2, None).await });
+            gate.batch2_started.notified().await;
+
+            gate.release_batch1.notify_one();
+            warm1.await.expect("warm1 finishes immediately after batch 1");
+            let acct1 = tokio::time::timeout(Duration::from_secs(2), session.account(addr1))
+                .await
+                .expect("main pass must not block on gated batch 2")
+                .expect("account1 succeeds");
+            assert_eq!(acct1, fixture.states[5].accounts.get(&addr1).copied());
+
+            gate.release_batch2.notify_one();
+            warm2.await.expect("warm2 finishes once batch 2 releases");
+            assert!(session.known_account(addr2).is_some(), "batch 2 populated addr2");
+
+            // 2. Burst exceeding MAX_STATE_BATCH_KEYS (66 keys -> batch 3 of 64 + batch 4 of 2):
+            //    all batch-3 keys must complete while batch 4 is still gated, and handoff must
+            //    wake a remaining waiter to drain batch 4 once released.
+            let burst: Vec<Address> = (1u8..=(MAX_STATE_BATCH_KEYS as u8 + 2))
+                .map(|i| {
+                    let mut raw = [0u8; 20];
+                    raw[0] = 0x77;
+                    raw[19] = i;
+                    Address::from(raw)
+                })
+                .collect();
+            let mut handles = Vec::with_capacity(burst.len());
+            for addr in &burst {
+                let s = Arc::clone(&session);
+                let addr = *addr;
+                handles.push(tokio::spawn(async move { s.warm_key(addr, None).await }));
+            }
+            gate.batch4_started.notified().await;
+
+            // Every key resolved in batch 3 (including batch 3's leader) must populate its
+            // ReadMemo cell while overflow batch 4 is still blocked.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let batch3_addrs = gate.batch3_addrs.lock().unwrap().clone();
+                    if !batch3_addrs.is_empty()
+                        && batch3_addrs.iter().all(|a| session.known_account(*a).is_some())
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("all batch 3 keys must populate while overflow batch 4 is still blocked");
+
+            gate.release_batch4.notify_one();
+            for handle in handles {
+                handle.await.expect("burst warm task completes");
+            }
+            for addr in &burst {
+                assert!(session.known_account(*addr).is_some(), "addr {addr} must be warmed");
+            }
+
+            server_task.abort();
+        })
+        .await
+        .expect("test timed out");
     }
 }
