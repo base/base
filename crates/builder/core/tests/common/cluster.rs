@@ -236,8 +236,9 @@ impl Chain {
         let l1_info = l1_info(parent)?;
         let attributes = BasePayloadAttributes {
             payload_attributes: PayloadAttributes {
-                // Two seconds ahead of the clock at least, so the job outlives the build wait.
-                timestamp: (parent.header.timestamp + 1).max(now + 2),
+                // The job lives until this time: at least two seconds ahead of the clock, which
+                // `now` truncates, so it outlives the build wait.
+                timestamp: (parent.header.timestamp + 1).max(now + 3),
                 parent_beacon_block_root: Some(B256::ZERO),
                 withdrawals: Some(vec![]),
                 ..Default::default()
@@ -275,7 +276,8 @@ impl Chain {
         let block = block.map_header(|header| header.into_inner());
         let number = block.header.number;
         self.included.retain(|_, included| *included < number);
-        for hash in block.transactions.hashes() {
+        // Leaves out the L1 info deposit, the same in every block whose L1 origin is the same.
+        for hash in block.transactions.hashes().skip(1) {
             if self.included.insert(hash, number).is_some() {
                 self.duplicated += 1;
             }

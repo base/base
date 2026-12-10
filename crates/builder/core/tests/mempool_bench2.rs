@@ -77,6 +77,8 @@ const SAMPLE_EVERY: Duration = Duration::from_millis(250);
 const VALIDITY_BUDGET: usize = 40_000;
 /// Transactions one account may have pooled: the production cap.
 const ACCOUNT_CAP: usize = 16;
+/// The rate in tx/s at which scenarios fill a pool before they measure.
+const FILL_RATE: f64 = 2_000.0;
 /// The code a refusal carries when no copy answered as the leader.
 const NO_LEADER: &str = "-32002";
 
@@ -202,6 +204,8 @@ struct BlockRow {
     mempool_build: Duration,
     /// The leader's pooled transactions once it was built.
     pool: usize,
+    /// Whether the leader failed to build it, so the conductor built it again without the pool.
+    failed: bool,
 }
 
 /// What the generator, the block producer and the scenario share.
@@ -498,7 +502,7 @@ impl Bench {
         for block in self.shared.blocks.lock().expect("unpoisoned").iter() {
             writeln!(
                 blocks,
-                "{:.2},{},{},{},{:.2},{:.2},{:.2},{}",
+                "{:.2},{},{},{},{:.2},{:.2},{:.2},{},{}",
                 block.at.as_secs_f64(),
                 block.number,
                 block.txs,
@@ -507,6 +511,7 @@ impl Bench {
                 ms(block.execution),
                 ms(block.mempool_build),
                 block.pool,
+                block.failed,
             )?;
         }
         std::fs::write(self.csv("blocks"), blocks)?;
@@ -515,6 +520,9 @@ impl Bench {
 
     /// Stops the run, writes the per-copy table and every file, and fails if a criterion did.
     async fn finish(mut self) -> eyre::Result<()> {
+        let failed =
+            self.shared.blocks.lock().expect("unpoisoned").iter().filter(|row| row.failed).count();
+        self.criterion("failed_builds", failed as f64, "== 0", failed == 0);
         self.shared.stop.store(true, Ordering::Relaxed);
         let produced = match self.producer.take() {
             Some(producer) => producer.await?,
@@ -591,7 +599,14 @@ async fn produce(
         let (build, _) = histogram(BUILD_SECONDS);
         let (execution, _) = histogram(EXECUTION_SECONDS);
         let (mempool_build, _) = histogram(MEMPOOL_BUILD_SECONDS);
-        let block = chain.build(top).await?;
+        let (block, failed) = match chain.build(top.clone()).await {
+            Ok(block) => (block, false),
+            Err(error) => {
+                println!("block {next}: the build failed, building it without the pool: {error}");
+                let head = chain.head.clone();
+                (chain.build_on(&head, top, true).await?, true)
+            }
+        };
         let pool_len = chain.nodes[chain.leader].pool_len();
         drop(chain);
         let built = Instant::now();
@@ -615,6 +630,7 @@ async fn produce(
             execution: since(EXECUTION_SECONDS, execution),
             mempool_build: since(MEMPOOL_BUILD_SECONDS, mempool_build),
             pool: pool_len,
+            failed,
         };
         shared.blocks.lock().expect("unpoisoned").push(row);
         for tx in pool {
@@ -801,6 +817,7 @@ impl Window {
         row.push("incl_p99_ms", format!("{:.0}", ms(percentile(&included, 99.0))));
         row.push("honest_incl_p99_ms", format!("{:.0}", ms(percentile(&honest_included, 99.0))));
         row.push("blocks", blocks.len());
+        row.push("failed_builds", blocks.iter().filter(|row| row.failed).count());
         row.push("txs_per_block", blocks.iter().map(|row| row.txs).sum::<usize>() / count);
         row.push("gas_per_block", blocks.iter().map(|row| row.gas).sum::<u64>() / count as u64);
         row.push("build_p50_ms", format!("{:.1}", ms(percentile(&builds, 50.0))));
@@ -913,7 +930,7 @@ async fn m1_validity_flip() -> eyre::Result<()> {
     };
     let head = bench.head().await;
     let plans = validity_fill(&fillers, fill, head, 20, predicates);
-    let window = bench.send("fill", plans, 5_000.0, Duration::from_secs(2)).await?;
+    let window = bench.send("fill", plans, FILL_RATE, Duration::from_secs(2)).await?;
     bench.record(&window).await?;
     let pooled_after_fill = bench.chain.lock().await.nodes[0].pool_len();
 
@@ -1190,7 +1207,7 @@ async fn s4_recheck_storm() -> eyre::Result<()> {
                 .map(move |nonce| Plan::transfer(account, nonce, 1, Kind::Filler))
         })
         .collect();
-    let window = bench.send("fill", plans, 5_000.0, Duration::from_secs(1)).await?;
+    let window = bench.send("fill", plans, FILL_RATE, Duration::from_secs(1)).await?;
     bench.record(&window).await?;
     let before = bench.chain.lock().await.nodes[0].pool_len();
     let alerts = metric("mempool_alerts");
@@ -1397,8 +1414,10 @@ async fn s5_failover() -> eyre::Result<()> {
 }
 
 /// S6 and M15: reorgs of each depth in `BENCH2_VARIANT` (default `1,2,3,65`) on a pool filled with
-/// `BENCH2_FILL` transactions; 65 passes the pool's ring, so it resyncs. For each: the time until
-/// the leader's pool is back to 99% of its size before, and the rewinds and resyncs. Pass: every
+/// `BENCH2_FILL` transactions; 65 passes the pool's ring, so it resyncs. Each reorg is one empty
+/// block on an ancestor, with no other block meanwhile. For each: the time from its import until
+/// the leader's pool follows it and holds 99% of what it held before, and the rewinds and
+/// resyncs. Pass: every
 /// copy's audit holds, no alert, nothing included twice.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark: run by hand, one per process, in an optimized build"]
@@ -1410,8 +1429,8 @@ async fn s6_reorg() -> eyre::Result<()> {
     let funded_at = bench.head().await;
     bench.produce(None);
     let fill = bench.params.fill;
-    let plans = bench.mix(fill, 5_000.0, Kind::Valid).await;
-    let window = bench.send("fill", plans, 5_000.0, Duration::from_secs(2)).await?;
+    let plans = bench.mix(fill, FILL_RATE, Kind::Valid).await;
+    let window = bench.send("fill", plans, FILL_RATE, Duration::from_secs(2)).await?;
     bench.record(&window).await?;
     let alerts = metric("mempool_alerts");
     for depth in depths.split(',').map(|depth| depth.trim().parse::<u64>().expect("a depth")) {
@@ -1419,34 +1438,36 @@ async fn s6_reorg() -> eyre::Result<()> {
         while bench.head().await < funded_at + depth + 2 {
             tokio::time::sleep(bench.params.block).await;
         }
+        // No block meanwhile but the reorg's own, empty one: the pool changes by the reorg only.
+        bench.shared.pause.store(true, Ordering::Relaxed);
         let (rewinds, resyncs) = (metric("mempool_rewinds"), metric("mempool_resyncs"));
-        let before = {
+        let (before, sibling) = {
             let mut chain = bench.chain.lock().await;
             let before = chain.nodes[chain.leader].pool_len();
             let provider = chain.nodes[chain.leader].provider.clone();
-            let fork = provider
-                .get_block_by_number((chain.head.header.number - depth).into())
-                .full()
-                .await?;
-            let fork = fork
-                .ok_or_else(|| eyre::eyre!("no fork block"))?
-                .map_header(|header| header.into_inner());
-            chain.build_on(&fork, vec![], false).await?;
-            before
+            let number = chain.head.header.number - depth;
+            let fork = provider.get_block_by_number(number.into()).full().await?;
+            let fork = fork.ok_or_else(|| eyre::eyre!("no fork block"))?;
+            let fork = fork.map_header(|header| header.into_inner());
+            (before, chain.build_on(&fork, vec![], true).await?.header.hash)
         };
+        // Back once the pool follows the new head and holds 99% of what it held.
         let started = Instant::now();
         let back = loop {
-            let len = {
+            let (len, head) = {
                 let chain = bench.chain.lock().await;
-                chain.nodes[chain.leader].pool_len()
+                let mempool = chain.nodes[chain.leader].mempool.clone().expect("the new side");
+                (mempool.len(), mempool.head().id().hash)
             };
-            if len * 100 >= before * 99 || started.elapsed() > Duration::from_secs(60) {
+            let done = head == sibling && len * 100 >= before * 99;
+            if done || started.elapsed() > Duration::from_secs(60) {
                 break started.elapsed();
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
+        bench.shared.pause.store(false, Ordering::Relaxed);
         bench.criterion(&format!("depth{depth}_pool_before"), before as f64, "report", true);
-        bench.criterion(&format!("depth{depth}_back_s"), back.as_secs_f64(), "report", true);
+        bench.criterion(&format!("depth{depth}_back_ms"), ms(back), "report", true);
         bench.criterion(
             &format!("depth{depth}_rewinds"),
             metric("mempool_rewinds") - rewinds,
@@ -1510,8 +1531,8 @@ async fn s7_reload() -> eyre::Result<()> {
     let mut bench = Bench::start("s7_reload", params).await?;
     bench.produce(None);
     let fill = bench.params.fill;
-    let plans = bench.mix(fill, 5_000.0, Kind::Valid).await;
-    let window = bench.send("fill", plans, 5_000.0, Duration::from_secs(2)).await?;
+    let plans = bench.mix(fill, FILL_RATE, Kind::Valid).await;
+    let window = bench.send("fill", plans, FILL_RATE, Duration::from_secs(2)).await?;
     bench.record(&window).await?;
     let rate = bench.params.rate.unwrap_or_else(|| bench.capacity());
     let secs = bench.params.step_secs as f64;
@@ -1734,7 +1755,7 @@ async fn memory() -> eyre::Result<()> {
     tokio::time::sleep(Duration::from_secs(2)).await;
     let before = usage().0;
     let tips = vec![GWEI; txs.len()];
-    let window = bench.send_txs("fill", txs, tips, 5_000.0, Duration::from_secs(2)).await?;
+    let window = bench.send_txs("fill", txs, tips, FILL_RATE, Duration::from_secs(2)).await?;
     let row = bench.record(&window).await?;
     let after = usage().0;
     let pooled = bench.chain.lock().await.nodes[0].pool_len().max(1);
@@ -1827,7 +1848,7 @@ async fn s9_rc14_replay() -> eyre::Result<()> {
     drain(&bench, Duration::from_secs(120)).await;
     bench.record(&window).await?;
     let pooled_before = bench.chain.lock().await.nodes[0].pool_len();
-    let window = bench.send_txs("replay", txs, tips, 5_000.0, bench.params.block * 3).await?;
+    let window = bench.send_txs("replay", txs, tips, FILL_RATE, bench.params.block * 3).await?;
     let row = bench.record(&window).await?;
     let pooled = bench.chain.lock().await.nodes[0].pool_len();
     let replayed = pooled.saturating_sub(pooled_before);
@@ -1937,7 +1958,7 @@ async fn s9_rc22_full_pool() -> eyre::Result<()> {
     bench.shared.pause.store(true, Ordering::Relaxed);
     bench.produce(None);
     let plans = first.iter().map(|sender| Plan::transfer(sender, 1, 1, Kind::Filler)).collect();
-    let window = bench.send("fill", plans, 5_000.0, Duration::from_secs(1)).await?;
+    let window = bench.send("fill", plans, FILL_RATE, Duration::from_secs(1)).await?;
     bench.record(&window).await?;
     let plans = better.iter().map(|sender| Plan::transfer(sender, 1, 5, Kind::Valid)).collect();
     let window = bench.send("better", plans, 2_000.0, Duration::from_secs(1)).await?;
@@ -1978,7 +1999,7 @@ async fn s9_rc08_validity_budget() -> eyre::Result<()> {
     };
     let fill =
         validity_fill(&honest, cap, head, 2, |index| vec![balance(&honest[index / ACCOUNT_CAP])]);
-    let window = bench.send("honest_fill", fill, 5_000.0, Duration::from_secs(1)).await?;
+    let window = bench.send("honest_fill", fill, FILL_RATE, Duration::from_secs(1)).await?;
     bench.record(&window).await?;
     let mut attack = validity_fill(&attackers, cap, head, 50, |_| vec![slot_is(setter, 0, 999)]);
     let last = attackers.last().expect("attackers");
@@ -1986,7 +2007,7 @@ async fn s9_rc08_validity_budget() -> eyre::Result<()> {
         Plan::call(last, 1, bench.burner, vec![1u8; 100 * 1024].into(), 4_200_000, 3, Kind::Valid);
     large.validity = vec![balance(last), validity_expiry(head)];
     attack.push(large);
-    let attacked = bench.send("attack", attack, 5_000.0, Duration::from_secs(1)).await?;
+    let attacked = bench.send("attack", attack, FILL_RATE, Duration::from_secs(1)).await?;
     bench.record(&attacked).await?;
     let evicted = {
         let chain = bench.chain.lock().await;

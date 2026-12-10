@@ -3,7 +3,7 @@
 //! EIP-7702 transactions and how skewed senders are, read from `fixtures/mainnet_mix.json`.
 //!
 //! Calls go to a gas burner, a contract that loops until the call's gas is spent, so gas used and
-//! calldata size follow the sample; the opcodes do not. The validity share is not observable on
+//! calldata size follow the sample; the opcodes and the calldata bytes do not. The validity share is not observable on
 //! chain: it is a parameter. Shapes the sample does not have (the 0x79 type: none in it) are not
 //! generated. The spam kinds are the bad transactions of the spam scenario.
 
@@ -262,9 +262,14 @@ impl Plan {
         let address = self.signer.address();
         let seed = u64::from_be_bytes(address[..8].try_into().expect("8 bytes")) ^ self.nonce;
         let mut rng = StdRng::seed_from_u64(seed);
+        // Calldata shaped like ABI words: 12 zero bytes, then 20 random ones, as an address or an
+        // amount pads, so it compresses about as call data does rather than not at all.
         let random = |rng: &mut StdRng, len: usize| -> Bytes {
             let mut input = vec![0u8; len];
-            rng.fill(input.as_mut_slice());
+            for word in input.chunks_mut(32) {
+                let start = word.len().min(12);
+                rng.fill(&mut word[start..]);
+            }
             input.into()
         };
         let tx = match self.shape {
