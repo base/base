@@ -30,7 +30,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use base_archive::{ArchiveError, BlockData, BlockSource, BlockVerifier, SegmentLoader};
+use base_archive::{ArchiveError, BlockSource, SegmentLoader};
 use tokio::{net::TcpListener, sync::Semaphore};
 
 use crate::{
@@ -513,19 +513,6 @@ impl<B: BlockSource> ExportServer<B> {
         })?;
         let finalized = BlockNumHash::new(finalized_num, finalized_header.hash_slow());
 
-        SegmentLoader::check_available(&source.availability()?, from)?;
-        let missing = |table: &'static str, block: u64| -> ArchiveError {
-            match source
-                .availability()
-                .and_then(|avail| SegmentLoader::check_available(&avail, block))
-            {
-                Err(err) => err,
-                Ok(()) => {
-                    ArchiveError::Local { reason: format!("{table} for block {block} is missing") }
-                }
-            }
-        };
-
         let span = to.saturating_sub(from).saturating_add(1) as usize;
         if ExportBlocksResponse::HEADER_OVERHEAD > max_response_bytes {
             return Err(ArchiveError::LimitExceeded {
@@ -540,25 +527,11 @@ impl<B: BlockSource> ExportServer<B> {
             ExportBlocksResponse::HEADER_OVERHEAD,
         );
         let mut total_bytes = ExportBlocksResponse::HEADER_OVERHEAD;
-        for number in from..=to {
+        SegmentLoader::for_each_block(source, from, to, |block| {
             if cancelled.load(Ordering::Relaxed) {
                 return Err(ArchiveError::store("export", "request cancelled"));
             }
-            let header = source.header(number)?.ok_or_else(|| missing("headers", number))?;
-            let body = source.body(number)?.ok_or_else(|| missing("bodies", number))?;
-            let receipts = source.receipts(number)?.ok_or_else(|| missing("receipts", number))?;
-            let senders = match source.senders(number)? {
-                Some(senders) if senders.len() == body.transactions.len() => senders,
-                _ => BlockVerifier::recover_senders(number, &body.transactions)?,
-            };
-            let block = BlockData {
-                header,
-                body,
-                senders,
-                receipts,
-                account_changes: source.account_changes(number)?,
-                storage_changes: source.storage_changes(number)?,
-            };
+            let number = block.number();
             let raw = RawExportBlock::encode_block(&block)?;
             total_bytes = total_bytes.saturating_add(raw.encoded_len());
             if total_bytes > max_response_bytes {
@@ -569,8 +542,8 @@ impl<B: BlockSource> ExportServer<B> {
                 });
             }
             raw.write(&mut writer);
-        }
-        SegmentLoader::check_available(&source.availability()?, from)?;
+            Ok(())
+        })?;
         Ok(writer.finish())
     }
 }

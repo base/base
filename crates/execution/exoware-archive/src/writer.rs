@@ -706,10 +706,21 @@ impl RemoteBlockSource {
         Ok(blocks)
     }
 
+    /// Returns `true` when `err` represents a server-side or client-side request timeout so
+    /// multi-block batches that exceed every upstream's deadline can bisect automatically.
+    pub fn is_timeout_error(err: &ArchiveError) -> bool {
+        matches!(
+            err,
+            ArchiveError::Store { reason, .. }
+                if reason.contains("timeout") || reason.contains("timed out")
+        )
+    }
+
     /// Attempts to fetch and verify one chunk `first..=last` from the upstream pool.
     ///
-    /// Returns `Ok(None)` when the chunk should be bisected after a `LimitExceeded` response on a
-    /// multi-block request (`first < last`).
+    /// Returns `Ok(None)` when the chunk should be bisected after a `LimitExceeded` response or
+    /// after all upstreams fail with at least one timeout on a multi-block request
+    /// (`first < last`).
     async fn try_fetch_chunk(
         &self,
         first: u64,
@@ -728,6 +739,7 @@ impl RemoteBlockSource {
         let mut highest_seen: Option<u64> = None;
         let mut parent_mismatch_count = 0usize;
         let mut parent_mismatch: Option<(B256, B256)> = None;
+        let mut timeout_count = 0usize;
         let mut last_err: Option<ArchiveError> = None;
 
         for idx in self.candidate_order() {
@@ -768,6 +780,9 @@ impl RemoteBlockSource {
                     continue;
                 }
                 Err((err, _)) => {
+                    if Self::is_timeout_error(&err) {
+                        timeout_count += 1;
+                    }
                     warn!(
                         upstream = %self.upstreams[idx].label,
                         first,
@@ -822,6 +837,9 @@ impl RemoteBlockSource {
                 block: first,
                 earliest: earliest_pruned.unwrap_or_else(|| first.saturating_add(1)),
             });
+        }
+        if first < last && timeout_count > 0 {
+            return Ok(None);
         }
         if let Some((predecessor_hash, parent_hash)) = parent_mismatch
             && parent_mismatch_count > 0
@@ -1945,6 +1963,96 @@ mod tests {
                 for seg in 0..3 {
                     assert!(auditor.audit_segment(seg).await.unwrap().is_clean());
                 }
+
+                // Timeout-driven bisection: an upstream whose server-side deadline expires on
+                // multi-block ranges (`span > 2`) must still make progress by bisecting down to
+                // smaller chunks instead of retrying the full batch forever.
+                let timeout_blocks = Arc::new(fixture.blocks.clone());
+                let timeout_hits = Arc::new(AtomicUsize::new(0));
+                let timeout_router = Router::new()
+                    .route(
+                        ROUTE_EXPORT_STATUS,
+                        get({
+                            let blocks = Arc::clone(&timeout_blocks);
+                            move || {
+                                let blocks = Arc::clone(&blocks);
+                                async move {
+                                    let last = blocks.last().unwrap();
+                                    let resp = ExportStatusResponse {
+                                        chain_id,
+                                        genesis_hash,
+                                        finalized: Some(BlockNumHash::new(
+                                            last.number(),
+                                            last.hash(),
+                                        )),
+                                        availability: LocalAvailability::default(),
+                                    };
+                                    (StatusCode::OK, resp.encode())
+                                }
+                            }
+                        }),
+                    )
+                    .route(
+                        ROUTE_EXPORT_BLOCKS,
+                        post({
+                            let blocks = Arc::clone(&timeout_blocks);
+                            let hits = Arc::clone(&timeout_hits);
+                            move |body: Bytes| {
+                                let blocks = Arc::clone(&blocks);
+                                let hits = Arc::clone(&hits);
+                                async move {
+                                    hits.fetch_add(1, Ordering::Relaxed);
+                                    let req = BlockRangeRequest::decode(&body).unwrap();
+                                    if req.to.saturating_sub(req.from) >= 2 {
+                                        return (
+                                            StatusCode::SERVICE_UNAVAILABLE,
+                                            crate::WireError::Store {
+                                                reason:
+                                                    "export server request timeout of 10s exceeded"
+                                                        .to_string(),
+                                            }
+                                            .encode(),
+                                        );
+                                    }
+                                    let last = blocks.last().unwrap();
+                                    let out = (req.from..=req.to)
+                                        .map(|n| {
+                                            RawExportBlock::encode_block(&blocks[n as usize])
+                                                .unwrap()
+                                        })
+                                        .collect();
+                                    let resp = ExportBlocksResponse {
+                                        finalized: BlockNumHash::new(last.number(), last.hash()),
+                                        blocks: out,
+                                    };
+                                    (StatusCode::OK, resp.encode())
+                                }
+                            }
+                        }),
+                    );
+                let (timeout_url, timeout_task) = spawn_router(timeout_router).await;
+                let timeout_src = RemoteBlockSource::connect(
+                    &[timeout_url],
+                    fixture.verifier(),
+                    chain_id,
+                    genesis_hash,
+                    RemoteBlockSourceOptions::default(),
+                )
+                .unwrap();
+                let bisected = timeout_src
+                    .fetch_blocks(0, TEST_N - 1, None)
+                    .await
+                    .expect("timeout on multi-block batch must bisect and succeed");
+                assert_eq!(bisected.len(), TEST_N as usize);
+                assert_eq!(
+                    bisected.last().unwrap().hash(),
+                    fixture.blocks[(TEST_N - 1) as usize].hash()
+                );
+                assert!(
+                    timeout_hits.load(Ordering::Relaxed) > 4,
+                    "multi-block timeout must trigger bisection into <= 2-block chunks"
+                );
+                timeout_task.abort();
 
                 let _ = stop_wrong.send(());
                 let _ = stop_lag.send(());
