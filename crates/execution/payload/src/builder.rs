@@ -1028,10 +1028,11 @@ where
         }
     }
 
-    /// Journals `BUILDER_REJECTED` for a validity-gated candidate that passed its predicates but
-    /// was skipped for another reason. With no `BUILDER_CONSIDERED`, this is the only builder
-    /// event such a candidate gets.
-    pub fn emit_validity_rejection(
+    /// Journals a validity-gated candidate that passed its predicates but that the build left
+    /// out for `reason`: `BUILDER_REJECTED` if it is `permanent`, refused for good, and
+    /// `BUILDER_DEFERRED` otherwise, since a later build may still include it. With no
+    /// `BUILDER_CONSIDERED`, this is the only builder event such a candidate gets.
+    pub fn emit_validity_left_out(
         &self,
         tx_hash: TxHash,
         consideration_index: u64,
@@ -1039,17 +1040,29 @@ where
         detail: &'static str,
         permanent: bool,
     ) {
-        emit_native_validity_event!(
-            self,
-            TransactionEventType::BuilderRejected,
-            tx_hash,
-            consideration_index,
-            {
-                "rejection_reason" => reason,
-                "rejection_detail" => detail,
-                "permanent" => permanent,
-            }
-        );
+        if permanent {
+            emit_native_validity_event!(
+                self,
+                TransactionEventType::BuilderRejected,
+                tx_hash,
+                consideration_index,
+                {
+                    "rejection_reason" => reason,
+                    "rejection_detail" => detail,
+                    "permanent" => true,
+                }
+            );
+        } else {
+            emit_native_validity_event!(
+                self,
+                TransactionEventType::BuilderDeferred,
+                tx_hash,
+                consideration_index,
+                {
+                    "defer_reason" => reason,
+                }
+            );
+        }
     }
 
     /// Journals `BUILDER_ACCEPTED` for a validity-gated transaction the block includes, with the
@@ -1405,16 +1418,12 @@ where
                     }
                     Err(error) => {
                         evaluation_counters.increment(ValidityEvaluationOutcome::ReadError, 1);
-                        emit_native_validity_event!(
-                            self,
-                            TransactionEventType::BuilderRejected,
+                        self.emit_validity_left_out(
                             tx_hash,
                             validity_consideration_index,
-                            {
-                                "rejection_reason" => "validity_predicate_read_failed",
-                                "rejection_detail" => "failed to read state required by a validity predicate",
-                                "permanent" => false,
-                            }
+                            "validity_predicate_read_failed",
+                            "failed to read state required by a validity predicate",
+                            false,
                         );
                         warn!(
                             target: "payload_builder",
@@ -1446,7 +1455,7 @@ where
                 );
                 GuardMetrics::record_builder_precheck_drop(&stale);
                 if has_validity_predicates {
-                    self.emit_validity_rejection(
+                    self.emit_validity_left_out(
                         tx_hash,
                         validity_consideration_index,
                         "manifest_precheck_stale",
@@ -1477,7 +1486,7 @@ where
                     "skipping transaction unable to pay gas plus declared coinbase tip"
                 );
                 if has_validity_predicates {
-                    self.emit_validity_rejection(
+                    self.emit_validity_left_out(
                         tx_hash,
                         validity_consideration_index,
                         "unaffordable_coinbase_tip",
@@ -1505,7 +1514,7 @@ where
                     "skipping transaction excluded by simulated resource metering"
                 );
                 if has_validity_predicates {
-                    self.emit_validity_rejection(
+                    self.emit_validity_left_out(
                         tx_hash,
                         validity_consideration_index,
                         "resource_metering_excluded",
@@ -1530,7 +1539,7 @@ where
                 // invalid which also removes all dependent transaction from
                 // the iterator before we can continue
                 if has_validity_predicates {
-                    self.emit_validity_rejection(
+                    self.emit_validity_left_out(
                         tx_hash,
                         validity_consideration_index,
                         "block_limits_exceeded",
@@ -1544,7 +1553,7 @@ where
 
             if info.is_tx_over_uncompressed_limit(tx_uncompressed_size, block_uncompressed_limit) {
                 if has_validity_predicates {
-                    self.emit_validity_rejection(
+                    self.emit_validity_left_out(
                         tx_hash,
                         validity_consideration_index,
                         "block_uncompressed_size_exceeded",
@@ -1562,7 +1571,7 @@ where
             // A sequencer's block should never contain blob or deposit transactions from the pool.
             if tx.is_eip4844() || tx.is_deposit() {
                 if has_validity_predicates {
-                    self.emit_validity_rejection(
+                    self.emit_validity_left_out(
                         tx_hash,
                         validity_consideration_index,
                         "sequencer_transaction",
@@ -1626,7 +1635,7 @@ where
                         "skipping transaction excluded by resource metering"
                     );
                     if has_validity_predicates {
-                        self.emit_validity_rejection(
+                        self.emit_validity_left_out(
                             tx_hash,
                             validity_consideration_index,
                             "resource_metering_excluded",
@@ -1646,7 +1655,7 @@ where
                     if error.is_nonce_too_low() {
                         trace!(target: "payload_builder", %error, ?tx, "skipping nonce too low transaction");
                         if has_validity_predicates {
-                            self.emit_validity_rejection(
+                            self.emit_validity_left_out(
                                 tx_hash,
                                 validity_consideration_index,
                                 "nonce_too_low",
@@ -1658,7 +1667,7 @@ where
                     } else {
                         trace!(target: "payload_builder", %error, ?tx, "skipping invalid transaction and its descendants");
                         if has_validity_predicates {
-                            self.emit_validity_rejection(
+                            self.emit_validity_left_out(
                                 tx_hash,
                                 validity_consideration_index,
                                 "invalid_transaction",
@@ -2481,10 +2490,10 @@ mod tests {
     }
 
     #[test]
-    fn native_builder_rejects_validity_candidate_that_fails_after_its_predicates_match() {
+    fn native_builder_defers_validity_candidate_that_fails_after_its_predicates_match() {
         let event_capture = TransactionEventCapture::install();
         // The funded sender is at nonce 0, so nonce 5 fails EVM validation after the predicate
-        // has matched.
+        // has matched. The pool keeps it, and a later block may include it once the gap fills.
         let transaction =
             pool_transaction(5).with_validity_predicates(vec![ValidityPredicate::BlockNumber {
                 op: ValidityOperator::Equal,
@@ -2502,15 +2511,48 @@ mod tests {
         };
 
         assert!(payload.block().body().transactions.is_empty());
-        let rejections = event_capture
+        let events = event_capture
             .events()
             .into_iter()
             .filter(|event| event.tx_hash == Some(transaction_hash))
-            .map(|event| (event.event_type, event.data["rejection_reason"].clone()))
+            .map(|event| (event.event_type, event.data["defer_reason"].clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(events, [(TransactionEventType::BuilderDeferred, "invalid_transaction".into())]);
+    }
+
+    /// A validity candidate the block has no room for is journaled as deferred, with why: a later
+    /// block may include it, so it is not a rejection.
+    #[test]
+    fn native_builder_defers_validity_candidate_the_block_has_no_room_for() {
+        let event_capture = TransactionEventCapture::install();
+        let transaction =
+            pool_transaction(0).with_validity_predicates(vec![ValidityPredicate::BlockNumber {
+                op: ValidityOperator::Equal,
+                value: U256::ONE,
+            }]);
+        let sender = transaction.sender();
+        let transaction_hash = *transaction.hash();
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+        ctx.builder_config.max_uncompressed_block_size = Some(1);
+
+        let BuildOutcomeKind::Freeze(payload) = build_parkable_pool_payload(
+            ctx,
+            TestParkableTransactions::new(vec![transaction]),
+            &[sender],
+        ) else {
+            panic!("Denim payload must freeze")
+        };
+
+        assert!(payload.block().body().transactions.is_empty());
+        let events = event_capture
+            .events()
+            .into_iter()
+            .filter(|event| event.tx_hash == Some(transaction_hash))
+            .map(|event| (event.event_type, event.data["defer_reason"].clone()))
             .collect::<Vec<_>>();
         assert_eq!(
-            rejections,
-            [(TransactionEventType::BuilderRejected, "invalid_transaction".into())]
+            events,
+            [(TransactionEventType::BuilderDeferred, "block_uncompressed_size_exceeded".into())]
         );
     }
 

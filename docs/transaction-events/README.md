@@ -20,7 +20,7 @@ inclusion, and legacy flashblock events default to 30 days. Ingest rejects event
 whose `event_time` is already outside its window or more than an hour in the
 future. A retried `event_id` dedupes only within the same UTC hour of its
 `event_time`. `TXPOOL_SEND_RAW_TRANSACTION_VALIDITY` uses the same warm window as
-`TXPOOL_SEND_RAW_TRANSACTION`. `BUILDER_EXPIRED` and the legacy
+`TXPOOL_SEND_RAW_TRANSACTION`. `BUILDER_EXPIRED` and
 `BUILDER_DEFERRED` use the same hot window as the other per-attempt builder
 decisions.
 
@@ -275,22 +275,21 @@ Builder:
 
 - `BUILDER_ACCEPTED`
 - `BUILDER_REJECTED`
+- `BUILDER_DEFERRED`
 - `BUILDER_EXPIRED`
 - `BUILDER_INCLUDED`
 - `BUILDER_PAYLOAD_FINALIZED`
 - `BUILDER_FLASHBLOCK_STARTED` (legacy)
 - `BUILDER_FLASHBLOCK_PUBLISHED` (legacy)
 - `BUILDER_FLASHBLOCK_BUILD_STOPPED` (legacy)
-- `BUILDER_DEFERRED` (legacy)
 
 The three `BUILDER_FLASHBLOCK_*` types are legacy events from the retired
 Flashblocks builder: they stay in the schema so historical journals still parse,
 and no current builder emits them.
-`BUILDER_DEFERRED` is legacy too: builders journaled it when they parked a
-validity transaction, with `data.defer_reason` set to
-`validity_predicate_not_satisfied` or `predicate_eval_budget_exhausted`. It
-stays in the schema so journals from those builders still parse, and no
-current builder emits it.
+Older builders journaled `BUILDER_DEFERRED` when they parked a validity
+transaction, with `data.defer_reason` set to
+`validity_predicate_not_satisfied` or `predicate_eval_budget_exhausted`; no
+current builder emits those two reasons.
 
 Leader gating: every sequencer runs a builder, and the ingress sends every
 transaction to every builder, so without gating each builder journals its
@@ -319,14 +318,20 @@ only when the leader's pool rejects it, and around a transfer, for
 one poll interval plus the request's latency, either both or neither sequencer
 may journal.
 
-Builder caveat: `BUILDER_ACCEPTED`, `BUILDER_REJECTED`, and `BUILDER_EXPIRED`
-are emitted per payload-building attempt and include
+Builder caveat: `BUILDER_ACCEPTED`, `BUILDER_REJECTED`, `BUILDER_DEFERRED`, and
+`BUILDER_EXPIRED` are emitted per payload-building attempt and include
 `payload_id` and `block_number`. The same transaction can therefore produce
 multiple decision events across build attempts. The builder does not emit
 `BUILDER_CONSIDERED`. The native builder journals only validity-gated
-candidates; a candidate whose
-predicates pass but which is then skipped (block limits, resource metering,
-coinbase tip, nonce or EVM validation) gets `BUILDER_REJECTED`. A candidate
+candidates. A candidate whose predicates pass but which the build then leaves
+out gets `BUILDER_REJECTED` when it is refused for good (`data.permanent` is
+always `true`): the EVM refused it in the mempool's build, its nonce is already
+used, or resource metering excludes it for good. It gets `BUILDER_DEFERRED`,
+with the reason in `data.defer_reason`, when a later build may still include
+it: block gas, DA or size limits, resource metering for this block, the
+coinbase tip, a failed state read, or an EVM refusal the legacy pool keeps.
+Such a candidate is deferred again on each build that leaves it out, so the
+same reason repeats until it is included or removed. A candidate
 the builder parks gets no event, whether its predicate is not satisfied or
 the build had already spent its time budget for evaluating validity
 predicates. Parking is the most frequent builder decision and almost never
@@ -357,8 +362,8 @@ root, or RPC response changes.
 `BUILDER_INCLUDED` is emitted when the builder finalizes the payload it can
 serve via `engine_getPayload` and includes
 `data.inclusion_signal = "builder_finalized_payload"`. The payload loop emits
-nonce and validation skips as `BUILDER_REJECTED` rather than inventing
-replacement relationships. `BUILDER_PAYLOAD_FINALIZED` is emitted once for each
+nonce and validation skips as `BUILDER_REJECTED` or `BUILDER_DEFERRED` rather
+than inventing replacement relationships. `BUILDER_PAYLOAD_FINALIZED` is emitted once for each
 built payload and links `payload_id` to the builder's block hash and number even
 when the payload contains no user transactions. It includes `data.parent_hash`,
 `data.transaction_count`, `data.gas_used`, `data.gas_limit`, and

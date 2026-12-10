@@ -360,7 +360,7 @@ where
                 Err(error) => {
                     warn!(target: "payload_builder", tx_hash = %tx_hash, error = ?error, "failed to read validity predicate state");
                     if let Some(index) = index {
-                        self.emit_validity_rejection(
+                        self.emit_validity_left_out(
                             tx_hash,
                             index,
                             "validity_predicate_read_failed",
@@ -379,7 +379,7 @@ where
                                  rejection: Option<Rejection>| {
                 if let Some((reason, detail, permanent)) = rejection {
                     if let Some(index) = index {
-                        self.emit_validity_rejection(tx_hash, index, reason, detail, permanent);
+                        self.emit_validity_left_out(tx_hash, index, reason, detail, permanent);
                     }
                     if permanent {
                         report.refused.push(tx_hash);
