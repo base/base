@@ -2,14 +2,14 @@
 
 use std::{collections::VecDeque, slice, sync::Arc};
 
-use alloy_primitives::{TxHash, map::HashSet};
+use alloy_primitives::{TxHash, map::HashMap};
 use base_mempool::{Admission, Alert, AuditError, Config, Effects, Env, Pool, Removal, Status};
 use base_mempool_check::{CheckError, PooledTx};
 use tracing::{error, info, warn};
 
 use crate::{
     AdmitRequest, BuildRequest, BuildView, Candidate, ChainBlock, Mempool, MempoolMetrics, Message,
-    PoolEvents, Rechecked, Report, Shared,
+    PoolEvents, Rechecked, Report, Shared, Worker,
 };
 
 /// A block the pool applied, with the pooled transactions it removed by consuming their slot,
@@ -50,10 +50,11 @@ pub struct Actor {
     ring: VecDeque<Applied>,
     /// Transactions to check again at the end of the current message.
     rechecks: Vec<Arc<PooledTx>>,
-    /// Transactions out of the pool while they are checked again. Their own check decides
-    /// whether they return, with the conditions they were accepted with, so a submission of
-    /// the same transaction is answered held meanwhile.
-    rechecking: HashSet<TxHash>,
+    /// Transactions out of the pool while they are checked again, with the number of checks
+    /// that came back stale. Their own check decides whether they return, with the conditions
+    /// they were accepted with, so a submission of the same transaction is answered held
+    /// meanwhile.
+    rechecking: HashMap<TxHash, usize>,
 }
 
 impl Actor {
@@ -64,7 +65,7 @@ impl Actor {
     pub fn new(shared: Arc<Shared>, config: Config, head: Arc<ChainBlock>) -> Self {
         let pool = Pool::new(config, head.block().id, *head.env());
         let ring = VecDeque::from([Applied { block: head, consumed: Vec::new() }]);
-        Self { shared, pool, ring, rechecks: Vec::new(), rechecking: HashSet::default() }
+        Self { shared, pool, ring, rechecks: Vec::new(), rechecking: HashMap::default() }
     }
 
     /// Handles messages until told to stop.
@@ -158,7 +159,7 @@ impl Actor {
         let mut admissions = Vec::with_capacity(request.txs.len());
         let mut fxs = Vec::with_capacity(request.txs.len());
         for checked in request.txs {
-            let (admission, fx) = if self.rechecking.contains(&checked.facts().hash()) {
+            let (admission, fx) = if self.rechecking.contains_key(&checked.facts().hash()) {
                 (Admission::Held, Effects::default())
             } else {
                 self.pool.admit(checked)
@@ -187,12 +188,31 @@ impl Actor {
     /// Files the results of checks again: each transaction left the pool to be checked, and
     /// comes back as a new arrival unless its check refuses it. A batch checked at a head the
     /// pool has left is checked again whatever its results, since they say nothing of the
-    /// pool's head. A failed state read loses the transactions it concerns, journaled as such:
+    /// pool's head, at most [`Worker::MAX_RECHECKS`] times, like a submission: then the
+    /// transaction is lost, journaled as such, and a resend checks it afresh. A failed state read loses the transactions it concerns, journaled as such:
     /// the node serves state at its head, so the failure is a node fault. Each batch logs its refusals and failed reads in one line
     /// each.
     fn rechecked(&mut self, batch: Rechecked) {
         if batch.at != self.pool.head() {
-            self.rechecks.extend(batch.txs);
+            let mut lost = 0;
+            for tx in batch.txs {
+                let stale =
+                    self.rechecking.get_mut(&tx.hash()).expect("a checked transaction is reserved");
+                *stale += 1;
+                if *stale > Worker::MAX_RECHECKS {
+                    self.rechecking.remove(&tx.hash());
+                    PoolEvents::dropped(tx.hash(), "head_moving");
+                    lost += 1;
+                } else {
+                    self.rechecks.push(tx);
+                }
+            }
+            if lost > 0 {
+                warn!(
+                    txs = lost,
+                    "head kept moving while transactions were checked again: they are lost"
+                );
+            }
             return;
         }
         for tx in &batch.txs {
@@ -360,7 +380,9 @@ impl Actor {
     }
 
     fn flush_rechecks(&mut self) {
-        self.rechecking.extend(self.rechecks.iter().map(|tx| tx.hash()));
+        for tx in &self.rechecks {
+            self.rechecking.entry(tx.hash()).or_insert(0);
+        }
         for txs in self.rechecks.chunks(Mempool::ADMIT_BATCH) {
             self.shared.checks.recheck(txs.to_vec());
         }

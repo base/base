@@ -96,7 +96,7 @@ impl CheckQueue {
 /// is checked again at most [`Self::MAX_RECHECKS`] times, then answered
 /// [`Later::HeadMoving`]: the submitter decides whether to send it again. A transaction the
 /// pool checks again goes back to the actor whatever the result, and the actor checks a stale
-/// one again: nobody else would send it.
+/// one again, as many times.
 #[derive(Debug)]
 pub struct Worker {
     shared: Arc<Shared>,

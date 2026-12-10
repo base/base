@@ -15,7 +15,7 @@ use base_common_genesis::BaseUpgrade;
 use base_mempool::{Key, Op, Status, StorageSlot};
 use base_mempool_actor::{
     Actor, BuildView, ChainBlock, ChainSource, Later, Mempool, MempoolConfig, Refused, Report,
-    Threads, Verdict,
+    Threads, Verdict, Worker,
     test_utils::{
         CHAIN_ID, EXPIRY, GWEI, MemoryChain, hash_of, signer, transfer, transfer_with_gas,
         with_predicates,
@@ -609,6 +609,42 @@ async fn a_head_that_keeps_moving_answers_not_now() {
     let tx = transfer(&signer(0), 0, 2 * GWEI, GWEI);
     assert_eq!(submit_one(&mempool, &tx).await, Verdict::NotNow(Later::HeadMoving));
     assert_eq!(chain.reads.load(Ordering::Relaxed), 3, "a first check and two more");
+    stop(mempool, threads);
+}
+
+/// A transaction the pool checks again while the head keeps moving is checked again at most
+/// [`Worker::MAX_RECHECKS`] times after the first, then lost, so no reservation outlives its
+/// checks: a resend of the same transaction, with other conditions, is then checked afresh and
+/// admitted.
+#[tokio::test]
+async fn a_check_again_while_the_head_keeps_moving_is_bounded() {
+    let (chain, mempool, threads) = moving(0);
+    let alice = signer(0);
+    let plain = transfer(&alice, 0, 2 * GWEI, GWEI);
+    let guarded = with_predicates(plain.clone(), vec![EXPIRY]);
+    assert_eq!(submit_one(&mempool, &guarded).await, Verdict::Held);
+
+    // A delegation lands on Alice's account; each state read of the check again moves the
+    // head, as many times as the pool checks a stale transaction.
+    chain.moves.store(Worker::MAX_RECHECKS + 1, Ordering::Relaxed);
+    let (address, delegation) =
+        (alice.address(), [&[0xef, 0x01, 0x00][..], CONTRACT.as_slice()].concat());
+    let block = chain.inner.child(chain.inner.tip_hash(), Vec::new(), move |state| {
+        state.set_code(address, delegation.into());
+    });
+    chain.inner.set_tip(block);
+    mempool.chain_changed();
+    wait_for("the head to stop moving", || chain.moves.load(Ordering::Relaxed) == 0);
+
+    // The resend is held unadmitted until the last stale check comes back, then admitted.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while status(&mempool, &plain).is_none() {
+        assert!(Instant::now() < deadline, "timed out waiting for the resend to be admitted");
+        assert_eq!(submit_one(&mempool, &plain).await, Verdict::Held);
+    }
+    let predicates =
+        mempool.get(&hash_of(&plain)).map(|record| record.tx.validity().predicates.clone());
+    assert_eq!(predicates, Some(Vec::new()), "the resend, not the transaction checked again");
     stop(mempool, threads);
 }
 

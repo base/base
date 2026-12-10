@@ -44,7 +44,8 @@ the change that replaced it.
   longer holds, resyncs: the pool drops everything, restarts at the new head, and checks again
   every transaction it held or that an applied block consumed. A batch checked at a head the
   pool has left is checked again at once, whatever its results: a refusal counts only at the
-  pool's head. Builds meanwhile read the pool as it is, at their parent, so the first block
+  pool's head. Like a submission, it is checked again at most twice; then it is lost, journaled
+  as such, and a resend checks it afresh. Builds meanwhile read the pool as it is, at their parent, so the first block
   after a reorg lacks the transactions the abandoned blocks included, and the next one has
   them. Checking them on the actor before that build would put state reads on the thread
   every pool input waits on, for a one-block delay in a rare event.
