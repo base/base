@@ -83,7 +83,7 @@ fn toggling_a_key_wakes_each_waiting_transaction_once() {
     let mut db = CacheDB::new(EmptyDB::default());
     db.insert_account_storage(CONTRACT, U256::from(7), U256::from(1)).unwrap();
     for candidate in &woken {
-        let holds = selection.conditions_hold(&candidate.preds, &mut db).unwrap();
+        let holds = selection.conditions_hold(candidate.preds(), &mut db).unwrap();
         assert_eq!(holds, candidate.tx.hash() != hash_of(&two_unmet));
     }
     mempool.stop();
@@ -121,7 +121,7 @@ fn a_destroyed_account_wakes_with_its_committed_values() {
         field: Field::FULL,
         test: Test::Equal(funds),
     };
-    assert_eq!(selection.conditions_hold(&[(funded, true)], &mut db), Ok(false));
+    assert_eq!(selection.conditions_hold([(funded, true)], &mut db), Ok(false));
     mempool.stop();
     threads.join().unwrap();
 }
@@ -176,13 +176,13 @@ fn a_build_reads_only_the_conditions_on_keys_its_block_wrote() {
     let mut db = CountingDb { reads: 0, written: U256::from(1) };
 
     let untouched: Vec<_> = (1..=64).map(|slot| (equals(slot, 0), true)).collect();
-    assert_eq!(selection.conditions_hold(&untouched, &mut db), Ok(true));
-    assert_eq!(selection.conditions_hold(&[(equals(1, 1), false)], &mut db), Ok(false));
+    assert_eq!(selection.conditions_hold(untouched.iter().copied(), &mut db), Ok(true));
+    assert_eq!(selection.conditions_hold([(equals(1, 1), false)], &mut db), Ok(false));
     assert_eq!(db.reads, 0);
 
-    assert_eq!(selection.conditions_hold(&[(equals(0, 0), true)], &mut db), Ok(false));
+    assert_eq!(selection.conditions_hold([(equals(0, 0), true)], &mut db), Ok(false));
     assert_eq!(db.reads, 1);
-    assert_eq!(selection.conditions_hold(&[(equals(0, 1), false)], &mut db), Ok(true));
+    assert_eq!(selection.conditions_hold([(equals(0, 1), false)], &mut db), Ok(true));
     assert_eq!(db.reads, 2);
     mempool.stop();
     threads.join().unwrap();
@@ -236,7 +236,7 @@ fn a_transaction_left_out_is_not_woken_again_until_ready() {
         while let Some(candidate) = selection.pop() {
             evaluated += 1;
             assert!(candidate.is_woken());
-            assert_eq!(selection.conditions_hold(&candidate.preds, &mut db), Ok(false));
+            assert_eq!(selection.conditions_hold(candidate.preds(), &mut db), Ok(false));
             report.left_out.push(candidate.tx.hash());
         }
         reads += db.reads;

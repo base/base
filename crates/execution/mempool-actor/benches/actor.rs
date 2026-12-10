@@ -34,6 +34,9 @@ const WORKERS: usize = 8;
 /// Accounts and storage slots a full block changes in the apply bench: about what 1,000
 /// transactions write.
 const BLOCK_CHANGES: u64 = 1_000;
+/// Ready transactions in each large build bench: four fifths regular transfers (`NONCES` per
+/// sender), one fifth validity transactions whose condition holds, each on its own slot.
+const LARGE_READY: [u64; 2] = [50_000, 100_000];
 /// Senders in the recheck bench: `NONCES` transactions each, 100k in all.
 const RECHECKED_SENDERS: u64 = 25_000;
 const CONTRACT: Address = Address::repeat_byte(0xc0);
@@ -201,6 +204,69 @@ fn build_group(
     });
 }
 
+/// A build on a large pool, at the head, so the time is the handoff of the Ready transactions:
+/// the round trip the writer spends on it, and apart, dropping the view on the builder's thread.
+fn bench_build_large(c: &mut Criterion) {
+    let runtime = Runtime::new().unwrap();
+    let mut group = c.benchmark_group("build_large");
+    group.sample_size(20).measurement_time(Duration::from_secs(5));
+    for ready in LARGE_READY {
+        let (regular_senders, validity) = (ready * 4 / 5 / NONCES, ready / 5);
+        let mut state = MemoryState::default();
+        for n in 0..regular_senders + validity {
+            state.fund(signer(n).address(), U256::from(10u128.pow(24)));
+        }
+        let chain = Arc::new(MemoryChain::new(state, BaseUpgrade::Jovian, &[]));
+        let (mempool, threads) = start(&chain);
+        let holding: Vec<Submission> = (0..validity)
+            .map(|n| {
+                let predicate = Predicate::Storage {
+                    address: CONTRACT,
+                    slot: U256::from(n),
+                    mask: U256::MAX,
+                    op: Op::Eq,
+                    value: U256::ZERO,
+                };
+                let sender = signer(regular_senders + n);
+                let tx = transfer(&sender, 0, 10 * GWEI, GWEI + u128::from(n % 89) * GWEI / 100);
+                with_predicates(tx, vec![predicate, EXPIRY])
+            })
+            .collect();
+        let held = runtime.block_on(async {
+            submit_all(&mempool, &transfers(regular_senders)).await
+                + submit_all(&mempool, &holding).await
+        });
+        assert_eq!(held, ready as usize);
+        let head = chain.tip_hash();
+        let attributes = chain.attributes_after(head);
+        let view = mempool.build(head, attributes).expect("the mempool runs");
+        assert_eq!(view.txs.len(), ready as usize);
+        group.throughput(Throughput::Elements(ready));
+        group.bench_function(format!("at_head/{ready}"), |b| {
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
+                    let start = Instant::now();
+                    let view = mempool.build(head, attributes);
+                    total += start.elapsed();
+                    drop(black_box(view));
+                }
+                total
+            });
+        });
+        group.bench_function(format!("drop_view/{ready}"), |b| {
+            b.iter_batched(
+                || mempool.build(head, attributes),
+                |view| drop(black_box(view)),
+                BatchSize::PerIteration,
+            );
+        });
+        mempool.stop();
+        threads.join().unwrap();
+    }
+    group.finish();
+}
+
 /// The latency of a build as the sequencer sees it: the parent is a new full block the pool has
 /// not applied yet, since a build outranks the chain notification. The build applies it inline,
 /// sets the block's environment, and lists the 8k Ready transactions. The block changes the
@@ -311,5 +377,12 @@ fn round(mempool: &Mempool, chain: &MemoryChain, hashes: &[TxHash], next: B256) 
     start.elapsed()
 }
 
-criterion_group!(benches, bench_admit, bench_build, bench_apply_and_build, bench_recheck);
+criterion_group!(
+    benches,
+    bench_admit,
+    bench_build,
+    bench_build_large,
+    bench_apply_and_build,
+    bench_recheck
+);
 criterion_main!(benches);

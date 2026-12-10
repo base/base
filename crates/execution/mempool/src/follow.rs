@@ -203,8 +203,9 @@ impl<T> Pool<T> {
         for run in flipped.chunk_by(|a: &CondRef, b: &CondRef| a.entry == b.entry) {
             let id = run[0].entry;
             let entry = &mut self.entries[id];
+            let conds = Arc::make_mut(&mut entry.conds);
             for cond in run {
-                let live = &mut entry.conds[cond.index as usize];
+                let live = &mut conds[cond.index as usize];
                 live.holds = !live.holds;
                 match live.kind {
                     CondKind::BaseFee => entry.below_base_fee = !live.holds,

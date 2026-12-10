@@ -100,16 +100,13 @@ impl Actor {
         let env = Env { timestamp_ms: request.attributes.timestamp_ms, ..*self.head_block().env() };
         let fx = self.pool.set_env(env);
         self.absorb(fx);
-        let txs: Vec<Candidate> = self
-            .pool
-            .ready()
-            .map(|ranked| Candidate {
-                tx: Arc::clone(ranked.tx),
-                standing: ranked.standing,
-                lane: ranked.lane,
-                preds: ranked.preds,
-            })
-            .collect();
+        let mut txs = Vec::with_capacity(self.pool.ready_len());
+        txs.extend(self.pool.ready().map(|ranked| Candidate {
+            tx: Arc::clone(ranked.tx),
+            standing: ranked.standing,
+            lane: ranked.lane,
+            conds: ranked.conds,
+        }));
         let view = BuildView { parent: self.pool.head(), env: *self.pool.env(), txs };
         let _ = request.reply.send(view);
     }

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use alloy_eips::BlockNumHash;
-use base_mempool::{Env, LaneKey, Predicate, Standing};
+use base_mempool::{Env, LaneKey, LiveCond, Predicate, Standing};
 use base_mempool_check::PooledTx;
 
 /// What the builder knows of the block it builds better than the parent does. The rest of the
@@ -38,16 +38,23 @@ pub struct Candidate {
     /// Its lane: once one of its transactions is left out of a block, the rest of the lane
     /// cannot follow in that block.
     pub lane: LaneKey,
-    /// Its user conditions on state keys, each with whether it holds at the parent: all do for
-    /// a Ready transaction. The builder evaluates with [`Predicate::holds`] only those on the
-    /// keys its block wrote before the transaction.
-    pub preds: Vec<(Predicate, bool)>,
+    /// Its conditions, each with whether it holds at the parent, shared with the pool; `None`
+    /// for a regular transaction. [`Candidate::preds`] reads those a block's writes can change.
+    pub conds: Option<Arc<[LiveCond]>>,
 }
 
 impl Candidate {
+    /// Its user conditions on state keys, each with whether it holds at the parent: all do for
+    /// a Ready transaction. The builder evaluates with [`Predicate::holds`] only those on the
+    /// keys its block wrote before the transaction.
+    pub fn preds(&self) -> impl Iterator<Item = (Predicate, bool)> + '_ {
+        let conds = self.conds.as_deref().unwrap_or_default();
+        conds.iter().filter(|live| live.on_state()).map(|live| (live.pred, live.holds))
+    }
+
     /// Whether a write of the block woke it: it was Parked at the parent, where one of its
     /// conditions did not hold.
     pub fn is_woken(&self) -> bool {
-        self.preds.iter().any(|(_, holds)| !holds)
+        self.preds().any(|(_, holds)| !holds)
     }
 }

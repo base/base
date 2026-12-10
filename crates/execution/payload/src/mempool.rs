@@ -19,7 +19,7 @@ use base_common_consensus::{BasePooledTransaction, CoinbaseTip, DepositReceiptEx
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
 use base_common_flz::tx_estimated_size_fjord_bytes;
 use base_execution_base_tx::{IntrinsicGas, TxBaseGasSchedule};
-use base_mempool::{Key, LaneKey, Predicate, Standing, StorageSlot, Wakeable};
+use base_mempool::{CondKind, Key, LaneKey, LiveCond, Predicate, Standing, StorageSlot, Wakeable};
 use base_mempool_actor::{BuildAttributes, BuildView, Candidate, Mempool, Report, Waiters};
 use base_mempool_check::PooledTx;
 use reth_evm::{
@@ -97,11 +97,16 @@ impl<'a> MempoolSelection<'a> {
             let candidate = if woken_first {
                 let (standing, index) = self.woken.pop()?;
                 let woken = &self.wakeables[index];
+                let conds = woken.preds.iter().map(|&(pred, holds)| LiveCond {
+                    pred,
+                    kind: CondKind::User,
+                    holds,
+                });
                 Candidate {
                     tx: Arc::clone(&woken.tx),
                     standing,
                     lane: woken.lane,
-                    preds: woken.preds.clone(),
+                    conds: Some(conds.collect()),
                 }
             } else {
                 self.ready.next()?
@@ -184,7 +189,7 @@ impl<'a> MempoolSelection<'a> {
     /// others keep their truth at the parent.
     pub fn conditions_hold<DB: Database>(
         &self,
-        preds: &[(Predicate, bool)],
+        preds: impl IntoIterator<Item = (Predicate, bool)>,
         db: &mut DB,
     ) -> Result<bool, DB::Error> {
         for (pred, at_parent) in preds {
@@ -202,7 +207,7 @@ impl<'a> MempoolSelection<'a> {
                 };
                 pred.holds(value)
             } else {
-                *at_parent
+                at_parent
             };
             if !holds {
                 return Ok(false);
@@ -357,7 +362,7 @@ where
                 selection.skip(lane);
                 continue;
             }
-            match selection.conditions_hold(&candidate.preds, builder.evm_mut().db_mut()) {
+            match selection.conditions_hold(candidate.preds(), builder.evm_mut().db_mut()) {
                 Ok(true) => {}
                 Ok(false) => {
                     trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping transaction whose condition this block falsified");

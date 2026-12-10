@@ -23,7 +23,7 @@ pub enum CondKind {
 }
 
 /// One condition of a pooled transaction and whether it holds now.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiveCond {
     /// The condition.
     pub pred: Predicate,
@@ -77,7 +77,9 @@ pub struct Entry<T> {
     /// Arrival order, kept from its first entry until it leaves the pool.
     pub(crate) seq: u64,
     pub(crate) charges: Vec<LiveCharge>,
-    pub(crate) conds: Vec<LiveCond>,
+    /// Shared with the builds that were handed it: a change of truth while one holds them
+    /// copies them first.
+    pub(crate) conds: Arc<[LiveCond]>,
     pub(crate) below_base_fee: bool,
     pub(crate) unmet: u16,
     pub(crate) short: u8,
@@ -196,9 +198,10 @@ pub struct Ranked<'a, T> {
     pub standing: Standing,
     /// Its lane.
     pub lane: LaneKey,
-    /// Its user conditions on state keys, each with whether it holds at the head: all do for a
-    /// Ready transaction, until a write of the block being built changes one.
-    pub preds: Vec<(Predicate, bool)>,
+    /// Its conditions, each with whether it holds at the head, shared with the pool; `None` for
+    /// a regular transaction, which has no user conditions. Its user conditions on state keys
+    /// all hold for a Ready transaction, until a write of the block being built changes one.
+    pub conds: Option<Arc<[LiveCond]>>,
 }
 
 /// The pool: every transaction either Ready for the next block or Parked with its reasons.
@@ -290,7 +293,7 @@ impl<T> Pool<T> {
             tx: &entry.tx,
             standing: self.order.standing(&entry.place),
             lane: self.lanes[entry.lane].key,
-            preds: entry.state_preds(),
+            conds: (entry.budget == Budget::Validity).then(|| Arc::clone(&entry.conds)),
         }
     }
 
@@ -426,7 +429,7 @@ impl<T> Pool<T> {
             nonce,
             seq,
             charges,
-            conds: newcomer.conds,
+            conds: newcomer.conds.into(),
             below_base_fee: newcomer.below_base_fee,
             unmet: newcomer.unmet,
             short: 0,
