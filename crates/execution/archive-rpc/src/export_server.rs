@@ -20,7 +20,14 @@ use reth_provider::{StaticFileProviderFactory, StaticFileSegment};
 use reth_prune_types::{PruneMode, PruneModes, PruneSegment};
 use reth_storage_api::DatabaseProviderFactory;
 
-use crate::{ArchiveProvider, ProviderSource};
+use crate::{
+    ArchiveProvider, DEFAULT_MIN_RETENTION_MARGIN, DEFAULT_SEGMENT_BLOCKS, ProviderSource,
+};
+
+/// Default `--archive.export-server.min-retention-blocks`, matching one default Exoware segment
+/// (`8192`) plus the default finality-lag retention margin (`4096`).
+pub const DEFAULT_EXPORT_SERVER_MIN_RETENTION_BLOCKS: u64 =
+    DEFAULT_SEGMENT_BLOCKS + DEFAULT_MIN_RETENTION_MARGIN;
 
 /// Read-only HTTP/2 archive export server arguments for upstream full nodes.
 ///
@@ -116,6 +123,17 @@ pub struct ExportServerArgs {
     )]
     pub archive_export_server_max_blocks_per_request: u64,
 
+    /// Minimum blocks of local history this export-server node must retain strictly above
+    /// (`Distance(d)` requires `d > min_retention_blocks`) so the standalone writer can read whole
+    /// finalized segments without hitting local pruning.
+    #[arg(
+        long = "archive.export-server.min-retention-blocks",
+        id = "archive_export_server_min_retention_blocks",
+        default_value_t = DEFAULT_EXPORT_SERVER_MIN_RETENTION_BLOCKS,
+        requires = "archive_export_server_listen"
+    )]
+    pub archive_export_server_min_retention_blocks: u64,
+
     /// Optional programmatic Bearer token override (not exposed as a CLI flag; when `None`,
     /// reads `BASE_ARCHIVE_EXPORT_TOKEN` from the environment).
     #[arg(skip)]
@@ -151,6 +169,10 @@ impl fmt::Debug for ExportServerArgs {
                 "archive_export_server_max_blocks_per_request",
                 &self.archive_export_server_max_blocks_per_request,
             )
+            .field(
+                "archive_export_server_min_retention_blocks",
+                &self.archive_export_server_min_retention_blocks,
+            )
             .field("auth_token_override", &self.auth_token_override.as_ref().map(|_| "<redacted>"))
             .finish()
     }
@@ -168,6 +190,7 @@ impl Default for ExportServerArgs {
             archive_export_server_max_connections_per_ip: None,
             archive_export_server_max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             archive_export_server_max_blocks_per_request: DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST,
+            archive_export_server_min_retention_blocks: DEFAULT_EXPORT_SERVER_MIN_RETENTION_BLOCKS,
             auth_token_override: None,
         }
     }
@@ -188,9 +211,9 @@ impl ExportServerArgs {
         BearerToken::read_env(EXPORT_TOKEN_ENV)
     }
 
-    /// Refuses prune modes that make this node unable to serve canonical finalized blocks and
-    /// changesets (`PruneMode::Full` on required history families or contract-log receipt
-    /// filtering).
+    /// Refuses prune modes that make this node unable to serve whole finalized segments and
+    /// changesets (`PruneMode::Full`, `PruneMode::Distance(d)` with
+    /// `d <= archive_export_server_min_retention_blocks`, or contract-log receipt filtering).
     pub fn validate_pruning(&self, modes: &PruneModes) -> Result<(), ArchiveError> {
         if !modes.receipts_log_filter.is_empty() {
             return Err(ArchiveError::InvalidConfig {
@@ -200,20 +223,27 @@ impl ExportServerArgs {
                     .to_string(),
             });
         }
+        let required = self.archive_export_server_min_retention_blocks;
         for (segment, mode) in [
             (PruneSegment::AccountHistory, modes.account_history),
             (PruneSegment::StorageHistory, modes.storage_history),
             (PruneSegment::Bodies, modes.bodies_history),
             (PruneSegment::Receipts, modes.receipts),
         ] {
-            if matches!(mode, Some(PruneMode::Full)) {
-                return Err(ArchiveError::InvalidConfig {
-                    reason: format!(
-                        "{segment} is fully pruned; an archive export server node needs retained \
-                         local {segment} history to serve finalized segments"
-                    ),
-                });
-            }
+            let kept = match mode {
+                Some(PruneMode::Full) => "fully pruned".to_string(),
+                Some(PruneMode::Distance(distance)) if distance <= required => {
+                    format!("kept for {distance} blocks")
+                }
+                None | Some(PruneMode::Before(_) | PruneMode::Distance(_)) => continue,
+            };
+            return Err(ArchiveError::InvalidConfig {
+                reason: format!(
+                    "{segment} is {kept}; an archive export server node needs more than \
+                     {required} blocks of retained local {segment} history \
+                     (--archive.export-server.min-retention-blocks) to serve finalized segments"
+                ),
+            });
         }
         Ok(())
     }
@@ -417,17 +447,51 @@ mod tests {
             assert_eq!(parse(&flags).unwrap_err().kind(), kind, "flags={flags:?}");
         }
 
-        // Prune validation rejects Full pruning and contract-log receipt filters, accepts Distance.
+        // Prune validation rejects Full pruning, Distance <= min_retention_blocks, and
+        // contract-log receipt filters; accepts Distance strictly above the floor and Full
+        // TransactionLookup.
         assert!(loopback.validate_pruning(&PruneModes::default()).is_ok());
-        let distance = PruneModes {
-            account_history: Some(PruneMode::Distance(12_288)),
-            storage_history: Some(PruneMode::Distance(12_288)),
-            bodies_history: Some(PruneMode::Distance(12_288)),
-            receipts: Some(PruneMode::Distance(12_288)),
+        let at_floor = PruneModes {
+            account_history: Some(PruneMode::Distance(DEFAULT_EXPORT_SERVER_MIN_RETENTION_BLOCKS)),
+            storage_history: Some(PruneMode::Distance(DEFAULT_EXPORT_SERVER_MIN_RETENTION_BLOCKS)),
+            bodies_history: Some(PruneMode::Distance(DEFAULT_EXPORT_SERVER_MIN_RETENTION_BLOCKS)),
+            receipts: Some(PruneMode::Distance(DEFAULT_EXPORT_SERVER_MIN_RETENTION_BLOCKS)),
+            ..Default::default()
+        };
+        assert!(
+            loopback.validate_pruning(&at_floor).is_err(),
+            "distance equal to min_retention_blocks must be rejected"
+        );
+        let too_short =
+            PruneModes { receipts: Some(PruneMode::Distance(2_000)), ..Default::default() };
+        assert!(
+            loopback.validate_pruning(&too_short).is_err(),
+            "short receipts prune distance must be rejected"
+        );
+        let above_floor = PruneModes {
+            account_history: Some(PruneMode::Distance(
+                DEFAULT_EXPORT_SERVER_MIN_RETENTION_BLOCKS + 1,
+            )),
+            storage_history: Some(PruneMode::Distance(
+                DEFAULT_EXPORT_SERVER_MIN_RETENTION_BLOCKS + 1,
+            )),
+            bodies_history: Some(PruneMode::Distance(
+                DEFAULT_EXPORT_SERVER_MIN_RETENTION_BLOCKS + 1,
+            )),
+            receipts: Some(PruneMode::Distance(DEFAULT_EXPORT_SERVER_MIN_RETENTION_BLOCKS + 1)),
             transaction_lookup: Some(PruneMode::Full),
             ..Default::default()
         };
-        assert!(loopback.validate_pruning(&distance).is_ok());
+        assert!(loopback.validate_pruning(&above_floor).is_ok());
+        let custom_floor = parse(&[
+            "--archive.export-server.listen",
+            "127.0.0.1:8561",
+            "--archive.export-server.min-retention-blocks",
+            "1000",
+        ])
+        .unwrap();
+        assert_eq!(custom_floor.archive_export_server_min_retention_blocks, 1_000);
+        assert!(custom_floor.validate_pruning(&too_short).is_ok());
         let full_storage =
             PruneModes { storage_history: Some(PruneMode::Full), ..Default::default() };
         assert!(loopback.validate_pruning(&full_storage).is_err());

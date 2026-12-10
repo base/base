@@ -800,14 +800,35 @@ async fn pruned_remote_node_serves_eth_data_and_state_via_standalone_reader() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pruned_node_serves_export_endpoint_for_standalone_writer_while_reading_archive() {
     tokio::time::timeout(E2E_TIMEOUT, async {
-        // 1. Prune safety: an export-server node refuses Full pruning at startup.
+        // 1. Prune safety: an export-server node refuses Full pruning and short prune distances
+        //    at or below --archive.export-server.min-retention-blocks at startup.
+        let chain_spec = Arc::new(BaseChainSpec::from_genesis(build_test_genesis()));
+        let too_short_args = ArchiveArgs {
+            export_server: ExportServerArgs {
+                archive_export_server_listen: Some("127.0.0.1:0".parse().unwrap()),
+                ..ExportServerArgs::default()
+            },
+            ..ArchiveArgs::default()
+        };
+        let short_err = TestHarness::builder()
+            .with_chain_spec(Arc::clone(&chain_spec))
+            .with_retention(short_retention())
+            .with_ext::<ArchiveExtension>(too_short_args)
+            .build()
+            .await
+            .expect_err("export-server node with distance <= min-retention-blocks must refuse");
+        assert!(
+            format!("{short_err:#}").contains("min-retention-blocks"),
+            "refusal must name min-retention-blocks: {short_err:#}"
+        );
+
         let mut full_prune = short_retention();
         full_prune.pruning.storage_history_distance = None;
         full_prune.pruning.storage_history_full = true;
-        let chain_spec = Arc::new(BaseChainSpec::from_genesis(build_test_genesis()));
         let bad_args = ArchiveArgs {
             export_server: ExportServerArgs {
                 archive_export_server_listen: Some("127.0.0.1:0".parse().unwrap()),
+                archive_export_server_min_retention_blocks: BLOCKS_PER_SEGMENT + 2,
                 ..ExportServerArgs::default()
             },
             ..ArchiveArgs::default()
@@ -866,6 +887,7 @@ async fn pruned_node_serves_export_endpoint_for_standalone_writer_while_reading_
         let mut combined_args = remote_archive_args(&reader_url, reader_token);
         combined_args.export_server = ExportServerArgs {
             archive_export_server_listen: Some(export_addr),
+            archive_export_server_min_retention_blocks: BLOCKS_PER_SEGMENT + 2,
             auth_token_override: Some(export_token.to_string()),
             ..ExportServerArgs::default()
         };
