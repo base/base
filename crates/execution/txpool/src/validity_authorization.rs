@@ -1,8 +1,9 @@
 //! Sender authorization for off-chain validity predicates.
 
 use alloy_consensus::Transaction;
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, Signature, U256};
 use alloy_sol_types::{SolStruct, eip712_domain};
+use reth_primitives_traits::SignerRecoverable;
 use reth_transaction_pool::PoolTransaction;
 
 use crate::{
@@ -52,22 +53,77 @@ impl ValidityAuthorization {
         mode: ValiditySignatureMode,
     ) -> Result<TransactionValidity, ValidityAuthorizationError> {
         mode.check(!sidecar.validity.is_empty(), sidecar.validity_signature.as_ref())?;
-        if mode != ValiditySignatureMode::Off
-            && let Some(signature) = &sidecar.validity_signature
-        {
-            let chain_id = tx.chain_id().ok_or(ValidityAuthorizationError::MissingChainId)?;
-            if signature.normalize_s().is_some() {
-                return Err(ValidityAuthorizationError::InvalidSignature);
-            }
-            let digest = Self::signing_hash(chain_id, *tx.hash(), &sidecar.validity);
-            let signer = signature
-                .recover_address_from_prehash(&digest)
-                .map_err(|_| ValidityAuthorizationError::InvalidSignature)?;
-            if signer != tx.sender() {
-                return Err(ValidityAuthorizationError::InvalidSignature);
-            }
-        }
+        Self::verify(tx, &sidecar.validity, sidecar.validity_signature.as_ref(), mode)?;
         Ok(sidecar)
+    }
+
+    /// Validates a sidecar at the builder insert RPC, where the sender is a wire field.
+    ///
+    /// `base_insertValidatedTransaction` carries a pre-recovered sender instead of the
+    /// envelope's own, so a signature that verifies against the wire sender proves only that
+    /// some key authorized these predicates, not the transaction's sender. Recover the sender
+    /// from the envelope and require it to match before trusting the wire claim. This costs one
+    /// extra ECDSA recovery on transactions that carry predicates, and nothing on the
+    /// predicate-free path.
+    ///
+    /// Rejections carry a stable low-cardinality reason via
+    /// [`ValidityAuthorizationError::as_label`].
+    pub fn validate_forwarded(
+        tx: &BasePooledTransaction,
+        mode: ValiditySignatureMode,
+    ) -> Result<(), ValidityAuthorizationError> {
+        mode.check(!tx.validity_conditions().is_empty(), tx.validity_signature().as_ref())?;
+        // `off` accepts unsigned sidecars, so it enforces nothing: return before paying for an
+        // envelope recovery and digest no rejection can follow from.
+        if mode == ValiditySignatureMode::Off {
+            return Ok(());
+        }
+        let Some(signature) = tx.validity_signature() else {
+            return Ok(());
+        };
+        let predicates: Vec<_> = tx.validity_conditions().submitted().cloned().collect();
+        // The signature must belong to the key that signed the envelope, not to the
+        // sender the forwarder claims.
+        let envelope_sender = tx
+            .consensus_ref()
+            .inner()
+            .recover_signer()
+            .map_err(|_| ValidityAuthorizationError::InvalidSignature)?;
+        if envelope_sender != tx.sender() {
+            return Err(ValidityAuthorizationError::InvalidSignature);
+        }
+        Self::verify(tx, &predicates, Some(&signature), mode)
+    }
+
+    /// Checks that `signature` authorizes `predicates` for `tx`'s sender.
+    ///
+    /// The digest binds the transaction's chain ID and complete signed transaction hash, so a
+    /// sidecar cannot be moved to another transaction or chain, and every predicate field, so
+    /// the authorized set cannot be edited. `tx.sender()` must already be the envelope sender.
+    fn verify(
+        tx: &BasePooledTransaction,
+        predicates: &[ValidityPredicate],
+        signature: Option<&Signature>,
+        mode: ValiditySignatureMode,
+    ) -> Result<(), ValidityAuthorizationError> {
+        if mode == ValiditySignatureMode::Off {
+            return Ok(());
+        }
+        let Some(signature) = signature else {
+            return Ok(());
+        };
+        let chain_id = tx.chain_id().ok_or(ValidityAuthorizationError::MissingChainId)?;
+        if signature.normalize_s().is_some() {
+            return Err(ValidityAuthorizationError::InvalidSignature);
+        }
+        let digest = Self::signing_hash(chain_id, *tx.hash(), predicates);
+        let signer = signature
+            .recover_address_from_prehash(&digest)
+            .map_err(|_| ValidityAuthorizationError::InvalidSignature)?;
+        if signer != tx.sender() {
+            return Err(ValidityAuthorizationError::InvalidSignature);
+        }
+        Ok(())
     }
 
     /// Returns the EIP-712 digest a sender must sign to authorize these predicates.
@@ -597,5 +653,56 @@ mod tests {
             verify(&tx, &predicates(), Some(&signature)),
             Err(ValidityAuthorizationError::MissingChainId)
         );
+    }
+
+    #[test]
+    fn forwarded_validation_rejects_a_wire_sender_the_envelope_did_not_sign() {
+        // A forwarder may send any `sender` field alongside a validly signed envelope. The
+        // sidecar signature is checked against the envelope's own sender, so a wire sender
+        // that disagrees is rejected even though the envelope itself is valid.
+        let envelope_signer = PrivateKeySigner::random();
+        let tx = transaction(&envelope_signer, 8453, 0);
+        let predicates = predicates();
+        let signature = sign(&envelope_signer, &tx, &predicates);
+        let configured = tx.clone().with_validity(TransactionValidity {
+            validity: predicates.clone(),
+            validity_signature: Some(signature),
+        });
+        assert_eq!(
+            ValidityAuthorization::validate_forwarded(&configured, ValiditySignatureMode::Required),
+            Ok(())
+        );
+        // The same authorized payload, re-labeled with another account as the sender. The
+        // builder rebuilds a pooled transaction from the forwarded sender exactly this way,
+        // so this is the shape a lying forwarder actually produces.
+        let forged = BasePooledTransaction::decode_2718_with_sender(
+            tx.encoded_2718().clone(),
+            PrivateKeySigner::random().address(),
+        )
+        .unwrap()
+        .with_validity(TransactionValidity {
+            validity: predicates,
+            validity_signature: Some(signature),
+        });
+        assert_eq!(
+            ValidityAuthorization::validate_forwarded(&forged, ValiditySignatureMode::Required),
+            Err(ValidityAuthorizationError::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn forwarded_validation_does_not_recover_signers_for_unpredicated_traffic() {
+        // Predicate-free transactions are the common case and must not pay an ECDSA
+        // recovery or any hashing on the builder insert path.
+        let signer = PrivateKeySigner::random();
+        let tx = transaction(&signer, 8453, 0);
+        assert!(tx.validity_conditions().is_empty());
+        for mode in [
+            ValiditySignatureMode::Off,
+            ValiditySignatureMode::VerifyIfPresent,
+            ValiditySignatureMode::Required,
+        ] {
+            assert_eq!(ValidityAuthorization::validate_forwarded(&tx, mode), Ok(()));
+        }
     }
 }
