@@ -1,4 +1,4 @@
-//! Helpers the mempool soak and benchmark share.
+//! Helpers of the mempool soak.
 
 use core::time::Duration;
 use std::collections::BTreeMap;
