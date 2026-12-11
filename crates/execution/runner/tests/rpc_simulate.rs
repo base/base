@@ -480,6 +480,46 @@ async fn simulation_ignores_pre_wipe_storage_for_withdrawals_root() -> eyre::Res
         assert_eq!(write_after_wipe[0]["calls"][0]["status"], "0x1");
         assert_ne!(write_after_wipe[0]["withdrawalsRoot"], empty_root);
         assert_ne!(write_after_wipe[0]["withdrawalsRoot"], base_root);
+
+        // The replacement persists for the rest of the request: a later block with no override must
+        // not fall back to the base block's pre-wipe storage.
+        let chained: Value = client
+            .request(
+                "eth_simulateV1",
+                json!([{
+                    "traceTransfers": trace_transfers,
+                    "blockStateCalls": [
+                        {
+                            "stateOverrides": {
+                                format!("{:#x}", Predeploys::L2_TO_L1_MESSAGE_PASSER): { "state": {} }
+                            }
+                        },
+                        { "calls": [{
+                            "from": Account::Alice.address(),
+                            "to": Predeploys::L2_TO_L1_MESSAGE_PASSER,
+                            "gas": "0x30d40",
+                            "input": sstore_calldata(7, 0x77),
+                        }] },
+                        {}
+                    ]
+                }, "latest"]),
+            )
+            .await?;
+        let chained = chained.as_array().unwrap();
+        assert_eq!(chained.len(), 3);
+        assert_eq!(chained[0]["withdrawalsRoot"], empty_root);
+        for block in &chained[1..] {
+            assert_ne!(block["withdrawalsRoot"], empty_root);
+            assert_ne!(block["withdrawalsRoot"], base_root);
+            assert_eq!(block["stateRoot"], json!(B256::ZERO));
+        }
+        // The trailing empty block carries block 2's write forward unchanged.
+        assert_eq!(chained[2]["withdrawalsRoot"], chained[1]["withdrawalsRoot"]);
+        // The post-wipe root matches the same write simulated from a clean wipe in one block.
+        assert_eq!(
+            chained[1]["withdrawalsRoot"], write_after_wipe[0]["withdrawalsRoot"],
+            "post-wipe write must produce the same root whether or not a block boundary intervenes"
+        );
     }
 
     Ok(())

@@ -69,7 +69,8 @@ fn ensure_base_fee_fits(overrides: Option<&BlockOverrides>) -> Result<(), EthApi
 /// An `eth_simulateV1` `stateOverrides` entry with `state` set replaces the account's whole
 /// storage: `apply_state_overrides` destroys the account and re-inserts only the listed slots. The
 /// pre-wipe trie therefore no longer applies, and only these slots plus anything written afterwards
-/// exist.
+/// exist. The bundle state spans the whole request, so once an entry replaces the storage every
+/// later simulated block still has the pre-wipe trie destroyed; the caller keeps this set.
 fn wiped_message_passer_slots(overrides: Option<&StateOverride>) -> Option<B256Map<U256>> {
     Some(
         overrides?
@@ -105,22 +106,22 @@ fn apply_executed_slots(slots: &mut B256Map<U256>, executed: HashedStorage) {
 /// to that block's hash), unchanged `L2ToL1MessagePasser` storage reuses it instead of walking the
 /// trie. When `wiped_slots` is set, a `stateOverrides` entry replaced the whole storage, so only
 /// those slots and later writes contribute and `inner`'s pre-wipe trie must be ignored.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SimulateStateProvider<P> {
     inner: P,
     base_withdrawals_root: Option<B256>,
-    wiped_slots: Option<B256Map<U256>>,
+    replaced_passer_storage: Option<B256Map<U256>>,
 }
 
 impl<P> SimulateStateProvider<P> {
     /// Wraps `inner`, reusing `base_withdrawals_root` for unmodified `L2ToL1MessagePasser` storage
-    /// and building the root from `wiped_slots` when a state override replaced that storage.
+    /// and building the root from `replaced_passer_storage` when a state override replaced it.
     pub const fn new(
         inner: P,
         base_withdrawals_root: Option<B256>,
-        wiped_slots: Option<B256Map<U256>>,
+        replaced_passer_storage: Option<B256Map<U256>>,
     ) -> Self {
-        Self { inner, base_withdrawals_root, wiped_slots }
+        Self { inner, base_withdrawals_root, replaced_passer_storage }
     }
 }
 
@@ -187,10 +188,10 @@ impl<P: StorageRootProvider> StorageRootProvider for SimulateStateProvider<P> {
         hashed_storage: HashedStorage,
     ) -> ProviderResult<B256> {
         if address == Predeploys::L2_TO_L1_MESSAGE_PASSER {
-            if let Some(wiped_slots) = &self.wiped_slots {
+            if let Some(replaced) = &self.replaced_passer_storage {
                 // The override replaced the whole storage, so `inner` still holds the pre-wipe trie
                 // and only these slots plus later writes may contribute.
-                let mut slots = wiped_slots.clone();
+                let mut slots = replaced.clone();
                 apply_executed_slots(&mut slots, hashed_storage);
                 return Ok(storage_root_unsorted(slots));
             }
@@ -355,6 +356,9 @@ where
 
             let mut blocks: Vec<SimulatedBlock<RpcBlock<Self::NetworkTypes>>> =
                 Vec::with_capacity(block_state_calls.len());
+            // The request shares one database across simulated blocks, so a `stateOverrides` entry
+            // that replaces `L2ToL1MessagePasser` storage keeps applying to every later block.
+            let mut replaced_passer_storage: Option<B256Map<U256>> = None;
 
             let call_gas_limit = this.call_gas_limit();
             let mut remaining_call_gas_limit = (call_gas_limit > 0).then_some(call_gas_limit);
@@ -419,11 +423,18 @@ where
                 }
                 // A `stateOverrides` entry with `state` set replaces the account's whole storage, so
                 // only slots re-inserted after that wipe exist and the pre-wipe trie must be ignored.
-                let wiped_slots = if block_is_pending {
-                    None
-                } else {
-                    wiped_message_passer_slots(state_overrides.as_ref())
-                };
+                // The state is shared across the request, so the replacement outlives the block that
+                // made it: later blocks keep the wiped storage and only add their own slots.
+                if let Some(replaced) = wiped_message_passer_slots(state_overrides.as_ref()) {
+                    let merged = replaced_passer_storage.get_or_insert_default();
+                    for (slot, value) in replaced {
+                        if value.is_zero() {
+                            merged.remove(&slot);
+                        } else {
+                            merged.insert(slot, value);
+                        }
+                    }
+                }
 
                 if let Some(ref state_overrides) = state_overrides {
                     apply_state_overrides(state_overrides.clone(), &mut db)
@@ -437,6 +448,11 @@ where
                     .context_for_next_block(&parent, attributes)
                     .map_err(RethError::other)
                     .map_err(Self::Error::from_eth_err)?;
+                let simulate_state_provider = SimulateStateProvider::new(
+                    &state_provider,
+                    base_withdrawals_root,
+                    replaced_passer_storage.clone(),
+                );
                 let map_err = |e: EthApiError| -> Self::Error {
                     e.as_simulate_error().map_or_else(
                         || Self::Error::from_eth_err(e),
@@ -473,11 +489,7 @@ where
                     } else {
                         simulate::execute_transactions(
                             builder,
-                            SimulateStateProvider::new(
-                                &state_provider,
-                                base_withdrawals_root,
-                                wiped_slots,
-                            ),
+                            &simulate_state_provider,
                             calls,
                             &mut remaining_call_gas_limit,
                             chain_id,
@@ -511,11 +523,7 @@ where
                     } else {
                         simulate::execute_transactions(
                             builder,
-                            SimulateStateProvider::new(
-                                &state_provider,
-                                base_withdrawals_root,
-                                wiped_slots,
-                            ),
+                            &simulate_state_provider,
                             calls,
                             &mut remaining_call_gas_limit,
                             chain_id,
@@ -1404,6 +1412,87 @@ mod tests {
             assert!(write_blocks[0].calls[0].status);
             assert_eq!(write_blocks[0].inner.header.withdrawals_root, Some(EMPTY_ROOT_HASH));
             assert_eq!(write_blocks[0].inner.header.state_root, B256::ZERO);
+        }
+    }
+
+    /// Builds an API whose parent block is post-Isthmus and whose message passer already holds
+    /// storage, so a replacement is distinguishable from the parent's own root.
+    async fn api_with_occupied_message_passer(
+        parent_root: B256,
+    ) -> (BaseEthApi<TestNode, TestRpcConvert>, B256) {
+        let chain_spec = BaseChainSpecBuilder::base_mainnet().isthmus_activated().build();
+        let parent_header = Header {
+            number: 1,
+            timestamp: 10,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(1),
+            withdrawals_root: Some(parent_root),
+            parent_beacon_block_root: Some(B256::ZERO),
+            ..Default::default()
+        };
+        let parent_sealed = SealedHeader::seal_slow(parent_header.clone());
+        let provider = MockEthProvider::<BasePrimitives>::new().with_chain_spec(chain_spec.clone());
+        provider.add_block(parent_sealed.hash(), Block::new(parent_header, BlockBody::default()));
+        // Minimal stub at L2ToL1MessagePasser: PUSH1 0x01 PUSH1 0x01 SSTORE
+        provider.add_account(
+            Predeploys::L2_TO_L1_MESSAGE_PASSER,
+            ExtendedAccount::new(1, U256::ZERO).with_bytecode(bytes!("6001600155")),
+        );
+        let api = test_api_with_provider(provider, chain_spec);
+        (api, parent_sealed.hash())
+    }
+
+    #[tokio::test]
+    async fn simulate_v1_keeps_replaced_message_passer_storage_across_blocks() {
+        let parent_root = B256::repeat_byte(0x42);
+        let (api, parent_hash) = api_with_occupied_message_passer(parent_root).await;
+
+        let wipe = StateOverride::from_iter([(
+            Predeploys::L2_TO_L1_MESSAGE_PASSER,
+            AccountOverride { state: Some(B256HashMap::default()), ..Default::default() },
+        )]);
+        let write_tx = BaseTransactionRequest::default()
+            .from(Address::repeat_byte(0xaa))
+            .to(Predeploys::L2_TO_L1_MESSAGE_PASSER)
+            .gas_limit(100_000);
+
+        for trace_transfers in [false, true] {
+            let blocks = api
+                .simulate_v1(
+                    SimulatePayload {
+                        block_state_calls: vec![
+                            // Block 1 empties the predeploy's storage.
+                            SimBlock { state_overrides: Some(wipe.clone()), ..Default::default() },
+                            // Block 2 carries no override but must still see the wiped storage.
+                            SimBlock { calls: vec![write_tx.clone()], ..Default::default() },
+                            // Block 3 likewise: the replacement persists for the whole request.
+                            SimBlock { calls: vec![write_tx.clone()], ..Default::default() },
+                        ],
+                        trace_transfers,
+                        validation: false,
+                        return_full_transactions: false,
+                    },
+                    Some(parent_hash.into()),
+                )
+                .await
+                .expect("chained simulation succeeds");
+
+            assert_eq!(blocks[0].inner.header.withdrawals_root, Some(EMPTY_ROOT_HASH));
+            // Later blocks' roots cover only the slots written since the wipe. The parent's own root
+            // would mean the pre-wipe storage leaked back in; the empty trie would mean the write
+            // was dropped.
+            assert!(blocks[0].calls.is_empty());
+            for block in &blocks[1..] {
+                assert!(block.calls[0].status);
+                assert_ne!(block.inner.header.withdrawals_root, Some(parent_root));
+                assert_ne!(block.inner.header.withdrawals_root, Some(EMPTY_ROOT_HASH));
+                assert_eq!(block.inner.header.state_root, B256::ZERO);
+            }
+            // The third block rewrites the same slot, so its root matches the second block's.
+            assert_eq!(
+                blocks[2].inner.header.withdrawals_root,
+                blocks[1].inner.header.withdrawals_root
+            );
         }
     }
 

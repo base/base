@@ -96,7 +96,6 @@ metrics = { workspace = true, optional = true }
 
 [dev-dependencies]
 rstest.workspace = true
-base-execution-consensus.workspace = true
 criterion.workspace = true
 tempfile.workspace = true
 reth-db-api.workspace = true

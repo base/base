@@ -25,12 +25,10 @@
 
 use alloy_primitives::{Address, B256, U256, keccak256, map::B256Map};
 use base_common_consensus::Predeploys;
-use base_execution_consensus::validation::isthmus;
 use base_execution_rpc::eth::SimulateStateProvider;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use reth_storage_api::{StorageRootProvider, errors::ProviderResult};
 use reth_trie_common::HashedStorage;
-use revm::{database::BundleState, state::AccountInfo};
 
 /// Provider whose storage root is a constant, so timings cover only the caller's own work.
 struct ConstantRootProvider;
@@ -74,46 +72,6 @@ fn slots(count: usize) -> (Vec<(U256, U256)>, HashedStorage) {
         plain.iter().map(|(slot, value)| (keccak256(B256::from(*slot)), *value)),
     );
     (plain, hashed)
-}
-
-/// Bundle state holding the predeploy's writes for a block.
-fn bundle_with_slots(plain: &[(U256, U256)]) -> BundleState {
-    let mut bundle = BundleState::default();
-    bundle.state.insert(
-        Predeploys::L2_TO_L1_MESSAGE_PASSER,
-        revm::database::BundleAccount::new(
-            Some(AccountInfo::default()),
-            Some(AccountInfo::default()),
-            plain
-                .iter()
-                .map(|(slot, value)| {
-                    (
-                        *slot,
-                        revm::database::states::plain_account::StorageSlot::new_changed(
-                            U256::ZERO,
-                            *value,
-                        ),
-                    )
-                })
-                .collect(),
-            revm::database::AccountStatus::Changed,
-        ),
-    );
-    bundle
-}
-
-/// The previous `isthmus::withdrawals_root`: hash every present value, ignoring account status.
-fn legacy_withdrawals_root(state_updates: &BundleState, provider: &ConstantRootProvider) -> B256 {
-    let hashed = state_updates
-        .state()
-        .get(&Predeploys::L2_TO_L1_MESSAGE_PASSER)
-        .map(|account| {
-            HashedStorage::from_plain_storage(
-                account.storage.iter().map(|(slot, value)| (slot, &value.present_value)),
-            )
-        })
-        .unwrap_or_default();
-    provider.storage_root(Predeploys::L2_TO_L1_MESSAGE_PASSER, hashed).unwrap()
 }
 
 fn bench_adapter_storage_root(c: &mut Criterion) {
@@ -174,42 +132,5 @@ fn bench_adapter_storage_root(c: &mut Criterion) {
     group.finish();
 }
 
-fn bench_isthmus_withdrawals_root(c: &mut Criterion) {
-    let mut group = c.benchmark_group("isthmus/withdrawals_root");
-    let provider = ConstantRootProvider;
-
-    for count in [1usize, PRODUCTION_SLOTS] {
-        let (plain, _) = slots(count);
-        let bundle = bundle_with_slots(&plain);
-
-        group.bench_with_input(BenchmarkId::new("current/withdrawals", count), &count, |b, _| {
-            b.iter(|| isthmus::withdrawals_root(&bundle, &provider).unwrap())
-        });
-        group.bench_with_input(BenchmarkId::new("legacy/withdrawals", count), &count, |b, _| {
-            b.iter(|| legacy_withdrawals_root(&bundle, &provider))
-        });
-    }
-
-    // A destroyed predeploy: the fix reports the empty trie without consulting the provider.
-    let mut destroyed = BundleState::default();
-    destroyed.state.insert(
-        Predeploys::L2_TO_L1_MESSAGE_PASSER,
-        revm::database::BundleAccount::new(
-            Some(AccountInfo::default()),
-            None,
-            Default::default(),
-            revm::database::AccountStatus::Destroyed,
-        ),
-    );
-    group.bench_function("current/destroyed", |b| {
-        b.iter(|| isthmus::withdrawals_root(&destroyed, &provider).unwrap())
-    });
-    group.bench_function("legacy/destroyed", |b| {
-        b.iter(|| legacy_withdrawals_root(&destroyed, &provider))
-    });
-
-    group.finish();
-}
-
-criterion_group!(benches, bench_adapter_storage_root, bench_isthmus_withdrawals_root);
+criterion_group!(benches, bench_adapter_storage_root);
 criterion_main!(benches);
