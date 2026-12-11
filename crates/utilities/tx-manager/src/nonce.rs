@@ -1,7 +1,7 @@
 //! Nonce allocation and tracking.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -31,21 +31,25 @@ struct NonceState {
     chain_nonce: u64,
     /// Unpublished nonces returned for reuse, reissued smallest-first.
     returned_nonces: BTreeSet<u64>,
-    /// Live unpublished leases (`nonce -> lease_id`).
+    /// Live unpublished [`NonceLease`] nonces.
     ///
-    /// On [`NonceManager::reset`], entries at or above `reserved_high_water`
-    /// are dropped so stale leases from before the reset cannot return a nonce
-    /// that a later generation has already reallocated. Entries below
-    /// `reserved_high_water` remain protected across resets and reorgs.
-    unpublished: BTreeMap<u64, u64>,
-    /// Monotonic identifier assigned to each issued [`NonceLease`].
-    next_lease_id: u64,
+    /// Preserved across [`NonceManager::reset`] because resetting the cache
+    /// cannot cancel an in-flight caller holding a live lease. `allocate` skips
+    /// nonces present in this set so no two live leases can ever share a nonce.
+    unpublished: BTreeSet<u64>,
+    /// Nonces committed after a [`NonceManager::reset`] (or ahead of a lowered
+    /// post-reorg cache) that the cached sequence has not yet passed.
+    ///
+    /// Prevents a post-reset `latest` fetch from reallocating a live lease that
+    /// finished publishing after `reset()` ran. Cleared on the next `reset()`
+    /// and drained automatically as allocations advance past each entry.
+    committed_ahead: BTreeSet<u64>,
 }
 
 impl NonceState {
     /// Allocates the next nonce (reissuing the smallest returned gap first)
     /// and records an unpublished lease for it.
-    fn allocate(&mut self, cached: u64, reserve: bool) -> Result<(u64, u64), TxManagerError> {
+    fn allocate(&mut self, cached: u64, reserve: bool) -> Result<u64, TxManagerError> {
         let effective = cached.max(self.reserved_high_water);
 
         // Drop returned nonces covered by the fresh sequence starting at `effective`.
@@ -53,6 +57,9 @@ impl NonceState {
         // intact so a later reorg or pending-tx eviction can still recover them.
         if self.returned_nonces.last().is_some_and(|&n| n >= effective) {
             self.returned_nonces.split_off(&effective);
+        }
+        if self.committed_ahead.first().is_some_and(|&n| n < effective) {
+            self.committed_ahead = self.committed_ahead.split_off(&effective);
         }
 
         let returned = (self.chain_nonce < effective)
@@ -72,10 +79,14 @@ impl NonceState {
                     "high-water mark advanced nonce past chain value",
                 );
             }
-            let next = effective.checked_add(1).ok_or(TxManagerError::NonceOverflow)?;
+            let mut candidate = effective;
+            while self.unpublished.contains(&candidate) || self.committed_ahead.remove(&candidate) {
+                candidate = candidate.checked_add(1).ok_or(TxManagerError::NonceOverflow)?;
+            }
+            let next = candidate.checked_add(1).ok_or(TxManagerError::NonceOverflow)?;
             self.nonce = Some(next);
-            debug!(nonce = effective, "nonce reserved");
-            effective
+            debug!(nonce = candidate, "nonce reserved");
+            candidate
         };
 
         if reserve {
@@ -83,35 +94,26 @@ impl NonceState {
             self.reserved_high_water = self.reserved_high_water.max(next);
         }
 
-        let lease_id = self.next_lease_id;
-        self.next_lease_id = self.next_lease_id.wrapping_add(1);
-        debug_assert!(
-            !self.unpublished.contains_key(&allocated),
-            "allocated nonce {allocated} already has a live unpublished lease",
-        );
-        self.unpublished.insert(allocated, lease_id);
+        let inserted = self.unpublished.insert(allocated);
+        debug_assert!(inserted, "allocated nonce {allocated} already has a live unpublished lease");
 
-        Ok((allocated, lease_id))
+        Ok(allocated)
     }
 
     /// Commits a live lease so it is no longer eligible to be returned.
-    fn commit(&mut self, nonce: u64, lease_id: u64) {
-        if self.unpublished.get(&nonce) == Some(&lease_id) {
-            self.unpublished.remove(&nonce);
-            debug!(nonce, "nonce committed");
-        } else {
-            debug!(nonce, "discarded stale committed nonce");
+    fn commit(&mut self, nonce: u64) {
+        let removed = self.unpublished.remove(&nonce);
+        debug_assert!(removed, "committed nonce {nonce} was not tracked as unpublished");
+        if nonce >= self.reserved_high_water && self.nonce.is_none_or(|next| nonce >= next) {
+            self.committed_ahead.insert(nonce);
         }
+        debug!(nonce, "nonce committed");
     }
 
-    /// Releases an unpublished lease back to the cache or reuse set if it is
-    /// still the active lease for `nonce`.
-    fn release(&mut self, nonce: u64, lease_id: u64) {
-        if self.unpublished.get(&nonce) != Some(&lease_id) {
-            debug!(nonce, "discarded stale released nonce");
-            return;
-        }
-        self.unpublished.remove(&nonce);
+    /// Releases an unpublished lease back to the cache or reuse set.
+    fn release(&mut self, nonce: u64) {
+        let removed = self.unpublished.remove(&nonce);
+        debug_assert!(removed, "released nonce {nonce} was not tracked as unpublished");
 
         if nonce.checked_add(1) == self.nonce
             && nonce >= self.reserved_high_water
@@ -119,14 +121,18 @@ impl NonceState {
         {
             self.nonce = Some(nonce);
             debug!(nonce, "nonce rolled back");
-        } else {
+        } else if nonce < self.reserved_high_water
+            || self.nonce.is_some_and(|next| nonce >= self.chain_nonce && nonce < next)
+        {
             self.returned_nonces.insert(nonce);
             debug!(nonce, "nonce returned for reuse");
+        } else {
+            debug!(nonce, "dropped uncached nonce");
         }
     }
 
-    /// Clears the cached nonce, bumps the generation, and surrenders nonces at
-    /// or above `reserved_high_water` to the next fresh chain fetch.
+    /// Clears the cached nonce, bumps the generation, and drops returned nonces
+    /// at or above `reserved_high_water` while preserving live unpublished leases.
     fn reset(&mut self) {
         self.nonce = None;
         self.generation = self.generation.wrapping_add(1);
@@ -134,9 +140,7 @@ impl NonceState {
         if self.returned_nonces.last().is_some_and(|&n| n >= high_water) {
             self.returned_nonces.split_off(&high_water);
         }
-        if self.unpublished.last_key_value().is_some_and(|(&n, _)| n >= high_water) {
-            self.unpublished.split_off(&high_water);
-        }
+        self.committed_ahead.clear();
     }
 }
 
@@ -250,12 +254,8 @@ where
             let generation = {
                 let mut state = self.lock_state();
                 if let Some(cached) = state.nonce {
-                    let (nonce, lease_id) = state.allocate(cached, reserve)?;
-                    return Ok(NonceLease {
-                        state: Some(Arc::clone(&self.inner)),
-                        nonce,
-                        lease_id,
-                    });
+                    let nonce = state.allocate(cached, reserve)?;
+                    return Ok(NonceLease { state: Some(Arc::clone(&self.inner)), nonce });
                 }
                 state.generation
             };
@@ -297,8 +297,8 @@ where
                 state.chain_nonce = fetched;
                 fetched
             });
-            let (nonce, lease_id) = state.allocate(cached, reserve)?;
-            return Ok(NonceLease { state: Some(Arc::clone(&self.inner)), nonce, lease_id });
+            let nonce = state.allocate(cached, reserve)?;
+            return Ok(NonceLease { state: Some(Arc::clone(&self.inner)), nonce });
         }
 
         warn!(attempts = Self::MAX_RETRY_ATTEMPTS, "nonce acquisition failed after max retries");
@@ -308,10 +308,10 @@ where
     /// Clears the cached nonce, forcing a fresh chain fetch on the next
     /// allocation.
     ///
-    /// Preserves the high-water mark from [`reserve_nonce`](Self::reserve_nonce)
-    /// and any unpublished leases or returned nonces strictly below it, while
-    /// surrendering nonces at or above the high-water mark to the next chain
-    /// fetch.
+    /// Preserves the high-water mark from [`reserve_nonce`](Self::reserve_nonce),
+    /// all live unpublished [`NonceLease`]s, and returned nonces strictly below
+    /// the high-water mark, while clearing cached fresh nonces and returned
+    /// nonces at or above the high-water mark for the next chain fetch.
     ///
     /// # Caution
     ///
@@ -337,7 +337,6 @@ where
 pub struct NonceLease {
     state: Option<Arc<Mutex<NonceState>>>,
     nonce: u64,
-    lease_id: u64,
 }
 
 impl NonceLease {
@@ -350,7 +349,7 @@ impl NonceLease {
     /// nonce value.
     pub fn commit(mut self) -> u64 {
         if let Some(state) = self.state.take() {
-            state.lock().unwrap_or_else(PoisonError::into_inner).commit(self.nonce, self.lease_id);
+            state.lock().unwrap_or_else(PoisonError::into_inner).commit(self.nonce);
         }
         self.nonce
     }
@@ -359,7 +358,7 @@ impl NonceLease {
 impl Drop for NonceLease {
     fn drop(&mut self) {
         if let Some(state) = self.state.take() {
-            state.lock().unwrap_or_else(PoisonError::into_inner).release(self.nonce, self.lease_id);
+            state.lock().unwrap_or_else(PoisonError::into_inner).release(self.nonce);
         }
     }
 }
@@ -408,6 +407,7 @@ mod tests {
         assert_eq!(state.chain_nonce, 0);
         assert!(state.returned_nonces.is_empty());
         assert!(state.unpublished.is_empty());
+        assert!(state.committed_ahead.is_empty());
     }
 
     #[tokio::test]
@@ -484,29 +484,97 @@ mod tests {
         l1.commit();
     }
 
+    /// `reset()` while a `next_nonce()` lease is still live must not hand its
+    /// nonce to a post-reset caller; if the pre-reset lease commits there is no
+    /// collision, and if it later drops its nonce is recovered without a gap.
+    #[rstest]
+    #[case::pre_reset_lease_commits(true)]
+    #[case::pre_reset_lease_drops(false)]
     #[tokio::test]
-    async fn late_drop_after_reset_does_not_duplicate_nonce() {
+    async fn reset_preserves_live_unpublished_lease_above_high_water(#[case] commit_live: bool) {
         let asserter = Asserter::new();
         asserter.push_success(&0u64);
         asserter.push_success(&0u64);
-        let provider = ProviderBuilder::new().connect_mocked_client(asserter);
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
         let manager = NonceManager::new(provider, Address::ZERO, Duration::from_secs(10));
 
-        let stale = manager.next_nonce().await.unwrap();
-        assert_eq!(stale.nonce(), 0);
+        let live = manager.next_nonce().await.unwrap();
+        assert_eq!(live.nonce(), 0);
 
         manager.reset().await;
 
         let fresh = manager.next_nonce().await.unwrap();
-        assert_eq!(fresh.nonce(), 0);
+        assert_eq!(fresh.nonce(), 1, "post-reset allocation must skip live unpublished nonce 0");
         fresh.commit();
 
-        // Late drop of pre-reset lease must be ignored instead of reissuing 0.
-        drop(stale);
-
+        if commit_live {
+            assert_eq!(live.commit(), 0);
+        } else {
+            drop(live);
+            let recovered = manager.next_nonce().await.unwrap();
+            assert_eq!(recovered.nonce(), 0, "dropping pre-reset lease must recover nonce 0");
+            recovered.commit();
+        }
         let next = manager.next_nonce().await.unwrap();
-        assert_eq!(next.nonce(), 1);
+        assert_eq!(next.nonce(), 2);
         next.commit();
+        assert!(asserter.read_q().is_empty());
+    }
+
+    /// If a live pre-reset lease finishes publishing and commits *after*
+    /// `reset()` but before the next chain fetch, the post-reset fetch (which
+    /// uses `latest` by default and has not seen the new mempool tx yet) must
+    /// still skip that committed nonce.
+    #[tokio::test]
+    async fn commit_after_reset_before_fetch_is_not_reallocated() {
+        let asserter = Asserter::new();
+        asserter.push_success(&0u64);
+        asserter.push_success(&0u64);
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+        let manager = NonceManager::new(provider, Address::ZERO, Duration::from_secs(10));
+
+        let l0 = manager.next_nonce().await.unwrap();
+        let l1 = manager.next_nonce().await.unwrap();
+        assert_eq!((l0.nonce(), l1.nonce()), (0, 1));
+
+        // Reset while both leases are still live; l1 then finishes publishing
+        // before the post-reset fetch observes it on chain.
+        manager.reset().await;
+        assert_eq!(l1.commit(), 1);
+
+        // Post-reset allocation must skip live l0 (0) and newly committed l1 (1).
+        assert_eq!(manager.next_nonce().await.unwrap().commit(), 2);
+
+        drop(l0);
+        assert_eq!(manager.next_nonce().await.unwrap().commit(), 0);
+        assert_eq!(manager.next_nonce().await.unwrap().commit(), 3);
+        assert!(asserter.read_q().is_empty());
+    }
+
+    /// When a reorg lowers `chain_nonce` below a live unpublished lease,
+    /// post-reset allocations must fill the lower nonces and skip only the
+    /// live lease rather than jumping past it.
+    #[tokio::test]
+    async fn reset_after_reorg_skips_only_live_unpublished_lease() {
+        let asserter = Asserter::new();
+        asserter.push_success(&3u64);
+        asserter.push_success(&1u64);
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+        let manager = NonceManager::new(provider, Address::ZERO, Duration::from_secs(10));
+
+        let live_3 = manager.next_nonce().await.unwrap();
+        assert_eq!(live_3.nonce(), 3);
+
+        manager.reset().await;
+
+        assert_eq!(manager.next_nonce().await.unwrap().commit(), 1);
+        assert_eq!(manager.next_nonce().await.unwrap().commit(), 2);
+        assert_eq!(manager.next_nonce().await.unwrap().commit(), 4);
+
+        drop(live_3);
+        assert_eq!(manager.next_nonce().await.unwrap().commit(), 3);
+        assert_eq!(manager.next_nonce().await.unwrap().commit(), 5);
+        assert!(asserter.read_q().is_empty());
     }
 
     #[tokio::test]
@@ -788,11 +856,12 @@ mod tests {
                 let manager = NonceManager::new(provider, Address::ZERO, Duration::from_secs(10));
 
                 let mut reserved_high_water: u64 = 0;
-                // Active nonces owned by either an unpublished lease or an
-                // unmined published tx: `nonce -> owner_token`.
-                let mut active_owners: BTreeMap<u64, u64> = BTreeMap::new();
-                let mut next_token: u64 = 0;
-                let mut live_unpublished: Vec<(NonceLease, u64)> = Vec::new();
+                // Live unpublished leases keyed by nonce; `reset()` must never
+                // allow a second lease for any nonce in this map.
+                let mut live_unpublished: BTreeMap<u64, NonceLease> = BTreeMap::new();
+                // Committed nonces that must not be reallocated in the current
+                // epoch (pruned above `reserved_high_water` on `Reset`).
+                let mut committed_active: BTreeSet<u64> = BTreeSet::new();
                 let mut published: BTreeSet<u64> = BTreeSet::new();
 
                 for op in ops {
@@ -801,20 +870,25 @@ mod tests {
                             let lease = manager.next_nonce().await.unwrap();
                             let n = lease.nonce();
                             assert!(
-                                !active_owners.contains_key(&n),
-                                "duplicate active lease for nonce {n}",
+                                !live_unpublished.contains_key(&n),
+                                "duplicate live unpublished lease for nonce {n}",
                             );
-                            let token = next_token;
-                            next_token += 1;
-                            active_owners.insert(n, token);
-                            live_unpublished.push((lease, token));
+                            assert!(
+                                !committed_active.contains(&n),
+                                "reallocated active committed nonce {n}",
+                            );
+                            live_unpublished.insert(n, lease);
                         }
                         NonceOp::SendDropImmediately => {
                             let lease = manager.next_nonce().await.unwrap();
                             let n = lease.nonce();
                             assert!(
-                                !active_owners.contains_key(&n),
-                                "duplicate active lease on dropped nonce {n}",
+                                !live_unpublished.contains_key(&n),
+                                "duplicate live unpublished lease on dropped nonce {n}",
+                            );
+                            assert!(
+                                !committed_active.contains(&n),
+                                "reallocated active committed nonce on drop {n}",
                             );
                             drop(lease);
                         }
@@ -822,36 +896,44 @@ mod tests {
                             let lease = manager.reserve_nonce().await.unwrap();
                             let n = lease.nonce();
                             assert!(
-                                !active_owners.contains_key(&n),
-                                "duplicate active lease for reserved nonce {n}",
+                                !live_unpublished.contains_key(&n),
+                                "duplicate live unpublished lease for reserved nonce {n}",
+                            );
+                            assert!(
+                                !committed_active.contains(&n),
+                                "reallocated active committed nonce for reserve {n}",
                             );
                             reserved_high_water = reserved_high_water.max(n + 1);
-                            let token = next_token;
-                            next_token += 1;
-                            active_owners.insert(n, token);
-                            live_unpublished.push((lease, token));
+                            live_unpublished.insert(n, lease);
                         }
                         NonceOp::Publish(idx) => {
                             if !live_unpublished.is_empty() {
                                 let i = idx % live_unpublished.len();
-                                let (lease, _token) = live_unpublished.swap_remove(i);
-                                published.insert(lease.commit());
+                                let n = *live_unpublished.keys().nth(i).unwrap();
+                                let lease = live_unpublished.remove(&n).unwrap();
+                                let committed = lease.commit();
+                                assert_eq!(committed, n);
+                                assert!(
+                                    committed_active.insert(committed),
+                                    "duplicate publish for active nonce {committed}",
+                                );
+                                published.insert(committed);
                             }
                         }
                         NonceOp::DropUnpublished(idx) => {
                             if !live_unpublished.is_empty() {
                                 let i = idx % live_unpublished.len();
-                                let (lease, token) = live_unpublished.swap_remove(i);
-                                let n = lease.nonce();
-                                if active_owners.get(&n) == Some(&token) {
-                                    active_owners.remove(&n);
-                                }
+                                let n = *live_unpublished.keys().nth(i).unwrap();
+                                let lease = live_unpublished.remove(&n).unwrap();
                                 drop(lease);
                             }
                         }
                         NonceOp::Reset => {
                             manager.reset().await;
-                            active_owners.retain(|&n, _| n < reserved_high_water);
+                            // Reset may only surrender already-committed nonces at or
+                            // above `reserved_high_water`; live unpublished leases stay
+                            // exclusively owned until committed or dropped.
+                            committed_active.retain(|&n| n < reserved_high_water);
                         }
                         NonceOp::MineSequential => {
                             let cur = chain_nonce.load(Ordering::SeqCst);
@@ -872,18 +954,12 @@ mod tests {
                     }
                 }
 
-                for (lease, token) in live_unpublished {
-                    let n = lease.nonce();
-                    if active_owners.get(&n) == Some(&token) {
-                        active_owners.remove(&n);
-                    }
-                    drop(lease);
-                }
+                live_unpublished.clear();
 
                 // Reset once so the manager observes the latest `chain_nonce`
                 // (e.g. after a reorg).
                 manager.reset().await;
-                active_owners.retain(|&n, _| n < reserved_high_water);
+                committed_active.retain(|&n| n < reserved_high_water);
 
                 let cur_chain = chain_nonce.load(Ordering::SeqCst);
                 let mut expected_below_hw: BTreeSet<u64> = (cur_chain..reserved_high_water)
@@ -896,7 +972,7 @@ mod tests {
                     let n = manager.next_nonce().await.unwrap().commit();
                     assert!(drained.insert(n), "drain reissued duplicate nonce {n}");
                     assert!(
-                        !active_owners.contains_key(&n),
+                        !committed_active.contains(&n),
                         "drain reissued active published nonce {n}",
                     );
                     expected_below_hw.remove(&n);

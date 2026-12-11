@@ -589,6 +589,48 @@ async fn send_drop_during_signing_rolls_back_nonce() {
     assert_eq!(next.nonce(), 0, "mid-signing drop must roll back nonce 0");
 }
 
+/// Calling `reset()` while `send()` is awaiting signing must not hand its live
+/// nonce to a concurrent caller; dropping the in-flight send afterward recovers
+/// nonce 0 cleanly.
+#[tokio::test]
+async fn reset_during_signing_does_not_duplicate_live_nonce() {
+    let (provider, _, anvil) = setup_anvil();
+    let entered = Arc::new(Notify::new());
+    let wallet = EthereumWallet::from(HangingSigner {
+        address: anvil.addresses()[0],
+        entered: Arc::clone(&entered),
+    });
+    let manager = SimpleTxManager::from_wallet(
+        provider,
+        wallet,
+        fast_send_config(),
+        anvil.chain_id(),
+        Arc::new(NoopTxMetrics),
+    )
+    .await
+    .expect("should create manager");
+
+    let mut in_flight = Box::pin(manager.send(simple_tx_candidate()));
+    tokio::select! {
+        biased;
+        res = &mut in_flight => {
+            panic!("hanging signer should not resolve, got {res:?}");
+        }
+        () = entered.notified() => {}
+    }
+
+    manager.nonce_manager().reset().await;
+
+    let concurrent = manager.nonce_manager().next_nonce().await.expect("should get nonce");
+    assert_eq!(concurrent.nonce(), 1, "reset must not duplicate live signing nonce 0");
+    concurrent.commit();
+
+    drop(in_flight);
+    let recovered = manager.nonce_manager().next_nonce().await.expect("should recover nonce 0");
+    assert_eq!(recovered.nonce(), 0, "dropping in-flight send must recover nonce 0");
+    recovered.commit();
+}
+
 /// Dropping `send()` during a `NonceTooHigh` retry sleep returns its nonce
 /// without rewinding a concurrent `send()` that holds a higher nonce.
 #[tokio::test]
