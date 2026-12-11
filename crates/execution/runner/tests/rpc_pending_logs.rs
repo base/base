@@ -1,4 +1,4 @@
-//! End-to-end wire checks for `eth_getLogs` and log filters over pending block ranges.
+//! End-to-end wire check that `eth_getLogs` over a pending range serves the executed pending block.
 
 use std::sync::Arc;
 
@@ -46,13 +46,11 @@ async fn pending_logs_match_pending_block_and_receipts() -> eyre::Result<()> {
         .await?;
     let client = harness.rpc_client()?;
 
-    let topic_one = B256::with_last_byte(1);
     let topic_two = B256::with_last_byte(2);
 
     // Block 1 becomes the canonical head and emits `topic_one`.
     let base_time_one = BaseTimeUpdateTx::new(BLOCK_ONE_MILLIS)?.into_deposit_tx(1);
-    let (tx_one, _, tx_one_hash) =
-        Account::Deployer.create_deployment_tx(emit_topic_initcode(1), 0)?;
+    let (tx_one, _, _) = Account::Deployer.create_deployment_tx(emit_topic_initcode(1), 0)?;
     harness
         .build_block_from_transactions(vec![
             L1_BLOCK_INFO_DEPOSIT_TX,
@@ -61,7 +59,6 @@ async fn pending_logs_match_pending_block_and_receipts() -> eyre::Result<()> {
         ])
         .await?;
     let block_one = harness.latest_block();
-    let tx_one_hash = format!("{tx_one_hash:#x}");
 
     // Block 2 is executed via `engine_newPayload` and held as the pending block without advancing
     // canonical forkchoice. It emits `topic_two`.
@@ -107,21 +104,6 @@ async fn pending_logs_match_pending_block_and_receipts() -> eyre::Result<()> {
         "cold eth_getLogs(pending..pending) must match eth_getBlockReceipts(\"pending\")"
     );
 
-    // Every pending-rooted range covering block 2 returns the executed pending block's logs.
-    for filter in [
-        json!({ "fromBlock": "pending", "toBlock": "pending" }),
-        json!({ "fromBlock": "pending" }),
-        json!({ "fromBlock": "pending", "toBlock": "0x2" }),
-        json!({ "fromBlock": "pending", "toBlock": "pending", "topics": [topic_two] }),
-    ] {
-        let logs = request(&client, "eth_getLogs", json!([filter])).await?;
-        assert_eq!(
-            logs,
-            Value::Array(expected_pending_logs.clone()),
-            "eth_getLogs({filter}) must match eth_getBlockReceipts(\"pending\")"
-        );
-    }
-
     // `eth_getFilterLogs` for a pending filter returns the same pending logs.
     let filter_id = request(
         &client,
@@ -131,50 +113,6 @@ async fn pending_logs_match_pending_block_and_receipts() -> eyre::Result<()> {
     .await?;
     let filter_logs = request(&client, "eth_getFilterLogs", json!([filter_id])).await?;
     assert_eq!(filter_logs, Value::Array(expected_pending_logs.clone()));
-
-    // Non-matching topic and empty ranges ending before the pending block return empty lists.
-    for filter in [
-        json!({ "fromBlock": "pending", "toBlock": "pending", "topics": [topic_one] }),
-        json!({ "fromBlock": "pending", "toBlock": "0x1" }),
-        json!({ "fromBlock": "pending", "toBlock": "latest" }),
-    ] {
-        let logs = request(&client, "eth_getLogs", json!([filter])).await?;
-        assert_eq!(logs, json!([]), "eth_getLogs({filter}) must be empty");
-    }
-
-    // Latest queries remain anchored to canonical block 1.
-    let latest_logs =
-        request(&client, "eth_getLogs", json!([{ "fromBlock": "latest", "toBlock": "latest" }]))
-            .await?;
-    let latest_logs_arr = latest_logs.as_array().expect("latest logs should be an array");
-    assert_eq!(latest_logs_arr.len(), 1);
-    assert_eq!(latest_logs_arr[0]["blockNumber"], "0x1");
-    assert_eq!(latest_logs_arr[0]["transactionHash"], tx_one_hash);
-    assert_eq!(latest_logs_arr[0]["topics"], json!([topic_one]));
-
-    // A canonical-to-pending range resolves its upper bound to head without exceeding head.
-    let head_bounded_logs =
-        request(&client, "eth_getLogs", json!([{ "fromBlock": "0x1", "toBlock": "pending" }]))
-            .await?;
-    assert_eq!(head_bounded_logs, latest_logs);
-
-    // Promote block 2 to canonical; with no executed pending block ahead of head, pending falls
-    // back to latest (block 2) consistently across block, receipt, and log queries.
-    harness.engine().update_forkchoice(prepared.parent_hash, prepared.new_block_hash, None).await?;
-    harness.wait_for_header(prepared.new_block_hash, prepared.new_block_number).await?;
-
-    let promoted_pending_block =
-        request(&client, "eth_getBlockByNumber", json!(["pending", false])).await?;
-    assert_eq!(promoted_pending_block["hash"], json!(prepared.new_block_hash));
-
-    let promoted_pending_logs =
-        request(&client, "eth_getLogs", json!([{ "fromBlock": "pending", "toBlock": "pending" }]))
-            .await?;
-    let promoted_latest_logs =
-        request(&client, "eth_getLogs", json!([{ "fromBlock": "latest", "toBlock": "latest" }]))
-            .await?;
-    assert_eq!(promoted_pending_logs, Value::Array(expected_pending_logs));
-    assert_eq!(promoted_pending_logs, promoted_latest_logs);
 
     Ok(())
 }

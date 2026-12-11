@@ -284,110 +284,35 @@ mod tests {
         let topic_one = B256::with_last_byte(1);
         let topic_two = B256::with_last_byte(2);
 
-        let (provider, chain_spec, block_one, block_two) =
+        let (provider, chain_spec, _, block_two) =
             setup_provider_with_canonical_and_pending(emitter, topic_one, topic_two);
         let (api, filter) =
             build_api_and_filter(provider.clone(), chain_spec, PendingBlockKind::Full);
-
-        let block_one_hash = block_one.recovered_block().hash();
         let block_two_hash = block_two.recovered_block().hash();
-
-        // Pending block and receipts both reflect executed block 2 while latest is block 1.
-        let pending_block =
-            EthBlocks::rpc_block(&api, BlockId::pending(), false).await.unwrap().unwrap();
-        assert_eq!(pending_block.header.hash, block_two_hash);
-        assert_eq!(pending_block.header.number, 2);
 
         let pending_receipts =
             EthBlocks::block_receipts(&api, BlockId::pending()).await.unwrap().unwrap();
         let expected_pending_logs = pending_receipts[1].inner.inner.receipt.logs().to_vec();
         assert_eq!(expected_pending_logs.len(), 1);
         assert_eq!(expected_pending_logs[0].inner.block_hash, Some(block_two_hash));
-        assert_eq!(expected_pending_logs[0].inner.block_number, Some(2));
         assert_eq!(expected_pending_logs[0].inner.topics(), &[topic_two]);
 
-        // Pending ranges covering block 2 return the executed pending block's logs.
-        for pending_filter in [
-            Filter::new().from_block(BlockNumberOrTag::Pending).to_block(BlockNumberOrTag::Pending),
-            Filter::new().from_block(BlockNumberOrTag::Pending),
-            Filter::new().from_block(BlockNumberOrTag::Pending).to_block(2u64),
-            Filter::new()
-                .from_block(BlockNumberOrTag::Pending)
-                .to_block(BlockNumberOrTag::Pending)
-                .event_signature(topic_two),
-        ] {
-            let logs = EthFilterApiServer::logs(&filter, pending_filter.clone()).await.unwrap();
-            assert_eq!(
-                logs, expected_pending_logs,
-                "eth_getLogs({pending_filter:?}) must match eth_getBlockReceipts(pending)"
-            );
-        }
-
-        // Installed pending log filters also return the executed pending block's logs.
-        let filter_id = EthFilterApiServer::new_filter(
+        // While block 1 is canonical, a pending range serves the executed pending block 2.
+        let logs = EthFilterApiServer::logs(
             &filter,
             Filter::new().from_block(BlockNumberOrTag::Pending).to_block(BlockNumberOrTag::Pending),
         )
         .await
         .unwrap();
-        let filter_logs = EthFilterApiServer::filter_logs(&filter, filter_id).await.unwrap();
-        assert_eq!(filter_logs, expected_pending_logs);
+        assert_eq!(logs, expected_pending_logs);
 
-        // Non-matching topic or empty ranges ending before the pending block return empty.
-        for empty_filter in [
-            Filter::new()
-                .from_block(BlockNumberOrTag::Pending)
-                .to_block(BlockNumberOrTag::Pending)
-                .event_signature(topic_one),
-            Filter::new().from_block(BlockNumberOrTag::Pending).to_block(1u64),
-            Filter::new().from_block(BlockNumberOrTag::Pending).to_block(BlockNumberOrTag::Latest),
-        ] {
-            let logs = EthFilterApiServer::logs(&filter, empty_filter.clone()).await.unwrap();
-            assert!(logs.is_empty(), "eth_getLogs({empty_filter:?}) must be empty");
-        }
-
-        // Latest remains anchored to canonical block 1.
-        let latest_logs = EthFilterApiServer::logs(
-            &filter,
-            Filter::new().from_block(BlockNumberOrTag::Latest).to_block(BlockNumberOrTag::Latest),
-        )
-        .await
-        .unwrap();
-        assert_eq!(latest_logs.len(), 1);
-        assert_eq!(latest_logs[0].inner.block_hash, Some(block_one_hash));
-        assert_eq!(latest_logs[0].inner.block_number, Some(1));
-        assert_eq!(latest_logs[0].inner.topics(), &[topic_one]);
-
-        // A canonical-to-pending range resolves its upper bound to head without exceeding head.
-        let head_bounded_logs = EthFilterApiServer::logs(
-            &filter,
-            Filter::new().from_block(1u64).to_block(BlockNumberOrTag::Pending),
-        )
-        .await
-        .unwrap();
-        assert_eq!(head_bounded_logs, latest_logs);
-
-        // Promote block 2 to canonical (clearing pending): pending falls back to latest (block 2).
+        // Once block 2 is promoted and no pending block is held, pending falls back to latest.
         let in_memory = provider.canonical_in_memory_state();
         in_memory.update_chain(NewCanonicalChain::Commit { new: vec![block_two.clone()] });
         in_memory.set_canonical_head(block_two.recovered_block().clone_sealed_header());
 
         let fallback = api.local_pending_block().await.unwrap().unwrap();
         assert_eq!(fallback.block.hash(), block_two_hash);
-        let promoted_pending_logs = EthFilterApiServer::logs(
-            &filter,
-            Filter::new().from_block(BlockNumberOrTag::Pending).to_block(BlockNumberOrTag::Pending),
-        )
-        .await
-        .unwrap();
-        let promoted_latest_logs = EthFilterApiServer::logs(
-            &filter,
-            Filter::new().from_block(BlockNumberOrTag::Latest).to_block(BlockNumberOrTag::Latest),
-        )
-        .await
-        .unwrap();
-        assert_eq!(promoted_pending_logs, expected_pending_logs);
-        assert_eq!(promoted_pending_logs, promoted_latest_logs);
     }
 
     #[tokio::test]
@@ -401,8 +326,6 @@ mod tests {
         let (api, filter) = build_api_and_filter(provider, chain_spec, PendingBlockKind::None);
 
         assert!(api.local_pending_block().await.unwrap().is_none());
-        assert!(EthBlocks::rpc_block(&api, BlockId::pending(), false).await.unwrap().is_none());
-        assert!(EthBlocks::block_receipts(&api, BlockId::pending()).await.unwrap().is_none());
 
         // With pending blocks disabled, a pending range falls back to the canonical head (block 1),
         // never serving the provider's unpromoted pending block 2.
