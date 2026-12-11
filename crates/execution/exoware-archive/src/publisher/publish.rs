@@ -83,9 +83,16 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
             let load = next_load
                 .take()
                 .unwrap_or_else(|| self.spawn_load(first, last, expected_parent, slot.clone()));
-            let blocks =
-                Self::await_batch_load(load, segment, first, first_block, anchor, initial_parent)
-                    .await?;
+            let blocks = Self::await_batch_load(
+                load,
+                segment,
+                first,
+                first_block,
+                anchor,
+                initial_parent,
+                self.source.verifies_blocks_on_load(),
+            )
+            .await?;
             if loading == BatchLoading::Prefetch
                 && let Some(&(next_first, next_last)) = batches.peek()
             {
@@ -141,7 +148,8 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
     }
 
     /// Joins a batch load handle, distinguishing stored-predecessor linkage mismatches
-    /// (`LinkageQuarantined`) from intra-segment chain breaks (`InvalidBlock`).
+    /// (`LinkageQuarantined`), retryable remote intra-segment batch mismatches (`Store`), and
+    /// local chain breaks (`InvalidBlock`).
     async fn await_batch_load(
         load: JoinHandle<Result<Vec<BlockData>, ArchiveError>>,
         segment: u64,
@@ -149,6 +157,7 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
         first_block: u64,
         anchor: RowAnchor,
         initial_parent: Option<B256>,
+        remote_verified: bool,
     ) -> Result<Vec<BlockData>, ArchiveError> {
         match load.await.map_err(|e| ArchiveError::Local {
             reason: format!("segment build task failed: {e}"),
@@ -164,6 +173,19 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
                         predecessor_hash,
                         parent_hash,
                     });
+                }
+                if remote_verified && first > first_block {
+                    // With `quorum == 1`, a forged earlier batch in this uncommitted segment can
+                    // make honest peers disagree on the next batch's `expected_parent`. Discard
+                    // the uncommitted segment and retry instead of permanently halting export.
+                    return Err(ArchiveError::store(
+                        "linkage",
+                        format!(
+                            "intra-segment batch at block {first} disagreed with prior batch tail \
+                             {predecessor_hash} (got {parent_hash}); retrying uncommitted segment \
+                             {segment}"
+                        ),
+                    ));
                 }
                 Err(ArchiveError::InvalidBlock {
                     block: first,

@@ -9,6 +9,9 @@
 //! - [`mod@pool`]: [`RemoteBlockSource`] upstream pool management, failure cooldowns, non-blocking
 //!   `FuturesUnordered` status/finalized/availability probes, startup chain-identity checks, and
 //!   multi-node `--quorum` header agreement.
+//! - [`mod@fetch`]: cryptographic batch verification, peer-first failover, automatic
+//!   `LimitExceeded` bisection, intra-batch parent-mismatch recovery, and [`crate::BlockSource`]
+//!   implementation.
 
 use std::time::Duration;
 
@@ -17,6 +20,9 @@ pub use client::ExportHttpClient;
 
 mod pool;
 pub use pool::{QuorumHeaderProbe, RemoteBlockSource, RemoteBlockSourceOptions, UpstreamNode};
+
+mod fetch;
+pub use fetch::ChunkAttempts;
 
 /// Default per-request timeout when fetching blocks or status from an upstream full node.
 pub const DEFAULT_EXPORT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
