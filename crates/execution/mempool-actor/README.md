@@ -24,43 +24,44 @@ the change that replaced it.
   the message in progress: one batch of admissions or rechecks (at most 100 transactions), or
   the blocks to apply. It never waits on I/O: blocks come from the node's
   memory, state is read by the workers.
-- **Check workers.** `Mempool::submit` first answers `Held` at once for a transaction the
-  read table holds with the same validity predicates, so a resubmission, a reload from a replica
-  or a replay costs a hash lookup. The pool refuses the same bytes with other predicates for
-  now: the pooled copy keeps its own. It queues the rest in batches for the workers. The queue has no bound of its own: each
-  caller waits for its verdicts before it submits more, so that wait is its back-pressure. A
-  worker checks a batch at the pool's head, sends the checked transactions to
-  the actor, and rechecks (at most twice) those the actor answers `Stale` because its head
-  moved meanwhile. Each worker has one batch in flight, so the admission queue is bounded by
-  the number of workers. The workers also recheck pool transactions for the actor, and send
-  each result back to it whatever it is.
+- **Check workers.** `Mempool::submit` first answers `Held` at once for a transaction the read
+  table holds with the same validity predicates, so a resubmission, a reload from a replica or
+  a replay costs a hash lookup. The pool refuses the same bytes with other predicates for now:
+  the pooled copy keeps its own. It queues the rest in batches for the workers. The queue has
+  no bound of its own: each caller waits for its verdicts before it submits more, so that wait
+  is its back-pressure. A worker checks a batch at the pool's head, sends the checked
+  transactions to the actor, and rechecks (at most twice) those the actor answers `Stale`
+  because its head moved meanwhile. Each worker has one batch in flight, so the admission queue
+  is bounded by the number of workers. The workers also recheck pool transactions for the
+  actor, and send each result back to it whatever it is.
 - **Chain.** Blocks are pulled, not pushed. On `Mempool::build(parent)` or a
   `Mempool::chain_changed` wake-up, which carries nothing, the actor walks parent links from the
   target to a block it applied, rewinds the blocks the target abandons and applies the missing
   ones. It keeps its own last 64 blocks, since the node drops abandoned ones, and rechecks
-  the pooled transactions an abandoned block included or whose replay slot it consumed.
-- **Recheck.** A transaction is rechecked, on the workers, when code lands on its
-  sender's account, when a fork activation changes the rules, or when a reorg or a resync takes
-  it out of the pool. The pool drops it meanwhile, and it returns as a new arrival unless its
-  check refuses it. A walk longer than 64 blocks, or through a block the node no
-  longer holds, resyncs: the pool drops everything, starts again at the new head, and rechecks
-  every transaction it held or that an applied block consumed. A batch checked at a head the
-  pool has left is rechecked at once, whatever its results: a refusal counts only at the
-  pool's head. Like a submission, it is rechecked at most twice; then it is lost, journaled
-  as such, and a resend checks it afresh. Builds meanwhile read the pool as it is, at their parent, so the first block
-  after a reorg lacks the transactions the abandoned blocks included, and the next one has
-  them. Checking them on the actor before that build would put state reads on the thread
-  every pool input waits on, for a one-block delay in a rare event.
+  the pooled transactions an abandoned block included, expired, or whose replay slot it
+  consumed.
+- **Recheck.** A transaction is rechecked, on the workers, when code lands on its sender's
+  account, when a fork activation changes the rules, or when a reorg or a resync takes it out
+  of the pool. The pool drops it meanwhile, and it returns as a new arrival unless its check
+  refuses it. A walk longer than 64 blocks, or through a block the node no longer holds,
+  resyncs: the pool drops everything, starts again at the new head, and rechecks every
+  transaction it held or that an applied block included, expired or consumed. A batch checked
+  at a head the pool has left is rechecked at once, whatever its results: a refusal counts only
+  at the pool's head. Like a submission, it is rechecked at most twice. Then it is lost,
+  journaled as such, and a resend checks it afresh. Builds meanwhile read the pool as it is, at
+  their parent, so the first block after a reorg lacks the transactions the abandoned blocks
+  included, and the next one has them. Checking them on the actor before that build would put
+  state reads on the thread every pool input waits on, for a one-block delay in a rare event.
 - **Build.** `Mempool::build(parent, attributes)` moves the pool to `parent` and returns its
   Ready transactions, best first, each with its standing, lane and conditions on state. While
   the block executes, the builder takes `Mempool::wakeables(key, parent)` on its first write to
   `key`: the lanes' first Parked transactions that a write to `key` can make Ready, each with
   the truth of its conditions at the pool's head, served only to a build on that head.
-  `KeyWakeables::wake` returns each at most once per build. A build ends with one `Mempool::report`,
-  filed at its parent if the pool is still there, before any build or block queued when it
-  arrives (one already in progress does not wait for it): the pool removes the transactions
-  it rejected, and stops waking its false wakes, those it woke whose conditions did not hold,
-  until they have been Ready at a head.
+  `KeyWakeables::wake` returns each at most once per build. A build ends with one
+  `Mempool::report`, filed at its parent if the pool is still there, before any build or block
+  queued when it arrives (one already in progress does not wait for it): the pool removes the
+  transactions it rejected, and stops waking its false wakes, those it woke whose conditions
+  did not hold, until they have been Ready at a head.
 - **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a
   table only the actor writes, from the pool's effects, before it answers an admission.
   `Mempool::page` reads it for a replica that reloads this pool: transactions by hash, until a

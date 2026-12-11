@@ -5,7 +5,7 @@ use std::{collections::VecDeque, slice, sync::Arc};
 use base_mempool::{
     Admission, Alert, AuditError, Config, Effects, Env, Final, Pool, Removal, Status,
 };
-use base_mempool_check::{CheckError, CheckFinal, PooledTx};
+use base_mempool_check::{CheckError, CheckFinal, PooledTx, ValidityError};
 use tracing::{error, info, warn};
 
 use crate::{
@@ -13,14 +13,15 @@ use crate::{
     PoolJournal, Rechecked, Report, Shared, Worker,
 };
 
-/// A block the pool applied, with the pooled transactions it removed by consuming their replay
-/// slot, which a reorg that abandons it rechecks.
+/// A block the pool applied, with the pooled transactions it included, consumed or expired, which
+/// a reorg that abandons it rechecks.
 #[derive(Debug)]
 pub struct Applied {
     /// The block.
     pub block: Arc<ChainBlock>,
-    /// The pooled transactions it included or whose replay slot it consumed.
-    pub consumed: Vec<Arc<PooledTx>>,
+    /// The pooled transactions it removed that a reorg abandoning it rechecks: those it
+    /// included, whose replay slot it consumed, or that it expired.
+    pub removed: Vec<Arc<PooledTx>>,
 }
 
 /// Where a walk from a target block back to the pool's blocks ended.
@@ -60,7 +61,7 @@ impl Actor {
     /// An empty pool at `head`.
     pub fn new(shared: Arc<Shared>, config: Config, head: Arc<ChainBlock>) -> Self {
         let pool = Pool::new(config, head.block().id, *head.env());
-        let ring = VecDeque::from([Applied { block: head, consumed: Vec::new() }]);
+        let ring = VecDeque::from([Applied { block: head, removed: Vec::new() }]);
         Self { shared, pool, ring, rechecks: Vec::new() }
     }
 
@@ -183,7 +184,8 @@ impl Actor {
     /// journaled as such, and a resend checks it afresh. A failed state read loses the transactions
     /// it concerns, journaled as such: the node serves state at its head, so the failure is a node
     /// fault. A transaction whose replay slot the chain consumed is not journaled: the chain most
-    /// likely included it. Each batch logs its refusals and failed reads in one line each.
+    /// likely included it. Neither is an expired one: the block that expired it journaled it
+    /// dropped. Each batch logs its refusals and failed reads in one line each.
     fn rechecked(&mut self, batch: Rechecked) {
         if batch.at != self.pool.head() {
             if batch.stale >= Worker::MAX_RECHECKS {
@@ -209,12 +211,14 @@ impl Actor {
                             let (admission, fx) = self.pool.admit(checked);
                             match admission {
                                 // A consumed replay slot: the chain most likely included
-                                // it, which the builder journals.
-                                Admission::Held | Admission::Final(Final::ReplaySlotConsumed) => {}
+                                // it, which the builder journals. An expired one: the block
+                                // that expired it already journaled it dropped.
+                                Admission::Held
+                                | Admission::Final(Final::ReplaySlotConsumed | Final::Expired) => {}
                                 Admission::Stale => {
                                     unreachable!("the batch was checked at the pool's head")
                                 }
-                                Admission::NotNow(_) | Admission::Final(_) => {
+                                Admission::NotNow(_) => {
                                     refused += 1;
                                     PoolJournal::dropped(tx.hash(), "refused");
                                 }
@@ -227,7 +231,9 @@ impl Actor {
                             PoolJournal::dropped(tx.hash(), "state_unavailable");
                         }
                         Err(CheckError::Final(
-                            CheckFinal::NonceTooLow { .. } | CheckFinal::Replayed,
+                            CheckFinal::NonceTooLow { .. }
+                            | CheckFinal::Replayed
+                            | CheckFinal::Validity(ValidityError::Expired { .. }),
                         )) => {}
                         Err(_) => {
                             refused += 1;
@@ -275,13 +281,13 @@ impl Actor {
                     let env = *self.head_block().env();
                     let fx = self.pool.rewind(abandoned.block.block(), env);
                     self.absorb(fx);
-                    self.rechecks.extend(abandoned.consumed);
+                    self.rechecks.extend(abandoned.removed);
                     MempoolMetrics::rewinds().increment(1);
                 }
                 for block in blocks.into_iter().rev() {
                     let fx = self.pool.extend(block.block(), *block.env());
-                    let consumed = self.absorb(fx);
-                    self.ring.push_back(Applied { block, consumed });
+                    let removed = self.absorb(fx);
+                    self.ring.push_back(Applied { block, removed });
                     if self.ring.len() > Self::REORG_DEPTH + 1 {
                         self.ring.pop_front();
                     }
@@ -296,11 +302,11 @@ impl Actor {
                 MempoolMetrics::resyncs().increment(1);
                 // The target may abandon any block the pool applied.
                 for applied in self.ring.drain(..) {
-                    self.rechecks.extend(applied.consumed);
+                    self.rechecks.extend(applied.removed);
                 }
                 let fx = self.pool.resync(target.block().id, *target.env());
                 self.absorb(fx);
-                self.ring.push_back(Applied { block: target, consumed: Vec::new() });
+                self.ring.push_back(Applied { block: target, removed: Vec::new() });
             }
         }
         *self.shared.head.lock() = *self.head_block().head();
@@ -328,7 +334,7 @@ impl Actor {
     }
 
     /// Records what a pool input did in the read table and the journal, then acts on it.
-    /// Returns the pooled transactions it consumed.
+    /// Returns the pooled transactions a reorg would recheck.
     fn absorb(&mut self, fx: Effects<PooledTx>) -> Vec<Arc<PooledTx>> {
         self.shared.table.apply(self.pool.head().hash, slice::from_ref(&fx));
         PoolJournal::record(&fx, false);
@@ -336,8 +342,8 @@ impl Actor {
     }
 
     /// Acts on what a pool input did, once the read table has it: logs its alerts, queues the
-    /// transactions it dropped to recheck, and returns the pooled transactions it consumed
-    /// (included, or whose replay slot another transaction took).
+    /// transactions it dropped to recheck, and returns those a reorg would recheck: included,
+    /// whose replay slot another transaction took, or expired.
     fn react(&mut self, fx: Effects<PooledTx>) -> Vec<Arc<PooledTx>> {
         for alert in &fx.alerts {
             let kind = match alert {
@@ -352,15 +358,17 @@ impl Actor {
             };
             MempoolMetrics::alerts(kind).increment(1);
         }
-        let mut consumed = Vec::new();
+        let mut undone = Vec::new();
         for removed in fx.removed {
             match removed.reason {
-                Removal::Included | Removal::ReplaySlotConsumed => consumed.push(removed.tx),
+                Removal::Included | Removal::ReplaySlotConsumed | Removal::Expired => {
+                    undone.push(removed.tx);
+                }
                 Removal::Recheck | Removal::Resync => self.rechecks.push(removed.tx),
-                Removal::Expired | Removal::Replaced | Removal::Evicted | Removal::Rejected => {}
+                Removal::Replaced | Removal::Evicted | Removal::Rejected => {}
             }
         }
-        consumed
+        undone
     }
 
     fn flush_rechecks(&mut self) {
