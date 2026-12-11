@@ -29,6 +29,13 @@ pub use engine::BaseEngineApiClient;
 pub use engine::{BaseEngineApi, BaseEngineApiServer, ENGINE_CAPABILITIES};
 pub use error::{BaseEthApiError, BaseInvalidTransactionError, SequencerClientError};
 pub use eth::{BaseEthApi, BaseEthApiBuilder, BaseReceiptBuilder, BaseTimeCache};
+#[cfg(feature = "pruned-history")]
+pub use eth::{
+    CachedBal, ExecutionKind, LocatedTransaction, PrunedHistory, PrunedHistoryAlreadySet,
+    PrunedHistoryError, PrunedHistoryFor, PrunedState, RECENT_REPLAY_BLOCKS, ReplayBlockCache,
+    ReplayHint, SPECULATIVE_CANCEL_CHECK_STRIDE, SpeculativeCancelInspector, SpeculativePass,
+    Speculator, TransactionLocation,
+};
 pub use metrics::{DebugApiExtMetrics, DebugApis, EthApiExtMetrics, SequencerMetrics};
 #[cfg(feature = "client")]
 pub use miner::MinerApiExtClient;

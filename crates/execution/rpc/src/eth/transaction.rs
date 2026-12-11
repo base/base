@@ -10,6 +10,8 @@ use std::{
 };
 
 use alloy_consensus::{BlockHeader, Typed2718};
+#[cfg(feature = "pruned-history")]
+use alloy_eips::BlockId;
 use alloy_primitives::{B256, BlockHash, Bytes};
 use alloy_rpc_types_eth::TransactionInfo;
 use base_common_chains::{BaseFeature, Upgrades};
@@ -23,13 +25,19 @@ use futures::StreamExt;
 use lru::LruCache;
 use reth_chain_state::CanonStateSubscriptions;
 use reth_chainspec::ChainSpecProvider;
+#[cfg(feature = "pruned-history")]
+use reth_primitives_traits::RecoveredBlock;
 use reth_primitives_traits::{SignedTransaction, SignerRecoverable, WithEncoded};
+#[cfg(feature = "pruned-history")]
+use reth_rpc_eth_api::RpcNodeCoreExt;
 use reth_rpc_eth_api::{
     EthApiTypes as _, FromEthApiError, FromEvmError, RpcConvert, RpcNodeCore, RpcReceipt,
     TxInfoMapper,
     helpers::{EthTransactions, LoadReceipt, LoadTransaction, SpawnBlocking, spec::SignersForRpc},
 };
 use reth_rpc_eth_types::{EthApiError, TransactionSource, block::convert_transaction_receipt};
+#[cfg(feature = "pruned-history")]
+use reth_storage_api::{BlockBodyIndicesProvider, BlockHashReader, ProviderBlock};
 use reth_storage_api::{
     BlockReader, BlockReaderIdExt, ProviderTx, ReceiptProvider, TransactionsProvider,
     errors::ProviderError,
@@ -40,6 +48,8 @@ use reth_transaction_pool::{
 use tracing::{debug, instrument, warn};
 
 use super::BaseTimeCache;
+#[cfg(feature = "pruned-history")]
+use crate::PrunedHistoryError;
 use crate::{BaseEthApi, BaseEthApiError, BaseInvalidTransactionError};
 
 impl<N, Rpc> EthTransactions for BaseEthApi<N, Rpc>
@@ -223,6 +233,147 @@ where
         }
 
         Ok(None)
+    }
+
+    #[cfg(feature = "pruned-history")]
+    async fn transaction_and_block_and_maybe_bal(
+        &self,
+        hash: B256,
+    ) -> Result<Option<LocatedTransaction<Self::Provider>>, Self::Error> {
+        if self.pruned_history().is_some() {
+            return self.archived_transaction_and_block(hash).await;
+        }
+        let (transaction, at) = match self.transaction_by_hash_at(hash).await? {
+            None => return Ok(None),
+            Some(res) => res,
+        };
+        let block_hash = match at {
+            BlockId::Hash(hash) => hash.block_hash,
+            _ => return Ok(None),
+        };
+        let block_and_bal = self
+            .cache()
+            .get_recovered_block_and_maybe_bal(block_hash)
+            .await
+            .map_err(Self::Error::from_eth_err)?;
+        Ok(block_and_bal.map(|(block, bal)| (transaction, block, bal)))
+    }
+}
+
+/// A mined transaction, its block, and the block's cached access list.
+#[cfg(feature = "pruned-history")]
+pub type LocatedTransaction<P> = (
+    TransactionSource<ProviderTx<P>>,
+    Arc<RecoveredBlock<ProviderBlock<P>>>,
+    Option<crate::eth::CachedBal>,
+);
+
+#[cfg(feature = "pruned-history")]
+impl<N, Rpc> BaseEthApi<N, Rpc>
+where
+    N: RpcNodeCore,
+    Rpc: RpcConvert<Primitives = N::Primitives>,
+{
+    /// Locates `hash` via the node's transaction lookup and block indices without reading the body.
+    pub fn indexed_location(
+        &self,
+        hash: B256,
+    ) -> Result<Option<crate::TransactionLocation>, BaseEthApiError> {
+        let provider = self.provider();
+        let Some(id) = provider.transaction_id(hash).map_err(BaseEthApiError::from_eth_err)? else {
+            return Ok(None);
+        };
+        let Some(number) =
+            provider.block_by_transaction_id(id).map_err(BaseEthApiError::from_eth_err)?
+        else {
+            return Ok(None);
+        };
+        let indices = provider.block_body_indices(number).map_err(BaseEthApiError::from_eth_err)?;
+        let block_hash = provider.block_hash(number).map_err(BaseEthApiError::from_eth_err)?;
+        Ok(indices.zip(block_hash).and_then(|(indices, block_hash)| {
+            id.checked_sub(indices.first_tx_num()).map(|index| (number, block_hash, index))
+        }))
+    }
+}
+
+#[cfg(feature = "pruned-history")]
+impl<N, Rpc> BaseEthApi<N, Rpc>
+where
+    N: RpcNodeCore,
+    BaseEthApiError: FromEvmError<N::Evm>,
+    Rpc: RpcConvert<Primitives = N::Primitives, Error = BaseEthApiError>,
+{
+    /// Resolves a transaction and its block with the pruned-history hook installed.
+    pub async fn archived_transaction_and_block(
+        &self,
+        hash: B256,
+    ) -> Result<Option<LocatedTransaction<N::Provider>>, BaseEthApiError> {
+        let Some(hook) = self.pruned_history().cloned() else { return Ok(None) };
+        let local = match LoadTransaction::transaction_by_hash_at(self, hash).await {
+            Ok(Some((source, BlockId::Hash(at)))) => match &source {
+                TransactionSource::Block { block_number, index, .. } => {
+                    Some((*block_number, at.block_hash, *index))
+                }
+                TransactionSource::Pool(_) => return Ok(None),
+            },
+            Ok(Some(_)) => return Ok(None),
+            Ok(None) => None,
+            Err(err) if Self::is_prune_refusal(&err) => None,
+            Err(err) => return Err(err),
+        };
+        let local = match local {
+            Some(location) => Some(location),
+            None => self.spawn_blocking_io(move |this| this.indexed_location(hash)).await?,
+        };
+        let located = match local {
+            Some(location) => Some(location),
+            None => hook.transaction_location(hash).await.map_err(Self::pruned_error)?,
+        };
+        let Some((number, block_hash, index)) = located else { return Ok(None) };
+        let cached = self
+            .cache()
+            .get_recovered_block_and_maybe_bal(block_hash)
+            .await
+            .map_err(BaseEthApiError::from_eth_err);
+        let (block, bal) = match self.block_fallback(&cached) {
+            None => cached?.ok_or_else(|| {
+                Self::pruned_error(PrunedHistoryError::new(format!(
+                    "block {number} ({block_hash}) of transaction {hash} is missing"
+                )))
+            })?,
+            Some(hook) => {
+                let block =
+                    Self::pruned_block(&hook, number, block_hash).await?.ok_or_else(|| {
+                        Self::pruned_error(PrunedHistoryError::new(format!(
+                            "block {number} ({block_hash}) of transaction {hash} is not archived"
+                        )))
+                    })?;
+                (block, None)
+            }
+        };
+        let Some(transaction) = block
+            .find_indexed(hash)
+            .filter(|tx| tx.index() as u64 == index)
+            .map(|tx| tx.recovered_tx().cloned())
+        else {
+            return Err(Self::pruned_error(PrunedHistoryError::new(format!(
+                "block {number} does not hold transaction {hash} at index {index}"
+            ))));
+        };
+        let source = TransactionSource::Block {
+            transaction,
+            index,
+            block_hash,
+            block_number: number,
+            block_timestamp: block.timestamp(),
+            base_fee: block.base_fee_per_gas(),
+        };
+        if let Ok(max_txs) = usize::try_from(index.saturating_add(1)) {
+            self.record_replay_block_until(&block, max_txs);
+        } else {
+            self.record_replay_block(&block);
+        }
+        Ok(Some((source, block, bal)))
     }
 }
 
