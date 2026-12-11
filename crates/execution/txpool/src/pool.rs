@@ -3,7 +3,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    fmt,
+    fmt, io,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -45,7 +45,7 @@ use tokio::{
     spawn,
     sync::mpsc::{self, error::TrySendError},
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::{
     Admission, BasePooledTx, BaseTransactionValidator, BestTransactionsHold,
@@ -154,7 +154,7 @@ struct DormancyClassifier {
 
 impl DormancyClassifier {
     /// Spawns the worker, which looks the tip's state up with `state_at`.
-    fn spawn<T, F>(pool: Arc<RwLock<TwoDNoncePool<T>>>, state_at: F) -> Self
+    fn spawn<T, F>(pool: Arc<RwLock<TwoDNoncePool<T>>>, state_at: F) -> io::Result<Self>
     where
         T: BasePooledTx + 'static,
         F: FnMut(B256) -> ProviderResult<StateProviderBox> + Send + 'static,
@@ -164,9 +164,8 @@ impl DormancyClassifier {
         let retry = Arc::clone(&canonical);
         thread::Builder::new()
             .name("dormancy-classifier".to_owned())
-            .spawn(move || Self::run(&pool, state_at, &received, &retry))
-            .expect("failed to spawn the dormancy classifier thread");
-        Self { signals, canonical }
+            .spawn(move || Self::run(&pool, state_at, &received, &retry))?;
+        Ok(Self { signals, canonical })
     }
 
     /// Classifies the queue on every signal, [`DORMANCY_CLASSIFICATION_CHUNK`]
@@ -317,7 +316,9 @@ pub struct BaseTransactionPool<
     dormancy: ValidityDormancyMode,
     /// The dormancy classifier, started on the first validity admission or
     /// canonical block under [`ValidityDormancyMode::Pool`].
-    dormancy_classifier: Arc<OnceLock<DormancyClassifier>>,
+    /// `None` once the worker failed to start; builds then evaluate every
+    /// admission themselves.
+    dormancy_classifier: Arc<OnceLock<Option<DormancyClassifier>>>,
 }
 
 impl<Client, S, Evm, T, O> fmt::Debug for BaseTransactionPool<Client, S, Evm, T, O>
@@ -1850,19 +1851,27 @@ where
     }
 
     /// The pool's dormancy classifier, started on first use, under
-    /// [`ValidityDormancyMode::Pool`].
+    /// [`ValidityDormancyMode::Pool`]. Classification is an optimization, so a
+    /// worker that fails to start leaves it off rather than failing the caller.
     fn dormancy_classifier(&self) -> Option<&DormancyClassifier>
     where
         Client: StateProviderFactory,
     {
-        (self.dormancy == ValidityDormancyMode::Pool).then(|| {
-            self.dormancy_classifier.get_or_init(|| {
+        if self.dormancy != ValidityDormancyMode::Pool {
+            return None;
+        }
+        self.dormancy_classifier
+            .get_or_init(|| {
                 let validator = Arc::clone(&self.validator().validator);
                 DormancyClassifier::spawn(Arc::clone(&self.validity.pool), move |hash| {
                     validator.client().state_by_block_hash(hash)
                 })
+                .inspect_err(|error| {
+                    warn!(error = %error, "dormancy classifier failed to start; classification disabled");
+                })
+                .ok()
             })
-        })
+            .as_ref()
     }
 
     /// Waits until the dormancy classifier has handled everything queued so far.
@@ -7928,8 +7937,9 @@ mod tests {
             let never_available =
                 DormancyClassifier::spawn(Arc::clone(&pool.validity.pool), |hash| {
                     Err(ProviderError::BlockHashNotFound(hash))
-                });
-            assert!(pool.dormancy_classifier.set(never_available).is_ok());
+                })
+                .unwrap();
+            assert!(pool.dormancy_classifier.set(Some(never_available)).is_ok());
             let signer = funded_signer(&client);
             let transaction = gated(signed_1559(&signer, 0), slot_is_one());
             let parked = add(&pool, transaction.clone()).await;
@@ -7991,8 +8001,9 @@ mod tests {
                         return Err(ProviderError::BlockHashNotFound(hash));
                     }
                     state.state_by_block_hash(hash)
-                });
-            assert!(pool.dormancy_classifier.set(classifier).is_ok());
+                })
+                .unwrap();
+            assert!(pool.dormancy_classifier.set(Some(classifier)).is_ok());
             let tip = seal_canonical_tip(&pool);
 
             let first = admit_classified(&pool, &client).await;
