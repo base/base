@@ -202,11 +202,15 @@ of the forwarding path:
 
 - builder: always registers `base_sendRawTransactionValidity` for direct
   submission.
-- mempool/client: `--enable-tx-forwarding` and a `--builder-rpc-urls` endpoint
-  targeting the builder
+- mempool node: `--enable-tx-forwarding` and a `--builder-rpc-urls` endpoint
+  targeting the builder, with no `--rpc.forwarding-endpoint`
 
-The default devnet compose files include these flags and schedule Cobalt at
-block 22 and Denim at block 25. Builder selection and block cadence change at
+In the default devnet, `base-rpc` is the mempool node and accepts validity
+transactions on `L2_BASE_RPC_HTTP_PORT`. `base-client` matches a public RPC node:
+it forwards submissions to the builder with `--rpc.forwarding-endpoint` and does
+not accept validity transactions. The default devnet compose files include these
+flags and schedule Cobalt at block 22 and Denim at block 25. Builder selection
+and block cadence change at
 Denim. Native payload building supports balance,
 storage, and block-number predicates; `flashblock_index` predicates are rejected.
 
