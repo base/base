@@ -5069,6 +5069,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-rlp",
  "async-trait",
+ "axum 0.8.9",
  "base-archive",
  "base-common-consensus",
  "base-metrics",
@@ -5076,12 +5077,15 @@ dependencies = [
  "exoware-sdk",
  "exoware-simulator",
  "futures",
+ "hyper 1.11.0",
+ "hyper-util",
  "lru 0.16.4",
  "metrics",
  "roaring",
  "rustls 0.23.43",
  "sha2 0.10.9",
  "tokio",
+ "tower 0.5.3",
  "tracing",
 ]
 

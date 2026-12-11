@@ -95,5 +95,17 @@ pub use export_protocol::{
     WIRE_PROTOCOL_VERSION, WireError, WireReader, WireWriter,
 };
 
+#[cfg(feature = "export-server")]
+mod export_server;
+#[cfg(feature = "export-server")]
+pub use export_server::{
+    ConnectionActivity, ConnectionGuard, DEFAULT_EXPORT_SERVER_IDLE_TIMEOUT,
+    DEFAULT_EXPORT_SERVER_MAX_CONCURRENT_REQUESTS, DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS,
+    DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS_PER_IP,
+    DEFAULT_EXPORT_SERVER_MAX_IN_FLIGHT_RESPONSE_BYTES, DEFAULT_EXPORT_SERVER_REQUEST_TIMEOUT,
+    ExportCancelGuard, ExportRequestStart, ExportServer, ExportServerConfig, ExportServerState,
+    InFlightGuard, IpConnectionLimiter,
+};
+
 #[cfg(test)]
 pub mod test_utils;
