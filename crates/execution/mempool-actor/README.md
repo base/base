@@ -70,14 +70,15 @@ A restart starts empty and not reloaded. The node reloads a replica's pool, then
 `Mempool::mark_reloaded`; only a reloaded pool serves pages to replicas (`Mempool::is_reloaded`).
 `Mempool::ask_reload` asks the node to reload the other replicas' pools, when the pool may lack
 transactions they hold; the node waits for it with `Mempool::reload_asked`.
-A panic in any mempool thread stops all of them, and `Threads::join`
-returns it so the node stops.
+A panic in the check of one transaction refuses only that transaction, as
+`CheckFinal::Internal`, since every replica checks it and would otherwise stop at once. Any other
+panic in a mempool thread stops all of them, and `Threads::join` returns it so the node stops.
 
 ## Metrics
 
 Under the `mempool` scope, with the `metrics` feature (on by default): `alerts` by kind
 (`diverged`, `code_diverged`), `resyncs`, `rewinds` (blocks),
-`build_parent_unknown`, `txs` by status (`ready`, `parked`), `reloads` (1 once the pool is
+`check_panics`, `build_parent_unknown`, `txs` by status (`ready`, `parked`), `reloads` (1 once the pool is
 reloaded), `reload_requests`, and `ready_latency`: the
 seconds from a submission to its admission as Ready, the delay the pool adds before a build
 can take the transaction. Parked admissions and duplicates are left out: the first wait on the

@@ -77,6 +77,7 @@ impl Verdict {
             Self::NotNow(NotNowReason::HeadMoving) => "head_moving",
             Self::Final(FinalReason::Pool(Final::ReplaySlotConsumed)) => "slot_consumed",
             Self::Final(FinalReason::Pool(Final::Expired)) => "expired",
+            Self::Final(FinalReason::Check(CheckFinal::Internal)) => "internal",
             Self::Final(FinalReason::Check(_)) => "invalid",
         }
     }

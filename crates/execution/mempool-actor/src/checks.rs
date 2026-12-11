@@ -1,13 +1,20 @@
 //! The check queue and the workers that empty it: checks run in parallel, before the actor.
 
-use std::{collections::VecDeque, sync::Arc, time::Instant};
+use std::{
+    collections::VecDeque,
+    panic::{self, AssertUnwindSafe},
+    sync::Arc,
+    time::Instant,
+};
 
-use base_mempool_check::{CheckError, PooledTx, Submission};
+use alloy_primitives::keccak256;
+use base_mempool::Checked;
+use base_mempool_check::{CheckError, CheckFinal, Head, PooledTx, State, Submission};
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::oneshot;
-use tracing::debug;
+use tracing::{debug, error};
 
-use crate::{FinalReason, NotNowReason, Rechecked, Shared, Verdict};
+use crate::{FinalReason, MempoolMetrics, NotNowReason, Rechecked, Shared, Verdict};
 
 /// Transactions to check, at most [`crate::Mempool::ADMIT_BATCH`].
 #[derive(Debug)]
@@ -137,9 +144,7 @@ impl Worker {
     pub fn recheck(&self, txs: Vec<Arc<PooledTx>>, stale: usize) {
         let head = *self.shared.head.lock();
         let results = self.shared.chain.state(head.id().hash).map(|state| {
-            txs.iter()
-                .map(|tx| self.shared.check.check(&head, &*state, tx.resubmission()))
-                .collect()
+            txs.iter().map(|tx| self.check_one(&head, &*state, tx.resubmission())).collect()
         });
         self.shared.mailbox.rechecked(Rechecked { at: head.id(), txs, stale, results });
     }
@@ -163,7 +168,7 @@ impl Worker {
             let mut checked = Vec::with_capacity(pending.len());
             let mut sent = Vec::with_capacity(pending.len());
             for (index, submission) in core::mem::take(&mut pending) {
-                match self.shared.check.check(&head, &*state, submission) {
+                match self.check_one(&head, &*state, submission) {
                     Ok(tx) => {
                         sent.push((index, Arc::clone(tx.tx())));
                         checked.push(tx);
@@ -198,6 +203,24 @@ impl Worker {
             .into_iter()
             .map(|verdict| verdict.expect("every transaction has a verdict"))
             .collect()
+    }
+
+    /// Checks one transaction at `head`. Every transaction reaches every replica, so a panic in
+    /// its check would stop them all at once: it refuses only this transaction instead. Unwinding
+    /// leaves nothing broken because a check only reads its fixed policy and `state`.
+    fn check_one(
+        &self,
+        head: &Head,
+        state: &dyn State,
+        submission: Submission,
+    ) -> Result<Checked<PooledTx>, CheckError> {
+        let raw = submission.raw.clone();
+        panic::catch_unwind(AssertUnwindSafe(|| self.shared.check.check(head, state, submission)))
+            .unwrap_or_else(|_| {
+                MempoolMetrics::check_panics().increment(1);
+                error!(tx = %keccak256(&raw), "check panicked, transaction refused");
+                Err(CheckFinal::Internal.into())
+            })
     }
 
     fn refusal(error: CheckError) -> Verdict {

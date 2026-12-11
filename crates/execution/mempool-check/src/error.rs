@@ -95,6 +95,9 @@ pub enum CheckFinal {
     /// Facts the pool refuses.
     #[error(transparent)]
     Facts(#[from] FactsError),
+    /// The check panicked on this transaction.
+    #[error("an internal error refused the transaction")]
+    Internal,
 }
 
 /// Why the check refuses a transaction for now: the head it was checked at refuses it, and a later

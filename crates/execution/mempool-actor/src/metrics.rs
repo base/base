@@ -10,6 +10,8 @@ base_metrics::define_metrics! {
     resyncs: counter,
     #[describe("Blocks the pool rewound to follow a reorg")]
     rewinds: counter,
+    #[describe("Transactions refused because their check panicked")]
+    check_panics: counter,
     #[describe("Builds on a parent the node no longer holds, which get no pool transactions")]
     build_parent_unknown: counter,
     #[describe("Pooled transactions, by status")]
