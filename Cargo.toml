@@ -297,6 +297,7 @@ base-balance-monitor = { path = "crates/utilities/balance-monitor" }
 base-metrics = { path = "crates/utilities/metrics", default-features = false }
 base-runtime = { path = "crates/utilities/runtime", default-features = false }
 base-upgrade-signal-types = { path = "crates/utilities/upgrade-signal-types" }
+base-docs = { path = "crates/utilities/docs" }
 
 # revm
 revm = { version = "43.0.3", default-features = false }
@@ -443,6 +444,9 @@ ratatui = { version = "0.30.0", default-features = false }
 indicatif = "0.18"
 crossterm = "0.29"
 tracing-indicatif = "0.3"
+anstyle = "1.0"
+unicode-width = "0.2"
+pulldown-cmark = { version = "0.13", default-features = false }
 
 # tracing
 tracing-appender = "0.2.5"
