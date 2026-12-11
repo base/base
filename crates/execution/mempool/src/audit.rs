@@ -115,9 +115,19 @@ impl<T> Pool<T> {
             ensure!(self.lane_ids.get(&lane.key) == Some(&index), "lane index");
             ensure!(!lane.txs.is_empty(), "empty lane");
             ensure!(
-                matches!(lane.key, LaneKey::Nonce(_)) || lane.txs.len() == 1,
+                !matches!(lane.key, LaneKey::Once(_)) || lane.txs.len() == 1,
                 "one-time lane size"
             );
+            match lane.key {
+                LaneKey::Channel(slot) => {
+                    if let Some(value) = self.watches.value(Key::Storage(slot)) {
+                        ensure!(value.saturating_to::<u64>() == lane.next, "watched {slot:?}");
+                    }
+                }
+                LaneKey::Nonce(_) | LaneKey::Once(_) => {
+                    ensure!(lane.next == 0, "position of a lane without a channel");
+                }
+            }
             let next = self.lane_next(lane);
             let mut prefix: Option<Terms> = None;
             let mut ready = 0;

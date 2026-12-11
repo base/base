@@ -39,7 +39,7 @@ impl<V: Copy> Change<V> {
 pub struct Changes {
     /// Account changes. The nonce of an account is also the next nonce of its lane.
     pub accounts: Vec<(Address, Change<AccountState>)>,
-    /// Storage changes.
+    /// Storage changes. The word at a channel's slot is also the next position of its lane.
     pub storage: Vec<(StorageSlot, Change<U256>)>,
 }
 

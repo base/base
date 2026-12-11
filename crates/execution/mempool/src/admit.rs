@@ -7,8 +7,7 @@ use alloy_primitives::{TxHash, U256, map::HashSet};
 
 use crate::{
     Admission, Checked, CondKind, Effects, EntryId, Facts, Field, Final, Key, Lane, LaneIdx,
-    LiveCond, NotNow, Pool, Predicate, Removal, Slot, Standing, Status, Terms, Test, Usage, Wait,
-    Waits,
+    LiveCond, NotNow, Pool, Predicate, Removal, Standing, Status, Terms, Test, Usage, Wait, Waits,
 };
 
 /// A newcomer's conditions as admission evaluated them, kept so that inserting it evaluates
@@ -129,8 +128,12 @@ impl<T> Pool<T> {
         let (tx, facts, reads) = checked.into_parts();
         let lane = self.lane_ids.get(&facts.lane_key()).copied();
         let nonce = facts.slot().nonce();
-        let next = matches!(facts.slot(), Slot::Nonce(_))
-            .then(|| self.value(Key::Nonce(facts.sender()), &reads, fx).to::<u64>());
+        // A word above `u64::MAX` saturates: every position is then consumed, as execution
+        // refuses every transaction on such a sequence.
+        let next = facts
+            .lane_key()
+            .cursor()
+            .map(|cursor| self.value(cursor, &reads, fx).saturating_to::<u64>());
         if next.is_some_and(|next| nonce < next) {
             return Admission::Final(Final::SlotConsumed);
         }
@@ -216,7 +219,7 @@ impl<T> Pool<T> {
             self.remove(victim, Removal::Evicted, fx);
         }
         fx.added = Some(Arc::clone(&tx));
-        self.link(tx, facts, &reads, newcomer);
+        self.link(tx, facts, &reads, newcomer, next);
         Admission::Held
     }
 

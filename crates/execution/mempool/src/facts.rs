@@ -2,7 +2,7 @@
 
 use alloy_primitives::{Address, B256, TxHash, U256};
 
-use crate::{Cond, Key, Predicate, Prices};
+use crate::{Cond, Key, Predicate, Prices, StorageSlot};
 
 /// Most user conditions one transaction may carry, after normalization: the pool numbers a
 /// transaction's conditions with a `u8`, its three built-in ones (base fee, window start and
@@ -30,6 +30,11 @@ pub const MAX_RANK_TERM: u128 = 1 << 120;
 pub enum Slot {
     /// A position in the sender's account nonce sequence.
     Nonce(u64),
+    /// A position in a sequence whose next value is the word stored at the slot, such as a
+    /// nonce channel of a Base transaction. Including the transaction at that position sets the
+    /// word to the position plus one. The slot commits to the sender, so it alone names the
+    /// sequence. A word above `u64::MAX` reads as `u64::MAX`, a position no transaction takes.
+    Channel(StorageSlot, u64),
     /// A one-time id. Inclusion records it in one chain-wide set, and the id commits to the
     /// sender, so the id alone names the slot. The transaction's window must end, so it cannot
     /// occupy the pool forever.
@@ -40,19 +45,34 @@ impl Slot {
     /// Position in its lane; zero for a one-time id, which is alone in its lane.
     pub const fn nonce(&self) -> u64 {
         match *self {
-            Self::Nonce(nonce) => nonce,
+            Self::Nonce(nonce) | Self::Channel(_, nonce) => nonce,
             Self::Once(_) => 0,
         }
     }
 }
 
-/// A lane: an account's nonce sequence, or the single transaction holding a one-time id.
+/// A lane: an account's nonce sequence, a sequence stored at a slot, or the single transaction
+/// holding a one-time id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LaneKey {
     /// The nonce sequence of an account.
     Nonce(Address),
+    /// The sequence whose next value is the word at this slot.
+    Channel(StorageSlot),
     /// A one-time id.
     Once(B256),
+}
+
+impl LaneKey {
+    /// The state key holding the lane's next position: the account nonce, or the slot of a
+    /// channel. A one-time id has none.
+    pub const fn cursor(&self) -> Option<Key> {
+        match *self {
+            Self::Nonce(address) => Some(Key::Nonce(address)),
+            Self::Channel(slot) => Some(Key::Storage(slot)),
+            Self::Once(_) => None,
+        }
+    }
 }
 
 /// The capacity a transaction uses. Each budget has its own limits. An eviction picks its victim
@@ -284,6 +304,7 @@ impl Facts {
     pub fn lane_key(&self) -> LaneKey {
         match self.slot {
             Slot::Nonce(_) => LaneKey::Nonce(self.sender()),
+            Slot::Channel(slot, _) => LaneKey::Channel(slot),
             Slot::Once(id) => LaneKey::Once(id),
         }
     }

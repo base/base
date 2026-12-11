@@ -94,7 +94,7 @@ impl<T> Pool<T> {
     /// Moves across `block` in `direction`, then sets the environment of the next block.
     fn step(&mut self, block: &Block, direction: Direction, env: Env) -> Effects<T> {
         let mut fx = Effects::default();
-        // The lanes whose sender's nonce moved.
+        // The lanes whose next position moved: a sender's nonce, or a channel's slot.
         let mut moved_lanes = Vec::new();
         let mut doomed = Vec::new();
         let mut code_changed = Vec::new();
@@ -133,6 +133,18 @@ impl<T> Pool<T> {
         }
         for (slot, change) in &block.changes.storage {
             let (expected, value) = change.toward(direction);
+            if let Some(&lane) = self.lane_ids.get(&LaneKey::Channel(*slot)) {
+                let state = &mut self.lanes[lane];
+                if state.next != expected.saturating_to::<u64>() {
+                    fx.alert(Alert::Diverged(Key::Storage(*slot)));
+                }
+                let next = value.saturating_to::<u64>();
+                if state.next != next {
+                    state.next = next;
+                    moved_lanes.push(lane);
+                    self.touch_lane(lane);
+                }
+            }
             self.set_value(Key::Storage(*slot), (expected, value), &mut doomed, &mut fx);
         }
 

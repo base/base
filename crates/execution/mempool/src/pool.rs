@@ -144,6 +144,10 @@ pub struct Lane {
     /// truth of each condition at the head.
     pub(crate) wakeable: Option<(TxHash, Terms, Unmet)>,
     pub(crate) dirty: bool,
+    /// The next position of a channel lane: the word at its slot, saturated to `u64`, as the
+    /// pool follows it from the chain. Zero and never read for the other lanes: an account
+    /// nonce lane reads its account, and a one-time lane has no position.
+    pub(crate) next: u64,
 }
 
 impl Lane {
@@ -336,6 +340,10 @@ impl<T> Pool<T> {
                 Key::Nonce(address) => {
                     self.account(address).map(|account| U256::from(account.state.nonce))
                 }
+                Key::Storage(slot) => self
+                    .lane_ids
+                    .get(&LaneKey::Channel(slot))
+                    .map(|lane| U256::from(self.lanes[*lane].next)),
                 _ => None,
             });
         let read = reads.value(key);
@@ -354,17 +362,28 @@ impl<T> Pool<T> {
     }
 
     /// The next nonce in state of `lane`: its sender's account nonce, tracked while the lane
-    /// has a transaction, which charges it; none for a one-time id.
+    /// has a transaction, which charges it; the word at a channel's slot; none for a one-time
+    /// id.
     pub(crate) fn lane_next(&self, lane: &Lane) -> Option<u64> {
         match lane.key {
             LaneKey::Nonce(sender) => Some(self.accounts[self.account_ids[&sender]].state.nonce),
+            LaneKey::Channel(_) => Some(lane.next),
             LaneKey::Once(_) => None,
         }
     }
 
-    /// Adds a transaction the admission accepted, filed Parked. Statuses are derived by
+    /// Adds a transaction the admission accepted, filed Parked, with `next` the position
+    /// admission found for its lane. A new channel lane starts from it, so a lane a replacement
+    /// recreates keeps the pool's value, not the check's. Statuses are derived by
     /// [`Self::settle`].
-    pub(crate) fn link(&mut self, tx: Arc<T>, facts: Facts, reads: &Reads, newcomer: Newcomer) {
+    pub(crate) fn link(
+        &mut self,
+        tx: Arc<T>,
+        facts: Facts,
+        reads: &Reads,
+        newcomer: Newcomer,
+        next: Option<u64>,
+    ) {
         let seq = self.next_seq;
         self.next_seq += 1;
         let lane_key = facts.lane_key();
@@ -377,6 +396,10 @@ impl<T> Pool<T> {
                     ready: 0,
                     wakeable: None,
                     dirty: false,
+                    next: match lane_key {
+                        LaneKey::Channel(_) => next.expect("a channel lane has a cursor"),
+                        LaneKey::Nonce(_) | LaneKey::Once(_) => 0,
+                    },
                 });
                 self.lane_ids.insert(lane_key, lane);
                 lane

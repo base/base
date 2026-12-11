@@ -27,7 +27,11 @@ conditions that must hold at inclusion (`Cond`), its fees, and the budget it use
 rules read nothing else.
 
 - **Lanes.** The transactions of an account's nonce sequence form a lane, whose next nonce is
-  the account's; a one-time id is a lane of its own. Ready is a prefix of a lane.
+  the account's. A channel (`Slot::Channel`) is a lane whose next position is the word at a
+  storage slot, saturated to `u64`, which the pool follows from each block's storage changes
+  like an account nonce. A one-time id is a lane of its own. Ready is a prefix of a lane.
+  One account's lanes share its balance and its cap: a channel stuck on a gap holds its share
+  of the balance, in arrival order, until it is filled, replaced or evicted.
 - **Funding.** A transaction an account it charges cannot pay for alone is refused for now
   (`NotNow::InsufficientFunds`), as execution would refuse it at the head. Past that, for each
   account, the charges of every pooled transaction (Ready or Parked, in any role) are summed in
