@@ -180,6 +180,45 @@ impl<S: ArchiveStore + 'static> ArchiveStateSession for ExowareStateSession<S> {
         }
         ExowareMetrics::request_store_reads().record(self.request.session.calls() as f64);
     }
+
+    fn supports_speculation(&self) -> bool {
+        self.prefetch_bytes > 0
+    }
+
+    fn known_account(&self, address: Address) -> Option<Option<AccountInfo>> {
+        self.prefetched.get().and_then(|state| state.known_account(address))
+    }
+
+    fn known_storage(&self, address: Address, key: B256) -> Option<U256> {
+        self.prefetched.get().and_then(|state| state.known_storage(address, key))
+    }
+
+    async fn warm_key(&self, address: Address, slot: Option<B256>) {
+        if self.prefetch_bytes == 0 {
+            return;
+        }
+        let state = self
+            .prefetched
+            .get_or_init(|| {
+                self.reader.prefetch_in(&self.request, self.number, self.prefetch_bytes)
+            })
+            .await;
+        let known = slot.map_or_else(
+            || state.known_account(address).is_some(),
+            |slot| state.known_storage(address, slot).is_some(),
+        );
+        if known {
+            ArchiveMetrics::speculative_reads_unneeded().increment(1);
+            return;
+        }
+        ArchiveMetrics::speculative_reads().increment(1);
+        let _ = match slot {
+            None => self.reader.account_at_cached(&self.request, state, address).await.map(drop),
+            Some(slot) => {
+                self.reader.storage_at_cached(&self.request, state, address, slot).await.map(drop)
+            }
+        };
+    }
 }
 
 /// Lazily opened Exoware [`HistoryReader`] shared across RPC requests.

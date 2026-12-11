@@ -13,6 +13,7 @@ use base_archive::{
     ArchiveError, ArchiveMetrics, BlockSource, ExportPreflight, HistoryExporter, NodeState,
 };
 use base_execution_base_tx_rpc::TxBaseEthApiExt;
+use base_execution_evm::BaseEvmConfig;
 use base_node_runner::{BaseNodeExtension, FromExtensionConfig, NodeHooks};
 use jsonrpsee::Methods;
 use lru::LruCache;
@@ -20,14 +21,14 @@ use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_provider::{StaticFileProviderFactory, StaticFileSegment};
 use reth_rpc_eth_api::{QueryLimits, helpers::LoadFee};
 use reth_storage_api::DatabaseProviderFactory;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tracing::{error, info};
 
 use crate::{
     ArchiveArgs, ArchiveBackend, ArchiveConverter, ArchiveEth, ArchiveEthApiServer, ArchiveExEx,
-    ArchiveExecutor, ArchiveHistory, ArchiveProvider, FeeHistoryLimits, LOG_FILTERS,
-    LocalRetention, NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL, NegativeTxCache,
-    ProviderSource, RetentionCache,
+    ArchiveExecutor, ArchiveHistory, ArchiveProvider, DEFAULT_MAX_SPECULATIVE_KEYS,
+    FeeHistoryLimits, LOG_FILTERS, LocalRetention, NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL,
+    NegativeTxCache, ProviderSource, RetentionCache,
 };
 
 /// How long a retention read is reused and a failed reader open fails fast.
@@ -197,6 +198,7 @@ impl BaseNodeExtension for ArchiveExtension {
             let negative_tx_hashes =
                 Arc::new(NegativeTxCache::new(NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL));
             let local_eth = ctx.registry.eth_api().clone();
+            let speculation = rpc_backend.speculation();
             local_eth
                 .set_pruned_history(Arc::new(ArchiveHistory {
                     archive: Arc::clone(&archive),
@@ -207,6 +209,12 @@ impl BaseNodeExtension for ArchiveExtension {
                     budgets: rpc_backend.execution_budgets(),
                     negative_tx_hashes: Arc::clone(&negative_tx_hashes),
                     lookup_pruning,
+                    speculative_passes: speculation.active_passes(),
+                    speculative_reads: Arc::new(Semaphore::new(speculation.reads)),
+                    speculative_queue: Arc::new(Semaphore::new(speculation.queue_capacity())),
+                    speculative_runners: Arc::new(Semaphore::new(speculation.reads)),
+                    speculative_max_keys: DEFAULT_MAX_SPECULATIVE_KEYS,
+                    evm_config: BaseEvmConfig::base(Arc::clone(&chain_spec)),
                 }))
                 .map_err(|_| eyre::eyre!("pruned history hook already installed"))?;
             info!(backend = rpc_backend.name(), "starting archive-backed eth RPC");

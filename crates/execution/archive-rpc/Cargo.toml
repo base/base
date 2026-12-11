@@ -27,7 +27,9 @@ base-common-consensus = { workspace = true, features = ["std", "reth"] }
 
 # reth
 revm.workspace = true
+reth-evm.workspace = true
 reth-exex.workspace = true
+reth-revm.workspace = true
 reth-tasks.workspace = true
 reth-db-api.workspace = true
 reth-provider.workspace = true
@@ -63,9 +65,11 @@ clap = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "signal", "sync", "time", "macros"] }
 
 [dev-dependencies]
+serde.workspace = true
 reth-db.workspace = true
 reth-rpc.workspace = true
 tempfile.workspace = true
+exoware-sdk.workspace = true
 alloy-genesis.workspace = true
 base-protocol.workspace = true
 reth-node-api.workspace = true
@@ -87,7 +91,12 @@ serde_json = { workspace = true, features = ["std"] }
 base-archive = { workspace = true, features = ["metrics"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 base-node-runner = { workspace = true, features = ["test-utils"] }
+base-exoware-archive = { workspace = true, features = ["metrics"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
+
+[[test]]
+name = "archive_bench"
+required-features = ["exoware"]
 
 [[test]]
 name = "archive_e2e"
@@ -100,4 +109,8 @@ required-features = ["exoware"]
 [features]
 default = []
 exoware = [ "dep:base-exoware-archive", "dep:humantime" ]
-metrics = [ "base-archive/metrics", "base-exoware-archive?/metrics" ]
+metrics = [
+	"base-archive/metrics",
+	"base-exoware-archive?/metrics",
+	"reth-evm/metrics",
+]

@@ -15,8 +15,8 @@ use reth_chainspec::EthChainSpec;
 use tracing::info;
 
 use crate::{
-    ArchiveBackend, DEFAULT_CALL_BUDGET, DEFAULT_TRACE_BUDGET, ExecutionBudgets,
-    RetentionRequirements,
+    ArchiveBackend, DEFAULT_CALL_BUDGET, DEFAULT_SPECULATIVE_PASSES, DEFAULT_SPECULATIVE_READS,
+    DEFAULT_TRACE_BUDGET, ExecutionBudgets, RetentionRequirements, SpeculationConfig,
 };
 
 /// Default blocks per segment (`N = 8192`).
@@ -173,6 +173,24 @@ pub struct ExowareArchiveArgs {
     )]
     pub archive_exoware_prefetch_blocks: u64,
 
+    /// Maximum speculative passes per execution over archived state; `0` disables speculation.
+    #[arg(
+        long = "archive.exoware.speculative-passes",
+        id = "archive_exoware_speculative_passes",
+        default_value_t = DEFAULT_SPECULATIVE_PASSES,
+        requires = "archive_exoware_url"
+    )]
+    pub archive_exoware_speculative_passes: usize,
+
+    /// Maximum speculative store reads in flight across the node; `0` disables speculation.
+    #[arg(
+        long = "archive.exoware.speculative-reads",
+        id = "archive_exoware_speculative_reads",
+        default_value_t = DEFAULT_SPECULATIVE_READS,
+        requires = "archive_exoware_url"
+    )]
+    pub archive_exoware_speculative_reads: usize,
+
     /// Bytes of the reader's cross-request cache; `0` disables caching.
     #[arg(
         long = "archive.exoware.cache-bytes",
@@ -210,6 +228,8 @@ impl Default for ExowareArchiveArgs {
             archive_exoware_min_retention_margin: DEFAULT_MIN_RETENTION_MARGIN,
             archive_exoware_prefetch_bytes: DEFAULT_PREFETCH_BYTES,
             archive_exoware_prefetch_blocks: DEFAULT_PREFETCH_BLOCKS,
+            archive_exoware_speculative_passes: DEFAULT_SPECULATIVE_PASSES,
+            archive_exoware_speculative_reads: DEFAULT_SPECULATIVE_READS,
             archive_exoware_cache_bytes: DEFAULT_CACHE_BYTES,
             archive_exoware_connections: DEFAULT_STORE_CONNECTIONS,
         }
@@ -298,6 +318,13 @@ impl ArchiveBackend for ExowareArchiveArgs {
         ExecutionBudgets {
             call: self.archive_exoware_call_budget,
             trace: self.archive_exoware_trace_budget,
+        }
+    }
+
+    fn speculation(&self) -> SpeculationConfig {
+        SpeculationConfig {
+            passes: self.archive_exoware_speculative_passes,
+            reads: self.archive_exoware_speculative_reads,
         }
     }
 
@@ -443,6 +470,10 @@ mod tests {
             "1024",
             "--archive.exoware.prefetch-blocks",
             "32",
+            "--archive.exoware.speculative-passes",
+            "2",
+            "--archive.exoware.speculative-reads",
+            "8",
         ])
         .expect("valid flags parse");
         assert_eq!(args.archive_exoware_connections, 4);
@@ -450,6 +481,8 @@ mod tests {
         assert_eq!(args.archive_exoware_trace_budget, Duration::from_secs(20));
         assert_eq!(args.archive_exoware_prefetch_bytes, 1024);
         assert_eq!(args.archive_exoware_prefetch_blocks, 32);
+        assert_eq!(args.archive_exoware_speculative_passes, 2);
+        assert_eq!(args.archive_exoware_speculative_reads, 8);
         assert_eq!(args.archive_config(8453, B256::ZERO).unwrap().start_segment, 2);
 
         let url = ["--archive.exoware.url", "http://x"];
