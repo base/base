@@ -12,7 +12,7 @@ Core security and soundness invariants for Base's stateful native precompiles, n
 6. **Non-payable stateful precompiles**: Stateful precompiles reject calls carrying non-zero native value, with the sole historical exception of the activation registry before its non-payable rule took effect.
 7. **Persistent precompile survival**: Empty-account clearing must not discard persistent precompile storage from the account that owns it.
 8. **Bounded cryptographic inputs**: Protocol input limits on cryptographic precompiles are hard limits. A call exceeding an active limit must fail, and extra gas cannot buy an exception.
-9. **Bounded native work**: Stateful precompiles must bound caller-controlled computation and memory by charged gas or protocol input limits, including on malformed inputs and nested calls, while preserving historical execution results on earlier protocol versions.
+9. **Gas-proportional bounded native work**: Precompiles must never allow caller-controlled inputs to trigger unbounded or disproportionately expensive native computation, storage, or memory work relative to the gas charged, including on malformed inputs, reverted calls, and nested calls, while preserving historical execution results on earlier protocol versions.
 10. **No calls to non-precompile contracts**: A stateful precompile never executes arbitrary EVM bytecode or calls a non-precompile contract to carry out an operation, including during token creation initialization calls and asset announcements. It may read state from or invoke only protocol-defined precompile operations.
 
 ## Native token factory and lifecycle
