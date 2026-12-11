@@ -1,0 +1,5 @@
+name = "mempool"
+defaultTargets = ["Mempool"]
+
+[[lean_lib]]
+name = "Mempool"

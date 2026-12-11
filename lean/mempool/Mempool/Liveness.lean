@@ -1,0 +1,282 @@
+import Mempool.Promise
+
+/-!
+# Admission liveness
+
+`admit_liveness`: a newcomer that passes admission's checks is held when the pool has a
+victim for it. The victim is in the newcomer's budget, outside the newcomer's lane, stands
+strictly below the newcomer (a Parked transaction below a newcomer promised Ready, or a lower
+rank), and evicting it with the rest of its lane frees enough room. The scan must also be able
+to reach it: `work` counts one step for every transaction of the budget that does not stand
+above the victim, plus the later members of its lane, and must not exceed the scan limit.
+
+The bound counts more than the scan spends. The scan spends one step on each transaction it
+looks at, freed ones and those of the newcomer's lane included, and the lane suffix only of the
+victims it evicts. A victim whose suffix does not fit the scan left is passed over, so a long
+lane ahead of the victim does not shield it.
+-/
+
+namespace Mempool
+
+/-! ## Standing is a strict weak order -/
+
+theorem Standing.lt_irrefl (a : Standing) : ¬ a.lt a := by
+  unfold Standing.lt
+  cases a.ready <;> simp <;> omega
+
+/-- `b` does not stand above `a`, and `a` stands below `s`, so `b` stands below `s`. -/
+theorem Standing.lt_of_not_lt_of_lt {a b s : Standing} (hba : ¬ a.lt b) (h : a.lt s) : b.lt s := by
+  unfold Standing.lt at *
+  cases ha : a.ready <;> cases hb : b.ready <;> cases hs : s.ready <;> simp_all <;> omega
+
+theorem Standing.not_lt_trans {a b c : Standing} (hab : ¬ b.lt a) (hbc : ¬ c.lt b) : ¬ c.lt a := by
+  unfold Standing.lt at *
+  cases ha : a.ready <;> cases hb : b.ready <;> cases hc : c.ready <;> simp_all <;> omega
+
+theorem Standing.not_lt_total (a b : Standing) : ¬ b.lt a ∨ ¬ a.lt b := by
+  unfold Standing.lt
+  cases ha : a.ready <;> cases hb : b.ready <;> simp_all <;> omega
+
+namespace Ctx
+
+variable {x : Ctx}
+
+/-- The later members of `e`'s lane, which an eviction of `e` takes with it. -/
+def more (x : Ctx) (e : Entry) : Nat :=
+  (x.es.filter (fun u => u.lane == e.lane && decide (e.nonce < u.nonce))).length
+
+/-- An upper bound on the scan work to reach `v` and evict it: one step for every transaction of
+the newcomer's budget that does not stand above `v`, plus the later members of its lane. -/
+def work (x : Ctx) (v : Entry) : Nat :=
+  ((x.es.filter (fun e => e.tx.validity == x.t.validity && !decide ((x.st v).lt (x.st e)))).map
+    (fun e => 1 + x.more e)).sum
+
+/-- Freeing more leaves less in the budget. -/
+theorem fits_mono {vs vs' : List Nat} (hsub : ∀ h, x.freed vs h = true → x.freed vs' h = true)
+    (hf : x.fits vs = true) : x.fits vs' = true := by
+  have hheld : x.held vs' = (x.held vs).filter (fun e => !x.freed vs' e.hash) := by
+    simp only [Ctx.held, List.filter_filter]
+    apply List.filter_congr
+    intro e _
+    cases h1 : x.freed vs' e.hash <;> cases h2 : x.freed vs e.hash <;> simp_all
+  have hs : (x.held vs').Sublist (x.held vs) := by rw [hheld]; exact List.filter_sublist
+  simp only [Ctx.fits, Bool.and_eq_true, decide_eq_true_eq] at hf ⊢
+  exact ⟨Nat.le_trans (Nat.add_le_add_right hs.length_le _) hf.1,
+    Nat.le_trans (Nat.add_le_add_right (sum_le_of_sublist (hs.map _)) _) hf.2⟩
+
+theorem freed_evict_of_freed {v : Entry} {vs : List Nat} {h : Nat} (hh : x.freed vs h = true) :
+    x.freed (x.evict v vs) h = true := by
+  rw [freed_iff] at hh ⊢
+  rw [mem_evict]
+  rcases hh with hh | hh
+  · exact Or.inl hh
+  · exact Or.inr (Or.inl hh)
+
+/-- Evicting `v` after freeing more frees more. -/
+theorem freed_evict_mono {v : Entry} {vs vs' : List Nat}
+    (hsub : ∀ h, x.freed vs h = true → x.freed vs' h = true) :
+    ∀ h, x.freed (x.evict v vs) h = true → x.freed (x.evict v vs') h = true := by
+  intro h hh
+  rw [freed_iff, mem_evict] at hh
+  rcases hh with hh | hh | ⟨u, hu, hl, -, rfl⟩
+  · exact freed_evict_of_freed (hsub _ ((freed_iff).mpr (Or.inl hh)))
+  · exact freed_evict_of_freed (hsub _ ((freed_iff).mpr (Or.inr hh)))
+  · cases hf : x.freed vs' u.hash
+    · rw [freed_iff, mem_evict]
+      exact Or.inr (Or.inr ⟨u, hu, hl, hf, rfl⟩)
+    · exact freed_evict_of_freed hf
+
+/-- A transaction outside the newcomer's lane is freed only as a victim, never as the replaced
+transaction. -/
+theorem Wf.mem_of_freed (hw : x.Wf) {v : Entry} {vs : List Nat} (hv : v ∈ x.es)
+    (hl : v.lane ≠ x.t.lane) (hf : x.freed vs v.hash = true) : v.hash ∈ vs := by
+  rcases freed_iff.mp hf with hr | hm
+  · exfalso
+    rw [hw.replaced] at hr
+    cases hfind : x.es.find? (fun e => sameReplaySlot e.tx x.t) with
+    | none => simp [hfind] at hr
+    | some r =>
+      simp only [hfind, Option.map_some, Option.some.injEq] at hr
+      have := eq_of_hash hw.nodup (List.mem_of_find?_eq_some hfind) hv hr
+      subst this
+      have hs := List.find?_some hfind
+      exact hl (sameReplaySlot_iff.mp hs).1
+  · exact hm
+
+/-- The scan reaches `v` and evicts it, or makes room before. `pre` is what the scan looks at
+before `v`, none of it standing above `v`, and the scan left covers each of them and `v` with
+its lane suffix. -/
+theorem scan_ok (hw : x.Wf) {v : Entry} (hv : v ∈ x.es) (hl : v.lane ≠ x.t.lane)
+    (hlt : (x.st v).lt x.sN) {vs₀ : List Nat} (hfit : x.fits (x.evict v vs₀) = true) :
+    ∀ (pre post : List Entry) (n : Nat) (vs : List Nat),
+      (∀ e ∈ pre, e ∈ x.es) → (∀ e ∈ pre, ¬ (x.st v).lt (x.st e)) →
+      ((pre ++ [v]).map (fun e => 1 + x.more e)).sum ≤ n → x.fits vs = false → x.Victims vs →
+      (∀ h, x.freed vs₀ h = true → x.freed vs h = true) →
+      ∃ vs', x.scan (pre ++ v :: post) n vs = .ok vs'
+  | [], post, n, vs, _, _, hn, hnf, hvic, hsub => by
+    simp only [List.nil_append, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil] at hn ⊢
+    unfold Ctx.scan
+    simp only [show ¬ n = 0 by omega, hlt, decide_true, Bool.not_true, Bool.false_eq_true,
+      ↓reduceIte]
+    have hlb : (v.lane == x.t.lane) = false := by simpa using hl
+    by_cases hfv : x.freed vs v.hash = true
+    · -- `v` is freed with its lane suffix already, so the room was there before.
+      exfalso
+      have hcl := hvic.closed v hv (hw.mem_of_freed hv hl hfv)
+      have : x.fits vs = true := by
+        refine fits_mono (fun h hh => ?_) hfit
+        rw [freed_iff, mem_evict] at hh
+        rcases hh with hh | hh | ⟨u, hu, ⟨hul, hun⟩, -, rfl⟩
+        · exact hsub _ (freed_iff.mpr (Or.inl hh))
+        · exact hsub _ (freed_iff.mpr (Or.inr hh))
+        · exact hcl u hu hul hun
+      rw [this] at hnf
+      contradiction
+    · rw [Bool.not_eq_true] at hfv
+      simp only [hfv, hlb, Bool.or_false, Bool.false_eq_true, ↓reduceIte]
+      have hm : ¬ (n - 1 < x.more v) := by omega
+      simp only [Ctx.more] at hm
+      simp only [hm, fits_mono (freed_evict_mono hsub) hfit, ↓reduceIte]
+      exact ⟨_, rfl⟩
+  | e :: pre, post, n, vs, hpre, hle, hn, hnf, hvic, hsub => by
+    have he := hpre e (by simp)
+    have hrest : ∀ u ∈ pre, u ∈ x.es := fun u hu => hpre u (by simp [hu])
+    have hle' : ∀ u ∈ pre, ¬ (x.st v).lt (x.st u) := fun u hu => hle u (by simp [hu])
+    have helt : (x.st e).lt x.sN := Standing.lt_of_not_lt_of_lt (hle e (by simp)) hlt
+    simp only [List.cons_append, List.map_cons, List.sum_cons] at hn ⊢
+    unfold Ctx.scan
+    simp only [show ¬ n = 0 by omega, helt, decide_true, Bool.not_true, Bool.false_eq_true,
+      ↓reduceIte]
+    split
+    · exact scan_ok hw hv hl hlt hfit pre post _ vs hrest hle' (by omega) hnf hvic hsub
+    rename_i hskip
+    have ha : x.away e := by
+      left
+      simp only [Bool.or_eq_true, beq_iff_eq, not_or] at hskip
+      exact hskip.2
+    have hm : ¬ (n - 1 < x.more e) := by omega
+    simp only [Ctx.more] at hm
+    simp only [hm, ↓reduceIte]
+    split
+    · exact ⟨_, rfl⟩
+    rename_i hnf'
+    exact scan_ok hw hv hl hlt hfit pre post _ _ hrest hle' (by simp only [Ctx.more] at hn ⊢; omega)
+      (by simpa using hnf') (hvic.evict hw ha) (fun h hh => freed_evict_of_freed (hsub h hh))
+
+/-- The sort the scan walks: lowest first. -/
+abbrev sortLe (x : Ctx) (a b : Entry) : Bool := !decide ((x.st b).lt (x.st a))
+
+theorem sortLe_pairwise (l : List Entry) :
+    (l.mergeSort x.sortLe).Pairwise (fun a b => x.sortLe a b = true) := by
+  apply List.pairwise_mergeSort
+  · intro a b c hab hbc
+    simp only [Ctx.sortLe, Bool.not_eq_true', decide_eq_false_iff_not] at *
+    exact Standing.not_lt_trans hab hbc
+  · intro a b
+    simp only [Ctx.sortLe, Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not]
+    exact Standing.not_lt_total _ _
+
+/-- Room is made when the victim is reachable within the scan limit. -/
+theorem makeRoom_ok (hw : x.Wf) {v : Entry} (hv : v ∈ x.es) (hb : v.tx.validity = x.t.validity)
+    (hl : v.lane ≠ x.t.lane) (hlt : (x.st v).lt x.sN) {vs₀ : List Nat} (hvic : x.Victims vs₀)
+    (hfit : x.fits (x.evict v vs₀) = true) (hwork : x.work v ≤ x.c.maxScan) :
+    ∃ vs, x.makeRoom vs₀ = .ok vs := by
+  unfold Ctx.makeRoom
+  split
+  · exact ⟨_, rfl⟩
+  rename_i hnf
+  let cands := (x.es.filter (fun e => e.tx.validity == x.t.validity)).mergeSort x.sortLe
+  have hmem : ∀ e ∈ cands, e ∈ x.es ∧ e.tx.validity = x.t.validity := by
+    intro e he
+    have := List.mem_filter.mp (List.mem_mergeSort.mp he)
+    simpa using this
+  have hvc : v ∈ cands := List.mem_mergeSort.mpr (List.mem_filter.mpr ⟨hv, by simpa using hb⟩)
+  obtain ⟨pre, post, hsplit⟩ := List.mem_iff_append.mp hvc
+  have hsorted := sortLe_pairwise (x := x) (x.es.filter (fun e => e.tx.validity == x.t.validity))
+  change cands.Pairwise _ at hsorted
+  rw [hsplit, List.pairwise_append] at hsorted
+  have hpre_le : ∀ e ∈ pre, ¬ (x.st v).lt (x.st e) := by
+    intro e he
+    have := hsorted.2.2 e he v (by simp)
+    simpa [Ctx.sortLe] using this
+  have hpre_mem : ∀ e ∈ pre, e ∈ x.es ∧ e.tx.validity = x.t.validity :=
+    fun e he => hmem e (by rw [hsplit]; simp [he])
+  -- What the scan looks at up to `v` is part of what `work` counts.
+  let P : Entry → Bool := fun e => e.tx.validity == x.t.validity && !decide ((x.st v).lt (x.st e))
+  have hsub : (pre ++ [v]).Sublist (cands.filter P) := by
+    rw [hsplit, List.filter_append, List.filter_cons]
+    have hpv : P v = true := by simp [P, hb, Standing.lt_irrefl]
+    have hpre : pre.filter P = pre := List.filter_eq_self.mpr (fun e he => by
+      simp [P, (hpre_mem e he).2, hpre_le e he])
+    rw [hpv, hpre]
+    simp only [↓reduceIte]
+    exact (List.Sublist.refl pre).append (List.cons_sublist_cons.mpr (List.nil_sublist _))
+  have hperm : ((cands.filter P).map (fun e => 1 + x.more e)).Perm
+      ((x.es.filter P).map (fun e => 1 + x.more e)) := by
+    apply List.Perm.map
+    have := (List.mergeSort_perm (x.es.filter (fun e => e.tx.validity == x.t.validity))
+      x.sortLe).filter P
+    rw [List.filter_filter] at this
+    refine this.trans (List.Perm.of_eq (List.filter_congr (fun e _ => ?_)))
+    simp only [P]
+    cases e.tx.validity == x.t.validity <;> simp
+  have hn : ((pre ++ [v]).map (fun e => 1 + x.more e)).sum ≤ x.c.maxScan := by
+    refine Nat.le_trans (sum_le_of_sublist (hsub.map _)) ?_
+    rw [List.Perm.sum_nat hperm]
+    exact hwork
+  have := scan_ok hw hv hl hlt hfit pre post x.c.maxScan vs₀ (fun e he => (hpre_mem e he).1)
+    hpre_le hn (by simpa using hnf) hvic (fun _ h => h)
+  rw [← hsplit] at this
+  exact this
+
+end Ctx
+
+/-- The checks admission makes before it looks for room, all passed: the hash is new, the
+replay slot is not consumed, no condition has expired, every account can pay the transaction's
+charge, and a replacement raises the fees enough. -/
+structure PassesChecks (c : Config) (w : World) (p : Pool) (t : Tx) : Prop where
+  new : ∀ e ∈ p.txs, e.hash ≠ t.hash
+  unconsumed : replaySlotConsumed w t = false
+  unexpired : expiredAt w t = false
+  funded : t.accounts.any (fun a => decide ((w.account a).balance < cost t w.env a)) = false
+  priced : underpriced c p t = false
+
+theorem admit_of_room {c : Config} {w : World} {p : Pool} {t : Tx} (hp : PassesChecks c w p t)
+    {vs : List Nat} (hroom : (admitCtx c w p t).room = .ok vs) :
+    (admit c w p t false).1 = .held := by
+  unfold admit
+  dsimp only
+  split
+  · rename_i e he
+    have := List.find?_some he
+    simp only [beq_iff_eq] at this
+    exact absurd this (hp.new e (List.mem_of_find?_eq_some he))
+  simp only [Bool.false_eq_true, ↓reduceIte, hp.unconsumed, hp.unexpired, hp.funded, hp.priced,
+    hroom]
+
+/-- **Admission liveness.** A newcomer that passes admission's checks is held when the
+accounts' caps let it in (with victims `vs₀`, none when no account is at its cap) and the pool
+has a victim `v` for it: in its budget, outside its lane, strictly below it, freeing enough room
+with its lane suffix, and reachable within the scan limit (`Ctx.work`). Before the scan passed
+over victims whose suffix did not fit, a long lane below `v` refused such a newcomer. -/
+theorem admit_liveness {c : Config} {w : World} {p : Pool} {t : Tx}
+    (hinv : TxInv c (p.txs.map Entry.tx)) (hp : PassesChecks c w p t) {vs₀ : List Nat}
+    (hcap : (admitCtx c w p t).capEvict t.accounts [] = .ok vs₀) {v : Entry} (hv : v ∈ p.txs)
+    (hb : v.tx.validity = t.validity) (hl : v.lane ≠ t.lane)
+    (hlt : (standing p.txs w v).lt (newcomerStanding p w t))
+    (hfit : (admitCtx c w p t).fits ((admitCtx c w p t).evict v vs₀) = true)
+    (hwork : (admitCtx c w p t).work v ≤ c.maxScan) :
+    (admit c w p t false).1 = .held := by
+  let x := admitCtx c w p t
+  have hw : x.Wf := admitCtx_wf hinv
+  have hvic : x.Victims vs₀ :=
+    Ctx.Victims.capEvict hw (n := ⟨t, p.nextSeq, false⟩) rfl admitCtx_sN _ _ _ ⟨by simp, by simp⟩
+      hcap
+  obtain ⟨vs, hvs⟩ := Ctx.makeRoom_ok hw hv hb hl hlt hvic hfit hwork
+  refine admit_of_room hp (vs := vs) ?_
+  show x.room = .ok vs
+  unfold Ctx.room
+  rw [show x.t.accounts = t.accounts from rfl, hcap]
+  simp only [hvs]
+
+end Mempool

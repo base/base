@@ -1,0 +1,33 @@
+# Lean model of the mempool
+
+This directory holds a naive Lean 4 model of the `base-mempool` pool state machine
+(`crates/execution/mempool`) and proofs of its main invariants.
+`Mempool/Model.lean` recomputes every derived value from a flat list of transactions, on lanes
+that are account nonce sequences, nonce channels (whose next nonce is a storage word) or one-time
+ids. A transaction holds its encoding and 480 bytes per predicate condition, at least one per
+predicate, as in `Facts::new`.
+
+Funding counts only the charges of transactions with no nonce gap ahead of them in their lane
+(`contiguous`), as the pool does. The proofs, 19 theorems listed in `AxiomCheck.lean`, by file:
+
+- `Mempool/Invariants.lean`: lane order, one transaction per replay slot, budgets within
+  limits, eviction of strictly lower transactions only, and that a refusal changes nothing.
+- `Mempool/Promise.lean`: an admitted newcomer gets the standing eviction compared against, and
+  an eviction takes the rest of the victim's lane with it.
+- `Mempool/MinTip.lean`: a pool-full refusal's min tip is a lower bound on what admits.
+- `Mempool/Liveness.lean`: a newcomer that passes the checks is held when a victim below it,
+  outside its lane, frees enough room and is within reach of the scan.
+- `Mempool/Meaning.lean`: a predicate's conditions hold exactly when the predicate as signed
+  holds, an expired condition never holds again, and no condition on a growing value is an
+  equality.
+- `Mempool/Ready.lean`: the Ready transactions charging an account fit its balance together, a
+  lane's Ready transactions sit at consecutive nonces from its next nonce, and a woken
+  transaction comes after its lane's earlier ones.
+- `Mempool/Fresh.lean`: after any inputs, no pooled transaction has a consumed account nonce or
+  nonce channel position, or an expired condition.
+- `Mempool/Gapped.lean`: after any inputs, a transaction behind a nonce gap never waits for
+  funds, and every other transaction waits for funds exactly as it would without it, so a
+  gapped transaction never holds the balance of an account it charges.
+
+`./check.sh` builds everything, rejects `sorry` and non-standard axioms, and replays the proofs
+with `leanchecker`. It needs `lake` (via elan).
