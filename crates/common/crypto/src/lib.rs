@@ -31,3 +31,6 @@ pub use auth::{
     AuthenticatorId, NamedAuthPayload, PeerIdentityCodec, PeerIdentityKey, PeerKeyKind,
     SchemeTagged,
 };
+
+mod rng;
+pub use rng::{CryptoRngSource, EntropyBytes};
