@@ -3,19 +3,23 @@
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::BlockId;
 use alloy_primitives::{Address, B256, TxHash, U256, map::HashSet};
+use base_common_chains::Upgrades;
 use base_common_consensus::BasePooledTransaction;
 use base_common_rpc_types::BaseRpcTypes;
+use base_execution_base_tx_rpc::{ChannelNonceReader, TxBaseEverestGate};
 use base_mempool_actor::Mempool;
 use jsonrpsee::{
     core::{RpcResult, async_trait},
     proc_macros::rpc,
+    types::ErrorObjectOwned,
 };
+use reth_chainspec::ChainSpecProvider;
 use reth_rpc_eth_api::{
     RpcNodeCore, RpcTransaction,
     helpers::{EthState, EthTransactions, FullEthApi},
 };
 use reth_rpc_eth_types::TransactionSource;
-use reth_storage_api::ProviderTx;
+use reth_storage_api::{BlockReaderIdExt, ProviderTx};
 
 use crate::{Status, TransactionStatusApiServer, TransactionStatusResponse};
 
@@ -24,10 +28,20 @@ use crate::{Status, TransactionStatusApiServer, TransactionStatusResponse};
 #[rpc(server, namespace = "eth")]
 pub trait MempoolEthApi {
     /// At `pending`, the account's nonce at the latest block plus its pooled transactions that
-    /// follow it without a gap, Ready or Parked. A nonce-free Base transaction takes no nonce, so
-    /// it does not count. Any other block is answered as reth does.
+    /// follow it without a gap, Ready or Parked. A Base transaction on a nonzero nonce key takes
+    /// no account nonce, so it does not count. Any other block is answered as reth does.
+    ///
+    /// A nonzero `nonce_key` (a Base transaction nonce channel) answers the channel's nonce in
+    /// the state at `block`, as an RPC node does, after the Base transaction upgrade only, and
+    /// pooled transactions do not count. The maximum key, nonce-free, has no nonce and is
+    /// refused.
     #[method(name = "getTransactionCount")]
-    async fn transaction_count(&self, address: Address, block: Option<BlockId>) -> RpcResult<U256>;
+    async fn transaction_count(
+        &self,
+        address: Address,
+        block: Option<BlockId>,
+        nonce_key: Option<U256>,
+    ) -> RpcResult<U256>;
 
     /// The transaction as reth finds it in a block, or else as the mempool holds it, pending.
     #[method(name = "getTransactionByHash")]
@@ -57,9 +71,21 @@ impl<Eth> MempoolEthApiServer for MempoolReads<Eth>
 where
     Eth: FullEthApi<NetworkTypes = BaseRpcTypes> + Send + Sync + 'static,
     ProviderTx<<Eth as RpcNodeCore>::Provider>: From<BasePooledTransaction>,
+    <Eth as RpcNodeCore>::Provider: ChainSpecProvider + BlockReaderIdExt,
+    <<Eth as RpcNodeCore>::Provider as ChainSpecProvider>::ChainSpec: Upgrades,
+    ErrorObjectOwned: From<Eth::Error>,
 {
-    async fn transaction_count(&self, address: Address, block: Option<BlockId>) -> RpcResult<U256> {
+    async fn transaction_count(
+        &self,
+        address: Address,
+        block: Option<BlockId>,
+        nonce_key: Option<U256>,
+    ) -> RpcResult<U256> {
         let block = block.unwrap_or_default();
+        if let Some(key) = nonce_key.filter(|key| !key.is_zero()) {
+            TxBaseEverestGate::check(&self.eth, block)?;
+            return ChannelNonceReader::read(&self.eth, address, key, block, None).await;
+        }
         if !block.is_pending() {
             return EthState::transaction_count(&self.eth, address, Some(block))
                 .await

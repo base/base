@@ -24,6 +24,7 @@ base-mempool-check.workspace = true
 base-mempool-actor.workspace = true
 base-common-rpc-types.workspace = true
 base-observability-events.workspace = true
+base-execution-base-tx-rpc.workspace = true
 
 # reth
 reth-chainspec.workspace = true

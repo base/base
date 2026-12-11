@@ -6596,6 +6596,7 @@ dependencies = [
  "base-common-consensus",
  "base-common-genesis",
  "base-common-rpc-types",
+ "base-execution-base-tx-rpc",
  "base-execution-chainspec",
  "base-execution-evm",
  "base-execution-rpc",

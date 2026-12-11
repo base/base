@@ -33,8 +33,10 @@ EIP-712 types, signature encoding, rollout requirements, and security limitation
 On a node that runs the new mempool `on` (`TxPoolRpcConfig::mempool`), the node's own pool is
 closed, so `MempoolReads` serves the reads that need a pool from the mempool instead, replacing
 reth's methods. `eth_getTransactionCount` at `pending` is the account's nonce at the latest
-block plus its pooled transactions that follow it without a gap; a nonce-free Base transaction
-takes no nonce and does not count. `eth_getTransactionByHash` reads a mined transaction from its
+block plus its pooled transactions that follow it without a gap; a Base transaction on a nonzero
+nonce key takes no account nonce and does not count. With a nonzero third argument, `nonce_key`,
+it is the nonce of that Base transaction nonce channel in the state at the requested block, as
+on an RPC node, with no pooled transaction counted. `eth_getTransactionByHash` reads a mined transaction from its
 block, and otherwise a pooled one, pending. `base_transactionStatus` is `Known` while the
 mempool holds the transaction. Other block tags are answered as reth does.
 
