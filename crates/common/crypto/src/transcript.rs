@@ -37,6 +37,19 @@ impl DomainTag {
     pub const fn as_bytes(self) -> &'static [u8] {
         self.0
     }
+
+    /// Constructs a custom domain tag for tests; panics unless prefixed with `b"base:test:"`.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub const fn for_test(tag: &'static [u8]) -> Self {
+        const PREFIX: &[u8] = b"base:test:";
+        assert!(tag.len() > PREFIX.len(), "test domain tag must start with `base:test:`");
+        let mut i = 0;
+        while i < PREFIX.len() {
+            assert!(tag[i] == PREFIX[i], "test domain tag must start with `base:test:`");
+            i += 1;
+        }
+        Self(tag)
+    }
 }
 
 /// Explicit opt-in marker for pre-existing unframed legacy protocol formats.
@@ -125,63 +138,28 @@ impl<H: Hasher> Transcript<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FixedDigest, HashAlgorithmId};
-
-    #[derive(Default, Clone, Debug)]
-    struct MixingHasher {
-        state: [u64; 4],
-        count: u64,
-    }
-
-    impl Hasher for MixingHasher {
-        type Digest = FixedDigest<32>;
-        const ALGORITHM_ID: HashAlgorithmId = HashAlgorithmId::Sha256;
-
-        fn update(&mut self, bytes: &[u8]) {
-            for &b in bytes {
-                let i = (self.count as usize) & 3;
-                let prev = self.state[(i + 3) & 3];
-                self.state[i] = self.state[i]
-                    .wrapping_add(u64::from(b))
-                    .wrapping_add(self.count.wrapping_mul(0x9e37_79b9_7f4a_7c15))
-                    ^ prev.rotate_left(17);
-                self.state[i] = self.state[i].wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                self.count = self.count.wrapping_add(1);
-            }
-        }
-
-        fn finalize(self) -> Self::Digest {
-            let mut out = [0u8; 32];
-            for (chunk, word) in out.chunks_exact_mut(8).zip(self.state) {
-                chunk.copy_from_slice(&word.to_be_bytes());
-            }
-            FixedDigest::new(out)
-        }
-    }
+    use crate::{FixedDigest, HashAlgorithmId, test_utils::MockHasher};
 
     #[test]
     fn domains_isolate_identical_payloads() {
-        let a = Transcript::<MixingHasher>::digest_message(DomainTag::P2P_PAYLOAD_V4, b"block");
-        let b = Transcript::<MixingHasher>::digest_message(DomainTag::TEE_PROPOSAL_V1, b"block");
+        let a = Transcript::<MockHasher>::digest_message(DomainTag::P2P_PAYLOAD_V4, b"block");
+        let b = Transcript::<MockHasher>::digest_message(DomainTag::TEE_PROPOSAL_V1, b"block");
         assert_ne!(a, b);
         assert_eq!(
             a,
-            Transcript::<MixingHasher>::digest_message(DomainTag::P2P_PAYLOAD_V4, b"block")
+            Transcript::<MockHasher>::digest_message(DomainTag::P2P_PAYLOAD_V4, b"block")
         );
     }
 
     #[test]
     fn length_framing_blocks_boundary_shift_collisions() {
-        let mut t1 = Transcript::<MixingHasher>::new(DomainTag::SCHEDULE_CHAIN_V1);
+        let mut t1 = Transcript::<MockHasher>::new(DomainTag::SCHEDULE_CHAIN_V1);
         t1.append_message(b"ab", b"c");
-
-        let mut t2 = Transcript::<MixingHasher>::new(DomainTag::SCHEDULE_CHAIN_V1);
+        let mut t2 = Transcript::<MockHasher>::new(DomainTag::SCHEDULE_CHAIN_V1);
         t2.append_message(b"a", b"bc");
-
-        let mut t3 = Transcript::<MixingHasher>::new(DomainTag::SCHEDULE_CHAIN_V1);
+        let mut t3 = Transcript::<MockHasher>::new(DomainTag::SCHEDULE_CHAIN_V1);
         t3.append_message(b"k", b"a").append_message(b"k", b"b");
-
-        let mut t4 = Transcript::<MixingHasher>::new(DomainTag::SCHEDULE_CHAIN_V1);
+        let mut t4 = Transcript::<MockHasher>::new(DomainTag::SCHEDULE_CHAIN_V1);
         t4.append_message(b"k", b"ab");
 
         assert_ne!(t1.finalize(), t2.finalize());
@@ -190,7 +168,7 @@ mod tests {
 
     #[test]
     fn fork_is_deterministic_and_distinct_from_messages() {
-        let base = Transcript::<MixingHasher>::new(DomainTag::QUORUM_CERTIFICATE_V1);
+        let base = Transcript::<MockHasher>::new(DomainTag::QUORUM_CERTIFICATE_V1);
         let left_a = base.fork(b"tee").finalize();
         let left_b = base.fork(b"tee").finalize();
         let right = base.fork(b"zk").finalize();

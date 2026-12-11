@@ -193,25 +193,7 @@ pub trait Committable {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[derive(Default, Clone, Debug)]
-    struct CountingHasher([u8; 32], usize);
-
-    impl Hasher for CountingHasher {
-        type Digest = FixedDigest<32>;
-        const ALGORITHM_ID: HashAlgorithmId = HashAlgorithmId::Sha256;
-
-        fn update(&mut self, bytes: &[u8]) {
-            for &b in bytes {
-                self.0[self.1 % 32] = self.0[self.1 % 32].wrapping_add(b).rotate_left(3);
-                self.1 += 1;
-            }
-        }
-
-        fn finalize(self) -> Self::Digest {
-            FixedDigest::new(self.0)
-        }
-    }
+    use crate::test_utils::MockHasher;
 
     #[test]
     fn algorithm_id_roundtrip_and_lengths() {
@@ -232,9 +214,9 @@ mod tests {
 
     #[test]
     fn streaming_and_sliced_hashing_match_one_shot() {
-        let one_shot = CountingHasher::hash(b"base-modular-crypto");
-        let sliced = CountingHasher::hash_slices(&[b"base-", b"modular-", b"crypto"]);
-        let mut streaming = CountingHasher::default();
+        let one_shot = MockHasher::hash(b"base-modular-crypto");
+        let sliced = MockHasher::hash_slices(&[b"base-", b"modular-", b"crypto"]);
+        let mut streaming = MockHasher::default();
         streaming.update(b"base-modular");
         streaming.update(b"-crypto");
         assert_eq!(one_shot, sliced);
