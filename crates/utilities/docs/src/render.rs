@@ -5,6 +5,8 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 use unicode_width::UnicodeWidthStr;
 use url::Url;
 
+use crate::Terminal;
+
 /// Styles used for terminal output. With `color` off, text is laid out the same way but
 /// printed without escape codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,10 +34,11 @@ impl Theme {
     /// Secondary text: link targets, code gutters, table borders.
     pub const MUTED: Style = Style::new().dimmed();
 
-    /// Wraps `text` in `style`'s escape codes when color is on.
+    /// Strips terminal controls from `text`, then wraps it in `style`'s escape codes if enabled.
     pub fn paint(&self, style: Style, text: &str) -> String {
+        let text = Terminal::strip_controls(text);
         if !self.color || text.is_empty() || style == Style::new() {
-            return text.to_owned();
+            return text.into_owned();
         }
         format!("{}{text}{}", style.render(), style.render_reset())
     }
@@ -471,6 +474,7 @@ impl MarkdownRenderer {
             self.emit(&label);
         }
         let gutter = self.theme.paint(Theme::MUTED, "│ ");
+        let body = Terminal::strip_controls(body);
         for line in body.trim_end_matches('\n').lines() {
             self.emit(&format!("{gutter}{}", line.replace('\t', "    ")));
         }

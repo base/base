@@ -1,6 +1,7 @@
 //! Output format selection and paging.
 
 use std::{
+    borrow::Cow,
     env,
     io::{self, IsTerminal, Write},
     process::{Child, Command, Stdio},
@@ -110,6 +111,16 @@ impl Terminal {
             OutputFormat::Json => DisplayMode::Json,
             OutputFormat::Auto if !self.is_tty || self.agent.is_some() => DisplayMode::Markdown,
             OutputFormat::Pretty | OutputFormat::Auto => DisplayMode::Pretty,
+        }
+    }
+
+    /// Removes terminal control characters, preserving line feeds and tabs.
+    pub(crate) fn strip_controls(text: &str) -> Cow<'_, str> {
+        let keep = |c: char| !c.is_control() || matches!(c, '\n' | '\t');
+        if text.chars().all(keep) {
+            Cow::Borrowed(text)
+        } else {
+            Cow::Owned(text.chars().filter(|&c| keep(c)).collect())
         }
     }
 

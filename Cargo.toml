@@ -282,8 +282,8 @@ base-comp = { path = "crates/batcher/comp", default-features = false }
 
 # Utilities
 base-jwt = { path = "crates/utilities/jwt" }
-base-retry = { path = "crates/utilities/retry" }
 base-docs = { path = "crates/utilities/docs" }
+base-retry = { path = "crates/utilities/retry" }
 base-health = { path = "crates/utilities/health" }
 base-cli-utils = { path = "crates/utilities/cli" }
 base-l1-head = { path = "crates/utilities/l1-head" }
@@ -428,7 +428,6 @@ futures = "0.3.31"
 async-stream = "0.3"
 async-channel = "2.5"
 async-trait = "0.1.83"
-eventsource-stream = "0.2.3"
 reqwest = { version = "0.13.1", default-features = false }
 
 # grpc

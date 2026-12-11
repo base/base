@@ -53,14 +53,20 @@ impl SearchHit {
             content.push_str(line);
             content.push('\n');
         }
-        let url = link?;
+        let link = link?;
+        let link_url = base.join(link).ok()?;
+        if link_url.origin() != base.origin() {
+            return None;
+        }
         let heading = title.filter(|title| !title.is_empty())?;
-        let path = DocPath::parse(page.unwrap_or(url), base).ok()?.to_string();
+        let path = DocPath::parse(page.unwrap_or(link), base).ok()?;
+        let mut url = path.page_url(base);
+        url.set_fragment(link_url.fragment());
         Some(Self {
             title: heading.to_owned(),
             section: None,
-            path,
-            url: url.to_owned(),
+            path: path.to_string(),
+            url: url.to_string(),
             snippet: Self::snippet(&content, heading),
         })
     }
@@ -247,7 +253,32 @@ impl SearchResults {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
+
+    #[rstest]
+    #[case(
+        "https://docs.example:8443/other?ignore=1#heading%20one",
+        Some("https://docs.example:8443/manual/start#heading%20one")
+    )]
+    #[case("/other?ignore=1", Some("https://docs.example:8443/manual/start"))]
+    #[case("https://evil.example/start#heading", None)]
+    #[case("//evil.example/start#heading", None)]
+    #[case("https://docs.example/start#heading", None)]
+    #[case("http://docs.example:8443/start#heading", None)]
+    fn search_url_uses_the_validated_page_and_same_origin_fragment(
+        #[case] link: &str,
+        #[case] expected_url: Option<&str>,
+    ) {
+        let base = Url::parse("https://docs.example:8443/manual/").unwrap();
+        let hit = format!("Title: Start\nLink: {link}\nPage: /start.md\nContent: Start here.");
+        let hit = SearchHit::from_mcp_text(&hit, &base);
+        assert_eq!(hit.as_ref().map(|hit| hit.url.as_str()), expected_url);
+        if let Some(hit) = hit {
+            assert_eq!(hit.path, "/start");
+        }
+    }
 
     const HITS_BODY: &str = r#"{"result":{"content":[{"type":"text","text":"Title: Migrate From Flashblocks\nLink: https://docs.base.org/upgrades/denim/migrate-from-flashblocks\nPage: upgrades/denim/migrate-from-flashblocks\nContent: ## Summary\n\nUse this guide if your application consumed **Flashblocks**. See [200ms blocks](/upgrades/denim/200ms-blocks)."},{"type":"text","text":"Title: Base Mainnet\nLink: https://docs.base.org/base-chain/network-information/configuration-changelog#base-mainnet\nPage: base-chain/network-information/configuration-changelog\nContent: ## Base Mainnet\n\n| Date | Change |\n| --- | --- |"}]},"jsonrpc":"2.0","id":1}"#;
 

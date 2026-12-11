@@ -4184,8 +4184,6 @@ dependencies = [
  "anstyle",
  "clap",
  "crossterm",
- "eventsource-stream",
- "futures",
  "httpmock",
  "pulldown-cmark",
  "reqwest 0.13.4",

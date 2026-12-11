@@ -75,11 +75,12 @@ impl DocsCommand {
         let text = match (self.action, self.path) {
             (Some(DocsAction::Search { query }), _) => {
                 let results = client.search(&query.join(" ")).await?;
-                Self::format(mode, &results, results.to_markdown(), renderer)?
+                Self::format(mode, terminal.is_tty, &results, results.to_markdown(), renderer)?
             }
             (Some(DocsAction::Read { path }), _) | (None, Some(path)) => {
                 let page = client.page(&DocPath::parse(&path, client.base_url())?).await?;
-                let mut text = Self::format(mode, &page, page.markdown.clone(), renderer)?;
+                let mut text =
+                    Self::format(mode, terminal.is_tty, &page, page.markdown.clone(), renderer)?;
                 if mode == DisplayMode::Pretty {
                     let source = format!("Source: {}", page.url);
                     text.push_str(&format!(
@@ -93,6 +94,7 @@ impl DocsCommand {
                 let index = client.index().await?;
                 Self::format(
                     mode,
+                    terminal.is_tty,
                     &index,
                     format!("{}{}", Self::OVERVIEW, index.to_markdown()),
                     renderer,
@@ -105,14 +107,87 @@ impl DocsCommand {
 
     fn format(
         mode: DisplayMode,
+        is_tty: bool,
         value: &impl Serialize,
         markdown: String,
         renderer: impl FnOnce() -> MarkdownRenderer,
     ) -> Result<String, DocsError> {
         Ok(match mode {
             DisplayMode::Json => serde_json::to_string_pretty(value)? + "\n",
+            DisplayMode::Markdown if is_tty => Terminal::strip_controls(&markdown).into_owned(),
             DisplayMode::Markdown => markdown,
             DisplayMode::Pretty => format!("\n{}", renderer().render(&markdown)),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::{Page, SearchHit, SearchResults};
+
+    const OSC: &str = "\x1b]52;c;Zm9v\x07";
+
+    #[rstest]
+    #[case(DisplayMode::Pretty, true)]
+    #[case(DisplayMode::Pretty, false)]
+    #[case(DisplayMode::Markdown, true)]
+    #[case(DisplayMode::Markdown, false)]
+    fn sanitizes_page_output(#[case] mode: DisplayMode, #[case] is_tty: bool) {
+        let base = Url::parse(DocsClient::DEFAULT_URL).unwrap();
+        let path = DocPath::parse("/start", &base).unwrap();
+        let page = Page::new(
+            &path,
+            &path.page_url(&base),
+            &format!(
+                "# Title{OSC}\n\nBody &#27;]52;c;YmFy&#7;\x08\x7f\n\n```sh {OSC}\n\techo hello\x1b[2J\u{009d}52;c;YmF6\u{009c}\n```\n"
+            ),
+        );
+        let rendered = DocsCommand::format(mode, is_tty, &page, page.markdown.clone(), || {
+            MarkdownRenderer::new(80, Theme { color: is_tty }, &base)
+        })
+        .unwrap();
+
+        assert!(rendered.contains("Title") && rendered.contains("Body"));
+        assert!(rendered.contains(if mode == DisplayMode::Pretty {
+            "    echo hello"
+        } else {
+            "\techo hello"
+        }));
+        if mode == DisplayMode::Markdown && !is_tty {
+            assert_eq!(rendered, page.markdown);
+        } else {
+            assert!(!rendered.contains(['\x07', '\x08', '\x7f', '\u{009d}', '\u{009c}']));
+            assert!(!rendered.contains("\x1b]") && !rendered.contains("\x1b[2J"));
+            assert_eq!(rendered.contains("\x1b["), mode == DisplayMode::Pretty && is_tty);
+        }
+    }
+
+    #[rstest]
+    #[case(DisplayMode::Pretty)]
+    #[case(DisplayMode::Markdown)]
+    fn sanitizes_search_titles_and_snippets(#[case] mode: DisplayMode) {
+        let base = Url::parse(DocsClient::DEFAULT_URL).unwrap();
+        let results = SearchResults {
+            query: "hello".to_owned(),
+            results: vec![SearchHit {
+                title: format!("Title {OSC}"),
+                section: Some(format!("Section {OSC}")),
+                path: "/start".to_owned(),
+                url: base.join("start").unwrap().to_string(),
+                snippet: format!("Snippet {OSC}"),
+            }],
+        };
+        let rendered = DocsCommand::format(mode, true, &results, results.to_markdown(), || {
+            MarkdownRenderer::new(80, Theme { color: false }, &base)
+        })
+        .unwrap();
+
+        for text in ["Title", "Section", "Snippet"] {
+            assert!(rendered.contains(text));
+        }
+        assert!(!rendered.contains(['\x1b', '\x07']));
     }
 }

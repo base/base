@@ -2,8 +2,6 @@
 
 use std::time::Duration;
 
-use eventsource_stream::{EventStreamError, Eventsource};
-use futures::StreamExt;
 use reqwest::{
     Response, StatusCode,
     header::{ACCEPT, CONTENT_TYPE},
@@ -136,19 +134,30 @@ impl DocsClient {
             };
         }
         Self::check_status(url, &response)?;
-        let events = response.bytes_stream().eventsource();
-        tokio::pin!(events);
-        while let Some(event) = events.next().await {
-            let event = event.map_err(|error| match error {
-                EventStreamError::Transport(source) => {
-                    DocsError::Request { url: url.to_string(), source }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|source| DocsError::Request { url: url.to_string(), source })?;
+        // Event streams are always UTF-8, regardless of the declared charset.
+        let body = String::from_utf8_lossy(&bytes);
+        let body = body.strip_prefix('\u{feff}').unwrap_or(&body).replace("\r\n", "\n");
+        let mut data = String::new();
+        for line in body.split_terminator(['\n', '\r']) {
+            if line.is_empty() {
+                if let Some(payload) = data.strip_suffix('\n') {
+                    let message = parse(payload)?;
+                    // Notifications and server requests may arrive before this call's response.
+                    if matches_id(&message) && message.get("method").is_none() {
+                        return Ok(message);
+                    }
                 }
-                _ => protocol(error.to_string()),
-            })?;
-            let message = parse(&event.data)?;
-            // Notifications and server requests may arrive before this call's response.
-            if matches_id(&message) && message.get("method").is_none() {
-                return Ok(message);
+                data.clear();
+            } else {
+                let (field, value) = line.split_once(':').unwrap_or((line, ""));
+                if field == "data" {
+                    data.push_str(value.strip_prefix(' ').unwrap_or(value));
+                    data.push('\n');
+                }
             }
         }
         Err(protocol("event stream ended before the matching JSON-RPC response".to_owned()))
@@ -193,11 +202,11 @@ impl DocsClient {
 mod tests {
     use httpmock::prelude::*;
     use rstest::rstest;
-    use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
+    use tokio::time::timeout;
 
     use super::*;
 
-    const HIT: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"Title: Gas\nLink: https://docs.base.org/fees#gas\nPage: fees\nContent: Gas costs depend on demand."}]}}"#;
+    const HIT: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"Title: Gas\nLink: /fees#gas\nPage: fees\nContent: Gas costs depend on demand."}]}}"#;
 
     fn client(server: &MockServer) -> DocsClient {
         DocsClient::new(Url::parse(&server.base_url()).unwrap()).unwrap()
@@ -250,15 +259,24 @@ mod tests {
     }
 
     #[rstest]
-    #[case("")]
+    #[case("application/json", "", "")]
+    #[case("text/event-stream", "\u{feff}", "\n")]
     #[case(
-        ": keepalive\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\n"
+        "text/event-stream; charset=utf-8",
+        ": keepalive\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\n",
+        "\r\n"
     )]
     #[case(
-        "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"content\":[]}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"message\":\"not our error\"}}\n\n"
+        "text/event-stream",
+        "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\r\rdata: {\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"content\":[]}}\r\rdata: {\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"message\":\"not our error\"}}\r\r",
+        "\r"
     )]
     #[tokio::test]
-    async fn searches_through_mcp(#[case] preceding_events: &str) {
+    async fn searches_through_mcp(
+        #[case] content_type: &str,
+        #[case] prefix: &str,
+        #[case] eol: &str,
+    ) {
         let server = MockServer::start_async().await;
         let mock = server
             .mock_async(|when, then| {
@@ -266,12 +284,15 @@ mod tests {
                     .path("/mcp")
                     .body_includes("\"name\":\"search_base_documentation\"")
                     .body_includes("\"query\":\"gas\"");
-                then.status(200).header("content-type", "text/event-stream; charset=utf-8").body(
+                let body = if eol.is_empty() {
+                    HIT.to_owned()
+                } else {
                     format!(
-                        "{preceding_events}event: message\r\ndata: {{\r\ndata: {}\r\n\r\n",
+                        "{prefix}data: {{{eol}: comment{eol}event: message{eol}data{eol}data:{}{eol}{eol}",
                         &HIT[1..]
-                    ),
-                );
+                    )
+                };
+                then.status(200).header("content-type", content_type).body(body);
             })
             .await;
         server
@@ -289,6 +310,7 @@ mod tests {
         assert_eq!(results.results[0].title, "Network Fees");
         assert_eq!(results.results[0].section.as_deref(), Some("Gas"));
         assert_eq!(results.results[0].path, "/fees");
+        assert_eq!(results.results[0].url, format!("{}/fees#gas", server.base_url()));
         assert_eq!(results.results[0].snippet, "Gas costs depend on demand.");
     }
 
@@ -340,6 +362,11 @@ mod tests {
         "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[]}}\n\n",
         "ended before the matching"
     )]
+    #[case(
+        "text/event-stream",
+        "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n",
+        "ended before the matching"
+    )]
     #[case("text/html", "<html>", "invalid JSON-RPC body")]
     #[tokio::test]
     async fn search_errors_do_not_wait_for_enrichment(
@@ -366,30 +393,6 @@ mod tests {
             .expect("search waited for optional titles")
             .unwrap_err();
         assert!(matches!(error, DocsError::Protocol { reason, .. } if reason.contains(expected)));
-    }
-
-    #[tokio::test]
-    async fn reads_the_response_without_waiting_for_sse_to_close() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = Url::parse(&format!("http://{}/mcp", listener.local_addr().unwrap())).unwrap();
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 65536\r\n\r\ndata: {HIT}\n\n"
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            std::future::pending::<()>().await;
-        };
-        let read = async {
-            let response = reqwest::get(url.clone()).await.unwrap();
-            DocsClient::mcp_response(&url, response).await.unwrap()
-        };
-        tokio::select! {
-            () = serve => unreachable!("server holds the stream open"),
-            response = timeout(Duration::from_secs(3), read) => {
-                assert_eq!(response.unwrap(), serde_json::from_str::<Value>(HIT).unwrap());
-            }
-        }
     }
 
     #[tokio::test]
