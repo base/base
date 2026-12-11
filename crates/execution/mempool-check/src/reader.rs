@@ -50,7 +50,7 @@ impl<'a, S: State + ?Sized> Reader<'a, S> {
     /// Until when, in milliseconds, the nonce manager holds the one-time id `id` as used; zero
     /// if it does not. It is not recorded: the pool learns used ids from the blocks it follows.
     /// A word above `u64::MAX` reads as `u64::MAX`, an id held for good, never a shorter hold.
-    pub fn once_expiry_ms(&mut self, id: B256) -> Result<u64, StateError> {
+    pub fn one_time_id_expiry_ms(&mut self, id: B256) -> Result<u64, StateError> {
         let seen = StorageSlot {
             address: NonceManagerSlots::ADDRESS,
             slot: NonceManagerSlots::expiring_nonce_seen_slot(id),

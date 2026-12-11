@@ -55,7 +55,7 @@ impl Config {
         }
     }
 
-    /// Whether a transaction with fees `new` may take the slot of one with fees `old`: it
+    /// Whether a transaction with fees `new` may take the replay slot of one with fees `old`: it
     /// raises both the fee cap and the tip cap by [`Self::replacement_bump_percent`], and by at
     /// least 1 wei where the percent rounds down to nothing, so no replacement is free. A zero
     /// tip has nothing to raise.

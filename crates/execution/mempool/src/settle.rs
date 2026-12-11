@@ -90,7 +90,9 @@ impl<T> Pool<T> {
     /// terms or its unmet conditions do, so a flip that leaves them as they were costs the index
     /// nothing.
     fn derive_readiness(&mut self, lane: LaneIdx, fx: &mut Effects<T>) {
-        let Some(next) = self.lanes.get(lane).map(|state| self.lane_next(state)) else { return };
+        let Some(next) = self.lanes.get(lane).map(|state| self.lane_next_nonce(state)) else {
+            return;
+        };
         let state = &mut self.lanes[lane];
         state.dirty = false;
         let ready = state

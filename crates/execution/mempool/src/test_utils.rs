@@ -8,7 +8,7 @@ use alloy_primitives::{Address, B256, TxHash, U256, map::HashMap};
 
 use crate::{
     AccountState, Accounts, Block, Change, Changes, Charge, Checked, Env, Facts, FactsError, Fees,
-    Key, Predicate, Prices, Reads, Slot, StorageSlot, Window,
+    Key, Predicate, Prices, Reads, ReplaySlot, StorageSlot, Window,
 };
 
 /// The hash of test transaction `id`.
@@ -23,10 +23,10 @@ pub struct TestTx {
     pub id: u64,
     /// Sender.
     pub sender: Address,
-    /// Nonce, unless `once` is set.
+    /// Nonce, unless `one_time_id` is set.
     pub nonce: u64,
     /// One-time id, instead of a nonce. Needs a window that ends.
-    pub once: Option<B256>,
+    pub one_time_id: Option<B256>,
     /// Protocol time window.
     pub window: Window,
     /// Fee cap.
@@ -56,7 +56,7 @@ impl TestTx {
             id,
             sender,
             nonce,
-            once: None,
+            one_time_id: None,
             window: Window::ANY,
             max_fee: 100,
             tip: 10,
@@ -75,11 +75,11 @@ impl TestTx {
         tx_hash(self.id)
     }
 
-    /// Its slot.
-    pub const fn slot(&self) -> Slot {
-        match self.once {
-            Some(id) => Slot::Once(id),
-            None => Slot::Nonce(self.nonce),
+    /// Its replay slot.
+    pub const fn replay_slot(&self) -> ReplaySlot {
+        match self.one_time_id {
+            Some(id) => ReplaySlot::OneTimeId(id),
+            None => ReplaySlot::Nonce(self.nonce),
         }
     }
 
@@ -113,7 +113,7 @@ impl TestTx {
         Facts::new(
             self.hash(),
             self.size,
-            self.slot(),
+            self.replay_slot(),
             self.fees(),
             self.accounts(),
             self.window,
@@ -132,7 +132,7 @@ pub struct Edits {
     /// Transactions included.
     pub txs: Vec<TxHash>,
     /// One-time ids consumed.
-    pub onces: Vec<B256>,
+    pub one_time_ids: Vec<B256>,
     /// Environment of the next block.
     pub env: Option<Env>,
 }
@@ -246,7 +246,7 @@ impl World {
             parent: self.head.hash,
             changes,
             txs: edits.txs,
-            onces: edits.onces,
+            one_time_ids: edits.one_time_ids,
         });
         self.blocks.push((Arc::clone(&block), self.env));
         self.head = id;

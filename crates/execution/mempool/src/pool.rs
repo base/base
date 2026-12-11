@@ -144,10 +144,10 @@ pub struct Lane {
     /// truth of each condition at the head.
     pub(crate) wakeable: Option<(TxHash, Terms, Unmet)>,
     pub(crate) dirty: bool,
-    /// The next position of a channel lane: the word at its slot, saturated to `u64`, as the
-    /// pool follows it from the chain. Zero and never read for the other lanes: an account
-    /// nonce lane reads its account, and a one-time lane has no position.
-    pub(crate) next: u64,
+    /// The next nonce of a nonce channel lane: the word at its storage slot, saturated to `u64`,
+    /// as the pool follows it from the chain. Zero and never read for the other lanes: an
+    /// account nonce lane reads its account, and a one-time id lane has no nonce.
+    pub(crate) next_nonce: u64,
 }
 
 impl Lane {
@@ -198,17 +198,17 @@ pub struct Ranked<'a, T> {
     pub standing: Standing,
     /// Its lane.
     pub lane: LaneKey,
-    /// Its conditions, each with whether it holds at the head, shared with the pool; `None` for
-    /// a regular transaction, which has no predicate conditions. Its predicate conditions on state keys
-    /// all hold for a Ready transaction, until a write of the block being built changes one.
+    /// Its conditions, each with whether it holds at the head, shared with the pool; `None` for a
+    /// regular transaction, which has no predicate conditions. Its predicate conditions on state
+    /// keys all hold for a Ready transaction, until a write of the block being built changes one.
     pub conditions: Option<Arc<[LiveCondition]>>,
 }
 
 /// The pool: every transaction either Ready for the next block or Parked with its reasons.
 ///
-/// Only [`Pool::admit`], [`Pool::refuse`], [`Pool::extend`], [`Pool::rewind`], [`Pool::set_env`], [`Pool::left_out`] and
-/// [`Pool::restart`] change it. They
-/// do no I/O, read no clock and take no lock; the pool is a function of the inputs it applied.
+/// Only [`Pool::admit`], [`Pool::refuse`], [`Pool::extend`], [`Pool::rewind`], [`Pool::set_env`],
+/// [`Pool::left_out`] and [`Pool::restart`] change it. They do no I/O, read no clock and take no
+/// lock; the pool is a function of the inputs it applied.
 #[derive(Debug)]
 pub struct Pool<T> {
     pub(crate) config: Config,
@@ -343,7 +343,7 @@ impl<T> Pool<T> {
                 Key::Storage(slot) => self
                     .lane_ids
                     .get(&LaneKey::Channel(slot))
-                    .map(|lane| U256::from(self.lanes[*lane].next)),
+                    .map(|lane| U256::from(self.lanes[*lane].next_nonce)),
                 _ => None,
             });
         let read = reads.value(key);
@@ -361,14 +361,14 @@ impl<T> Pool<T> {
         self.account_ids.get(&address).map(|id| &self.accounts[*id])
     }
 
-    /// The next nonce in state of `lane`: its sender's account nonce, tracked while the lane
-    /// has a transaction, which charges it; the word at a channel's slot; none for a one-time
-    /// id.
-    pub(crate) fn lane_next(&self, lane: &Lane) -> Option<u64> {
+    /// The next nonce in state of `lane`: its sender's account nonce, tracked while the lane has a
+    /// transaction, which charges it; the word at a nonce channel's storage slot; none for a
+    /// one-time id.
+    pub(crate) fn lane_next_nonce(&self, lane: &Lane) -> Option<u64> {
         match lane.key {
             LaneKey::Nonce(sender) => Some(self.accounts[self.account_ids[&sender]].state.nonce),
-            LaneKey::Channel(_) => Some(lane.next),
-            LaneKey::Once(_) => None,
+            LaneKey::Channel(_) => Some(lane.next_nonce),
+            LaneKey::OneTimeId(_) => None,
         }
     }
 
@@ -396,9 +396,9 @@ impl<T> Pool<T> {
                     ready: 0,
                     wakeable: None,
                     dirty: false,
-                    next: match lane_key {
-                        LaneKey::Channel(_) => next.expect("a channel lane has a cursor"),
-                        LaneKey::Nonce(_) | LaneKey::Once(_) => 0,
+                    next_nonce: match lane_key {
+                        LaneKey::Channel(_) => next.expect("a nonce channel lane has a next nonce"),
+                        LaneKey::Nonce(_) | LaneKey::OneTimeId(_) => 0,
                     },
                 });
                 self.lane_ids.insert(lane_key, lane);
@@ -435,7 +435,7 @@ impl<T> Pool<T> {
         }
 
         let (hash, size, budget, nonce) =
-            (facts.hash(), facts.size(), facts.budget(), facts.slot().nonce());
+            (facts.hash(), facts.size(), facts.budget(), facts.replay_slot().nonce());
         let terms = Terms::own(&fees, seq);
         let order = &self.order;
         let id = self.entries.insert_with(|id| Entry {

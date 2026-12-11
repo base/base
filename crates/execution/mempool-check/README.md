@@ -36,10 +36,10 @@ Each transaction type reduces to the pool's five properties:
 
 | | Legacy, EIP-2930, EIP-1559, EIP-7702 | Base transaction (`0x79`) |
 | --- | --- | --- |
-| Slot | account nonce | account nonce (key zero), the sender's nonce channel for any other key, read from its nonce manager slot, or the one-time id of a nonce-free transaction (maximum key) |
+| Replay slot | account nonce | account nonce (key zero), the sender's nonce channel for any other key, read from its nonce manager slot, or the one-time id of a nonce-free transaction (maximum key) |
 | Charges | sender: fees and value | payer: fees on gas plus payer authentication; sender: coinbase tip |
 | Window | none | `valid_after` to `valid_before`, inclusive, exclusive when nonce-free |
-| Conditions | validity predicates | validity predicates |
+| Predicates | validity predicates | validity predicates |
 
 Each account is charged what execution takes from it before running the transaction. A
 classic transaction's value is part of that (the protocol checks it up front); the calls of a

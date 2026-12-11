@@ -51,7 +51,7 @@ impl PoolEvents {
                     Self::emit(writer, removed.hash, TransactionEventType::Replaced, None);
                     continue;
                 }
-                Removal::SlotConsumed => "slot_consumed",
+                Removal::ReplaySlotConsumed => "slot_consumed",
                 Removal::Expired => "expired",
                 Removal::Evicted => "evicted",
                 Removal::Refused => "refused",

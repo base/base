@@ -8,18 +8,18 @@ use alloy_primitives::{Address, U256};
 pub struct StorageSlot {
     /// Contract.
     pub address: Address,
-    /// Slot.
+    /// ReplaySlot.
     pub slot: U256,
 }
 
 /// A contiguous run of whole bytes inside a 256-bit word, read as an unsigned number.
 ///
-/// Storage predicates compare one field of a slot. Masks are limited to one run of bits so that
-/// a field reads as one unsigned number, which ordered tests compare. The run starts and ends on
-/// a byte boundary because Solidity and Vyper lay storage out in whole bytes, so no compiled
-/// field needs less. This bounds a slot to 32 * 33 / 2 = 528 distinct fields, and a write to a
-/// watched slot visits each of its fields: 528 visits cost about 31 µs where unaligned runs
-/// allowed 32,896 and 3.5 ms (measured, release build, `Thresholds::flips`).
+/// Storage predicates compare one field of a storage slot. Masks are limited to one run of bits so
+/// that a field reads as one unsigned number, which ordered tests compare. The run starts and ends
+/// on a byte boundary because Solidity and Vyper lay storage out in whole bytes, so no compiled
+/// field needs less. This bounds a storage slot to 32 * 33 / 2 = 528 distinct fields, and a write
+/// to a watched storage slot visits each of its fields: 528 visits cost about 31 µs where unaligned
+/// runs allowed 32,896 and 3.5 ms (measured, release build, `Thresholds::flips`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Field {
     offset: u8,
@@ -105,7 +105,7 @@ impl Key {
     }
 }
 
-/// What a predicate reads: a key, and for storage, one field of the slot.
+/// What a predicate reads: a key, and for storage, one field of the storage slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Subject {
     /// Account balance.

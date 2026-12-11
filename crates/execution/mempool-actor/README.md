@@ -38,7 +38,7 @@ the change that replaced it.
   `Mempool::chain_changed` wake-up, which carries nothing, the actor walks parent links from the
   target to a block it applied, rewinds the blocks the target abandons and applies the missing
   ones. It keeps its own last 64 blocks, since the node drops abandoned ones, and checks again
-  the pooled transactions an abandoned block included or whose slot it consumed.
+  the pooled transactions an abandoned block included or whose replay slot it consumed.
 - **Check again.** A transaction is checked again, on the workers, when code lands on its
   sender's account, when a fork activation changes the rules, or when a reorg or a resync takes
   it out of the pool. The pool drops it meanwhile, and it returns as a new arrival unless its

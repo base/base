@@ -39,7 +39,8 @@ impl<V: Copy> Change<V> {
 pub struct Changes {
     /// Account changes. The nonce of an account is also the next nonce of its lane.
     pub accounts: Vec<(Address, Change<AccountState>)>,
-    /// Storage changes. The word at a channel's slot is also the next position of its lane.
+    /// Storage changes. The word at a nonce channel's storage slot is also the next nonce of its
+    /// lane.
     pub storage: Vec<(StorageSlot, Change<U256>)>,
 }
 
@@ -55,7 +56,7 @@ pub struct Block {
     /// Hashes of its transactions.
     pub txs: Vec<TxHash>,
     /// One-time ids its transactions consumed.
-    pub onces: Vec<B256>,
+    pub one_time_ids: Vec<B256>,
 }
 
 impl Block {

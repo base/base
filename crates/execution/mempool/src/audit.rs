@@ -118,15 +118,15 @@ impl<T> Pool<T> {
             ensure!(self.lane_ids.get(&lane.key) == Some(&index), "lane index");
             ensure!(!lane.txs.is_empty(), "empty lane");
             ensure!(
-                !matches!(lane.key, LaneKey::Once(_)) || lane.txs.len() == 1,
+                !matches!(lane.key, LaneKey::OneTimeId(_)) || lane.txs.len() == 1,
                 "one-time lane size"
             );
             if let LaneKey::Channel(slot) = lane.key
                 && let Some(value) = self.condition_index.value(Key::Storage(slot))
             {
-                ensure!(value.saturating_to::<u64>() == lane.next, "watched {slot:?}");
+                ensure!(value.saturating_to::<u64>() == lane.next_nonce, "watched {slot:?}");
             }
-            let next = self.lane_next(lane);
+            let next = self.lane_next_nonce(lane);
             let mut prefix: Option<Terms> = None;
             let mut ready = 0;
             let mut blocked = false;

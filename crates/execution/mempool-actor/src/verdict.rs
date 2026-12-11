@@ -74,7 +74,7 @@ impl Verdict {
             Self::NotNow(Later::Stopping) => "stopping",
             Self::NotNow(Later::State) => "state",
             Self::NotNow(Later::HeadMoving) => "head_moving",
-            Self::Final(Refused::Pool(Final::SlotConsumed)) => "slot_consumed",
+            Self::Final(Refused::Pool(Final::ReplaySlotConsumed)) => "slot_consumed",
             Self::Final(Refused::Pool(Final::Expired)) => "expired",
             Self::Final(Refused::Invalid(_)) => "invalid",
         }

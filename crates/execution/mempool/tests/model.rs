@@ -133,14 +133,14 @@ impl ModelTx {
     }
 
     const fn lane(&self) -> LaneOf {
-        match self.tx.once {
-            Some(id) => LaneOf::Once(id),
+        match self.tx.one_time_id {
+            Some(id) => LaneOf::OneTimeId(id),
             None => LaneOf::Nonce(self.tx.sender),
         }
     }
 
     const fn nonce(&self) -> u64 {
-        if self.tx.once.is_some() { 0 } else { self.tx.nonce }
+        if self.tx.one_time_id.is_some() { 0 } else { self.tx.nonce }
     }
 }
 
@@ -215,7 +215,7 @@ fn own_terms(tx: &TestTx) -> (u128, u128) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum LaneOf {
     Nonce(Address),
-    Once(B256),
+    OneTimeId(B256),
 }
 
 fn lanes(txs: &[ModelTx]) -> BTreeMap<LaneOf, Vec<usize>> {
@@ -280,7 +280,7 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
     for (lane, members) in &lanes {
         let next = match lane {
             LaneOf::Nonce(sender) => Some(world.account(*sender).nonce),
-            LaneOf::Once(_) => None,
+            LaneOf::OneTimeId(_) => None,
         };
         let in_order = |position: usize, i: usize| {
             next.is_none_or(|next| txs[i].nonce() == next + position as u64)
@@ -335,7 +335,7 @@ fn allows_replacement(config: &Config, old: &TestTx, new: &TestTx) -> bool {
 }
 
 fn same_slot(a: &TestTx, b: &TestTx) -> bool {
-    match (a.once, b.once) {
+    match (a.one_time_id, b.one_time_id) {
         (Some(x), Some(y)) => x == y,
         (None, None) => a.sender == b.sender && a.nonce == b.nonce,
         _ => false,
@@ -366,8 +366,8 @@ impl Model {
         if stale {
             return refuse(Admission::Stale);
         }
-        if tx.once.is_none() && tx.nonce < world.account(tx.sender).nonce {
-            return refuse(Admission::Final(Final::SlotConsumed));
+        if tx.one_time_id.is_none() && tx.nonce < world.account(tx.sender).nonce {
+            return refuse(Admission::Final(Final::ReplaySlotConsumed));
         }
         let validity = is_validity(tx);
         let replaced = self.txs.iter().position(|other| same_slot(&other.tx, tx));
@@ -549,13 +549,13 @@ impl Model {
             if extend && block.txs.contains(&hash) {
                 Removal::Included
             } else {
-                Removal::SlotConsumed
+                Removal::ReplaySlotConsumed
             }
         };
         self.remove_where(&mut removed, |tx| {
-            let consumed = tx.tx.once.map_or_else(
+            let consumed = tx.tx.one_time_id.map_or_else(
                 || tx.tx.nonce < world.account(tx.tx.sender).nonce,
-                |id| extend && block.onces.contains(&id),
+                |id| extend && block.one_time_ids.contains(&id),
             );
             consumed.then(|| reason(tx.tx.hash()))
         });
@@ -638,7 +638,7 @@ struct AdmitSpec {
     sender: usize,
     sponsor: Option<usize>,
     nonce: u64,
-    once: Option<u8>,
+    one_time_id: Option<u8>,
     /// Start and length of the window, in blocks from the next one; no end if `None`.
     window: Option<(u64, Option<u64>)>,
     max_fee: u128,
@@ -660,7 +660,7 @@ struct BlockSpec {
     storage: Vec<(u64, u64)>,
     code: Option<usize>,
     base_fee: u64,
-    onces: Vec<u8>,
+    one_time_ids: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -731,7 +731,7 @@ fn admit_spec() -> impl Strategy<Value = AdmitSpec> {
         .prop_map(
             |(
                 (sender, sponsor, nonce),
-                (once, window),
+                (one_time_id, window),
                 (max_fee, tip, gas, value, coinbase),
                 (size, l1),
                 predicates,
@@ -740,7 +740,7 @@ fn admit_spec() -> impl Strategy<Value = AdmitSpec> {
                 sender,
                 sponsor,
                 nonce,
-                once,
+                one_time_id,
                 window,
                 max_fee,
                 tip: tip.min(max_fee),
@@ -765,14 +765,8 @@ fn block_spec() -> impl Strategy<Value = BlockSpec> {
         prop::sample::select(vec![5u64, 10, 20, 40]),
         prop::collection::vec(0..3u8, 0..2),
     )
-        .prop_map(|(balances, bumps, include, storage, code, base_fee, onces)| BlockSpec {
-            balances,
-            bumps,
-            include,
-            storage,
-            code,
-            base_fee,
-            onces,
+        .prop_map(|(balances, bumps, include, storage, code, base_fee, one_time_ids)| {
+            BlockSpec { balances, bumps, include, storage, code, base_fee, one_time_ids }
         })
 }
 
@@ -811,7 +805,7 @@ fn action() -> impl Strategy<Value = Action> {
     ]
 }
 
-const fn once_id(index: u8) -> B256 {
+const fn one_time_id_of(index: u8) -> B256 {
     B256::repeat_byte(index + 1)
 }
 
@@ -821,7 +815,7 @@ fn test_tx(id: u64, spec: &AdmitSpec, world: &World) -> TestTx {
     let sender = ADDRESSES[spec.sender];
     let mut tx =
         TestTx::new(id, sender, (world.account(sender).nonce + spec.nonce).saturating_sub(1));
-    tx.once = spec.once.map(once_id);
+    tx.one_time_id = spec.one_time_id.map(one_time_id_of);
     let block = |blocks: u64| world.env.timestamp_ms + blocks * 2_000;
     tx.window = match spec.window {
         Some((start, length)) => Window {
@@ -830,7 +824,7 @@ fn test_tx(id: u64, spec: &AdmitSpec, world: &World) -> TestTx {
         },
         None => Window::ANY,
     };
-    if tx.once.is_some() && !tx.window.ends() {
+    if tx.one_time_id.is_some() && !tx.window.ends() {
         tx.window.last_ms = block(spec.nonce).max(tx.window.first_ms);
     }
     tx.max_fee = spec.max_fee;
@@ -1005,7 +999,7 @@ fn edits(spec: &BlockSpec, world: &World, model: &Model) -> Edits {
                     .txs
                     .iter()
                     .filter(|tx| {
-                        tx.tx.once.is_none() && tx.tx.sender == sender && tx.tx.nonce < next
+                        tx.tx.one_time_id.is_none() && tx.tx.sender == sender && tx.tx.nonce < next
                     })
                     .map(|tx| tx.tx.hash()),
             );
@@ -1022,13 +1016,13 @@ fn edits(spec: &BlockSpec, world: &World, model: &Model) -> Edits {
         };
         edits.accounts.push((address, after));
     }
-    edits.onces = spec.onces.iter().map(|index| once_id(*index)).collect();
+    edits.one_time_ids = spec.one_time_ids.iter().map(|index| one_time_id_of(*index)).collect();
     if spec.include {
         edits.txs.extend(
             model
                 .txs
                 .iter()
-                .filter(|tx| tx.tx.once.is_some_and(|id| edits.onces.contains(&id)))
+                .filter(|tx| tx.tx.one_time_id.is_some_and(|id| edits.one_time_ids.contains(&id)))
                 .map(|tx| tx.tx.hash()),
         );
     }
@@ -1186,7 +1180,7 @@ fn eviction_scan_counts_lane_suffixes() {
             sender,
             sponsor: None,
             nonce,
-            once: None,
+            one_time_id: None,
             window: None,
             max_fee,
             tip,

@@ -38,8 +38,9 @@ pub struct Candidate {
     /// Its lane: once one of its transactions is left out of a block, the rest of the lane
     /// cannot follow in that block.
     pub lane: LaneKey,
-    /// Its conditions, each with whether it holds at the parent, shared with the pool; `None`
-    /// for a regular transaction. [`Candidate::state_conditions`] reads those a block's writes can change.
+    /// Its conditions, each with whether it holds at the parent, shared with the pool; `None` for a
+    /// regular transaction. [`Candidate::state_conditions`] reads those a block's writes can
+    /// change.
     pub conditions: Option<Arc<[LiveCondition]>>,
 }
 

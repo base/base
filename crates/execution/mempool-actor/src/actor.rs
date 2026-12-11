@@ -11,13 +11,13 @@ use crate::{
     PoolEvents, Rechecked, Report, Shared, Worker,
 };
 
-/// A block the pool applied, with the pooled transactions it removed by consuming their slot,
-/// which a reorg that abandons it checks again.
+/// A block the pool applied, with the pooled transactions it removed by consuming their replay
+/// slot, which a reorg that abandons it checks again.
 #[derive(Debug)]
 pub struct Applied {
     /// The block.
     pub block: Arc<ChainBlock>,
-    /// The pooled transactions it included or whose slot it consumed.
+    /// The pooled transactions it included or whose replay slot it consumed.
     pub consumed: Vec<Arc<PooledTx>>,
 }
 
@@ -171,13 +171,13 @@ impl Actor {
         }
     }
 
-    /// Files the results of checks again: each transaction left the pool to be checked, and
-    /// comes back as a new arrival unless its check refuses it. A batch checked at a head the
-    /// pool has left is checked again whatever its results, since they say nothing of the
-    /// pool's head, at most [`Worker::MAX_RECHECKS`] times, like a submission: then the
-    /// transaction is lost, journaled as such, and a resend checks it afresh. A failed state read loses the transactions it concerns, journaled as such:
-    /// the node serves state at its head, so the failure is a node fault. Each batch logs its refusals and failed reads in one line
-    /// each.
+    /// Files the results of checks again: each transaction left the pool to be checked, and comes
+    /// back as a new arrival unless its check refuses it. A batch checked at a head the pool has
+    /// left is checked again whatever its results, since they say nothing of the pool's head, at
+    /// most [`Worker::MAX_RECHECKS`] times, like a submission: then the transaction is lost,
+    /// journaled as such, and a resend checks it afresh. A failed state read loses the transactions
+    /// it concerns, journaled as such: the node serves state at its head, so the failure is a node
+    /// fault. Each batch logs its refusals and failed reads in one line each.
     fn rechecked(&mut self, batch: Rechecked) {
         if batch.at != self.pool.head() {
             if batch.stale >= Worker::MAX_RECHECKS {
@@ -327,8 +327,8 @@ impl Actor {
     }
 
     /// Acts on what a pool input did, once the read table has it: logs its alerts, queues the
-    /// transactions it dropped to check again, and returns the pooled transactions it consumed (included,
-    /// or whose slot another transaction took).
+    /// transactions it dropped to check again, and returns the pooled transactions it consumed
+    /// (included, or whose replay slot another transaction took).
     fn react(&mut self, fx: Effects<PooledTx>) -> Vec<Arc<PooledTx>> {
         for alert in &fx.alerts {
             let kind = match alert {
@@ -346,7 +346,7 @@ impl Actor {
         let mut consumed = Vec::new();
         for removed in fx.removed {
             match removed.reason {
-                Removal::Included | Removal::SlotConsumed => consumed.push(removed.tx),
+                Removal::Included | Removal::ReplaySlotConsumed => consumed.push(removed.tx),
                 Removal::Resync => self.rechecks.push(removed.tx),
                 Removal::Expired | Removal::Replaced | Removal::Evicted | Removal::Refused => {}
             }

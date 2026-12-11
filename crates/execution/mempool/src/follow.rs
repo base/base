@@ -94,7 +94,7 @@ impl<T> Pool<T> {
     /// Moves across `block` in `direction`, then sets the environment of the next block.
     fn step(&mut self, block: &Block, direction: Direction, env: Env) -> Effects<T> {
         let mut fx = Effects::default();
-        // The lanes whose next position moved: a sender's nonce, or a channel's slot.
+        // The lanes whose next nonce moved: a sender's account nonce, or a nonce channel's word.
         let mut moved_lanes = Vec::new();
         let mut doomed = Vec::new();
         let mut code_changed = Vec::new();
@@ -135,12 +135,12 @@ impl<T> Pool<T> {
             let (expected, value) = change.toward(direction);
             if let Some(&lane) = self.lane_ids.get(&LaneKey::Channel(*slot)) {
                 let state = &mut self.lanes[lane];
-                if state.next != expected.saturating_to::<u64>() {
+                if state.next_nonce != expected.saturating_to::<u64>() {
                     fx.alert(Alert::Diverged(Key::Storage(*slot)));
                 }
                 let next = value.saturating_to::<u64>();
-                if state.next != next {
-                    state.next = next;
+                if state.next_nonce != next {
+                    state.next_nonce = next;
                     moved_lanes.push(lane);
                     self.touch_lane(lane);
                 }
@@ -156,12 +156,12 @@ impl<T> Pool<T> {
             if included.contains(&pool.entries[id].hash) {
                 Removal::Included
             } else {
-                Removal::SlotConsumed
+                Removal::ReplaySlotConsumed
             }
         };
         for lane in moved_lanes {
             while let Some(state) = self.lanes.get(lane)
-                && let (Some(&first), Some(next)) = (state.txs.front(), self.lane_next(state))
+                && let (Some(&first), Some(next)) = (state.txs.front(), self.lane_next_nonce(state))
                 && self.entries[first].nonce < next
             {
                 let reason = consumed(self, first);
@@ -169,8 +169,8 @@ impl<T> Pool<T> {
             }
         }
         if direction == Direction::Extend {
-            for id in &block.onces {
-                if let Some(&lane) = self.lane_ids.get(&LaneKey::Once(*id))
+            for id in &block.one_time_ids {
+                if let Some(&lane) = self.lane_ids.get(&LaneKey::OneTimeId(*id))
                     && let Some(&entry) = self.lanes[lane].txs.front()
                 {
                     let reason = consumed(self, entry);

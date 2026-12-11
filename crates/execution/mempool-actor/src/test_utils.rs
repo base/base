@@ -217,7 +217,7 @@ impl MemoryChain {
             prices: head.prices(),
             rules: upgrade as u64,
         };
-        let block = Block { id, parent, changes, txs, onces: Vec::new() };
+        let block = Block { id, parent, changes, txs, one_time_ids: Vec::new() };
         blocks.blocks.insert(hash, Arc::new(ChainBlock::new(block, head, env)));
         blocks.states.insert(hash, Arc::new(state));
         hash

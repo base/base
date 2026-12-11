@@ -62,7 +62,7 @@ impl Newcomer {
 /// What admission decided to remove to make room for a newcomer.
 #[derive(Debug)]
 pub struct Room {
-    /// The transaction holding the newcomer's slot.
+    /// The transaction holding the newcomer's replay slot.
     pub replaced: Option<EntryId>,
     /// Transactions to evict, in the order they were picked.
     pub victims: Vec<EntryId>,
@@ -82,7 +82,7 @@ impl Room {
 }
 
 impl<T> Pool<T> {
-    /// Admits a checked transaction, in this order: known, stale, slot, expiry, funds,
+    /// Admits a checked transaction, in this order: known, stale, replay slot, expiry, funds,
     /// replacement, account limit, budget.
     pub fn admit(&mut self, checked: Checked<T>) -> (Admission, Effects<T>) {
         let mut fx = Effects::default();
@@ -128,16 +128,16 @@ impl<T> Pool<T> {
         }
         let (tx, facts, reads) = checked.into_parts();
         let lane = self.lane_ids.get(&facts.lane_key()).copied();
-        let nonce = facts.slot().nonce();
+        let nonce = facts.replay_slot().nonce();
         // A word above `u64::MAX` saturates: every position below `u64::MAX` is then consumed,
         // as execution refuses every transaction on such a sequence. The check refuses the
         // position `u64::MAX` itself.
         let next = facts
             .lane_key()
-            .cursor()
-            .map(|cursor| self.value(cursor, &reads, fx).saturating_to::<u64>());
+            .next_nonce_key()
+            .map(|key| self.value(key, &reads, fx).saturating_to::<u64>());
         if next.is_some_and(|next| nonce < next) {
-            return Admission::Final(Final::SlotConsumed);
+            return Admission::Final(Final::ReplaySlotConsumed);
         }
 
         let mut room = Room::new(lane.and_then(|lane| {
@@ -239,7 +239,7 @@ impl<T> Pool<T> {
         room: &Room,
         newcomer: &Newcomer,
     ) -> Standing {
-        let nonce = facts.slot().nonce();
+        let nonce = facts.replay_slot().nonce();
         let seq = self.next_seq;
         let mut terms = Terms::own(facts.fees(), seq);
         let in_order = lane.map_or_else(
@@ -336,7 +336,7 @@ impl<T> Pool<T> {
                     return full(None);
                 }
                 let needed = other.rank + 1;
-                let nonce = facts.slot().nonce();
+                let nonce = facts.replay_slot().nonce();
                 let ceiling = lane.and_then(|lane| {
                     let txs = &self.lanes[lane].txs;
                     let before = txs.partition_point(|other| self.entries[*other].nonce < nonce);

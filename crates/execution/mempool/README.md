@@ -21,13 +21,13 @@ The pool derives that set when it settles a lane and reports every change to it 
 `Wakeable` transaction carries its lane's key, so a builder that leaves one out can leave out
 the rest of its lane.
 
-A transaction reaches the pool reduced to `Facts`: what inclusion consumes (`Slot`), the
-accounts it names and what each pays (`Accounts`), its protocol time window (`Window`), the
-predicates the sender signed (`Predicate`), each reduced to conditions that must hold at inclusion, its fees, and the budget it uses. The pool
-rules read nothing else.
+A transaction reaches the pool reduced to `Facts`: its replay slot, what inclusion consumes
+(`ReplaySlot`), the accounts it names and what each pays (`Accounts`), its protocol window
+(`Window`), the predicates the sender signed (`Predicate`), each reduced to conditions that must
+hold at inclusion, its fees, and the budget it uses. The pool rules read nothing else.
 
 - **Lanes.** The transactions of an account's nonce sequence form a lane, whose next nonce is
-  the account's. A channel (`Slot::Channel`) is a lane whose next position is the word at a
+  the account's. A nonce channel (`ReplaySlot::Channel`) is a lane whose next nonce is the word at a
   storage slot, saturated to `u64`, which the pool follows from each block's storage changes
   like an account nonce. A one-time id is a lane of its own. Ready is a prefix of a lane.
   One account's lanes share its balance and its cap: a channel stuck on a gap holds its share

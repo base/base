@@ -42,7 +42,7 @@ pub enum NotNow {
         /// first.
         min_tip: Option<u128>,
     },
-    /// It takes a slot held by a transaction it does not outbid.
+    /// It takes a replay slot held by a transaction it does not outbid.
     #[error("it does not outbid the transaction holding its nonce or one-time id")]
     Underpriced,
     /// An account it charges cannot pay for it alone at the head.
@@ -57,9 +57,9 @@ pub enum NotNow {
 /// Why a transaction is refused for good.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Final {
-    /// Its slot is already consumed.
+    /// Its replay slot is already consumed.
     #[error("its nonce or one-time id is already used")]
-    SlotConsumed,
+    ReplaySlotConsumed,
     /// A condition on time or block number can no longer hold.
     #[error("a condition on time or block number can no longer hold")]
     Expired,
@@ -73,11 +73,11 @@ pub enum Final {
 pub enum Removal {
     /// A block included it.
     Included,
-    /// A block consumed its slot with another transaction.
-    SlotConsumed,
+    /// A block consumed its replay slot with another transaction.
+    ReplaySlotConsumed,
     /// A condition on time or block number can no longer hold.
     Expired,
-    /// Another transaction took its slot.
+    /// Another transaction took its replay slot.
     Replaced,
     /// A better transaction needed its room.
     Evicted,

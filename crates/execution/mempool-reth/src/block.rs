@@ -65,14 +65,14 @@ impl RethBlock {
             parent: header.parent_hash(),
             changes: Self::changes(bundle),
             txs: txs.iter().map(BaseTxEnvelope::tx_hash).collect(),
-            onces: Self::onces(block),
+            one_time_ids: Self::one_time_ids(block),
         };
         Ok(ChainBlock::new(block, head, env))
     }
 
     /// The one-time ids the block's nonce-free transactions consumed. They come from the
     /// transactions: the nonce manager records a hash of each id, which cannot be read back.
-    fn onces(block: &RecoveredBlock<BaseBlock>) -> Vec<B256> {
+    fn one_time_ids(block: &RecoveredBlock<BaseBlock>) -> Vec<B256> {
         block
             .transactions_with_sender()
             .filter_map(|(sender, tx)| match tx {

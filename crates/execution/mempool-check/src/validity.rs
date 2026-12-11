@@ -54,7 +54,7 @@ pub enum Predicate {
     Storage {
         /// Contract read.
         address: Address,
-        /// Slot read.
+        /// Storage slot read.
         slot: U256,
         /// Bits compared, in place.
         mask: U256,

@@ -24,52 +24,53 @@ pub const CONDITION_BYTES: u32 = 560;
 /// funded, so the clamp changes no outcome, and it keeps every rank computation exact in `i128`.
 pub const MAX_RANK_TERM: u128 = 1 << 120;
 
-/// What inclusion consumes. Two transactions with the same slot cannot both be included.
+/// A replay slot: what inclusion consumes. Two transactions with the same replay slot cannot
+/// both be included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Slot {
+pub enum ReplaySlot {
     /// A position in the sender's account nonce sequence.
     Nonce(u64),
-    /// A position in a sequence whose next value is the word stored at the slot, such as a
-    /// nonce channel of a Base transaction. Including the transaction at that position sets the
-    /// word to the position plus one. The slot commits to the sender, so it alone names the
+    /// A position in a nonce channel, a sequence whose next nonce is the word stored at the storage
+    /// slot, as a Base transaction uses. Including the transaction at that position sets the word
+    /// to the position plus one. The storage slot commits to the sender, so it alone names the
     /// sequence. A word above `u64::MAX` reads as `u64::MAX`, a position no transaction takes.
     Channel(StorageSlot, u64),
-    /// A one-time id. Inclusion records it in one chain-wide set, and the id commits to the
-    /// sender, so the id alone names the slot. The transaction's window must end, so it cannot
+    /// A one-time id. Inclusion records it in one chain-wide set, and the id commits to the sender,
+    /// so the id alone names the replay slot. The transaction's window must end, so it cannot
     /// occupy the pool forever.
-    Once(B256),
+    OneTimeId(B256),
 }
 
-impl Slot {
+impl ReplaySlot {
     /// Position in its lane; zero for a one-time id, which is alone in its lane.
     pub const fn nonce(&self) -> u64 {
         match *self {
             Self::Nonce(nonce) | Self::Channel(_, nonce) => nonce,
-            Self::Once(_) => 0,
+            Self::OneTimeId(_) => 0,
         }
     }
 }
 
-/// A lane: an account's nonce sequence, a sequence stored at a slot, or the single transaction
-/// holding a one-time id.
+/// A lane: an account's nonce sequence, a nonce channel, or the single transaction holding a
+/// one-time id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LaneKey {
     /// The nonce sequence of an account.
     Nonce(Address),
-    /// The sequence whose next value is the word at this slot.
+    /// The nonce channel whose next nonce is the word at this storage slot.
     Channel(StorageSlot),
     /// A one-time id.
-    Once(B256),
+    OneTimeId(B256),
 }
 
 impl LaneKey {
-    /// The state key holding the lane's next position: the account nonce, or the slot of a
-    /// channel. A one-time id has none.
-    pub const fn cursor(&self) -> Option<Key> {
+    /// The state key holding the lane's next nonce: the account nonce, or the storage slot of a
+    /// nonce channel. A one-time id has none.
+    pub const fn next_nonce_key(&self) -> Option<Key> {
         match *self {
             Self::Nonce(address) => Some(Key::Nonce(address)),
             Self::Channel(slot) => Some(Key::Storage(slot)),
-            Self::Once(_) => None,
+            Self::OneTimeId(_) => None,
         }
     }
 }
@@ -211,7 +212,7 @@ pub enum FactsError {
     EmptyWindow,
     /// A one-time id with a window that never ends.
     #[error("one-time id without an end of window")]
-    UnboundedOnce,
+    UnboundedOneTimeId,
 }
 
 /// The five properties check reduces a transaction to; the pool rules read nothing else.
@@ -219,7 +220,7 @@ pub enum FactsError {
 pub struct Facts {
     hash: TxHash,
     size: u32,
-    slot: Slot,
+    replay_slot: ReplaySlot,
     fees: Fees,
     /// The sender first, then the sponsor if any.
     charges: Vec<Charge>,
@@ -232,14 +233,14 @@ impl Facts {
     /// Builds the facts of one transaction of `size` encoded bytes, checking that they are
     /// consistent.
     ///
-    /// Predicate conditions are stored in normal form (see [`Predicate::conditions`]): one that holds for
-    /// every value is dropped and one that never holds is refused. The budget follows from the
-    /// remaining conditions, so the caller cannot place a transaction in the wrong budget. The
-    /// protocol window is not a predicate: it leaves the transaction in its budget.
+    /// Predicate conditions are stored in normal form (see [`Predicate::conditions`]): one that
+    /// holds for every value is dropped and one that never holds is refused. The budget follows
+    /// from the remaining conditions, so the caller cannot place a transaction in the wrong budget.
+    /// The protocol window is not a predicate: it leaves the transaction in its budget.
     pub fn new(
         hash: TxHash,
         size: u32,
-        slot: Slot,
+        replay_slot: ReplaySlot,
         fees: Fees,
         accounts: Accounts,
         window: Window,
@@ -259,8 +260,8 @@ impl Facts {
         if window.first_ms > window.last_ms {
             return Err(FactsError::EmptyWindow);
         }
-        if matches!(slot, Slot::Once(_)) && !window.ends() {
-            return Err(FactsError::UnboundedOnce);
+        if matches!(replay_slot, ReplaySlot::OneTimeId(_)) && !window.ends() {
+            return Err(FactsError::UnboundedOneTimeId);
         }
         let mut conditions = Vec::with_capacity(predicates.len());
         for predicate in predicates {
@@ -271,7 +272,7 @@ impl Facts {
         }
         let budget = if conditions.is_empty() { Budget::Regular } else { Budget::Validity };
         let size = size.saturating_add(conditions.len() as u32 * CONDITION_BYTES);
-        Ok(Self { hash, size, slot, fees, charges, window, conditions, budget })
+        Ok(Self { hash, size, replay_slot, fees, charges, window, conditions, budget })
     }
 
     /// Transaction hash.
@@ -285,8 +286,8 @@ impl Facts {
     }
 
     /// What inclusion consumes.
-    pub const fn slot(&self) -> Slot {
-        self.slot
+    pub const fn replay_slot(&self) -> ReplaySlot {
+        self.replay_slot
     }
 
     /// The sender.
@@ -299,12 +300,12 @@ impl Facts {
         self.charges[self.charges.len() - 1].account
     }
 
-    /// The lane the slot belongs to.
+    /// The lane the replay slot belongs to.
     pub fn lane_key(&self) -> LaneKey {
-        match self.slot {
-            Slot::Nonce(_) => LaneKey::Nonce(self.sender()),
-            Slot::Channel(slot, _) => LaneKey::Channel(slot),
-            Slot::Once(id) => LaneKey::Once(id),
+        match self.replay_slot {
+            ReplaySlot::Nonce(_) => LaneKey::Nonce(self.sender()),
+            ReplaySlot::Channel(slot, _) => LaneKey::Channel(slot),
+            ReplaySlot::OneTimeId(id) => LaneKey::OneTimeId(id),
         }
     }
 

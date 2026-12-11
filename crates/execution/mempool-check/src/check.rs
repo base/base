@@ -16,8 +16,8 @@ use base_execution_base_tx::{
     TransactionAuthorizer,
 };
 use base_mempool::{
-    Accounts, Charge, Checked, Facts, FactsError, Fees, Predicate, Slot, StorageSlot, Subject,
-    Window,
+    Accounts, Charge, Checked, Facts, FactsError, Fees, Predicate, ReplaySlot, StorageSlot,
+    Subject, Window,
 };
 use revm::{
     context_interface::cfg::gas::calculate_initial_tx_gas,
@@ -32,7 +32,7 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reduced {
     /// What inclusion consumes.
-    pub slot: Slot,
+    pub replay_slot: ReplaySlot,
     /// Its fees.
     pub fees: Fees,
     /// The accounts it charges.
@@ -109,9 +109,9 @@ impl Check {
     ///
     /// [`Self::shape`] runs first, so sizes are bounded before any decoding and the signatures
     /// verified before any rule of the head, the first of which is the predicates' expiry
-    /// ([`Validity::check_expiry`](crate::Validity::check_expiry)); state is read last. An account that cannot pay
-    /// for the transaction alone is refused here, before the transaction takes the pool's
-    /// time. The result carries every value read, so the pool decides readiness, funding and
+    /// ([`Validity::check_expiry`](crate::Validity::check_expiry)); state is read last. An account
+    /// that cannot pay for the transaction alone is refused here, before the transaction takes the
+    /// pool's time. The result carries every value read, so the pool decides readiness, funding and
     /// expiry on its own current values.
     ///
     /// A refusal is [`CheckError::Invalid`] when no later head accepts the same bytes, and
@@ -151,7 +151,7 @@ impl Check {
         let facts = Facts::new(
             *shaped.tx.hash(),
             size,
-            reduced.slot,
+            reduced.replay_slot,
             reduced.fees,
             reduced.accounts,
             reduced.window,
@@ -315,7 +315,7 @@ impl Check {
             l1_units: head.l1_units(raw),
         };
         Ok(Reduced {
-            slot: Slot::Nonce(tx.nonce()),
+            replay_slot: ReplaySlot::Nonce(tx.nonce()),
             fees,
             accounts: Accounts::sender(sender, tx.value()),
             window: Window::ANY,
@@ -327,7 +327,7 @@ impl Check {
     /// The payer, when it is not the sender, pays gas, L1 and operator fees on the gas limit
     /// plus the payer authentication; the sender pays the coinbase tip. That is what execution
     /// prepays: the value of the other calls is not, since a call the sender cannot fund
-    /// reverts and the transaction is still included. The slot is a position in the sender's
+    /// reverts and the transaction is still included. The replay slot is a position in the sender's
     /// account nonce sequence (key zero), a position in one of its nonce channels (any other
     /// key but the maximum), or the one-time id of a nonce-free transaction, and the window is
     /// the transaction's own.
@@ -360,17 +360,17 @@ impl Check {
         Self::check_da_footprint(head, raw)?;
 
         let account = reader.account(sender)?;
-        let slot = match tx.nonce_key {
+        let replay_slot = match tx.nonce_key {
             TxBaseConstants::NONCE_KEY_MAX => {
                 let id = tx.replay_id(sender);
-                if reader.once_expiry_ms(id)? > head.timestamp_ms() {
+                if reader.one_time_id_expiry_ms(id)? > head.timestamp_ms() {
                     return Err(Invalid::Replayed.into());
                 }
-                Slot::Once(id)
+                ReplaySlot::OneTimeId(id)
             }
             U256::ZERO => {
                 Self::check_nonce(tx.nonce_sequence, account.nonce)?;
-                Slot::Nonce(tx.nonce_sequence)
+                ReplaySlot::Nonce(tx.nonce_sequence)
             }
             key => {
                 let slot = NonceManagerSlots::nonce_slot(sender, key)
@@ -379,7 +379,7 @@ impl Check {
                 // A channel word above `u64::MAX` saturates: execution refuses every position of
                 // such a channel, and so does this rule, since no sequence is `u64::MAX`.
                 Self::check_nonce(tx.nonce_sequence, reader.storage(cell)?.saturating_to::<u64>())?;
-                Slot::Channel(cell, tx.nonce_sequence)
+                ReplaySlot::Channel(cell, tx.nonce_sequence)
             }
         };
         if shaped.delegation.is_some() && account.code_hash.has_code() {
@@ -397,7 +397,7 @@ impl Check {
 
         let coinbase_tip = CoinbaseTip::decode(tx).unwrap_or_default();
         Ok(Reduced {
-            slot,
+            replay_slot,
             fees: Fees {
                 gas_limit: gas,
                 max_fee_per_gas: tx.max_fee_per_gas,

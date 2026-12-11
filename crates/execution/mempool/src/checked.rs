@@ -51,7 +51,7 @@ impl CodeHash {
 pub struct Reads {
     /// Every charged account, and every account a balance or nonce condition reads.
     pub accounts: Vec<(Address, AccountState)>,
-    /// Every slot a storage condition reads, and the slot of a channel lane.
+    /// Every storage slot a storage condition reads, and the storage slot of a nonce channel lane.
     pub storage: Vec<(StorageSlot, U256)>,
 }
 
@@ -80,7 +80,7 @@ pub enum CheckedError {
     /// A charged account was not read.
     #[error("charged account {0} not read")]
     MissingAccount(Address),
-    /// A condition's key, or the cursor of a channel lane, was not read.
+    /// A condition's key, or the next nonce key of a nonce channel lane, was not read.
     #[error("state key not read")]
     MissingKey,
 }
@@ -97,7 +97,7 @@ pub struct Checked<T> {
 
 impl<T> Checked<T> {
     /// Builds a checked transaction, verifying that `reads` covers every key the facts name:
-    /// its charged accounts, its lane's cursor and its conditions' keys.
+    /// its charged accounts, its lane's next nonce key and its conditions' keys.
     pub fn new(
         tx: Arc<T>,
         at: BlockNumHash,
@@ -109,8 +109,8 @@ impl<T> Checked<T> {
                 return Err(CheckedError::MissingAccount(charge.account));
             }
         }
-        let cursor = facts.lane_key().cursor();
-        if cursor
+        let next_nonce_key = facts.lane_key().next_nonce_key();
+        if next_nonce_key
             .into_iter()
             .chain(facts.keys())
             .any(|key| key.is_state() && reads.value(key).is_none())
