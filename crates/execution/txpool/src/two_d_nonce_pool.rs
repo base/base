@@ -1217,8 +1217,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// by the external run in front of the lane predates every member, so it
     /// does not date the candidate; when the run holds every component
     /// cheaper, the builder reaches the lane through its head, which dates
-    /// it. `member_bid` supplies the bid each member ranks by, so the
-    /// candidate is dated at exactly the bids it is ranked at.
+    /// it. The candidate dates no earlier than its own tail, whatever its
+    /// members or the run predate. `member_bid` supplies the bid each member
+    /// ranks by, so the candidate is dated at exactly the bids it is ranked at.
     fn bottleneck_since(
         lane: &NonceLane<T>,
         remaining: usize,
@@ -1231,7 +1232,13 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         // order: the receive time of the member that set it, or first held it.
         let mut min = head_bid;
         let mut setters = [Some(head.timestamp); 3];
+        // The candidate arrives no earlier than its own tail, whatever the
+        // lane's bottleneck predates: dating an old head's arrival would rank
+        // a late tail senior to a standalone transaction of equal bid that
+        // arrived between them.
+        let mut tail = head.timestamp;
         for member in members {
+            tail = member.timestamp;
             let bid = member_bid(member);
             if bid.fee_cap < min.fee_cap {
                 min.fee_cap = bid.fee_cap;
@@ -1252,8 +1259,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 setters[2] = setters[2].map(|at| at.min(member.timestamp));
             }
         }
-        // The external run holds a component cheaper than every member: that
-        // component predates the lane, so it does not date the candidate.
+        // The run in front of the lane holds a component cheaper than every
+        // member: that component predates the lane, so it does not date the
+        // candidate.
         if let Some(run) = lane.run_bid {
             if run.fee_cap < min.fee_cap {
                 setters[0] = None;
@@ -1265,7 +1273,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 setters[2] = None;
             }
         }
-        Some(Reverse(setters.into_iter().flatten().max().unwrap_or(head.timestamp)))
+        Some(Reverse(setters.into_iter().flatten().max().unwrap_or(head.timestamp).max(tail)))
     }
 
     /// Ranks `transaction` by `bid`, what it pays once included; `gapless`
@@ -3703,6 +3711,44 @@ mod tests {
         assert_eq!(evicted, vec![other_hash]);
         assert!(pool.contains(&tail_hash), "a lane older than the victim survives");
         assert!(pool.contains(&head_hash), "eviction never opens a gap");
+    }
+
+    #[test]
+    fn a_late_equal_bid_tail_never_outranks_an_earlier_standalone() {
+        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default()).with_limits(SidecarLimits {
+            capacity: SubPoolLimit::new(2, usize::MAX),
+            ..SidecarLimits::unlimited()
+        });
+        let now = Instant::now();
+        let lane_signer = signer();
+
+        // The lane's cheap head, a standalone of equal bid, and the lane's
+        // tail of that same bid all arrive in that order. Dating the lane from
+        // the head would rank its tail senior to the standalone, which arrived
+        // before it; the tail is the newest equal-bid candidate and evicts.
+        let cheap_head =
+            valid_pool_transaction_at(signed_channel_tx(&lane_signer, U256::from(1), 0, 100), now);
+        let cheap_head_hash = *cheap_head.hash();
+        let standalone = valid_pool_transaction_at(
+            signed_channel_tx(&signer(), U256::from(1), 0, 100),
+            now + std::time::Duration::from_secs(1),
+        );
+        let standalone_hash = *standalone.hash();
+        let equal_bid_tail = valid_pool_transaction_at(
+            signed_channel_tx(&lane_signer, U256::from(1), 1, 100),
+            now + std::time::Duration::from_secs(2),
+        );
+        let equal_bid_tail_hash = *equal_bid_tail.hash();
+        pool.insert_validated(cheap_head, 0).unwrap();
+        pool.insert_validated(standalone, 0).unwrap();
+        pool.insert_validated(equal_bid_tail, 0).unwrap();
+
+        let evicted: Vec<_> =
+            pool.evict_over_capacity().iter().map(|transaction| *transaction.hash()).collect();
+
+        assert_eq!(evicted, vec![equal_bid_tail_hash]);
+        assert!(pool.contains(&standalone_hash), "an equal bid that arrived earlier survives");
+        assert!(pool.contains(&cheap_head_hash), "eviction never opens a gap");
     }
 
     #[test]
