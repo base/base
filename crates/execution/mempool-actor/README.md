@@ -54,13 +54,13 @@ the change that replaced it.
 - **Build.** `Mempool::build(parent, attributes)` moves the pool to `parent` and returns its
   Ready transactions, best first, each with its standing, lane and conditions on state. While
   the block executes, the builder takes `Mempool::wake_index(key, parent)` on its first write to
-  `key`: the lanes' first Parked transactions that a write to `key` can make Ready, each with
+  `key`: the part of the wake index filed under `key`, the lanes' first Parked transactions that a write to `key` can make Ready, each with
   the truth of its conditions at the pool's head, served only to a build on that head.
   `WakeIndex::wake` returns each at most once per build. A build ends with one `Mempool::report`,
   filed at its parent if the pool is still there, before any build or block queued when it
   arrives (one already in progress does not wait for it): the pool removes the transactions
-  it refused, and stops waking those it woke whose conditions did not hold until they have
-  been Ready at a head.
+  it rejected, and stops waking its false wakes, those it woke whose conditions did not hold,
+  until they have been Ready at a head.
 - **Read table.** The node's synchronous reads (`Mempool::get`, `by_sender`, `len`) go to a
   table only the actor writes, from the pool's effects, before it answers an admission.
   `Mempool::page` reads it for a peer that reloads this pool: transactions by hash, until a

@@ -159,26 +159,26 @@ impl<C: IndexRef> Thresholds<C> {
     }
 }
 
-/// A watched value and the conditions on it.
+/// A indexed value and the conditions on it.
 #[derive(Debug)]
 pub struct KeyConditions {
     value: U256,
     conditions: Thresholds<ConditionRef>,
 }
 
-/// Every watched value.
+/// Every indexed value.
 #[derive(Debug, Default)]
 pub struct ConditionIndex {
     map: HashMap<Key, KeyConditions>,
 }
 
 impl ConditionIndex {
-    /// Current value of `key`, if watched.
+    /// Current value of `key`, if indexed.
     pub fn value(&self, key: Key) -> Option<U256> {
         self.map.get(&key).map(|indexed| indexed.value)
     }
 
-    /// Indexes a condition. `value` is the key's current value, used if the key is not watched
+    /// Indexes a condition. `value` is the key's current value, used if the key is not indexed
     /// yet.
     pub fn insert(&mut self, condition: Condition, value: U256, reference: ConditionRef) {
         let indexed = self
@@ -198,7 +198,7 @@ impl ConditionIndex {
     }
 
     /// Sets the value of `key` and pushes the conditions whose truth flipped. Returns the old
-    /// value, or `None` if the key is not watched.
+    /// value, or `None` if the key is not indexed.
     pub fn set(&mut self, key: Key, value: U256, flipped: &mut Vec<ConditionRef>) -> Option<U256> {
         let indexed = self.map.get_mut(&key)?;
         let old = indexed.value;

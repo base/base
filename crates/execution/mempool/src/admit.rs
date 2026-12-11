@@ -344,7 +344,7 @@ impl<T> Pool<T> {
                     Some(self.entries[*previous].terms.rank(self.env.base_fee))
                 });
                 // With its fee cap at the base fee or above, the newcomer ranks at least 0 unless
-                // its lane caps it, so a floor at or below 0 meets the ceiling test.
+                // its lane caps it, so a min tip at or below 0 meets the ceiling test.
                 return full(
                     ceiling.is_none_or(|ceiling| ceiling >= needed).then(|| needed.unsigned_abs()),
                 );

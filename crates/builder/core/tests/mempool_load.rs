@@ -241,7 +241,7 @@ impl FakePeer {
 /// The peers that did not serve a reload are reloaded after the cooldown, unasked, and only
 /// they: a peer that served is not paged again until a reload is asked for.
 #[tokio::test]
-async fn a_peer_that_did_not_serve_is_loaded_again_alone() -> eyre::Result<()> {
+async fn a_peer_that_did_not_serve_is_reloaded_alone() -> eyre::Result<()> {
     let (target, pool) = replica(Vec::new(), None).await?;
     let driver = target.driver().await?;
     driver.build_new_block().await?;

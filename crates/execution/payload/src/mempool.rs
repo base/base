@@ -46,14 +46,14 @@ use crate::{
 /// ranks below the transactions before it in its lane, so it comes after them, and a backrun
 /// lands right after the write it waits for.
 ///
-/// A lane left out of the block stays out: its later transactions would fail on the nonce.
+/// A lane skipped in the block stays out: its later transactions would fail on the nonce.
 ///
 /// The selection takes a copy of a key's wake index on its first write to the key and wakes each
 /// transaction at most once, so its waking work is bounded by the number of wakeable
 /// transactions, however often the block's writes move a key. A woken transaction whose
-/// condition a later write falsified before it came up is left out, and waits for the next
-/// block. Nothing behind it in its lane is in the selection, so leaving its lane out costs
-/// nothing.
+/// condition a later write falsified before it came up is a false wake: it is skipped, and waits
+/// for the next block. Nothing behind it in its lane is in the selection, so skipping its lane
+/// costs nothing.
 ///
 /// A candidate's conditions are read from state only on the keys the block wrote, hits in the
 /// block's cache; every other condition keeps its truth at the parent. So a build reads no state
@@ -86,7 +86,7 @@ impl<'a> MempoolSelection<'a> {
         }
     }
 
-    /// The best transaction left that is not in a lane left out of the block.
+    /// The best transaction left that is not in a lane skipped in the block.
     pub fn pop(&mut self) -> Option<Candidate> {
         loop {
             let woken_first = match (self.ready.peek(), self.woken.peek()) {
@@ -213,7 +213,7 @@ impl<'a> MempoolSelection<'a> {
     }
 }
 
-/// Why a transaction was left out of the block, as the transaction journal names it: the
+/// Why the build skipped a transaction, as the transaction journal names it: the
 /// reason, its detail, and whether no later block can include it either.
 pub type Rejection = (&'static str, &'static str, bool);
 
@@ -250,14 +250,14 @@ where
     /// Executes the mempool's transactions on `parent` and updates the execution info. The block
     /// gets no pool transaction if the pool does not hold the parent or has stopped.
     ///
-    /// `system_writes` holds the writes made before: the system calls and the deposits. A
-    /// condition on a key nothing in the block wrote keeps its truth at the parent, so these
-    /// writes must all be in it.
+    /// `system_writes` holds the writes made before: the system calls and the deposits. A condition
+    /// on a key nothing in the block wrote keeps its truth at the parent, so these writes must all
+    /// be in it.
     ///
-    /// A transaction left out takes the rest of its lane with it. One whose condition a write of
-    /// this block falsified is left out silently; one the EVM refuses, Ready or woken, leaves
-    /// the pool. The build reports both to the pool once, before it returns, so the pool files
-    /// the report at this parent.
+    /// A skipped transaction takes the rest of its lane with it. One whose condition a write of
+    /// this block falsified is skipped silently, or reported as a false wake if it was woken; one
+    /// the EVM rejects, Ready or woken, leaves the pool. The build reports both to the pool once,
+    /// before it returns, so the pool files the report at this parent.
     ///
     /// Returns `Ok(Some(()))` if the job was cancelled.
     #[instrument(skip_all, fields(phase = "mempool_txs"))]

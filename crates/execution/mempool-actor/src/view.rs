@@ -35,7 +35,7 @@ pub struct Candidate {
     pub tx: Arc<PooledTx>,
     /// Its standing: a build that merges woken transactions compares them by it.
     pub standing: Standing,
-    /// Its lane: once one of its transactions is left out of a block, the rest of the lane
+    /// Its lane: once the build skips one of its transactions, the rest of the lane
     /// cannot follow in that block.
     pub lane: LaneKey,
     /// Its conditions, each with whether it holds at the parent, shared with the pool; `None` for a

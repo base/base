@@ -30,14 +30,14 @@ impl<T> Pool<T> {
             let used = &mut usage[entry.budget.index()];
             used.count += 1;
             used.bytes += entry.size as usize;
-            ensure!(!entry.false_wake || entry.status() == Status::Parked, "left out of {id:?}");
+            ensure!(!entry.false_wake || entry.status() == Status::Parked, "false wake of {id:?}");
 
             let (mut below_base_fee, mut unmet) = (false, 0);
             for (index, live) in entry.conditions.iter().enumerate() {
                 let key = live.condition.key;
                 let value = self.condition_index.value(key).or_else(|| self.env.value(key));
                 let Some(value) = value else {
-                    return Err(AuditError(format!("unwatched key of {id:?}")));
+                    return Err(AuditError(format!("unindexed key of {id:?}")));
                 };
                 let holds = live.condition.holds(value);
                 ensure!(live.holds == holds, "truth of condition {index} of {id:?}");
@@ -83,7 +83,7 @@ impl<T> Pool<T> {
 
         for key in Env::KEYS {
             if let Some(value) = self.condition_index.value(key) {
-                ensure!(Some(value) == self.env.value(key), "watched {key:?}");
+                ensure!(Some(value) == self.env.value(key), "indexed {key:?}");
             }
         }
 
@@ -97,7 +97,7 @@ impl<T> Pool<T> {
                         Key::Balance(_) => account.state.balance,
                         _ => U256::from(account.state.nonce),
                     };
-                    ensure!(value == state, "watched {key:?}");
+                    ensure!(value == state, "indexed {key:?}");
                 }
             }
             let mut charged = account.charged.clone();
@@ -124,7 +124,7 @@ impl<T> Pool<T> {
             if let LaneKey::Channel(slot) = lane.key
                 && let Some(value) = self.condition_index.value(Key::Storage(slot))
             {
-                ensure!(value.saturating_to::<u64>() == lane.next_nonce, "watched {slot:?}");
+                ensure!(value.saturating_to::<u64>() == lane.next_nonce, "indexed {slot:?}");
             }
             let next = self.lane_next_nonce(lane);
             let mut prefix: Option<Terms> = None;

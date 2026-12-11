@@ -196,7 +196,7 @@ impl<T> Pool<T> {
         fx
     }
 
-    /// Sets a watched value and updates the conditions it flips. `values` holds the value the
+    /// Sets a indexed value and updates the conditions it flips. `values` holds the value the
     /// pool should hold before the change, where a difference raises an alert, and the new
     /// value. Transactions the change expired are pushed to `doomed`.
     fn set_value(

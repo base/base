@@ -9,7 +9,7 @@ check and the actor know nothing of it.
 
 `RethChain` implements the actor's `ChainSource`:
 
-- `tip` is reth's canonical head.
+- `head` is reth's canonical head.
 - `block` converts a block reth holds in memory, on each call, with `RethBlock::convert`.
   Neither reads the disk; a block reth no longer holds is `None`, and the pool resyncs.
   So reth must keep the head in memory (`--engine.memory-block-buffer-target` above 0, as

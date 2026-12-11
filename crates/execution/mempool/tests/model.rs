@@ -123,7 +123,8 @@ fn is_validity(tx: &TestTx) -> bool {
 struct ModelTx {
     tx: TestTx,
     seq: u64,
-    /// Whether a build woke it and left it out since it was last Ready.
+    /// Whether it was a false wake since it was last Ready: a build woke it and its conditions
+    /// failed.
     false_wake: bool,
 }
 
@@ -575,8 +576,8 @@ impl Model {
         removed
     }
 
-    /// A build on `parent` woke `hash` and left it out: unless it is Ready, it is not wakeable
-    /// until it has been Ready.
+    /// A false wake: a build on `parent` woke `hash` and its conditions failed. Unless it is Ready,
+    /// it is not wakeable until it has been Ready.
     fn false_wake(&mut self, world: &World, parent: B256, hash: TxHash) {
         if parent != world.head.hash {
             return;
@@ -589,7 +590,7 @@ impl Model {
         }
     }
 
-    /// A Ready transaction is no longer left out.
+    /// A Ready transaction is no longer a false wake.
     fn settle(&mut self, world: &World) {
         let derived = derive(&self.txs, world);
         for (tx, status) in self.txs.iter_mut().zip(derived.status) {
@@ -678,7 +679,7 @@ enum Action {
     Block(BlockSpec),
     Rewind,
     Env(EnvSpec),
-    /// A build woke a transaction and left it out.
+    /// A false wake: a build woke a transaction and its conditions failed.
     LeftOut {
         pick: usize,
         stale: bool,

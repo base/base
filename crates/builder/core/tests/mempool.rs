@@ -599,7 +599,7 @@ async fn once_on_a_transaction_waiting_on_two_writes_joins_after_the_second() ->
 
 /// One transfer writes the sender's nonce and the target's balance: the transaction waiting on
 /// both, filed under the first, is woken by that transfer and lands right after it. One whose
-/// nonce condition the transfer leaves false is woken too, and left out.
+/// nonce condition the transfer leaves false is woken too: a false wake, skipped.
 #[tokio::test]
 async fn once_on_a_transaction_waiting_on_two_keys_one_write_meets_joins_after_it()
 -> eyre::Result<()> {
@@ -645,9 +645,9 @@ async fn once_on_a_transaction_waiting_on_two_keys_one_write_meets_joins_after_i
     Ok(())
 }
 
-/// A transaction a write wakes and a build leaves out is not woken again until it has been
-/// Ready: after the block, it is filed under no key, while a transaction that was not woken
-/// stays filed.
+/// A false wake, a transaction a write wakes and whose conditions fail, is not woken again until it
+/// has been Ready: after the block, it is filed under no key, while a transaction that was not
+/// woken stays filed.
 #[tokio::test]
 async fn once_on_a_false_wake_is_not_filed_again() -> eyre::Result<()> {
     let (instance, mempool, _) = instance(MempoolFlag::On).await?;
@@ -730,9 +730,9 @@ async fn once_on_a_woken_transaction_that_did_not_fit_stays_filed() -> eyre::Res
 }
 
 /// A Ready transaction whose condition a better-paying transaction of the same block falsifies
-/// is left out, unreported: the pool parks it from the next block, as its condition fails there.
+/// is skipped, unreported: the pool parks it from the next block, as its condition fails there.
 #[tokio::test]
-async fn once_on_a_ready_transaction_an_earlier_write_falsifies_is_left_out() -> eyre::Result<()> {
+async fn once_on_a_ready_transaction_an_earlier_write_falsifies_is_skipped() -> eyre::Result<()> {
     let (instance, mempool, _) = instance(MempoolFlag::On).await?;
     let driver = instance.driver().await?;
     let accounts = driver.fund_accounts(2, ONE_ETH).await?;
@@ -758,8 +758,8 @@ async fn once_on_a_ready_transaction_an_earlier_write_falsifies_is_left_out() ->
     Ok(())
 }
 
-/// A transaction the builder's resource limits excluded for good, here one in the rejection
-/// cache, is left out of the block and leaves the pool, so it does not stay Ready for ever.
+/// A transaction the builder's resource limits excluded for good, here one in the rejection cache,
+/// is skipped in the block and rejected, so it leaves the pool, so it does not stay Ready for ever.
 #[tokio::test]
 async fn once_on_a_transaction_no_block_can_include_leaves_the_pool() -> eyre::Result<()> {
     let (instance, mempool, _) = instance(MempoolFlag::On).await?;
@@ -780,7 +780,7 @@ async fn once_on_a_transaction_no_block_can_include_leaves_the_pool() -> eyre::R
     Ok(())
 }
 
-/// A transaction over the DA limit per transaction is left out and stays pooled: the limit is
+/// A transaction over the DA limit per transaction is skipped and stays pooled: the limit is
 /// set at run time, and once it is raised the transaction joins the next block.
 #[tokio::test]
 async fn once_on_a_transaction_over_the_da_limit_waits_for_it_to_rise() -> eyre::Result<()> {
@@ -804,7 +804,7 @@ async fn once_on_a_transaction_over_the_da_limit_waits_for_it_to_rise() -> eyre:
     Ok(())
 }
 
-/// A transaction that reserves more gas than one payload's gas limit is left out and stays
+/// A transaction that reserves more gas than one payload's gas limit is skipped and stays
 /// pooled: the limit comes with each payload, and the next one with block room includes it.
 #[tokio::test]
 async fn once_on_a_transaction_over_a_payload_gas_limit_waits_for_room() -> eyre::Result<()> {
@@ -833,7 +833,7 @@ async fn once_on_a_transaction_over_a_payload_gas_limit_waits_for_room() -> eyre
 }
 
 /// A transaction whose nonce a deposit of the same block used fails, with the rest of its lane
-/// left out of that block; the next one of its lane joins the next block. The build's report
+/// skipped in that block; the next one of its lane joins the next block. The build's report
 /// removes it at the build's parent, before the node imports the block that consumed its
 /// nonce.
 #[tokio::test]

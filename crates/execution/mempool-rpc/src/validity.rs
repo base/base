@@ -1219,10 +1219,10 @@ mod tests {
 
     #[test]
     fn block_number_upper_bound_expires_once_passed() {
-        for (op, deadline) in
+        for (op, expiry) in
             [(ValidityOperator::LessThanOrEqual, 100), (ValidityOperator::Equal, 100)]
         {
-            let predicates = [block_number(op, deadline)];
+            let predicates = [block_number(op, expiry)];
             assert!(!ValidityPredicate::is_batch_expired(&predicates, &context_at(100)));
             assert!(ValidityPredicate::is_batch_expired(&predicates, &context_at(101)));
         }

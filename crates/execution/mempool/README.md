@@ -6,20 +6,20 @@ transaction is either Ready for the next block or Parked with its reasons.
 ## Overview
 
 Seven methods change the pool: `admit` a checked transaction; `extend` or `rewind` across a
-block; `set_env` for the next block; `refuse` a transaction the builder refused; `left_out` for a woken transaction whose conditions did not hold in a build; and
-`resync` at a block that does not follow the pool's blocks. Each returns exactly what it
-produced. None does I/O, reads a clock or takes a lock, so the pool is a deterministic function
-of the inputs it applied. The actor that owns it, the check that
-builds `Checked` transactions, and the reth adapter live elsewhere. A build reads the Ready
-transactions best first with their standing (`Pool::ready`). Each lane's first Parked transaction,
+block; `set_env` for the next block; `reject` a transaction the builder rejected; `false_wake`
+for a woken transaction whose conditions did not hold in a build; and `resync` at a block that
+does not follow the pool's blocks. Each returns exactly what it produced. None does I/O, reads a
+clock or takes a lock, so the pool is a deterministic function of the inputs it applied. The
+actor that owns it, the check that builds `Checked` transactions, and the reth adapter live
+elsewhere. A build reads the Ready transactions best first with their standing (`Pool::ready`). Each lane's first Parked transaction,
 when predicate conditions on state keys are all that hold it, is `Wakeable`: the block's own writes
 can make it Ready. It is filed under its first unmet condition, so a write to that key wakes it,
-and its record carries whether each of its conditions holds at the head. One a build woke and
-left out is not wakeable again until it has been Ready.
+and its record carries whether each of its conditions holds at the head. A false wake, one a
+build woke and whose conditions failed, is not wakeable again until it has been Ready.
 The pool derives that set when it settles a lane and reports every change to it in
 `Effects::wake`, which is the only source of the wake index the actor keeps. A Ready or
-`Wakeable` transaction carries its lane's key, so a builder that leaves one out can leave out
-the rest of its lane.
+`Wakeable` transaction carries its lane's key, so a builder that skips one can skip the rest of
+its lane.
 
 A transaction reaches the pool reduced to `Facts`: its replay slot, what inclusion consumes
 (`ReplaySlot`), the accounts it names and what each pays (`Accounts`), its protocol window
@@ -63,8 +63,8 @@ hold at inclusion, its fees, and the budget it uses. The pool rules read nothing
 `Pool::audit` recomputes every derived value (lane prefixes, terms, funding sums, waits, order
 positions, condition truths, budget usage) from the stored transactions and reports the first
 mismatch. `tests/model.rs` drives the pool and a naive model through random admissions, blocks,
-rewinds, environment changes, left-out transactions and rechecks, and compares every answer and the full state
-after each step. Raise the number of cases with `PROPTEST_CASES`.
+rewinds, environment changes, rejections, false wakes and rechecks, and compares every answer and
+the full state after each step. Raise the number of cases with `PROPTEST_CASES`.
 
 `cargo bench -p base-mempool --features test-utils` measures admission, block application and
 reading the Ready list on a pool of 11,000 transactions.
