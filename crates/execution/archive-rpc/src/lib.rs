@@ -8,7 +8,10 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
 mod backend;
-pub use backend::{ArchiveBackend, RetentionRequirements};
+pub use backend::{
+    ArchiveBackend, DEFAULT_CALL_BUDGET, DEFAULT_TRACE_BUDGET, ExecutionBudgets,
+    RetentionRequirements,
+};
 
 #[cfg(feature = "exoware")]
 mod exoware;
@@ -38,6 +41,15 @@ pub use eth::{
     Addressed, ArchiveEth, ArchiveEthApiServer, ArchiveRpcBoundary, FEE_HISTORY_CHUNK,
     FeeHistoryLimits, HashLookupPolicy, LOG_FILTERS, LocalEthApi, LocalIdentity, PendingPool,
 };
+
+mod executor;
+pub use executor::ArchiveExecutor;
+
+mod state;
+pub use state::{ArchiveStateProvider, ExecutionFailure};
+
+mod history;
+pub use history::{ArchiveHistory, ExecutionCleanup};
 
 mod exex;
 pub use exex::ArchiveExEx;

@@ -8,10 +8,10 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
 pub use base_archive::{
-    AccountChange, AccountInfo, ArchiveDomain, ArchiveError, ArchiveMetrics, ArchivedBlock,
-    ArchivedLog, ArchivedTransaction, BlockBody, BlockData, BlockSource, BlockVerifier,
-    ExportPreflight, HashLookup, HistoryExporter, HistoryReader, LocalAvailability, LogFilter,
-    NodeState, SegmentLoader, StorageChange,
+    AccountChange, AccountInfo, ArchiveDomain, ArchiveError, ArchiveMetrics, ArchiveStateSession,
+    ArchivedBlock, ArchivedLog, ArchivedTransaction, BlockBody, BlockData, BlockSource,
+    BlockVerifier, ExportPreflight, HashLookup, HistoryExporter, HistoryReader, LocalAvailability,
+    LogFilter, NodeState, SegmentLoader, StorageChange,
 };
 
 mod keys;
@@ -80,7 +80,9 @@ pub use reader::{
 };
 
 mod handle;
-pub use handle::{DynNodeState, ExowareHistoryReader, ExowareReaderOptions, OpenAttemptGuard};
+pub use handle::{
+    DynNodeState, ExowareHistoryReader, ExowareReaderOptions, ExowareStateSession, OpenAttemptGuard,
+};
 
 #[cfg(test)]
 pub mod test_utils;

@@ -1,4 +1,4 @@
-//! Lazily opened [`HistoryReader`] adapter over [`ArchiveReader`].
+//! Lazily opened [`HistoryReader`] and [`ArchiveStateSession`] adapters over [`ArchiveReader`].
 
 use std::{
     fmt,
@@ -14,15 +14,16 @@ use alloy_consensus::Header;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use async_trait::async_trait;
 use base_archive::{
-    AccountInfo, ArchiveDomain, ArchiveError, ArchivedBlock, ArchivedLog, BlockBody, BlockVerifier,
-    HashLookup, HistoryReader, LogFilter, NodeState,
+    AccountInfo, ArchiveDomain, ArchiveError, ArchiveMetrics, ArchiveStateSession, ArchivedBlock,
+    ArchivedLog, BlockBody, BlockVerifier, HashLookup, HistoryReader, LogFilter, NodeState,
 };
 use base_common_consensus::BaseReceipt;
 use tokio::sync::OnceCell;
 use tracing::warn;
 
 use crate::{
-    ArchiveReader, ArchiveRequest, ArchiveStore, ExowareArchive, ExowareStore, ReaderLimits,
+    ArchiveReader, ArchiveRequest, ArchiveStore, DEFAULT_PREFETCH_BYTES, ExecutionState,
+    ExowareArchive, ExowareMetrics, ExowareStore, ReaderLimits, StoreSession,
 };
 
 /// Type-erased [`NodeState`] wrapper so [`ArchiveReader`] stays concrete without higher-ranked
@@ -72,6 +73,8 @@ pub struct ExowareReaderOptions {
     pub budget: Duration,
     /// Delay before retrying a failed reader open.
     pub retry_after: Duration,
+    /// Changeset prefetch budget per EVM execution; `0` disables prefetching.
+    pub prefetch_bytes: usize,
 }
 
 impl Default for ExowareReaderOptions {
@@ -80,6 +83,7 @@ impl Default for ExowareReaderOptions {
             limits: ReaderLimits::default(),
             budget: Duration::from_secs(5),
             retry_after: Duration::from_secs(2),
+            prefetch_bytes: DEFAULT_PREFETCH_BYTES,
         }
     }
 }
@@ -104,6 +108,80 @@ impl Drop for OpenAttemptGuard<'_> {
     }
 }
 
+/// Pinned Exoware [`ArchiveStateSession`] spanning one historical EVM execution.
+pub struct ExowareStateSession<S: ArchiveStore = ExowareStore> {
+    /// Block whose post-state this session serves.
+    pub number: u64,
+    /// Verified Exoware reader.
+    pub reader: Arc<ArchiveReader<S, DynNodeState>>,
+    /// Single archive request pinning the snapshot and fixed-floor session.
+    pub request: Arc<ArchiveRequest<S::Session>>,
+    /// Changeset prefetch budget in bytes; `0` disables prefetching and per-execution caching.
+    pub prefetch_bytes: usize,
+    /// Lazily initialized changeset prefetch window and resolved-key cache.
+    pub prefetched: OnceCell<ExecutionState>,
+}
+
+impl<S: ArchiveStore> fmt::Debug for ExowareStateSession<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExowareStateSession")
+            .field("number", &self.number)
+            .field("prefetch_bytes", &self.prefetch_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl<S: ArchiveStore + 'static> ArchiveStateSession for ExowareStateSession<S> {
+    async fn account(&self, address: Address) -> Result<Option<AccountInfo>, ArchiveError> {
+        if let Some(state) = self.prefetched.get() {
+            return self.reader.account_at_cached(&self.request, state, address).await;
+        }
+        if self.prefetch_bytes == 0 {
+            return self.reader.account_at_in(&self.request, address, self.number).await;
+        }
+        // Build the prefetch window concurrently with the first point lookup so prefetch adds no
+        // extra round-trip to the first read.
+        let alone = ExecutionState::unprefetched(self.number);
+        let (_, read) = tokio::join!(
+            self.prefetched.get_or_init(|| {
+                self.reader.prefetch_in(&self.request, self.number, self.prefetch_bytes)
+            }),
+            self.reader.account_at_cached(&self.request, &alone, address)
+        );
+        read
+    }
+
+    async fn storage(&self, address: Address, key: B256) -> Result<U256, ArchiveError> {
+        if let Some(state) = self.prefetched.get() {
+            return self.reader.storage_at_cached(&self.request, state, address, key).await;
+        }
+        if self.prefetch_bytes == 0 {
+            return self.reader.storage_at_in(&self.request, address, key, self.number).await;
+        }
+        let alone = ExecutionState::unprefetched(self.number);
+        let (_, read) = tokio::join!(
+            self.prefetched.get_or_init(|| {
+                self.reader.prefetch_in(&self.request, self.number, self.prefetch_bytes)
+            }),
+            self.reader.storage_at_cached(&self.request, &alone, address, key)
+        );
+        read
+    }
+
+    async fn conclude(&self, outcome: Result<(), ArchiveError>) -> Result<(), ArchiveError> {
+        self.reader.conclude(&self.request, outcome).await
+    }
+
+    fn record_aborted(&self, first_failure: Option<&ArchiveError>) {
+        if let Some(ArchiveError::Unavailable { domain, reason }) = first_failure {
+            ArchiveMetrics::faults(domain.name()).increment(1);
+            warn!(domain = domain.name(), reason = %reason, "archive answer rejected");
+        }
+        ExowareMetrics::request_store_reads().record(self.request.session.calls() as f64);
+    }
+}
+
 /// Lazily opened Exoware [`HistoryReader`] shared across RPC requests.
 ///
 /// Enforces per-request timeouts, fail-fast retry backoff when the store is unreachable or
@@ -119,10 +197,10 @@ pub struct ExowareHistoryReader<S: ArchiveStore = ExowareStore> {
     pub chain_id: u64,
     /// Node genesis hash, required to match the archive config row.
     pub genesis_hash: B256,
-    /// Reader limits, budget, and open-retry options.
+    /// Reader limits, budget, open-retry, and prefetch options.
     pub options: ExowareReaderOptions,
     /// Lazily initialized verified reader.
-    pub reader: OnceCell<ArchiveReader<S, DynNodeState>>,
+    pub reader: OnceCell<Arc<ArchiveReader<S, DynNodeState>>>,
     /// Timestamp and original error of the last failed open attempt.
     pub open_failed_at: Mutex<Option<(Instant, ArchiveError)>>,
 }
@@ -172,7 +250,7 @@ impl<S: ArchiveStore> ExowareHistoryReader<S> {
     }
 
     /// Returns the underlying [`ArchiveReader`], opening it on first call.
-    pub async fn reader(&self) -> Result<&ArchiveReader<S, DynNodeState>, ArchiveError> {
+    pub async fn reader(&self) -> Result<&Arc<ArchiveReader<S, DynNodeState>>, ArchiveError> {
         if let Some(reader) = self.reader.get() {
             return Ok(reader);
         }
@@ -200,7 +278,7 @@ impl<S: ArchiveStore> ExowareHistoryReader<S> {
                 match result {
                     Ok(reader) => {
                         guard.disarmed = true;
-                        Ok(reader)
+                        Ok(Arc::new(reader))
                     }
                     Err(err) => {
                         warn!(error = %err, "archive reader unavailable; serving local data");
@@ -241,10 +319,10 @@ impl<S: ArchiveStore> ExowareHistoryReader<S> {
             if request.cached_head && request.snapshot.is_none() {
                 request = reader.begin_fresh().await?;
             }
-            let mut result = read.clone()(reader, &request).await;
+            let mut result = read.clone()(reader.as_ref(), &request).await;
             if request.cached_head && matches!(result, Err(ArchiveError::NotArchived { .. })) {
                 request = reader.begin_fresh().await?;
-                result = read(reader, &request).await;
+                result = read(reader.as_ref(), &request).await;
             }
             reader.conclude(&request, result).await
         })
@@ -341,6 +419,48 @@ impl<S: ArchiveStore + 'static> HistoryReader for ExowareHistoryReader<S> {
 
     async fn code_at(&self, address: Address, block: u64) -> Result<Bytes, ArchiveError> {
         self.request(async |reader, request| reader.code_at_in(request, address, block).await).await
+    }
+
+    async fn open_state(
+        &self,
+        number: u64,
+        hash: B256,
+        deadline: Instant,
+    ) -> Result<Arc<dyn ArchiveStateSession>, ArchiveError> {
+        tokio::time::timeout_at(deadline.into(), async {
+            let reader = self.reader().await?;
+            let mut request = reader.begin().await?;
+            if request.cached_head && request.snapshot.is_none() {
+                request = reader.begin_fresh().await?;
+            }
+            let mut found = reader.header_hash_cached(&request, number).await;
+            if request.cached_head && matches!(found, Err(ArchiveError::NotArchived { .. })) {
+                request = reader.begin_fresh().await?;
+                found = reader.header_hash_cached(&request, number).await;
+            }
+            let checked = found.and_then(|found| {
+                if found == hash {
+                    Ok(())
+                } else {
+                    Err(ArchiveError::unavailable(
+                        ArchiveDomain::BlockHash,
+                        format!("archived block {number} has hash {found}, the node has {hash}"),
+                    ))
+                }
+            });
+            if let Err(err) = checked {
+                reader.conclude(&request, Err::<(), _>(err)).await?;
+            }
+            Ok(Arc::new(ExowareStateSession {
+                number,
+                reader: Arc::clone(reader),
+                request: Arc::new(request),
+                prefetch_bytes: self.options.prefetch_bytes,
+                prefetched: OnceCell::new(),
+            }) as Arc<dyn ArchiveStateSession>)
+        })
+        .await
+        .map_err(|_| ArchiveError::store("request", "execution deadline exceeded"))?
     }
 }
 

@@ -6,6 +6,27 @@ use base_archive::{ArchiveError, HistoryExporter, HistoryReader, NodeState};
 use base_execution_chainspec::BaseChainSpec;
 use reth_prune_types::{PruneMode, PruneModes, PruneSegment};
 
+/// Default whole-execution time budget for `eth_call` and `eth_simulateV1` over archived state.
+pub const DEFAULT_CALL_BUDGET: Duration = Duration::from_secs(5);
+
+/// Default whole-execution time budget for `trace_*`, `debug_trace*`, and `eth_callMany`.
+pub const DEFAULT_TRACE_BUDGET: Duration = Duration::from_secs(10);
+
+/// Whole-execution time budgets for pruned-history EVM calls and traces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutionBudgets {
+    /// Budget for `eth_call` and `eth_simulateV1`.
+    pub call: Duration,
+    /// Budget for `trace_*`, `debug_trace*`, and `eth_callMany`.
+    pub trace: Duration,
+}
+
+impl Default for ExecutionBudgets {
+    fn default() -> Self {
+        Self { call: DEFAULT_CALL_BUDGET, trace: DEFAULT_TRACE_BUDGET }
+    }
+}
+
 /// Local node retention requirements imposed by an external archive backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetentionRequirements {
@@ -91,6 +112,11 @@ pub trait ArchiveBackend: Send + Sync + fmt::Debug + 'static {
 
     /// Local retention requirements and `ExEx` prune-hold alert threshold.
     fn retention(&self) -> RetentionRequirements;
+
+    /// Whole-execution budgets for historical `eth_call` / `eth_simulateV1` and tracing RPCs.
+    fn execution_budgets(&self) -> ExecutionBudgets {
+        ExecutionBudgets::default()
+    }
 
     /// Builds the verified [`HistoryReader`] connected to this backend.
     fn build_reader(
