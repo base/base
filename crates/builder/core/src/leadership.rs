@@ -29,7 +29,7 @@ pub struct SequencerLeadershipConfig {
     /// HTTP RPC endpoint of the consensus node serving `admin_sequencerActive`.
     pub consensus_url: Url,
     /// Time between two `admin_sequencerActive` requests, and the longest one may take before
-    /// it counts as failed: the leader bit is never older than two intervals.
+    /// it counts as failed.
     pub poll_interval: Duration,
 }
 
@@ -49,7 +49,7 @@ impl SequencerLeadershipConfig {
 pub struct LeaderBitWriter(pub Arc<AtomicBool>);
 
 impl LeaderBitWriter {
-    /// Sets the bit to the consensus node's last answer, `false` when it gave none.
+    /// Sets the bit to the consensus node's last answer, or to `false` when the probe gives up.
     pub fn set(&self, leader: bool) {
         self.0.store(leader, Ordering::Relaxed);
     }
@@ -66,8 +66,9 @@ impl Drop for LeaderBitWriter {
 ///
 /// The gate is left as found until the first answer arrives. A request that fails or times out
 /// keeps the last answer for the gate, so a consensus node that stops answering does not flip
-/// it, but sets the leader bit to `false`: a sequencer that cannot tell it leads answers as one
-/// that does not. The failures are counted in
+/// it. The leader bit keeps the last answer until [`Self::MAX_FAILURES`] requests in a row fail,
+/// then goes `false`: a sequencer that cannot tell it leads for that long answers as one that
+/// does not. The failures are counted in
 /// `base_builder_sequencer_leadership_poll_errors_total` and the first one of a streak is
 /// logged. Dropping the probe stops polling, leaves the gate as it is, and clears the bit.
 #[derive(Debug)]
@@ -76,6 +77,14 @@ pub struct SequencerLeadershipProbe {
 }
 
 impl SequencerLeadershipProbe {
+    /// Consecutive failed requests that clear the leader bit: about a second of silence at the
+    /// default interval. A consensus node that pauses for less keeps its replica leading, as
+    /// clearing the bit would make the ingress answer every submission `no_leader` meanwhile.
+    /// Holding a stale `true` that long through a real handover costs little: every replica pools
+    /// every transaction, and the new leader's replica answers `leader: true` as soon as its own
+    /// probe succeeds, so the ingress takes its verdicts too.
+    pub const MAX_FAILURES: u32 = 3;
+
     /// Starts polling on the current Tokio runtime.
     ///
     /// # Errors
@@ -104,26 +113,24 @@ impl SequencerLeadershipProbe {
         let mut interval = tokio::time::interval(config.poll_interval);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut last_answer: Option<bool> = None;
-        let mut failing = false;
+        let mut failures = 0u32;
         loop {
             interval.tick().await;
             let request = client.request::<_, bool>("admin_sequencerActive", ());
             let answer = match tokio::time::timeout(config.poll_interval, request).await {
                 Ok(Ok(active)) => active,
                 Ok(Err(error)) => {
-                    leader.set(false);
-                    Self::record_failure(&mut failing, &config.consensus_url, &error.to_string());
+                    Self::record_failure(&mut failures, &leader, &config, &error.to_string());
                     continue;
                 }
                 Err(_) => {
-                    leader.set(false);
-                    Self::record_failure(&mut failing, &config.consensus_url, "request timed out");
+                    Self::record_failure(&mut failures, &leader, &config, "request timed out");
                     continue;
                 }
             };
             leader.set(answer);
-            if failing {
-                failing = false;
+            if failures > 0 {
+                failures = 0;
                 info!(consensus_url = %config.consensus_url, "sequencer leadership probe recovered");
             }
             if last_answer != Some(answer) {
@@ -138,14 +145,27 @@ impl SequencerLeadershipProbe {
         }
     }
 
-    fn record_failure(failing: &mut bool, consensus_url: &Url, error: &str) {
+    fn record_failure(
+        failures: &mut u32,
+        leader: &LeaderBitWriter,
+        config: &SequencerLeadershipConfig,
+        error: &str,
+    ) {
         BuilderMetrics::sequencer_leadership_poll_errors_total().increment(1);
-        if !*failing {
-            *failing = true;
+        *failures = failures.saturating_add(1);
+        if *failures == 1 {
             warn!(
-                consensus_url = %consensus_url,
+                consensus_url = %config.consensus_url,
                 error = %error,
-                "could not read sequencer leadership; the event gate keeps the last known answer, the mempool is not leader"
+                "could not read sequencer leadership; the event gate and the mempool keep the last known answer"
+            );
+        }
+        if *failures == Self::MAX_FAILURES {
+            leader.set(false);
+            warn!(
+                consensus_url = %config.consensus_url,
+                failures = *failures,
+                "sequencer leadership unread for too long; the mempool is not leader"
             );
         }
     }
