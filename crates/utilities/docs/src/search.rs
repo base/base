@@ -1,6 +1,6 @@
 //! Search results from the docs MCP server.
 
-use pulldown_cmark::{Event, Parser};
+use pulldown_cmark::{CowStr, Event, Options, Parser};
 use serde::Serialize;
 use serde_json::Value;
 use url::Url;
@@ -71,15 +71,23 @@ impl SearchHit {
             if in_code || line.is_empty() || skipped {
                 continue;
             }
-            let text: String = Parser::new(line)
-                .filter_map(|event| match event {
-                    Event::Text(text) | Event::Code(text) => Some(text.into_string()),
-                    _ => None,
-                })
-                .collect();
+            // The content is a fragment, so reference links have no definitions; keep their text.
+            let keep_text = |_| Some((CowStr::Borrowed(""), CowStr::Borrowed("")));
+            let text: String =
+                Parser::new_with_broken_link_callback(line, Options::empty(), Some(keep_text))
+                    .filter_map(|event| match event {
+                        Event::Text(text) | Event::Code(text) => Some(text.into_string()),
+                        _ => None,
+                    })
+                    .collect();
             let words: Vec<&str> = text.split_whitespace().collect();
-            // Shorter lines are tag rows (`EIP · Execution`) or math delimiters, not prose.
-            if words.len() >= Self::SNIPPET_MIN_WORDS {
+            // Shorter lines are tag rows (`EIP · Execution`) or math delimiters, and a backslash
+            // left after markdown unescaping starts a LaTeX command; neither is prose.
+            let latex = text
+                .split('\\')
+                .skip(1)
+                .any(|rest| rest.starts_with(|c: char| c.is_ascii_alphabetic()));
+            if words.len() >= Self::SNIPPET_MIN_WORDS && !latex {
                 let text = words.join(" ");
                 return Self::truncate(&text);
             }
@@ -243,8 +251,10 @@ data: {"result":{"content":[{"type":"text","text":"Title: Migrate From Flashbloc
     #[test]
     fn skips_math_and_tag_rows_in_snippets() {
         assert_eq!(
-            SearchHit::snippet("$$\nBase · RPC\n\nThe fee is charged per gas unit."),
-            "The fee is charged per gas unit."
+            SearchHit::snippet(
+                "$$\nBase · RPC\n\\text{fee} = \\text{gas} \\times p\n\nThe [fee][g-fee] is charged per `eth\\_gas` unit."
+            ),
+            "The fee is charged per eth\\_gas unit."
         );
     }
 

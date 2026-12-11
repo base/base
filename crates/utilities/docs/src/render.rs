@@ -339,10 +339,11 @@ impl MarkdownRenderer {
         }
     }
 
-    /// Groups pieces into painted words with their display widths; `None` is a line break.
-    fn words(&self, pieces: &[(String, Style)]) -> Vec<Option<(String, usize)>> {
+    /// Groups pieces into painted words with their display widths and the styles they start
+    /// and end with; `None` is a line break.
+    fn words(&self, pieces: &[(String, Style)]) -> Vec<Option<(String, usize, Style, Style)>> {
         let mut words = Vec::new();
-        let mut word: Option<(String, usize)> = None;
+        let mut word: Option<(String, usize, Style, Style)> = None;
         for (text, style) in pieces {
             match text.as_str() {
                 " " | "\n" => {
@@ -352,9 +353,11 @@ impl MarkdownRenderer {
                     }
                 }
                 _ => {
-                    let (painted, width) = word.get_or_insert_with(|| (String::new(), 0));
+                    let (painted, width, _, last) =
+                        word.get_or_insert_with(|| (String::new(), 0, *style, *style));
                     painted.push_str(&self.theme.paint(*style, text));
                     *width += text.width();
+                    *last = *style;
                 }
             }
         }
@@ -362,12 +365,26 @@ impl MarkdownRenderer {
         words
     }
 
+    /// The space between two words, styled when both sides share a style so headings and
+    /// links read as one run.
+    fn separator(&self, before: Style, after: Style) -> String {
+        if before == after { self.theme.paint(before, " ") } else { " ".to_owned() }
+    }
+
     /// Joins pieces into one unwrapped line and returns it with its display width.
     fn single_line(&self, pieces: &[(String, Style)]) -> (String, usize) {
-        let words: Vec<(String, usize)> = self.words(pieces).into_iter().flatten().collect();
-        let width =
-            words.iter().map(|(_, width)| width).sum::<usize>() + words.len().saturating_sub(1);
-        (words.into_iter().map(|(word, _)| word).collect::<Vec<_>>().join(" "), width)
+        let (mut line, mut width) = (String::new(), 0);
+        let mut previous: Option<Style> = None;
+        for (word, word_width, first, last) in self.words(pieces).into_iter().flatten() {
+            if let Some(before) = previous {
+                line.push_str(&self.separator(before, first));
+                width += 1;
+            }
+            line.push_str(&word);
+            width += word_width;
+            previous = Some(last);
+        }
+        (line, width)
     }
 
     /// Wraps the pending inline text to the available width and emits it.
@@ -378,20 +395,22 @@ impl MarkdownRenderer {
         let pieces = std::mem::take(&mut self.pieces);
         let available = self.available();
         let (mut line, mut width) = (String::new(), 0);
+        let mut previous = Style::new();
         let mut lines = Vec::new();
         for word in self.words(&pieces) {
             match word {
                 None => lines.push((std::mem::take(&mut line), std::mem::replace(&mut width, 0))),
-                Some((word, word_width)) => {
+                Some((word, word_width, first, last)) => {
                     if width > 0 && width + 1 + word_width > available {
                         lines.push((std::mem::take(&mut line), std::mem::replace(&mut width, 0)));
                     }
                     if width > 0 {
-                        line.push(' ');
+                        line.push_str(&self.separator(previous, first));
                         width += 1;
                     }
                     line.push_str(&word);
                     width += word_width;
+                    previous = last;
                 }
             }
         }
@@ -550,11 +569,14 @@ mod tests {
 
     #[test]
     fn styles_only_when_color_is_on() {
-        let markdown = "# Title\n\nUse `base docs`.\n";
+        let markdown = "# Two words\n\nUse `base docs`.\n";
 
         assert!(!render(markdown, 80, false).contains('\u{1b}'));
         let colored = render(markdown, 80, true);
         assert!(colored.contains(&Theme::H1.render().to_string()));
         assert!(colored.contains(&format!("{}base", Theme::CODE.render())));
+        // The banner and code span stay one run across their spaces.
+        assert!(colored.contains(&Theme { color: true }.paint(Theme::H1, " ")));
+        assert!(colored.contains(&Theme { color: true }.paint(Theme::CODE, " ")));
     }
 }
