@@ -32,6 +32,11 @@ mod forecast;
 #[cfg(feature = "rpc")]
 pub use forecast::BasePendingForecast;
 
+#[cfg(feature = "rpc")]
+mod state_at;
+#[cfg(feature = "rpc")]
+pub use state_at::BaseStateAt;
+
 mod l1;
 pub use l1::*;
 

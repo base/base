@@ -23,7 +23,7 @@ use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
     EthApiTypes, FromEvmError, RpcBlock, RpcConvert,
     helpers::{
-        Call, EthCall, LoadBlock, LoadState, SpawnBlocking, estimate::EstimateCall,
+        Call, EthCall, LoadBlock, SpawnBlocking, estimate::EstimateCall,
         pending_block::LoadPendingBlock,
     },
 };
@@ -284,8 +284,11 @@ where
         block_number: Option<BlockId>,
         state_override: Option<StateOverride>,
     ) -> Result<AccessListResult, Self::Error> {
-        let (evm_env, at, _, forecast) =
+        let (evm_env, state_at, _, forecast) =
             BasePendingForecast::evm_env_at(self, block_number.unwrap_or_default()).await?;
+        // Access lists take no block overrides, so an actual pending block keeps loading the
+        // `pending` tag through Reth's helpers.
+        let at = state_at.block_id();
         let state_override = if forecast.is_some() {
             self.spawn_with_state_at_block(at, move |this, db| {
                 this.forecast_overrides(forecast, db, EvmOverrides::state(state_override))
@@ -334,10 +337,10 @@ where
         overrides: EvmOverrides,
     ) -> Result<U256, Self::Error> {
         ensure_base_fee_fits(overrides.block.as_deref())?;
-        let (evm_env, at, state_block, forecast) =
+        let (evm_env, state_at, state_block, forecast) =
             BasePendingForecast::evm_env_at(self, at).await?;
         self.spawn_blocking_io_fut(async move |this| {
-            let state = this.state_at_block_id(at).await?;
+            let state = state_at.state(&this).await?;
             let mut overrides = this.forecast_overrides(
                 forecast,
                 StateProviderDatabase::new((&state).into_evm_state_provider()),
@@ -381,10 +384,10 @@ where
             self.acquire_owned_blocking_io().await.map_err(|_| EthApiError::InternalEthError)?;
         let guard = CancelOnDrop::default();
         let cancel = guard.clone();
-        let (evm_env, at, state_block, forecast) =
+        let (evm_env, state_at, state_block, forecast) =
             BasePendingForecast::evm_env_at(self, at).await?;
-        let result = self
-            .spawn_with_state_at_block(at, move |this, mut db| {
+        let result = state_at
+            .spawn_with_state(self, move |this, mut db| {
                 let _permit = permit;
                 if cancel.is_cancelled() {
                     return Err(EthApiError::InternalEthError.into());
@@ -562,7 +565,7 @@ mod tests {
     use base_common_consensus::{BaseBlock, BasePrimitives};
     use base_common_rpc_types::{BaseRpcTypes, BaseTransactionRequest};
     use base_execution_chainspec::BaseChainSpecBuilder;
-    use base_execution_evm::BaseEvmConfig;
+    use base_execution_evm::{BaseEvmConfig, BaseStateAt};
     use base_execution_txpool::BasePooledTransaction;
     use reth_chainspec::ForkCondition;
     use reth_network_api::noop::NoopNetwork;
@@ -793,7 +796,11 @@ mod tests {
 
         let (evm_env, at, state_block, _) =
             BasePendingForecast::evm_env_at(&api, BlockId::pending()).await.unwrap();
-        assert_eq!(at, BlockId::hash(latest), "pending must read latest's state");
+        assert_eq!(
+            at,
+            BaseStateAt::Block(BlockId::hash(latest)),
+            "pending must read latest's state"
+        );
         assert_eq!(state_block, 12, "pending state block must be latest");
         assert_eq!(evm_env.block_env.number(), U256::from(13), "pending must run as successor");
 

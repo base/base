@@ -183,7 +183,7 @@ impl TxBaseGasEstimator {
             .acquire_owned_blocking_io()
             .await
             .map_err(|_| Eth::Error::from_eth_err(EthApiError::InternalEthError))?;
-        let (evm_env, at, state_block, forecast) =
+        let (evm_env, state_at, state_block, forecast) =
             BasePendingForecast::evm_env_at(eth_api, block_id).await?;
         let chain_id = evm_env.cfg_env.chain_id;
         // Bound execution like standard `eth_estimateGas`: the request's `gas`,
@@ -222,8 +222,8 @@ impl TxBaseGasEstimator {
             parts.mode = mode;
         }
 
-        let result = eth_api
-            .spawn_with_state_at_block(at, move |this, mut db| {
+        let result = state_at
+            .spawn_with_state(eth_api, move |this, mut db| {
                 let _permit = permit;
                 let mut evm_env = evm_env;
                 // Block overrides first (mutating the block env), then state, so

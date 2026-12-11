@@ -25,7 +25,7 @@ use revm::{
     database_interface::bal::EvmDatabaseError,
 };
 
-use crate::BaseNextBlockEnvAttributes;
+use crate::{BaseNextBlockEnvAttributes, BaseStateAt};
 
 /// A pending successor block's scheduled timestamp and millisecond component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,13 +57,12 @@ impl BasePendingForecast {
     /// environment's block number except for pending derived from latest, whose environment is
     /// the successor of the state block.
     ///
-    /// An actual pending block's state is selected by its hash rather than the `pending` tag, so
-    /// a pending block replaced after the environment was read fails the state lookup instead of
-    /// pairing this environment with another block's state.
+    /// An actual pending block's state is selected by its hash rather than the `pending` tag; see
+    /// [`BaseStateAt`].
     pub async fn evm_env_at<Eth>(
         eth: &Eth,
         at: BlockId,
-    ) -> Result<(EvmEnvFor<Eth::Evm>, BlockId, u64, Option<Self>), Eth::Error>
+    ) -> Result<(EvmEnvFor<Eth::Evm>, BaseStateAt, u64, Option<Self>), Eth::Error>
     where
         Eth: LoadState + SpawnBlocking,
         Eth::Evm: ConfigureEvm<NextBlockEnvCtx = BaseNextBlockEnvAttributes>,
@@ -72,17 +71,18 @@ impl BasePendingForecast {
         if !at.is_pending() {
             let (env, at) = eth.evm_env_at(at).await?;
             let state_block = env.block_env.number().saturating_to();
-            return Ok((env, at, state_block, None));
+            return Ok((env, BaseStateAt::Block(at), state_block, None));
         }
 
         let PendingBlockEnv { evm_env, origin } = eth.pending_block_env_and_cfg()?;
         let parent = match origin {
             PendingBlockEnvOrigin::ActualPending(block, _) => {
-                return Ok((evm_env, BlockId::hash(block.hash()), block.header().number(), None));
+                let state_at = BaseStateAt::ActualPending(block.hash());
+                return Ok((evm_env, state_at, block.header().number(), None));
             }
             PendingBlockEnvOrigin::DerivedFromLatest(parent) => parent,
         };
-        let state_at = BlockId::hash(parent.hash());
+        let state_at = BaseStateAt::Block(BlockId::hash(parent.hash()));
         let state_block = parent.number();
         let forecast = Self::successor(eth.provider().chain_spec().as_ref(), state_block)
             .map_err(RethError::other)
