@@ -1,22 +1,22 @@
 # `base-mempool-rpc`
 
-The builder RPC of the Base mempool and the types on its wire: how the transaction ingress and
+The replica RPC of the Base mempool and the types on its wire: how the transaction ingress and
 the other mempool replicas (sequencers and shadow builders) reach a replica's mempool, and the validity
 predicates (state conditions a transaction waits on) with the sender signature that authorizes
 them. It does not depend on reth, so the ingress can use it without a node.
 
-## Builder wire format
+## Replica wire format
 
-`ValidatedTransaction` is the payload of the builder's insert endpoint, which takes the
+`ReplicaTx` is the payload of the replica's insert endpoint, which takes the
 transactions the ingress sends: the sender the ingress recovered, the EIP-2718 bytes, and the
 validity predicates with their signature (`TransactionValidity`), flattened into the same JSON
 object. Without predicates it encodes as `{"sender", "raw"}` alone.
 `SendRawTransactionValidityOptions` is the user-facing form of the predicates, the second
 parameter of `base_sendRawTransactionValidity`, shared by every server of that method.
 
-## The new mempool on the builder RPC
+## The new mempool on the replica RPC
 
-`BuilderApiImpl::new` takes the new mempool (`base-mempool-actor`) in its mode. The RPC holds
+`ReplicaApiImpl::new` takes the new mempool (`base-mempool-actor`) in its mode. The RPC holds
 each transaction's predicates to `with_max_validity_predicates` and to its signature rollout
 policy (`with_validity_signature_mode`), then hands it to the mempool with the predicates and
 signature it carries (`Validity::from(&TransactionValidity)`).
@@ -52,7 +52,7 @@ strip a signature and send other, unsigned predicates.
 
 Sign the EIP-712 digest returned by `ValidityAuthorization::signing_hash` using
 `eth_signTypedData_v4` (not `personal_sign`). Submit the signature as
-`validity_signature` alongside `validity` in the RPC options or builder payload.
+`validity_signature` alongside `validity` in the RPC options or replica payload.
 It uses Alloy's signature JSON object (`r`, `s`, and `yParity` hex quantities).
 The domain is `{ name: "Base Transaction Validity", version: "1", chainId }`;
 `chainId` is the transaction's chain ID. There is no verifying contract.
@@ -79,7 +79,7 @@ cheap-first ordering and does not affect the signing contract.
 
 Only sender-address secp256k1 authorization is supported; deposits and unprotected legacy
 transactions have no chain-bound domain and cannot sign predicates. A holder can still strip
-the whole sidecar and submit the plain transaction.
+the whole sidecar and submit the transaction without it.
 
 `txpool.validity_signature.rejected{site,reason}` records bounded rejection reasons
 at `ingress` and `builder`; the builder counts its predicate-count refusals in

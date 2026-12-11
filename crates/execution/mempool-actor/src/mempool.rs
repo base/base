@@ -153,7 +153,7 @@ impl Mempool {
             reloaded: AtomicBool::new(false),
             reload: Notify::new(),
         });
-        MempoolMetrics::reloads().set(0.0);
+        MempoolMetrics::reloaded().set(0.0);
         let actor = Actor::new(Arc::clone(&shared), config.pool, head);
         let mut threads = Threads { handles: Vec::with_capacity(config.workers.get() + 1) };
         let spawned =
@@ -291,7 +291,7 @@ impl Mempool {
     /// Marks the pool reloaded.
     pub fn mark_reloaded(&self) {
         self.shared.reloaded.store(true, Ordering::Release);
-        MempoolMetrics::reloads().set(1.0);
+        MempoolMetrics::reloaded().set(1.0);
     }
 
     /// Asks the node to reload the other replicas' pools, because the node sending transactions

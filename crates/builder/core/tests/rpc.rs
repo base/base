@@ -8,13 +8,13 @@ use alloy_network::TransactionBuilder;
 use alloy_primitives::{Address, Bytes, TxHash, U256};
 use alloy_rpc_client::RpcClient;
 use alloy_signer::SignerSync;
-use base_builder_core::{BuilderApiExtension, BuilderApiExtensionArgs, BuilderApiExtensionConfig};
+use base_builder_core::{ReplicaApiExtension, ReplicaApiExtensionArgs, ReplicaApiExtensionConfig};
 use base_common_rpc_types::BaseTransactionRequest;
 use base_execution_txpool::BasePooledTransaction;
 use base_mempool_check::ValiditySignatureMode;
 use base_mempool_rpc::{
-    DEFAULT_MAX_VALIDITY_PREDICATES, InsertResponse, MempoolPage, TransactionValidity,
-    ValidatedTransaction, ValidityAuthorization, ValidityOperator, ValidityPredicate,
+    DEFAULT_MAX_VALIDITY_PREDICATES, InsertResponse, MempoolPage, ReplicaTx, TransactionValidity,
+    ValidityAuthorization, ValidityOperator, ValidityPredicate,
 };
 use base_node_runner::test_utils::TestHarness;
 use base_test_utils::Account;
@@ -24,10 +24,10 @@ use base_txpool_rpc::{
 };
 use reth_transaction_pool::PoolTransaction;
 
-/// Sets up a test harness with the `BuilderApiExtension` installed and the mempool off.
+/// Sets up a test harness with the `ReplicaApiExtension` installed and the mempool off.
 async fn setup() -> eyre::Result<(TestHarness, RpcClient)> {
-    let config = BuilderApiExtensionArgs::from(BuilderApiExtensionConfig::default());
-    let harness = TestHarness::builder().with_ext::<BuilderApiExtension>(config).build().await?;
+    let config = ReplicaApiExtensionArgs::from(ReplicaApiExtensionConfig::default());
+    let harness = TestHarness::builder().with_ext::<ReplicaApiExtension>(config).build().await?;
     let client = harness.rpc_client()?;
     Ok((harness, client))
 }
@@ -75,7 +75,7 @@ fn signed_eip1559_tx(chain_id: u64) -> Bytes {
 #[tokio::test]
 async fn with_the_mempool_off_the_builder_rpc_refuses() -> eyre::Result<()> {
     let (harness, client) = setup().await?;
-    let tx = ValidatedTransaction {
+    let tx = ReplicaTx {
         sender: Account::Alice.address(),
         raw: signed_eip1559_tx(harness.chain_id()),
         validity: TransactionValidity::default(),

@@ -18,8 +18,8 @@ use alloy_primitives::{Address, TxHash, U256, keccak256};
 use alloy_provider::Provider;
 use alloy_signer_local::PrivateKeySigner;
 use base_builder_core::{
-    BuilderApiExtension, BuilderApiExtensionArgs, BuilderApiExtensionConfig, BuilderConfig,
-    MempoolFlag, MempoolReloader,
+    BuilderConfig, MempoolFlag, MempoolReloader, ReplicaApiExtension, ReplicaApiExtensionArgs,
+    ReplicaApiExtensionConfig,
     test_utils::{
         ChainDriver, Ipc, LocalInstance, LocalInstanceBuilder, builder_signer, default_node_config,
         funded_signer, get_available_port, validity_expiry,
@@ -28,7 +28,7 @@ use base_builder_core::{
 use base_mempool::Status;
 use base_mempool_actor::{Mempool, MempoolMode};
 use base_mempool_rpc::{
-    InsertResponse, MempoolPage, TransactionValidity, ValidatedTransaction, ValidityOperator,
+    InsertResponse, MempoolPage, ReplicaTx, TransactionValidity, ValidityOperator,
     ValidityPredicate, WireVerdict,
 };
 use jsonrpsee::{
@@ -53,11 +53,11 @@ async fn replica(
     let config = BuilderConfig::for_tests()
         .with_mempool_flag(MempoolFlag::On)
         .with_mempool_replicas(replicas);
-    let rpc = BuilderApiExtensionArgs::from(BuilderApiExtensionConfig::default())
+    let rpc = ReplicaApiExtensionArgs::from(ReplicaApiExtensionConfig::default())
         .with_mempool(Arc::clone(&config.mempool));
     let instance = LocalInstanceBuilder::new(config)
         .with_node_config(node)
-        .install_ext::<BuilderApiExtension>(rpc)
+        .install_ext::<ReplicaApiExtension>(rpc)
         .build()
         .await?;
     let Some(MempoolMode::On(mempool)) = instance.builder_config().mempool.get() else {
@@ -73,9 +73,9 @@ async fn wire(
     signer: &PrivateKeySigner,
     nonce: u64,
     validity: Vec<ValidityPredicate>,
-) -> ValidatedTransaction {
+) -> ReplicaTx {
     let tx = driver.create_transaction().with_signer(signer).with_nonce(nonce).build().await;
-    ValidatedTransaction {
+    ReplicaTx {
         sender: tx.signer(),
         raw: tx.encoded_2718().into(),
         validity: TransactionValidity { validity, validity_signature: None },
@@ -88,7 +88,7 @@ fn replica_url(port: u16) -> eyre::Result<Url> {
 }
 
 /// The status in `pool` of each of `txs`, `None` where the pool does not hold it.
-fn statuses(pool: &Mempool, txs: &[ValidatedTransaction]) -> Vec<Option<Status>> {
+fn statuses(pool: &Mempool, txs: &[ReplicaTx]) -> Vec<Option<Status>> {
     txs.iter().map(|tx| pool.get(&keccak256(&tx.raw)).map(|record| record.status)).collect()
 }
 
@@ -97,7 +97,7 @@ async fn page(driver: &ChainDriver<Ipc>) -> eyre::Result<MempoolPage> {
 }
 
 /// Inserts `txs` as one batch, and returns whether the mempool holds each.
-async fn holds(driver: &ChainDriver<Ipc>, txs: &[ValidatedTransaction]) -> eyre::Result<bool> {
+async fn holds(driver: &ChainDriver<Ipc>, txs: &[ReplicaTx]) -> eyre::Result<bool> {
     let response: InsertResponse = driver
         .provider()
         .raw_request("base_insertValidatedTransactionsV2".into(), (txs, false))
@@ -187,7 +187,7 @@ async fn a_reloader_pages_every_replica_that_serves() -> eyre::Result<()> {
     assert!(holds(&a_driver, &on_a).await?, "A holds each");
     assert!(holds(&d_driver, &on_d).await?, "D holds it");
     let reload = |replicas: Vec<Url>| {
-        let checks = BuilderApiExtensionConfig::default();
+        let checks = ReplicaApiExtensionConfig::default();
         let reloader = MempoolReloader {
             mempool: pool.clone(),
             replicas,
@@ -221,7 +221,7 @@ struct FakeReplica {
 }
 
 impl FakeReplica {
-    async fn start(txs: Vec<ValidatedTransaction>, head: u64, fails: usize) -> eyre::Result<Self> {
+    async fn start(txs: Vec<ReplicaTx>, head: u64, fails: usize) -> eyre::Result<Self> {
         let requests = Arc::new(AtomicUsize::new(0));
         let mut module = RpcModule::new((Arc::clone(&requests), txs));
         module.register_method("base_mempoolPage", move |_, replica, _| {
@@ -256,7 +256,7 @@ async fn a_replica_that_did_not_serve_is_reloaded_alone() -> eyre::Result<()> {
     let reloader = MempoolReloader {
         mempool: pool.clone(),
         replicas: vec![serving.url.clone(), flaky.url.clone()],
-        checks: BuilderApiExtensionConfig::default(),
+        checks: ReplicaApiExtensionConfig::default(),
         cooldown,
     };
     let started = Instant::now();
@@ -295,7 +295,7 @@ async fn a_reload_waits_for_the_head_the_replica_served_it_at() -> eyre::Result<
     let reloader = MempoolReloader {
         mempool: pool.clone(),
         replicas: vec![replica.url.clone()],
-        checks: BuilderApiExtensionConfig::default(),
+        checks: ReplicaApiExtensionConfig::default(),
         cooldown: MempoolReloader::RELOAD_COOLDOWN,
     };
     let reload = tokio::spawn(async move { reloader.reload(&reloader.replicas).await });
@@ -324,7 +324,7 @@ async fn a_reported_gap_reloads_the_other_pools_once_per_cooldown() -> eyre::Res
     b_driver.build_new_block().await?;
     wait_reloaded(&b_pool).await;
     let gap = || async {
-        let txs: Vec<ValidatedTransaction> = Vec::new();
+        let txs: Vec<ReplicaTx> = Vec::new();
         b_driver
             .provider()
             .raw_request::<_, InsertResponse>(

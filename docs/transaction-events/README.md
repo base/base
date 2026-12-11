@@ -256,7 +256,7 @@ ingress metrics count the same drops per replica, under the `copy` label.
 
 One builder verdict is not journaled: a capacity discard. With the mempool off, a
 store of the builder's pool (validity, standard or Base transaction sidecar) that
-is full evicts the newcomer on arrival (`PoolErrorKind::DiscardedOnInsert`); with
+is full evicts the newcomer on arrival (`PoolErrorKind::DiscardedOnInsert`). With
 it on, the mempool refuses it for now because the pool or one of its accounts is
 full. The insert RPC still returns the error, but the builder emits no
 `TXPOOL_VALIDATED_INSERT_REJECTED`. A full pool discards on most inserts, and only
@@ -302,7 +302,7 @@ the active sequencer builds blocks, so only its journal, verdicts included, is
 kept. The builder polls the local consensus node's
 `admin_sequencerActive` when `--builder.consensus-url` (for
 example `http://localhost:9545`) is set, every
-`--builder.transaction-events.leader-poll-interval-ms` (default 500), and
+`--builder.leader-poll-interval-ms` (default 500), and
 journals nothing while the answer is `false`. The unified `base sequencer`
 binary runs the consensus node in the same process and defaults the URL to that
 node's own admin RPC (`--rpc.addr`/`--rpc.port`, requires `--rpc.enable-admin`),

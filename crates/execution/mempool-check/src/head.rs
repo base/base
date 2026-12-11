@@ -24,8 +24,9 @@ pub enum HeadError {
 
 /// A block a check reads state at, with what the rules need from it.
 ///
-/// A checked transaction is meant for the next block, so the fork rules are those of the next
-/// block's upgrade. Rollup fees are priced on the L1 info in the head's state: the next block's
+/// The fork rules are those of the upgrade active at the head's time, the earliest the next block
+/// can be: at a fork, the first block's transactions are checked by the rules before it. Rollup
+/// fees are priced on the L1 info in the head's state: the next block's
 /// is not known before it is built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Head {
@@ -67,7 +68,7 @@ impl Head {
 
     /// Builds the head from the L1 info its block carries, which is what its state holds once
     /// the block executed: a node reads it from the block's first transaction without reading
-    /// state. `upgrade` is the next block's.
+    /// state. `upgrade` is the one active at the head's time.
     pub fn from_l1_info(
         id: BlockNumHash,
         timestamp_ms: u64,
@@ -104,7 +105,7 @@ impl Head {
         self.gas_limit
     }
 
-    /// The upgrade of the next block.
+    /// The upgrade active at the head's time.
     pub const fn upgrade(&self) -> BaseUpgrade {
         self.upgrade
     }

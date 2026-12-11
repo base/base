@@ -13,7 +13,7 @@ use crate::{TransactionValidity, ValidityPredicate, deserialize_bounded_predicat
 /// predicates with their signature, flattened into the top-level JSON object.
 /// Without predicates it encodes as `{"sender", "raw"}` alone.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ValidatedTransaction {
+pub struct ReplicaTx {
     /// Recovered signer address.
     pub sender: Address,
     /// EIP-2718 encoded transaction bytes.
@@ -23,7 +23,7 @@ pub struct ValidatedTransaction {
     pub validity: TransactionValidity,
 }
 
-impl ValidatedTransaction {
+impl ReplicaTx {
     /// The transaction as the mempool checks it, with the sender the ingress recovered.
     pub fn submission(&self) -> Submission {
         Submission {
@@ -34,7 +34,7 @@ impl ValidatedTransaction {
     }
 }
 
-impl From<&PooledTx> for ValidatedTransaction {
+impl From<&PooledTx> for ReplicaTx {
     fn from(tx: &PooledTx) -> Self {
         Self {
             sender: tx.sender(),
@@ -49,7 +49,8 @@ impl From<&PooledTx> for ValidatedTransaction {
 /// Unknown fields are rejected so a caller cannot pad the request body with
 /// irrelevant data, and `validity` is deserialized with a bounded visitor that
 /// aborts once the batch exceeds [`crate::DEFAULT_MAX_VALIDITY_PREDICATES`], capping the
-/// allocation before the count is enforced by [`ValidityPredicate::validate_batch`].
+/// allocation before the count is enforced: by [`ValidityPredicate::validate_batch`] on the old
+/// pool's path, and by [`crate::TransactionValidity::admit`] on a replica of the mempool.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct SendRawTransactionValidityOptions {
@@ -71,7 +72,7 @@ impl From<SendRawTransactionValidityOptions> for TransactionValidity {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MempoolPage {
     /// The transactions, by hash.
-    pub txs: Vec<ValidatedTransaction>,
+    pub txs: Vec<ReplicaTx>,
     /// Where the next page starts, or `None` on the last page.
     pub next: Option<TxHash>,
     /// The number of the replica's pool head when it served the page: its transactions were

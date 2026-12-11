@@ -2,7 +2,7 @@
 
 base_metrics::define_metrics! {
     txpool.builder_rpc,
-    struct = BuilderApiMetrics,
+    struct = ReplicaApiMetrics,
     #[describe("Transactions the mempool holds after an insert")]
     txs_inserted: counter,
     #[describe("Transactions refused, by reason: more validity predicates than allowed, or the mempool's verdict")]

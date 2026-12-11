@@ -18,8 +18,8 @@ use alloy_rpc_client::RpcClient;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_transport::{TransportErrorKind, TransportResult};
 use base_builder_core::{
-    BuilderApiExtension, BuilderApiExtensionArgs, BuilderApiExtensionConfig, BuilderConfig,
-    MempoolFlag,
+    BuilderConfig, MempoolFlag, ReplicaApiExtension, ReplicaApiExtensionArgs,
+    ReplicaApiExtensionConfig,
     test_utils::{
         ChainDriver, Ipc, LocalInstance, LocalInstanceBuilder, builder_signer, default_node_config,
         funded_signer, get_available_port, validity_expiry,
@@ -29,9 +29,7 @@ use base_mempool::Status;
 use base_mempool_actor::{Mempool, MempoolMode};
 use base_mempool_check::ValiditySignatureMode;
 use base_mempool_ingress::{Ingress, IngressConfig, IngressHandle, Limits, Verdict};
-use base_mempool_rpc::{
-    TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate,
-};
+use base_mempool_rpc::{ReplicaTx, TransactionValidity, ValidityOperator, ValidityPredicate};
 use base_txpool_rpc::{SendRawTransactionValidityOptions, TxPoolRpcConfig, TxPoolRpcExtension};
 use serde_json::Value;
 use tokio::{
@@ -67,13 +65,13 @@ impl Node {
             .with_mempool_flag(MempoolFlag::On)
             .with_mempool_replicas(replicas);
         let leader = Arc::new(AtomicBool::new(leader));
-        let api = BuilderApiExtensionArgs::from(BuilderApiExtensionConfig::default())
+        let api = ReplicaApiExtensionArgs::from(ReplicaApiExtensionConfig::default())
             .with_mempool(Arc::clone(&config.mempool))
             .with_leader(Arc::clone(&leader));
         let reads = TxPoolRpcConfig { mempool: Arc::clone(&config.mempool), ..Default::default() };
         let instance = LocalInstanceBuilder::new(config)
             .with_node_config(node)
-            .install_ext::<BuilderApiExtension>(api)
+            .install_ext::<ReplicaApiExtension>(api)
             .install_ext::<TxPoolRpcExtension>(reads)
             .build()
             .await?;
@@ -359,7 +357,7 @@ async fn a_cut_replica_reloads_what_it_missed() -> eyre::Result<()> {
         txs
     };
     // Room for 8 of them in each outbox, counted as the replicas get them.
-    let wire = ValidatedTransaction {
+    let wire = ReplicaTx {
         sender: alice.address(),
         raw: txs[0].clone(),
         validity: TransactionValidity::default(),

@@ -2,11 +2,11 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
 mod metrics;
-pub use metrics::{BuilderApiMetrics, ValiditySignatureMetrics};
+pub use metrics::{ReplicaApiMetrics, ValiditySignatureMetrics};
 
 mod rpc;
 pub use rpc::{
-    BuilderApiImpl, BuilderApiServer, LEADER_POLL_INTERVAL, MAX_MESSAGE_BYTES, REQUEST_TIMEOUT,
+    LEADER_POLL_INTERVAL, MAX_MESSAGE_BYTES, REQUEST_TIMEOUT, ReplicaApiImpl, ReplicaApiServer,
 };
 
 mod validity;
@@ -21,6 +21,5 @@ pub use validity_authorization::{ValidityAuthorization, ValidityAuthorizationErr
 
 mod wire;
 pub use wire::{
-    InsertResponse, MempoolPage, SendRawTransactionValidityOptions, ValidatedTransaction,
-    WireVerdict,
+    InsertResponse, MempoolPage, ReplicaTx, SendRawTransactionValidityOptions, WireVerdict,
 };

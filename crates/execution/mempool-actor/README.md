@@ -78,7 +78,7 @@ panic in a mempool thread stops all of them, and `Threads::join` returns it so t
 
 Under the `mempool` scope, with the `metrics` feature (on by default): `alerts` by kind
 (`diverged`, `code_diverged`), `resyncs`, `rewinds` (blocks),
-`check_panics`, `build_parent_unknown`, `txs` by status (`ready`, `parked`), `reloads` (1 once the pool is
+`check_panics`, `build_parent_unknown`, `txs` by status (`ready`, `parked`), `reloaded` (1 once the pool is
 reloaded), `reload_requests`, and `ready_latency`: the
 seconds from a submission to its admission as Ready, the delay the pool adds before a build
 can take the transaction. Parked admissions and duplicates are left out: the first wait on the
@@ -94,11 +94,3 @@ one: `TXPOOL_PENDING` or `TXPOOL_QUEUED` for a new transaction as it is filed,
 inclusion, which the builder journals. A sequencer's journal is open only while it leads, so
 of the replicas only the leader's pool writes them; the journal's bounded queue drops what it
 cannot take, and counts it, so the pool never waits.
-
-## API
-
-The node uses `Mempool` (`start`, `submit`, `build`, `report`, `chain_changed`, the reads,
-`stop`) with `MempoolConfig`, `Threads` and `StartError`; it implements `ChainSource` and
-builds `ChainBlock`s; it gets `Verdict`s, `TxRecord`s, and `BuildView`s of `Candidate`s for
-its `BuildAttributes`. The node keeps the pool in a `MempoolMode` (`Off`, or `On`, building
-the blocks), set once in a `SharedMempool` after the pool started. The other public types are the actor's parts.

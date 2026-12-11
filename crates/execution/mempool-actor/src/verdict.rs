@@ -71,7 +71,7 @@ impl Verdict {
                 NotNowReason::Pool(NotNow::InsufficientFunds)
                 | NotNowReason::Check(CheckNotNow::InsufficientFunds { .. }),
             ) => "insufficient_funds",
-            Self::NotNow(NotNowReason::Check(_)) => "head",
+            Self::NotNow(NotNowReason::Check(_)) => "check",
             Self::NotNow(NotNowReason::Stopping) => "stopping",
             Self::NotNow(NotNowReason::State) => "state",
             Self::NotNow(NotNowReason::HeadMoving) => "head_moving",

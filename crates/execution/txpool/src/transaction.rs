@@ -716,8 +716,8 @@ mod tests {
     use base_execution_evm::BaseEvmConfig;
     use base_mempool_check::ValiditySignatureMode;
     use base_mempool_rpc::{
-        TransactionValidity, ValidatedTransaction, ValidityAuthorization,
-        ValidityAuthorizationError, ValidityOperator, ValidityPredicate,
+        ReplicaTx, TransactionValidity, ValidityAuthorization, ValidityAuthorizationError,
+        ValidityOperator, ValidityPredicate,
     };
     use reth_primitives_traits::InMemorySize;
     use reth_provider::test_utils::MockEthProvider;
@@ -1153,7 +1153,7 @@ mod tests {
             tx.with_validity(TransactionValidity { validity, validity_signature: Some(signature) });
         assert!(authorize(&tx).is_ok());
 
-        let wire = ValidatedTransaction {
+        let wire = ReplicaTx {
             sender: tx.sender(),
             raw: tx.encoded_2718().clone(),
             validity: TransactionValidity {
@@ -1161,7 +1161,7 @@ mod tests {
                 validity_signature: tx.validity_signature(),
             },
         };
-        let decoded: ValidatedTransaction =
+        let decoded: ReplicaTx =
             serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
         let inbound = BasePooledTransaction::recover_raw_transaction(&decoded.raw)
             .unwrap()

@@ -7,7 +7,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use base_builder_cli::Args;
 use base_builder_core::{
-    BuilderApiExtension, BuilderApiExtensionArgs, NativePayloadServiceBuilder,
+    NativePayloadServiceBuilder, ReplicaApiExtension, ReplicaApiExtensionArgs,
     SequencerLeadershipProbe,
 };
 use base_builder_metering::MeteringStoreExtension;
@@ -63,7 +63,7 @@ fn main() {
             })
             .transpose()?;
 
-        let builder_api_config = builder_args.builder_api_config();
+        let replica_api_config = builder_args.replica_api_config();
         let shadow_indexer_config = ShadowIndexerConfig::try_from(&builder_args.shadow_indexer)?;
         let builder_config = builder_args.into_builder_config(Arc::clone(&metering_provider))?;
         let da_config = builder_config.da_config.clone();
@@ -81,15 +81,15 @@ fn main() {
             mempool: Arc::clone(&mempool),
             ..Default::default()
         });
-        runner.install_ext::<BuilderApiExtension>(
-            BuilderApiExtensionArgs::from(builder_api_config)
+        runner.install_ext::<ReplicaApiExtension>(
+            ReplicaApiExtensionArgs::from(replica_api_config)
                 .with_mempool(mempool)
                 .with_leader(leader),
         );
         runner.install_ext::<SendRawTransactionValidityExtension>(
             SendRawTransactionValidityConfig {
-                max_validity_predicates: builder_api_config.max_validity_predicates,
-                validity_signature_mode: builder_api_config.validity_signature_mode,
+                max_validity_predicates: replica_api_config.max_validity_predicates,
+                validity_signature_mode: replica_api_config.validity_signature_mode,
                 ..Default::default()
             },
         );

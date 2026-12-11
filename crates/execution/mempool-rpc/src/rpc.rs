@@ -23,8 +23,8 @@ use serde_json::{Map, json};
 use tracing::debug;
 
 use crate::{
-    BuilderApiMetrics, DEFAULT_MAX_VALIDITY_PREDICATES, InadmissibleValidity, InsertResponse,
-    MempoolPage, TransactionValidity, ValidatedTransaction, ValiditySignatureMetrics, WireVerdict,
+    DEFAULT_MAX_VALIDITY_PREDICATES, InadmissibleValidity, InsertResponse, MempoolPage,
+    ReplicaApiMetrics, ReplicaTx, TransactionValidity, ValiditySignatureMetrics, WireVerdict,
 };
 
 /// Host name of this builder, part of the validated-insert event ID.
@@ -54,7 +54,7 @@ const RESOURCE_UNAVAILABLE: i32 = -32002;
 
 /// RPC interface through which the ingress and the other replicas reach this replica's mempool.
 #[rpc(server, namespace = "base")]
-pub trait BuilderApi {
+pub trait ReplicaApi {
     /// Answers pre-validated transactions from the mempool: one verdict per transaction, in
     /// order, and whether this replica's sequencer leads. An empty batch answers only whether it
     /// leads.
@@ -63,11 +63,11 @@ pub trait BuilderApi {
     /// The replica then reloads the other replicas' pools.
     ///
     /// Only in `--mempool.mode on`. Fails as a whole otherwise, or when any entry does not
-    /// deserialize as a `ValidatedTransaction`.
+    /// deserialize as a `ReplicaTx`.
     #[method(name = "insertValidatedTransactionsV2")]
     async fn insert_validated_transactions_v2(
         &self,
-        txs: Vec<ValidatedTransaction>,
+        txs: Vec<ReplicaTx>,
         gap: bool,
     ) -> RpcResult<InsertResponse>;
 
@@ -82,20 +82,20 @@ pub trait BuilderApi {
     async fn mempool_page(&self, after: Option<TxHash>) -> RpcResult<MempoolPage>;
 }
 
-/// Server implementation of [`BuilderApi`] backed by the new mempool.
+/// Server implementation of [`ReplicaApi`] backed by the new mempool.
 ///
 /// It trusts the sender each transaction carries, which the ingress recovered, and holds the
 /// validity predicates to this replica's count limit and signature rollout policy before the
 /// mempool checks the transaction. In [`MempoolMode::Off`] it refuses every call.
 #[derive(Debug)]
-pub struct BuilderApiImpl {
+pub struct ReplicaApiImpl {
     mempool: MempoolMode,
     max_validity_predicates: usize,
     validity_signature_mode: ValiditySignatureMode,
     leader: Arc<AtomicBool>,
 }
 
-impl BuilderApiImpl {
+impl ReplicaApiImpl {
     /// Creates a handler answering from `mempool`, with the default predicate limit, no
     /// signature policy and a sequencer that never leads.
     pub fn new(mempool: MempoolMode) -> Self {
@@ -131,10 +131,10 @@ impl BuilderApiImpl {
 }
 
 #[async_trait::async_trait]
-impl BuilderApiServer for BuilderApiImpl {
+impl ReplicaApiServer for ReplicaApiImpl {
     async fn insert_validated_transactions_v2(
         &self,
-        txs: Vec<ValidatedTransaction>,
+        txs: Vec<ReplicaTx>,
         gap: bool,
     ) -> RpcResult<InsertResponse> {
         debug!(txs = txs.len(), gap, "rpc::insert_validated_transactions_v2");
@@ -179,7 +179,7 @@ impl BuilderApiServer for BuilderApiImpl {
         let head = mempool.head().id().number;
         let (mut txs, mut bytes) = (Vec::with_capacity(records.len()), 0);
         for (taken, record) in records.iter().enumerate() {
-            let tx = ValidatedTransaction::from(&*record.tx);
+            let tx = ReplicaTx::from(&*record.tx);
             // Plus one for the comma that separates it from the next.
             bytes += serde_json::to_vec(&tx).map_or(0, |json| json.len()) + 1;
             if bytes > MAX_MESSAGE_BYTES && taken > 0 {
@@ -192,13 +192,13 @@ impl BuilderApiServer for BuilderApiImpl {
     }
 }
 
-impl BuilderApiImpl {
+impl ReplicaApiImpl {
     /// Answers `txs` from the mempool, in order, and records each answer: the mempool's verdict,
     /// or the error of a transaction this RPC refuses before the mempool sees it.
     async fn submit(
         &self,
         mempool: &Mempool,
-        txs: Vec<ValidatedTransaction>,
+        txs: Vec<ReplicaTx>,
     ) -> Vec<Result<Verdict, ErrorObjectOwned>> {
         let mut results = vec![Ok(Verdict::Held); txs.len()];
         let mut admitted = Vec::with_capacity(txs.len());
@@ -218,7 +218,7 @@ impl BuilderApiImpl {
         }
         let start = Instant::now();
         let verdicts = mempool.submit(submissions).await;
-        BuilderApiMetrics::insert_duration().record(start.elapsed().as_secs_f64());
+        ReplicaApiMetrics::insert_duration().record(start.elapsed().as_secs_f64());
         for ((index, tx_hash, encoded_len), verdict) in admitted.into_iter().zip(verdicts) {
             match &verdict {
                 Verdict::Held => Self::accepted(tx_hash, encoded_len),
@@ -227,7 +227,7 @@ impl BuilderApiImpl {
                 Verdict::NotNow(NotNowReason::Pool(
                     NotNow::PoolFull { .. } | NotNow::AccountFull,
                 )) => {
-                    BuilderApiMetrics::txs_rejected(verdict.label()).increment(1);
+                    ReplicaApiMetrics::txs_rejected(verdict.label()).increment(1);
                 }
                 Verdict::NotNow(why) => {
                     Self::rejected(tx_hash, encoded_len, "mempool_not_now", why);
@@ -246,7 +246,7 @@ impl BuilderApiImpl {
             |error| {
                 let label = match &error {
                     InadmissibleValidity::Predicates(_) => {
-                        BuilderApiMetrics::txs_rejected("too_many_predicates").increment(1);
+                        ReplicaApiMetrics::txs_rejected("too_many_predicates").increment(1);
                         None
                     }
                     InadmissibleValidity::Signature(error) => {
@@ -273,7 +273,7 @@ impl BuilderApiImpl {
             || Map::from_iter([("encoded_len".to_string(), json!(encoded_len))]),
         );
         debug!(tx_hash = %tx_hash, "inserted validated transaction");
-        BuilderApiMetrics::txs_inserted().increment(1);
+        ReplicaApiMetrics::txs_inserted().increment(1);
     }
 
     /// Records a transaction the mempool refused: its count under `label` and its event.
@@ -295,7 +295,7 @@ impl BuilderApiImpl {
             },
         );
         debug!(tx_hash = %tx_hash, error = %error, "mempool refused transaction");
-        BuilderApiMetrics::txs_rejected(label).increment(1);
+        ReplicaApiMetrics::txs_rejected(label).increment(1);
     }
 
     /// Emits a validated-insert event, calling `data` for its fields only when an event writer is

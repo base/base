@@ -19,7 +19,7 @@ pub enum ValidityPredicateError {
     /// The submission carried no predicates.
     ///
     /// A predicate-less submission has no advanced semantics to enforce, so it is
-    /// rejected rather than treated as a plain private transaction.
+    /// rejected rather than treated as a private transaction without predicates.
     #[error("validity predicates must not be empty")]
     Empty,
     /// The submission carried more predicates than the configured maximum.
@@ -67,7 +67,7 @@ pub enum ValidityPredicateKind {
     BlockNumber = 2,
     /// Flashblock-index comparison.
     FlashblockIndex = 3,
-    /// Account protocol-nonce comparison.
+    /// Account nonce comparison.
     Nonce = 4,
 }
 

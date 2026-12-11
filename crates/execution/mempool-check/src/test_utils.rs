@@ -63,7 +63,8 @@ pub enum ReadHeadError {
 /// L1 info transaction. Tests read it to check that both agree.
 impl Head {
     /// Reads the head's rollup fee parameters from `state`, the state at block `id`, the way
-    /// execution reads them, and builds the head. `upgrade` is the next block's.
+    /// execution reads them, and builds the head. `upgrade` is the one active at the
+    /// head's time.
     pub fn read(
         state: &(impl State + ?Sized),
         id: BlockNumHash,

@@ -1,5 +1,5 @@
 //! A full recomputation of every derived value, compared with what the pool maintains
-//! incrementally. Used by tests after every input; cheap enough to run on a sample in production.
+//! incrementally. Walks the whole pool: for tests and diagnostics.
 
 use alloy_primitives::U256;
 

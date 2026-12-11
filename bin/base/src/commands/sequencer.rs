@@ -4,7 +4,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use base_builder_cli::Args as BuilderArgs;
 use base_builder_core::{
-    BuilderApiExtension, BuilderApiExtensionArgs, NativePayloadServiceBuilder,
+    NativePayloadServiceBuilder, ReplicaApiExtension, ReplicaApiExtensionArgs,
     SequencerLeadershipProbe,
 };
 use base_builder_metering::MeteringStoreExtension;
@@ -92,7 +92,7 @@ impl SequencerCommand {
         let sequencer_rpc = rollup_args.sequencer.clone();
         let metering_provider: base_builder_core::SharedMeteringProvider =
             Arc::new(builder.build_metering_store());
-        let builder_api_config = builder.builder_api_config();
+        let replica_api_config = builder.replica_api_config();
         // This command builds its `BaseNodeRunner` directly, so it initializes the builder's
         // transaction event journal itself. The gate keeps the journal to the active sequencer.
         // A probed gate starts closed: execution serves RPC before the embedded consensus node
@@ -153,15 +153,15 @@ impl SequencerCommand {
                 sequencer_rpc,
                 mempool: Arc::clone(&mempool),
             });
-            runner.install_ext::<BuilderApiExtension>(
-                BuilderApiExtensionArgs::from(builder_api_config)
+            runner.install_ext::<ReplicaApiExtension>(
+                ReplicaApiExtensionArgs::from(replica_api_config)
                     .with_mempool(mempool)
                     .with_leader(leader),
             );
             runner.install_ext::<SendRawTransactionValidityExtension>(
                 SendRawTransactionValidityConfig {
-                    max_validity_predicates: builder_api_config.max_validity_predicates,
-                    validity_signature_mode: builder_api_config.validity_signature_mode,
+                    max_validity_predicates: replica_api_config.max_validity_predicates,
+                    validity_signature_mode: replica_api_config.validity_signature_mode,
                     ..Default::default()
                 },
             );

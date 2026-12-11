@@ -14,8 +14,8 @@ use alloy_rpc_types_engine::{PayloadAttributes, PayloadStatusEnum};
 use alloy_rpc_types_eth::Block;
 use alloy_signer_local::PrivateKeySigner;
 use base_builder_core::{
-    BuilderApiExtension, BuilderApiExtensionArgs, BuilderApiExtensionConfig, BuilderConfig,
-    MempoolFlag,
+    BuilderConfig, MempoolFlag, ReplicaApiExtension, ReplicaApiExtensionArgs,
+    ReplicaApiExtensionConfig,
     test_utils::{
         ChainDriver, ChainDriverExt, DEFAULT_DENOMINATOR, DEFAULT_ELASTICITY, DEFAULT_GAS_LIMIT,
         Ipc, LocalInstance, LocalInstanceBuilder, ONE_ETH, sign_base_tx,
@@ -26,7 +26,7 @@ use base_common_rpc_types::Transaction;
 use base_common_rpc_types_engine::BasePayloadAttributes;
 use base_execution_payload_builder::BasePayloadBuilderAttributes;
 use base_mempool_actor::{Mempool, MempoolMode};
-use base_mempool_rpc::{InsertResponse, TransactionValidity, ValidatedTransaction, WireVerdict};
+use base_mempool_rpc::{InsertResponse, ReplicaTx, TransactionValidity, WireVerdict};
 use reth_node_metrics::recorder::install_prometheus_recorder;
 
 /// Blocks the pool remembers to rewind a reorg; a deeper one makes it resync.
@@ -123,7 +123,7 @@ impl Engine<'_> {
     async fn submit(&self, signer: &PrivateKeySigner) -> eyre::Result<TxHash> {
         let tx = self.driver.create_transaction().with_signer(signer).with_to(Address::random());
         let tx = tx.with_value(1).build().await;
-        let wire = ValidatedTransaction {
+        let wire = ReplicaTx {
             sender: tx.signer(),
             raw: tx.encoded_2718().into(),
             validity: TransactionValidity::default(),
@@ -156,10 +156,10 @@ fn includes(block: &Block<Transaction>, hash: TxHash) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn once_on_the_pool_rewinds_a_shallow_reorg_and_resyncs_past_its_ring() -> eyre::Result<()> {
     let config = BuilderConfig::for_tests().with_mempool_flag(MempoolFlag::On);
-    let rpc = BuilderApiExtensionArgs::from(BuilderApiExtensionConfig::default())
+    let rpc = ReplicaApiExtensionArgs::from(ReplicaApiExtensionConfig::default())
         .with_mempool(Arc::clone(&config.mempool));
     let instance =
-        LocalInstanceBuilder::new(config).install_ext::<BuilderApiExtension>(rpc).build().await?;
+        LocalInstanceBuilder::new(config).install_ext::<ReplicaApiExtension>(rpc).build().await?;
     let Some(MempoolMode::On(mempool)) = instance.builder_config().mempool.get().cloned() else {
         panic!("the payload service starts the mempool");
     };

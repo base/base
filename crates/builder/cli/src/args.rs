@@ -4,7 +4,7 @@ use core::{num::NonZeroUsize, time::Duration};
 use std::{path::PathBuf, sync::Arc};
 
 use base_builder_core::{
-    BuilderApiExtensionConfig, BuilderConfig, MempoolFlag, RejectionCache, ResourceMeteringConfig,
+    BuilderConfig, MempoolFlag, RejectionCache, ReplicaApiExtensionConfig, ResourceMeteringConfig,
     SequencerLeadershipConfig, SharedMeteringProvider,
 };
 use base_builder_metering::MeteringStore;
@@ -114,7 +114,8 @@ pub struct LeadershipArgs {
 
     /// Milliseconds between two `admin_sequencerActive` requests.
     #[arg(
-        long = "builder.transaction-events.leader-poll-interval-ms",
+        long = "builder.leader-poll-interval-ms",
+        alias = "builder.transaction-events.leader-poll-interval-ms",
         env = "BUILDER_TRANSACTION_EVENTS_LEADER_POLL_INTERVAL_MS",
         default_value_t = SequencerLeadershipConfig::DEFAULT_POLL_INTERVAL.as_millis() as u64,
         value_parser = clap::value_parser!(u64).range(1..)
@@ -238,8 +239,8 @@ pub struct Args {
     pub mempool_workers: NonZeroUsize,
 
     /// Builder RPC URLs of the other replicas (sequencers and shadow builders), separated
-    /// by commas. Once the node has caught up with the chain, a starting `base-mempool` reloads the
-    /// pool of the first that serves it; unset, it starts empty.
+    /// by commas. A starting `base-mempool` reloads the pools of those that serve it. Unset, it
+    /// starts empty.
     #[arg(long = "mempool.replicas", value_delimiter = ',')]
     pub mempool_replicas: Vec<Url>,
 
@@ -331,8 +332,8 @@ impl Args {
     }
 
     /// Builds configuration for the builder transaction insertion RPC.
-    pub const fn builder_api_config(&self) -> BuilderApiExtensionConfig {
-        BuilderApiExtensionConfig::new(self.validity_max_predicates)
+    pub const fn replica_api_config(&self) -> ReplicaApiExtensionConfig {
+        ReplicaApiExtensionConfig::new(self.validity_max_predicates)
             .with_validity_signature_mode(self.validity_signature_mode)
     }
 
@@ -343,7 +344,7 @@ impl Args {
         self,
         metering_provider: SharedMeteringProvider,
     ) -> eyre::Result<BuilderConfig> {
-        let builder_api = self.builder_api_config();
+        let replica_api = self.replica_api_config();
         if self.enable_resource_metering && self.resource_metering_schedule.is_none() {
             warn!(
                 "--builder.enable-resource-metering (BUILDER_ENABLE_RESOURCE_METERING) is enabled without --payload.resource-metering-schedule (PAYLOAD_RESOURCE_METERING_SCHEDULE); native payload resource-metering schedule evaluation is inactive"
@@ -388,7 +389,7 @@ impl Args {
             mempool_flag: self.mempool_mode,
             mempool_workers: self.mempool_workers,
             mempool_replicas: self.mempool_replicas,
-            builder_api,
+            replica_api,
             mempool: Default::default(),
         })
     }
@@ -445,11 +446,8 @@ mod tests {
             Some(SequencerLeadershipConfig::new(in_process))
         );
 
-        let zero = CommandParser::try_parse_from([
-            "builder",
-            "--builder.transaction-events.leader-poll-interval-ms",
-            "0",
-        ]);
+        let zero =
+            CommandParser::try_parse_from(["builder", "--builder.leader-poll-interval-ms", "0"]);
         assert!(zero.is_err(), "a zero poll interval must be rejected at parse time");
     }
 
@@ -495,7 +493,7 @@ mod tests {
     #[case::off("off", ValiditySignatureMode::Off)]
     #[case::verify_if_present("verify-if-present", ValiditySignatureMode::VerifyIfPresent)]
     #[case::required("required", ValiditySignatureMode::Required)]
-    fn builder_api_config_preserves_validity_settings(
+    fn replica_api_config_preserves_validity_settings(
         #[case] mode: &str,
         #[case] expected: ValiditySignatureMode,
     ) {
@@ -506,7 +504,7 @@ mod tests {
             "--validity-signature-mode",
             mode,
         ]);
-        let config = parsed.args.builder_api_config();
+        let config = parsed.args.replica_api_config();
 
         assert_eq!(config.max_validity_predicates, 7);
         assert_eq!(config.validity_signature_mode, expected);

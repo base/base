@@ -6,14 +6,14 @@ use std::{collections::BTreeMap, time::Instant};
 use alloy_rpc_client::RpcClient;
 use base_mempool_actor::{Mempool, MempoolConfig, MempoolMode};
 use base_mempool_reth::{RethMempool, RethProvider};
-use base_mempool_rpc::{MempoolPage, REQUEST_TIMEOUT, ValidatedTransaction};
+use base_mempool_rpc::{MempoolPage, REQUEST_TIMEOUT, ReplicaTx};
 use futures::FutureExt;
 use reth_chainspec::EthChainSpec;
 use reth_node_builder::BuilderContext;
 use tracing::{info, warn};
 use url::Url;
 
-use crate::{BuilderApiExtensionConfig, NodeBounds};
+use crate::{NodeBounds, ReplicaApiExtensionConfig};
 
 /// How the node runs the new mempool (`--mempool.mode`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -45,7 +45,7 @@ impl MempoolFlag {
         ctx: &BuilderContext<Node>,
         workers: NonZeroUsize,
         replicas: Vec<Url>,
-        checks: BuilderApiExtensionConfig,
+        checks: ReplicaApiExtensionConfig,
     ) -> eyre::Result<MempoolMode>
     where
         Node: NodeBounds<Provider: RethProvider>,
@@ -108,7 +108,7 @@ pub struct MempoolReloader {
     /// The builder RPC URLs of the other replicas.
     pub replicas: Vec<Url>,
     /// The builder RPC's checks on validity predicates.
-    pub checks: BuilderApiExtensionConfig,
+    pub checks: ReplicaApiExtensionConfig,
     /// The rest after a reload before the next one: [`Self::RELOAD_COOLDOWN`] on a node.
     pub cooldown: Duration,
 }
@@ -206,7 +206,7 @@ impl MempoolReloader {
             if !refusing.is_empty() {
                 *verdicts.entry("rpc_checks").or_default() += refusing.len();
             }
-            let txs = admissible.into_iter().map(ValidatedTransaction::submission).collect();
+            let txs = admissible.into_iter().map(ReplicaTx::submission).collect();
             for verdict in self.mempool.submit(txs).await {
                 *verdicts.entry(verdict.label()).or_default() += 1;
             }
@@ -220,7 +220,7 @@ impl MempoolReloader {
     }
 
     /// Whether the builder RPC would pass `tx` on to the pool.
-    fn admissible(&self, tx: &ValidatedTransaction) -> bool {
+    fn admissible(&self, tx: &ReplicaTx) -> bool {
         tx.validity
             .admit(self.checks.max_validity_predicates, self.checks.validity_signature_mode)
             .is_ok()

@@ -9,7 +9,7 @@ use alloy_primitives::{Address, TxKind, U256};
 use alloy_signer_local::PrivateKeySigner;
 use base_builder_core::test_utils::sign_base_tx;
 use base_common_consensus::BaseTypedTransaction;
-use base_mempool_rpc::{TransactionValidity, ValidatedTransaction, ValidityPredicate};
+use base_mempool_rpc::{ReplicaTx, TransactionValidity, ValidityPredicate};
 use reth_node_metrics::recorder::install_prometheus_recorder;
 
 /// One gwei in wei.
@@ -23,7 +23,7 @@ pub(crate) fn transfer(
     tip: u128,
     to: Address,
     validity: Vec<ValidityPredicate>,
-) -> ValidatedTransaction {
+) -> ReplicaTx {
     let tx = TxEip1559 {
         chain_id,
         nonce,
@@ -35,7 +35,7 @@ pub(crate) fn transfer(
         ..Default::default()
     };
     let tx = sign_base_tx(signer, BaseTypedTransaction::Eip1559(tx)).expect("signs");
-    ValidatedTransaction {
+    ReplicaTx {
         sender: signer.address(),
         raw: tx.encoded_2718().into(),
         validity: TransactionValidity { validity, validity_signature: None },

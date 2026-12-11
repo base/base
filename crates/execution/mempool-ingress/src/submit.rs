@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Instant};
 use alloy_primitives::{Bytes, TxHash, U128};
 use base_mempool_check::{CheckFinal, Submission};
 use base_mempool_rpc::{
-    TransactionValidity, ValidatedTransaction, ValidityAuthorizationError, ValidityPredicateError,
+    ReplicaTx, TransactionValidity, ValidityAuthorizationError, ValidityPredicateError,
     ValiditySignatureMetrics, WireVerdict,
 };
 use jsonrpsee::types::ErrorObjectOwned;
@@ -143,7 +143,7 @@ impl Ingress {
         method: Method,
     ) -> Result<TxHash, Verdict> {
         if method == Method::Validity && validity.validity.is_empty() {
-            // As a node refuses it: without predicates it would be a plain transaction sent
+            // As a node refuses it: without predicates it is a transaction sent
             // through the wrong method.
             return Err(Verdict::FinalAtIngress(ValidityPredicateError::Empty.to_string()));
         }
@@ -163,7 +163,7 @@ impl Ingress {
         let hash = *shaped.tx.hash();
         IngressJournal::received(hash, method, &validity.validity);
 
-        let tx = ValidatedTransaction { sender: shaped.sender, raw: submission.raw, validity };
+        let tx = ReplicaTx { sender: shaped.sender, raw: submission.raw, validity };
         let tx: Arc<RawValue> = to_raw_value(&tx).expect("a transaction encodes to JSON").into();
         // Only the first verdict is read, and a replica never waits to answer.
         let (reply, mut verdicts) = mpsc::channel(1);

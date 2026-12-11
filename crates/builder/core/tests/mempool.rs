@@ -16,8 +16,8 @@ use alloy_rpc_types_eth::Block;
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use base_builder_core::{
-    BuilderApiExtension, BuilderApiExtensionArgs, BuilderApiExtensionConfig, BuilderConfig,
-    MempoolFlag,
+    BuilderConfig, MempoolFlag, ReplicaApiExtension, ReplicaApiExtensionArgs,
+    ReplicaApiExtensionConfig,
     test_utils::{
         ChainDriver, ChainDriverExt, Ipc, LocalInstance, LocalInstanceBuilder, ONE_ETH,
         chain_spec_with_upgrade, default_node_config, node_config_with_chain_spec, sign_base_tx,
@@ -35,7 +35,7 @@ use base_mempool_actor::{ChainSource, Mempool, MempoolMode};
 use base_mempool_check::{Head, ValiditySignatureMode};
 use base_mempool_reth::RethChain;
 use base_mempool_rpc::{
-    InsertResponse, MempoolPage, TransactionValidity, ValidatedTransaction, ValidityOperator,
+    InsertResponse, MempoolPage, ReplicaTx, TransactionValidity, ValidityOperator,
     ValidityPredicate, WireVerdict,
 };
 use base_node_runner::{BaseNodeExtension, NodeHooks};
@@ -70,23 +70,23 @@ impl BaseNodeExtension for ChainProbe {
 async fn instance(
     flag: MempoolFlag,
 ) -> eyre::Result<(LocalInstance, Mempool, Arc<dyn ChainSource>)> {
-    instance_with(flag, default_node_config(), BuilderApiExtensionConfig::default()).await
+    instance_with(flag, default_node_config(), ReplicaApiExtensionConfig::default()).await
 }
 
 /// [`instance`] on `node` with the builder RPC configured as `rpc`.
 async fn instance_with(
     flag: MempoolFlag,
     node: NodeConfig<BaseChainSpec>,
-    rpc: BuilderApiExtensionConfig,
+    rpc: ReplicaApiExtensionConfig,
 ) -> eyre::Result<(LocalInstance, Mempool, Arc<dyn ChainSource>)> {
     let probe = ChainProbe::default();
     let config = BuilderConfig::for_tests().with_mempool_flag(flag);
     let reads = TxPoolRpcConfig { mempool: Arc::clone(&config.mempool), ..Default::default() };
-    let rpc = BuilderApiExtensionArgs::from(rpc).with_mempool(Arc::clone(&config.mempool));
+    let rpc = ReplicaApiExtensionArgs::from(rpc).with_mempool(Arc::clone(&config.mempool));
     let instance = LocalInstanceBuilder::new(config)
         .with_node_config(node)
         .with_extension(Box::new(probe.clone()))
-        .install_ext::<BuilderApiExtension>(rpc)
+        .install_ext::<ReplicaApiExtension>(rpc)
         .install_ext::<TxPoolRpcExtension>(reads)
         .build()
         .await?;
@@ -99,11 +99,8 @@ async fn instance_with(
 }
 
 /// `tx` with `validity`, as the ingress sends it to builders.
-fn wire(
-    tx: &Recovered<BaseTxEnvelope>,
-    validity: Vec<ValidityPredicate>,
-) -> (TxHash, ValidatedTransaction) {
-    let validated = ValidatedTransaction {
+fn wire(tx: &Recovered<BaseTxEnvelope>, validity: Vec<ValidityPredicate>) -> (TxHash, ReplicaTx) {
+    let validated = ReplicaTx {
         sender: tx.signer(),
         raw: tx.encoded_2718().into(),
         validity: TransactionValidity { validity, validity_signature: None },
@@ -116,7 +113,7 @@ async fn validated(
     driver: &ChainDriver<Ipc>,
     signer: &PrivateKeySigner,
     chain_id: u64,
-) -> (TxHash, ValidatedTransaction) {
+) -> (TxHash, ReplicaTx) {
     let tx = driver.create_transaction().with_signer(signer).with_chain_id(chain_id).build().await;
     wire(&tx, Vec::new())
 }
@@ -182,10 +179,7 @@ fn included(block: &Block<Transaction>, hashes: &[TxHash]) -> Vec<TxHash> {
 /// Inserts `txs` as one batch, once the mempool applied the node's latest block, and returns
 /// the mempool's verdict on each. Without the wait, a block the test just built or funded may
 /// not have reached the pool, which then checks the batch against its older head.
-async fn insert(
-    driver: &ChainDriver<Ipc>,
-    txs: Vec<ValidatedTransaction>,
-) -> eyre::Result<Vec<WireVerdict>> {
+async fn insert(driver: &ChainDriver<Ipc>, txs: Vec<ReplicaTx>) -> eyre::Result<Vec<WireVerdict>> {
     let provider = driver.provider();
     let latest = provider.get_block_number().await?;
     let caught_up = async {
@@ -305,7 +299,7 @@ async fn once_on_a_node_that_keeps_no_block_in_memory_does_not_start() {
     node.engine.memory_block_buffer_target = Some(0);
 
     let Err(error) =
-        instance_with(MempoolFlag::On, node, BuilderApiExtensionConfig::default()).await
+        instance_with(MempoolFlag::On, node, ReplicaApiExtensionConfig::default()).await
     else {
         panic!("the node started");
     };
@@ -341,13 +335,13 @@ async fn once_on_the_mempool_answers_inserts() -> eyre::Result<()> {
 async fn once_on_v2_answers_each_verdict_and_the_leader_bit() -> eyre::Result<()> {
     let leader = Arc::new(AtomicBool::new(false));
     let config = BuilderConfig::for_tests().with_mempool_flag(MempoolFlag::On);
-    let rpc = BuilderApiExtensionConfig::default()
+    let rpc = ReplicaApiExtensionConfig::default()
         .with_validity_signature_mode(ValiditySignatureMode::Required);
-    let rpc = BuilderApiExtensionArgs::from(rpc)
+    let rpc = ReplicaApiExtensionArgs::from(rpc)
         .with_mempool(Arc::clone(&config.mempool))
         .with_leader(Arc::clone(&leader));
     let instance =
-        LocalInstanceBuilder::new(config).install_ext::<BuilderApiExtension>(rpc).build().await?;
+        LocalInstanceBuilder::new(config).install_ext::<ReplicaApiExtension>(rpc).build().await?;
     let driver = instance.driver().await?;
     let accounts = driver.fund_accounts(2, ONE_ETH).await?;
     let chain_id = driver.provider().get_chain_id().await?;
@@ -361,7 +355,7 @@ async fn once_on_v2_answers_each_verdict_and_the_leader_bit() -> eyre::Result<()
         value: U256::ZERO,
     };
     let batch = vec![held, foreign, wire(&broke, Vec::new()).1, wire(&unsigned, vec![waits]).1];
-    let v2 = |txs: Vec<ValidatedTransaction>| async {
+    let v2 = |txs: Vec<ReplicaTx>| async {
         driver
             .provider()
             .raw_request::<_, InsertResponse>(
@@ -403,7 +397,7 @@ async fn once_on_the_mempool_applies_the_node_txpool_policy() -> eyre::Result<()
     node.txpool.max_tx_gas_limit = Some(100_000);
     node.txpool.minimum_priority_fee = Some(GWEI);
     node.txpool.max_tx_input_bytes = 1_000;
-    let rpc = BuilderApiExtensionConfig::default();
+    let rpc = ReplicaApiExtensionConfig::default();
     let (instance, _, _) = instance_with(MempoolFlag::On, node, rpc).await?;
     let driver = instance.driver().await?;
     let accounts = driver.fund_accounts(4, ONE_ETH).await?;
@@ -499,7 +493,7 @@ async fn once_on_a_base_transaction_fills_the_gas_a_transfer_cannot() -> eyre::R
     const FILLER_GAS: u64 = 210_000;
     let node = node_config_with_chain_spec(chain_spec_with_upgrade(BaseUpgrade::Everest));
     let (instance, _, _) =
-        instance_with(MempoolFlag::On, node, BuilderApiExtensionConfig::default()).await?;
+        instance_with(MempoolFlag::On, node, ReplicaApiExtensionConfig::default()).await?;
     let driver = instance.driver().await?;
     let accounts = driver.fund_accounts(2, ONE_ETH).await?;
     let system = driver.build_new_block().await?.header.gas_used;
@@ -840,7 +834,7 @@ async fn once_on_a_transaction_a_write_of_its_block_makes_the_evm_refuse_stays_p
 -> eyre::Result<()> {
     let node = node_config_with_chain_spec(chain_spec_with_upgrade(BaseUpgrade::Everest));
     let (instance, mempool, _) =
-        instance_with(MempoolFlag::On, node, BuilderApiExtensionConfig::default()).await?;
+        instance_with(MempoolFlag::On, node, ReplicaApiExtensionConfig::default()).await?;
     let driver = instance.driver().await?;
     let chain_id = driver.provider().get_chain_id().await?;
     let signer = &driver.fund_accounts(1, ONE_ETH).await?[0];
@@ -880,7 +874,7 @@ async fn once_on_a_transaction_a_write_of_its_block_makes_the_evm_refuse_stays_p
 async fn once_on_the_pending_reads_come_from_the_mempool() -> eyre::Result<()> {
     let node = node_config_with_chain_spec(chain_spec_with_upgrade(BaseUpgrade::Everest));
     let (instance, _, _) =
-        instance_with(MempoolFlag::On, node, BuilderApiExtensionConfig::default()).await?;
+        instance_with(MempoolFlag::On, node, ReplicaApiExtensionConfig::default()).await?;
     let driver = instance.driver().await?;
     let provider = driver.provider();
     let signer = &driver.fund_accounts(1, ONE_ETH).await?[0];
@@ -925,7 +919,7 @@ async fn once_on_nonce_channels_of_one_sender_fill_blocks_independently() -> eyr
     const B: u64 = 2;
     let node = node_config_with_chain_spec(chain_spec_with_upgrade(BaseUpgrade::Everest));
     let (instance, _, _) =
-        instance_with(MempoolFlag::On, node, BuilderApiExtensionConfig::default()).await?;
+        instance_with(MempoolFlag::On, node, ReplicaApiExtensionConfig::default()).await?;
     let driver = instance.driver().await?;
     let provider = driver.provider();
     let chain_id = provider.get_chain_id().await?;

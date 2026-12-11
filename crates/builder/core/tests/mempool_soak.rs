@@ -16,8 +16,8 @@ use alloy_primitives::{Address, TxHash, U256, keccak256};
 use alloy_provider::Provider;
 use alloy_signer_local::PrivateKeySigner;
 use base_builder_core::{
-    BuilderApiExtension, BuilderApiExtensionArgs, BuilderApiExtensionConfig, BuilderConfig,
-    MempoolFlag,
+    BuilderConfig, MempoolFlag, ReplicaApiExtension, ReplicaApiExtensionArgs,
+    ReplicaApiExtensionConfig,
     test_utils::{
         ChainDriverExt, LocalInstanceBuilder, ONE_ETH, VALIDITY_EXPIRY_BLOCKS,
         generate_signer_from_seed, validity_expiry,
@@ -26,7 +26,7 @@ use base_builder_core::{
 use base_mempool::Status;
 use base_mempool_actor::MempoolMode;
 use base_mempool_rpc::{
-    InsertResponse, ValidatedTransaction, ValidityOperator, ValidityPredicate, WireVerdict,
+    InsertResponse, ReplicaTx, ValidityOperator, ValidityPredicate, WireVerdict,
 };
 use common::{percentile, series, transfer};
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -44,15 +44,15 @@ const PAIRS: usize = 4;
 /// Blocks after the last round for the pool to drain.
 const DRAIN: usize = 10;
 
-type Wire = ValidatedTransaction;
+type Wire = ReplicaTx;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn once_on_a_bounded_soak_includes_every_valid_transaction_and_drains() -> eyre::Result<()> {
     let config = BuilderConfig::for_tests().with_mempool_flag(MempoolFlag::On);
-    let rpc = BuilderApiExtensionArgs::from(BuilderApiExtensionConfig::default())
+    let rpc = ReplicaApiExtensionArgs::from(ReplicaApiExtensionConfig::default())
         .with_mempool(Arc::clone(&config.mempool));
     let instance =
-        LocalInstanceBuilder::new(config).install_ext::<BuilderApiExtension>(rpc).build().await?;
+        LocalInstanceBuilder::new(config).install_ext::<ReplicaApiExtension>(rpc).build().await?;
     let Some(MempoolMode::On(mempool)) = instance.builder_config().mempool.get().cloned() else {
         panic!("the payload service starts the mempool");
     };
