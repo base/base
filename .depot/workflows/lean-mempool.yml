@@ -1,0 +1,52 @@
+name: Lean mempool model
+# Proofs of the mempool model, the differential test of the pool against it, and the mutants
+# that measure the test's reach (lean/mempool/check.sh). The differential test is ignored in the
+# workspace suite because it needs the model built, so this job runs it on every change that can
+# reach the pool: its code, the model, its dependencies and the toolchain.
+on:
+  pull_request:
+    paths:
+      - "crates/execution/mempool/**"
+      - "lean/mempool/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".depot/actions/setup/**"
+      - ".depot/workflows/lean-mempool.yml"
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+  RUSTC_WRAPPER: "sccache"
+  ELAN_VERSION: "v4.5.0"
+  ELAN_SHA256: "797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4"
+permissions:
+  contents: read
+jobs:
+  check:
+    name: Lean mempool model
+    runs-on: depot-ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+      - uses: ./.depot/actions/setup
+        with:
+          just: "false"
+      - name: Install elan
+        shell: bash
+        run: |
+          curl -sSfL -o elan.tar.gz "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${ELAN_SHA256}  elan.tar.gz" | sha256sum -c -
+          tar -xzf elan.tar.gz && rm elan.tar.gz
+          ./elan-init -y --default-toolchain none
+          rm elan-init
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Check
+        run: ./lean/mempool/check.sh
