@@ -77,6 +77,30 @@ pub trait BlockSource: Send + Sync + 'static {
 
     /// Storage before-values of block `number`.
     fn storage_changes(&self, number: u64) -> Result<Vec<StorageChange>, ArchiveError>;
+
+    /// Whether [`Self::load_range`] already verifies every returned block with [`BlockVerifier`].
+    ///
+    /// Defaults to `false` so local sources are verified by callers such as `SegmentPublisher`.
+    /// Pooled remote sources that verify batches before accepting an upstream return `true` to
+    /// avoid running ECDSA sender recovery and root hashing twice per block.
+    fn verifies_blocks_on_load(&self) -> bool {
+        false
+    }
+
+    /// Reads consecutive blocks `first..=last`, checking availability before and after the read.
+    ///
+    /// When `expected_parent` is `Some(hash)`, pooled remote block sources verify that
+    /// `blocks[0].header.parent_hash == hash` and fail over to another upstream on mismatch.
+    /// Defaults to [`SegmentLoader::load_range`].
+    fn load_range(
+        &self,
+        first: u64,
+        last: u64,
+        expected_parent: Option<B256>,
+    ) -> Result<Vec<BlockData>, ArchiveError> {
+        let _ = expected_parent;
+        SegmentLoader::load_range(self, first, last)
+    }
 }
 
 impl BlockSource for Arc<dyn BlockSource> {
@@ -111,6 +135,19 @@ impl BlockSource for Arc<dyn BlockSource> {
     fn storage_changes(&self, number: u64) -> Result<Vec<StorageChange>, ArchiveError> {
         (**self).storage_changes(number)
     }
+
+    fn verifies_blocks_on_load(&self) -> bool {
+        (**self).verifies_blocks_on_load()
+    }
+
+    fn load_range(
+        &self,
+        first: u64,
+        last: u64,
+        expected_parent: Option<B256>,
+    ) -> Result<Vec<BlockData>, ArchiveError> {
+        (**self).load_range(first, last, expected_parent)
+    }
 }
 
 /// Reads bounded block ranges from a [`BlockSource`] while guarding against concurrent pruning.
@@ -118,13 +155,21 @@ impl BlockSource for Arc<dyn BlockSource> {
 pub struct SegmentLoader;
 
 impl SegmentLoader {
-    /// Reads blocks `first..=last`, checking availability before and after the read. Senders
-    /// are recovered from signatures when absent from the sender table.
-    pub fn load_range<B: BlockSource + ?Sized>(
+    /// Reads blocks `first..=last` with before/after availability checks and signature-recovery
+    /// sender fallback, passing each assembled [`BlockData`] to `on_block`.
+    ///
+    /// Returning an error from `on_block` aborts loading immediately so callers can enforce
+    /// cancellation or incremental wire-size caps without buffering the full range.
+    pub fn for_each_block<B, F>(
         source: &B,
         first: u64,
         last: u64,
-    ) -> Result<Vec<BlockData>, ArchiveError> {
+        mut on_block: F,
+    ) -> Result<(), ArchiveError>
+    where
+        B: BlockSource + ?Sized,
+        F: FnMut(BlockData) -> Result<(), ArchiveError>,
+    {
         Self::check_available(&source.availability()?, first)?;
         let missing = |table: &'static str, block: u64| -> ArchiveError {
             match source.availability().and_then(|avail| Self::check_available(&avail, block)) {
@@ -134,7 +179,6 @@ impl SegmentLoader {
                 }
             }
         };
-        let mut blocks = Vec::with_capacity(last.saturating_sub(first).saturating_add(1) as usize);
         for number in first..=last {
             let header = source.header(number)?.ok_or_else(|| missing("headers", number))?;
             let body = source.body(number)?.ok_or_else(|| missing("bodies", number))?;
@@ -143,16 +187,31 @@ impl SegmentLoader {
                 Some(senders) if senders.len() == body.transactions.len() => senders,
                 _ => BlockVerifier::recover_senders(number, &body.transactions)?,
             };
-            blocks.push(BlockData {
+            on_block(BlockData {
                 header,
                 body,
                 senders,
                 receipts,
                 account_changes: source.account_changes(number)?,
                 storage_changes: source.storage_changes(number)?,
-            });
+            })?;
         }
         Self::check_available(&source.availability()?, first)?;
+        Ok(())
+    }
+
+    /// Reads blocks `first..=last`, checking availability before and after the read. Senders
+    /// are recovered from signatures when absent from the sender table.
+    pub fn load_range<B: BlockSource + ?Sized>(
+        source: &B,
+        first: u64,
+        last: u64,
+    ) -> Result<Vec<BlockData>, ArchiveError> {
+        let mut blocks = Vec::with_capacity(last.saturating_sub(first).saturating_add(1) as usize);
+        Self::for_each_block(source, first, last, |block| {
+            blocks.push(block);
+            Ok(())
+        })?;
         Ok(blocks)
     }
 

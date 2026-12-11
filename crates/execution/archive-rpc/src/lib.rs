@@ -22,6 +22,13 @@ pub use exoware::{
     ExowareArchiveArgs,
 };
 
+#[cfg(feature = "exoware")]
+mod export_server;
+#[cfg(feature = "exoware")]
+pub use export_server::{
+    DEFAULT_EXPORT_SERVER_MIN_RETENTION_BLOCKS, ExportServerArgs, ExportSource,
+};
+
 mod args;
 pub use args::ArchiveArgs;
 

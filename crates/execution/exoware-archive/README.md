@@ -23,6 +23,13 @@ Block-family values of at least `VALUE_PART_LEN` (`32 MiB`) split across continu
 - Headers, bodies, receipts, senders, Regolith deposit nonces, and wildcard log bloom scans are verified against canonical hashes supplied by the local node before returning; missing canonical hashes fail closed with `ArchiveError::Unavailable`.
 - `ReadCache` bounds cross-request decoded changesets, state postings, verified header hashes, locators, and verified blocks by estimated resident bytes (default `256 MiB`). `prefetch_in` loads bounded changeset windows ahead of historical execution.
 
+## Standalone Writer Sidecar (`export-server` / `writer`)
+
+Two off-by-default Cargo features decouple live archive publishing from full nodes so one standalone writer publishes idempotently from a pool of upstream nodes:
+
+- **`export-server`** exposes `ExportServer<B: BlockSource>` over `/v1/export/{status,header,blocks}` with constant-time Bearer auth (`BASE_ARCHIVE_EXPORT_TOKEN`), bounded HTTP/2 connections and response bytes, strict finality checks, and cancellation on client disconnect.
+- **`writer`** exposes `RemoteBlockSource` (multi-node round-robin failover, cooldowns, `BlockVerifier` + parent-hash chaining verification, automatic batch bisection on `LimitExceeded`, and optional `--quorum` header hash agreement) and `ArchiveWriter` / `ArchiveWriterArgs` (used by `bin/exoware-archive-writer` with zero reth node dependencies), delegating publication directly to `ExowareExporter` / `SegmentPublisher`.
+
 ## CAS-Free Publication and Auditing
 
 `SegmentPublisher` streams finalized segments in bounded batches (`export_batch_blocks`, default `256`) and computes the marker's per-family SHA-256 `SegmentDigest` incrementally:

@@ -7,7 +7,7 @@ Backend-agnostic node integration for external historical archives: reth `Provid
 The execution CLI (`base-execution-cli`) and node binaries (`base`, `base-reth-node`) gate archive integration behind off-by-default Cargo features:
 
 - `archive`: compiles `base-archive-rpc` without any storage backend SDK.
-- `exoware-archive`: enables `archive` plus the `exoware` backend (`base-exoware-archive`) and `--archive.exoware.*` CLI flags:
+- `exoware-archive`: enables `archive` plus the `exoware` backend (`base-exoware-archive`, with direct `--archive.exoware.*` store flags and `--archive.export-server.*` read-only export flags):
 
 ```bash
 cargo build --release -p base --features exoware-archive
@@ -18,7 +18,9 @@ Default builds omit `base-archive-rpc` and `base-exoware-archive` completely. Ad
 ## Components
 
 - **`ArchiveBackend` & `RetentionRequirements`:** Storage-agnostic backend contract and shared node-pruning safety validation.
-- **`ArchiveArgs` & `ArchiveExtension`:** Umbrella CLI arguments and `BaseNodeExtension` wiring `ArchiveEth` and `ArchiveExEx` over `Arc<dyn HistoryReader>` and `Box<dyn HistoryExporter>`.
+- **`ExowareArchiveArgs`:** Feature-gated `ArchiveBackend` adapter for direct Exoware store access (`--archive.exoware.*`).
+- **`ExportServerArgs` & `ExportSource`:** Feature-gated (`exoware`) read-only HTTP/2 export endpoint (`--archive.export-server.listen`, Bearer auth via `BASE_ARCHIVE_EXPORT_TOKEN`) serving finalized blocks, receipts, senders, and exact changesets to `base-exoware-archive-writer` without enabling in-process export or installing `ArchiveExEx`, composable alongside reader-only `--archive.exoware.*`.
+- **`ArchiveArgs` & `ArchiveExtension`:** Umbrella CLI arguments and `BaseNodeExtension` wiring `ArchiveEth`, `ArchiveExEx`, and the optional read-only `ExportServer` over `Arc<dyn HistoryReader>` and `Box<dyn HistoryExporter>`.
 - **`ArchiveEth` & `ArchiveConverter`:** Local-first, archive-on-prune overrides for blocks, transactions, receipts, logs, filters (`eth_getFilterLogs`), `eth_feeHistory`, and point state reads.
 - **`ProviderSource` & `RetentionCache`:** Reth provider adapter implementing `BlockSource` and `NodeState`, exact `LastFinalizedBlock` checking, and TTL-cached retention boundaries.
 - **`ArchiveExEx`:** Prune-hold `ExEx` releasing pruning up to the highest anchored archive head.

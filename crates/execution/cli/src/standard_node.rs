@@ -1625,17 +1625,47 @@ mod tests {
             }
         );
         StandardBaseRethNode::runner(args).expect("runner builds with archive flags");
+
+        let direct_with_export = CommandParser::<StandardNodeArgs>::parse_from([
+            "reth",
+            "--archive.exoware.url",
+            "http://127.0.0.1:9000",
+            "--archive.export-server.listen",
+            "127.0.0.1:8561",
+        ])
+        .args;
+        assert!(direct_with_export.archive.enabled());
+        assert!(!direct_with_export.archive.exoware.archive_exoware_export);
+        assert_eq!(
+            direct_with_export.archive.export_server.archive_export_server_listen,
+            Some("127.0.0.1:8561".parse().unwrap())
+        );
+        StandardBaseRethNode::runner(direct_with_export)
+            .expect("runner builds with direct archive reader and export server flags");
+
+        let export_only = CommandParser::<StandardNodeArgs>::parse_from([
+            "reth",
+            "--archive.export-server.listen",
+            "127.0.0.1:8561",
+        ])
+        .args;
+        assert!(export_only.archive.enabled());
+        assert!(export_only.archive.backend().unwrap().is_none());
+        StandardBaseRethNode::runner(export_only)
+            .expect("runner builds with standalone export server flag");
     }
 
     #[cfg(not(feature = "exoware-archive"))]
     #[test]
     fn test_standard_node_args_omits_exoware_flags_when_feature_disabled() {
-        let err = CommandParser::<StandardNodeArgs>::try_parse_from([
-            "reth",
-            "--archive.exoware.url",
-            "http://127.0.0.1:9000",
-        ])
-        .expect_err("exoware flags must be absent when feature is off");
-        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+        for flag in ["--archive.exoware.url", "--archive.export-server.listen"] {
+            let err = CommandParser::<StandardNodeArgs>::try_parse_from([
+                "reth",
+                flag,
+                "http://127.0.0.1:9000",
+            ])
+            .expect_err("exoware and export-server flags must be absent when feature is off");
+            assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+        }
     }
 }

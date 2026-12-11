@@ -14,14 +14,18 @@ use base_archive::{
 };
 use base_execution_base_tx_rpc::TxBaseEthApiExt;
 use base_execution_evm::BaseEvmConfig;
+#[cfg(feature = "exoware")]
+use base_exoware_archive::ExportServer;
 use base_node_runner::{BaseNodeExtension, FromExtensionConfig, NodeHooks};
 use jsonrpsee::Methods;
 use lru::LruCache;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
-use reth_provider::{StaticFileProviderFactory, StaticFileSegment};
+use reth_provider::StaticFileProviderFactory;
 use reth_rpc_eth_api::{QueryLimits, helpers::LoadFee};
 use reth_storage_api::DatabaseProviderFactory;
 use tokio::sync::{Semaphore, watch};
+#[cfg(feature = "exoware")]
+use tracing::warn;
 use tracing::{error, info};
 
 use crate::{
@@ -30,13 +34,17 @@ use crate::{
     FeeHistoryLimits, LOG_FILTERS, LocalRetention, NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL,
     NegativeTxCache, ProviderSource, RetentionCache,
 };
+#[cfg(feature = "exoware")]
+use crate::{ExportServerArgs, ExportSource};
 
 /// How long a retention read is reused and a failed reader open fails fast.
 pub const RETENTION_TTL: Duration = Duration::from_secs(2);
 
 /// Replaces the node's historical block, transaction, receipt, log, fee-history, and state reads
-/// with local-first, archive-on-prune handlers backed by any [`ArchiveBackend`], and optionally
-/// runs that backend's live exporter with an `ExEx` prune hold.
+/// with local-first, archive-on-prune handlers backed by any [`ArchiveBackend`], optionally runs
+/// that backend's live exporter with an `ExEx` prune hold, and optionally exposes a bounded
+/// read-only HTTP/2 export server (`--archive.export-server.listen`) for a standalone archive
+/// writer sidecar.
 ///
 /// Must be installed after `TxBaseRpcExtension` because it re-registers `eth_getTransactionCount`
 /// and delegates local calls and non-zero `nonce_key` calls to `TxBaseEthApiExt`.
@@ -44,12 +52,20 @@ pub const RETENTION_TTL: Duration = Duration::from_secs(2);
 pub struct ArchiveExtension {
     /// Selected archive backend, or an error if multiple backends were configured simultaneously.
     pub backend: Result<Option<Arc<dyn ArchiveBackend>>, ArchiveError>,
+    /// Optional read-only export server serving finalized blocks and changesets to a standalone
+    /// writer sidecar.
+    #[cfg(feature = "exoware")]
+    pub export_server: ExportServerArgs,
 }
 
 impl ArchiveExtension {
     /// Creates an extension bound directly to `backend`.
     pub fn with_backend(backend: Arc<dyn ArchiveBackend>) -> Self {
-        Self { backend: Ok(Some(backend)) }
+        Self {
+            backend: Ok(Some(backend)),
+            #[cfg(feature = "exoware")]
+            export_server: ExportServerArgs::default(),
+        }
     }
 
     /// Returns the subset of `replacement` whose method names are already present in `existing`,
@@ -95,26 +111,8 @@ impl ArchiveExtension {
     where
         P: ArchiveProvider + StaticFileProviderFactory,
     {
-        let gap = |family, earliest| ArchiveError::ExportGap { block: next, family, earliest };
-        let mut availability = source.availability()?;
-        for changes in [&mut availability.account_changes, &mut availability.storage_changes] {
-            if *changes > 0 {
-                *changes = changes.saturating_add(1);
-            }
-        }
-        if let Some((family, earliest)) = availability.first_missing(next) {
-            return Err(gap(family, earliest));
-        }
-        let files = source.provider.static_file_provider();
-        for (segment, family) in [
-            (StaticFileSegment::AccountChangeSets, "account changesets"),
-            (StaticFileSegment::StorageChangeSets, "storage changesets"),
-        ] {
-            if let Some(lowest) = files.get_lowest_range_start(segment)
-                && lowest > next
-            {
-                return Err(gap(family, lowest));
-            }
+        if let Some((family, earliest)) = source.export_availability()?.first_missing(next) {
+            return Err(ArchiveError::ExportGap { block: next, family, earliest });
         }
         Ok(())
     }
@@ -175,129 +173,206 @@ impl ArchiveExtension {
 }
 
 impl BaseNodeExtension for ArchiveExtension {
-    fn apply(self: Box<Self>, hooks: NodeHooks) -> NodeHooks {
-        let backend = match self.backend {
-            Ok(Some(backend)) => backend,
-            Ok(None) => return hooks,
+    fn apply(self: Box<Self>, mut hooks: NodeHooks) -> NodeHooks {
+        #[cfg(feature = "exoware")]
+        let export_server = self.export_server;
+        #[cfg(feature = "exoware")]
+        let mut in_process_export = false;
+        match self.backend {
+            Ok(Some(backend)) => {
+                let retention = backend.retention();
+                #[cfg(feature = "exoware")]
+                {
+                    in_process_export = retention.export;
+                }
+                let rpc_backend = Arc::clone(&backend);
+                hooks = hooks.add_rpc_module(move |ctx| {
+                    let provider = ctx.provider().clone();
+                    let prune_modes = provider.database_provider_ro()?.prune_modes_ref().clone();
+                    retention.validate(&prune_modes, ctx.config().pruning.minimum_distance)?;
+                    let lookup_pruning = prune_modes.transaction_lookup.is_some()
+                        || LocalRetention::read(&provider).tx_lookup_pruned.is_some();
+                    let chain_spec = provider.chain_spec();
+                    let node: Arc<dyn NodeState> = Arc::new(ProviderSource::new(provider.clone()));
+                    let archive =
+                        rpc_backend.build_reader(node, Arc::clone(&chain_spec), RETENTION_TTL)?;
+                    let executor = Arc::new(ArchiveExecutor::new()?);
+                    let negative_tx_hashes = Arc::new(NegativeTxCache::new(
+                        NEGATIVE_TX_HASH_CAPACITY,
+                        NEGATIVE_TX_HASH_TTL,
+                    ));
+                    let local_eth = ctx.registry.eth_api().clone();
+                    let speculation = rpc_backend.speculation();
+                    local_eth
+                        .set_pruned_history(Arc::new(ArchiveHistory {
+                            archive: Arc::clone(&archive),
+                            provider: provider.clone(),
+                            converter: ArchiveConverter::new(Arc::clone(&chain_spec)),
+                            retention: RetentionCache::new(RETENTION_TTL),
+                            executor,
+                            budgets: rpc_backend.execution_budgets(),
+                            negative_tx_hashes: Arc::clone(&negative_tx_hashes),
+                            lookup_pruning,
+                            speculative_passes: speculation.active_passes(),
+                            speculative_reads: Arc::new(Semaphore::new(speculation.reads)),
+                            speculative_queue: Arc::new(Semaphore::new(
+                                speculation.queue_capacity(),
+                            )),
+                            speculative_runners: Arc::new(Semaphore::new(speculation.reads)),
+                            speculative_max_keys: DEFAULT_MAX_SPECULATIVE_KEYS,
+                            evm_config: BaseEvmConfig::base(Arc::clone(&chain_spec)),
+                        }))
+                        .map_err(|_| eyre::eyre!("pruned history hook already installed"))?;
+                    info!(backend = rpc_backend.name(), "starting archive-backed eth RPC");
+                    let rpc = &ctx.config().rpc;
+                    let limits = QueryLimits {
+                        max_blocks_per_filter: Some(rpc.rpc_max_blocks_per_filter.unwrap_or_max()),
+                        max_logs_per_response: Some(
+                            rpc.rpc_max_logs_per_response.unwrap_or_max() as usize
+                        ),
+                    };
+                    let local_eth_data = local_eth.without_pruned_history();
+                    let oracle = LoadFee::gas_oracle(&local_eth).config();
+                    let fee_history_limits = FeeHistoryLimits {
+                        max_block_history: oracle.max_block_history,
+                        max_reward_percentile_count: oracle.max_reward_percentile_count,
+                    };
+                    let api = ArchiveEth {
+                        eth: local_eth_data.clone(),
+                        filter: ctx.registry.eth_handlers().filter.clone(),
+                        base_tx: TxBaseEthApiExt::new(local_eth_data),
+                        provider,
+                        archive,
+                        converter: ArchiveConverter::new(chain_spec),
+                        limits,
+                        fee_history_limits,
+                        lookup_pruning,
+                        retention: RetentionCache::new(RETENTION_TTL),
+                        pool: Arc::new(ctx.pool().clone()),
+                        log_filters: Mutex::new(LruCache::new(LOG_FILTERS)),
+                        negative_tx_hashes,
+                    };
+                    let replacement: Methods = api.into_rpc().into();
+                    if let Some(existing) = ctx.modules.http_methods(|_| true) {
+                        ctx.modules.replace_http(Self::present_methods(&existing, &replacement))?;
+                    }
+                    if let Some(existing) = ctx.modules.ws_methods(|_| true) {
+                        ctx.modules.replace_ws(Self::present_methods(&existing, &replacement))?;
+                    }
+                    if let Some(existing) = ctx.modules.ipc_methods(|_| true) {
+                        ctx.modules.replace_ipc(Self::present_methods(&existing, &replacement))?;
+                    }
+                    Ok(())
+                });
+                if retention.export {
+                    let (hold, released) = watch::channel(None);
+                    let alert_after = retention.required_blocks;
+                    let export_backend = Arc::clone(&backend);
+                    hooks = hooks
+                        .install_exex(backend.exex_id(), move |ctx| async move {
+                            let genesis = BlockNumHash::new(0, ctx.config.chain.genesis_hash());
+                            let exex = ArchiveExEx { released, genesis, alert_after };
+                            Ok(exex.run(ctx.notifications, ctx.events))
+                        })
+                        .add_node_started_hook(move |node| {
+                            let provider = node.provider.clone();
+                            let chain_spec = provider.chain_spec();
+                            let exporter =
+                                export_backend.build_exporter(chain_spec)?.ok_or_else(|| {
+                                    eyre::eyre!(
+                                        "archive backend '{}' reported export = true without providing an exporter",
+                                        export_backend.name()
+                                    )
+                                })?;
+                            node.task_executor.spawn_with_graceful_shutdown_signal(
+                                move |shutdown| async move {
+                                    let (guard_tx, guard_rx) = tokio::sync::oneshot::channel();
+                                    ArchiveMetrics::exporter_running().set(1.0);
+                                    let result = Self::export(exporter, provider, hold, async move {
+                                        let _ = guard_tx.send(shutdown.await);
+                                    })
+                                    .await;
+                                    drop(guard_rx);
+                                    ArchiveMetrics::exporter_running().set(0.0);
+                                    match result {
+                                        Ok(()) => info!("archive exporter stopped on shutdown"),
+                                        Err(err) => {
+                                            error!(
+                                                error = %err,
+                                                "archive exporter halted on terminal error; pruning and ExEx WAL remain held until restart"
+                                            );
+                                        }
+                                    }
+                                },
+                            );
+                            Ok(())
+                        });
+                }
+            }
+            Ok(None) => {}
             Err(err) => {
                 return hooks.add_rpc_module(move |_| Err(eyre::eyre!(err)));
             }
-        };
-        let retention = backend.retention();
-        let rpc_backend = Arc::clone(&backend);
-        let hooks = hooks.add_rpc_module(move |ctx| {
-            let provider = ctx.provider().clone();
-            let prune_modes = provider.database_provider_ro()?.prune_modes_ref().clone();
-            retention.validate(&prune_modes, ctx.config().pruning.minimum_distance)?;
-            let lookup_pruning = prune_modes.transaction_lookup.is_some()
-                || LocalRetention::read(&provider).tx_lookup_pruned.is_some();
-            let chain_spec = provider.chain_spec();
-            let node: Arc<dyn NodeState> = Arc::new(ProviderSource::new(provider.clone()));
-            let archive = rpc_backend.build_reader(node, Arc::clone(&chain_spec), RETENTION_TTL)?;
-            let executor = Arc::new(ArchiveExecutor::new()?);
-            let negative_tx_hashes =
-                Arc::new(NegativeTxCache::new(NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL));
-            let local_eth = ctx.registry.eth_api().clone();
-            let speculation = rpc_backend.speculation();
-            local_eth
-                .set_pruned_history(Arc::new(ArchiveHistory {
-                    archive: Arc::clone(&archive),
-                    provider: provider.clone(),
-                    converter: ArchiveConverter::new(Arc::clone(&chain_spec)),
-                    retention: RetentionCache::new(RETENTION_TTL),
-                    executor,
-                    budgets: rpc_backend.execution_budgets(),
-                    negative_tx_hashes: Arc::clone(&negative_tx_hashes),
-                    lookup_pruning,
-                    speculative_passes: speculation.active_passes(),
-                    speculative_reads: Arc::new(Semaphore::new(speculation.reads)),
-                    speculative_queue: Arc::new(Semaphore::new(speculation.queue_capacity())),
-                    speculative_runners: Arc::new(Semaphore::new(speculation.reads)),
-                    speculative_max_keys: DEFAULT_MAX_SPECULATIVE_KEYS,
-                    evm_config: BaseEvmConfig::base(Arc::clone(&chain_spec)),
-                }))
-                .map_err(|_| eyre::eyre!("pruned history hook already installed"))?;
-            info!(backend = rpc_backend.name(), "starting archive-backed eth RPC");
-            let rpc = &ctx.config().rpc;
-            let limits = QueryLimits {
-                max_blocks_per_filter: Some(rpc.rpc_max_blocks_per_filter.unwrap_or_max()),
-                max_logs_per_response: Some(rpc.rpc_max_logs_per_response.unwrap_or_max() as usize),
-            };
-            let local_eth_data = local_eth.without_pruned_history();
-            let oracle = LoadFee::gas_oracle(&local_eth).config();
-            let fee_history_limits = FeeHistoryLimits {
-                max_block_history: oracle.max_block_history,
-                max_reward_percentile_count: oracle.max_reward_percentile_count,
-            };
-            let api = ArchiveEth {
-                eth: local_eth_data.clone(),
-                filter: ctx.registry.eth_handlers().filter.clone(),
-                base_tx: TxBaseEthApiExt::new(local_eth_data),
-                provider,
-                archive,
-                converter: ArchiveConverter::new(chain_spec),
-                limits,
-                fee_history_limits,
-                lookup_pruning,
-                retention: RetentionCache::new(RETENTION_TTL),
-                pool: Arc::new(ctx.pool().clone()),
-                log_filters: Mutex::new(LruCache::new(LOG_FILTERS)),
-                negative_tx_hashes,
-            };
-            let replacement: Methods = api.into_rpc().into();
-            if let Some(existing) = ctx.modules.http_methods(|_| true) {
-                ctx.modules.replace_http(Self::present_methods(&existing, &replacement))?;
-            }
-            if let Some(existing) = ctx.modules.ws_methods(|_| true) {
-                ctx.modules.replace_ws(Self::present_methods(&existing, &replacement))?;
-            }
-            if let Some(existing) = ctx.modules.ipc_methods(|_| true) {
-                ctx.modules.replace_ipc(Self::present_methods(&existing, &replacement))?;
-            }
-            Ok(())
-        });
-        if !retention.export {
-            return hooks;
         }
-        let (hold, released) = watch::channel(None);
-        let alert_after = retention.required_blocks;
-        let export_backend = Arc::clone(&backend);
-        hooks
-            .install_exex(backend.exex_id(), move |ctx| async move {
-                let genesis = BlockNumHash::new(0, ctx.config.chain.genesis_hash());
-                let exex = ArchiveExEx { released, genesis, alert_after };
-                Ok(exex.run(ctx.notifications, ctx.events))
-            })
-            .add_node_started_hook(move |node| {
+        #[cfg(feature = "exoware")]
+        if let Some(listen) = export_server.archive_export_server_listen {
+            hooks = hooks.add_node_started_hook(move |node| {
                 let provider = node.provider.clone();
+                export_server
+                    .validate_pruning(provider.database_provider_ro()?.prune_modes_ref())?;
+                if in_process_export {
+                    warn!(
+                        "both --archive.exoware.export and --archive.export-server.listen are enabled; prefer the standalone writer sidecar to avoid duplicate writes"
+                    );
+                }
+                let auth_token = export_server.resolve_auth_token()?;
+                export_server.validate_bind_auth(listen, auth_token.as_deref())?;
+                let auth_enabled = auth_token.is_some();
+                if !listen.ip().is_loopback() && !auth_enabled {
+                    warn!(
+                        listen = %listen,
+                        "starting unauthenticated archive export server on non-loopback address because --archive.export-server.allow-unauthenticated was set"
+                    );
+                }
+                let source = Arc::new(ExportSource::new(provider.clone())?);
                 let chain_spec = provider.chain_spec();
-                let exporter = export_backend.build_exporter(chain_spec)?.ok_or_else(|| {
-                    eyre::eyre!(
-                        "archive backend '{}' reported export = true without providing an exporter",
-                        export_backend.name()
-                    )
-                })?;
-                node.task_executor.spawn_with_graceful_shutdown_signal(move |shutdown| async move {
-                    let (guard_tx, guard_rx) = tokio::sync::oneshot::channel();
-                    ArchiveMetrics::exporter_running().set(1.0);
-                    let result = Self::export(exporter, provider, hold, async move {
-                        let _ = guard_tx.send(shutdown.await);
-                    })
-                    .await;
-                    drop(guard_rx);
-                    ArchiveMetrics::exporter_running().set(0.0);
-                    match result {
-                        Ok(()) => info!("archive exporter stopped on shutdown"),
-                        Err(err) => {
-                            error!(
-                                error = %err,
-                                "archive exporter halted on terminal error; pruning and ExEx WAL remain held until restart"
-                            );
+                let chain_id = chain_spec.chain().id();
+                let genesis_hash = chain_spec.genesis_hash();
+                let std_listener = std::net::TcpListener::bind(listen)?;
+                std_listener.set_nonblocking(true)?;
+                let listener = tokio::net::TcpListener::from_std(std_listener)?;
+                let bound = listener.local_addr()?;
+                let config = export_server.server_config(bound, auth_token);
+                let server = ExportServer::new(source, chain_id, genesis_hash, config);
+                info!(
+                    listen = %bound,
+                    chain_id,
+                    auth_enabled,
+                    "starting read-only archive export server"
+                );
+                node.task_executor.spawn_with_graceful_shutdown_signal(
+                    move |shutdown| async move {
+                        let (guard_tx, guard_rx) = tokio::sync::oneshot::channel();
+                        let result = server
+                            .serve(listener, async move {
+                                let _ = guard_tx.send(shutdown.await);
+                            })
+                            .await;
+                        drop(guard_rx);
+                        match result {
+                            Ok(()) => {
+                                info!("read-only archive export server stopped on shutdown")
+                            }
+                            Err(err) => {
+                                error!(error = %err, "read-only archive export server failed");
+                            }
                         }
-                    }
-                });
+                    },
+                );
                 Ok(())
-            })
+            });
+        }
+        hooks
     }
 }
 
@@ -305,7 +380,11 @@ impl FromExtensionConfig for ArchiveExtension {
     type Config = ArchiveArgs;
 
     fn from_config(args: Self::Config) -> Self {
-        Self { backend: args.backend() }
+        Self {
+            backend: args.backend(),
+            #[cfg(feature = "exoware")]
+            export_server: args.export_server,
+        }
     }
 }
 

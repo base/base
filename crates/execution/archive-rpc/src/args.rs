@@ -6,26 +6,32 @@ use base_archive::ArchiveError;
 
 use crate::ArchiveBackend;
 #[cfg(feature = "exoware")]
-use crate::ExowareArchiveArgs;
+use crate::{ExowareArchiveArgs, ExportServerArgs};
 
 /// External historical archive CLI arguments.
 ///
 /// Each compiled storage backend flattens its own flags here (for example `--archive.exoware.*`
-/// when the `exoware` feature is enabled). Leaving all backend URLs unset disables archive
-/// routing and leaves the node unchanged.
+/// and `--archive.export-server.*` when the `exoware` feature is enabled). Leaving all backend
+/// URLs and the export server unset disables archive routing and leaves the node unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
 pub struct ArchiveArgs {
     /// Exoware archive (`--archive.exoware.*`) arguments.
     #[cfg(feature = "exoware")]
     #[command(flatten)]
     pub exoware: ExowareArchiveArgs,
+
+    /// Read-only archive export server (`--archive.export-server.*`) arguments for serving
+    /// finalized blocks and changesets to a standalone archive writer sidecar.
+    #[cfg(feature = "exoware")]
+    #[command(flatten)]
+    pub export_server: ExportServerArgs,
 }
 
 impl ArchiveArgs {
-    /// Whether any external archive backend is enabled at runtime.
+    /// Whether any external archive backend or the read-only export server is enabled at runtime.
     pub const fn enabled(&self) -> bool {
         #[cfg(feature = "exoware")]
-        if self.exoware.enabled() {
+        if self.exoware.enabled() || self.export_server.enabled() {
             return true;
         }
         false

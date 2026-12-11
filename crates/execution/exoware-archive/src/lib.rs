@@ -85,5 +85,37 @@ pub use handle::{
     DynNodeState, ExowareHistoryReader, ExowareReaderOptions, ExowareStateSession, OpenAttemptGuard,
 };
 
+mod export_protocol;
+pub use export_protocol::{
+    BearerToken, BlockRangeRequest, BlockRequest, CONTENT_TYPE_BINARY,
+    DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST, DEFAULT_MAX_RESPONSE_BYTES, EXPORT_TOKEN_ENV,
+    ExportBlocksResponse, ExportHeaderResponse, ExportStatusResponse, MAX_ERROR_BODY_BYTES,
+    MAX_ERROR_REASON_BYTES, MAX_EXPORT_BLOCKS_PER_REQUEST, MAX_REQUEST_BODY_BYTES,
+    ROUTE_EXPORT_BLOCKS, ROUTE_EXPORT_HEADER, ROUTE_EXPORT_STATUS, ROUTE_HEALTH, RawExportBlock,
+    WIRE_PROTOCOL_VERSION, WireError, WireReader, WireWriter,
+};
+
+#[cfg(feature = "export-server")]
+mod export_server;
+#[cfg(feature = "export-server")]
+pub use export_server::{
+    ConnectionActivity, ConnectionGuard, DEFAULT_EXPORT_SERVER_IDLE_TIMEOUT,
+    DEFAULT_EXPORT_SERVER_MAX_CONCURRENT_REQUESTS, DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS,
+    DEFAULT_EXPORT_SERVER_MAX_CONNECTIONS_PER_IP,
+    DEFAULT_EXPORT_SERVER_MAX_IN_FLIGHT_RESPONSE_BYTES, DEFAULT_EXPORT_SERVER_REQUEST_TIMEOUT,
+    ExportCancelGuard, ExportRequestStart, ExportServer, ExportServerConfig, ExportServerState,
+    InFlightGuard, IpConnectionLimiter,
+};
+
+#[cfg(feature = "writer")]
+mod writer;
+#[cfg(feature = "writer")]
+pub use writer::{
+    ArchiveWriter, ArchiveWriterArgs, DEFAULT_EXPORT_CONNECTIONS_PER_NODE,
+    DEFAULT_EXPORT_REQUEST_TIMEOUT, DEFAULT_UPSTREAM_COOLDOWN, DEFAULT_WRITER_POLL_INTERVAL,
+    DEFAULT_WRITER_SEGMENT_BLOCKS, DEFAULT_WRITER_STORE_CONNECTIONS, ExportHttpClient,
+    MAX_EXPORT_CONNECTIONS_PER_NODE, RemoteBlockSource, RemoteBlockSourceOptions, UpstreamNode,
+};
+
 #[cfg(test)]
 pub mod test_utils;
