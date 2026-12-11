@@ -149,6 +149,29 @@ fn nonce_free(
     Ok(Recovered::new_unchecked(signed.into(), signer.address()))
 }
 
+/// A Base transaction from `signer` on chain `chain_id`, at position `sequence` of its nonce
+/// channel `nonce_key`.
+fn channel(
+    signer: &PrivateKeySigner,
+    chain_id: u64,
+    nonce_key: u64,
+    sequence: u64,
+) -> eyre::Result<Recovered<BaseTxEnvelope>> {
+    let tx = TxBase {
+        chain_id,
+        nonce_key: U256::from(nonce_key),
+        nonce_sequence: sequence,
+        max_fee_per_gas: 10 * GWEI,
+        max_priority_fee_per_gas: GWEI,
+        gas_limit: 200_000,
+        calls: vec![vec![Call { to: Address::random(), value: U256::from(1), data: Bytes::new() }]],
+        ..TxBase::default()
+    };
+    let auth = signer.sign_hash_sync(&tx.sender_signature_hash())?;
+    let signed = TxBaseSigned::new(tx, auth.as_bytes().to_vec().into(), Bytes::new());
+    Ok(Recovered::new_unchecked(signed.into(), signer.address()))
+}
+
 /// Inserts `txs` as one batch, each with its predicates, and returns their hashes once the
 /// mempool holds them all.
 async fn submit(
@@ -894,5 +917,55 @@ async fn once_on_the_pending_reads_come_from_the_mempool() -> eyre::Result<()> {
     assert_eq!(provider.get_transaction_count(address).pending().await?, nonce + 2);
     let mined = provider.get_transaction_by_hash(hashes[0]).await?.expect("mined");
     assert!(mined.block_number.is_some(), "a mined transaction reads from its block");
+    Ok(())
+}
+
+/// Two nonce channels of one sender share its balance and fill blocks side by side: a gap on
+/// one leaves the other in, and once filled, both join the same block. The channel nonce reads
+/// from state through the three-argument `eth_getTransactionCount`, and channel transactions do
+/// not count toward the pending account nonce.
+#[tokio::test]
+async fn once_on_nonce_channels_of_one_sender_fill_blocks_independently() -> eyre::Result<()> {
+    const A: u64 = 1;
+    const B: u64 = 2;
+    let node = node_config_with_chain_spec(chain_spec_with_upgrade(BaseUpgrade::Everest));
+    let (instance, _, _) =
+        instance_with(MempoolFlag::On, node, BuilderApiExtensionConfig::default()).await?;
+    let driver = instance.driver().await?;
+    let provider = driver.provider();
+    let chain_id = provider.get_chain_id().await?;
+    let signer = &driver.fund_accounts(1, ONE_ETH).await?[0];
+    let address = signer.address();
+    let nonce = provider.get_transaction_count(address).latest().await?;
+    let channel_nonce = |key: u64| async move {
+        let count: U256 = provider
+            .raw_request("eth_getTransactionCount".into(), (address, "latest", U256::from(key)))
+            .await?;
+        eyre::Ok(count)
+    };
+
+    let txs = [channel(signer, chain_id, A, 0)?, channel(signer, chain_id, A, 1)?];
+    let gapped = channel(signer, chain_id, B, 1)?;
+    let first = submit(&driver, vec![(&txs[0], Vec::new()), (&txs[1], Vec::new())]).await?;
+    let gapped = submit(&driver, vec![(&gapped, Vec::new())]).await?[0];
+    assert_eq!(provider.get_transaction_count(address).pending().await?, nonce);
+
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &[first[0], first[1], gapped]), first, "the gap holds only B");
+    assert_eq!(channel_nonce(A).await?, U256::from(2));
+    assert_eq!(channel_nonce(B).await?, U256::ZERO);
+    assert_eq!(provider.get_transaction_count(address).latest().await?, nonce);
+
+    let fill = channel(signer, chain_id, B, 0)?;
+    let next = channel(signer, chain_id, A, 2)?;
+    let both = submit(&driver, vec![(&fill, Vec::new()), (&next, Vec::new())]).await?;
+    let block = driver.build_new_block().await?;
+    let order = included(&block, &[both[0], gapped, both[1]]);
+    assert_eq!(order.len(), 3, "both channels join one block: {order:?}");
+    let position = |hash| order.iter().position(|other| *other == hash);
+    assert!(position(both[0]) < position(gapped), "a channel joins in nonce order");
+    assert_eq!(channel_nonce(A).await?, U256::from(3));
+    assert_eq!(channel_nonce(B).await?, U256::from(2));
+    assert_eq!(provider.get_transaction_count(address).latest().await?, nonce);
     Ok(())
 }
