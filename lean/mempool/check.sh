@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds the Lean model of the mempool and its proofs, checks that the proofs use no `sorry` and
-# no axiom beyond Lean's standard ones, and replays them through the kernel. Needs `lake` (elan).
+# no axiom beyond Lean's standard ones, replays them through the kernel, and runs the
+# differential test of the Rust pool against the model. Needs `lake` (elan) and `cargo`.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -34,3 +35,7 @@ lake env leanchecker Mempool.Meaning
 lake env leanchecker Mempool.Ready
 lake env leanchecker Mempool.Fresh
 lake env leanchecker Mempool.Gapped
+
+MEMPOOL_LEAN_MODEL="$PWD/.lake/build/bin/mempool-model" \
+  cargo test --manifest-path ../../Cargo.toml -p base-mempool \
+  --test lean_model -- --ignored

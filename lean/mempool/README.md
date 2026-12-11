@@ -1,7 +1,7 @@
 # Lean model of the mempool
 
 This directory holds a naive Lean 4 model of the `base-mempool` pool state machine
-(`crates/execution/mempool`) and proofs of its main invariants.
+(`crates/execution/mempool`), proofs of its main invariants, and the model as a JSON process.
 `Mempool/Model.lean` recomputes every derived value from a flat list of transactions, on lanes
 that are account nonce sequences, nonce channels (whose next nonce is a storage word) or one-time
 ids. A transaction holds its encoding and 480 bytes per predicate condition, at least one per
@@ -29,5 +29,7 @@ Funding counts only the charges of transactions with no nonce gap ahead of them 
   funds, and every other transaction waits for funds exactly as it would without it, so a
   gapped transaction never holds the balance of an account it charges.
 
-`./check.sh` builds everything, rejects `sorry` and non-standard axioms, and replays the proofs
-with `leanchecker`. It needs `lake` (via elan).
+`Main.lean` answers one JSON input per line, and `crates/execution/mempool/tests/lean_model.rs`
+drives the Rust pool and this model through the same random inputs and compares them.
+`./check.sh` builds everything, rejects `sorry` and non-standard axioms, replays the proofs
+with `leanchecker`, and runs that differential test. It needs `lake` (via elan) and `cargo`.

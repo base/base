@@ -4921,6 +4921,7 @@ dependencies = [
  "alloy-eips 2.5.0",
  "alloy-primitives",
  "proptest",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
