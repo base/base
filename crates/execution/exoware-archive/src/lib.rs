@@ -33,5 +33,14 @@ pub use config::{ArchiveConfig, CONFIG_LEN_WITH_RETENTION, MAX_BLOCKS_PER_SEGMEN
 mod marker;
 pub use marker::{DIGEST_FAMILIES, FamilyDigest, MARKER_LEN, SegmentDigest, SegmentMarker};
 
+mod block;
+pub use block::{ACCOUNT_CHANGE_LEN, BlockCodec, STORAGE_CHANGE_LEN};
+
+mod rows;
+pub use rows::{RowBuilder, SegmentBuilder, SegmentRows, SegmentTail};
+
 mod metrics;
 pub use metrics::ExowareMetrics;
+
+#[cfg(test)]
+pub mod test_utils;
