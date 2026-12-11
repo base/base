@@ -1,4 +1,4 @@
-//! What the pool knows about a transaction: the five properties every pool rule reads.
+//! What the pool knows about a transaction, besides the conditions it derives from it.
 
 use alloy_primitives::{Address, B256, TxHash, U256};
 
@@ -13,12 +13,14 @@ pub const MAX_CONDITIONS: usize = u8::MAX as usize + 1 - 3;
 /// transaction's size counts them, so the validity byte budget bounds the memory of the
 /// conditions the pool holds, and so the conditions a build can meet.
 ///
-/// Measured, not derived: the mempool holding transactions with 63 conditions each takes 547
-/// bytes of heap per condition more than holding the same transactions without. The
-/// predicate as the transaction carries it, the live condition and its index entry take 280 of
-/// them; the rest is the allocations around them. A benchmark of resident memory found 330-380
-/// bytes per condition with the system allocator; the heap count is the exact one.
-pub const CONDITION_BYTES: u32 = 560;
+/// Measured, not derived, on the costliest shape: transactions with 63 storage conditions each
+/// on slots no other transaction reads, so each condition is alone on its key in the condition
+/// index. The mempool then takes 422 bytes of heap per condition more than holding the same
+/// transactions without predicates. Most of it is the index's hash table, 153 bytes per key at
+/// a load between 7/16 and 7/8, which was about half full in that measurement. At its emptiest,
+/// right after it doubles, it takes about 52 bytes more per condition. Conditions on keys other
+/// transactions share cost far less: about 125 bytes each.
+pub const CONDITION_BYTES: u32 = 480;
 
 /// Fee terms are clamped to this bound before ranking. A fee per gas this high can never be
 /// funded, so the clamp changes no outcome, and it keeps every rank computation exact in `i128`.

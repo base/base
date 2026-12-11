@@ -32,7 +32,8 @@ result carries
 the head it read at and every value it read, so the pool decides readiness, funding, base fee
 and expiry on its own current values; the check refuses only what no later block can include.
 
-Each transaction type reduces to the pool's five properties:
+Each transaction type reduces to what the pool reads of it: its facts, and through
+`Conditional` its window and predicates:
 
 | | Legacy, EIP-2930, EIP-1559, EIP-7702 | Base transaction (`0x79`) |
 | --- | --- | --- |
