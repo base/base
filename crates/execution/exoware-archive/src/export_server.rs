@@ -2,16 +2,21 @@
 //!
 //! [`ExportServer`] wraps any [`BlockSource`] with zero reth node dependencies and serves
 //! finalized canonical blocks, receipts, senders, and exact account/storage changesets to a
-//! standalone archive writer sidecar. It reuses the same pre-body authentication, concurrency,
-//! timeout, connection, per-IP, and idle-timeout hardening as [`crate::ArchiveServer`].
+//! standalone archive writer sidecar with constant-time Bearer auth, concurrency and byte-budget
+//! caps, per-IP connection limits, first-authenticated-request deadlines, idle timeouts, and
+//! stream stall timeouts.
 
 use std::{
+    collections::HashMap,
     fmt,
     future::Future,
+    hint::black_box,
     io,
+    net::IpAddr,
+    pin::pin,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -23,23 +28,32 @@ use axum::{
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, Request, State},
     http::{
-        HeaderValue, StatusCode,
-        header::{CONTENT_LENGTH, CONTENT_TYPE},
+        HeaderMap, HeaderValue, StatusCode,
+        header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE},
     },
     middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use base_archive::{ArchiveError, BlockSource, SegmentLoader};
-use tokio::{net::TcpListener, sync::Semaphore};
+use hyper::{body::Incoming, service::service_fn};
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+    server::conn::auto::Builder as ConnBuilder,
+};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, Semaphore, watch},
+};
+use tower::ServiceExt;
+use tracing::{debug, warn};
 
 use crate::{
-    ArchiveServerConfig, ArchiveServerState, BlockCodec, BlockRangeRequest, BlockRequest,
-    CONTENT_TYPE_BINARY, ConnectionActivity, DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST,
-    DEFAULT_MAX_RESPONSE_BYTES, ExowareStore, ExportBlocksResponse, ExportHeaderResponse,
-    ExportStatusResponse, MAX_EXPORT_BLOCKS_PER_REQUEST, MAX_REQUEST_BODY_BYTES,
-    ROUTE_EXPORT_BLOCKS, ROUTE_EXPORT_HEADER, ROUTE_EXPORT_STATUS, ROUTE_HEALTH, RawExportBlock,
-    WireError,
+    BlockCodec, BlockRangeRequest, BlockRequest, CONTENT_TYPE_BINARY,
+    DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST, DEFAULT_MAX_RESPONSE_BYTES, ExportBlocksResponse,
+    ExportHeaderResponse, ExportStatusResponse, MAX_EXPORT_BLOCKS_PER_REQUEST,
+    MAX_REQUEST_BODY_BYTES, ROUTE_EXPORT_BLOCKS, ROUTE_EXPORT_HEADER, ROUTE_EXPORT_STATUS,
+    ROUTE_HEALTH, RawExportBlock, WireError,
 };
 
 /// Default per-request wall-clock deadline enforced by [`ExportServer`].
@@ -129,20 +143,296 @@ impl Default for ExportServerConfig {
 }
 
 impl ExportServerConfig {
-    /// Converts connection and authentication bounds into [`ArchiveServerConfig`] so
-    /// [`ExportServer::serve`] reuses [`ArchiveServerConfig::serve_router`].
-    pub fn transport_config(&self) -> ArchiveServerConfig {
-        ArchiveServerConfig {
-            request_timeout: self.request_timeout,
-            idle_timeout: self.idle_timeout,
-            max_concurrent_requests: self.max_concurrent_requests,
-            max_connections: self.max_connections,
-            max_connections_per_ip: self.max_connections_per_ip,
-            max_request_bytes: self.max_request_bytes,
-            max_response_bytes: self.max_response_bytes,
-            auth_token: self.auth_token.clone(),
-            ..ArchiveServerConfig::default()
+    /// Checks `headers` against [`Self::auth_token`] using constant-time byte comparison.
+    pub fn authorize(&self, headers: &HeaderMap) -> bool {
+        Self::authorize_headers(self.auth_token.as_deref(), headers)
+    }
+
+    /// Checks `headers` against an optional expected Bearer token using constant-time byte
+    /// comparison.
+    pub fn authorize_headers(expected: Option<&str>, headers: &HeaderMap) -> bool {
+        let Some(expected) = expected else {
+            return true;
+        };
+        if expected.is_empty() {
+            return false;
         }
+        let Some(provided) = headers
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+        else {
+            return false;
+        };
+        Self::constant_time_eq(provided.as_bytes(), expected.as_bytes())
+    }
+
+    /// Constant-time equality over two byte slices (also masking length differences in the loop).
+    pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+        let max_len = a.len().max(b.len());
+        let mut diff = usize::from(a.len() != b.len());
+        for idx in 0..max_len {
+            let lhs = a.get(idx).copied().unwrap_or(0);
+            let rhs = b.get(idx).copied().unwrap_or(0);
+            diff |= usize::from(black_box(lhs) ^ black_box(rhs));
+        }
+        black_box(diff) == 0
+    }
+
+    /// Formats a successful binary wire response.
+    pub fn ok_response(body: Bytes) -> Response {
+        (StatusCode::OK, [(CONTENT_TYPE, CONTENT_TYPE_BINARY)], body).into_response()
+    }
+
+    /// Formats a structured [`WireError`] response with its canonical HTTP status code.
+    pub fn error_response(err: WireError) -> Response {
+        let status =
+            StatusCode::from_u16(err.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        (status, [(CONTENT_TYPE, CONTENT_TYPE_BINARY)], err.encode()).into_response()
+    }
+
+    /// Serves `router` over HTTP/2 (`h2c`) and HTTP/1.1 on `listener` until `shutdown` resolves,
+    /// enforcing the connection, per-IP, first-authenticated-request, idle, HTTP/1 header, and
+    /// HTTP/2 stream bounds configured on `self`.
+    pub async fn serve_router(
+        &self,
+        router: Router,
+        listener: TcpListener,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()> {
+        let max_connections = self.max_connections.max(1);
+        let max_connections_per_ip = self.max_connections_per_ip.min(max_connections);
+        let max_concurrent_streams =
+            self.max_concurrent_requests.clamp(1, u32::MAX as usize) as u32;
+        let request_timeout = self.request_timeout;
+        let idle_timeout = self.idle_timeout;
+        let first_request_timeout = request_timeout.min(idle_timeout);
+        let auth_cfg = Arc::new(self.clone());
+        let conn_permits = Arc::new(Semaphore::new(max_connections));
+        let ip_limiter = Arc::new(IpConnectionLimiter::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (close_tx, close_rx) = watch::channel(());
+        let mut shutdown = pin!(shutdown);
+
+        loop {
+            let (stream, peer) = tokio::select! {
+                () = &mut shutdown => break,
+                accepted = listener.accept() => match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        warn!(error = %err, "export server accept error");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                },
+            };
+            let Ok(permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
+                warn!(max_connections, "export server connection limit reached; dropping socket");
+                drop(stream);
+                continue;
+            };
+            let ip_guard = if max_connections_per_ip > 0 {
+                let Some(guard) = ip_limiter.try_acquire(peer.ip(), max_connections_per_ip) else {
+                    warn!(
+                        peer_ip = %peer.ip(),
+                        max_connections_per_ip,
+                        "export server per-IP connection limit reached; dropping socket"
+                    );
+                    drop(stream);
+                    continue;
+                };
+                Some(guard)
+            } else {
+                None
+            };
+            let _ = stream.set_nodelay(true);
+            let mut builder = ConnBuilder::new(TokioExecutor::new());
+            builder.http1().timer(TokioTimer::new()).header_read_timeout(request_timeout);
+            builder
+                .http2()
+                .timer(TokioTimer::new())
+                .max_concurrent_streams(max_concurrent_streams)
+                .keep_alive_interval(Some(Duration::from_secs(30)))
+                .keep_alive_timeout(Duration::from_secs(10));
+            let activity = Arc::new(ConnectionActivity::default());
+            let svc_activity = Arc::clone(&activity);
+            let svc_auth = Arc::clone(&auth_cfg);
+            let svc_router = router.clone();
+            let service = service_fn(move |mut req: axum::http::Request<Incoming>| {
+                let authorized = svc_auth.authorize(req.headers());
+                let guard = svc_activity.start_request(authorized);
+                req.extensions_mut().insert(Arc::clone(&svc_activity));
+                let fut = svc_router.clone().oneshot(req.map(Body::new));
+                async move {
+                    let _guard = guard;
+                    fut.await
+                }
+            });
+            let conn = builder.serve_connection(TokioIo::new(stream), service).into_owned();
+            let mut conn_shutdown = shutdown_rx.clone();
+            let conn_close_guard = close_rx.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ip_guard = ip_guard;
+                let _close_guard = conn_close_guard;
+                let first_deadline = tokio::time::Instant::now() + first_request_timeout;
+                let mut conn = pin!(conn);
+                let mut drain_gracefully = false;
+                loop {
+                    if *conn_shutdown.borrow() {
+                        drain_gracefully = true;
+                        break;
+                    }
+                    let mut notified = pin!(activity.changed.notified());
+                    notified.as_mut().enable();
+                    if !activity.authenticated.load(Ordering::Acquire) {
+                        tokio::select! {
+                            res = &mut conn => {
+                                if let Err(err) = res {
+                                    debug!(error = %err, "export server connection closed");
+                                }
+                                break;
+                            }
+                            _ = conn_shutdown.changed() => {
+                                drain_gracefully = true;
+                                break;
+                            }
+                            () = &mut notified => {}
+                            () = tokio::time::sleep_until(first_deadline) => {
+                                debug!("closing unauthenticated or silent export server connection");
+                                break;
+                            }
+                        }
+                    } else if activity.in_flight.load(Ordering::Acquire) > 0 {
+                        tokio::select! {
+                            res = &mut conn => {
+                                if let Err(err) = res {
+                                    debug!(error = %err, "export server connection closed");
+                                }
+                                break;
+                            }
+                            _ = conn_shutdown.changed() => {
+                                drain_gracefully = true;
+                                break;
+                            }
+                            () = &mut notified => {}
+                        }
+                    } else {
+                        tokio::select! {
+                            res = &mut conn => {
+                                if let Err(err) = res {
+                                    debug!(error = %err, "export server connection closed");
+                                }
+                                break;
+                            }
+                            _ = conn_shutdown.changed() => {
+                                drain_gracefully = true;
+                                break;
+                            }
+                            () = &mut notified => {}
+                            () = tokio::time::sleep(idle_timeout) => {
+                                debug!("gracefully draining idle export server connection");
+                                drain_gracefully = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if drain_gracefully {
+                    conn.as_mut().graceful_shutdown();
+                    match tokio::time::timeout(request_timeout, &mut conn).await {
+                        Ok(Err(err)) => {
+                            debug!(error = %err, "export server connection drain error");
+                        }
+                        Err(_) => debug!("export server graceful connection drain timed out"),
+                        Ok(Ok(())) => {}
+                    }
+                }
+            });
+        }
+        let _ = shutdown_tx.send(true);
+        drop(close_rx);
+        let _ = tokio::time::timeout(request_timeout, close_tx.closed()).await;
+        Ok(())
+    }
+}
+
+/// Tracks active TCP connections per peer IP so a single source address cannot exhaust the
+/// global connection limit.
+#[derive(Debug, Default)]
+pub struct IpConnectionLimiter {
+    /// Active connection counts keyed by peer IP.
+    pub counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+impl IpConnectionLimiter {
+    /// Tries to reserve one slot for `ip` up to `limit`, returning a [`ConnectionGuard`] that
+    /// decrements the count on drop.
+    pub fn try_acquire(self: &Arc<Self>, ip: IpAddr, limit: usize) -> Option<ConnectionGuard> {
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = counts.entry(ip).or_insert(0);
+        if *entry >= limit {
+            return None;
+        }
+        *entry += 1;
+        Some(ConnectionGuard { limiter: Arc::clone(self), ip })
+    }
+}
+
+/// Drop guard releasing one per-IP connection slot acquired from [`IpConnectionLimiter`].
+#[derive(Debug)]
+pub struct ConnectionGuard {
+    limiter: Arc<IpConnectionLimiter>,
+    ip: IpAddr,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        let mut counts = self.limiter.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// Per-connection liveness tracker enforcing a first-authenticated-request deadline and an
+/// authenticated idle timeout across both HTTP/1 and HTTP/2 connections.
+#[derive(Debug, Default)]
+pub struct ConnectionActivity {
+    /// Active requests or streamed responses currently in flight on this connection.
+    pub in_flight: AtomicUsize,
+    /// Whether this connection has presented at least one authorized request.
+    pub authenticated: AtomicBool,
+    /// Signaled on every transition of [`Self::in_flight`] or [`Self::authenticated`].
+    pub changed: Notify,
+}
+
+impl ConnectionActivity {
+    /// Marks a request or streamed body starting on this connection and returns an
+    /// [`InFlightGuard`] that clears it.
+    pub fn start_request(self: &Arc<Self>, authorized: bool) -> InFlightGuard {
+        if authorized {
+            self.authenticated.store(true, Ordering::Release);
+        }
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        self.changed.notify_one();
+        InFlightGuard { activity: Arc::clone(self) }
+    }
+}
+
+/// Drop guard decrementing [`ConnectionActivity::in_flight`] when a request or stream finishes.
+#[derive(Debug)]
+pub struct InFlightGuard {
+    activity: Arc<ConnectionActivity>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.activity.in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.activity.changed.notify_one();
     }
 }
 
@@ -201,11 +491,11 @@ impl<B: BlockSource> ExportServerState<B> {
         mut request: Request,
         next: Next,
     ) -> Response {
-        if !ArchiveServerConfig::authorize_headers(
+        if !ExportServerConfig::authorize_headers(
             state.config.auth_token.as_deref(),
             request.headers(),
         ) {
-            return ArchiveServerState::<ExowareStore>::error_response(WireError::Unauthorized);
+            return ExportServerConfig::error_response(WireError::Unauthorized);
         }
         let started = Instant::now();
         request.extensions_mut().insert(ExportRequestStart(started));
@@ -219,8 +509,8 @@ impl<B: BlockSource> ExportServerState<B> {
         .await
         {
             Ok(Ok(response)) => response,
-            Ok(Err(err)) => ArchiveServerState::<ExowareStore>::error_response(err),
-            Err(_) => ArchiveServerState::<ExowareStore>::error_response(WireError::Store {
+            Ok(Err(err)) => ExportServerConfig::error_response(err),
+            Err(_) => ExportServerConfig::error_response(WireError::Store {
                 reason: format!("export server request timeout of {timeout:?} exceeded"),
             }),
         }
@@ -248,7 +538,7 @@ impl<B: BlockSource> ExportServerState<B> {
     {
         match op().await {
             Ok(body) if body.len() > self.config.max_response_bytes => {
-                ArchiveServerState::<ExowareStore>::error_response(WireError::LimitExceeded {
+                ExportServerConfig::error_response(WireError::LimitExceeded {
                     reason: format!(
                         "export response size {} exceeds {}-byte limit",
                         body.len(),
@@ -256,8 +546,8 @@ impl<B: BlockSource> ExportServerState<B> {
                     ),
                 })
             }
-            Ok(body) => ArchiveServerState::<ExowareStore>::ok_response(body),
-            Err(err) => ArchiveServerState::<ExowareStore>::error_response(err),
+            Ok(body) => ExportServerConfig::ok_response(body),
+            Err(err) => ExportServerConfig::error_response(err),
         }
     }
 }
@@ -320,8 +610,8 @@ impl<B: BlockSource> ExportServer<B> {
         self,
         listener: TcpListener,
         shutdown: impl Future<Output = ()> + Send + 'static,
-    ) -> std::io::Result<()> {
-        let transport = self.state.config.transport_config();
+    ) -> io::Result<()> {
+        let transport = self.state.config.clone();
         let router = self.router();
         transport.serve_router(router, listener, shutdown).await
     }
@@ -412,13 +702,13 @@ impl<B: BlockSource> ExportServer<B> {
         let req = match BlockRangeRequest::decode(&body) {
             Ok(req) => req,
             Err(err) => {
-                return ArchiveServerState::<ExowareStore>::error_response(
-                    WireError::InvalidConfig { reason: err.to_string() },
-                );
+                return ExportServerConfig::error_response(WireError::InvalidConfig {
+                    reason: err.to_string(),
+                });
             }
         };
         if req.from > req.to {
-            return ArchiveServerState::<ExowareStore>::error_response(WireError::LimitExceeded {
+            return ExportServerConfig::error_response(WireError::LimitExceeded {
                 reason: "from is above to".to_string(),
             });
         }
@@ -426,7 +716,7 @@ impl<B: BlockSource> ExportServer<B> {
             state.config.max_blocks_per_request.clamp(1, MAX_EXPORT_BLOCKS_PER_REQUEST);
         let span = req.to.saturating_sub(req.from).saturating_add(1);
         if span > max_blocks {
-            return ArchiveServerState::<ExowareStore>::error_response(WireError::LimitExceeded {
+            return ExportServerConfig::error_response(WireError::LimitExceeded {
                 reason: format!("{span} blocks requested, limit {max_blocks}"),
             });
         }
@@ -437,7 +727,7 @@ impl<B: BlockSource> ExportServer<B> {
             match Arc::clone(&state.in_flight_bytes).acquire_many_owned(reserve_kib).await {
                 Ok(permit) => permit,
                 Err(_) => {
-                    return ArchiveServerState::<ExowareStore>::error_response(WireError::Store {
+                    return ExportServerConfig::error_response(WireError::Store {
                         reason: "export server shutting down".to_string(),
                     });
                 }
@@ -458,14 +748,12 @@ impl<B: BlockSource> ExportServer<B> {
         let remaining_budget = if let Some(deadline) = range_deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return ArchiveServerState::<ExowareStore>::error_response(
-                    WireError::LimitExceeded {
-                        reason: format!(
-                            "export range {}..={} exceeded request assembly budget while waiting for capacity",
-                            req.from, req.to
-                        ),
-                    },
-                );
+                return ExportServerConfig::error_response(WireError::LimitExceeded {
+                    reason: format!(
+                        "export range {}..={} exceeded request assembly budget while waiting for capacity",
+                        req.from, req.to
+                    ),
+                });
             }
             Some(remaining)
         } else {
@@ -485,14 +773,12 @@ impl<B: BlockSource> ExportServer<B> {
             Some(budget) => match tokio::time::timeout(budget, load_task).await {
                 Ok(joined) => joined,
                 Err(_) => {
-                    return ArchiveServerState::<ExowareStore>::error_response(
-                        WireError::LimitExceeded {
-                            reason: format!(
-                                "export range {}..={} exceeded assembly budget",
-                                req.from, req.to
-                            ),
-                        },
-                    );
+                    return ExportServerConfig::error_response(WireError::LimitExceeded {
+                        reason: format!(
+                            "export range {}..={} exceeded assembly budget",
+                            req.from, req.to
+                        ),
+                    });
                 }
             },
             None => load_task.await,
@@ -500,18 +786,18 @@ impl<B: BlockSource> ExportServer<B> {
         let payload = match joined {
             Ok(Ok(payload)) => payload,
             Ok(Err(err)) => {
-                return ArchiveServerState::<ExowareStore>::error_response(
+                return ExportServerConfig::error_response(
                     ExportServerState::<B>::map_source_error(err),
                 );
             }
             Err(err) => {
-                return ArchiveServerState::<ExowareStore>::error_response(WireError::Store {
+                return ExportServerConfig::error_response(WireError::Store {
                     reason: format!("export blocks task failed: {err}"),
                 });
             }
         };
         if payload.len() > max_response_bytes {
-            return ArchiveServerState::<ExowareStore>::error_response(WireError::LimitExceeded {
+            return ExportServerConfig::error_response(WireError::LimitExceeded {
                 reason: format!(
                     "export response size {} exceeds {max_response_bytes}-byte limit",
                     payload.len()
@@ -731,7 +1017,7 @@ mod tests {
     #[test]
     fn export_server_bearer_auth_and_redacted_debug() {
         let mut cfg = ExportServerConfig::default();
-        assert!(ArchiveServerConfig::authorize_headers(
+        assert!(ExportServerConfig::authorize_headers(
             cfg.auth_token.as_deref(),
             &HeaderMap::new()
         ));
@@ -741,26 +1027,25 @@ mod tests {
         assert!(!debug.contains("export-secret-token"), "token redacted in Debug");
         assert!(debug.contains("<redacted>"));
 
-        let transport = cfg.transport_config();
-        assert!(!transport.authorize(&HeaderMap::new()));
-        assert!(!ArchiveServerConfig::authorize_headers(
+        assert!(!cfg.authorize(&HeaderMap::new()));
+        assert!(!ExportServerConfig::authorize_headers(
             cfg.auth_token.as_deref(),
             &HeaderMap::new()
         ));
         let mut bad = HeaderMap::new();
         bad.insert(AUTHORIZATION, "Bearer wrong".parse().unwrap());
-        assert!(!transport.authorize(&bad));
-        assert!(!ArchiveServerConfig::authorize_headers(cfg.auth_token.as_deref(), &bad));
+        assert!(!cfg.authorize(&bad));
+        assert!(!ExportServerConfig::authorize_headers(cfg.auth_token.as_deref(), &bad));
         let mut good = HeaderMap::new();
         good.insert(AUTHORIZATION, "Bearer export-secret-token".parse().unwrap());
-        assert!(transport.authorize(&good));
-        assert!(ArchiveServerConfig::authorize_headers(cfg.auth_token.as_deref(), &good));
+        assert!(cfg.authorize(&good));
+        assert!(ExportServerConfig::authorize_headers(cfg.auth_token.as_deref(), &good));
 
         cfg.auth_token = Some(String::new());
         let mut empty = HeaderMap::new();
         empty.insert(AUTHORIZATION, "Bearer ".parse().unwrap());
         assert!(
-            !ArchiveServerConfig::authorize_headers(cfg.auth_token.as_deref(), &empty),
+            !ExportServerConfig::authorize_headers(cfg.auth_token.as_deref(), &empty),
             "empty configured token fails closed"
         );
         assert!(BearerToken::parse_env(EXPORT_TOKEN_ENV, Some(String::new())).is_err());
@@ -1100,5 +1385,101 @@ mod tests {
         })
         .await
         .expect("completed stream must release byte permit and in_flight guard");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn export_server_enforces_slowloris_per_ip_first_request_and_idle_limits() {
+        let fixture = Arc::new(ChainFixture::standard());
+        let server = ExportServer::new(
+            Arc::new(FixtureNode::new(Arc::clone(&fixture))),
+            fixture.chain_spec.chain.id(),
+            fixture.blocks[0].hash(),
+            ExportServerConfig {
+                request_timeout: Duration::from_millis(200),
+                idle_timeout: Duration::from_millis(500),
+                max_connections: 16,
+                max_connections_per_ip: 2,
+                auth_token: Some("top-secret".to_string()),
+                ..ExportServerConfig::default()
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = server
+                .serve(listener, async {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+
+        // 1. Two unauthenticated sockets from 127.0.0.1: silent socket and idle HTTP/2 preface.
+        let mut silent = TcpStream::connect(addr).await.expect("silent connect");
+        let mut h2_idle = TcpStream::connect(addr).await.expect("h2 connect");
+        h2_idle.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.expect("write h2 preface");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // 2. Third socket from same IP is dropped immediately by per-IP limit.
+        let mut third = TcpStream::connect(addr).await.expect("3rd connect");
+        let _ = third
+            .write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await;
+        let mut third_buf = [0u8; 64];
+        let third_res =
+            tokio::time::timeout(Duration::from_millis(120), third.read(&mut third_buf))
+                .await
+                .expect("3rd socket must be closed immediately by per-IP limit");
+        assert!(matches!(third_res, Ok(0) | Err(_)));
+
+        // 3. Both silent and idle-h2 sockets close once first-request deadline expires.
+        let mut buf = [0u8; 64];
+        let silent_res = tokio::time::timeout(Duration::from_secs(2), silent.read(&mut buf))
+            .await
+            .expect("silent socket must close after first-request deadline");
+        assert!(matches!(silent_res, Ok(0) | Err(_)));
+        let h2_res = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match h2_idle.read(&mut buf).await {
+                    Ok(0) => return Ok(0),
+                    Ok(_) => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+        })
+        .await
+        .expect("idle h2 socket must close after first-request deadline");
+        assert!(matches!(h2_res, Ok(0) | Err(_)));
+
+        // 4. Incomplete HTTP/1 headers (slowloris) close via header_read_timeout.
+        let mut slow_hdr = TcpStream::connect(addr).await.expect("slow header connect");
+        slow_hdr.write_all(b"POST /v1/export/blocks HTTP/1.1\r\nHost: local").await.expect("write");
+        let hdr_res = tokio::time::timeout(Duration::from_secs(2), slow_hdr.read(&mut buf))
+            .await
+            .expect("incomplete headers must close via header_read_timeout");
+        assert!(matches!(hdr_res, Ok(0) | Err(_)));
+
+        // 5. Authenticated keep-alive connection closes gracefully after idle_timeout.
+        let mut keep_alive = TcpStream::connect(addr).await.expect("keep-alive connect");
+        keep_alive
+            .write_all(
+                b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer top-secret\r\n\r\n",
+            )
+            .await
+            .expect("write");
+        let mut resp_buf = [0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(2), keep_alive.read(&mut resp_buf))
+            .await
+            .expect("initial authenticated health succeeds")
+            .expect("read");
+        assert!(String::from_utf8_lossy(&resp_buf[..n]).starts_with("HTTP/1.1 200 "));
+        let idle_close =
+            tokio::time::timeout(Duration::from_secs(2), keep_alive.read(&mut resp_buf))
+                .await
+                .expect("idle authenticated connection must close after idle_timeout");
+        assert!(matches!(idle_close, Ok(0) | Err(_)));
+
+        let _ = stop_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 }

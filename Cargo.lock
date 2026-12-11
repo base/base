@@ -3236,7 +3236,6 @@ dependencies = [
  "alloy-rpc-types-eth 2.5.0",
  "alloy-serde 2.5.0",
  "async-trait",
- "axum 0.8.9",
  "base-archive",
  "base-common-chains",
  "base-common-consensus",
@@ -5097,16 +5096,6 @@ dependencies = [
  "tokio",
  "tower 0.5.3",
  "tracing",
-]
-
-[[package]]
-name = "base-exoware-archive-reader"
-version = "0.0.0"
-dependencies = [
- "base-cli-utils",
- "base-exoware-archive",
- "clap",
- "serde",
 ]
 
 [[package]]

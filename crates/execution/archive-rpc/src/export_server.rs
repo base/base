@@ -35,8 +35,7 @@ pub const DEFAULT_EXPORT_SERVER_MIN_RETENTION_BLOCKS: u64 =
 /// Leaving `--archive.export-server.listen` unset disables the endpoint completely. Enabling it
 /// allows a standalone `base-exoware-archive-writer` sidecar to fetch finalized blocks and exact
 /// changesets from this node while the node holds no Exoware write credentials and no `ExEx` WAL,
-/// and remains compatible with running either `--archive.exoware.url` (reader-only) or
-/// `--archive.remote.url` on the same node.
+/// and remains compatible with running reader-only `--archive.exoware.url` on the same node.
 ///
 /// The optional shared Bearer token is read exclusively from `BASE_ARCHIVE_EXPORT_TOKEN`; there is
 /// no CLI flag for it.
@@ -403,7 +402,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{ArchiveArgs, ExowareArchiveArgs, RemoteArchiveArgs};
+    use crate::{ArchiveArgs, ExowareArchiveArgs};
 
     #[derive(Debug, Parser)]
     struct CommandParser {
@@ -581,22 +580,7 @@ mod tests {
     }
 
     #[test]
-    fn export_server_combines_cleanly_with_remote_or_direct_reader() {
-        let with_remote = ArchiveArgs {
-            remote: RemoteArchiveArgs {
-                archive_remote_url: Some("https://reader.internal:8443".to_string()),
-                ..RemoteArchiveArgs::default()
-            },
-            export_server: ExportServerArgs {
-                archive_export_server_listen: Some("127.0.0.1:8561".parse().unwrap()),
-                ..ExportServerArgs::default()
-            },
-            ..ArchiveArgs::default()
-        };
-        assert!(with_remote.enabled());
-        assert_eq!(with_remote.backend().unwrap().unwrap().name(), "remote");
-        assert!(with_remote.export_server.enabled());
-
+    fn export_server_combines_cleanly_with_direct_reader() {
         let with_direct = ArchiveArgs {
             exoware: ExowareArchiveArgs {
                 archive_exoware_url: Some("http://127.0.0.1:9000".to_string()),
@@ -606,7 +590,6 @@ mod tests {
                 archive_export_server_listen: Some("127.0.0.1:8561".parse().unwrap()),
                 ..ExportServerArgs::default()
             },
-            ..ArchiveArgs::default()
         };
         assert!(with_direct.enabled());
         assert_eq!(with_direct.backend().unwrap().unwrap().name(), "exoware");

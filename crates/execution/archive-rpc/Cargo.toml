@@ -91,8 +91,7 @@ serde_json = { workspace = true, features = ["std"] }
 base-archive = { workspace = true, features = ["metrics"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 base-node-runner = { workspace = true, features = ["test-utils"] }
-axum = { workspace = true, features = ["tokio", "http1", "http2"] }
-base-exoware-archive = { workspace = true, features = ["metrics", "remote-server", "writer"] }
+base-exoware-archive = { workspace = true, features = ["metrics", "export-server", "writer"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
 [[test]]
@@ -111,7 +110,6 @@ required-features = ["exoware"]
 default = []
 exoware = [
 	"base-exoware-archive/export-server",
-	"base-exoware-archive/remote-client",
 	"dep:base-exoware-archive",
 	"dep:humantime",
 ]

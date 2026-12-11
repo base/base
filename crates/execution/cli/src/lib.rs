@@ -26,7 +26,7 @@ pub use app::CliApp;
 #[cfg(feature = "archive")]
 pub use base_archive_rpc::ArchiveArgs;
 #[cfg(feature = "exoware-archive")]
-pub use base_archive_rpc::{ExowareArchiveArgs, RemoteArchiveArgs};
+pub use base_archive_rpc::ExowareArchiveArgs;
 use base_execution_chainspec::BaseChainSpec;
 use base_node_core::args::RollupArgs;
 use chainspec::BaseChainSpecParser;

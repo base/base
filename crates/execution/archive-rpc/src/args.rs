@@ -6,25 +6,19 @@ use base_archive::ArchiveError;
 
 use crate::ArchiveBackend;
 #[cfg(feature = "exoware")]
-use crate::{ExowareArchiveArgs, ExportServerArgs, RemoteArchiveArgs};
+use crate::{ExowareArchiveArgs, ExportServerArgs};
 
 /// External historical archive CLI arguments.
 ///
-/// Each compiled storage backend flattens its own flags here (for example `--archive.exoware.*`,
-/// `--archive.remote.*`, and `--archive.export-server.*` when the `exoware` feature is enabled).
-/// Leaving all backend URLs and the export server unset disables archive routing and leaves the
-/// node unchanged.
+/// Each compiled storage backend flattens its own flags here (for example `--archive.exoware.*`
+/// and `--archive.export-server.*` when the `exoware` feature is enabled). Leaving all backend
+/// URLs and the export server unset disables archive routing and leaves the node unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
 pub struct ArchiveArgs {
     /// Exoware archive (`--archive.exoware.*`) arguments.
     #[cfg(feature = "exoware")]
     #[command(flatten)]
     pub exoware: ExowareArchiveArgs,
-
-    /// Remote standalone archive reader (`--archive.remote.*`) arguments.
-    #[cfg(feature = "exoware")]
-    #[command(flatten)]
-    pub remote: RemoteArchiveArgs,
 
     /// Read-only archive export server (`--archive.export-server.*`) arguments for serving
     /// finalized blocks and changesets to a standalone archive writer sidecar.
@@ -37,7 +31,7 @@ impl ArchiveArgs {
     /// Whether any external archive backend or the read-only export server is enabled at runtime.
     pub const fn enabled(&self) -> bool {
         #[cfg(feature = "exoware")]
-        if self.exoware.enabled() || self.remote.enabled() || self.export_server.enabled() {
+        if self.exoware.enabled() || self.export_server.enabled() {
             return true;
         }
         false
@@ -53,10 +47,6 @@ impl ArchiveArgs {
         #[cfg(feature = "exoware")]
         if self.exoware.enabled() {
             selected.push(Arc::new(self.exoware.clone()));
-        }
-        #[cfg(feature = "exoware")]
-        if self.remote.enabled() {
-            selected.push(Arc::new(self.remote.clone()));
         }
         match selected.len() {
             0 => Ok(None),

@@ -10,50 +10,44 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fmt,
+    fmt, fs,
     future::Future,
+    net::IpAddr,
+    path::PathBuf,
     sync::{
-        Mutex, PoisonError,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
-#[cfg(feature = "writer")]
-use std::{fs, path::PathBuf, sync::Arc};
 
 use alloy_consensus::Header;
 use alloy_primitives::{Address, B256};
-#[cfg(feature = "writer")]
-use base_archive::HistoryExporter;
 use base_archive::{
     AccountChange, ArchiveDomain, ArchiveError, BlockBody, BlockData, BlockSource, BlockVerifier,
-    LocalAvailability, StorageChange,
+    HistoryExporter, LocalAvailability, StorageChange,
 };
 use base_common_consensus::BaseReceipt;
-#[cfg(feature = "writer")]
 use base_execution_chainspec::BaseChainSpec;
-#[cfg(feature = "writer")]
+use bytes::Bytes;
 use clap::Parser;
 use futures::stream::{FuturesUnordered, StreamExt};
-use http::Method;
-use reqwest::Url;
-#[cfg(feature = "writer")]
-use tokio::sync::watch;
-#[cfg(feature = "writer")]
-use tracing::info;
-use tracing::warn;
-
-#[cfg(feature = "writer")]
-use crate::{
-    ArchiveConfig, BearerToken, DEFAULT_EXPORT_BATCH_BLOCKS, DEFAULT_NAMESPACE,
-    DEFAULT_PRUNE_GRACE_SEGMENTS, DEFAULT_STORE_TIMEOUT, ExowareExporter, MAX_BLOCKS_PER_SEGMENT,
-    PublisherOptions,
+use http::{
+    Method, StatusCode,
+    header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue},
 };
+use reqwest::Url;
+use tokio::sync::watch;
+use tracing::{info, warn};
+
 use crate::{
-    BlockCodec, BlockRangeRequest, BlockRequest, DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST,
-    DEFAULT_MAX_RESPONSE_BYTES, EXPORT_TOKEN_ENV, ExowareStore, ExportBlocksResponse,
-    ExportHeaderResponse, ExportStatusResponse, MAX_EXPORT_BLOCKS_PER_REQUEST, ROUTE_EXPORT_BLOCKS,
-    ROUTE_EXPORT_HEADER, ROUTE_EXPORT_STATUS, RemoteHttpClient, RemoteReaderOptions,
+    ArchiveConfig, BearerToken, BlockCodec, BlockRangeRequest, BlockRequest, CONTENT_TYPE_BINARY,
+    DEFAULT_EXPORT_BATCH_BLOCKS, DEFAULT_MAX_EXPORT_BLOCKS_PER_REQUEST, DEFAULT_MAX_RESPONSE_BYTES,
+    DEFAULT_NAMESPACE, DEFAULT_PRUNE_GRACE_SEGMENTS, DEFAULT_STORE_TIMEOUT, EXPORT_TOKEN_ENV,
+    ExowareExporter, ExowareStore, ExportBlocksResponse, ExportHeaderResponse,
+    ExportStatusResponse, MAX_BLOCKS_PER_SEGMENT, MAX_ERROR_BODY_BYTES,
+    MAX_EXPORT_BLOCKS_PER_REQUEST, PublisherOptions, ROUTE_EXPORT_BLOCKS, ROUTE_EXPORT_HEADER,
+    ROUTE_EXPORT_STATUS, WireError,
 };
 
 /// Default per-request timeout when fetching blocks or status from an upstream full node.
@@ -70,16 +64,214 @@ pub const MAX_EXPORT_CONNECTIONS_PER_NODE: usize = 16;
 pub const DEFAULT_UPSTREAM_COOLDOWN: Duration = Duration::from_secs(10);
 
 /// Default blocks per segment (`N = 8192`, matching live `base-archive/`).
-#[cfg(feature = "writer")]
 pub const DEFAULT_WRITER_SEGMENT_BLOCKS: u64 = 8_192;
 
 /// Default balanced HTTP/2 connections from the standalone writer to the Exoware store.
-#[cfg(feature = "writer")]
 pub const DEFAULT_WRITER_STORE_CONNECTIONS: usize = 4;
 
 /// Default idle poll interval while waiting for the next segment to finalize.
-#[cfg(feature = "writer")]
 pub const DEFAULT_WRITER_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Balanced pool of HTTP/2 `reqwest` clients talking to one upstream full node's read-only export
+/// server, enforcing HTTPS on non-loopback URLs, redirect refusal, redacted errors, Bearer auth,
+/// and streaming response byte bounds.
+pub struct ExportHttpClient {
+    /// Normalized base URL without trailing slash.
+    pub base_url: String,
+    /// Independent HTTP/2 clients rotated round-robin to prevent head-of-line blocking.
+    pub clients: Vec<reqwest::Client>,
+    /// Round-robin selector.
+    pub next: AtomicUsize,
+    /// Pre-validated `Authorization: Bearer <token>` header, if configured.
+    pub auth_header: Option<HeaderValue>,
+    /// Client-side response body cap enforced while streaming chunks.
+    pub max_response_bytes: usize,
+}
+
+impl fmt::Debug for ExportHttpClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExportHttpClient")
+            .field("connections", &self.clients.len())
+            .field("auth_enabled", &self.auth_header.is_some())
+            .field("max_response_bytes", &self.max_response_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExportHttpClient {
+    /// Connects a balanced HTTP/2 client pool to an upstream export server `url`.
+    pub fn connect(url: &str, options: &RemoteBlockSourceOptions) -> Result<Self, ArchiveError> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let parsed = Url::parse(url).map_err(|err| ArchiveError::InvalidConfig {
+            reason: format!(
+                "invalid upstream export URL: {}",
+                ExowareStore::redact_userinfo(&err.to_string())
+            ),
+        })?;
+        let scheme = parsed.scheme();
+        if scheme != "http" && scheme != "https" {
+            return Err(ArchiveError::InvalidConfig {
+                reason: format!(
+                    "unsupported upstream export URL scheme {scheme:?}; expected http or https"
+                ),
+            });
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(ArchiveError::InvalidConfig {
+                reason: format!(
+                    "upstream export URL must not embed credentials; set {EXPORT_TOKEN_ENV} instead"
+                ),
+            });
+        }
+        if scheme == "http" && !Self::is_loopback_host(parsed.host_str()) {
+            if !options.allow_insecure_http {
+                return Err(ArchiveError::InvalidConfig {
+                    reason: "plaintext http:// is only allowed for loopback hosts; use https:// or pass --allow-insecure-http for an encrypted private tunnel".to_string(),
+                });
+            }
+            warn!(
+                "connecting over plaintext http:// to a non-loopback upstream export host; ensure transport is protected by an encrypted tunnel"
+            );
+        }
+        let auth_header = match options.auth_token.as_deref() {
+            None => None,
+            Some("") => {
+                return Err(ArchiveError::InvalidConfig {
+                    reason: "upstream export auth token must not be empty".to_string(),
+                });
+            }
+            Some(token) => {
+                let header = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+                    ArchiveError::InvalidConfig {
+                        reason: "upstream export auth token contains invalid HTTP header bytes"
+                            .to_string(),
+                    }
+                })?;
+                Some(header)
+            }
+        };
+        let connections = options.connections_per_node.clamp(1, MAX_EXPORT_CONNECTIONS_PER_NODE);
+        let mut clients = Vec::with_capacity(connections);
+        for _ in 0..connections {
+            let mut builder = reqwest::Client::builder()
+                // Never follow redirects from an untrusted server (prevents SSRF and Bearer
+                // credential leakage to third-party targets).
+                .redirect(reqwest::redirect::Policy::none())
+                .http2_adaptive_window(true)
+                .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+                .http2_keep_alive_while_idle(true);
+            if scheme == "http" {
+                builder = builder.http2_prior_knowledge();
+            }
+            if let Some(pem) = &options.ca_cert_pem {
+                let cert = reqwest::Certificate::from_pem(pem).map_err(|err| {
+                    ArchiveError::InvalidConfig { reason: format!("invalid CA certificate: {err}") }
+                })?;
+                builder = builder.add_root_certificate(cert);
+            }
+            let client = builder.build().map_err(|err| {
+                ArchiveError::store("connect", ExowareStore::redact_userinfo(&err.to_string()))
+            })?;
+            clients.push(client);
+        }
+        let base_url = url.trim_end_matches('/').to_string();
+        Ok(Self {
+            base_url,
+            clients,
+            next: AtomicUsize::new(0),
+            auth_header,
+            max_response_bytes: options.max_response_bytes.max(1),
+        })
+    }
+
+    /// Whether `host` refers to the local loopback interface (`localhost`, `127.0.0.0/8`, or `::1`).
+    pub fn is_loopback_host(host: Option<&str>) -> bool {
+        let Some(host) = host else {
+            return false;
+        };
+        if host.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        let trimmed = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+        trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }
+
+    /// Reads a response body incrementally, failing immediately with
+    /// [`ArchiveError::LimitExceeded`] if total bytes exceed `limit`.
+    async fn read_bounded_body(
+        mut response: reqwest::Response,
+        limit: usize,
+    ) -> Result<Bytes, ArchiveError> {
+        if let Some(declared) = response.content_length()
+            && declared > limit as u64
+        {
+            return Err(ArchiveError::LimitExceeded {
+                reason: format!(
+                    "upstream response declares {declared} bytes, exceeding {limit}-byte limit"
+                ),
+            });
+        }
+        let capacity = response
+            .content_length()
+            .and_then(|len| usize::try_from(len).ok())
+            .map_or(0, |len| len.min(limit).min(1024 * 1024));
+        let mut out = Vec::with_capacity(capacity);
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            ArchiveError::store("export", ExowareStore::redact_userinfo(&err.to_string()))
+        })? {
+            if out.len().saturating_add(chunk.len()) > limit {
+                return Err(ArchiveError::LimitExceeded {
+                    reason: format!("upstream response exceeded {limit}-byte limit"),
+                });
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(Bytes::from(out))
+    }
+
+    /// Sends one HTTP/2 request to `route` bounded by `deadline`.
+    pub async fn call(
+        &self,
+        method: Method,
+        route: &str,
+        body: Option<Bytes>,
+        deadline: Instant,
+    ) -> Result<Bytes, ArchiveError> {
+        let client = &self.clients[self.next.fetch_add(1, Ordering::Relaxed) % self.clients.len()];
+        let endpoint = format!("{}{route}", self.base_url);
+        let mut req = client.request(method, endpoint);
+        if let Some(auth) = &self.auth_header {
+            req = req.header(AUTHORIZATION, auth.clone());
+        }
+        if let Some(payload) = body {
+            req = req.header(CONTENT_TYPE, CONTENT_TYPE_BINARY).body(payload);
+        }
+        tokio::time::timeout_at(deadline.into(), async {
+            let response = req.send().await.map_err(|err| {
+                ArchiveError::store("export", ExowareStore::redact_userinfo(&err.to_string()))
+            })?;
+            let status = response.status();
+            if status == StatusCode::OK {
+                return Self::read_bounded_body(response, self.max_response_bytes).await;
+            }
+            let err_bytes =
+                Self::read_bounded_body(response, MAX_ERROR_BODY_BYTES).await.unwrap_or_default();
+            if let Ok(wire_err) = WireError::decode(&err_bytes) {
+                return Err(wire_err.into_archive());
+            }
+            if status == StatusCode::UNAUTHORIZED {
+                Err(ArchiveError::store("auth", "upstream export server rejected credentials"))
+            } else {
+                Err(ArchiveError::store(
+                    "export",
+                    format!("upstream export server returned HTTP {}", status.as_u16()),
+                ))
+            }
+        })
+        .await
+        .map_err(|_| ArchiveError::store("export", "upstream export request timed out"))?
+    }
+}
 
 /// Runtime options for [`RemoteBlockSource`].
 #[derive(Clone)]
@@ -144,7 +336,7 @@ pub struct UpstreamNode {
     /// Normalized redacted endpoint label for diagnostics (never carries credentials).
     pub label: String,
     /// Hardened HTTP/2 client pool targeting this node's export server.
-    pub client: RemoteHttpClient,
+    pub client: ExportHttpClient,
     /// Whether `/v1/export/status` has confirmed matching `(chain_id, genesis_hash)`.
     pub verified_identity: AtomicBool,
     /// Timestamp until which this node is deprioritized behind healthy peers.
@@ -222,16 +414,6 @@ impl RemoteBlockSource {
             });
         }
 
-        let http_options = RemoteReaderOptions {
-            budget: options.timeout,
-            max_response_bytes: options.max_response_bytes,
-            connections: options.connections_per_node.clamp(1, MAX_EXPORT_CONNECTIONS_PER_NODE),
-            allow_insecure_http: options.allow_insecure_http,
-            auth_token: options.auth_token.clone(),
-            ca_cert_pem: options.ca_cert_pem.clone(),
-            ..RemoteReaderOptions::default()
-        };
-
         let mut seen = HashSet::with_capacity(urls.len());
         let mut upstreams = Vec::with_capacity(urls.len());
         for raw_url in urls {
@@ -243,12 +425,7 @@ impl RemoteBlockSource {
                     ),
                 });
             }
-            let client = RemoteHttpClient::connect_with_labels(
-                raw_url,
-                &http_options,
-                EXPORT_TOKEN_ENV,
-                "--allow-insecure-http",
-            )?;
+            let client = ExportHttpClient::connect(raw_url, &options)?;
             upstreams.push(UpstreamNode {
                 label: normalized,
                 client,
@@ -338,11 +515,7 @@ impl RemoteBlockSource {
         deadline: Instant,
     ) -> Result<ExportStatusResponse, ArchiveError> {
         let node = &self.upstreams[idx];
-        let raw = node
-            .client
-            .call(Method::GET, ROUTE_EXPORT_STATUS, None, deadline)
-            .await
-            .map_err(|(err, _)| err)?;
+        let raw = node.client.call(Method::GET, ROUTE_EXPORT_STATUS, None, deadline).await?;
         let status = ExportStatusResponse::decode(&raw)?;
         if status.chain_id != self.chain_id || status.genesis_hash != self.genesis_hash {
             node.verified_identity.store(false, Ordering::Relaxed);
@@ -561,8 +734,7 @@ impl RemoteBlockSource {
                 Some(BlockRequest { number }.encode()),
                 deadline,
             )
-            .await
-            .map_err(|(err, _)| err)?;
+            .await?;
         let resp = ExportHeaderResponse::decode(&raw)?;
         let header = BlockCodec::decode_header(&resp.header)?;
         if header.number != number {
@@ -863,25 +1035,25 @@ impl RemoteBlockSource {
                 .await
             {
                 Ok(raw) => raw,
-                Err((ArchiveError::LimitExceeded { reason }, _)) => {
+                Err(ArchiveError::LimitExceeded { reason }) => {
                     limit_exceeded_count += 1;
                     limit_exceeded_reason.get_or_insert(reason);
                     continue;
                 }
-                Err((ArchiveError::Pruned { earliest, .. }, _)) => {
+                Err(ArchiveError::Pruned { earliest, .. }) => {
                     pruned_count += 1;
                     earliest_pruned =
                         Some(earliest_pruned.map_or(earliest, |cur| cur.min(earliest)));
                     continue;
                 }
-                Err((ArchiveError::NotArchived { highest, .. }, _)) => {
+                Err(ArchiveError::NotArchived { highest, .. }) => {
                     not_archived_count += 1;
                     if let Some(h) = highest {
                         highest_seen = Some(highest_seen.map_or(h, |cur| cur.max(h)));
                     }
                     continue;
                 }
-                Err((err, _)) => {
+                Err(err) => {
                     warn!(
                         upstream = %self.upstreams[idx].label,
                         first,
@@ -1122,7 +1294,6 @@ impl BlockSource for RemoteBlockSource {
 
 /// Standalone single-writer archive exporter delegating publication to [`ExowareExporter`] over a
 /// pooled [`RemoteBlockSource`].
-#[cfg(feature = "writer")]
 #[derive(Debug)]
 pub struct ArchiveWriter {
     /// Connected Exoware store namespace.
@@ -1139,7 +1310,6 @@ pub struct ArchiveWriter {
     pub provision: bool,
 }
 
-#[cfg(feature = "writer")]
 impl ArchiveWriter {
     /// Runs the standalone writer until `shutdown` resolves or a terminal error occurs, reusing
     /// [`ExowareExporter`] for config provisioning, idempotent marker checks, publishing, and
@@ -1165,7 +1335,6 @@ impl ArchiveWriter {
 ///
 /// Secrets are read exclusively from environment variables (`EXOWARE_API_KEY` for Exoware writes
 /// and optional `BASE_ARCHIVE_EXPORT_TOKEN` for upstream full-node export server Bearer auth).
-#[cfg(feature = "writer")]
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(next_help_heading = "Standalone archive writer")]
 pub struct ArchiveWriterArgs {
@@ -1331,7 +1500,6 @@ pub struct ArchiveWriterArgs {
     pub upstream_cooldown: Duration,
 }
 
-#[cfg(feature = "writer")]
 impl ArchiveWriterArgs {
     /// Parses `--source-connections` in `1..=MAX_EXPORT_CONNECTIONS_PER_NODE`.
     pub fn parse_source_connections(raw: &str) -> Result<usize, String> {
@@ -1467,7 +1635,6 @@ impl ArchiveWriterArgs {
     }
 }
 
-#[cfg(feature = "writer")]
 impl Default for ArchiveWriterArgs {
     fn default() -> Self {
         Self {
@@ -1496,15 +1663,12 @@ impl Default for ArchiveWriterArgs {
     }
 }
 
-#[cfg(all(test, any(feature = "writer", feature = "export-server")))]
+#[cfg(test)]
 mod tests {
-    #[cfg(feature = "writer")]
     use clap::error::ErrorKind::{UnknownArgument, ValueValidation};
 
-    #[cfg(feature = "writer")]
     use super::*;
 
-    #[cfg(feature = "writer")]
     #[test]
     fn writer_cli_args_enforce_https_quorum_dedup_and_reject_secret_flags() {
         let single = ArchiveWriterArgs::try_parse_from([
@@ -1616,6 +1780,16 @@ mod tests {
         ));
         assert!(matches!(
             RemoteBlockSource::connect(
+                &["https://user:secret@node-a.internal:8561".to_string()],
+                verifier.clone(),
+                1,
+                B256::ZERO,
+                RemoteBlockSourceOptions::default(),
+            ),
+            Err(ArchiveError::InvalidConfig { .. })
+        ));
+        assert!(matches!(
+            RemoteBlockSource::connect(
                 &["http://127.0.0.1:8561".to_string()],
                 verifier,
                 1,
@@ -1633,7 +1807,7 @@ mod tests {
         assert!(debug.contains("<redacted>"));
     }
 
-    #[cfg(all(feature = "export-server", feature = "writer"))]
+    #[cfg(feature = "export-server")]
     mod integration {
         use alloy_eips::BlockNumHash;
         use axum::{
@@ -1679,7 +1853,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
             let url = format!("http://{}", listener.local_addr().expect("addr"));
             let (stop_tx, stop_rx) = oneshot::channel::<()>();
-            let transport = config.transport_config();
+            let transport = config.clone();
             let task = tokio::spawn(async move {
                 let _ = transport
                     .serve_router(router, listener, async move {
@@ -2178,7 +2352,7 @@ mod tests {
                 let slow_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
                 let timeout_url = format!("http://{}", slow_listener.local_addr().expect("addr"));
                 let (stop_slow, stop_slow_rx) = oneshot::channel::<()>();
-                let slow_transport = slow_cfg.transport_config();
+                let slow_transport = slow_cfg.clone();
                 tokio::spawn(async move {
                     let _ = slow_transport
                         .serve_router(slow_router, slow_listener, async move {

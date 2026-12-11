@@ -1,6 +1,6 @@
 [package]
 name = "base-exoware-archive"
-description = "Exoware-backed historical archive store: canonical segment rows, CAS-free publication, pruning, auditing, and standalone remote reader"
+description = "Exoware-backed historical archive store: canonical segment rows, CAS-free publication, pruning, auditing, and standalone writer"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -60,23 +60,19 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-th
 [features]
 default = []
 metrics = [ "base-archive/metrics", "base-metrics/metrics", "dep:metrics" ]
-remote-client = [ "dep:http", "dep:reqwest" ]
-remote-server = [
+export-server = [
 	"dep:axum",
-	"dep:base-execution-chainspec",
-	"dep:clap",
-	"dep:humantime",
 	"dep:hyper",
 	"dep:hyper-util",
 	"dep:tower",
 	"tokio/net",
 	"tokio/rt-multi-thread",
 ]
-export-server = [ "remote-server" ]
 writer = [
 	"dep:base-execution-chainspec",
 	"dep:clap",
+	"dep:http",
 	"dep:humantime",
-	"remote-client",
+	"dep:reqwest",
 	"tokio/rt-multi-thread",
 ]

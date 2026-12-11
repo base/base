@@ -1626,31 +1626,22 @@ mod tests {
         );
         StandardBaseRethNode::runner(args).expect("runner builds with archive flags");
 
-        let remote_args = CommandParser::<StandardNodeArgs>::parse_from([
+        let direct_with_export = CommandParser::<StandardNodeArgs>::parse_from([
             "reth",
-            "--archive.remote.url",
-            "https://archive-reader.internal:8443",
-            "--archive.remote.min-retention-blocks",
-            "128",
+            "--archive.exoware.url",
+            "http://127.0.0.1:9000",
             "--archive.export-server.listen",
             "127.0.0.1:8561",
         ])
         .args;
-        assert!(remote_args.archive.enabled());
+        assert!(direct_with_export.archive.enabled());
+        assert!(!direct_with_export.archive.exoware.archive_exoware_export);
         assert_eq!(
-            remote_args.archive.remote,
-            base_archive_rpc::RemoteArchiveArgs {
-                archive_remote_url: Some("https://archive-reader.internal:8443".to_string()),
-                archive_remote_min_retention_blocks: 128,
-                ..base_archive_rpc::RemoteArchiveArgs::default()
-            }
-        );
-        assert_eq!(
-            remote_args.archive.export_server.archive_export_server_listen,
+            direct_with_export.archive.export_server.archive_export_server_listen,
             Some("127.0.0.1:8561".parse().unwrap())
         );
-        StandardBaseRethNode::runner(remote_args)
-            .expect("runner builds with remote archive reader and export server flags");
+        StandardBaseRethNode::runner(direct_with_export)
+            .expect("runner builds with direct archive reader and export server flags");
 
         let export_only = CommandParser::<StandardNodeArgs>::parse_from([
             "reth",
@@ -1667,17 +1658,13 @@ mod tests {
     #[cfg(not(feature = "exoware-archive"))]
     #[test]
     fn test_standard_node_args_omits_exoware_flags_when_feature_disabled() {
-        for flag in
-            ["--archive.exoware.url", "--archive.remote.url", "--archive.export-server.listen"]
-        {
+        for flag in ["--archive.exoware.url", "--archive.export-server.listen"] {
             let err = CommandParser::<StandardNodeArgs>::try_parse_from([
                 "reth",
                 flag,
                 "http://127.0.0.1:9000",
             ])
-            .expect_err(
-                "exoware, remote, and export-server flags must be absent when feature is off",
-            );
+            .expect_err("exoware and export-server flags must be absent when feature is off");
             assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
         }
     }
