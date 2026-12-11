@@ -109,6 +109,10 @@ reth-provider = { workspace = true, features = ["test-utils"] }
 name = "insertion"
 harness = false
 
+[[bench]]
+name = "simulate_withdrawals_root"
+harness = false
+
 [features]
 default = [ "metrics" ]
 client = [
