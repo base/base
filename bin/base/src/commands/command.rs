@@ -4,6 +4,8 @@
 use base_batcher_cli::BatcherArgs;
 #[cfg(feature = "batcher")]
 use base_cli_utils::RuntimeManager;
+#[cfg(feature = "archive")]
+use base_execution_cli::commands::ArchiveBackfillCommand;
 use base_execution_cli::{
     chainspec::BaseChainSpecParser,
     commands::{MaintenanceCommand, base_proofs},
@@ -63,6 +65,11 @@ pub(crate) enum BaseCommand {
     /// Snapshot manifest generation and download utilities (uses its own --chain flag).
     #[command(name = "snapshot")]
     Snapshot(Box<SnapshotCommand>),
+    /// Export finalized history from an archival datadir into an external archive (uses its own
+    /// --chain flag).
+    #[cfg(feature = "archive")]
+    #[command(name = "archive-backfill")]
+    ArchiveBackfill(Box<ArchiveBackfillCommand>),
 }
 
 impl BaseCommand {
@@ -100,6 +107,11 @@ impl BaseCommand {
             Self::Snapshot(snapshot) => {
                 chain_resolver.reject_for_reth_command("base snapshot")?;
                 snapshot.command.run()
+            }
+            #[cfg(feature = "archive")]
+            Self::ArchiveBackfill(command) => {
+                chain_resolver.reject_for_reth_command("base archive-backfill")?;
+                MaintenanceCommand::ArchiveBackfill(command).run_with_default_runner()
             }
         }
     }
@@ -291,5 +303,44 @@ mod tests {
         })
         .await;
         assert!(scrape.is_ok(), "missing startup upgrade gauges on the reth metrics endpoint");
+    }
+
+    #[cfg(feature = "exoware-archive")]
+    #[test]
+    fn parses_archive_backfill() {
+        let cli = BaseCli::try_parse_from([
+            "base",
+            "archive-backfill",
+            "--chain",
+            "dev",
+            "--datadir",
+            "/data",
+            "--archive.exoware.url",
+            "http://store:8080",
+            "--archive.exoware.namespace",
+            "backfill/",
+        ])
+        .unwrap();
+        let crate::commands::BaseCommand::ArchiveBackfill(command) = cli.command else {
+            panic!("expected archive-backfill command");
+        };
+        assert_eq!(
+            command.backfill.archive.exoware.archive_exoware_url.as_deref(),
+            Some("http://store:8080")
+        );
+        assert_eq!(command.backfill.archive.exoware.archive_exoware_namespace, "backfill/");
+    }
+
+    #[cfg(not(feature = "archive"))]
+    #[test]
+    fn omits_archive_backfill_when_feature_disabled() {
+        let err = BaseCli::try_parse_from([
+            "base",
+            "archive-backfill",
+            "--archive.exoware.url",
+            "http://store:8080",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
     }
 }

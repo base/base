@@ -3,13 +3,13 @@
 use std::{sync::Arc, time::Duration};
 
 use alloy_primitives::B256;
-use base_archive::{BlockVerifier, HistoryReader, NodeState};
+use base_archive::{BlockVerifier, HistoryBackfiller, HistoryReader, NodeState};
 use base_execution_chainspec::BaseChainSpec;
 use base_exoware_archive::{
     ArchiveConfig, ArchiveError, DEFAULT_CACHE_BYTES, DEFAULT_EXPORT_BATCH_BLOCKS,
     DEFAULT_NAMESPACE, DEFAULT_PREFETCH_BLOCKS, DEFAULT_PREFETCH_BYTES, DEFAULT_STORE_TIMEOUT,
-    ExowareHistoryReader, ExowareReaderOptions, ExowareStore, MAX_BLOCKS_PER_SEGMENT,
-    PublisherOptions, ReaderLimits,
+    ExowareExporter, ExowareHistoryReader, ExowareReaderOptions, ExowareStore,
+    MAX_BLOCKS_PER_SEGMENT, PublisherOptions, ReaderLimits,
 };
 use reth_chainspec::EthChainSpec;
 use tracing::info;
@@ -306,6 +306,31 @@ impl ArchiveBackend for ExowareArchiveArgs {
                 prefetch_bytes: self.archive_exoware_prefetch_bytes,
             },
         )))
+    }
+
+    fn validate_backfill(&self) -> Result<(), String> {
+        if self.archive_exoware_min_retention_margin != DEFAULT_MIN_RETENTION_MARGIN {
+            return Err(
+                "--archive.exoware.min-retention-margin configures the live reader node and is not accepted by archive-backfill"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    fn build_backfiller(
+        &self,
+        chain_spec: Arc<BaseChainSpec>,
+    ) -> eyre::Result<Option<Box<dyn HistoryBackfiller>>> {
+        let config = self.archive_config(chain_spec.chain().id(), chain_spec.genesis_hash())?;
+        let store = self.connect_store()?;
+        Ok(Some(Box::new(ExowareExporter {
+            store,
+            verifier: BlockVerifier::new(chain_spec),
+            config,
+            options: self.publisher_options(),
+            provision: self.archive_exoware_provision,
+        })))
     }
 }
 

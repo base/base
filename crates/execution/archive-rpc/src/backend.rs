@@ -2,7 +2,7 @@
 
 use std::{fmt, sync::Arc, time::Duration};
 
-use base_archive::{ArchiveError, HistoryReader, NodeState};
+use base_archive::{ArchiveError, HistoryBackfiller, HistoryReader, NodeState};
 use base_execution_chainspec::BaseChainSpec;
 use reth_prune_types::{PruneMode, PruneModes, PruneSegment};
 
@@ -103,6 +103,20 @@ pub trait ArchiveBackend: Send + Sync + fmt::Debug + 'static {
         chain_spec: Arc<BaseChainSpec>,
         retry_after: Duration,
     ) -> eyre::Result<Arc<dyn HistoryReader>>;
+
+    /// Rejects flags that only apply to live reader nodes when running offline `archive-backfill`.
+    fn validate_backfill(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Builds an offline [`HistoryBackfiller`] for `archive-backfill`, or `None` when this
+    /// backend does not support offline backfill.
+    fn build_backfiller(
+        &self,
+        _chain_spec: Arc<BaseChainSpec>,
+    ) -> eyre::Result<Option<Box<dyn HistoryBackfiller>>> {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

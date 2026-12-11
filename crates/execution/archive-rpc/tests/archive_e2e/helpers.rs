@@ -22,7 +22,8 @@ use base_common_rpc_types::BaseTransactionRequest;
 use base_execution_base_tx_rpc_node::TxBaseRpcExtension;
 use base_execution_chainspec::BaseChainSpec;
 use base_exoware_archive::{
-    ArchiveConfig, ArchiveStore, ExowareArchive, ExowareExporter, ExowareStore, PublisherOptions,
+    ArchiveConfig, ArchiveKey, ArchiveStore, ExowareArchive, ExowareExporter, ExowareStore,
+    PublisherOptions,
 };
 use base_node_runner::test_utils::{
     L1_BLOCK_INFO_DEPOSIT_TX, LocalNodeRetention, RethRpcModule, RpcModuleSelection, TestHarness,
@@ -245,6 +246,20 @@ pub(crate) async fn counting_store() -> (String, Arc<AtomicUsize>) {
         }
     });
     (url, connections)
+}
+
+pub(crate) async fn stored_markers(store: &ExowareStore) -> Vec<u64> {
+    ExowareArchive::<ExowareStore>::range_all(
+        &store.session(),
+        &ArchiveKey::marker(0),
+        &ArchiveKey::marker(u64::MAX),
+        usize::MAX,
+    )
+    .await
+    .expect("marker scan")
+    .into_iter()
+    .map(|(key, _)| ArchiveKey::number(&key).expect("marker segment"))
+    .collect()
 }
 
 pub(crate) fn genesis_with_channel_nonce() -> Genesis {
