@@ -7,19 +7,11 @@
 //! transactions wait.
 
 use core::ops::Bound;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_primitives::{TxHash, U256, map::HashMap};
+use alloy_primitives::{U256, map::HashMap};
 
 use crate::{Condition, EntryId, Field, Key, Test};
-
-/// What a condition index files a condition under: ordered, with bounds for range scans.
-pub trait IndexRef: Copy + Ord {
-    /// Below every reference.
-    const MIN: Self;
-    /// Above every reference.
-    const MAX: Self;
-}
 
 /// One condition of one transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -30,35 +22,109 @@ pub struct ConditionRef {
     pub index: u8,
 }
 
-impl IndexRef for ConditionRef {
-    const MIN: Self = Self { entry: EntryId::MIN, index: 0 };
-    const MAX: Self = Self { entry: EntryId::MAX, index: u8::MAX };
+/// The conditions filed under one threshold. Most thresholds hold one, and the threshold is
+/// stored once however many share it.
+#[derive(Debug, Clone)]
+pub enum Refs<C> {
+    /// One condition.
+    One(C),
+    /// Two or more.
+    Many(Box<BTreeSet<C>>),
 }
 
-/// A transaction filed by hash, for an index of its conditions kept outside the pool.
-impl IndexRef for TxHash {
-    const MIN: Self = Self::ZERO;
-    const MAX: Self = Self::repeat_byte(u8::MAX);
+impl<C: Copy + Ord> Refs<C> {
+    fn insert(&mut self, reference: C) {
+        match self {
+            Self::One(one) if *one != reference => {
+                *self = Self::Many(Box::new(BTreeSet::from([*one, reference])));
+            }
+            Self::One(_) => {}
+            Self::Many(set) => {
+                set.insert(reference);
+            }
+        }
+    }
+
+    /// Removes `reference`, and returns whether no condition is left.
+    fn remove(&mut self, reference: C) -> bool {
+        match self {
+            Self::One(one) => *one == reference,
+            Self::Many(set) => {
+                set.remove(&reference);
+                if set.len() == 1 {
+                    *self = Self::One(*set.first().expect("one left"));
+                }
+                false
+            }
+        }
+    }
+
+    fn contains(&self, reference: C) -> bool {
+        match self {
+            Self::One(one) => *one == reference,
+            Self::Many(set) => set.contains(&reference),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(set) => set.len(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = C> + '_ {
+        let (one, many) = match self {
+            Self::One(one) => (Some(*one), None),
+            Self::Many(set) => (None, Some(set.iter().copied())),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
 }
 
-/// Conditions on one field of one value.
+/// Conditions on one field of one value, by threshold.
 #[derive(Debug, Clone)]
 pub struct Group<C> {
     field: Field,
-    ordered: BTreeSet<(U256, C)>,
-    equal: BTreeSet<(U256, C)>,
+    ordered: BTreeMap<U256, Refs<C>>,
+    equal: BTreeMap<U256, Refs<C>>,
 }
 
-impl<C: IndexRef> Group<C> {
+impl<C: Copy + Ord> Group<C> {
     const fn new(field: Field) -> Self {
-        Self { field, ordered: BTreeSet::new(), equal: BTreeSet::new() }
+        Self { field, ordered: BTreeMap::new(), equal: BTreeMap::new() }
     }
 
-    const fn bucket(&mut self, test: Test) -> (&mut BTreeSet<(U256, C)>, U256) {
+    const fn bucket(&mut self, test: Test) -> (&mut BTreeMap<U256, Refs<C>>, U256) {
         match test {
             Test::Below(threshold) | Test::NotBelow(threshold) => (&mut self.ordered, threshold),
             Test::Equal(value) | Test::NotEqual(value) => (&mut self.equal, value),
         }
+    }
+
+    fn insert(&mut self, test: Test, reference: C) {
+        let (bucket, threshold) = self.bucket(test);
+        match bucket.get_mut(&threshold) {
+            Some(refs) => refs.insert(reference),
+            None => {
+                bucket.insert(threshold, Refs::One(reference));
+            }
+        }
+    }
+
+    fn remove(&mut self, test: Test, reference: C) {
+        let (bucket, threshold) = self.bucket(test);
+        if bucket.get_mut(&threshold).is_some_and(|refs| refs.remove(reference)) {
+            bucket.remove(&threshold);
+        }
+    }
+
+    fn contains(&self, test: Test, reference: C) -> bool {
+        let refs = match test {
+            Test::Below(threshold) | Test::NotBelow(threshold) => self.ordered.get(&threshold),
+            Test::Equal(value) | Test::NotEqual(value) => self.equal.get(&value),
+        };
+        refs.is_some_and(|refs| refs.contains(reference))
     }
 
     fn is_empty(&self) -> bool {
@@ -66,7 +132,7 @@ impl<C: IndexRef> Group<C> {
     }
 
     fn len(&self) -> usize {
-        self.ordered.len() + self.equal.len()
+        self.ordered.values().chain(self.equal.values()).map(Refs::len).sum()
     }
 
     /// Pushes the conditions whose truth differs between field values `a` and `b`.
@@ -75,87 +141,134 @@ impl<C: IndexRef> Group<C> {
             return;
         }
         let (low, high) = if a < b { (a, b) } else { (b, a) };
-        let range = (Bound::Excluded((low, C::MAX)), Bound::Included((high, C::MAX)));
-        out.extend(self.ordered.range(range).map(|(_, reference)| *reference));
+        let range = (Bound::Excluded(low), Bound::Included(high));
+        out.extend(self.ordered.range(range).flat_map(|(_, refs)| refs.iter()));
         for value in [a, b] {
-            out.extend(
-                self.equal
-                    .range((value, C::MIN)..=(value, C::MAX))
-                    .map(|(_, reference)| *reference),
-            );
+            out.extend(self.equal.get(&value).into_iter().flat_map(Refs::iter));
         }
     }
 }
 
 /// The conditions on one value, by field and by the threshold where their truth changes, so
 /// that a change of the value visits only the conditions it flips.
-#[derive(Debug, Clone)]
-pub struct Thresholds<C> {
-    groups: Vec<Group<C>>,
+///
+/// A value only one condition reads, the common case for a storage slot only one transaction
+/// depends on, holds it inline, without allocating. A second condition moves both into groups,
+/// where they stay until the value is dropped.
+#[derive(Debug, Clone, Default)]
+pub enum Thresholds<C> {
+    /// No condition.
+    #[default]
+    Empty,
+    /// One condition: a test on a field of the value.
+    One {
+        /// The field read.
+        field: Field,
+        /// The test.
+        test: Test,
+        /// The condition.
+        reference: C,
+    },
+    /// The conditions by field, each field's group once.
+    Many(Vec<Group<C>>),
 }
 
-impl<C> Default for Thresholds<C> {
-    fn default() -> Self {
-        Self { groups: Vec::new() }
-    }
-}
-
-impl<C: IndexRef> Thresholds<C> {
+impl<C: Copy + Ord> Thresholds<C> {
     /// Files `reference` under `condition`, whose key is the value's.
     pub fn insert(&mut self, condition: Condition, reference: C) {
-        let position = match self.groups.iter().position(|group| group.field == condition.field) {
-            Some(position) => position,
-            None => {
-                self.groups.push(Group::new(condition.field));
-                self.groups.len() - 1
+        let (field, test) = (condition.field, condition.test);
+        match self {
+            Self::Empty => *self = Self::One { field, test, reference },
+            Self::One { field: first_field, test: first_test, reference: first } => {
+                let mut groups = Vec::new();
+                Self::file(&mut groups, *first_field, *first_test, *first);
+                Self::file(&mut groups, field, test, reference);
+                *self = Self::Many(groups);
             }
-        };
-        let (bucket, threshold) = self.groups[position].bucket(condition.test);
-        bucket.insert((threshold, reference));
+            Self::Many(groups) => Self::file(groups, field, test, reference),
+        }
+    }
+
+    /// Files `reference` with test `test` on `field` in the group of its field.
+    fn file(groups: &mut Vec<Group<C>>, field: Field, test: Test, reference: C) {
+        if let Some(group) = groups.iter_mut().find(|group| group.field == field) {
+            group.insert(test, reference);
+        } else {
+            let mut group = Group::new(field);
+            group.insert(test, reference);
+            groups.push(group);
+        }
     }
 
     /// Removes `reference`, filed under `condition`.
     pub fn remove(&mut self, condition: Condition, reference: C) {
-        let Some(position) = self.groups.iter().position(|group| group.field == condition.field)
-        else {
-            return;
-        };
-        let group = &mut self.groups[position];
-        let (bucket, threshold) = group.bucket(condition.test);
-        bucket.remove(&(threshold, reference));
-        if group.is_empty() {
-            self.groups.swap_remove(position);
+        match self {
+            Self::Empty => {}
+            Self::One { .. } => {
+                if self.contains(condition, reference) {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(groups) => {
+                let Some(position) = groups.iter().position(|group| group.field == condition.field)
+                else {
+                    return;
+                };
+                groups[position].remove(condition.test, reference);
+                if groups[position].is_empty() {
+                    groups.swap_remove(position);
+                }
+            }
         }
     }
 
     /// Pushes the conditions whose truth differs between values `a` and `b`.
     pub fn flips(&self, a: U256, b: U256, out: &mut Vec<C>) {
-        for group in &self.groups {
-            group.flips(group.field.read(a), group.field.read(b), out);
+        match self {
+            Self::Empty => {}
+            Self::One { field, test, reference } => {
+                if test.holds(field.read(a)) != test.holds(field.read(b)) {
+                    out.push(*reference);
+                }
+            }
+            Self::Many(groups) => {
+                for group in groups {
+                    group.flips(group.field.read(a), group.field.read(b), out);
+                }
+            }
         }
     }
 
     /// Whether `reference` is filed under `condition`.
     pub fn contains(&self, condition: Condition, reference: C) -> bool {
-        let Some(group) = self.groups.iter().find(|group| group.field == condition.field) else {
-            return false;
-        };
-        match condition.test {
-            Test::Below(threshold) | Test::NotBelow(threshold) => {
-                group.ordered.contains(&(threshold, reference))
+        match self {
+            Self::Empty => false,
+            Self::One { field, test, reference: one } => {
+                (*field, *test, *one) == (condition.field, condition.test, reference)
             }
-            Test::Equal(value) | Test::NotEqual(value) => group.equal.contains(&(value, reference)),
+            Self::Many(groups) => groups
+                .iter()
+                .find(|group| group.field == condition.field)
+                .is_some_and(|group| group.contains(condition.test, reference)),
         }
     }
 
     /// Number of filed conditions.
     pub fn len(&self) -> usize {
-        self.groups.iter().map(Group::len).sum()
+        match self {
+            Self::Empty => 0,
+            Self::One { .. } => 1,
+            Self::Many(groups) => groups.iter().map(Group::len).sum(),
+        }
     }
 
     /// Whether no condition is filed.
     pub const fn is_empty(&self) -> bool {
-        self.groups.is_empty()
+        match self {
+            Self::Empty => true,
+            Self::One { .. } => false,
+            Self::Many(groups) => groups.is_empty(),
+        }
     }
 }
 

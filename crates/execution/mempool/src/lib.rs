@@ -34,9 +34,7 @@ mod order;
 pub use order::{Band, Order, OrderKey, Place, Standing, Stream, Terms, Walk, WalkDirection};
 
 mod condition_index;
-pub use condition_index::{
-    ConditionIndex, ConditionRef, Group, IndexRef, KeyConditions, Thresholds,
-};
+pub use condition_index::{ConditionIndex, ConditionRef, Group, KeyConditions, Refs, Thresholds};
 
 mod pool;
 pub use pool::{Account, Entry, Lane, LiveCharge, Pool, Ranked, TxInfo, Usage};
