@@ -7,7 +7,10 @@
 //!   pending-pool short-circuits, and `eth_feeHistory` parity.
 //! - [`execution`]: historical `eth_call`, `eth_estimateGas`, `eth_createAccessList`,
 //!   `eth_callMany`, `eth_simulateV1`, `trace_*`, and `debug_trace*` parity plus failure semantics.
+//! - [`backfill`]: offline read-only `archive-backfill` command behavior, resumption, and
+//!   verification checks.
 
+mod backfill;
 mod execution;
 mod helpers;
 mod rpc;

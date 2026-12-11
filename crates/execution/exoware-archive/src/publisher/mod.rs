@@ -1,4 +1,4 @@
-//! CAS-free segment publisher.
+//! CAS-free segment publisher and concurrent ordered backfiller.
 //!
 //! Each segment's rows are a deterministic function of its finalized blocks. Multiple exporters
 //! converge to the same bytes without compare-and-swap by writing block rows in bounded batches,
@@ -6,6 +6,8 @@
 //!
 //! - [`mod@publish`]: streaming row-then-marker publication, lost-ack recovery, and quarantine
 //!   guards.
+//! - [`mod@backfill`]: finite concurrent windowed backfill with strict ascending marker commits
+//!   and `--verify-existing` validation.
 
 use std::{
     future::Future,
@@ -32,6 +34,9 @@ use crate::{
 };
 
 mod publish;
+
+mod backfill;
+pub use backfill::BackfillPlan;
 
 /// Default byte target per `Put` batch, well under the 256 `MiB` request limit.
 pub const DEFAULT_MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;

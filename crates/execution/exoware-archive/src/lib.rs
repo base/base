@@ -55,9 +55,9 @@ pub use archive::{
 
 mod publisher;
 pub use publisher::{
-    BatchLoading, DEFAULT_EXPORT_BATCH_BLOCKS, DEFAULT_MAX_BATCH_BYTES, DEFAULT_MAX_BATCH_ROWS,
-    MarkerCheck, MarkerState, PublishOutcome, PublisherOptions, PutSize, RowAnchor, RowsState,
-    SegmentPublisher, SegmentWrite, StepOutcome,
+    BackfillPlan, BatchLoading, DEFAULT_EXPORT_BATCH_BLOCKS, DEFAULT_MAX_BATCH_BYTES,
+    DEFAULT_MAX_BATCH_ROWS, MarkerCheck, MarkerState, PublishOutcome, PublisherOptions, PutSize,
+    RowAnchor, RowsState, SegmentPublisher, SegmentWrite, StepOutcome,
 };
 
 mod exporter;

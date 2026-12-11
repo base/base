@@ -27,6 +27,7 @@ base-common-consensus = { workspace = true, features = ["std", "reth"] }
 
 # reth
 revm.workspace = true
+reth-tasks.workspace = true
 reth-db-api.workspace = true
 reth-provider.workspace = true
 reth-chainspec.workspace = true
@@ -54,10 +55,11 @@ lru.workspace = true
 eyre.workspace = true
 futures.workspace = true
 tracing.workspace = true
+thiserror.workspace = true
 async-trait.workspace = true
 humantime = { workspace = true, optional = true }
 clap = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "signal", "sync", "time", "macros"] }
 
 [dev-dependencies]
 serde.workspace = true

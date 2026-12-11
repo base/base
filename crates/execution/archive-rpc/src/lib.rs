@@ -53,3 +53,9 @@ pub use history::{ArchiveHistory, ExecutionCleanup};
 
 mod extension;
 pub use extension::{ArchiveExtension, RETENTION_TTL};
+
+mod backfill;
+pub use backfill::{
+    ArchiveBackfill, ArchiveBackfillArgs, BackfillError, MAX_BACKFILL_CONCURRENCY, PersistedHead,
+    SourceEligibility,
+};
