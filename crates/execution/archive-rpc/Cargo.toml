@@ -87,7 +87,7 @@ serde_json = { workspace = true, features = ["std"] }
 base-archive = { workspace = true, features = ["metrics"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 base-node-runner = { workspace = true, features = ["test-utils"] }
-base-exoware-archive = { workspace = true, features = ["metrics", "export-server"] }
+base-exoware-archive = { workspace = true, features = ["metrics", "export-server", "writer"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
 [[test]]

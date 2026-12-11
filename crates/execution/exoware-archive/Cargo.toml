@@ -16,6 +16,7 @@ workspace = true
 # workspace
 base-archive.workspace = true
 base-metrics.workspace = true
+base-execution-chainspec = { workspace = true, optional = true }
 base-common-consensus = { workspace = true, features = ["std", "k256", "reth"] }
 
 # alloy
@@ -36,7 +37,9 @@ tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 # remote transport (optional)
 http = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
+humantime = { workspace = true, optional = true }
 tower = { workspace = true, features = ["util"], optional = true }
+clap = { workspace = true, features = ["derive"], optional = true }
 axum = { workspace = true, features = ["tokio", "http1", "http2"], optional = true }
 reqwest = { workspace = true, features = ["http2", "rustls-no-provider"], optional = true }
 hyper-util = { workspace = true, features = ["server-auto", "service", "tokio"], optional = true }
@@ -66,7 +69,10 @@ export-server = [
 	"tokio/rt-multi-thread",
 ]
 writer = [
+	"dep:base-execution-chainspec",
+	"dep:clap",
 	"dep:http",
+	"dep:humantime",
 	"dep:reqwest",
 	"tokio/rt-multi-thread",
 ]

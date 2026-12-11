@@ -111,9 +111,11 @@ pub use export_server::{
 mod writer;
 #[cfg(feature = "writer")]
 pub use writer::{
-    ChunkAttempts, DEFAULT_EXPORT_CONNECTIONS_PER_NODE, DEFAULT_EXPORT_REQUEST_TIMEOUT,
-    DEFAULT_UPSTREAM_COOLDOWN, ExportHttpClient, MAX_EXPORT_CONNECTIONS_PER_NODE,
-    QuorumHeaderProbe, RemoteBlockSource, RemoteBlockSourceOptions, UpstreamNode,
+    ArchiveWriter, ArchiveWriterArgs, ChunkAttempts, DEFAULT_EXPORT_CONNECTIONS_PER_NODE,
+    DEFAULT_EXPORT_REQUEST_TIMEOUT, DEFAULT_UPSTREAM_COOLDOWN, DEFAULT_WRITER_POLL_INTERVAL,
+    DEFAULT_WRITER_SEGMENT_BLOCKS, DEFAULT_WRITER_STORE_CONNECTIONS, ExportHttpClient,
+    MAX_EXPORT_CONNECTIONS_PER_NODE, QuorumHeaderProbe, RemoteBlockSource,
+    RemoteBlockSourceOptions, UpstreamNode,
 };
 
 #[cfg(test)]
