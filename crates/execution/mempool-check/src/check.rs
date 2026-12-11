@@ -5,7 +5,7 @@ use std::sync::Arc;
 use alloy_consensus::{Signed, Transaction, transaction::SignerRecoverable};
 use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{Address, B256, Bytes, U256};
-use base_common_base_tx::IntrinsicGas;
+use base_common_base_tx::{IntrinsicGas, NonceManagerSlots};
 use base_common_chains::BaseUpgradeExt;
 use base_common_consensus::{
     BasePooledTransaction, CoinbaseTip, TxBaseConstants, TxBaseSigned, TxBaseStructure,
@@ -16,7 +16,7 @@ use base_execution_base_tx::{
     TransactionAuthorizer,
 };
 use base_mempool::{
-    Accounts, Charge, Checked, Cond, Facts, FactsError, Fees, Slot, Subject, Window,
+    Accounts, Charge, Checked, Cond, Facts, FactsError, Fees, Slot, StorageSlot, Subject, Window,
 };
 use revm::{
     context_interface::cfg::gas::calculate_initial_tx_gas,
@@ -237,9 +237,8 @@ impl Check {
         signed.validate_admission_static(self.config.chain_id)?;
         match tx.nonce_key {
             TxBaseConstants::NONCE_KEY_MAX => signed.validate_nonce_free_shape()?,
-            U256::ZERO if tx.nonce_sequence == u64::MAX => return Err(Invalid::NonceSaturated),
-            U256::ZERO => {}
-            _ => return Err(Invalid::NonceKey),
+            _ if tx.nonce_sequence == u64::MAX => return Err(Invalid::NonceSaturated),
+            _ => {}
         }
         NonceValidator::validate_delegation(tx)?;
 
@@ -328,7 +327,8 @@ impl Check {
     /// plus the payer authentication; the sender pays the coinbase tip. That is what execution
     /// prepays: the value of the other calls is not, since a call the sender cannot fund
     /// reverts and the transaction is still included. The slot is a position in the sender's
-    /// account nonce sequence, or the one-time id of a nonce-free transaction, and the window is
+    /// account nonce sequence (key zero), a position in one of its nonce channels (any other
+    /// key but the maximum), or the one-time id of a nonce-free transaction, and the window is
     /// the transaction's own.
     fn reduce_base<S: State + ?Sized>(
         &self,
@@ -359,8 +359,17 @@ impl Check {
         Self::check_da_footprint(head, raw)?;
 
         let account = reader.account(sender)?;
+        let channel = NonceManagerSlots::nonce_slot(sender, tx.nonce_key)
+            .filter(|_| !nonce_free)
+            .map(|slot| StorageSlot { address: NonceManagerSlots::ADDRESS, slot });
         if !nonce_free {
-            Self::check_nonce(tx.nonce_sequence, account.nonce)?;
+            // A channel word above `u64::MAX` saturates: execution refuses every position of
+            // such a channel, and so does this rule, since no sequence is `u64::MAX`.
+            let next = match channel {
+                Some(cell) => reader.storage(cell)?.saturating_to::<u64>(),
+                None => account.nonce,
+            };
+            Self::check_nonce(tx.nonce_sequence, next)?;
         }
         if shaped.delegation.is_some() && account.code_hash.has_code() {
             let code = reader.code(sender)?;
@@ -374,14 +383,16 @@ impl Check {
             reader.account(shaped.payer)?;
             Some(Charge { account: shaped.payer, value: U256::ZERO })
         };
-        let slot = if nonce_free {
-            let id = tx.replay_id(sender);
-            if reader.once_expiry_ms(id)? > head.timestamp_ms() {
-                return Err(Invalid::Replayed.into());
+        let slot = match channel {
+            _ if nonce_free => {
+                let id = tx.replay_id(sender);
+                if reader.once_expiry_ms(id)? > head.timestamp_ms() {
+                    return Err(Invalid::Replayed.into());
+                }
+                Slot::Once(id)
             }
-            Slot::Once(id)
-        } else {
-            Slot::Nonce(tx.nonce_sequence)
+            Some(cell) => Slot::Channel(cell, tx.nonce_sequence),
+            None => Slot::Nonce(tx.nonce_sequence),
         };
 
         let coinbase_tip = CoinbaseTip::decode(tx).unwrap_or_default();
@@ -422,9 +433,9 @@ impl Check {
         Ok(())
     }
 
-    /// A nonce below the sender's account nonce `next` was consumed by a block. The pool has
-    /// the same rule; refusing here, on a check worker, keeps a flood of used nonces off the
-    /// pool's single writer.
+    /// A nonce below `next`, the next nonce of its sequence (the sender's account nonce or a
+    /// channel's), was consumed by a block. The pool has the same rule; refusing here, on a
+    /// check worker, keeps a flood of used nonces off the pool's single writer.
     const fn check_nonce(nonce: u64, next: u64) -> Result<(), Invalid> {
         if nonce < next {
             return Err(Invalid::NonceTooLow { nonce, next });

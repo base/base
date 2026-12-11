@@ -2,7 +2,7 @@
 
 use alloy_consensus::Transaction;
 use alloy_primitives::{Address, Bytes, TxHash};
-use base_common_consensus::{BasePooledTransaction, TxBaseConstants};
+use base_common_consensus::BasePooledTransaction;
 use base_common_flz::tx_estimated_size_fjord_bytes;
 
 use crate::Validity;
@@ -57,15 +57,11 @@ impl PooledTx {
         *self.tx.hash()
     }
 
-    /// The nonce it takes on its sender's account, or `None` for a nonce-free Base transaction,
-    /// which takes none.
+    /// The nonce it takes on its sender's account, or `None` for a Base transaction on any key
+    /// but zero: a nonce-free one takes none, and one on a nonce channel takes the channel's.
     pub fn account_nonce(&self) -> Option<u64> {
         match &self.tx {
-            BasePooledTransaction::Base(signed)
-                if signed.tx().nonce_key == TxBaseConstants::NONCE_KEY_MAX =>
-            {
-                None
-            }
+            BasePooledTransaction::Base(signed) if !signed.tx().nonce_key.is_zero() => None,
             tx => Some(tx.nonce()),
         }
     }
