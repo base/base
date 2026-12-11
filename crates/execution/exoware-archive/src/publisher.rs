@@ -884,6 +884,7 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
                     | ArchiveError::LinkageQuarantined { .. }
                     | ArchiveError::ConfigMismatch { .. }
                     | ArchiveError::ConfigMissing
+                    | ArchiveError::LinkDisabled { .. }
                     | ArchiveError::Decode { .. }
                     | ArchiveError::InvalidBlock { .. }
                     | ArchiveError::ValueTooLarge { .. }

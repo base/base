@@ -563,11 +563,14 @@ impl RemoteBlockSource {
     /// Probes `/v1/export/status` concurrently across `indices` via [`FuturesUnordered`], waiting
     /// up to [`Self::STATUS_STRAGGLER_GRACE`] for slower peers once `min_responses` succeed so
     /// blackholed nodes do not stall healthy pools while slower healthy peers still contribute.
+    ///
+    /// Returns `(matching_responses, mismatched_count, last_mismatch, last_err)`.
     async fn probe_statuses(
         &self,
         indices: &[usize],
         min_responses: usize,
-    ) -> (Vec<(usize, ExportStatusResponse)>, Option<ArchiveError>) {
+    ) -> (Vec<(usize, ExportStatusResponse)>, usize, Option<ArchiveError>, Option<ArchiveError>)
+    {
         let deadline = Instant::now() + self.options.timeout;
         let grace = Self::STATUS_STRAGGLER_GRACE.min(self.options.timeout);
         let mut probes: FuturesUnordered<_> = indices
@@ -576,6 +579,8 @@ impl RemoteBlockSource {
             .map(|idx| async move { (idx, self.fetch_status_from(idx, deadline).await) })
             .collect();
         let mut ok = Vec::with_capacity(indices.len());
+        let mut mismatched = 0usize;
+        let mut last_mismatch = None;
         let mut last_err = None;
         let mut grace_deadline: Option<tokio::time::Instant> = None;
         loop {
@@ -596,6 +601,16 @@ impl RemoteBlockSource {
                         grace_deadline = Some(tokio::time::Instant::now() + grace);
                     }
                 }
+                Err(err @ ArchiveError::LinkDisabled { .. }) => {
+                    warn!(
+                        upstream = %self.upstreams[idx].label,
+                        error = %err,
+                        "upstream chain identity mismatch"
+                    );
+                    self.mark_unhealthy(idx);
+                    mismatched += 1;
+                    last_mismatch = Some(err);
+                }
                 Err(err) => {
                     warn!(
                         upstream = %self.upstreams[idx].label,
@@ -607,7 +622,43 @@ impl RemoteBlockSource {
                 }
             }
         }
-        (ok, last_err)
+        (ok, mismatched, last_mismatch, last_err)
+    }
+
+    /// Verifies that at least `quorum` upstreams report matching `(chain_id, genesis_hash)`
+    /// before the standalone writer provisions or opens an archive namespace.
+    ///
+    /// Returns a terminal [`ArchiveError::LinkDisabled`] when enough upstreams report a
+    /// mismatched chain identity that `quorum` can never be satisfied by this pool, and a
+    /// transient [`ArchiveError::Store`] when unreachable peers may still come online on the
+    /// expected chain.
+    pub async fn verify_startup_identity(&self) -> Result<(), ArchiveError> {
+        let all: Vec<usize> = (0..self.upstreams.len()).collect();
+        let (ok, mismatched, last_mismatch, last_err) =
+            self.probe_statuses(&all, self.options.quorum).await;
+        if ok.len() >= self.options.quorum {
+            return Ok(());
+        }
+        if self.upstreams.len().saturating_sub(mismatched) < self.options.quorum {
+            return Err(last_mismatch.unwrap_or_else(|| ArchiveError::LinkDisabled {
+                reason: format!(
+                    "upstream chain identity mismatch: {mismatched} of {} upstreams disagree with expected ({}, {})",
+                    self.upstreams.len(),
+                    self.chain_id,
+                    self.genesis_hash
+                ),
+            }));
+        }
+        let reason =
+            last_err.or(last_mismatch).map_or_else(|| "none".to_string(), |err| err.to_string());
+        Err(ArchiveError::store(
+            "upstream",
+            format!(
+                "only {} of {} required upstream nodes verified chain identity (last error: {reason})",
+                ok.len(),
+                self.options.quorum,
+            ),
+        ))
     }
 
     /// Queries `/v1/export/status` across the pool and returns the pool's finalized block number
@@ -619,21 +670,28 @@ impl RemoteBlockSource {
     /// queried first whenever at least `quorum` are healthy.
     pub async fn fetch_finalized(&self) -> Result<Option<u64>, ArchiveError> {
         let (healthy, cooled) = self.partition_upstreams();
-        let (responses, last_err) = if healthy.len() >= self.options.quorum {
-            let (mut ok, mut err) = self.probe_statuses(&healthy, self.options.quorum).await;
-            if ok.len() < self.options.quorum && !cooled.is_empty() {
-                let needed = self.options.quorum - ok.len();
-                let (extra, extra_err) = self.probe_statuses(&cooled, needed).await;
-                ok.extend(extra);
-                if extra_err.is_some() {
-                    err = extra_err;
+        let (responses, mismatched, last_mismatch, last_err) =
+            if healthy.len() >= self.options.quorum {
+                let (mut ok, mut mismatched, mut last_mismatch, mut err) =
+                    self.probe_statuses(&healthy, self.options.quorum).await;
+                if ok.len() < self.options.quorum && !cooled.is_empty() {
+                    let needed = self.options.quorum - ok.len();
+                    let (extra, extra_mismatched, extra_mismatch, extra_err) =
+                        self.probe_statuses(&cooled, needed).await;
+                    ok.extend(extra);
+                    mismatched += extra_mismatched;
+                    if extra_mismatch.is_some() {
+                        last_mismatch = extra_mismatch;
+                    }
+                    if extra_err.is_some() {
+                        err = extra_err;
+                    }
                 }
-            }
-            (ok, err)
-        } else {
-            let all: Vec<usize> = (0..self.upstreams.len()).collect();
-            self.probe_statuses(&all, self.options.quorum).await
-        };
+                (ok, mismatched, last_mismatch, err)
+            } else {
+                let all: Vec<usize> = (0..self.upstreams.len()).collect();
+                self.probe_statuses(&all, self.options.quorum).await
+            };
         let mut healthy_responses = 0usize;
         let mut healthy_heights = Vec::new();
         let mut cooled_responses = 0usize;
@@ -656,6 +714,15 @@ impl RemoteBlockSource {
         } else if healthy_responses + cooled_responses >= self.options.quorum {
             healthy_heights.extend(cooled_heights);
             healthy_heights
+        } else if self.upstreams.len().saturating_sub(mismatched) < self.options.quorum {
+            return Err(last_mismatch.unwrap_or_else(|| ArchiveError::LinkDisabled {
+                reason: format!(
+                    "upstream chain identity mismatch: {mismatched} of {} upstreams disagree with expected ({}, {})",
+                    self.upstreams.len(),
+                    self.chain_id,
+                    self.genesis_hash
+                ),
+            }));
         } else {
             return Err(ArchiveError::store(
                 "upstream",
@@ -663,7 +730,9 @@ impl RemoteBlockSource {
                     "only {} of {} required upstream nodes responded cleanly (last error: {})",
                     healthy_responses + cooled_responses,
                     self.options.quorum,
-                    last_err.map_or_else(|| "none".to_string(), |e| e.to_string())
+                    last_err
+                        .or(last_mismatch)
+                        .map_or_else(|| "none".to_string(), |e| e.to_string())
                 ),
             ));
         };
@@ -678,16 +747,22 @@ impl RemoteBlockSource {
     /// first whenever any are healthy.
     pub async fn fetch_availability(&self) -> Result<LocalAvailability, ArchiveError> {
         let (healthy, cooled) = self.partition_upstreams();
-        let (responses, last_err) = if !healthy.is_empty() {
-            let (mut ok, mut err) = self.probe_statuses(&healthy, 1).await;
+        let (responses, mismatched, last_mismatch, last_err) = if !healthy.is_empty() {
+            let (mut ok, mut mismatched, mut last_mismatch, mut err) =
+                self.probe_statuses(&healthy, 1).await;
             if ok.is_empty() && !cooled.is_empty() {
-                let (extra, extra_err) = self.probe_statuses(&cooled, 1).await;
+                let (extra, extra_mismatched, extra_mismatch, extra_err) =
+                    self.probe_statuses(&cooled, 1).await;
                 ok.extend(extra);
+                mismatched += extra_mismatched;
+                if extra_mismatch.is_some() {
+                    last_mismatch = extra_mismatch;
+                }
                 if extra_err.is_some() {
                     err = extra_err;
                 }
             }
-            (ok, err)
+            (ok, mismatched, last_mismatch, err)
         } else {
             let all: Vec<usize> = (0..self.upstreams.len()).collect();
             self.probe_statuses(&all, 1).await
@@ -702,9 +777,22 @@ impl RemoteBlockSource {
                 *target = Some((floor, status.availability));
             }
         }
-        best_healthy.or(best_cooled).map(|(_, avail)| avail).ok_or_else(|| {
-            last_err.unwrap_or_else(|| ArchiveError::store("upstream", "no upstream nodes healthy"))
-        })
+        if let Some((_, avail)) = best_healthy.or(best_cooled) {
+            return Ok(avail);
+        }
+        if mismatched >= self.upstreams.len() {
+            return Err(last_mismatch.unwrap_or_else(|| ArchiveError::LinkDisabled {
+                reason: format!(
+                    "all {} upstreams disagree with expected chain ({}, {})",
+                    self.upstreams.len(),
+                    self.chain_id,
+                    self.genesis_hash
+                ),
+            }));
+        }
+        Err(last_err
+            .or(last_mismatch)
+            .unwrap_or_else(|| ArchiveError::store("upstream", "no upstream nodes healthy")))
     }
 
     /// Earliest complete block an upstream with `avail` can serve (ignoring optional senders,
@@ -1311,13 +1399,40 @@ pub struct ArchiveWriter {
 }
 
 impl ArchiveWriter {
-    /// Runs the standalone writer until `shutdown` resolves or a terminal error occurs, reusing
-    /// [`ExowareExporter`] for config provisioning, idempotent marker checks, publishing, and
-    /// retention pruning.
+    /// Runs the standalone writer until `shutdown` resolves or a terminal error occurs, first
+    /// confirming that at least `quorum` upstreams match `(chain_id, genesis_hash)` before
+    /// delegating config provisioning, idempotent marker checks, publishing, and retention
+    /// pruning to [`ExowareExporter`].
     pub async fn run_until(
         self,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), ArchiveError> {
+        let mut shutdown = Box::pin(shutdown);
+        let mut failures = 0usize;
+        loop {
+            let verified = tokio::select! {
+                biased;
+                () = &mut shutdown => return Ok(()),
+                res = self.source.verify_startup_identity() => res,
+            };
+            match verified {
+                Ok(()) => break,
+                Err(err @ ArchiveError::LinkDisabled { .. }) => return Err(err),
+                Err(err) => {
+                    failures += 1;
+                    warn!(
+                        error = %err,
+                        failures,
+                        "upstream chain identity check not ready; writer retrying before opening archive"
+                    );
+                    tokio::select! {
+                        biased;
+                        () = &mut shutdown => return Ok(()),
+                        () = tokio::time::sleep(self.options.backoff(failures)) => {}
+                    }
+                }
+            }
+        }
         let (archived_tx, _archived_rx) = watch::channel(None);
         let exporter: Box<dyn HistoryExporter> = Box::new(ExowareExporter {
             store: self.store,
@@ -1327,7 +1442,7 @@ impl ArchiveWriter {
             provision: self.provision,
         });
         let source: Arc<dyn BlockSource> = self.source;
-        exporter.run(source, Box::new(|_| Ok(())), archived_tx, Box::pin(shutdown)).await
+        exporter.run(source, Box::new(|_| Ok(())), archived_tx, shutdown).await
     }
 }
 
@@ -3248,6 +3363,116 @@ mod tests {
                 let _ = stop_partial.send(());
                 let _ = stop_h1.send(());
                 let _ = stop_h2.send(());
+            })
+            .await
+            .expect("test timed out");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn startup_identity_mismatch_halts_before_provisioning_config() {
+            tokio::time::timeout(TEST_TIMEOUT, async {
+                let sim = TestSimulator::start().await;
+                let fixture = Arc::new(ChainFixture::standard());
+                let chain_id = fixture.chain_spec.chain.id();
+                let genesis_hash = fixture.blocks[0].hash();
+                let wrong_chain_id = chain_id + 1;
+
+                let wrong_node1 = Arc::new(FixtureNode::new(Arc::clone(&fixture)));
+                let wrong_node2 = Arc::new(FixtureNode::new(Arc::clone(&fixture)));
+                let right_node = Arc::new(FixtureNode::new(Arc::clone(&fixture)));
+
+                let (wrong_url1, _hits1, stop_w1, _t1) = spawn_export_server(
+                    wrong_node1,
+                    wrong_chain_id,
+                    genesis_hash,
+                    ExportServerConfig::default(),
+                )
+                .await;
+                let (wrong_url2, _hits2, stop_w2, _t2) = spawn_export_server(
+                    wrong_node2,
+                    wrong_chain_id,
+                    genesis_hash,
+                    ExportServerConfig::default(),
+                )
+                .await;
+                let (right_url, _hits_r, stop_r, _tr) = spawn_export_server(
+                    right_node,
+                    chain_id,
+                    genesis_hash,
+                    ExportServerConfig::default(),
+                )
+                .await;
+
+                // 1. Single mismatched upstream with --provision halts terminally with
+                //    LinkDisabled and leaves the empty Exoware namespace unprovisioned.
+                let store1 = sim.store("writer-mismatch-single/");
+                let src1 = Arc::new(
+                    RemoteBlockSource::connect(
+                        std::slice::from_ref(&wrong_url1),
+                        fixture.verifier(),
+                        chain_id,
+                        genesis_hash,
+                        RemoteBlockSourceOptions::default(),
+                    )
+                    .expect("connect source"),
+                );
+                let writer1 = ArchiveWriter {
+                    store: Arc::clone(&store1),
+                    source: src1,
+                    verifier: fixture.verifier(),
+                    config: ArchiveConfig::new(chain_id, genesis_hash, 4, 0, None).unwrap(),
+                    options: fast_options(),
+                    provision: true,
+                };
+                let res1 = writer1.run_until(std::future::pending()).await;
+                assert!(
+                    matches!(res1, Err(ArchiveError::LinkDisabled { .. })),
+                    "mismatched upstream must halt terminally with LinkDisabled, got {res1:?}"
+                );
+                assert_eq!(
+                    ExowareArchive::<ExowareStore>::read_config(&store1.session()).await.unwrap(),
+                    None,
+                    "0x00 config row must not be provisioned when upstream chain mismatches"
+                );
+
+                // 2. Quorum=2 with 2 mismatched upstreams and 1 matching upstream cannot reach
+                //    quorum, so it also halts terminally before provisioning 0x00.
+                let store2 = sim.store("writer-mismatch-quorum/");
+                let src2 = Arc::new(
+                    RemoteBlockSource::connect(
+                        &[wrong_url1, wrong_url2, right_url],
+                        fixture.verifier(),
+                        chain_id,
+                        genesis_hash,
+                        RemoteBlockSourceOptions {
+                            quorum: 2,
+                            ..RemoteBlockSourceOptions::default()
+                        },
+                    )
+                    .expect("connect quorum source"),
+                );
+                let writer2 = ArchiveWriter {
+                    store: Arc::clone(&store2),
+                    source: src2,
+                    verifier: fixture.verifier(),
+                    config: ArchiveConfig::new(chain_id, genesis_hash, 4, 0, None).unwrap(),
+                    options: fast_options(),
+                    provision: true,
+                };
+                let res2 = writer2.run_until(std::future::pending()).await;
+                assert!(
+                    matches!(res2, Err(ArchiveError::LinkDisabled { .. })),
+                    "quorum-impossible chain mismatch must halt with LinkDisabled, got {res2:?}"
+                );
+                assert_eq!(
+                    ExowareArchive::<ExowareStore>::read_config(&store2.session()).await.unwrap(),
+                    None,
+                    "0x00 config row must not be provisioned when quorum cannot match chain"
+                );
+
+                let _ = stop_w1.send(());
+                let _ = stop_w2.send(());
+                let _ = stop_r.send(());
             })
             .await
             .expect("test timed out");
