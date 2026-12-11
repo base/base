@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::Value;
 use url::Url;
 
-use crate::{DocPath, PageTitles};
+use crate::{DocPath, PageTitles, Terminal};
 
 /// One search result, as printed by `base docs search --format json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -176,11 +176,11 @@ impl SearchResults {
     /// Parses a JSON-RPC `tools/call` response into hits.
     ///
     /// Hits on the same page are merged into one result at the best rank, keeping the
-    /// first hit that has a snippet.
+    /// first hit that has a snippet. Server error text is stripped of terminal controls.
     pub fn from_mcp_response(query: &str, response: &Value, base: &Url) -> Result<Self, String> {
         if let Some(error) = response.get("error") {
             let message = error.get("message").and_then(Value::as_str).unwrap_or("unknown error");
-            return Err(format!("search failed: {message}"));
+            return Err(format!("search failed: {}", Terminal::strip_controls(message)));
         }
         let result = response.get("result").ok_or("JSON-RPC response has no result")?;
         let texts = result
@@ -190,7 +190,8 @@ impl SearchResults {
             .iter()
             .filter_map(|item| item.get("text").and_then(Value::as_str));
         if result.get("isError").and_then(Value::as_bool) == Some(true) {
-            return Err(format!("search failed: {}", texts.collect::<Vec<_>>().join(" ")));
+            let message = texts.collect::<Vec<_>>().join(" ");
+            return Err(format!("search failed: {}", Terminal::strip_controls(&message)));
         }
         let mut results: Vec<SearchHit> = Vec::new();
         for hit in texts.filter_map(|text| SearchHit::from_mcp_text(text, base)) {
@@ -372,6 +373,15 @@ mod tests {
 
         let tool_error = r#"{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"index offline"}]}}"#;
         assert_eq!(parse("q", tool_error).unwrap_err(), "search failed: index offline");
+    }
+
+    #[test]
+    fn strips_terminal_controls_from_server_errors() {
+        let failed = r#"{"jsonrpc":"2.0","id":1,"error":{"message":"\u001b]0;pwned\u0007bad\u001b[2J query"}}"#;
+        assert_eq!(parse("q", failed).unwrap_err(), "search failed: ]0;pwnedbad[2J query");
+
+        let tool_error = r#"{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"index\u001b[31m offline\r"}]}}"#;
+        assert_eq!(parse("q", tool_error).unwrap_err(), "search failed: index[31m offline");
     }
 
     #[test]

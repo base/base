@@ -110,7 +110,11 @@ impl DocsClient {
         Ok(results)
     }
 
-    async fn mcp_response(url: &Url, response: Response) -> Result<Value, DocsError> {
+    /// Reads this call's JSON-RPC response from a JSON body or an event stream.
+    ///
+    /// Event streams are parsed as they arrive and reading stops at the matching response,
+    /// since Streamable HTTP servers may keep the stream open afterwards.
+    async fn mcp_response(url: &Url, mut response: Response) -> Result<Value, DocsError> {
         let protocol = |reason| DocsError::Protocol { url: url.to_string(), reason };
         let parse = |data: &str| {
             serde_json::from_str::<Value>(data)
@@ -134,30 +138,49 @@ impl DocsClient {
             };
         }
         Self::check_status(url, &response)?;
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|source| DocsError::Request { url: url.to_string(), source })?;
-        // Event streams are always UTF-8, regardless of the declared charset.
-        let body = String::from_utf8_lossy(&bytes);
-        let body = body.strip_prefix('\u{feff}').unwrap_or(&body).replace("\r\n", "\n");
+        let mut line = Vec::new();
         let mut data = String::new();
-        for line in body.split_terminator(['\n', '\r']) {
-            if line.is_empty() {
-                if let Some(payload) = data.strip_suffix('\n') {
-                    let message = parse(payload)?;
-                    // Notifications and server requests may arrive before this call's response.
-                    if matches_id(&message) && message.get("method").is_none() {
-                        return Ok(message);
+        let mut first_line = true;
+        let mut after_cr = false;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|source| DocsError::Request { url: url.to_string(), source })?
+        {
+            for &byte in &chunk {
+                // A line ends at `\r\n`, `\n`, or `\r`; the pair may straddle chunks.
+                if std::mem::take(&mut after_cr) && byte == b'\n' {
+                    continue;
+                }
+                if byte != b'\n' && byte != b'\r' {
+                    line.push(byte);
+                    continue;
+                }
+                after_cr = byte == b'\r';
+                // Event streams are always UTF-8, regardless of the declared charset.
+                let text = String::from_utf8_lossy(&line);
+                let text = if std::mem::take(&mut first_line) {
+                    text.strip_prefix('\u{feff}').unwrap_or(&text)
+                } else {
+                    &text
+                };
+                if text.is_empty() {
+                    if let Some(payload) = data.strip_suffix('\n') {
+                        let message = parse(payload)?;
+                        // Notifications and server requests may arrive before this call's response.
+                        if matches_id(&message) && message.get("method").is_none() {
+                            return Ok(message);
+                        }
+                    }
+                    data.clear();
+                } else {
+                    let (field, value) = text.split_once(':').unwrap_or((text, ""));
+                    if field == "data" {
+                        data.push_str(value.strip_prefix(' ').unwrap_or(value));
+                        data.push('\n');
                     }
                 }
-                data.clear();
-            } else {
-                let (field, value) = line.split_once(':').unwrap_or((line, ""));
-                if field == "data" {
-                    data.push_str(value.strip_prefix(' ').unwrap_or(value));
-                    data.push('\n');
-                }
+                line.clear();
             }
         }
         Err(protocol("event stream ended before the matching JSON-RPC response".to_owned()))
@@ -200,6 +223,12 @@ impl DocsClient {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+    };
+
     use httpmock::prelude::*;
     use rstest::rstest;
     use tokio::time::timeout;
@@ -393,6 +422,41 @@ mod tests {
             .expect("search waited for optional titles")
             .unwrap_err();
         assert!(matches!(error, DocsError::Protocol { reason, .. } if reason.contains(expected)));
+    }
+
+    #[tokio::test]
+    async fn returns_the_response_while_the_event_stream_stays_open() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/mcp", listener.local_addr().unwrap())).unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0; 4096];
+            let _ = stream.read(&mut buffer);
+            let (head, tail) = HIT.split_at(HIT.len() / 2);
+            for part in [
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n",
+                "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r",
+                "\ndata: ",
+                head,
+                tail,
+                "\r\n\r\n",
+            ] {
+                stream.write_all(part.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            // Hold the stream open until the client hangs up.
+            let _ = stream.read(&mut buffer);
+        });
+
+        let message = timeout(Duration::from_secs(3), async {
+            let response = reqwest::get(url.clone()).await.unwrap();
+            DocsClient::mcp_response(&url, response).await
+        })
+        .await
+        .expect("waited for the event stream to close")
+        .unwrap();
+
+        assert_eq!(message, serde_json::from_str::<Value>(HIT).unwrap());
     }
 
     #[tokio::test]

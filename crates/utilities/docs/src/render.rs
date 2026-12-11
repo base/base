@@ -69,6 +69,8 @@ pub struct MarkdownRenderer {
     strike: usize,
     heading: Option<HeadingLevel>,
     code: Option<(String, String)>,
+    /// The raw HTML block being read, rendered as its text when the block ends.
+    html: Option<String>,
     table: Option<Vec<Vec<StyledText>>>,
     table_head: bool,
     item_start: bool,
@@ -80,6 +82,11 @@ impl MarkdownRenderer {
     pub const MARGIN: usize = 2;
     /// Narrowest text column used, however small the terminal.
     pub const MIN_TEXT_WIDTH: usize = 20;
+    /// HTML elements whose tags sit inside words rather than separating them.
+    pub const INLINE_HTML: &[&str] = &[
+        "a", "abbr", "b", "code", "em", "i", "kbd", "mark", "s", "small", "span", "strong", "sub",
+        "sup", "u",
+    ];
 
     /// Creates a renderer for `width` columns that shortens links into `site` to page paths.
     pub fn new(width: usize, theme: Theme, site: &Url) -> Self {
@@ -98,6 +105,7 @@ impl MarkdownRenderer {
             strike: 0,
             heading: None,
             code: None,
+            html: None,
             table: None,
             table_head: false,
             item_start: false,
@@ -144,6 +152,12 @@ impl MarkdownRenderer {
                 self.push_text(if done { "[x]" } else { "[ ]" }, Theme::MUTED);
                 self.push_space();
             }
+            Event::Html(html) => {
+                if let Some(block) = &mut self.html {
+                    block.push_str(&html);
+                }
+            }
+            Event::InlineHtml(html) => self.push_text(&Self::html_text(&html), self.inline_style()),
             _ => {}
         }
     }
@@ -183,6 +197,10 @@ impl MarkdownRenderer {
                     CodeBlockKind::Indented => String::new(),
                 };
                 self.code = Some((label, String::new()));
+            }
+            Tag::HtmlBlock => {
+                self.block_gap();
+                self.html = Some(String::new());
             }
             Tag::List(start) => {
                 if self.lists.is_empty() {
@@ -257,6 +275,12 @@ impl MarkdownRenderer {
                     self.emit_code(&label, &body);
                 }
             }
+            TagEnd::HtmlBlock => {
+                if let Some(html) = self.html.take() {
+                    self.push_text(&Self::html_text(&html), Style::new());
+                    self.flush();
+                }
+            }
             TagEnd::List(_) => {
                 self.flush();
                 self.lists.pop();
@@ -312,6 +336,39 @@ impl MarkdownRenderer {
             local.split_once('#').map_or((local, None), |(path, fragment)| (path, Some(fragment)));
         let path = path.strip_suffix(".md").unwrap_or(path);
         Some(fragment.map_or_else(|| path.to_owned(), |fragment| format!("{path}#{fragment}")))
+    }
+
+    /// Returns the text of an HTML fragment with tags and comments removed. Tags other than
+    /// [`Self::INLINE_HTML`] become spaces, so `<summary>Q</summary>A` reads as `Q A`.
+    fn html_text(html: &str) -> String {
+        let mut text = String::new();
+        let mut rest = html;
+        while let Some(start) = rest.find('<') {
+            text.push_str(&rest[..start]);
+            rest = &rest[start..];
+            if let Some(comment) = rest.strip_prefix("<!--") {
+                rest = comment.split_once("-->").map_or("", |(_, after)| after);
+                continue;
+            }
+            let is_tag =
+                rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!');
+            let Some(end) = rest.find('>').filter(|_| is_tag) else {
+                text.push('<');
+                rest = &rest[1..];
+                continue;
+            };
+            let name = rest[1..end]
+                .trim_start_matches('/')
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .next()
+                .unwrap_or_default();
+            if !Self::INLINE_HTML.iter().any(|inline| name.eq_ignore_ascii_case(inline)) {
+                text.push(' ');
+            }
+            rest = &rest[end + 1..];
+        }
+        text.push_str(rest);
+        text
     }
 
     fn inline_style(&self) -> Style {
@@ -581,6 +638,18 @@ mod tests {
     #[test]
     fn separates_loose_list_items() {
         assert_eq!(render("1. **a**  \n   b\n\n2. c\n", 80, false), "  1. a\n     b\n\n  2. c\n");
+    }
+
+    #[test]
+    fn renders_text_inside_html() {
+        assert_eq!(
+            render(
+                "<details><summary>Q</summary>An\u{7}swer <!-- hidden --></details>\n\nA <b>bo</b>ld<br>word, 1 < 2.\n",
+                80,
+                false
+            ),
+            "  Q Answer\n\n  A bold word, 1 < 2.\n"
+        );
     }
 
     #[test]
