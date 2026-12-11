@@ -32,4 +32,6 @@ Funding counts only the charges of transactions with no nonce gap ahead of them 
 `Main.lean` answers one JSON input per line, and `crates/execution/mempool/tests/lean_model.rs`
 drives the Rust pool and this model through the same random inputs and compares them.
 `./check.sh` builds everything, rejects `sorry` and non-standard axioms, replays the proofs
-with `leanchecker`, and runs that differential test. It needs `lake` (via elan) and `cargo`.
+with `leanchecker`, runs that differential test, and runs `mutants.sh`: mutants of the model
+that the test's random cases must tell apart from the Rust pool, or that must break a proof, so
+the reach of both stays measured. It needs `lake` (via elan) and `cargo`.
