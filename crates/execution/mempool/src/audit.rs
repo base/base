@@ -3,7 +3,7 @@
 
 use alloy_primitives::U256;
 
-use crate::{CondKind, CondRef, Env, Key, Lane, LaneKey, Pool, Status, Terms, Usage};
+use crate::{ConditionKind, ConditionRef, Env, Key, Lane, LaneKey, Pool, Status, Terms, Usage};
 
 /// A derived value the pool maintains differs from its recomputation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -33,20 +33,23 @@ impl<T> Pool<T> {
             ensure!(!entry.left_out || entry.status() == Status::Parked, "left out of {id:?}");
 
             let (mut below_base_fee, mut unmet) = (false, 0);
-            for (index, live) in entry.conds.iter().enumerate() {
-                let key = live.pred.key;
-                let value = self.watches.value(key).or_else(|| self.env.value(key));
+            for (index, live) in entry.conditions.iter().enumerate() {
+                let key = live.condition.key;
+                let value = self.condition_index.value(key).or_else(|| self.env.value(key));
                 let Some(value) = value else {
                     return Err(AuditError(format!("unwatched key of {id:?}")));
                 };
-                let holds = live.pred.holds(value);
+                let holds = live.condition.holds(value);
                 ensure!(live.holds == holds, "truth of condition {index} of {id:?}");
                 indexed += 1;
-                let cond = CondRef { entry: id, index: index as u8 };
-                ensure!(self.watches.contains(live.pred, cond), "index of {id:?}");
+                let reference = ConditionRef { entry: id, index: index as u8 };
+                ensure!(
+                    self.condition_index.contains(live.condition, reference),
+                    "index of {id:?}"
+                );
                 match live.kind {
-                    CondKind::BaseFee => below_base_fee |= !holds,
-                    CondKind::Builtin | CondKind::User => unmet += u16::from(!holds),
+                    ConditionKind::BaseFee => below_base_fee |= !holds,
+                    ConditionKind::Window | ConditionKind::Predicate => unmet += u16::from(!holds),
                 }
             }
             ensure!(
@@ -76,10 +79,10 @@ impl<T> Pool<T> {
             }
         }
         ensure!(usage == self.usage, "budget usage");
-        ensure!(indexed == self.watches.len(), "condition index size");
+        ensure!(indexed == self.condition_index.len(), "condition index size");
 
         for key in Env::KEYS {
-            if let Some(value) = self.watches.value(key) {
+            if let Some(value) = self.condition_index.value(key) {
                 ensure!(Some(value) == self.env.value(key), "watched {key:?}");
             }
         }
@@ -89,7 +92,7 @@ impl<T> Pool<T> {
             ensure!(!account.charged.is_empty(), "empty account {:?}", account.address);
             ensure!(account.charged.len() <= self.config.max_account_txs.get(), "account cap");
             for key in [Key::Balance(account.address), Key::Nonce(account.address)] {
-                if let Some(value) = self.watches.value(key) {
+                if let Some(value) = self.condition_index.value(key) {
                     let state = match key {
                         Key::Balance(_) => account.state.balance,
                         _ => U256::from(account.state.nonce),
@@ -119,7 +122,7 @@ impl<T> Pool<T> {
                 "one-time lane size"
             );
             if let LaneKey::Channel(slot) = lane.key
-                && let Some(value) = self.watches.value(Key::Storage(slot))
+                && let Some(value) = self.condition_index.value(Key::Storage(slot))
             {
                 ensure!(value.saturating_to::<u64>() == lane.next, "watched {slot:?}");
             }

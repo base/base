@@ -18,7 +18,7 @@ use tokio::sync::{Notify, oneshot};
 
 use crate::{
     Actor, BuildAttributes, BuildView, ChainSource, CheckJob, CheckQueue, Later, Mailbox,
-    MempoolMetrics, ReadTable, Report, TxRecord, Verdict, Waiters, Worker,
+    MempoolMetrics, ReadTable, Report, TxRecord, Verdict, WakeIndex, Worker,
 };
 
 /// Configuration of the mempool.
@@ -271,9 +271,9 @@ impl Mempool {
     }
 
     /// The Parked transactions a write to `key` may make Ready, for a build on `parent`: see
-    /// [`ReadTable::waiters`]. A copy, which the build consumes with [`Waiters::wake`].
-    pub fn waiters(&self, key: Key, parent: B256) -> Waiters {
-        self.shared.table.waiters(key, parent)
+    /// [`ReadTable::wake_index`]. A copy, which the build consumes with [`WakeIndex::wake`].
+    pub fn wake_index(&self, key: Key, parent: B256) -> WakeIndex {
+        self.shared.table.wake_index(key, parent)
     }
 
     /// A page of the pool for a peer that loads it: see [`ReadTable::page`].

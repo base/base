@@ -9,7 +9,7 @@ use std::hint::black_box;
 
 use alloy_primitives::{Address, U256};
 use base_mempool::{
-    AccountState, BudgetLimits, Checked, Cond, Config, Field, Op, Pool, StorageSlot, Subject,
+    AccountState, BudgetLimits, Checked, Config, Field, Op, Pool, Predicate, StorageSlot, Subject,
     test_utils::{Edits, TestTx, World},
 };
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
@@ -46,7 +46,7 @@ fn regular(id: u64, account: u64, nonce: u64) -> TestTx {
 
 fn validity(id: u64, account: u64) -> TestTx {
     let mut tx = regular(id, account, 0);
-    tx.conds = vec![Cond {
+    tx.predicates = vec![Predicate {
         subject: Subject::Storage(slot(account % SLOTS), Field::FULL),
         op: Op::Ge,
         value: U256::from(spread(id, 4)),

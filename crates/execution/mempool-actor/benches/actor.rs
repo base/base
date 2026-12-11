@@ -153,15 +153,15 @@ fn bench_build(c: &mut Criterion) {
         let view = mempool.build(head, chain.attributes_after(head)).expect("the mempool runs");
         assert_eq!(view.txs.len(), (SENDERS * NONCES) as usize);
         let first = Key::Storage(StorageSlot { address: CONTRACT, slot: U256::ZERO });
-        let woken = mempool.waiters(first, head).wake(U256::ZERO, U256::from(1));
+        let woken = mempool.wake_index(first, head).wake(U256::ZERO, U256::from(1));
         assert_eq!(woken.len(), usize::from(waiting_txs > 0));
         let name = format!("{waiting_txs}_waiting{}", if one_slot { "_one_slot" } else { "" });
         build_group(&mut group, &mempool, &chain, &name);
-        // A build's first write to the key: it copies the key's waiters, then wakes. The builds
-        // above moved the pool to a sibling, and waiters are served at the pool's head only.
+        // A build's first write to the key: it copies the key's wake_index, then wakes. The builds
+        // above moved the pool to a sibling, and wake_index are served at the pool's head only.
         mempool.build(head, chain.attributes_after(head)).expect("the mempool runs");
-        group.bench_function(format!("waiters/{name}"), |b| {
-            b.iter(|| black_box(mempool.waiters(first, head).wake(U256::ZERO, U256::from(1))));
+        group.bench_function(format!("wake_index/{name}"), |b| {
+            b.iter(|| black_box(mempool.wake_index(first, head).wake(U256::ZERO, U256::from(1))));
         });
         mempool.stop();
         threads.join().unwrap();

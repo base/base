@@ -11,9 +11,9 @@ use std::{cmp::Reverse, collections::BTreeMap, sync::Arc};
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, TxHash, U256};
 use base_mempool::{
-    AccountState, Admission, Block, BudgetLimits, COND_BYTES, CodeHash, Cond, Config, Effects, Env,
-    Field, Final, Key, NotNow, Op, Pool, Predicate, Prices, Ratio, Removal, Status, StorageSlot,
-    Subject, Wait, Waits, Wakeable, Window,
+    AccountState, Admission, Block, BudgetLimits, CONDITION_BYTES, CodeHash, Condition, Config,
+    Effects, Env, Field, Final, Key, NotNow, Op, Pool, Predicate, Prices, Ratio, Removal, Status,
+    StorageSlot, Subject, Wait, Waits, Wakeable, Window,
     test_utils::{Edits, TestTx, World},
 };
 use proptest::prelude::*;
@@ -30,8 +30,8 @@ enum Check {
     After(u64),
     /// The block is at or before this time.
     Until(u64),
-    /// A condition the sender wrote, read from its operator.
-    User(Cond),
+    /// A predicate the sender signed, read from its operator.
+    Predicate(Predicate),
 }
 
 fn compare(value: U256, op: Op, rhs: U256) -> bool {
@@ -56,7 +56,9 @@ impl Check {
             Self::BaseFee(cap) => u128::from(env.base_fee) <= cap,
             Self::After(time) => env.timestamp_ms >= time,
             Self::Until(time) => env.timestamp_ms <= time,
-            Self::User(cond) => compare(read(cond.subject, world), cond.op, cond.value),
+            Self::Predicate(predicate) => {
+                compare(read(predicate.subject, world), predicate.op, predicate.value)
+            }
         }
     }
 
@@ -65,11 +67,11 @@ impl Check {
         match *self {
             Self::Until(time) => world.env.timestamp_ms > time,
             // It fails now, and a value that only grows can never make it hold again.
-            Self::User(cond) if cond.subject.key().is_monotone() => {
-                let value = read(cond.subject, world);
-                match cond.op {
-                    Op::Lt => value >= cond.value,
-                    Op::Le | Op::Eq => value > cond.value,
+            Self::Predicate(predicate) if predicate.subject.key().is_monotone() => {
+                let value = read(predicate.subject, world);
+                match predicate.op {
+                    Op::Lt => value >= predicate.value,
+                    Op::Le | Op::Eq => value > predicate.value,
                     Op::Gt | Op::Ge | Op::Ne => false,
                 }
             }
@@ -79,14 +81,14 @@ impl Check {
 }
 
 /// The largest value a condition's field can read.
-fn field_max(cond: &Cond) -> U256 {
-    cond.subject.field().read(U256::MAX)
+fn field_max(predicate: &Predicate) -> U256 {
+    predicate.subject.field().read(U256::MAX)
 }
 
 /// Whether a condition holds for every value its field can read.
-fn always(cond: &Cond) -> bool {
-    let (v, max) = (cond.value, field_max(cond));
-    match cond.op {
+fn always(predicate: &Predicate) -> bool {
+    let (v, max) = (predicate.value, field_max(predicate));
+    match predicate.op {
         Op::Ge => v.is_zero(),
         Op::Le => v >= max,
         Op::Lt | Op::Ne => v > max,
@@ -95,9 +97,9 @@ fn always(cond: &Cond) -> bool {
 }
 
 /// Whether a condition holds for no value its field can read.
-fn never(cond: &Cond) -> bool {
-    let (v, max) = (cond.value, field_max(cond));
-    match cond.op {
+fn never(predicate: &Predicate) -> bool {
+    let (v, max) = (predicate.value, field_max(predicate));
+    match predicate.op {
         Op::Lt => v.is_zero(),
         Op::Gt => v >= max,
         Op::Ge | Op::Eq => v > max,
@@ -113,7 +115,7 @@ fn pooled_size(tx: &TestTx) -> usize {
 
 /// Whether a transaction uses the validity budget: it has a condition that can fail.
 fn is_validity(tx: &TestTx) -> bool {
-    tx.conds.iter().any(|cond| !always(cond))
+    tx.predicates.iter().any(|predicate| !always(predicate))
 }
 
 /// One transaction in the model.
@@ -147,18 +149,24 @@ fn checks(tx: &TestTx) -> Vec<Check> {
     [Check::BaseFee(tx.max_fee), Check::After(tx.window.first_ms)]
         .into_iter()
         .chain((until != u64::MAX).then_some(Check::Until(until)))
-        .chain(tx.conds.iter().filter(|cond| !always(cond)).copied().map(Check::User))
+        .chain(
+            tx.predicates
+                .iter()
+                .filter(|predicate| !always(predicate))
+                .copied()
+                .map(Check::Predicate),
+        )
         .collect()
 }
 
 /// A transaction's conditions as the pool compares the same bytes sent with other ones, and as
 /// the validity signature binds them: in normal form, as a multiset. The normal form is the one
 /// piece of the pool the model takes, since the rule is written on it.
-fn user_predicates(tx: &TestTx) -> Vec<Predicate> {
+fn predicate_conditions(tx: &TestTx) -> Vec<Condition> {
     sorted(
-        tx.conds
+        tx.predicates
             .iter()
-            .flat_map(|cond| cond.predicates().expect("a condition that can hold"))
+            .flat_map(|predicate| predicate.conditions().expect("a condition that can hold"))
             .collect(),
     )
 }
@@ -291,7 +299,9 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
                 .iter()
                 .filter(|check| !check.holds(world))
                 .map(|check| match check {
-                    Check::User(user) if user.subject.key().is_state() => Some(user.subject.key()),
+                    Check::Predicate(user) if user.subject.key().is_state() => {
+                        Some(user.subject.key())
+                    }
                     _ => None,
                 })
                 .collect();
@@ -347,7 +357,7 @@ impl Model {
     fn admit(&mut self, world: &World, tx: &TestTx, stale: bool) -> (Admission, Removed) {
         let refuse = |admission| (admission, Vec::new());
         if let Some(pooled) = self.txs.iter().find(|other| other.tx.hash() == tx.hash()) {
-            return refuse(if user_predicates(&pooled.tx) == user_predicates(tx) {
+            return refuse(if predicate_conditions(&pooled.tx) == predicate_conditions(tx) {
                 Admission::Held
             } else {
                 Admission::NotNow(NotNow::OtherPredicates)
@@ -638,7 +648,7 @@ struct AdmitSpec {
     coinbase: u64,
     size: u32,
     l1: u64,
-    conds: Vec<(usize, Op, u64)>,
+    predicates: Vec<(usize, Op, u64)>,
     stale: bool,
 }
 
@@ -724,7 +734,7 @@ fn admit_spec() -> impl Strategy<Value = AdmitSpec> {
                 (once, window),
                 (max_fee, tip, gas, value, coinbase),
                 (size, l1),
-                conds,
+                predicates,
                 stale,
             )| AdmitSpec {
                 sender,
@@ -739,7 +749,7 @@ fn admit_spec() -> impl Strategy<Value = AdmitSpec> {
                 coinbase,
                 size,
                 l1,
-                conds,
+                predicates,
                 stale,
             },
         )
@@ -831,14 +841,14 @@ fn test_tx(id: u64, spec: &AdmitSpec, world: &World) -> TestTx {
     tx.sponsor = spec.sponsor.map(|sponsor| ADDRESSES[sponsor]).filter(|s| *s != tx.sender);
     tx.size = spec.size;
     tx.l1_units = spec.l1;
-    tx.conds = spec
-        .conds
+    tx.predicates = spec
+        .predicates
         .iter()
         .map(|(index, op, value)| {
             let subject = subject(*index);
-            Cond { subject, op: *op, value: scale(subject, *value) }
+            Predicate { subject, op: *op, value: scale(subject, *value) }
         })
-        .filter(|cond| !never(cond))
+        .filter(|predicate| !never(predicate))
         .collect();
     tx
 }
@@ -846,7 +856,7 @@ fn test_tx(id: u64, spec: &AdmitSpec, world: &World) -> TestTx {
 fn config() -> Config {
     Config {
         regular: BudgetLimits { max_count: 6, max_bytes: 1_000 },
-        validity: BudgetLimits { max_count: 4, max_bytes: 700 + 8 * COND_BYTES as usize },
+        validity: BudgetLimits { max_count: 4, max_bytes: 700 + 8 * CONDITION_BYTES as usize },
         max_account_txs: 3.try_into().unwrap(),
         replacement_bump_percent: 10,
         max_eviction_scan: 6,
@@ -873,8 +883,8 @@ fn fold_wake(index: &mut WakeIndex, fx: &Effects<()>) -> Result<(), TestCaseErro
                 let old = index.insert(*hash, Arc::clone(record));
                 prop_assert!(
                     old.is_none_or(|old| {
-                        (old.terms, old.waits_on, &old.conds)
-                            != (record.terms, record.waits_on, &record.conds)
+                        (old.terms, old.waits_on, &old.conditions)
+                            != (record.terms, record.waits_on, &record.conditions)
                     }),
                     "re-emitted an unchanged record"
                 );
@@ -930,13 +940,19 @@ fn check(
             let tx = &model.txs[i].tx;
             let (_, rank, arrival, nonce) = derived.standing[i];
             // The pool drops the conditions that always hold.
-            let keys = tx.conds.iter().filter(|cond| !always(cond)).map(|cond| cond.subject.key());
+            let keys = tx
+                .predicates
+                .iter()
+                .filter(|predicate| !always(predicate))
+                .map(|predicate| predicate.subject.key());
             let keys = state_keys(keys);
             let unmet = tx
-                .conds
+                .predicates
                 .iter()
-                .filter(|cond| !compare(read(cond.subject, world), cond.op, cond.value))
-                .map(|cond| cond.subject.key());
+                .filter(|predicate| {
+                    !compare(read(predicate.subject, world), predicate.op, predicate.value)
+                })
+                .map(|predicate| predicate.subject.key());
             (tx.hash(), (true, rank, arrival, nonce), keys, state_keys(unmet), waits_on)
         })
         .collect();
@@ -945,8 +961,11 @@ fn check(
         .iter()
         .map(|(hash, record)| {
             let standing = record.standing(world.env.base_fee);
-            let keys = state_keys(record.preds().map(|(pred, _)| pred.key));
-            let unmet = record.preds().filter(|(_, holds)| !holds).map(|(pred, _)| pred.key);
+            let keys = state_keys(record.state_conditions().map(|(condition, _)| condition.key));
+            let unmet = record
+                .state_conditions()
+                .filter(|(_, holds)| !holds)
+                .map(|(condition, _)| condition.key);
             let standing = (standing.ready, standing.rank, standing.arrival, standing.nonce);
             (*hash, standing, keys, state_keys(unmet), record.waits_on.key)
         })
@@ -1105,8 +1124,10 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                     continue;
                 };
                 match conds_of {
-                    Some(other) => tx.conds = history[other % history.len()].conds.clone(),
-                    None => tx.conds.reverse(),
+                    Some(other) => {
+                        tx.predicates = history[other % history.len()].predicates.clone()
+                    }
+                    None => tx.predicates.reverse(),
                 }
                 let checked = if stale { world.check_at(&tx, stale_at) } else { world.check(&tx) };
                 let (admission, removed) = model.admit(&world, &tx, stale);
@@ -1160,7 +1181,7 @@ proptest! {
 /// would bring a suffix of three: the scan of six ends before it.
 #[test]
 fn eviction_scan_counts_lane_suffixes() {
-    let admit = |sender, nonce, max_fee, tip, coinbase, size, conds: Vec<(usize, Op, u64)>| {
+    let admit = |sender, nonce, max_fee, tip, coinbase, size, predicates: Vec<(usize, Op, u64)>| {
         Action::Admit(AdmitSpec {
             sender,
             sponsor: None,
@@ -1174,7 +1195,7 @@ fn eviction_scan_counts_lane_suffixes() {
             coinbase,
             size,
             l1: 0,
-            conds,
+            predicates,
             stale: false,
         })
     };

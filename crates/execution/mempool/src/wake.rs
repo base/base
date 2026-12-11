@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use alloy_primitives::TxHash;
 
-use crate::{Entry, LaneKey, LiveCond, Predicate, Standing, Terms};
+use crate::{Condition, Entry, LaneKey, LiveCondition, Standing, Terms};
 
 /// The conditions of a pooled transaction that do not hold, by index: bit `i` is its condition
 /// `i`. A transaction numbers its conditions with a `u8`, so 256 bits cover them all.
@@ -13,10 +13,10 @@ use crate::{Entry, LaneKey, LiveCond, Predicate, Standing, Terms};
 pub struct Unmet([u64; 4]);
 
 impl Unmet {
-    /// The conditions of `conds` that do not hold.
-    pub fn of(conds: &[LiveCond]) -> Self {
+    /// The conditions of `conditions` that do not hold.
+    pub fn of(conditions: &[LiveCondition]) -> Self {
         let mut set = [0u64; 4];
-        for (index, live) in conds.iter().enumerate() {
+        for (index, live) in conditions.iter().enumerate() {
             if !live.holds {
                 set[index / 64] |= 1 << (index % 64);
             }
@@ -32,7 +32,7 @@ impl Unmet {
 }
 
 /// A Parked transaction a block built on the head can make Ready with its own writes: the first
-/// Parked transaction of its lane, waiting only on user conditions on state keys. It is filed
+/// Parked transaction of its lane, waiting only on predicate conditions on state keys. It is filed
 /// under its first unmet condition alone, so a block wakes it at most once: when a write makes
 /// that condition true. If its other conditions do not hold by the time it comes up, it waits
 /// for the next block.
@@ -49,10 +49,10 @@ pub struct Wakeable<T> {
     /// Its lane.
     pub lane: LaneKey,
     /// The condition it waits on.
-    pub waits_on: Predicate,
+    pub waits_on: Condition,
     /// Its conditions, each with whether it holds at the head, shared with the pool.
-    /// [`Wakeable::preds`] reads those a block's writes can change.
-    pub conds: Arc<[LiveCond]>,
+    /// [`Wakeable::state_conditions`] reads those a block's writes can change.
+    pub conditions: Arc<[LiveCondition]>,
 }
 
 impl<T> Wakeable<T> {
@@ -66,16 +66,16 @@ impl<T> Wakeable<T> {
             terms: entry.terms,
             nonce: entry.nonce,
             lane,
-            waits_on: entry.conds[first].pred,
-            conds: Arc::clone(&entry.conds),
+            waits_on: entry.conditions[first].condition,
+            conditions: Arc::clone(&entry.conditions),
         }
     }
 
-    /// Its user conditions on state keys, the one it waits on included, each with whether it
+    /// Its predicate conditions on state keys, the one it waits on included, each with whether it
     /// holds at the head. A build reads only those on keys its block wrote; the others keep
     /// their truth at the head.
-    pub fn preds(&self) -> impl Iterator<Item = (Predicate, bool)> + '_ {
-        LiveCond::on_state_of(&self.conds)
+    pub fn state_conditions(&self) -> impl Iterator<Item = (Condition, bool)> + '_ {
+        LiveCondition::on_state_of(&self.conditions)
     }
 
     /// The standing it takes once Ready, in a block with `base_fee`.

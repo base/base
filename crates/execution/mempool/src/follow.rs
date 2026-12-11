@@ -7,8 +7,8 @@ use alloy_eips::BlockNumHash;
 use alloy_primitives::{B256, TxHash, U256, map::HashSet};
 
 use crate::{
-    AccountIdx, Alert, Block, CondKind, CondRef, Direction, Effects, EntryId, Env, Key, LaneKey,
-    Pool, Removal, Removed, Status,
+    AccountIdx, Alert, Block, ConditionKind, ConditionRef, Direction, Effects, EntryId, Env, Key,
+    LaneKey, Pool, Removal, Removed, Status,
 };
 
 impl<T> Pool<T> {
@@ -207,26 +207,30 @@ impl<T> Pool<T> {
         fx: &mut Effects<T>,
     ) {
         let mut flipped = Vec::new();
-        let Some(old) = self.watches.set(key, value, &mut flipped) else { return };
+        let Some(old) = self.condition_index.set(key, value, &mut flipped) else { return };
         if old != expected {
             fx.alert(Alert::Diverged(key));
         }
         flipped.sort_unstable();
-        for run in flipped.chunk_by(|a: &CondRef, b: &CondRef| a.entry == b.entry) {
+        for run in flipped.chunk_by(|a: &ConditionRef, b: &ConditionRef| a.entry == b.entry) {
             let id = run[0].entry;
             let entry = &mut self.entries[id];
-            let conds = Arc::make_mut(&mut entry.conds);
-            for cond in run {
-                let live = &mut conds[cond.index as usize];
+            let conditions = Arc::make_mut(&mut entry.conditions);
+            for reference in run {
+                let live = &mut conditions[reference.index as usize];
                 live.holds = !live.holds;
                 match live.kind {
-                    CondKind::BaseFee => entry.below_base_fee = !live.holds,
-                    CondKind::Builtin | CondKind::User if live.holds => entry.unmet -= 1,
-                    CondKind::Builtin | CondKind::User => entry.unmet += 1,
+                    ConditionKind::BaseFee => entry.below_base_fee = !live.holds,
+                    ConditionKind::Window | ConditionKind::Predicate if live.holds => {
+                        entry.unmet -= 1
+                    }
+                    ConditionKind::Window | ConditionKind::Predicate => entry.unmet += 1,
                 }
             }
-            let expired =
-                entry.conds.iter().any(|live| live.pred.key == key && live.pred.expired(value));
+            let expired = entry
+                .conditions
+                .iter()
+                .any(|live| live.condition.key == key && live.condition.expired(value));
             if expired {
                 doomed.push(id);
             }

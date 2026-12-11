@@ -19,8 +19,8 @@ use base_common_consensus::{BasePooledTransaction, CoinbaseTip, DepositReceiptEx
 use base_common_evm::{BaseSpecId, BaseTime, L1BlockInfo, MeteredGas};
 use base_common_flz::tx_estimated_size_fjord_bytes;
 use base_execution_base_tx::{IntrinsicGas, TxBaseGasSchedule};
-use base_mempool::{Key, LaneKey, Predicate, Standing, StorageSlot, Wakeable};
-use base_mempool_actor::{BuildAttributes, BuildView, Candidate, Mempool, Report, Waiters};
+use base_mempool::{Condition, Key, LaneKey, Standing, StorageSlot, Wakeable};
+use base_mempool_actor::{BuildAttributes, BuildView, Candidate, Mempool, Report, WakeIndex};
 use base_mempool_check::PooledTx;
 use reth_evm::{
     ConfigureEvm, Database,
@@ -48,7 +48,7 @@ use crate::{
 ///
 /// A lane left out of the block stays out: its later transactions would fail on the nonce.
 ///
-/// The selection takes a copy of a key's waiters on its first write to the key and wakes each
+/// The selection takes a copy of a key's wake index on its first write to the key and wakes each
 /// transaction at most once, so its waking work is bounded by the number of wakeable
 /// transactions, however often the block's writes move a key. A woken transaction whose
 /// condition a later write falsified before it came up is left out, and waits for the next
@@ -66,8 +66,8 @@ pub struct MempoolSelection<'a> {
     ready: Peekable<vec::IntoIter<Candidate>>,
     woken: BinaryHeap<(Standing, usize)>,
     wakeables: Vec<Arc<Wakeable<PooledTx>>>,
-    /// Every key the block changed so far, with what is left of its waiters.
-    waiters: HashMap<Key, Waiters>,
+    /// Every key the block changed so far, with what is left of its wake index.
+    wake_index: HashMap<Key, WakeIndex>,
     skipped: HashSet<LaneKey>,
 }
 
@@ -81,7 +81,7 @@ impl<'a> MempoolSelection<'a> {
             ready: view.txs.into_iter().peekable(),
             woken: BinaryHeap::new(),
             wakeables: Vec::new(),
-            waiters: HashMap::default(),
+            wake_index: HashMap::default(),
             skipped: HashSet::new(),
         }
     }
@@ -101,7 +101,7 @@ impl<'a> MempoolSelection<'a> {
                     tx: Arc::clone(&woken.tx),
                     standing,
                     lane: woken.lane,
-                    conds: Some(Arc::clone(&woken.conds)),
+                    conditions: Some(Arc::clone(&woken.conditions)),
                 }
             } else {
                 self.ready.next()?
@@ -123,8 +123,9 @@ impl<'a> MempoolSelection<'a> {
             return;
         }
         let (mempool, parent) = (self.mempool, self.parent);
-        let waiters = self.waiters.entry(key).or_insert_with(|| mempool.waiters(key, parent));
-        for woken in waiters.wake(old, new) {
+        let wake_index =
+            self.wake_index.entry(key).or_insert_with(|| mempool.wake_index(key, parent));
+        for woken in wake_index.wake(old, new) {
             let standing = woken.standing(self.base_fee);
             if self.skipped.contains(&woken.lane) {
                 continue;
@@ -175,21 +176,21 @@ impl<'a> MempoolSelection<'a> {
 
     /// Whether the block wrote the balance or the nonce of `address` so far.
     pub fn wrote(&self, address: Address) -> bool {
-        self.waiters.contains_key(&Key::Balance(address))
-            || self.waiters.contains_key(&Key::Nonce(address))
+        self.wake_index.contains_key(&Key::Balance(address))
+            || self.wake_index.contains_key(&Key::Nonce(address))
     }
 
-    /// Whether every condition in `preds`, each with its truth at the parent, holds on the
+    /// Whether every condition in `conditions`, each with its truth at the parent, holds on the
     /// block's state so far. Only a condition on a key the block wrote is read from `db`; the
     /// others keep their truth at the parent.
     pub fn conditions_hold<DB: Database>(
         &self,
-        preds: impl IntoIterator<Item = (Predicate, bool)>,
+        conditions: impl IntoIterator<Item = (Condition, bool)>,
         db: &mut DB,
     ) -> Result<bool, DB::Error> {
-        for (pred, at_parent) in preds {
-            let holds = if self.waiters.contains_key(&pred.key) {
-                let value = match pred.key {
+        for (condition, at_parent) in conditions {
+            let holds = if self.wake_index.contains_key(&condition.key) {
+                let value = match condition.key {
                     Key::Balance(address) => {
                         db.basic(address)?.map_or(U256::ZERO, |info| info.balance)
                     }
@@ -200,7 +201,7 @@ impl<'a> MempoolSelection<'a> {
                     // Candidates carry conditions on state keys only.
                     Key::Timestamp | Key::Number | Key::BaseFee => continue,
                 };
-                pred.holds(value)
+                condition.holds(value)
             } else {
                 at_parent
             };
@@ -357,7 +358,9 @@ where
                 selection.skip(lane);
                 continue;
             }
-            match selection.conditions_hold(candidate.preds(), builder.evm_mut().db_mut()) {
+            match selection
+                .conditions_hold(candidate.state_conditions(), builder.evm_mut().db_mut())
+            {
                 Ok(true) => {}
                 Ok(false) => {
                     trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping transaction whose condition this block falsified");

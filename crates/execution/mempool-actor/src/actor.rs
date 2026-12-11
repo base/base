@@ -105,7 +105,7 @@ impl Actor {
             tx: Arc::clone(ranked.tx),
             standing: ranked.standing,
             lane: ranked.lane,
-            conds: ranked.conds,
+            conditions: ranked.conditions,
         }));
         let view = BuildView { parent: self.pool.head(), env: *self.pool.env(), txs };
         let _ = request.reply.send(view);

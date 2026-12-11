@@ -1,11 +1,11 @@
-//! Validity predicates: conditions a sender attaches to a transaction, as submitted and signed,
-//! and the conditions the pool reads from them.
+//! Validity predicates: comparisons a sender attaches to a transaction, as submitted and signed,
+//! and as the pool reads them.
 
 use core::{fmt, str::FromStr};
 
 use alloy_primitives::{Address, B256, Signature, U256};
 use alloy_sol_types::{SolStruct, eip712_domain, sol};
-use base_mempool::{Cond, Field, Op, StorageSlot, Subject};
+use base_mempool::{Field, Op, Predicate as PoolPredicate, StorageSlot, Subject};
 
 use crate::{CheckError, Invalid};
 
@@ -227,26 +227,28 @@ impl Predicate {
         }
     }
 
-    /// The condition the pool reads. `index` is the predicate's position, for errors.
+    /// The predicate as the pool reads it. `index` is its position, for errors.
     ///
     /// A storage mask must be one run of bits: the pool compares a field as one unsigned
     /// number.
-    pub fn cond(&self, index: usize) -> Result<Cond, ValidityError> {
+    pub fn pool_predicate(&self, index: usize) -> Result<PoolPredicate, ValidityError> {
         Ok(match *self {
             Self::Balance { address, op, value } => {
-                Cond { subject: Subject::Balance(address), op, value }
+                PoolPredicate { subject: Subject::Balance(address), op, value }
             }
             Self::Nonce { address, op, value } => {
-                Cond { subject: Subject::Nonce(address), op, value }
+                PoolPredicate { subject: Subject::Nonce(address), op, value }
             }
-            Self::BlockNumber { op, value } => Cond { subject: Subject::Number, op, value },
+            Self::BlockNumber { op, value } => {
+                PoolPredicate { subject: Subject::Number, op, value }
+            }
             Self::Storage { address, slot, mask, op, value } => {
                 let field = Field::from_mask(mask).ok_or(ValidityError::SplitMask { index })?;
                 if !(value & !mask).is_zero() {
                     return Err(ValidityError::ValueOutsideMask { index });
                 }
                 let subject = Subject::Storage(StorageSlot { address, slot }, field);
-                Cond { subject, op, value: field.read(value) }
+                PoolPredicate { subject, op, value: field.read(value) }
             }
             Self::FlashblockIndex { .. } => return Err(ValidityError::FlashblockIndex { index }),
         })
@@ -290,10 +292,14 @@ impl Validity {
         Ok(())
     }
 
-    /// The conditions the pool reads, one per predicate. The builder RPC bounds how many a
+    /// The predicates as the pool reads them, in order. The builder RPC bounds how many a
     /// transaction carries before it reaches the check.
-    pub fn conds(&self) -> Result<Vec<Cond>, ValidityError> {
-        self.predicates.iter().enumerate().map(|(index, pred)| pred.cond(index)).collect()
+    pub fn pool_predicates(&self) -> Result<Vec<PoolPredicate>, ValidityError> {
+        self.predicates
+            .iter()
+            .enumerate()
+            .map(|(index, predicate)| predicate.pool_predicate(index))
+            .collect()
     }
 
     /// Checks the signature against `mode`: that `sender` signed the predicates for the

@@ -53,10 +53,10 @@ the change that replaced it.
   every pool input waits on, for a one-block delay in a rare event.
 - **Build.** `Mempool::build(parent, attributes)` moves the pool to `parent` and returns its
   Ready transactions, best first, each with its standing, lane and conditions on state. While
-  the block executes, the builder takes `Mempool::waiters(key, parent)` on its first write to
+  the block executes, the builder takes `Mempool::wake_index(key, parent)` on its first write to
   `key`: the lanes' first Parked transactions that a write to `key` can make Ready, each with
   the truth of its conditions at the pool's head, served only to a build on that head.
-  `Waiters::wake` returns each at most once per build. A build ends with one `Mempool::report`,
+  `WakeIndex::wake` returns each at most once per build. A build ends with one `Mempool::report`,
   filed at its parent if the pool is still there, before any build or block queued when it
   arrives (one already in progress does not wait for it): the pool removes the transactions
   it refused, and stops waking those it woke whose conditions did not hold until they have

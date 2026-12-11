@@ -3,15 +3,15 @@
 mod arena;
 pub use arena::{AccountIdx, Arena, ArenaId, EntryId, LaneIdx};
 
-mod cond;
-pub use cond::{Cond, Field, Form, Key, Op, Predicate, StorageSlot, Subject, Test};
+mod condition;
+pub use condition::{Condition, Field, Form, Key, Op, Predicate, StorageSlot, Subject, Test};
 
 mod env;
 pub use env::{Env, Prices, Ratio};
 
 mod facts;
 pub use facts::{
-    Accounts, Budget, COND_BYTES, Charge, Facts, FactsError, Fees, LaneKey, MAX_CONDITIONS,
+    Accounts, Budget, CONDITION_BYTES, Charge, Facts, FactsError, Fees, LaneKey, MAX_CONDITIONS,
     MAX_RANK_TERM, Slot, Window,
 };
 
@@ -30,11 +30,15 @@ pub use config::{BudgetLimits, Config};
 mod order;
 pub use order::{Band, Order, OrderKey, Place, Standing, Stream, Terms, Walk, WalkDirection};
 
-mod watch;
-pub use watch::{CondRef, Group, IndexRef, Thresholds, Watch, Watches};
+mod condition_index;
+pub use condition_index::{
+    ConditionIndex, ConditionRef, Group, IndexRef, KeyConditions, Thresholds,
+};
 
 mod pool;
-pub use pool::{Account, CondKind, Entry, Lane, LiveCharge, LiveCond, Pool, Ranked, TxInfo, Usage};
+pub use pool::{
+    Account, ConditionKind, Entry, Lane, LiveCharge, LiveCondition, Pool, Ranked, TxInfo, Usage,
+};
 
 mod wake;
 pub use wake::{Unmet, Wakeable};

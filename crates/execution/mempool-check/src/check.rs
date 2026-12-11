@@ -16,7 +16,8 @@ use base_execution_base_tx::{
     TransactionAuthorizer,
 };
 use base_mempool::{
-    Accounts, Charge, Checked, Cond, Facts, FactsError, Fees, Slot, StorageSlot, Subject, Window,
+    Accounts, Charge, Checked, Facts, FactsError, Fees, Predicate, Slot, StorageSlot, Subject,
+    Window,
 };
 use revm::{
     context_interface::cfg::gas::calculate_initial_tx_gas,
@@ -52,7 +53,7 @@ pub struct Shaped {
     /// The delegation a Base transaction's own entry installs.
     pub delegation: Option<DelegationEffect>,
     /// The conditions of its validity predicates.
-    pub conds: Vec<Cond>,
+    pub predicates: Vec<Predicate>,
 }
 
 /// Checks submitted transactions against the protocol rules and the node's policy. It holds no
@@ -80,7 +81,7 @@ impl Check {
         if size > self.config.max_tx_bytes {
             return Err(Invalid::Oversized { size, limit: self.config.max_tx_bytes });
         }
-        let conds = submission.validity.conds()?;
+        let predicates = submission.validity.pool_predicates()?;
         let tx = BasePooledTransaction::decode_2718_exact(&submission.raw)
             .map_err(|_| Invalid::Undecodable)?;
         let (sender, payer, delegation) = match &tx {
@@ -101,7 +102,7 @@ impl Check {
                 self.shape_classic(signed, *tx.hash(), submission)?
             }
         };
-        Ok(Shaped { tx, sender, payer, delegation, conds })
+        Ok(Shaped { tx, sender, payer, delegation, predicates })
     }
 
     /// Checks `submission` at `head`, reading `state`, the state at `head`.
@@ -154,7 +155,7 @@ impl Check {
             reduced.fees,
             reduced.accounts,
             reduced.window,
-            &shaped.conds,
+            &shaped.predicates,
         )
         .map_err(Invalid::from)?;
         // The pool's own rule on the same values: what an account cannot pay for alone, no
@@ -169,8 +170,8 @@ impl Check {
             }
         }
         // After the funds rule, so a transaction nobody pays for costs no predicate read.
-        for cond in &shaped.conds {
-            match cond.subject {
+        for predicate in &shaped.predicates {
+            match predicate.subject {
                 Subject::Balance(address) | Subject::Nonce(address) => {
                     reader.account(address)?;
                 }

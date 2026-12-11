@@ -6,43 +6,43 @@ use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, TxHash, U256, map::HashMap};
 
 use crate::{
-    AccountIdx, AccountState, Alert, Arena, Budget, CondRef, Config, Effects, EntryId, Env, Facts,
-    Fees, Key, LaneIdx, LaneKey, Newcomer, Order, Place, Predicate, Prices, Reads, Removal,
-    Removed, Standing, Status, Terms, Unmet, Wait, Waits, Wakeable, Watches,
+    AccountIdx, AccountState, Alert, Arena, Budget, Condition, ConditionIndex, ConditionRef,
+    Config, Effects, EntryId, Env, Facts, Fees, Key, LaneIdx, LaneKey, Newcomer, Order, Place,
+    Prices, Reads, Removal, Removed, Standing, Status, Terms, Unmet, Wait, Waits, Wakeable,
 };
 
 /// How a condition affects its transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CondKind {
+pub enum ConditionKind {
     /// The fee cap against the base fee: waits with [`Wait::BelowBaseFee`].
     BaseFee,
-    /// A condition the pool adds (its time window): waits with [`Wait::Condition`].
-    Builtin,
-    /// A condition the sender wrote: waits with [`Wait::Condition`].
-    User,
+    /// A bound of the protocol window: waits with [`Wait::Condition`].
+    Window,
+    /// A condition from a predicate the sender signed: waits with [`Wait::Condition`].
+    Predicate,
 }
 
 /// One condition of a pooled transaction and whether it holds now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LiveCond {
+pub struct LiveCondition {
     /// The condition.
-    pub pred: Predicate,
+    pub condition: Condition,
     /// Its role.
-    pub kind: CondKind,
+    pub kind: ConditionKind,
     /// Whether it holds at the current values.
     pub holds: bool,
 }
 
-impl LiveCond {
-    /// Whether it is a user condition on a state key, which a block's own writes can meet.
+impl LiveCondition {
+    /// Whether it is a predicate condition on a state key, which a block's own writes can meet.
     pub fn on_state(&self) -> bool {
-        self.kind == CondKind::User && self.pred.key.is_state()
+        self.kind == ConditionKind::Predicate && self.condition.key.is_state()
     }
 
-    /// The user conditions on state keys among `conds`, the ones a block's own writes can
+    /// The predicate conditions on state keys among `conditions`, the ones a block's own writes can
     /// change, each with whether it holds.
-    pub fn on_state_of(conds: &[Self]) -> impl Iterator<Item = (Predicate, bool)> + '_ {
-        conds.iter().filter(|live| live.on_state()).map(|live| (live.pred, live.holds))
+    pub fn on_state_of(conditions: &[Self]) -> impl Iterator<Item = (Condition, bool)> + '_ {
+        conditions.iter().filter(|live| live.on_state()).map(|live| (live.condition, live.holds))
     }
 }
 
@@ -85,7 +85,7 @@ pub struct Entry<T> {
     pub(crate) charges: Vec<LiveCharge>,
     /// Shared with the builds that were handed it: a change of truth while one holds them
     /// copies them first.
-    pub(crate) conds: Arc<[LiveCond]>,
+    pub(crate) conditions: Arc<[LiveCondition]>,
     pub(crate) below_base_fee: bool,
     pub(crate) unmet: u16,
     pub(crate) short: u8,
@@ -119,16 +119,16 @@ impl<T> Entry<T> {
     }
 
     /// Its unmet conditions, if it waits on nothing but conditions a block's own writes can
-    /// meet: user conditions on state keys, and no build left it out since it was last Ready.
+    /// meet: predicate conditions on state keys, and no build left it out since it was last Ready.
     /// It is filed for waking under the first alone.
     pub fn waits_only_on(&self) -> Option<Unmet> {
         if self.left_out
             || self.waits() != Waits::from(Wait::Condition)
-            || !self.conds.iter().all(|live| live.holds || live.on_state())
+            || !self.conditions.iter().all(|live| live.holds || live.on_state())
         {
             return None;
         }
-        Some(Unmet::of(&self.conds))
+        Some(Unmet::of(&self.conditions))
     }
 }
 
@@ -139,7 +139,7 @@ pub struct Lane {
     pub(crate) txs: VecDeque<EntryId>,
     pub(crate) ready: u16,
     /// Its first Parked transaction, if a block's own writes can make it Ready (in order, and
-    /// waiting only on user conditions on state keys), with the terms and the unmet conditions
+    /// waiting only on predicate conditions on state keys), with the terms and the unmet conditions
     /// its wake record carries. A change of either sends a new record: the record carries the
     /// truth of each condition at the head.
     pub(crate) wakeable: Option<(TxHash, Terms, Unmet)>,
@@ -199,9 +199,9 @@ pub struct Ranked<'a, T> {
     /// Its lane.
     pub lane: LaneKey,
     /// Its conditions, each with whether it holds at the head, shared with the pool; `None` for
-    /// a regular transaction, which has no user conditions. Its user conditions on state keys
+    /// a regular transaction, which has no predicate conditions. Its predicate conditions on state keys
     /// all hold for a Ready transaction, until a write of the block being built changes one.
-    pub conds: Option<Arc<[LiveCond]>>,
+    pub conditions: Option<Arc<[LiveCondition]>>,
 }
 
 /// The pool: every transaction either Ready for the next block or Parked with its reasons.
@@ -220,7 +220,7 @@ pub struct Pool<T> {
     pub(crate) lane_ids: HashMap<LaneKey, LaneIdx>,
     pub(crate) accounts: Arena<AccountIdx, Account>,
     pub(crate) account_ids: HashMap<Address, AccountIdx>,
-    pub(crate) watches: Watches,
+    pub(crate) condition_index: ConditionIndex,
     pub(crate) order: Order,
     pub(crate) usage: [Usage; 2],
     pub(crate) next_seq: u64,
@@ -241,7 +241,7 @@ impl<T> Pool<T> {
             lane_ids: HashMap::default(),
             accounts: Arena::default(),
             account_ids: HashMap::default(),
-            watches: Watches::default(),
+            condition_index: ConditionIndex::default(),
             order: Order::new(env.base_fee),
             usage: [Usage::default(); 2],
             next_seq: 0,
@@ -293,7 +293,7 @@ impl<T> Pool<T> {
             tx: &entry.tx,
             standing: self.order.standing(&entry.place),
             lane: self.lanes[entry.lane].key,
-            conds: (entry.budget == Budget::Validity).then(|| Arc::clone(&entry.conds)),
+            conditions: (entry.budget == Budget::Validity).then(|| Arc::clone(&entry.conditions)),
         }
     }
 
@@ -335,7 +335,7 @@ impl<T> Pool<T> {
     /// The pool's value of `key`, falling back to what a check read.
     pub(crate) fn value(&self, key: Key, reads: &Reads, fx: &mut Effects<T>) -> U256 {
         let tracked =
-            self.watches.value(key).or_else(|| self.env.value(key)).or_else(|| match key {
+            self.condition_index.value(key).or_else(|| self.env.value(key)).or_else(|| match key {
                 Key::Balance(address) => self.account(address).map(|account| account.state.balance),
                 Key::Nonce(address) => {
                     self.account(address).map(|account| U256::from(account.state.nonce))
@@ -448,7 +448,7 @@ impl<T> Pool<T> {
             nonce,
             seq,
             charges,
-            conds: newcomer.conds.into(),
+            conditions: newcomer.conditions.into(),
             below_base_fee: newcomer.below_base_fee,
             unmet: newcomer.unmet,
             short: 0,
@@ -458,8 +458,12 @@ impl<T> Pool<T> {
         });
         let entry = &self.entries[id];
         self.order.insert(entry.place);
-        for (index, (live, value)) in entry.conds.iter().zip(newcomer.values).enumerate() {
-            self.watches.insert(live.pred, value, CondRef { entry: id, index: index as u8 });
+        for (index, (live, value)) in entry.conditions.iter().zip(newcomer.values).enumerate() {
+            self.condition_index.insert(
+                live.condition,
+                value,
+                ConditionRef { entry: id, index: index as u8 },
+            );
         }
         for index in 0..self.entries[id].charges.len() {
             let account = self.entries[id].charges[index].account;
@@ -485,8 +489,9 @@ impl<T> Pool<T> {
         usage.count -= 1;
         usage.bytes -= entry.size as usize;
         self.order.remove(entry.place);
-        for (index, live) in entry.conds.iter().enumerate() {
-            self.watches.remove(live.pred, CondRef { entry: id, index: index as u8 });
+        for (index, live) in entry.conditions.iter().enumerate() {
+            self.condition_index
+                .remove(live.condition, ConditionRef { entry: id, index: index as u8 });
         }
         for live in &entry.charges {
             let account = &mut self.accounts[live.account];

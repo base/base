@@ -1,4 +1,5 @@
-//! Conditions: what must hold at inclusion, on one value of the chain or of the next block.
+//! Predicates, the comparisons a sender signs, and conditions, what must hold at inclusion, on
+//! one value of the chain or of the next block.
 
 use alloy_primitives::{Address, U256};
 
@@ -13,7 +14,7 @@ pub struct StorageSlot {
 
 /// A contiguous run of whole bytes inside a 256-bit word, read as an unsigned number.
 ///
-/// Storage conditions compare one field of a slot. Masks are limited to one run of bits so that
+/// Storage predicates compare one field of a slot. Masks are limited to one run of bits so that
 /// a field reads as one unsigned number, which ordered tests compare. The run starts and ends on
 /// a byte boundary because Solidity and Vyper lay storage out in whole bytes, so no compiled
 /// field needs less. This bounds a slot to 32 * 33 / 2 = 528 distinct fields, and a write to a
@@ -104,7 +105,7 @@ impl Key {
     }
 }
 
-/// What a user condition reads: a key, and for storage, one field of the slot.
+/// What a predicate reads: a key, and for storage, one field of the slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Subject {
     /// Account balance.
@@ -157,9 +158,10 @@ pub enum Op {
     Ge,
 }
 
-/// `subject op value` must hold when the transaction is included.
+/// A predicate: `subject op value`, which the sender signs and which must hold when the
+/// transaction is included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Cond {
+pub struct Predicate {
     /// What is read.
     pub subject: Subject,
     /// How it is compared.
@@ -177,7 +179,7 @@ pub enum Form {
     Test(Test),
 }
 
-impl Cond {
+impl Predicate {
     /// The comparison in normal form. It is constant when the value read, which lies between
     /// zero and its field's maximum, cannot change its result.
     pub fn form(&self) -> Form {
@@ -199,13 +201,13 @@ impl Cond {
         }
     }
 
-    /// The predicates this condition stands for, or `None` if it can never hold.
+    /// The conditions this predicate stands for, or `None` if it can never hold.
     ///
-    /// A condition that holds for every value stands for no predicate. An equality on a value
+    /// A predicate that holds for every value stands for no condition. An equality on a value
     /// that only grows (time, block number) stands for `>=` and `<=`: a growing value can jump
     /// over the expected one, which an equality test never sees flip, while the upper bound
     /// flips when the value passes it, so the transaction expires on time.
-    pub fn predicates(&self) -> Option<impl Iterator<Item = Predicate> + use<>> {
+    pub fn conditions(&self) -> Option<impl Iterator<Item = Condition> + use<>> {
         let (key, field) = (self.subject.key(), self.subject.field());
         let parts = if self.op == Op::Eq && key.is_monotone() {
             [Some(Self { op: Op::Ge, ..*self }), Some(Self { op: Op::Le, ..*self })]
@@ -220,7 +222,7 @@ impl Cond {
                 Form::Test(form) => *test = Some(form),
             }
         }
-        Some(tests.into_iter().flatten().map(move |test| Predicate { key, field, test }))
+        Some(tests.into_iter().flatten().map(move |test| Condition { key, field, test }))
     }
 }
 
@@ -260,10 +262,10 @@ impl Test {
     }
 }
 
-/// A condition in the form the pool stores: one field of one value, and a test on it that
-/// depends on the value.
+/// A condition: what must hold at inclusion, in the normal form the pool stores. One field of
+/// one value, and a test on it that depends on the value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Predicate {
+pub struct Condition {
     /// The value read.
     pub key: Key,
     /// The part of the value read.
@@ -272,13 +274,13 @@ pub struct Predicate {
     pub test: Test,
 }
 
-impl Predicate {
-    /// Whether the predicate holds when its key has value `value`.
+impl Condition {
+    /// Whether the condition holds when its key has value `value`.
     pub fn holds(&self, value: U256) -> bool {
         self.test.holds(self.field.read(value))
     }
 
-    /// Whether the predicate fails at `value` and can never hold again: its key only grows and
+    /// Whether the condition fails at `value` and can never hold again: its key only grows and
     /// the test needs a lower value.
     pub fn expired(&self, value: U256) -> bool {
         self.key.is_monotone() && self.test.fails_from(self.field.read(value))

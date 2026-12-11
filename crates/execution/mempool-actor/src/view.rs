@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use alloy_eips::BlockNumHash;
-use base_mempool::{Env, LaneKey, LiveCond, Predicate, Standing};
+use base_mempool::{Condition, Env, LaneKey, LiveCondition, Standing};
 use base_mempool_check::PooledTx;
 
 /// What the builder knows of the block it builds better than the parent does. The rest of the
@@ -16,7 +16,7 @@ pub struct BuildAttributes {
 }
 
 /// The Ready transactions at a parent block. The Parked transactions the block's own writes can
-/// make Ready are read from [`crate::Mempool::waiters`] while it executes.
+/// make Ready are read from [`crate::Mempool::wake_index`] while it executes.
 #[derive(Debug)]
 pub struct BuildView {
     /// The parent block; reports name it.
@@ -39,21 +39,21 @@ pub struct Candidate {
     /// cannot follow in that block.
     pub lane: LaneKey,
     /// Its conditions, each with whether it holds at the parent, shared with the pool; `None`
-    /// for a regular transaction. [`Candidate::preds`] reads those a block's writes can change.
-    pub conds: Option<Arc<[LiveCond]>>,
+    /// for a regular transaction. [`Candidate::state_conditions`] reads those a block's writes can change.
+    pub conditions: Option<Arc<[LiveCondition]>>,
 }
 
 impl Candidate {
-    /// Its user conditions on state keys, each with whether it holds at the parent: all do for
-    /// a Ready transaction. The builder evaluates with [`Predicate::holds`] only those on the
+    /// Its predicate conditions on state keys, each with whether it holds at the parent: all do for
+    /// a Ready transaction. The builder evaluates with [`Condition::holds`] only those on the
     /// keys its block wrote before the transaction.
-    pub fn preds(&self) -> impl Iterator<Item = (Predicate, bool)> + '_ {
-        LiveCond::on_state_of(self.conds.as_deref().unwrap_or_default())
+    pub fn state_conditions(&self) -> impl Iterator<Item = (Condition, bool)> + '_ {
+        LiveCondition::on_state_of(self.conditions.as_deref().unwrap_or_default())
     }
 
     /// Whether a write of the block woke it: it was Parked at the parent, where one of its
     /// conditions did not hold.
     pub fn is_woken(&self) -> bool {
-        self.preds().any(|(_, holds)| !holds)
+        self.state_conditions().any(|(_, holds)| !holds)
     }
 }

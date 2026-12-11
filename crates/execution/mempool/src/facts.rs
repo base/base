@@ -2,14 +2,14 @@
 
 use alloy_primitives::{Address, B256, TxHash, U256};
 
-use crate::{Cond, Key, Predicate, Prices, StorageSlot};
+use crate::{Condition, Key, Predicate, Prices, StorageSlot};
 
-/// Most user conditions one transaction may carry, after normalization: the pool numbers a
+/// Most predicate conditions one transaction may carry, after normalization: the pool numbers a
 /// transaction's conditions with a `u8`, its three built-in ones (base fee, window start and
 /// end) first. The builder RPC sets the bound users meet, well below this one.
 pub const MAX_CONDITIONS: usize = u8::MAX as usize + 1 - 3;
 
-/// Bytes one user condition holds in the mempool beyond the transaction's encoding. A
+/// Bytes one predicate condition holds in the mempool beyond the transaction's encoding. A
 /// transaction's size counts them, so the validity byte budget bounds the memory of the
 /// conditions the pool holds, and so the conditions a build can meet.
 ///
@@ -18,7 +18,7 @@ pub const MAX_CONDITIONS: usize = u8::MAX as usize + 1 - 3;
 /// predicate as the transaction carries it, the live condition and its index entry take 280 of
 /// them; the rest is the allocations around them. A benchmark of resident memory found 330-380
 /// bytes per condition with the system allocator; the heap count is the exact one.
-pub const COND_BYTES: u32 = 560;
+pub const CONDITION_BYTES: u32 = 560;
 
 /// Fee terms are clamped to this bound before ranking. A fee per gas this high can never be
 /// funded, so the clamp changes no outcome, and it keeps every rank computation exact in `i128`.
@@ -78,9 +78,9 @@ impl LaneKey {
 /// within the newcomer's budget, but takes the victim's whole lane suffix, across budgets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Budget {
-    /// Transactions without user conditions.
+    /// Transactions without predicates.
     Regular,
-    /// Transactions with user conditions.
+    /// Transactions with predicates.
     Validity,
 }
 
@@ -200,10 +200,10 @@ pub enum FactsError {
     /// The sponsor is the sender.
     #[error("account charged twice")]
     DuplicateAccount,
-    /// More than [`MAX_CONDITIONS`] user conditions.
+    /// More than [`MAX_CONDITIONS`] predicate conditions.
     #[error("too many conditions")]
     TooManyConditions,
-    /// A user condition no value satisfies.
+    /// A predicate condition no value satisfies.
     #[error("condition can never hold")]
     NeverHolds,
     /// The window ends before it starts.
@@ -224,7 +224,7 @@ pub struct Facts {
     /// The sender first, then the sponsor if any.
     charges: Vec<Charge>,
     window: Window,
-    preds: Vec<Predicate>,
+    conditions: Vec<Condition>,
     budget: Budget,
 }
 
@@ -232,10 +232,10 @@ impl Facts {
     /// Builds the facts of one transaction of `size` encoded bytes, checking that they are
     /// consistent.
     ///
-    /// User conditions are stored in normal form (see [`Cond::predicates`]): one that holds for
+    /// Predicate conditions are stored in normal form (see [`Predicate::conditions`]): one that holds for
     /// every value is dropped and one that never holds is refused. The budget follows from the
     /// remaining conditions, so the caller cannot place a transaction in the wrong budget. The
-    /// protocol window is not a user condition: it leaves the transaction in its budget.
+    /// protocol window is not a predicate: it leaves the transaction in its budget.
     pub fn new(
         hash: TxHash,
         size: u32,
@@ -243,7 +243,7 @@ impl Facts {
         fees: Fees,
         accounts: Accounts,
         window: Window,
-        conds: &[Cond],
+        predicates: &[Predicate],
     ) -> Result<Self, FactsError> {
         if fees.max_priority_fee_per_gas > fees.max_fee_per_gas {
             return Err(FactsError::TipAboveFeeCap);
@@ -262,16 +262,16 @@ impl Facts {
         if matches!(slot, Slot::Once(_)) && !window.ends() {
             return Err(FactsError::UnboundedOnce);
         }
-        let mut preds = Vec::with_capacity(conds.len());
-        for cond in conds {
-            preds.extend(cond.predicates().ok_or(FactsError::NeverHolds)?);
+        let mut conditions = Vec::with_capacity(predicates.len());
+        for predicate in predicates {
+            conditions.extend(predicate.conditions().ok_or(FactsError::NeverHolds)?);
         }
-        if preds.len() > MAX_CONDITIONS {
+        if conditions.len() > MAX_CONDITIONS {
             return Err(FactsError::TooManyConditions);
         }
-        let budget = if preds.is_empty() { Budget::Regular } else { Budget::Validity };
-        let size = size.saturating_add(preds.len() as u32 * COND_BYTES);
-        Ok(Self { hash, size, slot, fees, charges, window, preds, budget })
+        let budget = if conditions.is_empty() { Budget::Regular } else { Budget::Validity };
+        let size = size.saturating_add(conditions.len() as u32 * CONDITION_BYTES);
+        Ok(Self { hash, size, slot, fees, charges, window, conditions, budget })
     }
 
     /// Transaction hash.
@@ -279,7 +279,7 @@ impl Facts {
         self.hash
     }
 
-    /// Bytes it holds in the pool: its encoding and [`COND_BYTES`] per user condition.
+    /// Bytes it holds in the pool: its encoding and [`CONDITION_BYTES`] per predicate condition.
     pub const fn size(&self) -> u32 {
         self.size
     }
@@ -333,9 +333,9 @@ impl Facts {
         self.window
     }
 
-    /// User conditions, in normal form.
-    pub fn preds(&self) -> &[Predicate] {
-        &self.preds
+    /// Predicate conditions, in normal form.
+    pub fn conditions(&self) -> &[Condition] {
+        &self.conditions
     }
 
     /// The budget it uses.
@@ -343,8 +343,8 @@ impl Facts {
         self.budget
     }
 
-    /// Every key a user condition reads.
+    /// Every key a predicate condition reads.
     pub fn keys(&self) -> impl Iterator<Item = Key> + '_ {
-        self.preds.iter().map(|pred| pred.key)
+        self.conditions.iter().map(|condition| condition.key)
     }
 }

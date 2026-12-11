@@ -6,16 +6,17 @@ use std::sync::Arc;
 use alloy_primitives::{TxHash, U256, map::HashSet};
 
 use crate::{
-    Admission, Checked, CondKind, Effects, EntryId, Facts, Field, Final, Key, Lane, LaneIdx,
-    LiveCond, NotNow, Pool, Predicate, Removal, Standing, Status, Terms, Test, Usage, Wait, Waits,
+    Admission, Checked, Condition, ConditionKind, Effects, EntryId, Facts, Field, Final, Key, Lane,
+    LaneIdx, LiveCondition, NotNow, Pool, Removal, Standing, Status, Terms, Test, Usage, Wait,
+    Waits,
 };
 
 /// A newcomer's conditions as admission evaluated them, kept so that inserting it evaluates
 /// nothing again.
 #[derive(Debug, Default)]
 pub struct Newcomer {
-    /// Built-in conditions, then user conditions, with whether each holds now.
-    pub conds: Vec<LiveCond>,
+    /// Built-in conditions, then predicate conditions, with whether each holds now.
+    pub conditions: Vec<LiveCondition>,
     /// The current value of each condition's key.
     pub values: Vec<U256>,
     /// Whether its fee cap is below the base fee.
@@ -27,19 +28,19 @@ pub struct Newcomer {
 impl Newcomer {
     /// The conditions the pool adds to a transaction: its fee cap against the base fee, and its
     /// protocol window. A validity transaction's end is its
-    /// block-number bound, a user condition the check requires.
-    pub fn builtins(facts: &Facts) -> impl Iterator<Item = (Predicate, CondKind)> + use<> {
-        let pred = |key, test| Predicate { key, field: Field::FULL, test };
+    /// block-number bound, a predicate condition the check requires.
+    pub fn builtins(facts: &Facts) -> impl Iterator<Item = (Condition, ConditionKind)> + use<> {
+        let condition = |key, test| Condition { key, field: Field::FULL, test };
         let one = U256::from(1);
         let fees = facts.fees();
         let window = facts.window();
-        let base_fee = pred(Key::BaseFee, Test::Below(U256::from(fees.max_fee_per_gas) + one));
-        let first = pred(Key::Timestamp, Test::NotBelow(U256::from(window.first_ms)));
-        let last = pred(Key::Timestamp, Test::Below(U256::from(window.last_ms) + one));
+        let base_fee = condition(Key::BaseFee, Test::Below(U256::from(fees.max_fee_per_gas) + one));
+        let first = condition(Key::Timestamp, Test::NotBelow(U256::from(window.first_ms)));
+        let last = condition(Key::Timestamp, Test::Below(U256::from(window.last_ms) + one));
         [
-            Some((base_fee, CondKind::BaseFee)),
-            (window.first_ms > 0).then_some((first, CondKind::Builtin)),
-            (window.last_ms != u64::MAX).then_some((last, CondKind::Builtin)),
+            Some((base_fee, ConditionKind::BaseFee)),
+            (window.first_ms > 0).then_some((first, ConditionKind::Window)),
+            (window.last_ms != u64::MAX).then_some((last, ConditionKind::Window)),
         ]
         .into_iter()
         .flatten()
@@ -107,16 +108,16 @@ impl<T> Pool<T> {
         if let Some(&id) = self.by_hash.get(&checked.facts().hash()) {
             // Compared as the validity signature binds them (`Validity::signing_hash`): as a
             // set, duplicates kept, whatever the order they come in.
-            let mut pooled: Vec<Predicate> = self.entries[id]
-                .conds
+            let mut pooled: Vec<Condition> = self.entries[id]
+                .conditions
                 .iter()
-                .filter(|live| live.kind == CondKind::User)
-                .map(|live| live.pred)
+                .filter(|live| live.kind == ConditionKind::Predicate)
+                .map(|live| live.condition)
                 .collect();
-            let mut preds = checked.facts().preds().to_vec();
+            let mut conditions = checked.facts().conditions().to_vec();
             pooled.sort_unstable();
-            preds.sort_unstable();
-            return if pooled == preds {
+            conditions.sort_unstable();
+            return if pooled == conditions {
                 Admission::Held
             } else {
                 Admission::NotNow(NotNow::OtherPredicates)
@@ -144,18 +145,21 @@ impl<T> Pool<T> {
         }));
 
         let mut newcomer = Newcomer::default();
-        let users = facts.preds().iter().map(|pred| (*pred, CondKind::User));
-        for (pred, kind) in Newcomer::builtins(&facts).chain(users) {
-            let value = self.value(pred.key, &reads, fx);
-            if pred.expired(value) {
+        let signed =
+            facts.conditions().iter().map(|condition| (*condition, ConditionKind::Predicate));
+        for (condition, kind) in Newcomer::builtins(&facts).chain(signed) {
+            let value = self.value(condition.key, &reads, fx);
+            if condition.expired(value) {
                 return Admission::Final(Final::Expired);
             }
-            let holds = pred.holds(value);
+            let holds = condition.holds(value);
             match kind {
-                CondKind::BaseFee => newcomer.below_base_fee |= !holds,
-                CondKind::Builtin | CondKind::User => newcomer.unmet += u16::from(!holds),
+                ConditionKind::BaseFee => newcomer.below_base_fee |= !holds,
+                ConditionKind::Window | ConditionKind::Predicate => {
+                    newcomer.unmet += u16::from(!holds)
+                }
             }
-            newcomer.conds.push(LiveCond { pred, kind, holds });
+            newcomer.conditions.push(LiveCondition { condition, kind, holds });
             newcomer.values.push(value);
         }
 

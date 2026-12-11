@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 use alloy_primitives::{TxHash, U256, map::HashMap};
 
-use crate::{EntryId, Field, Key, Predicate, Test};
+use crate::{Condition, EntryId, Field, Key, Test};
 
 /// What a condition index files a condition under: ordered, with bounds for range scans.
 pub trait IndexRef: Copy + Ord {
@@ -23,14 +23,14 @@ pub trait IndexRef: Copy + Ord {
 
 /// One condition of one transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CondRef {
+pub struct ConditionRef {
     /// The transaction.
     pub entry: EntryId,
     /// Index of the condition in the transaction.
     pub index: u8,
 }
 
-impl IndexRef for CondRef {
+impl IndexRef for ConditionRef {
     const MIN: Self = Self { entry: EntryId::MIN, index: 0 };
     const MAX: Self = Self { entry: EntryId::MAX, index: u8::MAX };
 }
@@ -76,9 +76,13 @@ impl<C: IndexRef> Group<C> {
         }
         let (low, high) = if a < b { (a, b) } else { (b, a) };
         let range = (Bound::Excluded((low, C::MAX)), Bound::Included((high, C::MAX)));
-        out.extend(self.ordered.range(range).map(|(_, cond)| *cond));
+        out.extend(self.ordered.range(range).map(|(_, reference)| *reference));
         for value in [a, b] {
-            out.extend(self.equal.range((value, C::MIN)..=(value, C::MAX)).map(|(_, cond)| *cond));
+            out.extend(
+                self.equal
+                    .range((value, C::MIN)..=(value, C::MAX))
+                    .map(|(_, reference)| *reference),
+            );
         }
     }
 }
@@ -97,27 +101,28 @@ impl<C> Default for Thresholds<C> {
 }
 
 impl<C: IndexRef> Thresholds<C> {
-    /// Files `cond` under its predicate, whose key is the value's.
-    pub fn insert(&mut self, pred: Predicate, cond: C) {
-        let position = match self.groups.iter().position(|group| group.field == pred.field) {
+    /// Files `reference` under `condition`, whose key is the value's.
+    pub fn insert(&mut self, condition: Condition, reference: C) {
+        let position = match self.groups.iter().position(|group| group.field == condition.field) {
             Some(position) => position,
             None => {
-                self.groups.push(Group::new(pred.field));
+                self.groups.push(Group::new(condition.field));
                 self.groups.len() - 1
             }
         };
-        let (bucket, threshold) = self.groups[position].bucket(pred.test);
-        bucket.insert((threshold, cond));
+        let (bucket, threshold) = self.groups[position].bucket(condition.test);
+        bucket.insert((threshold, reference));
     }
 
-    /// Removes `cond`, filed under `pred`.
-    pub fn remove(&mut self, pred: Predicate, cond: C) {
-        let Some(position) = self.groups.iter().position(|group| group.field == pred.field) else {
+    /// Removes `reference`, filed under `condition`.
+    pub fn remove(&mut self, condition: Condition, reference: C) {
+        let Some(position) = self.groups.iter().position(|group| group.field == condition.field)
+        else {
             return;
         };
         let group = &mut self.groups[position];
-        let (bucket, threshold) = group.bucket(pred.test);
-        bucket.remove(&(threshold, cond));
+        let (bucket, threshold) = group.bucket(condition.test);
+        bucket.remove(&(threshold, reference));
         if group.is_empty() {
             self.groups.swap_remove(position);
         }
@@ -130,16 +135,16 @@ impl<C: IndexRef> Thresholds<C> {
         }
     }
 
-    /// Whether `cond` is filed under `pred`.
-    pub fn contains(&self, pred: Predicate, cond: C) -> bool {
-        let Some(group) = self.groups.iter().find(|group| group.field == pred.field) else {
+    /// Whether `reference` is filed under `condition`.
+    pub fn contains(&self, condition: Condition, reference: C) -> bool {
+        let Some(group) = self.groups.iter().find(|group| group.field == condition.field) else {
             return false;
         };
-        match pred.test {
+        match condition.test {
             Test::Below(threshold) | Test::NotBelow(threshold) => {
-                group.ordered.contains(&(threshold, cond))
+                group.ordered.contains(&(threshold, reference))
             }
-            Test::Equal(value) | Test::NotEqual(value) => group.equal.contains(&(value, cond)),
+            Test::Equal(value) | Test::NotEqual(value) => group.equal.contains(&(value, reference)),
         }
     }
 
@@ -156,57 +161,57 @@ impl<C: IndexRef> Thresholds<C> {
 
 /// A watched value and the conditions on it.
 #[derive(Debug)]
-pub struct Watch {
+pub struct KeyConditions {
     value: U256,
-    conds: Thresholds<CondRef>,
+    conditions: Thresholds<ConditionRef>,
 }
 
 /// Every watched value.
 #[derive(Debug, Default)]
-pub struct Watches {
-    map: HashMap<Key, Watch>,
+pub struct ConditionIndex {
+    map: HashMap<Key, KeyConditions>,
 }
 
-impl Watches {
+impl ConditionIndex {
     /// Current value of `key`, if watched.
     pub fn value(&self, key: Key) -> Option<U256> {
-        self.map.get(&key).map(|watch| watch.value)
+        self.map.get(&key).map(|indexed| indexed.value)
     }
 
     /// Indexes a condition. `value` is the key's current value, used if the key is not watched
     /// yet.
-    pub fn insert(&mut self, pred: Predicate, value: U256, cond: CondRef) {
-        let watch = self
+    pub fn insert(&mut self, condition: Condition, value: U256, reference: ConditionRef) {
+        let indexed = self
             .map
-            .entry(pred.key)
-            .or_insert_with(|| Watch { value, conds: Thresholds::default() });
-        watch.conds.insert(pred, cond);
+            .entry(condition.key)
+            .or_insert_with(|| KeyConditions { value, conditions: Thresholds::default() });
+        indexed.conditions.insert(condition, reference);
     }
 
     /// Removes a condition from the index.
-    pub fn remove(&mut self, pred: Predicate, cond: CondRef) {
-        let Some(watch) = self.map.get_mut(&pred.key) else { return };
-        watch.conds.remove(pred, cond);
-        if watch.conds.is_empty() {
-            self.map.remove(&pred.key);
+    pub fn remove(&mut self, condition: Condition, reference: ConditionRef) {
+        let Some(indexed) = self.map.get_mut(&condition.key) else { return };
+        indexed.conditions.remove(condition, reference);
+        if indexed.conditions.is_empty() {
+            self.map.remove(&condition.key);
         }
     }
 
     /// Sets the value of `key` and pushes the conditions whose truth flipped. Returns the old
     /// value, or `None` if the key is not watched.
-    pub fn set(&mut self, key: Key, value: U256, flipped: &mut Vec<CondRef>) -> Option<U256> {
-        let watch = self.map.get_mut(&key)?;
-        let old = watch.value;
+    pub fn set(&mut self, key: Key, value: U256, flipped: &mut Vec<ConditionRef>) -> Option<U256> {
+        let indexed = self.map.get_mut(&key)?;
+        let old = indexed.value;
         if old != value {
-            watch.conds.flips(old, value, flipped);
-            watch.value = value;
+            indexed.conditions.flips(old, value, flipped);
+            indexed.value = value;
         }
         Some(old)
     }
 
     /// Number of indexed conditions.
     pub fn len(&self) -> usize {
-        self.map.values().map(|watch| watch.conds.len()).sum()
+        self.map.values().map(|indexed| indexed.conditions.len()).sum()
     }
 
     /// Whether no condition is indexed.
@@ -214,8 +219,10 @@ impl Watches {
         self.map.is_empty()
     }
 
-    /// Whether `cond` is indexed under `pred`.
-    pub fn contains(&self, pred: Predicate, cond: CondRef) -> bool {
-        self.map.get(&pred.key).is_some_and(|watch| watch.conds.contains(pred, cond))
+    /// Whether `reference` is indexed under `condition`.
+    pub fn contains(&self, condition: Condition, reference: ConditionRef) -> bool {
+        self.map
+            .get(&condition.key)
+            .is_some_and(|indexed| indexed.conditions.contains(condition, reference))
     }
 }

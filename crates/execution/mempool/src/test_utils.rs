@@ -7,8 +7,8 @@ use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, TxHash, U256, map::HashMap};
 
 use crate::{
-    AccountState, Accounts, Block, Change, Changes, Charge, Checked, Cond, Env, Facts, FactsError,
-    Fees, Key, Prices, Reads, Slot, StorageSlot, Window,
+    AccountState, Accounts, Block, Change, Changes, Charge, Checked, Env, Facts, FactsError, Fees,
+    Key, Predicate, Prices, Reads, Slot, StorageSlot, Window,
 };
 
 /// The hash of test transaction `id`.
@@ -45,8 +45,8 @@ pub struct TestTx {
     pub size: u32,
     /// L1 fee units.
     pub l1_units: u64,
-    /// User conditions.
-    pub conds: Vec<Cond>,
+    /// Predicate conditions.
+    pub predicates: Vec<Predicate>,
 }
 
 impl TestTx {
@@ -66,7 +66,7 @@ impl TestTx {
             coinbase_tip: U256::ZERO,
             size: 100,
             l1_units: 0,
-            conds: Vec::new(),
+            predicates: Vec::new(),
         }
     }
 
@@ -117,7 +117,7 @@ impl TestTx {
             self.fees(),
             self.accounts(),
             self.window,
-            &self.conds,
+            &self.predicates,
         )
     }
 }

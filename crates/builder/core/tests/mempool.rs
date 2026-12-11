@@ -681,8 +681,8 @@ async fn once_on_a_woken_transaction_left_out_is_not_filed_again() -> eyre::Resu
     assert!(reaches(&mempool, id).await);
     let record = mempool.get(&hashes[0]).expect("the pool keeps it");
     assert_eq!(record.status, Status::Parked);
-    let waiters = mempool.waiters(Key::Balance(other), id.hash);
-    assert_eq!(waiters.len(), 1, "only the transaction no write woke is filed");
+    let wake_index = mempool.wake_index(Key::Balance(other), id.hash);
+    assert_eq!(wake_index.len(), 1, "only the transaction no write woke is filed");
     Ok(())
 }
 
@@ -725,7 +725,7 @@ async fn once_on_a_woken_transaction_that_did_not_fit_stays_filed() -> eyre::Res
     let id = BlockNumHash::new(block.header.number, block.header.hash);
     assert!(reaches(&mempool, id).await);
     assert_eq!(mempool.get(&hashes[0]).expect("the pool keeps it").status, Status::Parked);
-    assert_eq!(mempool.waiters(Key::Balance(receiver), id.hash).len(), 1, "still filed");
+    assert_eq!(mempool.wake_index(Key::Balance(receiver), id.hash).len(), 1, "still filed");
     Ok(())
 }
 

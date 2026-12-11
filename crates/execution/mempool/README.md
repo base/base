@@ -12,7 +12,7 @@ produced. None does I/O, reads a clock or takes a lock, so the pool is a determi
 of the inputs it applied. The actor that owns it, the check that
 builds `Checked` transactions, and the reth adapter live elsewhere. A build reads the Ready
 transactions best first with their standing (`Pool::ready`). Each lane's first Parked transaction,
-when user conditions on state keys are all that hold it, is `Wakeable`: the block's own writes
+when predicate conditions on state keys are all that hold it, is `Wakeable`: the block's own writes
 can make it Ready. It is filed under its first unmet condition, so a write to that key wakes it,
 and its record carries whether each of its conditions holds at the head. One a build woke and
 left out is not wakeable again until it has been Ready.
@@ -23,7 +23,7 @@ the rest of its lane.
 
 A transaction reaches the pool reduced to `Facts`: what inclusion consumes (`Slot`), the
 accounts it names and what each pays (`Accounts`), its protocol time window (`Window`), the
-conditions that must hold at inclusion (`Cond`), its fees, and the budget it uses. The pool
+predicates the sender signed (`Predicate`), each reduced to conditions that must hold at inclusion, its fees, and the budget it uses. The pool
 rules read nothing else.
 
 - **Lanes.** The transactions of an account's nonce sequence form a lane, whose next nonce is
