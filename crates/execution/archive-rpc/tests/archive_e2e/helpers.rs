@@ -205,6 +205,7 @@ pub(crate) fn archive_args(url: &str) -> ArchiveArgs {
             archive_exoware_min_retention_margin: RETENTION_MARGIN,
             ..ExowareArchiveArgs::default()
         },
+        ..ArchiveArgs::default()
     }
 }
 

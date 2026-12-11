@@ -220,6 +220,7 @@ async fn block_reads_over_pruned_bodies_make_one_archive_request() {
                 archive_exoware_min_retention_margin: 32,
                 ..ExowareArchiveArgs::default()
             },
+            ..ArchiveArgs::default()
         };
         let harness = TestHarness::builder()
             .with_chain_spec(Arc::clone(&chain_spec))

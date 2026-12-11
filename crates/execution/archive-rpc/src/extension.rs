@@ -1,4 +1,5 @@
-//! Backend-agnostic node extension wiring archive-backed `eth_` reads.
+//! Backend-agnostic node extension wiring archive-backed `eth_` reads and the optional read-only
+//! export server for the standalone writer sidecar.
 
 use std::{
     sync::{Arc, Mutex},
@@ -8,14 +9,20 @@ use std::{
 use base_archive::{ArchiveError, NodeState};
 use base_execution_base_tx_rpc::TxBaseEthApiExt;
 use base_execution_evm::BaseEvmConfig;
+#[cfg(feature = "exoware")]
+use base_exoware_archive::ExportServer;
 use base_node_runner::{BaseNodeExtension, FromExtensionConfig, NodeHooks};
 use jsonrpsee::Methods;
 use lru::LruCache;
 use reth_chainspec::ChainSpecProvider;
+#[cfg(feature = "exoware")]
+use reth_chainspec::EthChainSpec;
 use reth_rpc_eth_api::{QueryLimits, helpers::LoadFee};
 use reth_storage_api::{BlockNumReader, DatabaseProviderFactory};
 use tokio::sync::Semaphore;
 use tracing::info;
+#[cfg(feature = "exoware")]
+use tracing::{error, warn};
 
 use crate::{
     ArchiveArgs, ArchiveBackend, ArchiveConverter, ArchiveEth, ArchiveEthApiServer,
@@ -23,12 +30,16 @@ use crate::{
     LocalRetention, NEGATIVE_TX_HASH_CAPACITY, NEGATIVE_TX_HASH_TTL, NegativeTxCache,
     ProviderSource, RetentionCache,
 };
+#[cfg(feature = "exoware")]
+use crate::{ExportServerArgs, ExportSource};
 
 /// How long a retention read is reused and a failed reader open fails fast.
 pub const RETENTION_TTL: Duration = Duration::from_secs(2);
 
 /// Replaces the node's historical block, transaction, receipt, log, fee-history, and state reads
-/// with local-first, archive-on-prune handlers backed by any [`ArchiveBackend`].
+/// with local-first, archive-on-prune handlers backed by any [`ArchiveBackend`], and optionally
+/// exposes a bounded read-only HTTP/2 export server (`--archive.export-server.listen`) for a
+/// standalone archive writer sidecar.
 ///
 /// Must be installed after `TxBaseRpcExtension` because it re-registers `eth_getTransactionCount`
 /// and delegates local calls and non-zero `nonce_key` calls to `TxBaseEthApiExt`.
@@ -36,12 +47,20 @@ pub const RETENTION_TTL: Duration = Duration::from_secs(2);
 pub struct ArchiveExtension {
     /// Selected archive backend, or an error if multiple backends were configured simultaneously.
     pub backend: Result<Option<Arc<dyn ArchiveBackend>>, ArchiveError>,
+    /// Optional read-only export server serving finalized blocks and changesets to a standalone
+    /// writer sidecar.
+    #[cfg(feature = "exoware")]
+    pub export_server: ExportServerArgs,
 }
 
 impl ArchiveExtension {
     /// Creates an extension bound directly to `backend`.
     pub fn with_backend(backend: Arc<dyn ArchiveBackend>) -> Self {
-        Self { backend: Ok(Some(backend)) }
+        Self {
+            backend: Ok(Some(backend)),
+            #[cfg(feature = "exoware")]
+            export_server: ExportServerArgs::default(),
+        }
     }
 
     /// Returns the subset of `replacement` whose method names are already present in `existing`,
@@ -59,7 +78,7 @@ impl ArchiveExtension {
         filtered
     }
 
-    /// Installs the archive-backed `eth_` overrides on `hooks`.
+    /// Installs the archive-backed `eth_` overrides and pruned-history execution hook on `hooks`.
     pub fn install_rpc(backend: Arc<dyn ArchiveBackend>, hooks: NodeHooks) -> NodeHooks {
         let retention = backend.retention();
         hooks.add_rpc_module(move |ctx| {
@@ -135,15 +154,75 @@ impl ArchiveExtension {
             Ok(())
         })
     }
+
+    /// Installs the read-only HTTP/2 export server on `hooks` when
+    /// `--archive.export-server.listen` is configured.
+    #[cfg(feature = "exoware")]
+    pub fn install_export_server(export_server: ExportServerArgs, hooks: NodeHooks) -> NodeHooks {
+        let Some(listen) = export_server.archive_export_server_listen else {
+            return hooks;
+        };
+        hooks.add_node_started_hook(move |node| {
+            let provider = node.provider.clone();
+            let head = provider.best_block_number()?;
+            export_server.validate_pruning(provider.database_provider_ro()?.prune_modes_ref(), head)?;
+            let auth_token = export_server.resolve_auth_token()?;
+            export_server.validate_bind_auth(listen, auth_token.as_ref())?;
+            let auth_enabled = auth_token.is_some();
+            if !listen.ip().is_loopback() && !auth_enabled {
+                warn!(
+                    listen = %listen,
+                    "starting unauthenticated archive export server on non-loopback address because --archive.export-server.allow-unauthenticated was set"
+                );
+            }
+            let source = Arc::new(ExportSource::new(provider.clone())?);
+            let chain_spec = provider.chain_spec();
+            let chain_id = chain_spec.chain().id();
+            let genesis_hash = chain_spec.genesis_hash();
+            let std_listener = std::net::TcpListener::bind(listen)?;
+            std_listener.set_nonblocking(true)?;
+            let listener = tokio::net::TcpListener::from_std(std_listener)?;
+            let bound = listener.local_addr()?;
+            let config = export_server.server_config(bound, auth_token);
+            let server = ExportServer::new(source, chain_id, genesis_hash, config);
+            info!(
+                listen = %bound,
+                chain_id,
+                auth_enabled,
+                "starting read-only archive export server"
+            );
+            node.task_executor.spawn_with_graceful_shutdown_signal(move |shutdown| async move {
+                let (guard_tx, guard_rx) = tokio::sync::oneshot::channel();
+                let result = server
+                    .serve(listener, async move {
+                        let _ = guard_tx.send(shutdown.await);
+                    })
+                    .await;
+                drop(guard_rx);
+                match result {
+                    Ok(()) => info!("read-only archive export server stopped on shutdown"),
+                    Err(err) => error!(error = %err, "read-only archive export server failed"),
+                }
+            });
+            Ok(())
+        })
+    }
 }
 
 impl BaseNodeExtension for ArchiveExtension {
-    fn apply(self: Box<Self>, hooks: NodeHooks) -> NodeHooks {
+    fn apply(self: Box<Self>, mut hooks: NodeHooks) -> NodeHooks {
+        #[cfg(feature = "exoware")]
+        let export_server = self.export_server;
         match self.backend {
-            Ok(Some(backend)) => Self::install_rpc(backend, hooks),
-            Ok(None) => hooks,
-            Err(err) => hooks.add_rpc_module(move |_| Err(eyre::eyre!(err))),
+            Ok(Some(backend)) => hooks = Self::install_rpc(backend, hooks),
+            Ok(None) => {}
+            Err(err) => return hooks.add_rpc_module(move |_| Err(eyre::eyre!(err))),
         }
+        #[cfg(feature = "exoware")]
+        {
+            hooks = Self::install_export_server(export_server, hooks);
+        }
+        hooks
     }
 }
 
@@ -151,7 +230,11 @@ impl FromExtensionConfig for ArchiveExtension {
     type Config = ArchiveArgs;
 
     fn from_config(args: Self::Config) -> Self {
-        Self { backend: args.backend() }
+        Self {
+            backend: args.backend(),
+            #[cfg(feature = "exoware")]
+            export_server: args.export_server,
+        }
     }
 }
 

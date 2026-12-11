@@ -767,6 +767,7 @@ async fn large_execution_store_calls() {
                 archive_exoware_min_retention_margin: 32,
                 ..ExowareArchiveArgs::default()
             },
+            ..ArchiveArgs::default()
         };
         let harness = TestHarness::builder()
             .with_chain_spec(Arc::clone(&chain_spec))
