@@ -35,8 +35,8 @@ use base_mempool_actor::{ChainSource, Mempool, MempoolMode};
 use base_mempool_check::{Head, ValiditySignatureMode};
 use base_mempool_reth::RethChain;
 use base_mempool_rpc::{
-    InsertResponse, TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate,
-    WireVerdict,
+    InsertResponse, MempoolSnapshot, TransactionValidity, ValidatedTransaction, ValidityOperator,
+    ValidityPredicate, WireVerdict,
 };
 use base_node_runner::{BaseNodeExtension, NodeHooks};
 use base_txpool_rpc::{TxPoolRpcConfig, TxPoolRpcExtension};
@@ -44,6 +44,12 @@ use reth_node_builder::NodeConfig;
 use serde_json::Value;
 
 const GWEI: u128 = 1_000_000_000;
+
+/// How long a test waits for the pool before it fails: only a failing test waits that long.
+const DEADLINE: Duration = Duration::from_secs(30);
+
+/// How often a test waiting for the pool looks at it again.
+const POLL: Duration = Duration::from_millis(10);
 
 /// Hands the test the node's chain as the mempool reads it, once the node started.
 #[derive(derive_more::Debug, Default, Clone)]
@@ -173,15 +179,30 @@ fn included(block: &Block<Transaction>, hashes: &[TxHash]) -> Vec<TxHash> {
     block.transactions.hashes().filter(|hash| hashes.contains(hash)).collect()
 }
 
-/// Inserts `txs` as one batch, and returns the mempool's verdict on each.
+/// Inserts `txs` as one batch, once the mempool applied the node's latest block, and returns
+/// the mempool's verdict on each. Without the wait, a block the test just built or funded may
+/// not have reached the pool, which then checks the batch against its older head.
 async fn insert(
     driver: &ChainDriver<Ipc>,
     txs: Vec<ValidatedTransaction>,
 ) -> eyre::Result<Vec<WireVerdict>> {
-    let response: InsertResponse = driver
-        .provider()
-        .raw_request("base_insertValidatedTransactionsV2".into(), (txs, false))
-        .await?;
+    let provider = driver.provider();
+    let latest = provider.get_block_number().await?;
+    let caught_up = async {
+        loop {
+            let snapshot: Result<MempoolSnapshot, _> =
+                provider.raw_request("base_mempoolSnapshot".into(), (None::<TxHash>,)).await;
+            if snapshot.is_ok_and(|snapshot| snapshot.head >= latest) {
+                return;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    };
+    tokio::time::timeout(DEADLINE, caught_up)
+        .await
+        .map_err(|_| eyre::eyre!("the mempool never reached block {latest}"))?;
+    let response: InsertResponse =
+        provider.raw_request("base_insertValidatedTransactionsV2".into(), (txs, false)).await?;
     Ok(response.verdicts)
 }
 
@@ -195,13 +216,12 @@ fn reason(verdict: &WireVerdict) -> &str {
 
 /// Waits for the pool to apply the node's block `id`.
 async fn reaches(mempool: &Mempool, id: BlockNumHash) -> bool {
-    for _ in 0..500 {
-        if mempool.head().id() == id {
-            return true;
+    let reached = async {
+        while mempool.head().id() != id {
+            tokio::time::sleep(POLL).await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    false
+    };
+    tokio::time::timeout(DEADLINE, reached).await.is_ok()
 }
 
 #[tokio::test]
@@ -751,13 +771,13 @@ async fn once_on_a_transaction_no_block_can_include_leaves_the_pool() -> eyre::R
 
     let block = driver.build_new_block().await?;
     assert!(included(&block, &hashes).is_empty());
-    for _ in 0..500 {
-        if mempool.get(&hashes[0]).is_none() {
-            return Ok(());
+    let gone = async {
+        while mempool.get(&hashes[0]).is_some() {
+            tokio::time::sleep(POLL).await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the pool still holds the refused transaction");
+    };
+    assert!(tokio::time::timeout(DEADLINE, gone).await.is_ok(), "the pool still holds it");
+    Ok(())
 }
 
 /// A transaction over the DA limit per transaction is left out and stays pooled: the limit is
