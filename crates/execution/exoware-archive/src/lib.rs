@@ -1,0 +1,37 @@
+#![doc = include_str!("../README.md")]
+#![doc(
+    html_logo_url = "https://avatars.githubusercontent.com/u/16627100?s=200&v=4",
+    html_favicon_url = "https://avatars.githubusercontent.com/u/16627100?s=200&v=4",
+    issue_tracker_base_url = "https://github.com/base/base/issues/"
+)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(not(test), warn(unused_crate_dependencies))]
+
+pub use base_archive::{
+    AccountChange, AccountInfo, ArchiveDomain, ArchiveError, ArchiveMetrics, ArchiveStateSession,
+    ArchivedBlock, ArchivedLog, ArchivedTransaction, BackfillOutcome, BackfillRequest,
+    BackfillStats, BlockBody, BlockData, BlockSource, BlockVerifier, DEFAULT_BACKFILL_CONCURRENCY,
+    ExportPreflight, HashLookup, HistoryBackfiller, HistoryExporter, HistoryReader,
+    LocalAvailability, LogFilter, NodeState, SegmentLoader, StorageChange,
+};
+
+mod keys;
+pub use keys::{
+    ArchiveKey, FORMAT_VERSION, Family, NUMBER_LEN, PART_INDEX_LEN, StateKey, StateKind,
+    VALUE_PART_LEN,
+};
+
+mod parts;
+pub use parts::{MAX_ASSEMBLED_VALUE_BYTES, PartAssembly, ValueParts};
+
+mod offsets;
+pub use offsets::{COMPACT_MAX, OffsetSet, TAG_COMPACT, TAG_ROARING};
+
+mod config;
+pub use config::{ArchiveConfig, CONFIG_LEN_WITH_RETENTION, MAX_BLOCKS_PER_SEGMENT};
+
+mod marker;
+pub use marker::{DIGEST_FAMILIES, FamilyDigest, MARKER_LEN, SegmentDigest, SegmentMarker};
+
+mod metrics;
+pub use metrics::ExowareMetrics;
