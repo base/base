@@ -2,8 +2,11 @@ use std::collections::BTreeMap;
 
 use alloy_consensus::BlockHeader;
 use alloy_evm::{
+    Database as EvmDatabase,
+    block::BlockExecutorFactory,
     env::BlockEnvironment,
     overrides::{OverrideBlockHashes, apply_block_overrides, apply_state_overrides},
+    precompiles::PrecompilesMap,
 };
 use alloy_primitives::{B256, U256};
 use alloy_rpc_types_eth::{
@@ -12,11 +15,12 @@ use alloy_rpc_types_eth::{
     state::{EvmOverrides, StateOverride},
 };
 use base_common_chains::{BaseFeature, Upgrades};
+use base_common_evm::{BaseEvm, BaseEvmFactory};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::{BaseNextBlockEnvAttributes, BasePendingForecast};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_errors::RethError;
-use reth_evm::{ConfigureEvm, Evm, HaltReasonFor, execute::BlockBuilder};
+use reth_evm::{ConfigureEvm, HaltReasonFor, execute::BlockBuilder};
 use reth_primitives_traits::SealedHeader;
 use reth_revm::{database::StateProviderDatabase, db::State};
 use reth_rpc_convert::RpcTxReq;
@@ -36,12 +40,32 @@ use reth_storage_api::StateProvider;
 use reth_tasks::CancelOnDrop;
 use revm::{
     Database,
-    context::Block,
+    context::{Block, ContextTr, JournalTr},
     context_interface::{Cfg, result::ResultAndState},
+    handler::EvmTr,
+    primitives::AddressSet,
 };
 use revm_inspectors::transfer::TransferInspector;
 
 use crate::{BaseEthApi, BaseEthApiError, eth::RpcNodeCore};
+
+/// Applies `movePrecompileToAddress` overrides without changing the EIP-2929 warm set.
+///
+/// The `eth_simulateV1` spec keeps the active fork's precompile addresses warm at the start of
+/// every call: a moved precompile's source stays warm and its destination is not warmed by the
+/// move. [`PrecompilesMap`] derives its warm addresses from the installed precompiles, so the
+/// fork's addresses are loaded into the journal before the move. revm only reloads the journal's
+/// precompile addresses while that set is empty or the precompile spec changes, which
+/// [`PrecompilesMap`] never reports, so the fork set holds for every call in the block.
+fn apply_precompile_moves<DB: EvmDatabase, I>(
+    evm: &mut BaseEvm<DB, I, PrecompilesMap>,
+    state_overrides: &StateOverride,
+) -> Result<(), EthSimulateError> {
+    let (ctx, precompiles) = evm.ctx_precompiles();
+    let fork_precompiles: AddressSet = precompiles.addresses().copied().collect();
+    ctx.journal_mut().warm_precompiles(&fork_precompiles);
+    simulate::apply_precompile_overrides(state_overrides, precompiles)
+}
 
 /// Rejects base fees that the execution environment cannot represent.
 fn ensure_base_fee_fits(overrides: Option<&BlockOverrides>) -> Result<(), EthApiError> {
@@ -54,7 +78,10 @@ fn ensure_base_fee_fits(overrides: Option<&BlockOverrides>) -> Result<(), EthApi
 impl<N, Rpc> EthCall for BaseEthApi<N, Rpc>
 where
     N: RpcNodeCore,
-    N::Evm: ConfigureEvm<NextBlockEnvCtx = BaseNextBlockEnvAttributes>,
+    N::Evm: ConfigureEvm<
+            NextBlockEnvCtx = BaseNextBlockEnvAttributes,
+            BlockExecutorFactory: BlockExecutorFactory<EvmFactory = BaseEvmFactory>,
+        >,
     N::Provider: ChainSpecProvider<ChainSpec = BaseChainSpec>,
     BaseEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = BaseEthApiError, Evm = N::Evm>,
@@ -215,11 +242,8 @@ where
                     let mut builder = this.evm_config().create_block_builder(evm, &parent, ctx);
 
                     if let Some(ref state_overrides) = state_overrides {
-                        simulate::apply_precompile_overrides(
-                            state_overrides,
-                            builder.evm_mut().precompiles_mut(),
-                        )
-                        .map_err(|e| Self::Error::from_eth_err(EthApiError::other(e)))?;
+                        apply_precompile_moves(builder.evm_mut(), state_overrides)
+                            .map_err(|e| Self::Error::from_eth_err(EthApiError::other(e)))?;
                     }
 
                     simulate::execute_transactions(
@@ -237,11 +261,8 @@ where
                     let mut builder = this.evm_config().create_block_builder(evm, &parent, ctx);
 
                     if let Some(ref state_overrides) = state_overrides {
-                        simulate::apply_precompile_overrides(
-                            state_overrides,
-                            builder.evm_mut().precompiles_mut(),
-                        )
-                        .map_err(|e| Self::Error::from_eth_err(EthApiError::other(e)))?;
+                        apply_precompile_moves(builder.evm_mut(), state_overrides)
+                            .map_err(|e| Self::Error::from_eth_err(EthApiError::other(e)))?;
                     }
 
                     simulate::execute_transactions(
@@ -545,8 +566,12 @@ mod tests {
     use std::sync::Arc;
 
     use alloy_consensus::Header;
+    use alloy_evm::{Evm, EvmEnv, EvmFactory};
+    use alloy_primitives::{Address, Bytes, TxKind, address, bytes};
+    use alloy_rpc_types_eth::state::AccountOverride;
     use base_common_chains::BaseUpgrade;
     use base_common_consensus::BasePrimitives;
+    use base_common_evm::{BaseSpecId, BaseTransaction};
     use base_common_rpc_types::BaseRpcTypes;
     use base_execution_chainspec::BaseChainSpecBuilder;
     use base_execution_evm::BaseEvmConfig;
@@ -558,6 +583,12 @@ mod tests {
     use reth_rpc_convert::RpcConverter;
     use reth_rpc_eth_api::node::RpcNodeCoreAdapter;
     use reth_transaction_pool::noop::NoopTransactionPool;
+    use revm::{
+        bytecode::Bytecode,
+        context::{BlockEnv, CfgEnv, TxEnv},
+        database::{CacheDB, EmptyDB},
+        state::AccountInfo,
+    };
 
     use super::*;
     use crate::{
@@ -803,5 +834,67 @@ mod tests {
             .collect();
 
         assert_eq!(timestamps, vec![100, 100, 100, 100]);
+    }
+
+    /// Address of the ecrecover precompile.
+    const ECRECOVER: Address = address!("0x0000000000000000000000000000000000000001");
+    /// Empty destination for the moved precompile.
+    const MOVE_DESTINATION: Address = address!("0x000000000000000000000000000000000000dd01");
+    /// Address holding the gas probe contract.
+    const PROBE: Address = address!("0x00000000000000000000000000000000000000aa");
+    /// Measures one empty-input `STATICCALL` to the calldata address and returns its cost plus 19
+    /// gas of surrounding opcodes (five `PUSH0`, `CALLDATALOAD`, `GAS`, `POP`, `GAS`):
+    /// `GAS PUSH0 PUSH0 PUSH0 PUSH0 PUSH0 CALLDATALOAD GAS STATICCALL POP GAS SWAP1 SUB PUSH0
+    /// MSTORE PUSH1 32 PUSH0 RETURN`.
+    const PROBE_CODE: Bytes = bytes!("5a5f5f5f5f5f355afa505a90035f5260205ff3");
+
+    /// Runs the probe against `target` as a separate transaction on `evm`.
+    fn probe_call_gas(
+        evm: &mut BaseEvm<CacheDB<EmptyDB>, revm::inspector::NoOpInspector>,
+        target: Address,
+    ) -> u64 {
+        let mut input = [0u8; 32];
+        input[12..].copy_from_slice(target.as_slice());
+        let tx = BaseTransaction::builder()
+            .base(
+                TxEnv::builder()
+                    .caller(address!("0x00000000000000000000000000000000000000bb"))
+                    .kind(TxKind::Call(PROBE))
+                    .data(input.to_vec().into())
+                    .gas_limit(200_000),
+            )
+            .build_fill();
+        let result = evm.transact_commit(tx).expect("probe transaction executes");
+        let output = result.output().expect("probe call succeeds");
+        U256::from_be_slice(output).saturating_to()
+    }
+
+    /// Moving a precompile keeps the fork's warm set: the destination starts every call cold
+    /// and the source stays warm, also for later transactions in the same block.
+    #[test]
+    fn precompile_move_keeps_fork_warm_set() {
+        let mut db = CacheDB::new(EmptyDB::default());
+        db.insert_account_info(
+            PROBE,
+            AccountInfo::default().with_code(Bytecode::new_raw(PROBE_CODE)),
+        );
+        let mut cfg = CfgEnv::new_with_spec(BaseSpecId::new(BaseUpgrade::Jovian));
+        cfg.disable_fee_charge = true;
+        cfg.disable_nonce_check = true;
+        let mut evm =
+            BaseEvmFactory::default().create_evm(db, EvmEnv::new(cfg, BlockEnv::default()));
+
+        let overrides = StateOverride::from_iter([(
+            ECRECOVER,
+            AccountOverride { move_precompile_to: Some(MOVE_DESTINATION), ..Default::default() },
+        )]);
+        apply_precompile_moves(&mut evm, &overrides).expect("ecrecover can be moved");
+
+        // EIP-2929 cold access (2,600) plus ecrecover's flat 3,000 gas.
+        assert_eq!(probe_call_gas(&mut evm, MOVE_DESTINATION), 19 + 2_600 + 3_000);
+        // EIP-2929 warm access (100) to an account without code.
+        assert_eq!(probe_call_gas(&mut evm, ECRECOVER), 19 + 100);
+        // A later transaction still starts with the destination cold.
+        assert_eq!(probe_call_gas(&mut evm, MOVE_DESTINATION), 19 + 2_600 + 3_000);
     }
 }
