@@ -562,6 +562,26 @@ mod tests {
         }
     }
 
+    /// `off` is a compatibility stage, not enforcement: it must keep accepting an unsigned or
+    /// altered sidecar so a mixed-mode fleet can roll out. Asserted here so tightening `off`
+    /// later cannot pass unnoticed.
+    #[tokio::test]
+    async fn builder_off_mode_still_inserts_unsigned_sidecars() {
+        let handler = BuilderApiImpl::<_, TransactionValidity>::with_extensions(
+            NoopTransactionPool::<BasePooledTransaction>::new(),
+            true,
+            DEFAULT_MAX_VALIDITY_PREDICATES,
+        )
+        .with_validity_signature_mode(ValiditySignatureMode::Off);
+        let mut unsigned = signed_validity_transaction();
+        unsigned.extensions.validity_signature = None;
+        let error = handler.insert_validated_transaction(unsigned).await.unwrap_err();
+        assert!(
+            error.message().starts_with("pool rejected transaction:"),
+            "off must admit unsigned sidecars to the pool: {error}"
+        );
+    }
+
     #[rstest::rstest]
     #[case::missing(ValiditySignatureMode::Required, "missing")]
     #[case::unexpected(ValiditySignatureMode::Required, "unexpected")]

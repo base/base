@@ -68,7 +68,10 @@ signing, observe signed/unsigned admission counters, then switch the fleet to `r
 At raw ingress, `required` rejects any non-empty predicate batch without valid sender
 authorization. Builder insertion re-verifies any supplied signature against the sender
 recovered from the envelope, so a misconfigured or compromised forwarder cannot attach
-predicates to another account's transaction. Plain transactions need no extra signature.
+predicates to another account's transaction. (Types that name their sender instead of
+carrying an ECDSA signature recover that field without crypto; they cannot authorize
+signed predicates because they have no chain-bound signing domain.)
+Plain transactions need no extra signature.
 Query nodes proxy sidecars unchanged and leave policy to the upstream sequencer.
 
 **Off and optional verification modes are compatibility stages, not sandwich protection.**
