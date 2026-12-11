@@ -1572,6 +1572,10 @@ where
                 };
                 let accounting =
                     Some(SenderAccounting { balance, balance_epoch, external_fee_cost });
+                // Resolved before this store's lock so the protocol-pool lookup never nests under
+                // it. A cross-store replacement resyncs the sender after the incumbent's removal.
+                let holds_parked = (store == PoolStore::Validity && cross.is_none())
+                    .then(|| self.holds_parked_protocol_transactions(sender, external_fee_cost));
                 // Keep the lock order consistent everywhere: pool before listeners.
                 let mut pool = lane_store.pool.write();
                 let mut listeners = lane_store.listeners.write();
@@ -1744,6 +1748,9 @@ where
                         |reason| reason.into_pool_error(inserted_hash),
                     ));
                 }
+                if let Some(holds_parked) = holds_parked {
+                    pool.set_holds_parked_protocol_transactions(sender, holds_parked);
+                }
                 listeners.on_discarded(&evicted);
                 // The eviction ran after the insertion and may have moved the inserted transaction
                 // or the siblings it moved, so its update is announced last.
@@ -1765,14 +1772,6 @@ where
                     if store == PoolStore::Validity {
                         self.sync_validity_external_costs([sender]);
                     }
-                }
-                if store == PoolStore::Validity {
-                    let holds_parked =
-                        self.holds_parked_protocol_transactions(sender, external_fee_cost);
-                    self.validity
-                        .pool
-                        .write()
-                        .set_holds_parked_protocol_transactions(sender, holds_parked);
                 }
                 self.register_block_expiry(inserted_hash, block_expiry_bound, replaced_hash);
                 match store {
