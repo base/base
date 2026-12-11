@@ -410,6 +410,7 @@ async fn backfill_refuses_missing_interior_changeset_file_without_publishing() {
                 archive_exoware_timeout: Duration::from_secs(2),
                 ..ExowareArchiveArgs::default()
             },
+            ..ArchiveArgs::default()
         };
         let job = ArchiveBackfill {
             args: ArchiveBackfillArgs {
