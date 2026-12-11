@@ -572,8 +572,8 @@ mod tests {
         }
     }
 
-    /// `off` is a compatibility stage, not enforcement: it must keep accepting an unsigned or
-    /// altered sidecar so a mixed-mode fleet can roll out. Asserted here so tightening `off`
+    /// `off` is a compatibility stage, not enforcement: it must keep accepting an unsigned
+    /// sidecar so a mixed-mode fleet can roll out. Asserted here so tightening `off`
     /// later cannot pass unnoticed.
     #[tokio::test]
     async fn builder_off_mode_still_inserts_unsigned_sidecars() {
