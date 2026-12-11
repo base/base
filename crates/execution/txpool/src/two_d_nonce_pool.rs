@@ -1034,7 +1034,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                                 .map(|tx| Bid::with_tip_backing(&tx.transaction, true))
                                 .chain(lane.run_bid)
                                 .reduce(Bid::min)
-                            && let Some(received) = Self::bottleneck_since(lane, remaining, true)
+                            && let Some(received) = Self::bottleneck_since(lane, remaining, |tx| {
+                                Bid::with_tip_backing(&tx.transaction, true)
+                            })
                         {
                             if let Some(orig) = self.lane_candidates.get(&id) {
                                 superseded_hashes.insert(orig.hash);
@@ -1069,7 +1071,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                         })
                         .chain(lane.run_bid)
                         .reduce(Bid::min)
-                    && let Some(received) = Self::bottleneck_since(lane, remaining, sender_backed)
+                    && let Some(received) = Self::bottleneck_since(lane, remaining, |tx| {
+                        Bid::with_tip_backing(
+                            &tx.transaction,
+                            tx.transaction.coinbase_tip_backed() || sender_backed,
+                        )
+                    })
                 {
                     let prefix_gapless = remaining <= lane.consecutive_pending_len();
                     let prev_key = self.eviction_key(prev_tx, prefix_bid, prefix_gapless, received);
@@ -1210,22 +1217,22 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// by the external run in front of the lane predates every member, so it
     /// does not date the candidate; when the run holds every component
     /// cheaper, the builder reaches the lane through its head, which dates
-    /// it. `backed` is the tip backing every member's bid is taken at,
-    /// matching the bid the caller ranks by.
+    /// it. `member_bid` supplies the bid each member ranks by, so the
+    /// candidate is dated at exactly the bids it is ranked at.
     fn bottleneck_since(
         lane: &NonceLane<T>,
         remaining: usize,
-        backed: bool,
+        member_bid: impl Fn(&ValidPoolTransaction<T>) -> Bid,
     ) -> Option<Reverse<Instant>> {
         let members = lane.transactions.values().take(remaining);
         let head = members.clone().next()?;
-        let head_bid = Bid::with_tip_backing(&head.transaction, backed);
+        let head_bid = member_bid(head);
         // When each component of the minimum was first reached, in receive
         // order: the receive time of the member that set it, or first held it.
         let mut min = head_bid;
         let mut setters = [Some(head.timestamp); 3];
         for member in members {
-            let bid = Bid::with_tip_backing(&member.transaction, backed);
+            let bid = member_bid(member);
             if bid.fee_cap < min.fee_cap {
                 min.fee_cap = bid.fee_cap;
                 setters[0] = Some(member.timestamp);
@@ -1369,7 +1376,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 .values()
                 .next()
                 .is_some_and(|member| member.transaction.coinbase_tip_backed());
-            let received = Self::bottleneck_since(lane, usize::MAX, backed);
+            let received = Self::bottleneck_since(lane, usize::MAX, |tx| {
+                Bid::with_tip_backing(&tx.transaction, backed)
+            });
             if let Some(received) = received {
                 let key = self.eviction_key(tail, bid, lane.is_fully_pending(), received);
                 self.insert_candidate(&key);
