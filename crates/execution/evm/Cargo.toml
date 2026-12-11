@@ -99,7 +99,11 @@ std = [
 	"revm/std",
 	"thiserror/std",
 ]
-portable = [ "base-common-evm/portable", "reth-revm?/portable", "revm/portable" ]
+portable = [
+	"base-common-evm/portable",
+	"reth-revm?/portable",
+	"revm/portable",
+]
 rpc = [
 	"alloy-evm/rpc",
 	"alloy-rpc-types-eth",
