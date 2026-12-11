@@ -59,7 +59,7 @@ impl Check {
             Self::After(time) => env.timestamp_ms >= time,
             Self::Until(time) => env.timestamp_ms <= time,
             Self::Predicate(predicate) => {
-                compare(read(predicate.subject, world), predicate.op, predicate.value)
+                compare(read(predicate.subject(), world), predicate.op(), predicate.value())
             }
         }
     }
@@ -69,11 +69,11 @@ impl Check {
         match *self {
             Self::Until(time) => world.env.timestamp_ms > time,
             // It fails now, and a value that only grows can never make it hold again.
-            Self::Predicate(predicate) if predicate.subject.key().is_monotone() => {
-                let value = read(predicate.subject, world);
-                match predicate.op {
-                    Op::Lt => value >= predicate.value,
-                    Op::Le | Op::Eq => value > predicate.value,
+            Self::Predicate(predicate) if predicate.subject().key().is_monotone() => {
+                let value = read(predicate.subject(), world);
+                match predicate.op() {
+                    Op::Lt => value >= predicate.value(),
+                    Op::Le | Op::Eq => value > predicate.value(),
                     Op::Gt | Op::Ge | Op::Ne => false,
                 }
             }
@@ -84,13 +84,13 @@ impl Check {
 
 /// The largest value a condition's field can read.
 fn field_max(predicate: &Predicate) -> U256 {
-    predicate.subject.field().read(U256::MAX)
+    predicate.subject().field().read(U256::MAX)
 }
 
 /// Whether a condition holds for every value its field can read.
 fn always(predicate: &Predicate) -> bool {
-    let (v, max) = (predicate.value, field_max(predicate));
-    match predicate.op {
+    let (v, max) = (predicate.value(), field_max(predicate));
+    match predicate.op() {
         Op::Ge => v.is_zero(),
         Op::Le => v >= max,
         Op::Lt | Op::Ne => v > max,
@@ -100,8 +100,8 @@ fn always(predicate: &Predicate) -> bool {
 
 /// Whether a condition holds for no value its field can read.
 fn never(predicate: &Predicate) -> bool {
-    let (v, max) = (predicate.value, field_max(predicate));
-    match predicate.op {
+    let (v, max) = (predicate.value(), field_max(predicate));
+    match predicate.op() {
         Op::Lt => v.is_zero(),
         Op::Gt => v >= max,
         Op::Ge | Op::Eq => v > max,
@@ -302,8 +302,8 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
                 .iter()
                 .filter(|check| !check.holds(world))
                 .map(|check| match check {
-                    Check::Predicate(predicate) if predicate.subject.key().is_state() => {
-                        Some(predicate.subject.key())
+                    Check::Predicate(predicate) if predicate.subject().key().is_state() => {
+                        Some(predicate.subject().key())
                     }
                     _ => None,
                 })
@@ -837,7 +837,7 @@ fn test_tx(id: u64, spec: &AdmitSpec, world: &World) -> TestTx {
         .iter()
         .map(|(index, op, value)| {
             let subject = subject(*index);
-            Predicate { subject, op: *op, value: scale(subject, *value) }
+            Predicate::new(subject, *op, scale(subject, *value))
         })
         .filter(|predicate| !never(predicate))
         .collect();
@@ -935,15 +935,15 @@ fn check(
                 .predicates
                 .iter()
                 .filter(|predicate| !always(predicate))
-                .map(|predicate| predicate.subject.key());
+                .map(|predicate| predicate.subject().key());
             let keys = state_keys(keys);
             let unmet = tx
                 .predicates
                 .iter()
                 .filter(|predicate| {
-                    !compare(read(predicate.subject, world), predicate.op, predicate.value)
+                    !compare(read(predicate.subject(), world), predicate.op(), predicate.value())
                 })
-                .map(|predicate| predicate.subject.key());
+                .map(|predicate| predicate.subject().key());
             (tx.hash(), (true, rank, arrival, nonce), keys, state_keys(unmet), waits_on)
         })
         .collect();

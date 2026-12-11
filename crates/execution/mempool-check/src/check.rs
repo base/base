@@ -176,7 +176,7 @@ impl Check {
         }
         // After the funds rule, so a transaction nobody pays for costs no predicate read.
         for predicate in pooled.predicates() {
-            match predicate.subject {
+            match predicate.subject() {
                 Subject::Balance(address) | Subject::Nonce(address) => {
                     reader.account(address)?;
                 }

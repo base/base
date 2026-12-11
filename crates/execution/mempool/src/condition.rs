@@ -24,13 +24,15 @@ pub struct StorageSlot {
 /// unaligned runs allowed 32,896 and 3.5 ms (measured, release build, `Thresholds::flips`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Field {
+    /// First byte, counted from the least significant.
     offset: u8,
-    width: u16,
+    /// Number of bytes, 1 to 32.
+    width: u8,
 }
 
 impl Field {
     /// The whole word.
-    pub const FULL: Self = Self { offset: 0, width: 256 };
+    pub const FULL: Self = Self { offset: 0, width: 32 };
 
     /// The `width` bits starting at bit `offset`, or `None` if they do not fit in a word or do
     /// not start and end on a byte boundary.
@@ -42,7 +44,7 @@ impl Field {
         {
             return None;
         }
-        Some(Self { offset, width })
+        Some(Self { offset: offset / 8, width: (width / 8) as u8 })
     }
 
     /// The field selected by `mask`, or `None` if its set bits are not one run of whole bytes.
@@ -56,30 +58,35 @@ impl Field {
         (field.mask() == mask).then_some(field)
     }
 
+    /// The first bit.
+    const fn offset_bits(self) -> usize {
+        self.offset as usize * 8
+    }
+
     /// The mask selecting this field in place.
     pub fn mask(self) -> U256 {
-        let ones = if self.width == 256 {
+        let ones = if self.width == 32 {
             U256::MAX
         } else {
-            (U256::from(1) << self.width) - U256::from(1)
+            (U256::from(1) << (self.width as usize * 8)) - U256::from(1)
         };
-        ones << self.offset
+        ones << self.offset_bits()
     }
 
     /// The largest value the field holds.
     pub fn max(self) -> U256 {
-        self.mask() >> self.offset
+        self.mask() >> self.offset_bits()
     }
 
     /// This field of `word`, shifted down to bit zero.
     pub fn read(self, word: U256) -> U256 {
-        if self.width == 256 { word } else { (word & self.mask()) >> self.offset }
+        if self.width == 32 { word } else { (word & self.mask()) >> self.offset_bits() }
     }
 
     /// `value` shifted up into this field: the inverse of [`Self::read`] for a value the field
     /// holds.
     pub fn place(self, value: U256) -> U256 {
-        value << self.offset
+        value << self.offset_bits()
     }
 }
 
@@ -163,16 +170,34 @@ pub enum Op {
     Ge,
 }
 
+/// What kind of value a predicate reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubjectKind {
+    /// Account balance.
+    Balance,
+    /// Account nonce.
+    Nonce,
+    /// One field of a storage slot.
+    Storage,
+    /// Number of the next block.
+    Number,
+}
+
 /// A predicate: `subject op value`, which the sender signs and which must hold when the
 /// transaction is included.
+///
+/// A pooled transaction holds its predicates in this form only, so the subject is stored flat
+/// (88 bytes instead of 104 for an enum of subjects) and read back with [`Self::subject`]. Every
+/// predicate is built with [`Self::new`], which zeroes the parts its subject does not use, so
+/// equal predicates compare equal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Predicate {
-    /// What is read.
-    pub subject: Subject,
-    /// How it is compared.
-    pub op: Op,
-    /// The right-hand side, in the units of the subject's field.
-    pub value: U256,
+    value: U256,
+    slot: U256,
+    address: Address,
+    kind: SubjectKind,
+    op: Op,
+    field: Field,
 }
 
 /// What a comparison reduces to.
@@ -185,11 +210,44 @@ pub enum Form {
 }
 
 impl Predicate {
+    /// The predicate `subject op value`, with `value` in the units of the subject's field.
+    pub const fn new(subject: Subject, op: Op, value: U256) -> Self {
+        let (kind, address, slot, field) = match subject {
+            Subject::Balance(address) => (SubjectKind::Balance, address, U256::ZERO, Field::FULL),
+            Subject::Nonce(address) => (SubjectKind::Nonce, address, U256::ZERO, Field::FULL),
+            Subject::Storage(slot, field) => (SubjectKind::Storage, slot.address, slot.slot, field),
+            Subject::Number => (SubjectKind::Number, Address::ZERO, U256::ZERO, Field::FULL),
+        };
+        Self { value, slot, address, kind, op, field }
+    }
+
+    /// What is read.
+    pub const fn subject(&self) -> Subject {
+        match self.kind {
+            SubjectKind::Balance => Subject::Balance(self.address),
+            SubjectKind::Nonce => Subject::Nonce(self.address),
+            SubjectKind::Storage => {
+                Subject::Storage(StorageSlot { address: self.address, slot: self.slot }, self.field)
+            }
+            SubjectKind::Number => Subject::Number,
+        }
+    }
+
+    /// How it is compared.
+    pub const fn op(&self) -> Op {
+        self.op
+    }
+
+    /// The right-hand side, in the units of the subject's field.
+    pub const fn value(&self) -> U256 {
+        self.value
+    }
+
     /// The comparison in normal form. It is constant when the value read, which lies between
     /// zero and its field's maximum, cannot change its result.
     pub fn form(&self) -> Form {
         let v = self.value;
-        let max = self.subject.field().max();
+        let max = self.field.max();
         match self.op {
             Op::Lt | Op::Ne if v > max => Form::Constant(true),
             Op::Ge | Op::Eq if v > max => Form::Constant(false),
@@ -213,7 +271,7 @@ impl Predicate {
     /// over the expected one, which an equality test never sees flip, while the upper bound
     /// flips when the value passes it, so the transaction expires on time.
     pub fn conditions(&self) -> Option<impl Iterator<Item = Condition> + use<>> {
-        let (key, field) = (self.subject.key(), self.subject.field());
+        let (key, field) = (self.subject().key(), self.field);
         let parts = if self.op == Op::Eq && key.is_monotone() {
             [Some(Self { op: Op::Ge, ..*self }), Some(Self { op: Op::Le, ..*self })]
         } else {

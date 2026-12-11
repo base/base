@@ -224,21 +224,19 @@ impl Predicate {
     pub fn pool_predicate(&self, index: usize) -> Result<PoolPredicate, ValidityError> {
         Ok(match *self {
             Self::Balance { address, op, value } => {
-                PoolPredicate { subject: Subject::Balance(address), op, value }
+                PoolPredicate::new(Subject::Balance(address), op, value)
             }
             Self::Nonce { address, op, value } => {
-                PoolPredicate { subject: Subject::Nonce(address), op, value }
+                PoolPredicate::new(Subject::Nonce(address), op, value)
             }
-            Self::BlockNumber { op, value } => {
-                PoolPredicate { subject: Subject::Number, op, value }
-            }
+            Self::BlockNumber { op, value } => PoolPredicate::new(Subject::Number, op, value),
             Self::Storage { address, slot, mask, op, value } => {
                 let field = Field::from_mask(mask).ok_or(ValidityError::SplitMask { index })?;
                 if !(value & !mask).is_zero() {
                     return Err(ValidityError::ValueOutsideMask { index });
                 }
                 let subject = Subject::Storage(StorageSlot { address, slot }, field);
-                PoolPredicate { subject, op, value: field.read(value) }
+                PoolPredicate::new(subject, op, field.read(value))
             }
             Self::FlashblockIndex { .. } => return Err(ValidityError::FlashblockIndex { index }),
         })
@@ -247,8 +245,8 @@ impl Predicate {
     /// The submitted form of a predicate the pool reads: the inverse of
     /// [`Self::pool_predicate`].
     pub fn from_pool(predicate: &PoolPredicate) -> Self {
-        let (op, value) = (predicate.op, predicate.value);
-        match predicate.subject {
+        let (op, value) = (predicate.op(), predicate.value());
+        match predicate.subject() {
             Subject::Balance(address) => Self::Balance { address, op, value },
             Subject::Nonce(address) => Self::Nonce { address, op, value },
             Subject::Number => Self::BlockNumber { op, value },

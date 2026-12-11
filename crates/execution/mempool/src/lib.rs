@@ -5,7 +5,8 @@ pub use arena::{AccountIdx, Arena, ArenaId, EntryId, LaneIdx};
 
 mod condition;
 pub use condition::{
-    Condition, Conditional, Field, Form, Key, Op, Predicate, StorageSlot, Subject, Test,
+    Condition, Conditional, Field, Form, Key, Op, Predicate, StorageSlot, Subject, SubjectKind,
+    Test,
 };
 
 mod env;

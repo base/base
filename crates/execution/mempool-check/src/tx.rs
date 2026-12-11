@@ -36,7 +36,8 @@ pub struct PooledTx {
     raw: Bytes,
     da_size: u64,
     predicates: Box<[PoolPredicate]>,
-    signature: Option<Signature>,
+    /// Boxed: most transactions carry none, and a signature is 72 bytes.
+    signature: Option<Box<Signature>>,
 }
 
 impl PooledTx {
@@ -54,6 +55,7 @@ impl PooledTx {
     ) -> Self {
         let da_size = tx_estimated_size_fjord_bytes(&raw);
         let predicates = predicates.into_boxed_slice();
+        let signature = signature.map(Box::new);
         Self { tx, sender, payer, raw, da_size, predicates, signature }
     }
 
@@ -102,7 +104,7 @@ impl PooledTx {
     pub fn validity(&self) -> Validity {
         Validity {
             predicates: self.predicates.iter().map(Predicate::from_pool).collect(),
-            signature: self.signature,
+            signature: self.signature.as_deref().copied(),
         }
     }
 
