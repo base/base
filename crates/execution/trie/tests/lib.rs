@@ -122,8 +122,28 @@ impl BaseProofsStore for TestRocksdbProofsStorage {
         self.storage.get_earliest_block_number()
     }
 
+    fn get_earliest_block_number_with_tx<'db>(
+        &self,
+        tx: &Self::Tx<'db>,
+    ) -> BaseProofsStorageResult<Option<(u64, B256)>>
+    where
+        Self: 'db,
+    {
+        self.storage.get_earliest_block_number_with_tx(tx)
+    }
+
     fn get_latest_block_number(&self) -> BaseProofsStorageResult<Option<(u64, B256)>> {
         self.storage.get_latest_block_number()
+    }
+
+    fn get_latest_block_number_with_tx<'db>(
+        &self,
+        tx: &Self::Tx<'db>,
+    ) -> BaseProofsStorageResult<Option<(u64, B256)>>
+    where
+        Self: 'db,
+    {
+        self.storage.get_latest_block_number_with_tx(tx)
     }
 
     fn storage_trie_cursor<'tx>(

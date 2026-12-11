@@ -6,8 +6,8 @@ use alloy_eips::{BlockNumHash, NumHash, eip1898::BlockWithParent};
 use alloy_primitives::{Address, B256, U256};
 use base_execution_trie::{
     BaseProofsBatchSession, BaseProofsBatchStateProviderRef, BaseProofsBatchStore,
-    BaseProofsInitialStateStore, BaseProofsStorage, BlockStateDiff, MdbxProofsStorage,
-    RocksdbProofsStorage, provider::BaseProofsStateProviderRef,
+    BaseProofsInitialStateStore, BaseProofsStorage, BaseProofsStore, BlockStateDiff,
+    MdbxProofsStorage, RocksdbProofsStorage, provider::BaseProofsStateProviderRef,
 };
 use reth_primitives_traits::Account;
 use reth_provider::{
@@ -206,6 +206,7 @@ impl StorageLifecycle {
                     Box::<NoopProvider>::default(),
                     &storage,
                     number - 1,
+                    storage.ro_tx().expect("ro tx"),
                 );
                 let diff = Self::diff(&provider, number, recreated);
                 drop(provider);
@@ -214,8 +215,12 @@ impl StorageLifecycle {
         }
         // Reopen providers after all writes: deletion and recreation must not alter old proofs.
         for number in 1..=3 {
-            let provider =
-                BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), &storage, number);
+            let provider = BaseProofsStateProviderRef::new(
+                Box::<NoopProvider>::default(),
+                &storage,
+                number,
+                storage.ro_tx().expect("ro tx"),
+            );
             Self::assert_state(&provider, number, recreated);
         }
     }

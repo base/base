@@ -5,7 +5,6 @@ use alloy_primitives::{
     map::{B256Map, HashMap},
 };
 use rayon::{iter::ParallelIterator, slice::ParallelSlice};
-use reth_db::DatabaseError;
 use reth_execution_errors::{StateProofError, StateRootError, StorageRootError, TrieWitnessError};
 use reth_trie::{
     StateRoot, StorageRoot, TrieType,
@@ -51,28 +50,37 @@ where
 /// Extends [`Proof`] with operations specific for working with [`BaseProofsStorage`].
 pub trait DatabaseProof<'tx, S: BaseProofsStore + 'tx> {
     /// Generates the state proof for target account based on [`TrieInput`].
-    fn overlay_account_proof(
+    fn overlay_account_proof<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         input: TrieInput,
         address: Address,
         slots: &[B256],
-    ) -> Result<AccountProof, StateProofError>;
+    ) -> Result<AccountProof, StateProofError>
+    where
+        'tx: 'cursor;
 
     /// Generates the state [`MultiProof`] for target hashed account and storage keys.
-    fn overlay_multiproof(
+    fn overlay_multiproof<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         input: TrieInput,
         targets: MultiProofTargets,
-    ) -> Result<MultiProof, StateProofError>;
+    ) -> Result<MultiProof, StateProofError>
+    where
+        'tx: 'cursor;
 
     /// Generates a decoded V2 multiproof for hashed account and storage targets.
-    fn multiproof_v2(
+    fn multiproof_v2<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         targets: MultiProofTargetsV2,
-    ) -> Result<DecodedMultiProofV2, StateProofError>;
+    ) -> Result<DecodedMultiProofV2, StateProofError>
+    where
+        'tx: 'cursor;
 }
 
 impl<'tx, S> DatabaseProof<'tx, S>
@@ -83,17 +91,20 @@ impl<'tx, S> DatabaseProof<'tx, S>
 where
     S: BaseProofsStore + 'tx + Clone,
 {
-    fn overlay_account_proof(
+    fn overlay_account_proof<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         input: TrieInput,
         address: Address,
         slots: &[B256],
-    ) -> Result<AccountProof, StateProofError> {
+    ) -> Result<AccountProof, StateProofError>
+    where
+        'tx: 'cursor,
+    {
         let nodes_sorted = input.nodes.into_sorted();
         let state_sorted = input.state.into_sorted();
-        let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
-        let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
+        let (trie_factory, hashed_factory) = from_tx(storage, tx, block_number);
         Proof::new(
             InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
             HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
@@ -102,16 +113,19 @@ where
         .account_proof(address, slots)
     }
 
-    fn overlay_multiproof(
+    fn overlay_multiproof<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         input: TrieInput,
         targets: MultiProofTargets,
-    ) -> Result<MultiProof, StateProofError> {
+    ) -> Result<MultiProof, StateProofError>
+    where
+        'tx: 'cursor,
+    {
         let nodes_sorted = input.nodes.into_sorted();
         let state_sorted = input.state.into_sorted();
-        let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
-        let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
+        let (trie_factory, hashed_factory) = from_tx(storage, tx, block_number);
         Proof::new(
             InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
             HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
@@ -120,13 +134,16 @@ where
         .multiproof(targets)
     }
 
-    fn multiproof_v2(
+    fn multiproof_v2<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         targets: MultiProofTargetsV2,
-    ) -> Result<DecodedMultiProofV2, StateProofError> {
-        let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
-        let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
+    ) -> Result<DecodedMultiProofV2, StateProofError>
+    where
+        'tx: 'cursor,
+    {
+        let (trie_factory, hashed_factory) = from_tx(storage, tx, block_number);
         MultiProofCalculator::new(
             trie_factory,
             hashed_factory,
@@ -140,22 +157,28 @@ where
 /// Extends [`StorageProof`] with operations specific for working with [`BaseProofsStorage`].
 pub trait DatabaseStorageProof<'tx, S: BaseProofsStore + 'tx> {
     /// Generates the storage proof for target slot based on [`TrieInput`].
-    fn overlay_storage_proof(
+    fn overlay_storage_proof<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         address: Address,
         slot: B256,
-        storage: HashedStorage,
-    ) -> Result<StorageProof, StateProofError>;
+        hashed_storage: HashedStorage,
+    ) -> Result<StorageProof, StateProofError>
+    where
+        'tx: 'cursor;
 
     /// Generates the storage multiproof for target slots based on [`TrieInput`].
-    fn overlay_storage_multiproof(
+    fn overlay_storage_multiproof<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         address: Address,
         slots: &[B256],
-        storage: HashedStorage,
-    ) -> Result<StorageMultiProof, StateProofError>;
+        hashed_storage: HashedStorage,
+    ) -> Result<StorageMultiProof, StateProofError>
+    where
+        'tx: 'cursor;
 }
 
 impl<'tx, S> DatabaseStorageProof<'tx, S>
@@ -166,21 +189,24 @@ impl<'tx, S> DatabaseStorageProof<'tx, S>
 where
     S: BaseProofsStore + 'tx + Clone,
 {
-    fn overlay_storage_proof(
+    fn overlay_storage_proof<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         address: Address,
         slot: B256,
         hashed_storage: HashedStorage,
-    ) -> Result<StorageProof, StateProofError> {
+    ) -> Result<StorageProof, StateProofError>
+    where
+        'tx: 'cursor,
+    {
         let hashed_address = keccak256(address);
         let prefix_set = hashed_storage.construct_prefix_set();
         let state_sorted = HashedPostStateSorted::new(
             Default::default(),
             HashMap::from_iter([(hashed_address, hashed_storage.into_sorted())]),
         );
-        let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
-        let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
+        let (trie_factory, hashed_factory) = from_tx(storage, tx, block_number);
         proof::StorageProof::new(
             trie_factory,
             HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
@@ -190,13 +216,17 @@ where
         .storage_proof(slot)
     }
 
-    fn overlay_storage_multiproof(
+    fn overlay_storage_multiproof<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         address: Address,
         slots: &[B256],
         hashed_storage: HashedStorage,
-    ) -> Result<StorageMultiProof, StateProofError> {
+    ) -> Result<StorageMultiProof, StateProofError>
+    where
+        'tx: 'cursor,
+    {
         let hashed_address = keccak256(address);
         let targets = slots.iter().map(keccak256).collect();
         let prefix_set = hashed_storage.construct_prefix_set();
@@ -204,8 +234,7 @@ where
             Default::default(),
             HashMap::from_iter([(hashed_address, hashed_storage.into_sorted())]),
         );
-        let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
-        let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
+        let (trie_factory, hashed_factory) = from_tx(storage, tx, block_number);
         proof::StorageProof::new(
             trie_factory,
             HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
@@ -219,40 +248,44 @@ where
 /// Extends [`StateRoot`] with operations specific for working with [`BaseProofsStorage`].
 pub trait DatabaseStateRoot<'tx, S: BaseProofsStore + 'tx + Clone>: Sized {
     /// Calculate the state root for this [`HashedPostState`].
-    /// Internally, this method retrieves prefixsets and uses them
-    /// to calculate incremental state root.
-    ///
-    /// # Returns
-    ///
-    /// The state root for this [`HashedPostState`].
-    fn overlay_root(
+    fn overlay_root<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         post_state: HashedPostState,
-    ) -> Result<B256, StateRootError>;
+    ) -> Result<B256, StateRootError>
+    where
+        'tx: 'cursor;
 
-    /// Calculates the state root for this [`HashedPostState`] and returns it alongside trie
-    /// updates. See [`Self::overlay_root`] for more info.
-    fn overlay_root_with_updates(
+    /// Calculates the state root and trie updates for this [`HashedPostState`].
+    fn overlay_root_with_updates<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         post_state: HashedPostState,
-    ) -> Result<(B256, TrieUpdates), StateRootError>;
+    ) -> Result<(B256, TrieUpdates), StateRootError>
+    where
+        'tx: 'cursor;
 
-    /// Calculates the state root for provided [`HashedPostState`] using cached intermediate nodes.
-    fn overlay_root_from_nodes(
+    /// Calculates the state root using cached intermediate nodes.
+    fn overlay_root_from_nodes<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         input: TrieInput,
-    ) -> Result<B256, StateRootError>;
+    ) -> Result<B256, StateRootError>
+    where
+        'tx: 'cursor;
 
-    /// Calculates the state root and trie updates for provided [`HashedPostState`] using
-    /// cached intermediate nodes.
-    fn overlay_root_from_nodes_with_updates(
+    /// Calculates the state root and trie updates using cached intermediate nodes.
+    fn overlay_root_from_nodes_with_updates<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         input: TrieInput,
-    ) -> Result<(B256, TrieUpdates), StateRootError>;
+    ) -> Result<(B256, TrieUpdates), StateRootError>
+    where
+        'tx: 'cursor;
 }
 
 impl<'tx, S> DatabaseStateRoot<'tx, S>
@@ -263,15 +296,18 @@ impl<'tx, S> DatabaseStateRoot<'tx, S>
 where
     S: BaseProofsStore + 'tx + Clone,
 {
-    fn overlay_root(
+    fn overlay_root<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         post_state: HashedPostState,
-    ) -> Result<B256, StateRootError> {
+    ) -> Result<B256, StateRootError>
+    where
+        'tx: 'cursor,
+    {
         let prefix_sets = post_state.construct_prefix_sets().freeze();
         let state_sorted = post_state.into_sorted();
-        let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
-        let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
+        let (trie_factory, hashed_factory) = from_tx(storage, tx, block_number);
         StateRoot::new(
             trie_factory,
             HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
@@ -280,15 +316,18 @@ where
         .root()
     }
 
-    fn overlay_root_with_updates(
+    fn overlay_root_with_updates<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         post_state: HashedPostState,
-    ) -> Result<(B256, TrieUpdates), StateRootError> {
+    ) -> Result<(B256, TrieUpdates), StateRootError>
+    where
+        'tx: 'cursor,
+    {
         let prefix_sets = post_state.construct_prefix_sets().freeze();
         let state_sorted = post_state.into_sorted();
-        let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
-        let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
+        let (trie_factory, hashed_factory) = from_tx(storage, tx, block_number);
         StateRoot::new(
             trie_factory,
             HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
@@ -297,15 +336,18 @@ where
         .root_with_updates()
     }
 
-    fn overlay_root_from_nodes(
+    fn overlay_root_from_nodes<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         input: TrieInput,
-    ) -> Result<B256, StateRootError> {
+    ) -> Result<B256, StateRootError>
+    where
+        'tx: 'cursor,
+    {
         let state_sorted = input.state.into_sorted();
         let nodes_sorted = input.nodes.into_sorted();
-        let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
-        let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
+        let (trie_factory, hashed_factory) = from_tx(storage, tx, block_number);
         StateRoot::new(
             InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
             HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
@@ -314,15 +356,18 @@ where
         .root()
     }
 
-    fn overlay_root_from_nodes_with_updates(
+    fn overlay_root_from_nodes_with_updates<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         input: TrieInput,
-    ) -> Result<(B256, TrieUpdates), StateRootError> {
+    ) -> Result<(B256, TrieUpdates), StateRootError>
+    where
+        'tx: 'cursor,
+    {
         let state_sorted = input.state.into_sorted();
         let nodes_sorted = input.nodes.into_sorted();
-        let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
-        let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
+        let (trie_factory, hashed_factory) = from_tx(storage, tx, block_number);
         StateRoot::new(
             InMemoryTrieCursorFactory::new(trie_factory, &nodes_sorted),
             HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
@@ -335,12 +380,15 @@ where
 /// Extends [`StorageRoot`] with operations specific for working with [`BaseProofsStorage`].
 pub trait DatabaseStorageRoot<'tx, S: BaseProofsStore + 'tx + Clone> {
     /// Calculates the storage root for provided [`HashedStorage`].
-    fn overlay_root(
+    fn overlay_root<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         address: Address,
         hashed_storage: HashedStorage,
-    ) -> Result<B256, StorageRootError>;
+    ) -> Result<B256, StorageRootError>
+    where
+        'tx: 'cursor;
 }
 
 impl<'tx, S> DatabaseStorageRoot<'tx, S>
@@ -351,17 +399,20 @@ impl<'tx, S> DatabaseStorageRoot<'tx, S>
 where
     S: BaseProofsStore + 'tx + Clone,
 {
-    fn overlay_root(
+    fn overlay_root<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
+        tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
         address: Address,
         hashed_storage: HashedStorage,
-    ) -> Result<B256, StorageRootError> {
+    ) -> Result<B256, StorageRootError>
+    where
+        'tx: 'cursor,
+    {
         let prefix_set = hashed_storage.construct_prefix_set().freeze();
         let state_sorted =
             HashedPostState::from_hashed_storage(keccak256(address), hashed_storage).into_sorted();
-        let tx = storage.ro_tx().map_err(Into::<DatabaseError>::into)?;
-        let (trie_factory, hashed_factory) = from_tx(storage, &tx, block_number);
+        let (trie_factory, hashed_factory) = from_tx(storage, tx, block_number);
         StorageRoot::new(
             trie_factory,
             HashedPostStateCursorFactory::new(hashed_factory, &state_sorted),
@@ -375,17 +426,8 @@ where
 
 /// Extends [`TrieWitness`] with operations specific for working with [`BaseProofsStorage`].
 pub trait DatabaseTrieWitness<'tx, S: BaseProofsStore + 'tx + Clone> {
-    /// Generates the trie witness for the target state based on [`TrieInput`].
-    fn overlay_witness(
-        storage: &'tx BaseProofsStorage<S>,
-        block_number: u64,
-        input: TrieInput,
-        target: HashedPostState,
-        mode: ExecutionWitnessMode,
-    ) -> Result<B256Map<Bytes>, TrieWitnessError>;
-
-    /// Generates the trie witness for the target state, reusing `tx`.
-    fn overlay_witness_with_tx<'cursor>(
+    /// Generates the trie witness for the target state.
+    fn overlay_witness<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
         tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,
@@ -405,21 +447,7 @@ impl<'tx, S> DatabaseTrieWitness<'tx, S>
 where
     S: BaseProofsStore + 'tx + Clone,
 {
-    fn overlay_witness(
-        storage: &'tx BaseProofsStorage<S>,
-        block_number: u64,
-        input: TrieInput,
-        target: HashedPostState,
-        mode: ExecutionWitnessMode,
-    ) -> Result<B256Map<Bytes>, TrieWitnessError> {
-        let tx = storage.ro_tx().map_err(|error| {
-            let error = Into::<DatabaseError>::into(error);
-            StateProofError::from(error)
-        })?;
-        Self::overlay_witness_with_tx(storage, &tx, block_number, input, target, mode)
-    }
-
-    fn overlay_witness_with_tx<'cursor>(
+    fn overlay_witness<'cursor>(
         storage: &'tx BaseProofsStorage<S>,
         tx: &'cursor <BaseProofsStorage<S> as BaseProofsStore>::Tx<'tx>,
         block_number: u64,

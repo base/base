@@ -1440,8 +1440,34 @@ impl BaseProofsStore for RocksdbProofsStorage {
         self.get_block_number_hash(ProofWindowKey::EarliestBlock)
     }
 
+    fn get_earliest_block_number_with_tx<'db>(
+        &self,
+        tx: &Self::Tx<'db>,
+    ) -> BaseProofsStorageResult<Option<(u64, B256)>>
+    where
+        Self: 'db,
+    {
+        self.get_block_number_hash_from_snapshot(&tx.snapshot, ProofWindowKey::EarliestBlock)
+    }
+
     fn get_latest_block_number(&self) -> BaseProofsStorageResult<Option<(u64, B256)>> {
         self.get_latest_block_number_hash()
+    }
+
+    fn get_latest_block_number_with_tx<'db>(
+        &self,
+        tx: &Self::Tx<'db>,
+    ) -> BaseProofsStorageResult<Option<(u64, B256)>>
+    where
+        Self: 'db,
+    {
+        let block =
+            self.get_block_number_hash_from_snapshot(&tx.snapshot, ProofWindowKey::LatestBlock)?;
+        if block.is_some() {
+            return Ok(block);
+        }
+
+        self.get_block_number_hash_from_snapshot(&tx.snapshot, ProofWindowKey::EarliestBlock)
     }
 
     fn storage_trie_cursor<'tx>(

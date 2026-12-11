@@ -58,10 +58,12 @@ where
         let mut operation_durations = OperationDurations::default();
 
         let start = Instant::now();
-        // ensure that we have the state of the parent block
-        let (Some((earliest, _)), Some((latest, _))) =
-            (self.storage.get_earliest_block_number()?, self.storage.get_latest_block_number()?)
-        else {
+        // Check the parent is retained in the same snapshot that execution reads from.
+        let tx = self.storage.ro_tx()?;
+        let (Some((earliest, _)), Some((latest, _))) = (
+            self.storage.get_earliest_block_number_with_tx(&tx)?,
+            self.storage.get_latest_block_number_with_tx(&tx)?,
+        ) else {
             return Err(BaseProofsStorageError::NoBlocksFound);
         };
 
@@ -87,6 +89,7 @@ where
             self.provider.state_by_block_hash(block.parent_hash())?,
             self.storage,
             parent_block_number,
+            tx,
         );
 
         let db = StateProviderDatabase::new((&state_provider).into_evm_state_provider());

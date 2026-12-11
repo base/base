@@ -368,8 +368,30 @@ where
     }
 
     #[inline]
+    fn get_earliest_block_number_with_tx<'db>(
+        &self,
+        tx: &Self::Tx<'db>,
+    ) -> BaseProofsStorageResult<Option<(u64, B256)>>
+    where
+        Self: 'db,
+    {
+        self.storage.get_earliest_block_number_with_tx(tx)
+    }
+
+    #[inline]
     fn get_latest_block_number(&self) -> BaseProofsStorageResult<Option<(u64, B256)>> {
         self.storage.get_latest_block_number()
+    }
+
+    #[inline]
+    fn get_latest_block_number_with_tx<'db>(
+        &self,
+        tx: &Self::Tx<'db>,
+    ) -> BaseProofsStorageResult<Option<(u64, B256)>>
+    where
+        Self: 'db,
+    {
+        self.storage.get_latest_block_number_with_tx(tx)
     }
 
     #[inline]

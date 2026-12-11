@@ -112,10 +112,15 @@ fn trie_branches(accounts: &[SeedAccount]) -> TrieUpdates {
     scratch.set_initial_state_anchor(BlockNumHash::new(0, B256::ZERO)).expect("set anchor");
     scratch.commit_initial_state().expect("commit initial state");
     let storage: BaseProofsStorage<Arc<RocksdbProofsStorage>> = scratch.into();
-    BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), &storage, 0)
-        .state_root_with_updates(HashedPostState::default())
-        .expect("compute trie branches")
-        .1
+    BaseProofsStateProviderRef::new(
+        Box::<NoopProvider>::default(),
+        &storage,
+        0,
+        storage.ro_tx().expect("ro tx"),
+    )
+    .state_root_with_updates(HashedPostState::default())
+    .expect("compute trie branches")
+    .1
 }
 
 fn create_fixture(compact: bool) -> WitnessReadFixture {
@@ -162,8 +167,12 @@ fn create_fixture(compact: bool) -> WitnessReadFixture {
 }
 
 fn validate_fixture(fixture: &WitnessReadFixture) {
-    let provider =
-        BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), &fixture.storage, 0);
+    let provider = BaseProofsStateProviderRef::new(
+        Box::<NoopProvider>::default(),
+        &fixture.storage,
+        0,
+        fixture.storage.ro_tx().expect("ro tx"),
+    );
 
     for target in &fixture.targets {
         let account =
@@ -240,15 +249,23 @@ where
 }
 
 fn read_accounts_and_storage(fixture: &WitnessReadFixture) -> usize {
-    let provider =
-        BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), &fixture.storage, 0);
+    let provider = BaseProofsStateProviderRef::new(
+        Box::<NoopProvider>::default(),
+        &fixture.storage,
+        0,
+        fixture.storage.ro_tx().expect("ro tx"),
+    );
     read_accounts_and_storage_with_provider(&provider, fixture)
 }
 
 fn read_accounts_storage_and_witness(fixture: &WitnessReadFixture) -> usize {
     let block_provider = NoopProvider::default();
-    let provider =
-        BaseProofsStateProviderRef::new(Box::new(block_provider.clone()), &fixture.storage, 0);
+    let provider = BaseProofsStateProviderRef::new(
+        Box::new(block_provider.clone()),
+        &fixture.storage,
+        0,
+        fixture.storage.ro_tx().expect("ro tx"),
+    );
     let mut state = State::builder()
         .with_database(StateProviderDatabase::new((&provider).into_evm_state_provider()))
         .with_bundle_update()
