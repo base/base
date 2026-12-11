@@ -706,7 +706,7 @@ sequencing.
 Non-sequencer nodes do not keep the transactions users send them: with `--rollup.sequencer` set,
 an RPC node proxies `eth_sendRawTransaction` and `base_sendRawTransactionValidity` to that
 endpoint. In front of the sequencers runs the stateless
-[ingress](https://github.com/base/base/tree/main/crates/execution/mempool-ingress) (`base ingress`).
+[ingress](../../crates/execution/mempool-ingress) (`base ingress`).
 It sends each transaction to the mempool of every sequencer, so the one that leads next already
 holds it, and answers with the verdict of the one that leads now.
 
@@ -824,7 +824,7 @@ networks are completely separate and serve different purposes.
   [`crates/execution/txpool/src/ordering.rs`](https://github.com/base/base/blob/main/crates/execution/txpool/src/ordering.rs)
   — BaseOrdering (fee-based vs FIFO)
 -
-  [`crates/execution/mempool-ingress/`](https://github.com/base/base/tree/main/crates/execution/mempool-ingress)
+  [`crates/execution/mempool-ingress/`](../../crates/execution/mempool-ingress)
   — Stateless ingress that sends transactions to every sequencer
 
 
