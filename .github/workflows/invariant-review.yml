@@ -1,0 +1,188 @@
+name: Invariant Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to review"
+        required: true
+        type: number
+      dry_run:
+        description: "Write findings to job summary only (skip PR comment)"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: invariant-review-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    name: Invariant Review
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       !github.event.pull_request.draft)
+    runs-on:
+      group: BaseRunnerGroup
+    timeout-minutes: 45
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            objects.githubusercontent.com:443
+            registry.npmjs.org:443
+            release-assets.githubusercontent.com:443
+            ${{ vars.LLM_GATEWAY_HOSTNAME }}:443
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Resolve review refs
+        id: refs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_PR: ${{ inputs.pr_number }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          script_dir="$RUNNER_TEMP/invariant-review-scripts"
+          rm -rf "$script_dir"
+          cp -R .github/invariant-review "$script_dir"
+          echo "script_dir=$script_dir" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            inv_rev="$(git rev-parse HEAD)"
+            pr_json="$(gh api "repos/$REPO/pulls/$DISPATCH_PR")"
+            merged="$(jq -r '.merged' <<< "$pr_json")"
+            merge_sha="$(jq -r '.merge_commit_sha // ""' <<< "$pr_json")"
+            if [ "$merged" = "true" ] && [ -n "$merge_sha" ]; then
+              git fetch --no-tags --depth=2 origin "$merge_sha"
+            else
+              git fetch --no-tags --depth=2 origin "refs/pull/$DISPATCH_PR/merge"
+            fi
+            git checkout --detach FETCH_HEAD
+            echo "base=HEAD^1" >> "$GITHUB_OUTPUT"
+            echo "head=HEAD" >> "$GITHUB_OUTPUT"
+            echo "inv_rev=$inv_rev" >> "$GITHUB_OUTPUT"
+            echo "pr_number=$DISPATCH_PR" >> "$GITHUB_OUTPUT"
+            echo "link_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          else
+            echo "base=HEAD^1" >> "$GITHUB_OUTPUT"
+            echo "head=HEAD" >> "$GITHUB_OUTPUT"
+            echo "inv_rev=HEAD^1" >> "$GITHUB_OUTPUT"
+            echo "pr_number=${{ github.event.pull_request.number }}" >> "$GITHUB_OUTPUT"
+            echo "link_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - name: Install Claude Code from npm
+        id: install-claude
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/claude-code" --no-save --no-package-lock --no-audit --no-fund @anthropic-ai/claude-code@2.1.293
+          claude_path="$RUNNER_TEMP/claude-code/node_modules/.bin/claude"
+          "$claude_path" --version
+          echo "claude_path=$claude_path" >> "$GITHUB_OUTPUT"
+
+      - name: Run invariant review
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.LLM_GATEWAY_API_KEY }}
+          ANTHROPIC_BASE_URL: https://${{ vars.LLM_GATEWAY_HOSTNAME }}
+          CLAUDE_BIN: ${{ steps.install-claude.outputs.claude_path }}
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+          INVARIANTS_REV: ${{ steps.refs.outputs.inv_rev }}
+        run: >-
+          "${{ steps.refs.outputs.script_dir }}/review.sh"
+          "${{ steps.refs.outputs.base }}"
+          "${{ steps.refs.outputs.head }}"
+          "${{ runner.temp }}/invariant-review"
+
+      - name: Publish or clear review summary
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.refs.outputs.pr_number }}
+          LINK_SHA: ${{ steps.refs.outputs.link_sha }}
+          REPO: ${{ github.repository }}
+          OUT_DIR: ${{ runner.temp }}/invariant-review
+          DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) || vars.INVARIANT_REVIEW_DRY_RUN == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          marker="<!-- INVARIANT_REVIEW_SUMMARY -->"
+          findings="$OUT_DIR/findings.json"
+          status=$(jq -r '.status' "$findings")
+          count=$(jq '.findings | length' "$findings")
+
+          if [ "$status" = "findings" ] && [ "$count" -gt 0 ]; then
+            head_short="${LINK_SHA:0:12}"
+            jq -r --arg marker "$marker" --arg repo "$REPO" --arg sha "$LINK_SHA" --arg short "$head_short" '
+              def clean(n):
+                tostring
+                | gsub("\r"; "")
+                | gsub("@"; "@\u200b")
+                | gsub("!\\["; "!\u200b[")
+                | gsub("<!--"; "&lt;!--")
+                | gsub("-->"; "--&gt;")
+                | .[0:n];
+              $marker,
+              "",
+              "### Invariant Review — Manual Security Review Requested",
+              "",
+              "Automated invariant review (`" + $short + "`) flagged **" + ((.findings | length) | tostring) + "** item(s) requiring manual review:",
+              "",
+              (.findings[] |
+                "#### " + (if .verdict == "violation" then "Violation" else "Doubt" end) + " · `" + (.invariant | clean(64)) + "` — " + (.title | clean(140)),
+                "- **Location:** [`" + (.file | clean(200)) + ":" + (.line | tostring) + "`](https://github.com/" + $repo + "/blob/" + $sha + "/" + (.file | @uri) + "#L" + (.line | tostring) + ")",
+                "- **Why:** " + (.summary | clean(900)),
+                "- **Check / Fix:** " + (.resolve | clean(400)),
+                ""
+              ),
+              "---",
+              "*Advisory check against `docs/invariants/*.md` on the base branch. Does not block merge.*"
+            ' "$findings" > "$OUT_DIR/comment.md"
+
+            if [ "$DRY_RUN" = "true" ]; then
+              cat "$OUT_DIR/comment.md" >> "$GITHUB_STEP_SUMMARY"
+              echo "::warning::Invariant review (dry-run) flagged $count item(s); see job summary."
+              exit 0
+            fi
+          elif [ "$DRY_RUN" = "true" ]; then
+            exit 0
+          fi
+
+          # Capture pre-existing bot comments before posting so we never delete a newer run.
+          stale_ids=$(gh api --paginate --slurp "repos/$REPO/issues/$PR_NUMBER/comments" \
+            | jq -r --arg m "$marker" '[.[][] | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and ((.body // "") | startswith($m)))] | .[].id')
+
+          if [ "$status" = "findings" ] && [ "$count" -gt 0 ]; then
+            gh pr comment "$PR_NUMBER" --body-file "$OUT_DIR/comment.md"
+            echo "::warning::Invariant review flagged $count item(s) for manual security review."
+          fi
+
+          # Remove superseded bot summaries only after any new summary is safely posted.
+          while IFS= read -r cid; do
+            [ -n "$cid" ] || continue
+            gh api -X DELETE "repos/$REPO/issues/comments/$cid"
+          done <<< "$stale_ids"

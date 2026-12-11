@@ -19,7 +19,6 @@ use crate::{NonceSlot, PooledTxInfo, TxFlow, tracker::Tracker};
 pub async fn tracex_subscription<N, Pool>(
     canonical_stream: BroadcastStream<CanonStateNotification<N>>,
     pool: Pool,
-    enable_logs: bool,
     node_role: Option<String>,
 ) where
     N: NodePrimitives,
@@ -27,7 +26,7 @@ pub async fn tracex_subscription<N, Pool>(
     Pool::Transaction: BasePooledTx,
 {
     debug!(target: "tracex", "Starting transaction tracking subscription");
-    let mut tracker = Tracker::new_with_node_role(enable_logs, node_role);
+    let mut tracker = Tracker::new(node_role);
 
     // Subscribe to events from the mempool.
     let mut all_events_stream = pool.all_transactions_event_listener();

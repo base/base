@@ -87,6 +87,7 @@ pub struct RecoveredState {
 ///
 /// This is the type-erased interface consumed by the admin JSON-RPC server.
 /// [`PipelineHandle`] is the concrete implementation.
+#[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait ProposerDriverControl: Send + Sync {
     /// Start the proving pipeline.
@@ -274,6 +275,7 @@ mod tests {
             proof_submitter,
             intervals,
             config.submit_timeout,
+            config.proposer_address,
         );
         let pipeline =
             ProvingPipeline::new(config, proof_dispatcher, proof_recovery, proof_collector);

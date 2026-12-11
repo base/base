@@ -13,8 +13,6 @@ use crate::tracex_subscription;
 pub struct TxpoolConfig {
     /// Enables transaction tracing.
     pub tracing_enabled: bool,
-    /// Emits `info`-level logs for transaction tracing when enabled.
-    pub tracing_logs_enabled: bool,
     /// Optional node role label attached to durable transaction events.
     pub transaction_event_node_role: Option<String>,
 }
@@ -39,7 +37,6 @@ impl BaseNodeExtension for TxPoolExtension {
         let config = self.config;
 
         let tracing_enabled = config.tracing_enabled;
-        let logs_enabled = config.tracing_logs_enabled;
         let node_role = config.transaction_event_node_role;
 
         // Start tracing subscription if enabled
@@ -54,7 +51,7 @@ impl BaseNodeExtension for TxPoolExtension {
             let pool = ctx.pool().clone();
 
             tokio::spawn(async move {
-                tracex_subscription(canonical_stream, pool, logs_enabled, node_role).await;
+                tracex_subscription(canonical_stream, pool, node_role).await;
             });
 
             Ok(())

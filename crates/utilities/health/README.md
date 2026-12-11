@@ -50,6 +50,13 @@ let cancel = CancellationToken::new();
 HealthServer::serve("0.0.0.0:8080".parse().unwrap(), ready, cancel).await?;
 ```
 
+To fail fast on port conflicts before spawning background tasks, bind eagerly with `HealthServer::bind`:
+
+```rust,ignore
+let server = HealthServer::bind("0.0.0.0:8080".parse().unwrap()).await?;
+tokio::spawn(server.serve(ready, cancel));
+```
+
 ### Custom listener setup
 
 Use `HealthServer::router()` when you need a custom listener or want to add

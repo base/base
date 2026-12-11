@@ -18,6 +18,7 @@ use tracing::{info, warn};
 use crate::{
     Metrics,
     driver::{DriverConfig, RecoveredState},
+    output_proposer::ProposalOutcome,
     proof_collector::{CollectorOutcome, ProofCollector},
     proof_dispatcher::ProofDispatcher,
     proof_recovery::{ProofRecovery, ProofRecoveryCache},
@@ -244,6 +245,7 @@ where
         let mut last_seen_seq: u64 = 0;
         let mut cursor_advanced_at_seq: u64 = 0;
         let mut unconfirmed_snapshots: u64 = 0;
+        let mut cursor_is_dry_run = false;
         let mut backed_off = false;
 
         loop {
@@ -269,6 +271,7 @@ where
 
                 if !Self::reconcile_collector_cursor(
                     &mut cursor,
+                    &mut cursor_is_dry_run,
                     &mut unconfirmed_snapshots,
                     snapshot.recovered,
                     new_snapshots,
@@ -279,7 +282,7 @@ where
                     cursor.as_mut().expect("collector cursor initialized from recovered state");
                 let before_block = current.l2_block_number;
 
-                let outcome = self
+                let tick = self
                     .proof_collector
                     .tick(
                         current,
@@ -288,6 +291,10 @@ where
                         cancel,
                     )
                     .await;
+
+                if let Some(proposal_outcome) = tick.last_proposal {
+                    cursor_is_dry_run = proposal_outcome == ProposalOutcome::DryRun;
+                }
 
                 if current.l2_block_number > before_block {
                     Self::record_tip(session_tip, current.l2_block_number);
@@ -298,7 +305,7 @@ where
                     unconfirmed_snapshots = 0;
                 }
 
-                outcome
+                tick.outcome
             };
 
             match outcome {
@@ -334,11 +341,15 @@ where
 
     /// Reconciles the collector's in-memory cursor against the latest recovery snapshot.
     ///
-    /// Returns `false` once onchain recovery has disagreed with the cursor across
-    /// [`MAX_UNCONFIRMED_SNAPSHOTS`] polls, signaling the session to restart so
-    /// recovery, dispatcher, and collector reset together without split-brain state.
+    /// For onchain-submitted cursors, returns `false` once onchain recovery has disagreed with
+    /// the cursor across [`MAX_UNCONFIRMED_SNAPSHOTS`] polls, signaling the session to restart so
+    /// recovery, dispatcher, and collector reset together without split-brain state. When the
+    /// cursor was advanced in dry-run mode, no L1 games were submitted, so lagging snapshots
+    /// never trigger a restart, onchain catch-up at the same block and output root refreshes
+    /// `parent_address`, and a same-block output root mismatch restarts the session.
     fn reconcile_collector_cursor(
         cursor: &mut Option<RecoveredState>,
+        cursor_is_dry_run: &mut bool,
         unconfirmed_snapshots: &mut u64,
         recovered: RecoveredState,
         new_snapshots: u64,
@@ -346,17 +357,41 @@ where
         match cursor.as_mut() {
             None => {
                 *cursor = Some(recovered);
+                *cursor_is_dry_run = false;
                 *unconfirmed_snapshots = 0;
                 Metrics::last_proposed_block().set(recovered.l2_block_number as f64);
                 true
             }
             Some(current) if recovered.l2_block_number > current.l2_block_number => {
                 *current = recovered;
+                *cursor_is_dry_run = false;
                 *unconfirmed_snapshots = 0;
                 Metrics::last_proposed_block().set(recovered.l2_block_number as f64);
                 true
             }
             Some(current) if *current == recovered => {
+                if *cursor_is_dry_run {
+                    Metrics::last_proposed_block().set(recovered.l2_block_number as f64);
+                }
+                *cursor_is_dry_run = false;
+                *unconfirmed_snapshots = 0;
+                true
+            }
+            Some(current) if *cursor_is_dry_run => {
+                if recovered.l2_block_number == current.l2_block_number {
+                    if recovered.output_root != current.output_root {
+                        warn!(
+                            cursor_block = current.l2_block_number,
+                            cursor_root = ?current.output_root,
+                            recovered_root = ?recovered.output_root,
+                            "Dry-run collector cursor disagrees with recovered output root at same block, restarting session"
+                        );
+                        return false;
+                    }
+                    *current = recovered;
+                    *cursor_is_dry_run = false;
+                    Metrics::last_proposed_block().set(recovered.l2_block_number as f64);
+                }
                 *unconfirmed_snapshots = 0;
                 true
             }
@@ -415,12 +450,17 @@ mod tests {
         ListProofsRequest, ListProofsResponse, ProofRequestKind, ProofStatus,
         ProveBlockRangeRequest, ProveBlockRangeResponse,
     };
+    #[cfg(feature = "metrics")]
+    use metrics_util::{
+        MetricKind,
+        debugging::{DebugValue, DebuggingRecorder},
+    };
     use tokio::task::JoinHandle;
     use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::{
-        OutputProposer, ProofRecoveryConfig, ProofSubmitter, ProposerError,
+        DryRunProposer, OutputProposer, ProofRecoveryConfig, ProofSubmitter, ProposerError,
         test_utils::{
             MockAggregateVerifier, MockAnchorStateRegistry, MockDisputeGameFactory, MockL1, MockL2,
             MockOutputProposer, MockProofRequester, MockRollupClient, TEST_IMPL_ADDRESS,
@@ -710,7 +750,7 @@ mod tests {
             proposal: &Proposal,
             parent_address: Address,
             intermediate_roots: &[B256],
-        ) -> Result<(), ProposerError> {
+        ) -> Result<ProposalOutcome, ProposerError> {
             self.attempts.fetch_add(1, Ordering::SeqCst);
             self.attempted_blocks.lock().unwrap().push(proposal.l2_block_number);
             match self.fault {
@@ -755,15 +795,15 @@ mod tests {
             .expect("valid game lookup key");
             let game_addr = Address::with_last_byte((guard.games.len() as u8) + 1);
             guard.games.push(((0, key.root_claim, key.extra_data), game_addr));
-            Ok(())
+            Ok(ProposalOutcome::Submitted)
         }
 
         async fn verify_proposal_proof(
             &self,
             _game_address: Address,
             _proposal: &Proposal,
-        ) -> Result<(), ProposerError> {
-            Ok(())
+        ) -> Result<ProposalOutcome, ProposerError> {
+            Ok(ProposalOutcome::Submitted)
         }
     }
 
@@ -817,6 +857,7 @@ mod tests {
             proof_submitter,
             intervals,
             config.submit_timeout,
+            config.proposer_address,
         );
         ProvingPipeline::new(config, proof_dispatcher, proof_recovery, proof_collector)
     }
@@ -1309,5 +1350,150 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(21)).await;
         assert_eq!(*h.proposer.attempted_blocks.lock().unwrap(), vec![200, 100]);
         h.stop().await;
+    }
+
+    #[test]
+    fn reconcile_collector_cursor_dry_run_skips_restarts_and_refreshes_parent() {
+        let anchor = RecoveredState {
+            parent_address: Address::ZERO,
+            output_root: B256::repeat_byte(0x01),
+            l2_block_number: 100,
+        };
+        let dry_run_tip = RecoveredState {
+            parent_address: Address::ZERO,
+            output_root: B256::repeat_byte(0x02),
+            l2_block_number: 200,
+        };
+        let mut cursor = Some(dry_run_tip);
+        let mut cursor_is_dry_run = true;
+        let mut unconfirmed = 0;
+
+        // Lagging onchain recovery across more than MAX_UNCONFIRMED_SNAPSHOTS polls must not restart.
+        for _ in 0..=MAX_UNCONFIRMED_SNAPSHOTS {
+            assert!(ProvingPipeline::<MockRollupClient>::reconcile_collector_cursor(
+                &mut cursor,
+                &mut cursor_is_dry_run,
+                &mut unconfirmed,
+                anchor,
+                1,
+            ));
+            assert_eq!(cursor, Some(dry_run_tip));
+            assert!(cursor_is_dry_run);
+            assert_eq!(unconfirmed, 0);
+        }
+
+        // When a live proposer catches up onchain at the same block, refresh parent_address
+        // and mark the cursor confirmed onchain again.
+        let onchain_same_block = RecoveredState {
+            parent_address: Address::repeat_byte(0xaa),
+            output_root: B256::repeat_byte(0x02),
+            l2_block_number: 200,
+        };
+        assert!(ProvingPipeline::<MockRollupClient>::reconcile_collector_cursor(
+            &mut cursor,
+            &mut cursor_is_dry_run,
+            &mut unconfirmed,
+            onchain_same_block,
+            1,
+        ));
+        assert_eq!(cursor, Some(onchain_same_block));
+        assert!(!cursor_is_dry_run);
+        assert_eq!(unconfirmed, 0);
+    }
+
+    #[test]
+    fn reconcile_collector_cursor_dry_run_restarts_on_same_block_root_mismatch() {
+        let dry_run_tip = RecoveredState {
+            parent_address: Address::ZERO,
+            output_root: B256::repeat_byte(0x02),
+            l2_block_number: 200,
+        };
+        let mut cursor = Some(dry_run_tip);
+        let mut cursor_is_dry_run = true;
+        let mut unconfirmed = 0;
+
+        let diverged_onchain = RecoveredState {
+            parent_address: Address::repeat_byte(0xaa),
+            output_root: B256::repeat_byte(0x99),
+            l2_block_number: 200,
+        };
+        assert!(!ProvingPipeline::<MockRollupClient>::reconcile_collector_cursor(
+            &mut cursor,
+            &mut cursor_is_dry_run,
+            &mut unconfirmed,
+            diverged_onchain,
+            1,
+        ));
+        assert_eq!(cursor, Some(dry_run_tip));
+        assert!(cursor_is_dry_run);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn reconcile_collector_cursor_dry_run_records_metric_on_exact_match_catch_up() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let attached_tip = RecoveredState {
+            parent_address: Address::repeat_byte(0xaa),
+            output_root: B256::repeat_byte(0x02),
+            l2_block_number: 200,
+        };
+        let mut cursor = Some(attached_tip);
+        let mut cursor_is_dry_run = true;
+        let mut unconfirmed = 0;
+
+        ::metrics::with_local_recorder(&recorder, || {
+            assert!(ProvingPipeline::<MockRollupClient>::reconcile_collector_cursor(
+                &mut cursor,
+                &mut cursor_is_dry_run,
+                &mut unconfirmed,
+                attached_tip,
+                1,
+            ));
+        });
+
+        assert_eq!(cursor, Some(attached_tip));
+        assert!(!cursor_is_dry_run);
+        assert_eq!(unconfirmed, 0);
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert!(snapshot.iter().any(|(ck, _, _, value)| {
+            ck.kind() == MetricKind::Gauge
+                && ck.key().name() == "base_proposer.last_proposed_block"
+                && matches!(value, DebugValue::Gauge(v) if (v.into_inner() - 200.0).abs() < f64::EPSILON)
+        }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dry_run_pipeline_advances_across_unconfirmed_snapshots_without_restarting() {
+        let requester = Arc::new(GatedProofRequester::new(200));
+        let rollup = Arc::new(CountingRollupClient::new(200));
+        let factory_state = Arc::new(Mutex::new(DynamicFactoryState::default()));
+        let poll_interval = Duration::from_secs(5);
+        let pipeline = build_pipeline(
+            DriverConfig { poll_interval, ..Default::default() },
+            Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
+            Arc::clone(&rollup),
+            DynamicFactory::new(Arc::clone(&factory_state)),
+            DynamicFactory::new(Arc::clone(&factory_state)),
+            Arc::new(DryRunProposer),
+        );
+
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let handle = tokio::spawn(async move { pipeline.run(run_cancel).await });
+
+        // Run through more than MAX_UNCONFIRMED_SNAPSHOTS recovery polls while no onchain
+        // games exist. Dry-run must keep its in-memory cursor instead of restarting and
+        // re-dispatching from block 0.
+        tokio::time::sleep(poll_interval * (MAX_UNCONFIRMED_SNAPSHOTS as u32 + 3)).await;
+
+        assert!(
+            rollup.sync_status_calls.load(Ordering::SeqCst) > MAX_UNCONFIRMED_SNAPSHOTS as usize
+        );
+        assert_eq!(*requester.dispatched_blocks.lock().unwrap(), vec![100, 200]);
+        assert!(factory_state.lock().unwrap().games.is_empty());
+
+        cancel.cancel();
+        handle.await.unwrap();
     }
 }

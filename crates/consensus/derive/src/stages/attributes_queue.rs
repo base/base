@@ -126,7 +126,7 @@ where
             }
         }
 
-        info!(
+        debug!(
             target: "attributes_queue",
             txs = tx_count,
             timestamp = batch.timestamp,

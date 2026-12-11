@@ -335,8 +335,9 @@ where
     ) -> Result<(), Self::Error> {
         let is_deposit = evm.ctx().tx().tx_type() == DEPOSIT_TRANSACTION_TYPE;
 
-        // Transfer fee to coinbase/beneficiary.
-        if is_deposit {
+        // Deposits pay no fee, and fee-charge-disabled execution (`eth_call`, `eth_estimateGas`)
+        // never debited the caller, so neither has fees to credit to the beneficiary or vaults.
+        if is_deposit || evm.ctx().cfg().is_fee_charge_disabled() {
             return Ok(());
         }
 
@@ -1518,6 +1519,21 @@ mod tests {
         assert_eq!(simulated.caller_paid, FEE_FLOW_VALUE);
         assert_eq!(simulated.coinbase, U256::ZERO);
         assert_eq!(simulated.gas_used, TRANSFER_GAS);
+    }
+
+    /// Fee-charge-disabled execution debits no fee, so no fee vault is credited either: the L1,
+    /// base and operator fee vaults stay empty across fee-flow upgrades.
+    #[rstest]
+    #[case::pre_feature(BaseUpgrade::Denim)]
+    #[case::feature_on(BaseUpgrade::Everest)]
+    fn fee_charge_disabled_execution_credits_no_fee_vault(#[case] upgrade: BaseUpgrade) {
+        let simulated = run_fee_flow(upgrade, Bytes::new(), true);
+        assert!(simulated.success);
+        assert_eq!(simulated.caller_paid, FEE_FLOW_VALUE);
+        assert_eq!(simulated.coinbase, U256::ZERO);
+        assert_eq!(simulated.l1_fee_vault, U256::ZERO);
+        assert_eq!(simulated.base_fee_vault, U256::ZERO);
+        assert_eq!(simulated.operator_fee_vault, U256::ZERO);
     }
 
     /// Deposits are not ordered by tip and pay no L2 execution fee, so gas-limit billing leaves

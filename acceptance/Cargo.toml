@@ -16,10 +16,10 @@ eyre.workspace = true
 chrono.workspace = true
 humantime.workspace = true
 clap = { workspace = true, features = ["derive"] }
-reqwest = { workspace = true, features = ["json"] }
 serde_json = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["derive", "std"] }
 toml = { workspace = true, features = ["parse", "serde", "display"] }
+reqwest = { workspace = true, default-features = true, features = ["json"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "signal", "process", "io-util", "net", "sync"] }
 
 [dev-dependencies]

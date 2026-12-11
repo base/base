@@ -2166,9 +2166,9 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-rs"
-version = "1.17.3"
+version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00bdb5da18dac48ca2cc7cd4a98e533e8635a58e2361d13a1a4ee3888e0d72f1"
+checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
 dependencies = [
  "aws-lc-sys",
  "untrusted 0.7.1",
@@ -2177,9 +2177,9 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-sys"
-version = "0.43.0"
+version = "0.47.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43103168cc76fe62678a375e722fc9cb3a0146159ac5828bc4f0dfd755c2224c"
+checksum = "8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52"
 dependencies = [
  "cc",
  "cmake",
@@ -4601,8 +4601,10 @@ dependencies = [
  "reth-basic-payload-builder",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-db-api",
  "reth-errors",
  "reth-evm",
+ "reth-execution-types",
  "reth-network-api",
  "reth-node-api",
  "reth-node-builder",
@@ -4623,6 +4625,7 @@ dependencies = [
  "reth-trie-common",
  "revm",
  "revm-inspectors",
+ "rstest",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
@@ -5070,6 +5073,7 @@ dependencies = [
  "reth-rpc-layer",
  "reth-tasks",
  "reth-tracing",
+ "rstest",
  "serde_json",
  "tempfile",
  "tokio",
@@ -5981,32 +5985,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "base-roxy"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "axum 0.8.9",
- "base-health",
- "clap",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "base-roxy-bin"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "base-cli-utils",
- "base-roxy",
- "clap",
- "dotenvy",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
 name = "base-runtime"
 version = "0.0.0"
 dependencies = [
@@ -6488,12 +6466,14 @@ dependencies = [
  "alloy-consensus 2.5.0",
  "alloy-eips 2.5.0",
  "alloy-primitives",
+ "alloy-rpc-types-eth 2.5.0",
  "alloy-signer 2.5.0",
  "alloy-signer-local 2.5.0",
  "base-common-chains",
  "base-common-consensus",
  "base-common-genesis",
  "base-execution-chainspec",
+ "base-execution-evm",
  "base-execution-rpc",
  "base-execution-txpool",
  "base-node-runner",
@@ -6509,6 +6489,7 @@ dependencies = [
  "reth-rpc-eth-types",
  "reth-rpc-server-types",
  "reth-storage-api",
+ "reth-tasks",
  "reth-transaction-pool",
  "rstest",
  "serde",
@@ -6845,6 +6826,7 @@ dependencies = [
  "chrono",
  "clap",
  "crossterm",
+ "ctor",
  "dirs 6.0.0",
  "enr",
  "futures",
@@ -6852,7 +6834,9 @@ dependencies = [
  "k256 0.13.4",
  "mockall",
  "ratatui",
+ "reqwest 0.13.4",
  "rstest",
+ "rustls 0.23.43",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -19852,10 +19836,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap 2.14.0",
  "itoa",
  "memchr",

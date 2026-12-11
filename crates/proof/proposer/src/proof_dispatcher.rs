@@ -20,7 +20,7 @@ use crate::{
     Metrics,
     driver::RecoveredState,
     error::ProposerError,
-    proof_adapter::ProposerProofAdapter,
+    proof_adapter::{ProposerProofAdapter, TeeSessionKey},
     proposal_intervals::{IntervalResolver, Intervals},
 };
 
@@ -128,7 +128,7 @@ impl ProofDispatcher {
     #[instrument(name = "proposer.dispatch_request", skip_all, fields(session_id), err(Display))]
     async fn dispatch_request(&self, request: ProofRequest) -> Result<String, ProposerError> {
         let session_id =
-            ProposerProofAdapter::tee_session_id_for_root(request.claimed_l2_output_root);
+            ProposerProofAdapter::tee_session_id(&TeeSessionKey::from_proof_request(&request));
         tracing::Span::current().record("session_id", session_id.as_str());
         let mut reset_attempted = false;
 
@@ -507,7 +507,12 @@ mod tests {
 
         for target in [200, 300, 400] {
             let root = B256::repeat_byte(target as u8);
-            let session_id = ProposerProofAdapter::tee_session_id_for_root(root);
+            let session_id = ProposerProofAdapter::tee_session_id(&TeeSessionKey {
+                agreed_l2_output_root: expected_parent,
+                claimed_l2_output_root: root,
+                proposer: Address::ZERO,
+                intermediate_block_interval: NonZeroU64::new(100).unwrap(),
+            });
             for attempt in 0..2 {
                 let expected_session_id = session_id.clone();
                 requester
