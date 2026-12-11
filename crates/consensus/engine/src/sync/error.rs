@@ -1,5 +1,7 @@
 //! Contains the error types used for finding the starting forkchoice state.
 
+use std::fmt;
+
 use alloy_eips::BlockId;
 use alloy_primitives::B256;
 use alloy_transport::{RpcError, TransportErrorKind};
@@ -7,6 +9,24 @@ use base_protocol::FromBlockError;
 use thiserror::Error;
 
 use super::{ForkchoiceCheckpointLabel, checkpoint::ForkchoiceCheckpointError};
+
+/// Backward walk phase during sync start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncWalkPhase {
+    /// Walking back from the unsafe head to find a canonical L1 origin.
+    Unsafe,
+    /// Walking back from the safe head across the sequencing window.
+    Safe,
+}
+
+impl fmt::Display for SyncWalkPhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsafe => f.write_str("unsafe"),
+            Self::Safe => f.write_str("safe"),
+        }
+    }
+}
 
 /// An error that can occur during the sync start process.
 #[derive(Error, Debug)]
@@ -76,6 +96,27 @@ pub enum SyncStartError {
         checkpoint_number: u64,
         /// Block hash recorded in the on-disk checkpoint.
         checkpoint_hash: B256,
+    },
+    /// The walk needs an L2 parent that the execution client does not serve: it answered with
+    /// a pruned-history error (EIP-4444 code 4444).
+    #[error(
+        "L2 history unavailable: the {phase} walk needs block {expected_number} ({parent_hash}), \
+         which the execution client does not serve (unsafe L1 origin {unsafe_origin}, safe label \
+         present: {safe_label}, finalized label present: {finalized_label})"
+    )]
+    HistoryUnavailable {
+        /// Backward walk phase (`unsafe` or `safe`).
+        phase: SyncWalkPhase,
+        /// Hash of the parent the walk needs.
+        parent_hash: B256,
+        /// Number of that parent.
+        expected_number: u64,
+        /// L1 origin number of the unsafe head the walk measures the window from.
+        unsafe_origin: u64,
+        /// Whether the execution client reported a safe block other than the genesis fallback.
+        safe_label: bool,
+        /// Whether the execution client reported a finalized block other than genesis.
+        finalized_label: bool,
     },
     /// The pruned-tip binary search could not establish an unpruned upper bound.
     #[error(

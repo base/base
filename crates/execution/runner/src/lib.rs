@@ -23,7 +23,9 @@ mod service;
 pub use service::{DefaultPayloadServiceBuilder, PayloadServiceBuilder};
 
 mod types;
-pub use types::{BaseComponentsBuilder, BaseNodeBuilder, BaseNodeTypes, BaseProvider};
+pub use types::{
+    BaseComponentsBuilder, BaseNodeBuilder, BaseNodeTypes, BaseProvider, BaseProviderFactory,
+};
 
 mod node;
 pub use node::BaseNode;
