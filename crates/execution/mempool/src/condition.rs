@@ -114,8 +114,6 @@ pub enum Subject {
     Nonce(Address),
     /// One field of a storage slot.
     Storage(StorageSlot, Field),
-    /// Timestamp of the next block, in milliseconds.
-    Timestamp,
     /// Number of the next block.
     Number,
 }
@@ -127,7 +125,6 @@ impl Subject {
             Self::Balance(address) => Key::Balance(address),
             Self::Nonce(address) => Key::Nonce(address),
             Self::Storage(slot, _) => Key::Storage(slot),
-            Self::Timestamp => Key::Timestamp,
             Self::Number => Key::Number,
         }
     }

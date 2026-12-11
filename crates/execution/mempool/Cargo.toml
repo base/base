@@ -17,12 +17,4 @@ alloy-primitives = { workspace = true, features = ["map-foldhash"] }
 thiserror.workspace = true
 
 [dev-dependencies]
-base-mempool = { path = ".", features = ["test-utils"] }
 proptest.workspace = true
-
-[[test]]
-name = "model"
-required-features = ["test-utils"]
-
-[features]
-test-utils = []

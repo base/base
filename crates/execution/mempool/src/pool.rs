@@ -53,21 +53,10 @@ pub struct LiveCharge {
     pub account: AccountIdx,
     /// Value transferred out of the account.
     pub value: U256,
-    /// Whether the account pays the fees.
-    pub pays_fees: bool,
-    /// Whether the account is the sender, which pays the coinbase tip.
-    pub is_sender: bool,
     /// Cost at the current prices.
     pub cost: U256,
     /// Whether the account's balance does not cover this charge and those before it.
     pub short: bool,
-}
-
-impl LiveCharge {
-    /// Its cost at `prices`.
-    pub fn cost_at(&self, fees: &Fees, prices: &Prices) -> U256 {
-        fees.cost(self.value, self.pays_fees, self.is_sender, prices)
-    }
 }
 
 /// A pooled transaction.
@@ -99,6 +88,13 @@ pub struct Entry<T> {
 }
 
 impl<T> Entry<T> {
+    /// The most its charge at `index` can take at `prices`. The charges are those of its facts:
+    /// the sender's first, which pays the coinbase tip, and the one that pays the fees last.
+    pub fn cost(&self, index: usize, prices: &Prices) -> U256 {
+        let pays_fees = index + 1 == self.charges.len();
+        self.fees.cost(self.charges[index].value, pays_fees, index == 0, prices)
+    }
+
     /// Its own reasons to wait.
     pub const fn waits(&self) -> Waits {
         let mut waits = Waits::NONE;
@@ -428,8 +424,6 @@ impl<T> Pool<T> {
             charges.push(LiveCharge {
                 account,
                 value: charge.value,
-                pays_fees: facts.pays_fees(index),
-                is_sender: index == 0,
                 cost: facts.cost(index, &self.env.prices),
                 short: false,
             });

@@ -5,53 +5,52 @@ use std::sync::Arc;
 
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256, TxHash, U256, map::HashMap};
-
-use crate::{
-    AccountState, Accounts, Block, Change, Changes, Charge, Checked, Env, Facts, FactsError, Fees,
-    Key, Predicate, Prices, Reads, ReplaySlot, StorageSlot, Window,
+use base_mempool::{
+    AccountState, Accounts, Block, Change, Changes, Charge, Checked, Env, Facts, Fees, Key,
+    Predicate, Prices, Reads, ReplaySlot, StorageSlot, Window,
 };
 
 /// The hash of test transaction `id`.
-pub fn tx_hash(id: u64) -> TxHash {
+pub(crate) fn tx_hash(id: u64) -> TxHash {
     B256::from(U256::from(id) + U256::from(1u64 << 32))
 }
 
 /// A test transaction, as plain fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TestTx {
+pub(crate) struct TestTx {
     /// Unique id; the hash follows from it.
-    pub id: u64,
+    pub(crate) id: u64,
     /// Sender.
-    pub sender: Address,
+    pub(crate) sender: Address,
     /// Nonce, unless `one_time_id` is set.
-    pub nonce: u64,
+    pub(crate) nonce: u64,
     /// One-time id, instead of a nonce. Needs a window that ends.
-    pub one_time_id: Option<B256>,
+    pub(crate) one_time_id: Option<B256>,
     /// Protocol time window.
-    pub window: Window,
+    pub(crate) window: Window,
     /// Fee cap.
-    pub max_fee: u128,
+    pub(crate) max_fee: u128,
     /// Tip cap.
-    pub tip: u128,
+    pub(crate) tip: u128,
     /// Gas limit.
-    pub gas: u64,
+    pub(crate) gas: u64,
     /// Value sent.
-    pub value: U256,
+    pub(crate) value: U256,
     /// Payer paying the fees instead of the sender.
-    pub payer: Option<Address>,
+    pub(crate) payer: Option<Address>,
     /// Coinbase tip, paid by the sender.
-    pub coinbase_tip: U256,
+    pub(crate) coinbase_tip: U256,
     /// Encoded size.
-    pub size: u32,
+    pub(crate) size: u32,
     /// L1 fee units.
-    pub l1_units: u64,
+    pub(crate) l1_units: u64,
     /// Predicates.
-    pub predicates: Vec<Predicate>,
+    pub(crate) predicates: Vec<Predicate>,
 }
 
 impl TestTx {
     /// An Ethereum transfer from `sender` at `nonce`.
-    pub const fn new(id: u64, sender: Address, nonce: u64) -> Self {
+    pub(crate) const fn new(id: u64, sender: Address, nonce: u64) -> Self {
         Self {
             id,
             sender,
@@ -71,12 +70,12 @@ impl TestTx {
     }
 
     /// Its hash.
-    pub fn hash(&self) -> TxHash {
+    pub(crate) fn hash(&self) -> TxHash {
         tx_hash(self.id)
     }
 
     /// Its replay slot.
-    pub const fn replay_slot(&self) -> ReplaySlot {
+    pub(crate) const fn replay_slot(&self) -> ReplaySlot {
         match self.one_time_id {
             Some(id) => ReplaySlot::OneTimeId(id),
             None => ReplaySlot::Nonce(self.nonce),
@@ -84,7 +83,7 @@ impl TestTx {
     }
 
     /// Its fees.
-    pub const fn fees(&self) -> Fees {
+    pub(crate) const fn fees(&self) -> Fees {
         Fees {
             gas_limit: self.gas,
             max_fee_per_gas: self.max_fee,
@@ -95,7 +94,7 @@ impl TestTx {
     }
 
     /// The accounts it names.
-    pub fn accounts(&self) -> Accounts {
+    pub(crate) fn accounts(&self) -> Accounts {
         let zero = |account| Charge { account, value: U256::ZERO };
         Accounts {
             sender: Charge { account: self.sender, value: self.value },
@@ -104,12 +103,7 @@ impl TestTx {
     }
 
     /// Its facts.
-    pub fn facts(&self) -> Facts {
-        self.try_facts().expect("valid test facts")
-    }
-
-    /// Its facts, or why they are refused.
-    pub fn try_facts(&self) -> Result<Facts, FactsError> {
+    pub(crate) fn facts(&self) -> Facts {
         Facts::new(
             self.hash(),
             self.size,
@@ -119,42 +113,43 @@ impl TestTx {
             self.window,
             &self.predicates,
         )
+        .expect("valid test facts")
     }
 }
 
 /// Values a block sets.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Edits {
+pub(crate) struct Edits {
     /// Accounts.
-    pub accounts: Vec<(Address, AccountState)>,
+    pub(crate) accounts: Vec<(Address, AccountState)>,
     /// Storage.
-    pub storage: Vec<(StorageSlot, U256)>,
+    pub(crate) storage: Vec<(StorageSlot, U256)>,
     /// Transactions included.
-    pub txs: Vec<TxHash>,
+    pub(crate) txs: Vec<TxHash>,
     /// One-time ids consumed.
-    pub one_time_ids: Vec<B256>,
+    pub(crate) one_time_ids: Vec<B256>,
     /// Environment of the next block.
-    pub env: Option<Env>,
+    pub(crate) env: Option<Env>,
 }
 
 /// A fake chain.
 #[derive(Debug, Clone)]
-pub struct World {
+pub(crate) struct World {
     /// Head.
-    pub head: BlockNumHash,
+    pub(crate) head: BlockNumHash,
     /// Environment of the next block.
-    pub env: Env,
+    pub(crate) env: Env,
     /// Account states; absent is the default state.
-    pub accounts: HashMap<Address, AccountState>,
+    pub(crate) accounts: HashMap<Address, AccountState>,
     /// Storage; absent is zero.
-    pub storage: HashMap<StorageSlot, U256>,
+    pub(crate) storage: HashMap<StorageSlot, U256>,
     blocks: Vec<(Arc<Block>, Env)>,
     minted: u64,
 }
 
 impl World {
     /// A chain at block zero, with no rollup fees.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let env =
             Env { number: 1, timestamp_ms: 2_000, base_fee: 10, prices: Prices::ZERO, rules: 0 };
         Self {
@@ -168,12 +163,12 @@ impl World {
     }
 
     /// State of `address`.
-    pub fn account(&self, address: Address) -> AccountState {
+    pub(crate) fn account(&self, address: Address) -> AccountState {
         self.accounts.get(&address).copied().unwrap_or_default()
     }
 
     /// Value of a state key.
-    pub fn value(&self, key: Key) -> U256 {
+    pub(crate) fn value(&self, key: Key) -> U256 {
         match key {
             Key::Balance(address) => self.account(address).balance,
             Key::Nonce(address) => U256::from(self.account(address).nonce),
@@ -183,12 +178,12 @@ impl World {
     }
 
     /// Checks `tx` at the head.
-    pub fn check(&self, tx: &TestTx) -> Checked<()> {
+    pub(crate) fn check(&self, tx: &TestTx) -> Checked<()> {
         self.check_at(tx, self.head)
     }
 
     /// Checks `tx` with the state of the head, stamped with head `at`.
-    pub fn check_at(&self, tx: &TestTx, at: BlockNumHash) -> Checked<()> {
+    pub(crate) fn check_at(&self, tx: &TestTx, at: BlockNumHash) -> Checked<()> {
         let facts = tx.facts();
         let mut accounts: Vec<Address> =
             facts.charges().iter().map(|charge| charge.account).collect();
@@ -216,7 +211,7 @@ impl World {
 
     /// Builds the next block from `edits`, applies it to the world and returns it. The
     /// environment of the block after it is then [`Self::env`].
-    pub fn extend(&mut self, edits: Edits) -> Arc<Block> {
+    pub(crate) fn extend(&mut self, edits: Edits) -> Arc<Block> {
         let mut changes = Changes::default();
         for (address, after) in edits.accounts {
             match changes.accounts.iter_mut().find(|(changed, _)| *changed == address) {
@@ -261,7 +256,7 @@ impl World {
 
     /// Undoes the head block and returns it, if any. The environment of the block after its
     /// parent is then [`Self::env`].
-    pub fn rewind(&mut self) -> Option<Arc<Block>> {
+    pub(crate) fn rewind(&mut self) -> Option<Arc<Block>> {
         let (block, env) = self.blocks.pop()?;
         for (address, change) in &block.changes.accounts {
             self.accounts.insert(*address, change.before);

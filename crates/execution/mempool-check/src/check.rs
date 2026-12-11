@@ -178,7 +178,7 @@ impl Check {
                 Subject::Storage(slot, _) => {
                     reader.storage(slot)?;
                 }
-                Subject::Timestamp | Subject::Number => {}
+                Subject::Number => {}
             }
         }
         let pooled = PooledTx::new(

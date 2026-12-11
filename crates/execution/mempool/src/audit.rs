@@ -65,7 +65,7 @@ impl<T> Pool<T> {
                     account.is_some_and(|account| account.charged.contains(&(id, index as u8))),
                     "charge list of {id:?}"
                 );
-                ensure!(live.cost == live.cost_at(&entry.fees, &self.env.prices), "cost of {id:?}");
+                ensure!(live.cost == entry.cost(index, &self.env.prices), "cost of {id:?}");
                 short += u8::from(live.short);
             }
             ensure!(entry.short == short, "short count of {id:?}");

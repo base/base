@@ -153,14 +153,6 @@ impl From<Wait> for Waits {
     }
 }
 
-impl core::ops::BitOr<Wait> for Waits {
-    type Output = Self;
-
-    fn bitor(self, wait: Wait) -> Self {
-        Self(self.0 | wait as u8)
-    }
-}
-
 /// Something an operator must look at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Alert {

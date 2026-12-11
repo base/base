@@ -57,8 +57,8 @@ which keeps the leader known.
 ## Metrics
 
 Scope `ingress`: `verdicts_total{status}` (`held`, `not_now`, `final` for the leader's refusals,
-`final_at_ingress` for the stateless check's, `no_leader`), `verdict_seconds`, `batches_total{copy}`,
-`batch_seconds{copy}`, `dropped_total{copy,kind}`, `failed_total{copy,kind}`,
+`final_at_ingress` for the stateless check's, `no_leader`), `verdict_seconds`,
+`batch_seconds{copy}` (its count is the calls), `dropped_total{copy,kind}`, `failed_total{copy,kind}`,
 `gaps_total{copy}`, `leader{copy}` and `outbox_bytes{copy}`.
 
 ## License

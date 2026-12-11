@@ -14,9 +14,11 @@ use base_mempool::{
     AccountState, Admission, Block, BudgetLimits, CONDITION_BYTES, CodeHash, Condition, Config,
     Effects, Env, Field, Final, Key, NotNow, Op, Pool, Predicate, Prices, Ratio, Removal, Status,
     StorageSlot, Subject, Wait, Waits, Wakeable, Window,
-    test_utils::{Edits, TestTx, World},
 };
+use common::{Edits, TestTx, World};
 use proptest::prelude::*;
+
+mod common;
 
 const LIMIT: u128 = 1 << 120;
 
@@ -110,7 +112,7 @@ fn never(predicate: &Predicate) -> bool {
 /// The bytes a transaction holds in the pool: its encoding and its conditions, as the pool
 /// normalizes them.
 fn pooled_size(tx: &TestTx) -> usize {
-    tx.try_facts().expect("well formed").size() as usize
+    tx.facts().size() as usize
 }
 
 /// Whether a transaction uses the validity budget: it has a condition that can fail.
@@ -576,12 +578,9 @@ impl Model {
         removed
     }
 
-    /// A false wake: a build on `parent` woke `hash` and its conditions failed. Unless it is Ready,
-    /// it is not wakeable until it has been Ready.
-    fn false_wake(&mut self, world: &World, parent: B256, hash: TxHash) {
-        if parent != world.head.hash {
-            return;
-        }
+    /// A false wake: a build on the head woke `hash` and its conditions failed. Unless it is
+    /// Ready, it is not wakeable until it has been Ready.
+    fn false_wake(&mut self, world: &World, hash: TxHash) {
         let derived = derive(&self.txs, world);
         if let Some(i) = self.txs.iter().position(|tx| tx.tx.hash() == hash)
             && derived.status[i] == Status::Parked
@@ -621,15 +620,13 @@ fn subject(index: usize) -> Subject {
         10 => Subject::Storage(slot(0), Field::new(0, 8).unwrap()),
         11 => Subject::Storage(slot(1), Field::FULL),
         12 => Subject::Storage(slot(1), Field::new(0, 8).unwrap()),
-        13 => Subject::Number,
-        _ => Subject::Timestamp,
+        _ => Subject::Number,
     }
 }
 
 fn scale(subject: Subject, value: u64) -> U256 {
     match subject {
         Subject::Balance(_) => U256::from(BALANCES[value as usize % BALANCES.len()]),
-        Subject::Timestamp => U256::from(value * 2_000),
         _ => U256::from(value),
     }
 }
@@ -682,7 +679,6 @@ enum Action {
     /// A false wake: a build woke a transaction and its conditions failed.
     FalseWake {
         pick: usize,
-        stale: bool,
     },
     /// A transaction ever submitted comes again, as one the pool dropped to recheck does: with its
     /// predicates in reverse order, or with those of the transaction `predicates_of` picks.
@@ -794,8 +790,7 @@ fn action() -> impl Strategy<Value = Action> {
         3 => block_spec().prop_map(Action::Block),
         1 => Just(Action::Rewind),
         1 => env_spec().prop_map(Action::Env),
-        1 => (any::<usize>(), prop::bool::weighted(0.2))
-            .prop_map(|(pick, stale)| Action::FalseWake { pick, stale }),
+        1 => any::<usize>().prop_map(|pick| Action::FalseWake { pick }),
         2 => (
             any::<usize>(),
             prop::bool::weighted(0.1),
@@ -1103,14 +1098,13 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 model.env_stage(&world, &old, &mut removed);
                 (pool.set_env(world.env), Admission::Held, removed)
             }
-            Action::FalseWake { pick, stale } => {
+            Action::FalseWake { pick } => {
                 if model.txs.is_empty() {
                     continue;
                 }
                 let hash = model.txs[pick % model.txs.len()].tx.hash();
-                let parent = if stale { B256::repeat_byte(5) } else { world.head.hash };
-                model.false_wake(&world, parent, hash);
-                (pool.false_wake(parent, hash), Admission::Held, Vec::new())
+                model.false_wake(&world, hash);
+                (pool.false_wake(hash), Admission::Held, Vec::new())
             }
             Action::Again { pick, stale, predicates_of } => {
                 let Some(mut tx) =

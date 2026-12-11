@@ -94,10 +94,7 @@ impl CheckQueue {
     /// Stops the workers and drops the queued jobs, which their submitters see as
     /// [`NotNowReason::Stopping`].
     pub fn stop(&self) {
-        let mut jobs = self.jobs.lock();
-        jobs.stopping = true;
-        jobs.rechecks.clear();
-        jobs.submits.clear();
+        *self.jobs.lock() = Jobs { stopping: true, ..Jobs::default() };
         self.wake.notify_all();
     }
 }

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use alloy_eips::BlockNumHash;
-use alloy_primitives::{B256, TxHash, U256, map::HashSet};
+use alloy_primitives::{TxHash, U256, map::HashSet};
 
 use crate::{
     AccountIdx, Alert, Block, ConditionKind, ConditionRef, Direction, Effects, EntryId, Env, Key,
@@ -71,15 +71,13 @@ impl<T> Pool<T> {
         fx
     }
 
-    /// Records a false wake: a build on `parent` woke a Parked transaction and its conditions
+    /// Records a false wake: a build on the head woke a Parked transaction and its conditions
     /// did not hold when it came up. It is not woken again until it has been Ready
     /// at a head, so a build evaluates a woken transaction at most once until then, however its
-    /// keys move. A report on another parent, or about a transaction that is not Parked, is
-    /// ignored.
-    pub fn false_wake(&mut self, parent: B256, hash: TxHash) -> Effects<T> {
+    /// keys move. A report about a transaction that is not Parked is ignored.
+    pub fn false_wake(&mut self, hash: TxHash) -> Effects<T> {
         let mut fx = Effects::default();
-        if parent == self.head.hash
-            && let Some(&id) = self.by_hash.get(&hash)
+        if let Some(&id) = self.by_hash.get(&hash)
             && self.entries[id].status() == Status::Parked
         {
             let entry = &mut self.entries[id];
@@ -257,8 +255,8 @@ impl<T> Pool<T> {
         self.env = env;
         if old.prices != env.prices {
             for entry in self.entries.values_mut() {
-                for live in &mut entry.charges {
-                    live.cost = live.cost_at(&entry.fees, &env.prices);
+                for index in 0..entry.charges.len() {
+                    entry.charges[index].cost = entry.cost(index, &env.prices);
                 }
             }
             let accounts: Vec<AccountIdx> = self.accounts.ids().collect();

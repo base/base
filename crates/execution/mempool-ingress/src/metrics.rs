@@ -8,10 +8,7 @@ base_metrics::define_metrics! {
     verdicts_total: counter,
     #[describe("Seconds from a submission to its answer")]
     verdict_seconds: histogram,
-    #[describe("Calls to each replica, pings included")]
-    #[label(copy)]
-    batches_total: counter,
-    #[describe("Seconds one call to a replica takes")]
+    #[describe("Seconds one call to a replica takes, pings included")]
     #[label(copy)]
     batch_seconds: histogram,
     #[describe("Transactions that did not reach a replica, by cause: its outbox was full, the replica could not be reached, the call timed out, or the replica refused it")]

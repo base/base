@@ -318,36 +318,8 @@ impl ValidityPredicate {
     /// discarded.
     #[must_use]
     pub fn is_batch_expired(predicates: &[Self], context: &PredicateContext) -> bool {
-        let current_block = U256::from(context.block_number);
-
-        // Tightest inclusive block upper bound. `None` means unbounded.
-        let mut block_upper: Option<U256> = None;
-
-        for predicate in predicates {
-            let (op, value) = match predicate {
-                Self::BlockNumber { op, value } => (op, value),
-                Self::FlashblockIndex { .. } => return true,
-                // State mismatches, including passed nonce bounds, rely on block expiry.
-                Self::Balance { .. } | Self::Nonce { .. } | Self::Storage { .. } => continue,
-            };
-            // Only `<`, `<=`, `=` cap a value from above; `!=`, `>`, `>=` do not.
-            let candidate = match op {
-                ValidityOperator::LessThan => match value.checked_sub(U256::from(1)) {
-                    Some(max) => max,
-                    // `< 0` can never hold because block numbers are non-negative,
-                    // so the batch is permanently expired.
-                    None => return true,
-                },
-                ValidityOperator::LessThanOrEqual | ValidityOperator::Equal => *value,
-                ValidityOperator::NotEqual
-                | ValidityOperator::GreaterThan
-                | ValidityOperator::GreaterThanOrEqual => continue,
-            };
-            block_upper = Some(block_upper.map_or(candidate, |current| current.min(candidate)));
-        }
-
-        // No block at or after the current one can satisfy the block predicates.
-        block_upper.is_some_and(|max| max < current_block)
+        Self::block_upper_bound(predicates)
+            .is_none_or(|last| last < U256::from(context.block_number))
     }
 
     /// Returns the inclusive last block at which these predicates can still be
@@ -360,27 +332,33 @@ impl ValidityPredicate {
     /// of [`Self::is_batch_expired`].
     #[must_use]
     pub fn block_expiry_bound(predicates: &[Self]) -> Option<u64> {
-        let mut upper: Option<U256> = None;
+        Self::block_upper_bound(predicates).map_or(Some(0), |last| u64::try_from(last).ok())
+    }
+
+    /// The tightest inclusive block upper bound of the `<`, `<=` and `=` block-number
+    /// predicates, `U256::MAX` when none bounds the block, or `None` when no block can satisfy
+    /// them: a [`Self::FlashblockIndex`] predicate, or `< 0`.
+    fn block_upper_bound(predicates: &[Self]) -> Option<U256> {
+        let mut last = U256::MAX;
         for predicate in predicates {
-            let (op, value) = match predicate {
-                Self::BlockNumber { op, value } => (op, value),
-                Self::FlashblockIndex { .. } => return Some(0),
-                Self::Balance { .. } | Self::Nonce { .. } | Self::Storage { .. } => continue,
+            let bound = match *predicate {
+                Self::BlockNumber { op: ValidityOperator::LessThan, value } => {
+                    value.checked_sub(U256::from(1))?
+                }
+                Self::BlockNumber {
+                    op: ValidityOperator::LessThanOrEqual | ValidityOperator::Equal,
+                    value,
+                } => value,
+                Self::FlashblockIndex { .. } => return None,
+                // State mismatches, including passed nonce bounds, rely on block expiry.
+                Self::BlockNumber { .. }
+                | Self::Balance { .. }
+                | Self::Nonce { .. }
+                | Self::Storage { .. } => continue,
             };
-            let candidate = match op {
-                ValidityOperator::LessThan => match value.checked_sub(U256::from(1)) {
-                    Some(max) => max,
-                    // `< 0` can never hold, so the batch is permanently expired.
-                    None => return Some(0),
-                },
-                ValidityOperator::LessThanOrEqual | ValidityOperator::Equal => *value,
-                ValidityOperator::NotEqual
-                | ValidityOperator::GreaterThan
-                | ValidityOperator::GreaterThanOrEqual => continue,
-            };
-            upper = Some(upper.map_or(candidate, |current| current.min(candidate)));
+            last = last.min(bound);
         }
-        upper.and_then(|bound| u64::try_from(bound).ok())
+        Some(last)
     }
 }
 

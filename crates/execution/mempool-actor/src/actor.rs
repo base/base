@@ -139,7 +139,7 @@ impl Actor {
             fxs.push(self.pool.reject(tx));
         }
         for tx in report.false_wakes {
-            fxs.push(self.pool.false_wake(head, tx));
+            fxs.push(self.pool.false_wake(tx));
         }
         self.shared.table.apply(head, &fxs);
         for fx in fxs {
@@ -208,13 +208,12 @@ impl Actor {
                         Ok(checked) => {
                             let (admission, fx) = self.pool.admit(checked);
                             match admission {
-                                Admission::Held => {}
+                                // A consumed replay slot: the chain most likely included
+                                // it, which the builder journals.
+                                Admission::Held | Admission::Final(Final::ReplaySlotConsumed) => {}
                                 Admission::Stale => {
                                     unreachable!("the batch was checked at the pool's head")
                                 }
-                                // The chain consumed its replay slot, most likely by
-                                // including it, which the builder journals.
-                                Admission::Final(Final::ReplaySlotConsumed) => {}
                                 Admission::NotNow(_) | Admission::Final(_) => {
                                     refused += 1;
                                     PoolJournal::dropped(tx.hash(), "refused");

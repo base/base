@@ -180,13 +180,7 @@ impl Mailbox {
     /// Stops the actor. Requests already queued and later ones are dropped, which their
     /// senders see as a stopped actor.
     pub fn stop(&self) {
-        let mut queues = self.queues.lock();
-        queues.stopping = true;
-        queues.builds.clear();
-        queues.reports.clear();
-        queues.rechecked.clear();
-        queues.admits.clear();
-        queues.audits.clear();
+        *self.queues.lock() = Queues { stopping: true, ..Queues::default() };
         self.wake.notify_all();
     }
 

@@ -52,6 +52,3 @@ mod settle;
 
 mod audit;
 pub use audit::AuditError;
-
-#[cfg(feature = "test-utils")]
-pub mod test_utils;

@@ -187,7 +187,6 @@ impl ReplicaTask {
         let gap = replica.gap.swap(false, Ordering::Relaxed);
         let started = Instant::now();
         let answer = replica.client.request::<InsertResponse, _>(INSERT, (&txs, gap)).await;
-        IngressMetrics::batches_total(replica.label.clone()).increment(1);
         IngressMetrics::batch_seconds(replica.label.clone())
             .record(started.elapsed().as_secs_f64());
         let kind = match answer {

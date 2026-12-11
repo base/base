@@ -7,8 +7,7 @@ use alloy_primitives::{TxHash, U256, map::HashSet};
 
 use crate::{
     Admission, Checked, Condition, ConditionKind, Effects, EntryId, Facts, Field, Final, Key, Lane,
-    LaneIdx, LiveCondition, NotNow, Pool, Removal, Standing, Status, Terms, Test, Usage, Wait,
-    Waits,
+    LaneIdx, LiveCondition, NotNow, Pool, Removal, Standing, Status, Terms, Test, Usage,
 };
 
 /// A newcomer's conditions as admission evaluated them, kept so that inserting it evaluates
@@ -44,18 +43,6 @@ impl Newcomer {
         ]
         .into_iter()
         .flatten()
-    }
-
-    /// Its own reasons to wait.
-    pub const fn waits(&self) -> Waits {
-        let mut waits = Waits::NONE;
-        if self.below_base_fee {
-            waits.insert(Wait::BelowBaseFee);
-        }
-        if self.unmet > 0 {
-            waits.insert(Wait::Condition);
-        }
-        waits
     }
 }
 
@@ -274,7 +261,7 @@ impl<T> Pool<T> {
         });
 
         Standing {
-            ready: in_order && funded && newcomer.waits().is_empty(),
+            ready: in_order && funded && !newcomer.below_base_fee && newcomer.unmet == 0,
             rank: terms.rank(self.env.base_fee),
             arrival: Reverse(seq),
             nonce: Reverse(nonce),
@@ -352,15 +339,13 @@ impl<T> Pool<T> {
             if room.frees(id) || Some(entry.lane) == lane {
                 continue;
             }
-            let suffix = self.lane_suffix(id);
-            let Some(left) = scan.checked_sub(suffix.len() - 1) else { return full(None) };
+            let Some(left) = scan.checked_sub(self.lane_suffix(id).len() - 1) else {
+                return full(None);
+            };
             scan = left;
-            for member in suffix {
-                if room.freed.insert(*member) {
-                    room.victims.push(*member);
-                    free(&mut usage, member);
-                }
-            }
+            let freed = room.victims.len();
+            self.evict(id, room);
+            room.victims[freed..].iter().for_each(|member| free(&mut usage, member));
             if fits(&usage) {
                 return Ok(());
             }
