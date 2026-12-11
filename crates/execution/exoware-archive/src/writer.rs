@@ -1075,15 +1075,21 @@ impl RemoteBlockSource {
 
     /// Attempts to fetch and verify one chunk `first..=last` from the upstream pool.
     ///
-    /// Returns `Ok(None)` when the chunk should be bisected after a typed `LimitExceeded`
-    /// response (wire byte cap or server multi-block assembly budget) on a multi-block request
-    /// (`first < last`).
+    /// Returns `Ok(Some((upstream_idx, blocks)))` on success, or `Ok(None)` when the chunk should
+    /// be bisected after a typed `LimitExceeded` response (wire byte cap or server multi-block
+    /// assembly budget) on a multi-block request (`first < last`).
+    ///
+    /// `penalize_parent_mismatch` is `true` only when `expected_parent` comes from a trusted
+    /// external anchor (such as a stored predecessor marker or already-verified prior batch); for
+    /// intra-batch chunks anchored to an earlier chunk from the same call, disagreeing peers are
+    /// not penalized before the caller discards and retries the batch.
     async fn try_fetch_chunk(
         &self,
         first: u64,
         last: u64,
         expected_parent: Option<B256>,
-    ) -> Result<Option<Vec<BlockData>>, ArchiveError> {
+        penalize_parent_mismatch: bool,
+    ) -> Result<Option<(usize, Vec<BlockData>)>, ArchiveError> {
         let quorum_last_hash = if self.options.quorum >= 2 {
             Some(self.resolve_quorum_header(last).await?.1)
         } else {
@@ -1161,7 +1167,7 @@ impl RemoteBlockSource {
                 Ok(blocks) => {
                     self.clear_unhealthy(idx);
                     self.preferred.store((idx + 1) % self.upstreams.len(), Ordering::Relaxed);
-                    return Ok(Some(blocks));
+                    return Ok(Some((idx, blocks)));
                 }
                 Err(ArchiveError::LinkageQuarantined { predecessor_hash, parent_hash, .. }) => {
                     warn!(
@@ -1172,7 +1178,9 @@ impl RemoteBlockSource {
                         actual_parent = %parent_hash,
                         "upstream verified batch disagrees with expected parent hash; failing over"
                     );
-                    self.mark_unhealthy(idx);
+                    if penalize_parent_mismatch {
+                        self.mark_unhealthy(idx);
+                    }
                     parent_mismatch_count += 1;
                     parent_mismatch.get_or_insert((predecessor_hash, parent_hash));
                 }
@@ -1239,6 +1247,12 @@ impl RemoteBlockSource {
     /// Fetches and verifies consecutive finalized blocks `first..=last`, chunking to
     /// [`RemoteBlockSourceOptions::max_blocks_per_request`] and automatically bisecting any batch
     /// that exceeds response byte limits.
+    ///
+    /// If a later chunk within the same batch disagrees with the tail hash of an earlier chunk
+    /// served during this call, the partial batch is discarded, the upstream that served the
+    /// earlier chunk is penalized, and the batch is retried from the original `expected_parent`
+    /// (falling back to a retryable [`ArchiveError::Store`] rather than a terminal
+    /// `LinkageQuarantined` if upstreams still disagree).
     pub async fn fetch_blocks(
         &self,
         first: u64,
@@ -1251,33 +1265,79 @@ impl RemoteBlockSource {
             });
         }
         let step = self.options.max_blocks_per_request.clamp(1, MAX_EXPORT_BLOCKS_PER_REQUEST);
-        let mut queue = VecDeque::new();
-        let mut cursor = first;
-        while cursor <= last {
-            let end = last.min(cursor.saturating_add(step - 1));
-            queue.push_back((cursor, end));
-            let Some(next) = end.checked_add(1) else { break };
-            cursor = next;
-        }
+        let max_batch_attempts = self.upstreams.len().max(1);
+        for attempt in 0..max_batch_attempts {
+            let mut queue = VecDeque::new();
+            let mut cursor = first;
+            while cursor <= last {
+                let end = last.min(cursor.saturating_add(step - 1));
+                queue.push_back((cursor, end));
+                let Some(next) = end.checked_add(1) else { break };
+                cursor = next;
+            }
 
-        let mut out = Vec::with_capacity(last.saturating_sub(first).saturating_add(1) as usize);
-        let mut current_parent = expected_parent;
-        while let Some((chunk_first, chunk_last)) = queue.pop_front() {
-            match self.try_fetch_chunk(chunk_first, chunk_last, current_parent).await? {
-                Some(blocks) => {
-                    if let Some(last_block) = blocks.last() {
-                        current_parent = Some(last_block.hash());
+            let mut out = Vec::with_capacity(last.saturating_sub(first).saturating_add(1) as usize);
+            let mut current_parent = expected_parent;
+            let mut last_chunk_upstream: Option<usize> = None;
+            let mut retry_batch = false;
+
+            while let Some((chunk_first, chunk_last)) = queue.pop_front() {
+                let is_first_chunk = out.is_empty();
+                match self
+                    .try_fetch_chunk(chunk_first, chunk_last, current_parent, is_first_chunk)
+                    .await
+                {
+                    Ok(Some((upstream_idx, blocks))) => {
+                        if let Some(last_block) = blocks.last() {
+                            current_parent = Some(last_block.hash());
+                        }
+                        last_chunk_upstream = Some(upstream_idx);
+                        out.extend(blocks);
                     }
-                    out.extend(blocks);
-                }
-                None => {
-                    let mid = chunk_first + (chunk_last - chunk_first) / 2;
-                    queue.push_front((mid + 1, chunk_last));
-                    queue.push_front((chunk_first, mid));
+                    Ok(None) => {
+                        let mid = chunk_first + (chunk_last - chunk_first) / 2;
+                        queue.push_front((mid + 1, chunk_last));
+                        queue.push_front((chunk_first, mid));
+                    }
+                    Err(ArchiveError::LinkageQuarantined {
+                        predecessor_hash, parent_hash, ..
+                    }) if !is_first_chunk => {
+                        if let Some(prev_idx) = last_chunk_upstream {
+                            warn!(
+                                upstream = %self.upstreams[prev_idx].label,
+                                first,
+                                last,
+                                chunk_first,
+                                expected_parent = %predecessor_hash,
+                                actual_parent = %parent_hash,
+                                "intra-batch parent mismatch after chunk from upstream; penalizing and discarding partial batch"
+                            );
+                            self.mark_unhealthy(prev_idx);
+                        }
+                        if attempt + 1 < max_batch_attempts {
+                            retry_batch = true;
+                            break;
+                        }
+                        return Err(ArchiveError::store(
+                            "upstream",
+                            format!(
+                                "intra-batch parent mismatch at block {chunk_first} (expected \
+                                 {predecessor_hash}, got {parent_hash}); discarding partial batch \
+                                 {first}..={last}"
+                            ),
+                        ));
+                    }
+                    Err(err) => return Err(err),
                 }
             }
+            if !retry_batch {
+                return Ok(out);
+            }
         }
-        Ok(out)
+        Err(ArchiveError::store(
+            "upstream",
+            format!("no consistent upstream batch available for blocks {first}..={last}"),
+        ))
     }
 
     /// Fetches one verified finalized block, reusing the single-block cache when consecutive
@@ -1945,8 +2005,8 @@ mod tests {
             },
         };
 
-        async fn spawn_export_server(
-            node: Arc<FixtureNode>,
+        async fn spawn_export_server<B: BlockSource + 'static>(
+            node: Arc<B>,
             chain_id: u64,
             genesis_hash: B256,
             config: ExportServerConfig,
@@ -3473,6 +3533,184 @@ mod tests {
                 let _ = stop_w1.send(());
                 let _ = stop_w2.send(());
                 let _ = stop_r.send(());
+            })
+            .await
+            .expect("test timed out");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn intra_batch_parent_mismatch_discards_and_recovers_without_blaming_marker() {
+            tokio::time::timeout(TEST_TIMEOUT, async {
+                let sim = TestSimulator::start().await;
+                let fixture = Arc::new(ChainFixture::standard());
+                let seg_n = 4u64;
+                let config = fixture_config(&fixture, seg_n, 0, None);
+                let chain_id = fixture.chain_spec.chain.id();
+                let genesis_hash = fixture.blocks[0].hash();
+
+                // Build a split-brain node: blocks 4..=5 form a valid fork extending marker 0
+                // (block 3), while blocks 6..=7 remain on the canonical chain so chunk 2's
+                // parent disagrees with chunk 1's tail hash.
+                struct SplitBrainNode {
+                    fixture: Arc<ChainFixture>,
+                    fork_4_5: Vec<BlockData>,
+                }
+
+                impl SplitBrainNode {
+                    fn block_for(&self, number: u64) -> Option<&BlockData> {
+                        match number {
+                            4 => Some(&self.fork_4_5[0]),
+                            5 => Some(&self.fork_4_5[1]),
+                            n => self.fixture.blocks.get(n as usize),
+                        }
+                    }
+                }
+
+                impl BlockSource for SplitBrainNode {
+                    fn availability(&self) -> Result<LocalAvailability, ArchiveError> {
+                        Ok(LocalAvailability::default())
+                    }
+
+                    fn finalized_block_number(&self) -> Result<Option<u64>, ArchiveError> {
+                        Ok(Some((self.fixture.blocks.len() - 1) as u64))
+                    }
+
+                    fn header(&self, number: u64) -> Result<Option<Header>, ArchiveError> {
+                        Ok(self.block_for(number).map(|b| b.header.clone()))
+                    }
+
+                    fn body(&self, number: u64) -> Result<Option<BlockBody>, ArchiveError> {
+                        Ok(self.block_for(number).map(|b| b.body.clone()))
+                    }
+
+                    fn receipts(
+                        &self,
+                        number: u64,
+                    ) -> Result<Option<Vec<BaseReceipt>>, ArchiveError> {
+                        Ok(self.block_for(number).map(|b| b.receipts.clone()))
+                    }
+
+                    fn senders(&self, number: u64) -> Result<Option<Vec<Address>>, ArchiveError> {
+                        Ok(self.block_for(number).map(|b| b.senders.clone()))
+                    }
+
+                    fn account_changes(
+                        &self,
+                        number: u64,
+                    ) -> Result<Vec<AccountChange>, ArchiveError> {
+                        Ok(self
+                            .block_for(number)
+                            .map(|b| b.account_changes.clone())
+                            .unwrap_or_default())
+                    }
+
+                    fn storage_changes(
+                        &self,
+                        number: u64,
+                    ) -> Result<Vec<StorageChange>, ArchiveError> {
+                        Ok(self
+                            .block_for(number)
+                            .map(|b| b.storage_changes.clone())
+                            .unwrap_or_default())
+                    }
+                }
+
+                let mut fork_4_5 = Vec::with_capacity(2);
+                let mut parent = fixture.blocks[3].hash();
+                for num in 4..=5 {
+                    let mut b = fixture.blocks[num].clone();
+                    b.header.parent_hash = parent;
+                    b.header.extra_data = alloy_primitives::Bytes::from_static(b"intra-batch-fork");
+                    parent = b.hash();
+                    fork_4_5.push(b);
+                }
+
+                let bad_node =
+                    Arc::new(SplitBrainNode { fixture: Arc::clone(&fixture), fork_4_5 });
+                let good_node = Arc::new(FixtureNode::new(Arc::clone(&fixture)));
+
+                let (bad_url, _bad_hits, stop_bad, _t_bad) = spawn_export_server(
+                    bad_node,
+                    chain_id,
+                    genesis_hash,
+                    ExportServerConfig::default(),
+                )
+                .await;
+                let (good_url, _good_hits, stop_good, _t_good) = spawn_export_server(
+                    good_node,
+                    chain_id,
+                    genesis_hash,
+                    ExportServerConfig::default(),
+                )
+                .await;
+
+                // 1. With [bad, good] and max_blocks_per_request = 2 < export_batch_blocks = 4,
+                //    bad serves chunk 1 (4..=5) on a fork extending marker 0, then chunk 2 (6..=7)
+                //    hits an intra-batch parent mismatch. The writer must penalize bad, discard
+                //    chunk 1, re-fetch 4..=7 from marker 0 via good, and publish canonical seg 1.
+                let archive = sim.archive("intra-batch-recover/", &config).await;
+                let source = Arc::new(
+                    RemoteBlockSource::connect(
+                        &[bad_url.clone(), good_url],
+                        fixture.verifier(),
+                        chain_id,
+                        genesis_hash,
+                        RemoteBlockSourceOptions {
+                            max_blocks_per_request: 2,
+                            ..RemoteBlockSourceOptions::default()
+                        },
+                    )
+                    .expect("connect source"),
+                );
+                let mut opts = fast_options();
+                opts.export_batch_blocks = seg_n;
+                let pub_recover =
+                    publisher(archive.clone(), source, fixture.verifier(), config, opts).await;
+                pub_recover.publish_segment(0).await.expect("segment 0 publishes");
+                pub_recover
+                    .publish_segment(1)
+                    .await
+                    .expect("intra-batch mismatch must recover via healthy peer");
+                let marker1 = ExowareArchive::<ExowareStore>::marker(&archive.store.session(), 1)
+                    .await
+                    .unwrap()
+                    .expect("segment 1 marker written");
+                assert_eq!(
+                    marker1.last_hash,
+                    fixture.blocks[7].hash(),
+                    "recovered segment 1 must match canonical block 7"
+                );
+
+                // 2. With only the split-brain upstream, the intra-batch mismatch must return a
+                //    retryable Store error rather than blaming marker 0 with LinkageQuarantined.
+                let archive_solo = sim.archive("intra-batch-solo/", &config).await;
+                let solo_source = Arc::new(
+                    RemoteBlockSource::connect(
+                        std::slice::from_ref(&bad_url),
+                        fixture.verifier(),
+                        chain_id,
+                        genesis_hash,
+                        RemoteBlockSourceOptions {
+                            max_blocks_per_request: 2,
+                            ..RemoteBlockSourceOptions::default()
+                        },
+                    )
+                    .expect("connect solo source"),
+                );
+                let pub_solo =
+                    publisher(archive_solo, solo_source, fixture.verifier(), config, opts).await;
+                pub_solo.publish_segment(0).await.expect("segment 0 publishes");
+                let solo_err = pub_solo
+                    .publish_segment(1)
+                    .await
+                    .expect_err("split-brain solo upstream must fail segment 1");
+                assert!(
+                    matches!(solo_err, ArchiveError::Store { .. }),
+                    "intra-batch mismatch must be retryable Store (not terminal LinkageQuarantined), got {solo_err:?}"
+                );
+
+                let _ = stop_bad.send(());
+                let _ = stop_good.send(());
             })
             .await
             .expect("test timed out");

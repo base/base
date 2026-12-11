@@ -559,7 +559,10 @@ impl<S: ArchiveStore, B: BlockSource + ?Sized> SegmentPublisher<S, B> {
             })? {
                 Ok(blocks) => blocks,
                 Err(ArchiveError::LinkageQuarantined { predecessor_hash, parent_hash, .. }) => {
-                    if first == first_block && anchor == RowAnchor::PredecessorMarker {
+                    if first == first_block
+                        && anchor == RowAnchor::PredecessorMarker
+                        && initial_parent == Some(predecessor_hash)
+                    {
                         return Err(ArchiveError::LinkageQuarantined {
                             segment,
                             predecessor_hash,
