@@ -3,7 +3,6 @@
 use alloy_consensus::Transaction;
 use alloy_primitives::{Address, Bytes, Signature, TxHash};
 use base_common_consensus::BasePooledTransaction;
-use base_common_flz::tx_estimated_size_fjord_bytes;
 use base_mempool::{Conditional, Predicate as PoolPredicate, Window};
 
 use crate::{Predicate, Validity};
@@ -41,8 +40,9 @@ pub struct PooledTx {
 }
 
 impl PooledTx {
-    /// Bundles the parts of a checked transaction; `raw` is the encoding of `tx`, `sender` its
-    /// authorized sender, `payer` the account that pays its fees, and `predicates` and
+    /// Bundles the parts of a checked transaction; `raw` is the encoding of `tx`, `da_size` its
+    /// estimated compressed size in bytes, `sender` its authorized sender, `payer` the account
+    /// that pays its fees, and `predicates` and
     /// `signature` its validity predicates as the pool reads them and the sender's signature
     /// over them.
     pub fn new(
@@ -50,10 +50,10 @@ impl PooledTx {
         sender: Address,
         payer: Address,
         raw: Bytes,
+        da_size: u64,
         predicates: Vec<PoolPredicate>,
         signature: Option<Signature>,
     ) -> Self {
-        let da_size = tx_estimated_size_fjord_bytes(&raw);
         let predicates = predicates.into_boxed_slice();
         let signature = signature.map(Box::new);
         Self { tx, sender, payer, raw, da_size, predicates, signature }

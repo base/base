@@ -6,7 +6,7 @@ use core::num::NonZeroU64;
 use alloy_eips::BlockNumHash;
 use alloy_primitives::U256;
 use base_common_evm::L1BlockInfo;
-use base_common_flz::{NON_ZERO_BYTE_COST, tx_estimated_size_fjord};
+use base_common_flz::NON_ZERO_BYTE_COST;
 use base_common_genesis::{BaseFeature, BaseUpgrade, RollupConfig};
 use base_common_l1_fees::{
     L1FeeParams, OPERATOR_FEE_JOVIAN_MULTIPLIER, OPERATOR_FEE_SCALAR_DECIMAL,
@@ -162,21 +162,24 @@ impl Head {
     }
 
     /// The size the L1 data fee of the encoded transaction `encoded` is priced on, in the unit
-    /// of [`Prices::l1`]: the `FastLZ` size estimate from Fjord, the calldata gas before.
-    pub fn l1_units(&self, encoded: &[u8]) -> u64 {
+    /// of [`Prices::l1`]: from Fjord its `FastLZ` size estimate `estimated_size`, scaled by `1e6`
+    /// as [`tx_estimated_size_fjord`](base_common_flz::tx_estimated_size_fjord) returns it, and
+    /// the calldata gas of `encoded` before.
+    pub fn l1_units(&self, encoded: &[u8], estimated_size: u64) -> u64 {
         if self.has(BaseFeature::FastLzL1Fees) {
-            tx_estimated_size_fjord(encoded)
+            estimated_size
         } else {
             L1FeeParams::data_gas(encoded, self.upgrade).saturating_to()
         }
     }
 
-    /// The DA footprint of the encoded transaction `encoded`, which must fit in a block's gas
-    /// limit; zero before Jovian.
-    pub fn da_footprint(&self, encoded: &[u8]) -> u64 {
+    /// The DA footprint of a transaction whose `FastLZ` size estimate is `estimated_size`,
+    /// scaled as for [`Self::l1_units`], which must fit in a block's gas limit; zero before
+    /// Jovian.
+    pub fn da_footprint(&self, estimated_size: u64) -> u64 {
         if !self.has(BaseFeature::DaFootprint) {
             return 0;
         }
-        self.fees.jovian_da_footprint(encoded)
+        self.fees.jovian_da_footprint_of_estimate(estimated_size)
     }
 }

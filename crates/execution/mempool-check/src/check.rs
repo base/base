@@ -10,6 +10,7 @@ use base_common_chains::BaseUpgradeExt;
 use base_common_consensus::{
     BasePooledTransaction, CoinbaseTip, TxBaseConstants, TxBaseSigned, TxBaseStructure,
 };
+use base_common_flz::tx_estimated_size_fjord;
 use base_common_genesis::BaseFeature;
 use base_execution_base_tx::{
     AuthorizedTransaction, DelegationEffect, FeeCheck, NonceValidator, ResolvedSender,
@@ -125,22 +126,25 @@ impl Check {
             .validity
             .check_expiry(head.id().number.saturating_add(1), head.block_interval_ms())?;
         let raw = &submission.raw;
+        // The one `FastLZ` pass of the check: the L1 fee, the DA footprint and the pool's DA size
+        // all derive from it.
+        let estimated_size = tx_estimated_size_fjord(raw);
         let mut reader = Reader::new(state);
         let reduced = match &shaped.tx {
             BasePooledTransaction::Base(signed) => {
-                self.reduce_base(head, &mut reader, signed, &shaped, raw)?
+                self.reduce_base(head, &mut reader, signed, &shaped, raw, estimated_size)?
             }
             BasePooledTransaction::Legacy(signed) => {
-                self.reduce_ethereum(head, &mut reader, signed, shaped.sender, raw)?
+                self.reduce_ethereum(head, &mut reader, signed, shaped.sender, raw, estimated_size)?
             }
             BasePooledTransaction::Eip2930(signed) => {
-                self.reduce_ethereum(head, &mut reader, signed, shaped.sender, raw)?
+                self.reduce_ethereum(head, &mut reader, signed, shaped.sender, raw, estimated_size)?
             }
             BasePooledTransaction::Eip1559(signed) => {
-                self.reduce_ethereum(head, &mut reader, signed, shaped.sender, raw)?
+                self.reduce_ethereum(head, &mut reader, signed, shaped.sender, raw, estimated_size)?
             }
             BasePooledTransaction::Eip7702(signed) => {
-                self.reduce_ethereum(head, &mut reader, signed, shaped.sender, raw)?
+                self.reduce_ethereum(head, &mut reader, signed, shaped.sender, raw, estimated_size)?
             }
         };
         let size = raw.len();
@@ -151,6 +155,7 @@ impl Check {
             shaped.sender,
             shaped.payer,
             submission.raw,
+            estimated_size / 1_000_000,
             shaped.predicates,
             submission.validity.signature,
         );
@@ -266,6 +271,7 @@ impl Check {
         signed: &Signed<T>,
         sender: Address,
         raw: &Bytes,
+        estimated_size: u64,
     ) -> Result<Reduced, CheckError> {
         let tx = signed.tx();
         if tx.authorization_list().is_some() && !head.has(BaseFeature::Eip7702) {
@@ -294,7 +300,7 @@ impl Check {
         if gas_limit < intrinsic.initial_total_gas() || gas_limit < intrinsic.floor_gas {
             return Err(CheckFinal::IntrinsicGasTooLow.into());
         }
-        Self::check_da_footprint(head, raw)?;
+        Self::check_da_footprint(head, estimated_size)?;
 
         let account = reader.account(sender)?;
         Self::check_nonce(tx.nonce(), account.nonce)?;
@@ -310,7 +316,7 @@ impl Check {
             max_fee_per_gas,
             max_priority_fee_per_gas: tx.max_priority_fee_per_gas().unwrap_or(max_fee_per_gas),
             coinbase_tip: U256::ZERO,
-            l1_units: head.l1_units(raw),
+            l1_units: head.l1_units(raw, estimated_size),
         };
         Ok(Reduced {
             replay_slot: ReplaySlot::Nonce(tx.nonce()),
@@ -335,6 +341,7 @@ impl Check {
         signed: &TxBaseSigned,
         shaped: &Shaped,
         raw: &Bytes,
+        estimated_size: u64,
     ) -> Result<Reduced, CheckError> {
         let tx = signed.tx();
         if !head.has(BaseFeature::TxBase) {
@@ -354,7 +361,7 @@ impl Check {
         }
         let gas = FeeCheck::max_chargeable_gas(tx.gas_limit, intrinsic.payer_auth_cost);
         self.check_gas(head, gas, tx.max_priority_fee_per_gas)?;
-        Self::check_da_footprint(head, raw)?;
+        Self::check_da_footprint(head, estimated_size)?;
 
         let account = reader.account(sender)?;
         let replay_slot = match tx.nonce_key {
@@ -403,7 +410,7 @@ impl Check {
                 max_fee_per_gas: tx.max_fee_per_gas,
                 max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
                 coinbase_tip,
-                l1_units: head.l1_units(raw),
+                l1_units: head.l1_units(raw, estimated_size),
             },
             accounts: Accounts { sender: Charge { account: sender, value: U256::ZERO }, payer },
         })
@@ -440,9 +447,10 @@ impl Check {
         Ok(())
     }
 
-    /// The DA footprint of the encoding `raw` must fit in a block.
-    fn check_da_footprint(head: &Head, raw: &Bytes) -> Result<(), CheckNotNow> {
-        let footprint = head.da_footprint(raw);
+    /// The DA footprint of a transaction whose `FastLZ` size estimate is `estimated_size` must fit
+    /// in a block.
+    fn check_da_footprint(head: &Head, estimated_size: u64) -> Result<(), CheckNotNow> {
+        let footprint = head.da_footprint(estimated_size);
         if footprint > head.gas_limit() {
             return Err(CheckNotNow::DaFootprint { footprint, limit: head.gas_limit() });
         }
