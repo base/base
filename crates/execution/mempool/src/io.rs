@@ -15,7 +15,7 @@ pub enum Admission {
     NotNow(NotNow),
     /// Refused for good.
     Final(Final),
-    /// Checked at another head; check it again.
+    /// Checked at another head; recheck it.
     Stale,
 }
 
@@ -81,10 +81,13 @@ pub enum Removal {
     Replaced,
     /// A better transaction needed its room.
     Evicted,
-    /// The builder refused it: the EVM refused it, or no block can include it.
-    Refused,
-    /// To be checked again at the head, where it returns as a new arrival: its sender's code or
-    /// the rules changed, or the pool lost track of the chain and dropped every transaction.
+    /// The builder rejected it: the EVM rejected it, or no block can include it.
+    Rejected,
+    /// To be rechecked at the head, where it returns as a new arrival: its sender's code or the
+    /// rules changed.
+    Recheck,
+    /// To be rechecked at the new head, where it returns as a new arrival: the pool lost track of
+    /// the chain, resynced and dropped every transaction.
     Resync,
 }
 

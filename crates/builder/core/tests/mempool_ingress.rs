@@ -278,14 +278,14 @@ async fn the_leaders_verdict_answers_and_both_copies_hold_what_it_holds() -> eyr
     let refused = transfer(&a.driver, &bob, 1).await;
     assert_eq!(
         refusal(send_validity(&client, &refused, vec![flashblock, expiry]).await),
-        (i64::from(Refusal::REJECTED), "final".to_owned())
+        (i64::from(Refusal::FINAL), "final".to_owned())
     );
 
     // The leader refuses a sender that cannot pay, for now.
     let unfunded = transfer(&a.driver, &PrivateKeySigner::random(), 0).await;
     assert_eq!(
         refusal(send(&client, &unfunded).await),
-        (i64::from(Refusal::LATER), "notNow".to_owned())
+        (i64::from(Refusal::NOT_NOW), "notNow".to_owned())
     );
 
     let block = a.driver.build_new_block().await?;

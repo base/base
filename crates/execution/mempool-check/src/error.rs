@@ -7,11 +7,11 @@ use base_mempool::FactsError;
 
 use crate::{StateError, ValidityError};
 
-/// Why a transaction is invalid. Every variant is final: the same bytes are refused at any
-/// later head with the same rules and policy. A recorded one-time id ([`Self::Replayed`]) is
+/// Why the check refuses a transaction for good. Every variant is final: the same bytes are refused
+/// at any later head with the same rules and policy. A recorded one-time id ([`Self::Replayed`]) is
 /// recorded until the transaction's own window has ended.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum Invalid {
+pub enum CheckFinal {
     /// The encoding is larger than the limit; nothing was decoded.
     #[error("transaction of {size} bytes exceeds the {limit} byte limit")]
     Oversized {
@@ -97,11 +97,11 @@ pub enum Invalid {
     Facts(#[from] FactsError),
 }
 
-/// Why the head a transaction was checked at refuses it, when a later head may accept the same
-/// bytes: one with a later timestamp, another block gas limit or DA scalar, a later fork, or
-/// more funds.
+/// Why the check refuses a transaction for now: the head it was checked at refuses it, and a later
+/// head may accept the same bytes: one with a later timestamp, another block gas limit or DA
+/// scalar, a later fork, or more funds.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum Retryable {
+pub enum CheckNotNow {
     /// The transaction type is not active in the next block.
     #[error("transaction type not active")]
     TypeNotActive,
@@ -140,12 +140,12 @@ pub enum Retryable {
 /// Why a check produced no verdict or refused the transaction.
 #[derive(Debug, thiserror::Error)]
 pub enum CheckError {
-    /// The transaction is invalid at any head.
+    /// Refused for good: no later head accepts the same bytes.
     #[error(transparent)]
-    Invalid(#[from] Invalid),
+    Final(#[from] CheckFinal),
     /// This head refuses the transaction; a later one may accept it.
     #[error(transparent)]
-    Retryable(#[from] Retryable),
+    NotNow(#[from] CheckNotNow),
     /// A state read failed; no verdict.
     #[error(transparent)]
     State(#[from] StateError),

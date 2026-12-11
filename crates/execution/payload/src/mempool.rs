@@ -354,7 +354,7 @@ where
             if self.builder_config.rejection_cache.is_rejected(&tx_hash) {
                 RejectionCacheMetrics::hits().increment(1);
                 trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping previously rejected transaction");
-                report.refused.push(tx_hash);
+                report.rejected.push(tx_hash);
                 selection.skip(lane);
                 continue;
             }
@@ -368,7 +368,7 @@ where
                     // build evaluates it again on writes alone. One whose conditions held but
                     // did not fit is woken again: a later block may have room for it.
                     if candidate.is_woken() {
-                        report.left_out.push(tx_hash);
+                        report.false_wakes.push(tx_hash);
                     }
                     selection.skip(lane);
                     continue;
@@ -376,7 +376,7 @@ where
                 Err(error) => {
                     warn!(target: "payload_builder", tx_hash = %tx_hash, error = ?error, "failed to read validity predicate state");
                     if let Some(index) = index {
-                        self.emit_validity_left_out(
+                        self.emit_validity_skip(
                             tx_hash,
                             index,
                             "validity_predicate_read_failed",
@@ -391,14 +391,13 @@ where
 
             // A transaction no later block can include either leaves the pool: every build
             // would skip it, and it would hold a place among the Ready transactions offered.
-            let mut leave_out = |selection: &mut MempoolSelection<'_>,
-                                 rejection: Option<Rejection>| {
+            let mut skip = |selection: &mut MempoolSelection<'_>, rejection: Option<Rejection>| {
                 if let Some((reason, detail, permanent)) = rejection {
                     if let Some(index) = index {
-                        self.emit_validity_left_out(tx_hash, index, reason, detail, permanent);
+                        self.emit_validity_skip(tx_hash, index, reason, detail, permanent);
                     }
                     if permanent {
-                        report.refused.push(tx_hash);
+                        report.rejected.push(tx_hash);
                     }
                 }
                 selection.skip(lane);
@@ -422,7 +421,7 @@ where
                 tx_reserved_gas,
                 da_footprint_gas_scalar,
             ) {
-                leave_out(
+                skip(
                     &mut selection,
                     Some((
                         "block_limits_exceeded",
@@ -434,7 +433,7 @@ where
             }
             let tx_uncompressed_size = pooled.raw().len() as u64;
             if info.is_tx_over_uncompressed_limit(tx_uncompressed_size, block_uncompressed_limit) {
-                leave_out(
+                skip(
                     &mut selection,
                     Some((
                         "block_uncompressed_size_exceeded",
@@ -462,7 +461,7 @@ where
                     builder.evm_mut().db_mut(),
                 ) {
                     trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping transaction unable to pay gas plus declared coinbase tip");
-                    leave_out(
+                    skip(
                         &mut selection,
                         Some((
                             "unaffordable_coinbase_tip",
@@ -482,7 +481,7 @@ where
                     info.permanently_rejected_txs.push(tx_hash);
                 }
                 trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping transaction excluded by simulated resource metering");
-                leave_out(
+                skip(
                     &mut selection,
                     Some((
                         "resource_metering_excluded",
@@ -526,7 +525,7 @@ where
                         info.permanently_rejected_txs.push(tx_hash);
                     }
                     trace!(target: "payload_builder", tx_hash = %tx_hash, "skipping transaction excluded by resource metering");
-                    leave_out(
+                    skip(
                         &mut selection,
                         Some((
                             "resource_metering_excluded",
@@ -556,7 +555,7 @@ where
                         "false"
                     })
                     .increment(1);
-                    leave_out(
+                    skip(
                         &mut selection,
                         Some(("invalid_transaction", "transaction failed EVM validation", true)),
                     );

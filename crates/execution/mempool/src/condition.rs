@@ -8,7 +8,7 @@ use alloy_primitives::{Address, U256};
 pub struct StorageSlot {
     /// Contract.
     pub address: Address,
-    /// ReplaySlot.
+    /// Slot.
     pub slot: U256,
 }
 

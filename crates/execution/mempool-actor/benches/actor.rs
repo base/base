@@ -1,7 +1,7 @@
 //! Admission throughput through the check workers and the actor, build latency and wake lookups
 //! on a full pool, with and without a full validity budget of transactions waiting on state
 //! (each on its own storage slot, or all on one), the latency of a build that first applies a
-//! full block, and the time a round of checks again takes on a large pool.
+//! full block, and the time a round of rechecks takes on a large pool.
 
 use std::{
     hint::black_box,
@@ -318,12 +318,12 @@ fn bench_apply_and_build(c: &mut Criterion) {
     threads.join().unwrap();
 }
 
-/// A round of checks again on a pool of 100k Ready transactions: from the block that starts it
+/// A round of rechecks on a pool of 100k Ready transactions: from the block that starts it
 /// until every transaction is Ready again. A rules change keeps each one pooled and Parked
 /// meanwhile; a resync drops them all and each comes back as a new arrival.
 fn bench_recheck(c: &mut Criterion) {
     let runtime = Runtime::new().unwrap();
-    // Every block switches the rules, so each new head checks every transaction again.
+    // Every block switches the rules, so each new head rechecks every transaction.
     let forks: Vec<(u64, BaseUpgrade)> = (2..10_000)
         .map(|number| {
             (number, if number % 2 == 0 { BaseUpgrade::Azul } else { BaseUpgrade::Jovian })

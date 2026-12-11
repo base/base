@@ -7,7 +7,7 @@ use alloy_primitives::{Address, B256, Signature, U256};
 use alloy_sol_types::{SolStruct, eip712_domain, sol};
 use base_mempool::{Field, Op, Predicate as PoolPredicate, StorageSlot, Subject};
 
-use crate::{CheckError, Invalid};
+use crate::{CheckError, CheckFinal};
 
 sol! {
     /// One predicate as the sender signs it (EIP-712); unused fields are zero.
@@ -264,7 +264,7 @@ impl Validity {
     /// built, nor more than [`Self::MAX_EXPIRY_SECS`] of blocks at `block_interval_ms` after it.
     /// A transaction without predicates passes.
     ///
-    /// A bound that fails any of these is [`Invalid`].
+    /// A bound that fails any of these is [`CheckFinal`].
     pub fn check_expiry(&self, next_block: u64, block_interval_ms: u64) -> Result<(), CheckError> {
         if self.predicates.is_empty() {
             return Ok(());
@@ -281,13 +281,13 @@ impl Validity {
                 _ => None,
             })
             .min_by_key(|&(_, last)| last)
-            .ok_or(Invalid::Validity(ValidityError::MissingExpiry))?;
+            .ok_or(CheckFinal::Validity(ValidityError::MissingExpiry))?;
         if last < U256::from(next_block) {
-            return Err(Invalid::Validity(ValidityError::Expired { index }).into());
+            return Err(CheckFinal::Validity(ValidityError::Expired { index }).into());
         }
         let blocks = (Self::MAX_EXPIRY_SECS * 1_000).div_ceil(block_interval_ms);
         if last > U256::from(next_block.saturating_add(blocks)) {
-            return Err(Invalid::Validity(ValidityError::ExpiryTooFar { index }).into());
+            return Err(CheckFinal::Validity(ValidityError::ExpiryTooFar { index }).into());
         }
         Ok(())
     }

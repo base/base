@@ -25,7 +25,7 @@ use revm::{
 };
 
 use crate::{
-    CheckConfig, CheckError, Head, Invalid, PooledTx, Reader, Retryable, State, Submission,
+    CheckConfig, CheckError, CheckFinal, CheckNotNow, Head, PooledTx, Reader, State, Submission,
 };
 
 /// What a transaction type reduces to before its predicates are added.
@@ -75,15 +75,15 @@ impl Check {
     /// classic sender and verifying the predicates' signature; a Base transaction is still
     /// authorized.
     ///
-    /// Every refusal is [`Invalid`], the one [`Self::check`] gives for the same submission.
-    pub fn shape(&self, submission: &Submission) -> Result<Shaped, Invalid> {
+    /// Every refusal is [`CheckFinal`], the one [`Self::check`] gives for the same submission.
+    pub fn shape(&self, submission: &Submission) -> Result<Shaped, CheckFinal> {
         let size = submission.raw.len();
         if size > self.config.max_tx_bytes {
-            return Err(Invalid::Oversized { size, limit: self.config.max_tx_bytes });
+            return Err(CheckFinal::Oversized { size, limit: self.config.max_tx_bytes });
         }
         let predicates = submission.validity.pool_predicates()?;
         let tx = BasePooledTransaction::decode_2718_exact(&submission.raw)
-            .map_err(|_| Invalid::Undecodable)?;
+            .map_err(|_| CheckFinal::Undecodable)?;
         let (sender, payer, delegation) = match &tx {
             BasePooledTransaction::Base(signed) => {
                 let authorized = self.shape_base(signed, submission)?;
@@ -114,8 +114,8 @@ impl Check {
     /// pool's time. The result carries every value read, so the pool decides readiness, funding and
     /// expiry on its own current values.
     ///
-    /// A refusal is [`CheckError::Invalid`] when no later head accepts the same bytes, and
-    /// [`CheckError::Retryable`] when only this head refuses them.
+    /// A refusal is [`CheckError::Final`] when no later head accepts the same bytes, and
+    /// [`CheckError::NotNow`] when only this head refuses them.
     pub fn check(
         &self,
         head: &Head,
@@ -147,7 +147,7 @@ impl Check {
         };
         let size = raw.len();
         let size = u32::try_from(size)
-            .map_err(|_| Invalid::Oversized { size, limit: self.config.max_tx_bytes })?;
+            .map_err(|_| CheckFinal::Oversized { size, limit: self.config.max_tx_bytes })?;
         let facts = Facts::new(
             *shaped.tx.hash(),
             size,
@@ -157,7 +157,7 @@ impl Check {
             reduced.window,
             &shaped.predicates,
         )
-        .map_err(Invalid::from)?;
+        .map_err(CheckFinal::from)?;
         // The pool's own rule on the same values: what an account cannot pay for alone, no
         // ordering of the pool funds.
         let prices = head.prices();
@@ -166,7 +166,7 @@ impl Check {
             let available = reader.account(charge.account)?.balance;
             if needed > available {
                 let account = charge.account;
-                return Err(Retryable::InsufficientFunds { account, needed, available }.into());
+                return Err(CheckNotNow::InsufficientFunds { account, needed, available }.into());
             }
         }
         // After the funds rule, so a transaction nobody pays for costs no predicate read.
@@ -201,26 +201,26 @@ impl Check {
         signed: &Signed<T>,
         tx_hash: B256,
         submission: &Submission,
-    ) -> Result<(Address, Address, Option<DelegationEffect>), Invalid>
+    ) -> Result<(Address, Address, Option<DelegationEffect>), CheckFinal>
     where
         Signed<T>: SignerRecoverable,
     {
         let tx = signed.tx();
         if tx.chain_id().is_some_and(|chain_id| chain_id != self.config.chain_id) {
-            return Err(Invalid::ChainId);
+            return Err(CheckFinal::ChainId);
         }
         if tx.nonce() == u64::MAX {
-            return Err(Invalid::NonceSaturated);
+            return Err(CheckFinal::NonceSaturated);
         }
         if tx.max_priority_fee_per_gas().is_some_and(|tip| tip > tx.max_fee_per_gas()) {
             return Err(FactsError::TipAboveFeeCap.into());
         }
         if tx.authorization_list().is_some_and(|authorizations| authorizations.is_empty()) {
-            return Err(Invalid::EmptyAuthorizationList);
+            return Err(CheckFinal::EmptyAuthorizationList);
         }
         let sender = match submission.sender {
             Some(sender) => sender,
-            None => signed.recover_signer().map_err(|_| Invalid::Signature)?,
+            None => signed.recover_signer().map_err(|_| CheckFinal::Signature)?,
         };
         self.authorize_predicates(submission, tx.chain_id(), tx_hash, sender)?;
         Ok((sender, sender, None))
@@ -232,13 +232,13 @@ impl Check {
         &self,
         signed: &TxBaseSigned,
         submission: &Submission,
-    ) -> Result<AuthorizedTransaction, Invalid> {
+    ) -> Result<AuthorizedTransaction, CheckFinal> {
         let tx = signed.tx();
         TxBaseStructure::validate(signed)?;
         signed.validate_admission_static(self.config.chain_id)?;
         match tx.nonce_key {
             TxBaseConstants::NONCE_KEY_MAX => signed.validate_nonce_free_shape()?,
-            _ if tx.nonce_sequence == u64::MAX => return Err(Invalid::NonceSaturated),
+            _ if tx.nonce_sequence == u64::MAX => return Err(CheckFinal::NonceSaturated),
             _ => {}
         }
         NonceValidator::validate_delegation(tx)?;
@@ -246,7 +246,7 @@ impl Check {
         let resolved = ResolvedSender::resolve(signed)?;
         let authorized = TransactionAuthorizer::authorize(signed, resolved)?;
         if submission.sender.is_some_and(|forwarded| forwarded != authorized.sender) {
-            return Err(Invalid::SenderMismatch);
+            return Err(CheckFinal::SenderMismatch);
         }
         self.authorize_predicates(
             submission,
@@ -271,14 +271,14 @@ impl Check {
     ) -> Result<Reduced, CheckError> {
         let tx = signed.tx();
         if tx.authorization_list().is_some() && !head.has(BaseFeature::Eip7702) {
-            return Err(Retryable::TypeNotActive.into());
+            return Err(CheckNotNow::TypeNotActive.into());
         }
         let spec = head.upgrade().into_eth_spec();
         if tx.is_create()
             && spec.is_enabled_in(SpecId::SHANGHAI)
             && tx.input().len() > eip3860::MAX_INITCODE_SIZE
         {
-            return Err(Invalid::InitCodeTooLarge.into());
+            return Err(CheckFinal::InitCodeTooLarge.into());
         }
         let gas_limit = tx.gas_limit();
         self.check_gas(head, gas_limit, tx.priority_fee_or_price())?;
@@ -294,7 +294,7 @@ impl Check {
             None,
         );
         if gas_limit < intrinsic.initial_total_gas() || gas_limit < intrinsic.floor_gas {
-            return Err(Invalid::IntrinsicGasTooLow.into());
+            return Err(CheckFinal::IntrinsicGasTooLow.into());
         }
         Self::check_da_footprint(head, raw)?;
 
@@ -303,7 +303,7 @@ impl Check {
         if account.code_hash.has_code() {
             let code = reader.code(sender)?;
             if !(head.has(BaseFeature::Eip7702) && Self::is_delegation(&code)) {
-                return Err(Invalid::SenderHasCode.into());
+                return Err(CheckFinal::SenderHasCode.into());
             }
         }
         let max_fee_per_gas = tx.max_fee_per_gas();
@@ -341,19 +341,19 @@ impl Check {
     ) -> Result<Reduced, CheckError> {
         let tx = signed.tx();
         if !head.has(BaseFeature::TxBase) {
-            return Err(Retryable::TypeNotActive.into());
+            return Err(CheckNotNow::TypeNotActive.into());
         }
         let nonce_free = tx.nonce_key == TxBaseConstants::NONCE_KEY_MAX;
         // The including block is never earlier than the head.
         if nonce_free && signed.validate_nonce_free_horizon(head.timestamp_ms()).is_err() {
-            return Err(Retryable::NonceFreeExpiryTooFar.into());
+            return Err(CheckNotNow::NonceFreeExpiryTooFar.into());
         }
         let sender = shaped.sender;
         let intrinsic = IntrinsicGas::compute(signed, sender);
         if tx.gas_limit < intrinsic.sender_floor()
             || intrinsic.execution_gas_available(tx.gas_limit).is_none()
         {
-            return Err(Invalid::IntrinsicGasTooLow.into());
+            return Err(CheckFinal::IntrinsicGasTooLow.into());
         }
         let gas = FeeCheck::max_chargeable_gas(tx.gas_limit, intrinsic.payer_auth_cost);
         self.check_gas(head, gas, tx.max_priority_fee_per_gas)?;
@@ -364,7 +364,7 @@ impl Check {
             TxBaseConstants::NONCE_KEY_MAX => {
                 let id = tx.replay_id(sender);
                 if reader.one_time_id_expiry_ms(id)? > head.timestamp_ms() {
-                    return Err(Invalid::Replayed.into());
+                    return Err(CheckFinal::Replayed.into());
                 }
                 ReplaySlot::OneTimeId(id)
             }
@@ -385,7 +385,7 @@ impl Check {
         if shaped.delegation.is_some() && account.code_hash.has_code() {
             let code = reader.code(sender)?;
             if !DelegationEffect::can_replace_code(&code) {
-                return Err(Invalid::DelegationOverCode.into());
+                return Err(CheckFinal::DelegationOverCode.into());
             }
         }
         let sponsor = if shaped.payer == sender {
@@ -417,18 +417,18 @@ impl Check {
     /// block, and `tip`, its tip per gas.
     fn check_gas(&self, head: &Head, gas: u64, tip: u128) -> Result<(), CheckError> {
         if gas > head.gas_limit() {
-            return Err(Retryable::GasAboveBlockLimit { gas, limit: head.gas_limit() }.into());
+            return Err(CheckNotNow::GasAboveBlockLimit { gas, limit: head.gas_limit() }.into());
         }
         if head.has(BaseFeature::TransactionGasLimitCap) && gas > eip7825::TX_GAS_LIMIT_CAP {
-            return Err(Invalid::GasAboveTxCap { gas, cap: eip7825::TX_GAS_LIMIT_CAP }.into());
+            return Err(CheckFinal::GasAboveTxCap { gas, cap: eip7825::TX_GAS_LIMIT_CAP }.into());
         }
         if let Some(cap) = self.config.max_tx_gas
             && gas > cap
         {
-            return Err(Invalid::GasAboveTxCap { gas, cap }.into());
+            return Err(CheckFinal::GasAboveTxCap { gas, cap }.into());
         }
         if tip < self.config.min_priority_fee {
-            return Err(Invalid::PriorityFeeBelowMinimum.into());
+            return Err(CheckFinal::PriorityFeeBelowMinimum.into());
         }
         Ok(())
     }
@@ -436,18 +436,18 @@ impl Check {
     /// A nonce below `next`, the next nonce of its sequence (the sender's account nonce or a
     /// channel's), was consumed by a block. The pool has the same rule; refusing here, on a
     /// check worker, keeps a flood of used nonces off the pool's single writer.
-    const fn check_nonce(nonce: u64, next: u64) -> Result<(), Invalid> {
+    const fn check_nonce(nonce: u64, next: u64) -> Result<(), CheckFinal> {
         if nonce < next {
-            return Err(Invalid::NonceTooLow { nonce, next });
+            return Err(CheckFinal::NonceTooLow { nonce, next });
         }
         Ok(())
     }
 
     /// The DA footprint of the encoding `raw` must fit in a block.
-    fn check_da_footprint(head: &Head, raw: &Bytes) -> Result<(), Retryable> {
+    fn check_da_footprint(head: &Head, raw: &Bytes) -> Result<(), CheckNotNow> {
         let footprint = head.da_footprint(raw);
         if footprint > head.gas_limit() {
-            return Err(Retryable::DaFootprint { footprint, limit: head.gas_limit() });
+            return Err(CheckNotNow::DaFootprint { footprint, limit: head.gas_limit() });
         }
         Ok(())
     }
@@ -459,7 +459,7 @@ impl Check {
         chain_id: Option<u64>,
         tx_hash: B256,
         sender: Address,
-    ) -> Result<(), Invalid> {
+    ) -> Result<(), CheckFinal> {
         submission.validity.authorize(
             self.config.signature_mode,
             chain_id,

@@ -124,7 +124,7 @@ struct ModelTx {
     tx: TestTx,
     seq: u64,
     /// Whether a build woke it and left it out since it was last Ready.
-    left_out: bool,
+    false_wake: bool,
 }
 
 impl ModelTx {
@@ -307,7 +307,7 @@ fn derive(txs: &[ModelTx], world: &World) -> Derived {
                 .collect();
             wakeable[i] = match unmet.first() {
                 Some(&first)
-                    if !txs[i].left_out
+                    if !txs[i].false_wake
                         && waits[i] == Waits::from(Wait::Condition)
                         && unmet.iter().all(Option::is_some) =>
                 {
@@ -388,7 +388,7 @@ impl Model {
             return refuse(Admission::NotNow(NotNow::Underpriced));
         }
 
-        let newcomer = ModelTx { tx: tx.clone(), seq, left_out: false };
+        let newcomer = ModelTx { tx: tx.clone(), seq, false_wake: false };
         let current = derive(&self.txs, world);
         let mut hypothetical: Vec<ModelTx> = self
             .txs
@@ -499,10 +499,10 @@ impl Model {
         (Admission::Held, removed)
     }
 
-    /// The builder refused `hash`.
-    fn refuse(&mut self, hash: TxHash) -> Removed {
+    /// The builder rejected `hash`.
+    fn reject(&mut self, hash: TxHash) -> Removed {
         let mut removed = Vec::new();
-        self.remove_where(&mut removed, |tx| (tx.tx.hash() == hash).then_some(Removal::Refused));
+        self.remove_where(&mut removed, |tx| (tx.tx.hash() == hash).then_some(Removal::Rejected));
         removed
     }
 
@@ -537,7 +537,7 @@ impl Model {
             tx.checks().iter().any(|check| check.expired(world)).then_some(Removal::Expired)
         });
         if old.rules != world.env.rules {
-            self.remove_where(removed, |_| Some(Removal::Resync));
+            self.remove_where(removed, |_| Some(Removal::Recheck));
         }
     }
 
@@ -568,7 +568,7 @@ impl Model {
             .map(|(address, _)| *address)
             .collect();
         self.remove_where(&mut removed, |tx| {
-            code_changed.contains(&tx.tx.sender).then_some(Removal::Resync)
+            code_changed.contains(&tx.tx.sender).then_some(Removal::Recheck)
         });
 
         self.env_stage(world, old, &mut removed);
@@ -577,7 +577,7 @@ impl Model {
 
     /// A build on `parent` woke `hash` and left it out: unless it is Ready, it is not wakeable
     /// until it has been Ready.
-    fn left_out(&mut self, world: &World, parent: B256, hash: TxHash) {
+    fn false_wake(&mut self, world: &World, parent: B256, hash: TxHash) {
         if parent != world.head.hash {
             return;
         }
@@ -585,7 +585,7 @@ impl Model {
         if let Some(i) = self.txs.iter().position(|tx| tx.tx.hash() == hash)
             && derived.status[i] == Status::Parked
         {
-            self.txs[i].left_out = true;
+            self.txs[i].false_wake = true;
         }
     }
 
@@ -593,7 +593,7 @@ impl Model {
     fn settle(&mut self, world: &World) {
         let derived = derive(&self.txs, world);
         for (tx, status) in self.txs.iter_mut().zip(derived.status) {
-            tx.left_out &= status == Status::Parked;
+            tx.false_wake &= status == Status::Parked;
         }
     }
 }
@@ -683,15 +683,15 @@ enum Action {
         pick: usize,
         stale: bool,
     },
-    /// A transaction ever submitted comes again, as one the pool dropped to check again does:
+    /// A transaction ever submitted comes again, as one the pool dropped to recheck does:
     /// with its conditions in reverse order, or with those of the transaction `conds_of` picks.
     Again {
         pick: usize,
         stale: bool,
         conds_of: Option<usize>,
     },
-    /// The builder refused a transaction ever submitted.
-    Refuse {
+    /// The builder rejected a transaction ever submitted.
+    Reject {
         pick: usize,
     },
 }
@@ -801,7 +801,7 @@ fn action() -> impl Strategy<Value = Action> {
             prop::option::weighted(0.3, any::<usize>()),
         )
             .prop_map(|(pick, stale, conds_of)| Action::Again { pick, stale, conds_of }),
-        1 => any::<usize>().prop_map(|pick| Action::Refuse { pick }),
+        1 => any::<usize>().prop_map(|pick| Action::Reject { pick }),
     ]
 }
 
@@ -1108,8 +1108,8 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 }
                 let hash = model.txs[pick % model.txs.len()].tx.hash();
                 let parent = if stale { B256::repeat_byte(5) } else { world.head.hash };
-                model.left_out(&world, parent, hash);
-                (pool.left_out(parent, hash), Admission::Held, Vec::new())
+                model.false_wake(&world, parent, hash);
+                (pool.false_wake(parent, hash), Admission::Held, Vec::new())
             }
             Action::Again { pick, stale, conds_of } => {
                 let Some(mut tx) =
@@ -1129,13 +1129,13 @@ fn run(actions: Vec<Action>) -> Result<(), TestCaseError> {
                 prop_assert_eq!(answer, admission, "tx {} again", tx.id);
                 (fx, admission, removed)
             }
-            Action::Refuse { pick } => {
+            Action::Reject { pick } => {
                 let Some(tx) = (!history.is_empty()).then(|| history[pick % history.len()].clone())
                 else {
                     continue;
                 };
-                let removed = model.refuse(tx.hash());
-                (pool.refuse(tx.hash()), Admission::Held, removed)
+                let removed = model.reject(tx.hash());
+                (pool.reject(tx.hash()), Admission::Held, removed)
             }
         };
         model.settle(&world);

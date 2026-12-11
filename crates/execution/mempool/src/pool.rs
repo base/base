@@ -89,9 +89,10 @@ pub struct Entry<T> {
     pub(crate) below_base_fee: bool,
     pub(crate) unmet: u16,
     pub(crate) short: u8,
-    /// Whether a build on the head woke it and left it out. It is not wakeable again until it
-    /// has been Ready, so a write that toggles its key does not make every build evaluate it.
-    pub(crate) left_out: bool,
+    /// Whether it was a false wake: a build on the head woke it and its conditions failed. It is
+    /// not wakeable again until it has been Ready, so a write that toggles its key does not make
+    /// every build evaluate it.
+    pub(crate) false_wake: bool,
     pub(crate) terms: Terms,
     /// Where it is filed, which holds its status. A new entry is filed Parked until settled.
     pub(crate) place: Place,
@@ -119,10 +120,10 @@ impl<T> Entry<T> {
     }
 
     /// Its unmet conditions, if it waits on nothing but conditions a block's own writes can
-    /// meet: predicate conditions on state keys, and no build left it out since it was last Ready.
+    /// meet: predicate conditions on state keys, and no false wake since it was last Ready.
     /// It is filed for waking under the first alone.
     pub fn waits_only_on(&self) -> Option<Unmet> {
-        if self.left_out
+        if self.false_wake
             || self.waits() != Waits::from(Wait::Condition)
             || !self.conditions.iter().all(|live| live.holds || live.on_state())
         {
@@ -206,8 +207,8 @@ pub struct Ranked<'a, T> {
 
 /// The pool: every transaction either Ready for the next block or Parked with its reasons.
 ///
-/// Only [`Pool::admit`], [`Pool::refuse`], [`Pool::extend`], [`Pool::rewind`], [`Pool::set_env`],
-/// [`Pool::left_out`] and [`Pool::restart`] change it. They do no I/O, read no clock and take no
+/// Only [`Pool::admit`], [`Pool::reject`], [`Pool::extend`], [`Pool::rewind`], [`Pool::set_env`],
+/// [`Pool::false_wake`] and [`Pool::resync`] change it. They do no I/O, read no clock and take no
 /// lock; the pool is a function of the inputs it applied.
 #[derive(Debug)]
 pub struct Pool<T> {
@@ -452,7 +453,7 @@ impl<T> Pool<T> {
             below_base_fee: newcomer.below_base_fee,
             unmet: newcomer.unmet,
             short: 0,
-            left_out: false,
+            false_wake: false,
             terms,
             place: order.place(budget, Status::Parked, terms, nonce, id),
         });

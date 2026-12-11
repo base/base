@@ -190,7 +190,7 @@ async fn once_on_the_pool_rewinds_a_shallow_reorg_and_resyncs_past_its_ring() ->
     let sibling = engine.build_on(&fork, false).await?;
     assert!(includes(&sibling, other), "the build on the ancestor offers what is Ready there");
     assert!(follows(&mempool, &sibling).await, "the pool follows the reorg");
-    // The dropped transaction is checked again once the pool rewinds, so the first build on
+    // The dropped transaction is rechecked once the pool rewinds, so the first build on
     // the ancestor may not have it yet; the next block does.
     if !includes(&sibling, tx) {
         let next = engine.build_on(&sibling, false).await?;
@@ -200,7 +200,7 @@ async fn once_on_the_pool_rewinds_a_shallow_reorg_and_resyncs_past_its_ring() ->
     assert!(shallow["rewinds"] > start["rewinds"], "{shallow:?}");
     assert_eq!(shallow["resyncs"], start["resyncs"], "{shallow:?}");
 
-    // Past the ring: the pool restarts empty at the new head, and keeps building.
+    // Past the ring: the pool resyncs, empty at the new head, and keeps building.
     let fork = engine.driver.latest_full().await?;
     let tx = engine.submit(&accounts[1]).await?;
     let mut head = engine.build_on(&fork, false).await?;

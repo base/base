@@ -12,7 +12,7 @@ use crate::{
 };
 
 /// A block the pool applied, with the pooled transactions it removed by consuming their replay
-/// slot, which a reorg that abandons it checks again.
+/// slot, which a reorg that abandons it rechecks.
 #[derive(Debug)]
 pub struct Applied {
     /// The block.
@@ -47,7 +47,7 @@ pub struct Actor {
     /// The last applied blocks, oldest first, the pool's head last: the node drops abandoned
     /// blocks, so a reorg rewinds from these.
     ring: VecDeque<Applied>,
-    /// Transactions to check again at the end of the current message.
+    /// Transactions to recheck at the end of the current message.
     rechecks: Vec<Arc<PooledTx>>,
 }
 
@@ -120,21 +120,21 @@ impl Actor {
         }
     }
 
-    /// Files a build's report: removes the transactions it refused and stops waking those it
-    /// left out, in one write to the read table. A report from a parent the pool has left is
+    /// Files a build's report: removes the transactions it rejected and stops waking its false
+    /// wakes, in one write to the read table. A report from a parent the pool has left is
     /// ignored: what the build saw there says nothing of the pool's head, and a block that
-    /// consumed a refused transaction's nonce removes it anyway.
+    /// consumed a rejected transaction's nonce removes it anyway.
     fn report(&mut self, report: Report) {
         let head = self.pool.head().hash;
         if report.parent != head {
             return;
         }
-        let mut fxs = Vec::with_capacity(report.refused.len() + report.left_out.len());
-        for tx in report.refused {
-            fxs.push(self.pool.refuse(tx));
+        let mut fxs = Vec::with_capacity(report.rejected.len() + report.false_wakes.len());
+        for tx in report.rejected {
+            fxs.push(self.pool.reject(tx));
         }
-        for tx in report.left_out {
-            fxs.push(self.pool.left_out(head, tx));
+        for tx in report.false_wakes {
+            fxs.push(self.pool.false_wake(head, tx));
         }
         self.shared.table.apply(head, &fxs);
         for fx in fxs {
@@ -171,9 +171,9 @@ impl Actor {
         }
     }
 
-    /// Files the results of checks again: each transaction left the pool to be checked, and comes
+    /// Files the results of rechecks: each transaction left the pool to be checked, and comes
     /// back as a new arrival unless its check refuses it. A batch checked at a head the pool has
-    /// left is checked again whatever its results, since they say nothing of the pool's head, at
+    /// left is rechecked whatever its results, since they say nothing of the pool's head, at
     /// most [`Worker::MAX_RECHECKS`] times, like a submission: then the transaction is lost,
     /// journaled as such, and a resend checks it afresh. A failed state read loses the transactions
     /// it concerns, journaled as such: the node serves state at its head, so the failure is a node
@@ -186,7 +186,7 @@ impl Actor {
                 }
                 warn!(
                     txs = batch.txs.len(),
-                    "head kept moving while transactions were checked again: they are lost"
+                    "head kept moving while transactions were rechecked: they are lost"
                 );
             } else {
                 self.shared.checks.recheck(batch.txs, batch.stale + 1);
@@ -234,10 +234,10 @@ impl Actor {
             }
         }
         if let Some(error) = read_error {
-            warn!(error = %error, txs = failed_reads, "state read failed at the pool's head: transactions checked again are lost");
+            warn!(error = %error, txs = failed_reads, "state read failed at the pool's head: transactions rechecked are lost");
         }
         if refused > 0 {
-            info!(txs = refused, "transactions refused when checked again");
+            info!(txs = refused, "transactions refused when rechecked");
         }
         self.shared.table.apply(self.pool.head().hash, &fxs);
         for fx in fxs {
@@ -254,7 +254,7 @@ impl Actor {
 
     /// Moves the pool to `target`: walks parent links back to a block it applied, rewinds the
     /// blocks the target abandons, and applies the missing ones. Every pooled transaction an
-    /// abandoned block removed is checked again. Resyncs when the walk is lost.
+    /// abandoned block removed is rechecked. Resyncs when the walk is lost.
     fn sync(&mut self, target: Arc<ChainBlock>) {
         if self.pool.head().hash == target.hash() {
             return;
@@ -289,7 +289,7 @@ impl Actor {
                 for applied in self.ring.drain(..) {
                     self.rechecks.extend(applied.consumed);
                 }
-                let fx = self.pool.restart(target.block().id, *target.env());
+                let fx = self.pool.resync(target.block().id, *target.env());
                 self.absorb(fx);
                 self.ring.push_back(Applied { block: target, consumed: Vec::new() });
             }
@@ -327,7 +327,7 @@ impl Actor {
     }
 
     /// Acts on what a pool input did, once the read table has it: logs its alerts, queues the
-    /// transactions it dropped to check again, and returns the pooled transactions it consumed
+    /// transactions it dropped to recheck, and returns the pooled transactions it consumed
     /// (included, or whose replay slot another transaction took).
     fn react(&mut self, fx: Effects<PooledTx>) -> Vec<Arc<PooledTx>> {
         for alert in &fx.alerts {
@@ -347,8 +347,8 @@ impl Actor {
         for removed in fx.removed {
             match removed.reason {
                 Removal::Included | Removal::ReplaySlotConsumed => consumed.push(removed.tx),
-                Removal::Resync => self.rechecks.push(removed.tx),
-                Removal::Expired | Removal::Replaced | Removal::Evicted | Removal::Refused => {}
+                Removal::Recheck | Removal::Resync => self.rechecks.push(removed.tx),
+                Removal::Expired | Removal::Replaced | Removal::Evicted | Removal::Rejected => {}
             }
         }
         consumed

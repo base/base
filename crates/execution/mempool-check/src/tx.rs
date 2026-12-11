@@ -91,7 +91,7 @@ impl PooledTx {
         &self.validity
     }
 
-    /// It as a trusted submission, to check again at another head: its sender and predicates
+    /// It as a trusted submission, to recheck at another head: its sender and predicates
     /// were verified when it was first checked.
     pub fn resubmission(&self) -> Submission {
         Submission {

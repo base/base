@@ -3,7 +3,7 @@
 use alloy_primitives::{Address, Bytes, U256};
 use base_mempool::{AccountState, StorageSlot};
 
-/// Why a state read failed. It says nothing about the transaction: the caller checks it again
+/// Why a state read failed. It says nothing about the transaction: the caller rechecks it
 /// or drops it, but never refuses it for good on this error.
 #[derive(Debug, thiserror::Error)]
 #[error("state read failed: {0}")]

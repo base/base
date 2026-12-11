@@ -1,6 +1,6 @@
 use alloy_primitives::{Address, Bytes, Signature, TxHash, U128};
 use base_mempool::NotNow;
-use base_mempool_actor::{Later, Verdict};
+use base_mempool_actor::{NotNowReason, Verdict};
 use base_mempool_check::{PooledTx, Submission, Validity};
 use serde::{Deserialize, Serialize};
 
@@ -117,7 +117,7 @@ impl From<Verdict> for WireVerdict {
             Verdict::Held => Self::Held,
             Verdict::NotNow(why) => {
                 let min_priority_fee_per_gas = match why {
-                    Later::Pool(NotNow::PoolFull { min_tip }) => min_tip.map(U128::from),
+                    NotNowReason::Pool(NotNow::PoolFull { min_tip }) => min_tip.map(U128::from),
                     _ => None,
                 };
                 Self::NotNow { reason: why.to_string(), min_priority_fee_per_gas }

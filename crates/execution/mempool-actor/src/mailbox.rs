@@ -31,10 +31,11 @@ pub struct BuildRequest {
 pub struct Report {
     /// The parent block of the build.
     pub parent: B256,
-    /// The transactions it refused: the EVM refused them, or no block can include them.
-    pub refused: Vec<TxHash>,
-    /// The transactions its writes woke whose conditions did not hold when they came up.
-    pub left_out: Vec<TxHash>,
+    /// The transactions it rejected: the EVM rejected them, or no block can include them.
+    pub rejected: Vec<TxHash>,
+    /// Its false wakes: the transactions its writes woke whose conditions did not hold when they
+    /// came up.
+    pub false_wakes: Vec<TxHash>,
 }
 
 /// Checked transactions to admit, at most [`crate::Mempool::ADMIT_BATCH`].
@@ -48,7 +49,7 @@ pub struct AdmitRequest {
     pub reply: mpsc::SyncSender<Vec<Admission>>,
 }
 
-/// Pooled transactions checked again at one head, with the checks' results.
+/// Pooled transactions rechecked at one head, with the checks' results.
 #[derive(Debug)]
 pub struct Rechecked {
     /// The head the checks read at.
@@ -70,7 +71,7 @@ pub enum Message {
     Chain,
     /// What a build did not include.
     Report(Report),
-    /// Pooled transactions checked again.
+    /// Pooled transactions rechecked.
     Rechecked(Rechecked),
     /// Admit a batch.
     Admit(AdmitRequest),
@@ -98,8 +99,8 @@ impl Queues {
     /// A build sends its report before it ends, so the pool files it at the build's parent,
     /// before the block built lands or the next build is answered.
     ///
-    /// Results of checks again that wait while a block lands are stale once the actor reads
-    /// them, and it checks them again. That costs one more round, short next to a block:
+    /// Results of rechecks that wait while a block lands are stale once the actor reads
+    /// them, and it rechecks them. That costs one more round, short next to a block:
     /// checking a batch takes far less than a block's time.
     fn pop(&mut self) -> Option<Message> {
         if self.stopping {
@@ -156,7 +157,7 @@ impl Mailbox {
         self.post(|queues| queues.reports.push_back(report));
     }
 
-    /// Hands over the results of checks again, without waiting: they are bounded by the pool.
+    /// Hands over the results of rechecks, without waiting: they are bounded by the pool.
     pub fn rechecked(&self, batch: Rechecked) {
         self.post(|queues| queues.rechecked.push_back(batch));
     }

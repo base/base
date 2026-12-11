@@ -649,7 +649,7 @@ async fn once_on_a_transaction_waiting_on_two_keys_one_write_meets_joins_after_i
 /// Ready: after the block, it is filed under no key, while a transaction that was not woken
 /// stays filed.
 #[tokio::test]
-async fn once_on_a_woken_transaction_left_out_is_not_filed_again() -> eyre::Result<()> {
+async fn once_on_a_false_wake_is_not_filed_again() -> eyre::Result<()> {
     let (instance, mempool, _) = instance(MempoolFlag::On).await?;
     let driver = instance.driver().await?;
     let accounts = driver.fund_accounts(4, ONE_ETH).await?;
@@ -660,14 +660,14 @@ async fn once_on_a_woken_transaction_left_out_is_not_filed_again() -> eyre::Resu
         value: U256::from(value),
     };
     let expiry = validity_expiry(driver.provider().get_block_number().await?);
-    let left_out = transfer(&driver, &accounts[0], 10, Address::random(), 1).await;
+    let false_wake = transfer(&driver, &accounts[0], 10, Address::random(), 1).await;
     let filed = transfer(&driver, &accounts[1], 9, Address::random(), 1).await;
     let to_other = transfer(&driver, &accounts[2], 5, other, 1).await;
     let to_target = transfer(&driver, &accounts[3], 3, target, 1).await;
     let hashes = submit(
         &driver,
         vec![
-            (&left_out, vec![balance(target, 1), balance(other, 0), expiry.clone()]),
+            (&false_wake, vec![balance(target, 1), balance(other, 0), expiry.clone()]),
             (&filed, vec![balance(other, 5), expiry]),
             (&to_other, Vec::new()),
             (&to_target, Vec::new()),

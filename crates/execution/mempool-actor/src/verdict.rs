@@ -1,7 +1,7 @@
 //! The answer to a submitted transaction.
 
 use base_mempool::{Admission, Final, NotNow};
-use base_mempool_check::{Invalid, Retryable};
+use base_mempool_check::{CheckFinal, CheckNotNow};
 
 /// What happened to a submitted transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9,20 +9,21 @@ pub enum Verdict {
     /// The pool holds it.
     Held,
     /// Refused for now; the same bytes may be accepted later.
-    NotNow(Later),
+    NotNow(NotNowReason),
     /// Refused for good.
-    Final(Refused),
+    Final(FinalReason),
 }
 
 /// Why a transaction is refused for now.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum Later {
+pub enum NotNowReason {
     /// The pool refused it for now.
     #[error(transparent)]
     Pool(NotNow),
-    /// The rules of the next block refuse it; a later head may accept it.
+    /// The check refused it for now: the rules of the next block refuse it, and a later head
+    /// may accept it.
     #[error(transparent)]
-    Head(Retryable),
+    Check(CheckNotNow),
     /// The pool is stopping.
     #[error("the mempool is stopping")]
     Stopping,
@@ -36,23 +37,23 @@ pub enum Later {
 
 /// Why a transaction is refused for good.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum Refused {
+pub enum FinalReason {
     /// The pool refused it for good.
     #[error(transparent)]
     Pool(Final),
-    /// The check found it invalid.
+    /// The check refused it for good.
     #[error(transparent)]
-    Invalid(Invalid),
+    Check(CheckFinal),
 }
 
 impl Verdict {
     /// The verdict for a pool admission, or `None` for [`Admission::Stale`], which the check
-    /// workers answer by checking again.
+    /// workers answer by rechecking.
     pub const fn of(admission: Admission) -> Option<Self> {
         match admission {
             Admission::Held => Some(Self::Held),
-            Admission::NotNow(why) => Some(Self::NotNow(Later::Pool(why))),
-            Admission::Final(why) => Some(Self::Final(Refused::Pool(why))),
+            Admission::NotNow(why) => Some(Self::NotNow(NotNowReason::Pool(why))),
+            Admission::Final(why) => Some(Self::Final(FinalReason::Pool(why))),
             Admission::Stale => None,
         }
     }
@@ -62,21 +63,21 @@ impl Verdict {
     pub const fn label(&self) -> &'static str {
         match self {
             Self::Held => "held",
-            Self::NotNow(Later::Pool(NotNow::AccountFull)) => "account_full",
-            Self::NotNow(Later::Pool(NotNow::PoolFull { .. })) => "pool_full",
-            Self::NotNow(Later::Pool(NotNow::Underpriced)) => "underpriced",
-            Self::NotNow(Later::Pool(NotNow::OtherPredicates)) => "other_predicates",
+            Self::NotNow(NotNowReason::Pool(NotNow::AccountFull)) => "account_full",
+            Self::NotNow(NotNowReason::Pool(NotNow::PoolFull { .. })) => "pool_full",
+            Self::NotNow(NotNowReason::Pool(NotNow::Underpriced)) => "underpriced",
+            Self::NotNow(NotNowReason::Pool(NotNow::OtherPredicates)) => "other_predicates",
             Self::NotNow(
-                Later::Pool(NotNow::InsufficientFunds)
-                | Later::Head(Retryable::InsufficientFunds { .. }),
+                NotNowReason::Pool(NotNow::InsufficientFunds)
+                | NotNowReason::Check(CheckNotNow::InsufficientFunds { .. }),
             ) => "insufficient_funds",
-            Self::NotNow(Later::Head(_)) => "head",
-            Self::NotNow(Later::Stopping) => "stopping",
-            Self::NotNow(Later::State) => "state",
-            Self::NotNow(Later::HeadMoving) => "head_moving",
-            Self::Final(Refused::Pool(Final::ReplaySlotConsumed)) => "slot_consumed",
-            Self::Final(Refused::Pool(Final::Expired)) => "expired",
-            Self::Final(Refused::Invalid(_)) => "invalid",
+            Self::NotNow(NotNowReason::Check(_)) => "head",
+            Self::NotNow(NotNowReason::Stopping) => "stopping",
+            Self::NotNow(NotNowReason::State) => "state",
+            Self::NotNow(NotNowReason::HeadMoving) => "head_moving",
+            Self::Final(FinalReason::Pool(Final::ReplaySlotConsumed)) => "slot_consumed",
+            Self::Final(FinalReason::Pool(Final::Expired)) => "expired",
+            Self::Final(FinalReason::Check(_)) => "invalid",
         }
     }
 }

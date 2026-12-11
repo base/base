@@ -19,7 +19,7 @@ mod tx;
 pub use tx::{PooledTx, Submission};
 
 mod error;
-pub use error::{CheckError, Invalid, Retryable};
+pub use error::{CheckError, CheckFinal, CheckNotNow};
 
 mod reader;
 pub use reader::Reader;

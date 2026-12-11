@@ -13,7 +13,7 @@ its own. It starts an empty pool at the canonical head, one actor thread and the
 workers.
 
 The node serves state at every block it holds; a failed read is a node fault, logged once per
-batch, and the transactions whose check needed it are refused or, checked again, lost. A build on a parent the node no
+batch, and the transactions whose check needed it are refused or, rechecked, lost. A build on a parent the node no
 longer holds in memory (reth starts one on any canonical ancestor a forkchoice update names)
 gets no pool transactions, and the pool stays where it is. A canonical head a reorg replaced before the pool read it is skipped: the pool follows
 the change that replaced it.
@@ -30,23 +30,23 @@ the change that replaced it.
   now: the pooled copy keeps its own. It queues the rest in batches for the workers. The queue has no bound of its own: each
   caller waits for its verdicts before it submits more, so that wait is its back-pressure. A
   worker checks a batch at the pool's head, sends the checked transactions to
-  the actor, and checks again (at most twice) those the actor answers `Stale` because its head
+  the actor, and rechecks (at most twice) those the actor answers `Stale` because its head
   moved meanwhile. Each worker has one batch in flight, so the admission queue is bounded by
-  the number of workers. The workers also check pool transactions again for the actor, and send
+  the number of workers. The workers also recheck pool transactions for the actor, and send
   each result back to it whatever it is.
 - **Chain.** Blocks are pulled, not pushed. On `Mempool::build(parent)` or a
   `Mempool::chain_changed` wake-up, which carries nothing, the actor walks parent links from the
   target to a block it applied, rewinds the blocks the target abandons and applies the missing
-  ones. It keeps its own last 64 blocks, since the node drops abandoned ones, and checks again
+  ones. It keeps its own last 64 blocks, since the node drops abandoned ones, and rechecks
   the pooled transactions an abandoned block included or whose replay slot it consumed.
-- **Check again.** A transaction is checked again, on the workers, when code lands on its
+- **Recheck.** A transaction is rechecked, on the workers, when code lands on its
   sender's account, when a fork activation changes the rules, or when a reorg or a resync takes
   it out of the pool. The pool drops it meanwhile, and it returns as a new arrival unless its
   check refuses it. A walk longer than 64 blocks, or through a block the node no
-  longer holds, resyncs: the pool drops everything, restarts at the new head, and checks again
+  longer holds, resyncs: the pool drops everything, starts again at the new head, and rechecks
   every transaction it held or that an applied block consumed. A batch checked at a head the
-  pool has left is checked again at once, whatever its results: a refusal counts only at the
-  pool's head. Like a submission, it is checked again at most twice; then it is lost, journaled
+  pool has left is rechecked at once, whatever its results: a refusal counts only at the
+  pool's head. Like a submission, it is rechecked at most twice; then it is lost, journaled
   as such, and a resend checks it afresh. Builds meanwhile read the pool as it is, at their parent, so the first block
   after a reorg lacks the transactions the abandoned blocks included, and the next one has
   them. Checking them on the actor before that build would put state reads on the thread

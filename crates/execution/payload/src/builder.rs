@@ -1028,12 +1028,12 @@ where
         }
     }
 
-    /// Journals a validity-gated candidate that passed its predicates but that the build left
-    /// out for `reason`: `BUILDER_REJECTED` if it is `permanent`, refused for good, and
+    /// Journals a validity-gated candidate that passed its predicates but that the build skipped
+    /// for `reason`: `BUILDER_REJECTED` if it is `permanent`, rejected for good, and
     /// `BUILDER_DEFERRED` otherwise, since a later build may still include it. Both carry the
     /// `reason` and its `detail`. With no `BUILDER_CONSIDERED`, this is the only builder event
     /// such a candidate gets.
-    pub fn emit_validity_left_out(
+    pub fn emit_validity_skip(
         &self,
         tx_hash: TxHash,
         consideration_index: u64,
@@ -1420,7 +1420,7 @@ where
                     }
                     Err(error) => {
                         evaluation_counters.increment(ValidityEvaluationOutcome::ReadError, 1);
-                        self.emit_validity_left_out(
+                        self.emit_validity_skip(
                             tx_hash,
                             validity_consideration_index,
                             "validity_predicate_read_failed",
@@ -1457,7 +1457,7 @@ where
                 );
                 GuardMetrics::record_builder_precheck_drop(&stale);
                 if has_validity_predicates {
-                    self.emit_validity_left_out(
+                    self.emit_validity_skip(
                         tx_hash,
                         validity_consideration_index,
                         "manifest_precheck_stale",
@@ -1488,7 +1488,7 @@ where
                     "skipping transaction unable to pay gas plus declared coinbase tip"
                 );
                 if has_validity_predicates {
-                    self.emit_validity_left_out(
+                    self.emit_validity_skip(
                         tx_hash,
                         validity_consideration_index,
                         "unaffordable_coinbase_tip",
@@ -1516,7 +1516,7 @@ where
                     "skipping transaction excluded by simulated resource metering"
                 );
                 if has_validity_predicates {
-                    self.emit_validity_left_out(
+                    self.emit_validity_skip(
                         tx_hash,
                         validity_consideration_index,
                         "resource_metering_excluded",
@@ -1541,7 +1541,7 @@ where
                 // invalid which also removes all dependent transaction from
                 // the iterator before we can continue
                 if has_validity_predicates {
-                    self.emit_validity_left_out(
+                    self.emit_validity_skip(
                         tx_hash,
                         validity_consideration_index,
                         "block_limits_exceeded",
@@ -1555,7 +1555,7 @@ where
 
             if info.is_tx_over_uncompressed_limit(tx_uncompressed_size, block_uncompressed_limit) {
                 if has_validity_predicates {
-                    self.emit_validity_left_out(
+                    self.emit_validity_skip(
                         tx_hash,
                         validity_consideration_index,
                         "block_uncompressed_size_exceeded",
@@ -1573,7 +1573,7 @@ where
             // A sequencer's block should never contain blob or deposit transactions from the pool.
             if tx.is_eip4844() || tx.is_deposit() {
                 if has_validity_predicates {
-                    self.emit_validity_left_out(
+                    self.emit_validity_skip(
                         tx_hash,
                         validity_consideration_index,
                         "sequencer_transaction",
@@ -1637,7 +1637,7 @@ where
                         "skipping transaction excluded by resource metering"
                     );
                     if has_validity_predicates {
-                        self.emit_validity_left_out(
+                        self.emit_validity_skip(
                             tx_hash,
                             validity_consideration_index,
                             "resource_metering_excluded",
@@ -1657,7 +1657,7 @@ where
                     if error.is_nonce_too_low() {
                         trace!(target: "payload_builder", %error, ?tx, "skipping nonce too low transaction");
                         if has_validity_predicates {
-                            self.emit_validity_left_out(
+                            self.emit_validity_skip(
                                 tx_hash,
                                 validity_consideration_index,
                                 "nonce_too_low",
@@ -1669,7 +1669,7 @@ where
                     } else {
                         trace!(target: "payload_builder", %error, ?tx, "skipping invalid transaction and its descendants");
                         if has_validity_predicates {
-                            self.emit_validity_left_out(
+                            self.emit_validity_skip(
                                 tx_hash,
                                 validity_consideration_index,
                                 "invalid_transaction",

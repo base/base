@@ -58,7 +58,7 @@ pub struct Env {
     /// Rollup fee prices.
     pub prices: Prices,
     /// Which rules the block runs under, as an opaque id (its network upgrade). A check reads
-    /// them, so a change checks every pooled transaction again.
+    /// them, so a change rechecks every pooled transaction.
     pub rules: u64,
 }
 

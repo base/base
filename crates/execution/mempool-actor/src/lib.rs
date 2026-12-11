@@ -4,7 +4,7 @@ mod source;
 pub use source::{ChainBlock, ChainSource};
 
 mod verdict;
-pub use verdict::{Later, Refused, Verdict};
+pub use verdict::{FinalReason, NotNowReason, Verdict};
 
 mod view;
 pub use view::{BuildAttributes, BuildView, Candidate};

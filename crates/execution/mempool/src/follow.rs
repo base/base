@@ -49,8 +49,8 @@ impl<T> Pool<T> {
     /// Drops every transaction, with [`Removal::Resync`], and starts again at `head`, a block
     /// that does not follow the pool's blocks, for a next block with environment `env`. For when
     /// the pool lost track of the chain: the values it tracks may be from another chain. The
-    /// caller checks each dropped transaction again at `head`, and each returns as a new arrival.
-    pub fn restart(&mut self, head: BlockNumHash, env: Env) -> Effects<T> {
+    /// caller rechecks each dropped transaction at `head`, and each returns as a new arrival.
+    pub fn resync(&mut self, head: BlockNumHash, env: Env) -> Effects<T> {
         let mut fx = Effects::default();
         fx.removed = self
             .entries
@@ -71,19 +71,19 @@ impl<T> Pool<T> {
         fx
     }
 
-    /// Records that a build on `parent` woke a Parked transaction and left it out because its
-    /// conditions did not hold when it came up. It is not woken again until it has been Ready
+    /// Records a false wake: a build on `parent` woke a Parked transaction and its conditions
+    /// did not hold when it came up. It is not woken again until it has been Ready
     /// at a head, so a build evaluates a woken transaction at most once until then, however its
     /// keys move. A report on another parent, or about a transaction that is not Parked, is
     /// ignored.
-    pub fn left_out(&mut self, parent: B256, hash: TxHash) -> Effects<T> {
+    pub fn false_wake(&mut self, parent: B256, hash: TxHash) -> Effects<T> {
         let mut fx = Effects::default();
         if parent == self.head.hash
             && let Some(&id) = self.by_hash.get(&hash)
             && self.entries[id].status() == Status::Parked
         {
             let entry = &mut self.entries[id];
-            entry.left_out = true;
+            entry.false_wake = true;
             let lane = entry.lane;
             self.touch_lane(lane);
         }
@@ -186,7 +186,7 @@ impl<T> Pool<T> {
             let sent: Vec<EntryId> =
                 state.charged.iter().filter(|(_, index)| *index == 0).map(|(id, _)| *id).collect();
             for id in sent {
-                self.remove(id, Removal::Resync, &mut fx);
+                self.remove(id, Removal::Recheck, &mut fx);
             }
         }
 
@@ -250,7 +250,7 @@ impl<T> Pool<T> {
         }
     }
 
-    /// Sets the environment of the next block. New rules check every transaction again: each
+    /// Sets the environment of the next block. New rules recheck every transaction: each
     /// leaves and returns as a new arrival.
     fn apply_env(&mut self, env: Env, fx: &mut Effects<T>) {
         let old = self.env;
@@ -292,7 +292,7 @@ impl<T> Pool<T> {
         if old.rules != env.rules {
             let ids: Vec<EntryId> = self.entries.ids().collect();
             for id in ids {
-                self.remove(id, Removal::Resync, fx);
+                self.remove(id, Removal::Recheck, fx);
             }
         }
     }

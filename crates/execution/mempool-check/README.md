@@ -2,7 +2,7 @@
 
 The check of the Base mempool: transaction validation that turns a submitted transaction into
 the facts the pool admits (`Checked`), or refuses it, by reading state at one head. A refusal
-is final (`Invalid`) when no later head accepts the same bytes, and retryable (`Retryable`)
+is final (`CheckFinal`) when no later head accepts the same bytes, and not now (`CheckNotNow`)
 when only this head refuses them: a fork not active yet, gas or a DA footprint above the head's
 block gas limit, a nonce-free window that ends too far after the head, or an account that
 cannot pay.
@@ -21,11 +21,11 @@ converting them, then the chain id and the other stateless rules of the type, an
 signatures of the sender, the payer and the predicates. `check` runs it first, then the rules
 of the head (the predicates' expiry, forks, gas, DA footprint), then reads state. A node in front of the pool calls
 `shape` alone to refuse what every pool would refuse, without a head. A nonce below the
-sender's account nonce is refused for good (`Invalid::NonceTooLow`) as soon as the sender is
+sender's account nonce is refused for good (`CheckFinal::NonceTooLow`) as soon as the sender is
 read, as the pool would, so a flood of used nonces costs the check workers, not the pool's
 single writer. An account the
 transaction charges that cannot pay for it alone at the head is refused for now
-(`Retryable::InsufficientFunds`), before the transaction reaches the pool and before the
+(`CheckNotNow::InsufficientFunds`), before the transaction reaches the pool and before the
 subjects of its predicates are read, so one nobody pays for costs its accounts' reads only. An
 unfunded transaction with an expired predicate is therefore refused for now, not for good. The
 result carries

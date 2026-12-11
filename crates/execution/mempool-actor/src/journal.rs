@@ -19,7 +19,7 @@ pub struct PoolEvents;
 
 impl PoolEvents {
     /// Journals what one pool input did. `arrived` says the transaction it added is new rather
-    /// than back from a check again; a new one is journaled pending or queued, as it was filed.
+    /// than back from a recheck; a new one is journaled pending or queued, as it was filed.
     pub fn record(fx: &Effects<PooledTx>, arrived: bool) {
         let Some(writer) = GlobalTransactionEventWriter::get() else {
             return;
@@ -45,8 +45,9 @@ impl PoolEvents {
         }
         for removed in &fx.removed {
             let reason = match removed.reason {
-                // The builder journals what it includes, and a resync files the transaction again.
-                Removal::Included | Removal::Resync => continue,
+                // The builder journals what it includes, and a recheck or a resync files the
+                // transaction again.
+                Removal::Included | Removal::Recheck | Removal::Resync => continue,
                 Removal::Replaced => {
                     Self::emit(writer, removed.hash, TransactionEventType::Replaced, None);
                     continue;
@@ -54,13 +55,13 @@ impl PoolEvents {
                 Removal::ReplaySlotConsumed => "slot_consumed",
                 Removal::Expired => "expired",
                 Removal::Evicted => "evicted",
-                Removal::Refused => "refused",
+                Removal::Rejected => "refused",
             };
             Self::emit(writer, removed.hash, TransactionEventType::Dropped, Some(reason));
         }
     }
 
-    /// Journals a transaction that left the pool to be checked again and does not come back,
+    /// Journals a transaction that left the pool to be rechecked and does not come back,
     /// for `reason`: its check refused it, the state the check needed was unavailable, or the
     /// head kept moving while it was checked. The pool already removed it, as a resync, which
     /// is not journaled.

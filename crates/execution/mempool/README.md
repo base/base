@@ -7,7 +7,7 @@ transaction is either Ready for the next block or Parked with its reasons.
 
 Seven methods change the pool: `admit` a checked transaction; `extend` or `rewind` across a
 block; `set_env` for the next block; `refuse` a transaction the builder refused; `left_out` for a woken transaction whose conditions did not hold in a build; and
-`restart` at a block that does not follow the pool's blocks. Each returns exactly what it
+`resync` at a block that does not follow the pool's blocks. Each returns exactly what it
 produced. None does I/O, reads a clock or takes a lock, so the pool is a deterministic function
 of the inputs it applied. The actor that owns it, the check that
 builds `Checked` transactions, and the reth adapter live elsewhere. A build reads the Ready
@@ -48,14 +48,14 @@ hold at inclusion, its fees, and the budget it uses. The pool rules read nothing
   transactions whose rank formula changes.
 - **Conditions.** Every condition is indexed by the value it reads and the threshold where its
   truth flips, so a block visits only the conditions its changes flip.
-- **Checks again.** When a block changes the code of a transaction's sender, or the rules
+- **Rechecks.** When a block changes the code of a transaction's sender, or the rules
   (`Env::rules`) change, the transaction's check may answer differently. The pool removes it
-  with `Removal::Resync`; the caller checks it again at the head and admits it, as a new
+  with `Removal::Recheck`; the caller rechecks it at the head and admits it, as a new
   arrival, unless the check refuses it.
 - **Chain.** A block is a list of values with their value before and after; extending applies
-  `after`, rewinding restores `before`. `restart` drops every transaction with
+  `after`, rewinding restores `before`. `resync` drops every transaction with
   `Removal::Resync` and starts empty at a block the pool cannot reach by extending or
-  rewinding; the caller checks each dropped transaction again, and each returns as a new
+  rewinding; the caller rechecks each dropped transaction, and each returns as a new
   arrival.
 
 ## Testing
@@ -63,7 +63,7 @@ hold at inclusion, its fees, and the budget it uses. The pool rules read nothing
 `Pool::audit` recomputes every derived value (lane prefixes, terms, funding sums, waits, order
 positions, condition truths, budget usage) from the stored transactions and reports the first
 mismatch. `tests/model.rs` drives the pool and a naive model through random admissions, blocks,
-rewinds, environment changes, left-out transactions and checks again, and compares every answer and the full state
+rewinds, environment changes, left-out transactions and rechecks, and compares every answer and the full state
 after each step. Raise the number of cases with `PROPTEST_CASES`.
 
 `cargo bench -p base-mempool --features test-utils` measures admission, block application and

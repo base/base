@@ -3,8 +3,8 @@
 base_metrics::define_metrics! {
     ingress,
     struct = IngressMetrics,
-    #[describe("Submissions by what the user was told: held, not_now, final, invalid (refused before any copy), no_leader (no copy answered as the leader)")]
-    #[label(name = "status", default = ["held", "not_now", "final", "invalid", "no_leader"])]
+    #[describe("Submissions by what the user was told: held, not_now, final, no_leader (unknown: no copy answered as the leader)")]
+    #[label(name = "status", default = ["held", "not_now", "final", "no_leader"])]
     verdicts_total: counter,
     #[describe("Seconds from a submission to its answer")]
     verdict_seconds: histogram,

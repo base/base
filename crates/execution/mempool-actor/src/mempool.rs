@@ -17,8 +17,8 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
 use crate::{
-    Actor, BuildAttributes, BuildView, ChainSource, CheckJob, CheckQueue, Later, Mailbox,
-    MempoolMetrics, ReadTable, Report, TxRecord, Verdict, WakeIndex, Worker,
+    Actor, BuildAttributes, BuildView, ChainSource, CheckJob, CheckQueue, Mailbox, MempoolMetrics,
+    NotNowReason, ReadTable, Report, TxRecord, Verdict, WakeIndex, Worker,
 };
 
 /// Configuration of the mempool.
@@ -227,7 +227,7 @@ impl Mempool {
         // What the stopping pool dropped.
         verdicts
             .into_iter()
-            .map(|verdict| verdict.unwrap_or(Verdict::NotNow(Later::Stopping)))
+            .map(|verdict| verdict.unwrap_or(Verdict::NotNow(NotNowReason::Stopping)))
             .collect()
     }
 
@@ -243,13 +243,13 @@ impl Mempool {
     }
 
     /// Files what a build did not include, once, when it ends; an empty report sends nothing.
-    /// The pool removes the transactions it refused: every build would try them again
+    /// The pool removes the transactions it rejected: every build would try them again
     /// otherwise, and they would hold a place among the Ready transactions a build is offered.
-    /// It does not wake those it left out again until they have been Ready at a head, so no
+    /// It does not wake its false wakes again until they have been Ready at a head, so no
     /// build evaluates them again on writes alone. A report from a parent the pool has left is
     /// ignored.
     pub fn report(&self, report: Report) {
-        if !report.refused.is_empty() || !report.left_out.is_empty() {
+        if !report.rejected.is_empty() || !report.false_wakes.is_empty() {
             self.shared.mailbox.report(report);
         }
     }
@@ -329,7 +329,7 @@ impl Mempool {
         self.shared.mailbox.audit()
     }
 
-    /// Stops the actor and the workers; queued requests are answered [`Later::Stopping`].
+    /// Stops the actor and the workers; queued requests are answered [`NotNowReason::Stopping`].
     pub fn stop(&self) {
         self.shared.stop();
     }

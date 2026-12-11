@@ -7,7 +7,7 @@ use parking_lot::{Condvar, Mutex};
 use tokio::sync::oneshot;
 use tracing::debug;
 
-use crate::{Later, Rechecked, Refused, Shared, Verdict};
+use crate::{FinalReason, NotNowReason, Rechecked, Shared, Verdict};
 
 /// Transactions to check, at most [`crate::Mempool::ADMIT_BATCH`].
 #[derive(Debug)]
@@ -21,7 +21,7 @@ pub enum CheckJob {
         /// Where the verdicts go, one per transaction, in order.
         reply: oneshot::Sender<Vec<Verdict>>,
     },
-    /// Transactions the pool checks again: those an input changed the check of, those a block
+    /// Transactions the pool rechecks: those an input changed the check of, those a block
     /// a reorg abandons had removed, and every transaction after a resync.
     Recheck {
         /// The transactions.
@@ -61,7 +61,7 @@ impl CheckQueue {
         Ok(())
     }
 
-    /// Queues pooled transactions to check again.
+    /// Queues pooled transactions to recheck.
     pub fn recheck(&self, txs: Vec<Arc<PooledTx>>, stale: usize) {
         let mut jobs = self.jobs.lock();
         if !jobs.stopping {
@@ -85,7 +85,7 @@ impl CheckQueue {
     }
 
     /// Stops the workers and drops the queued jobs, which their submitters see as
-    /// [`Later::Stopping`].
+    /// [`NotNowReason::Stopping`].
     pub fn stop(&self) {
         let mut jobs = self.jobs.lock();
         jobs.stopping = true;
@@ -98,10 +98,10 @@ impl CheckQueue {
 /// A check worker: checks a job at the pool's head and hands the result to the actor.
 ///
 /// A submitted transaction the actor answers stale, because its head moved during the check,
-/// is checked again at most [`Self::MAX_RECHECKS`] times, then answered
-/// [`Later::HeadMoving`]: the submitter decides whether to send it again. A transaction the
-/// pool checks again goes back to the actor whatever the result, and the actor checks a stale
-/// one again, as many times.
+/// is rechecked at most [`Self::MAX_RECHECKS`] times, then answered
+/// [`NotNowReason::HeadMoving`]: the submitter decides whether to send it again. A transaction the
+/// pool rechecks goes back to the actor whatever the result, and the actor rechecks a stale
+/// one, as many times.
 #[derive(Debug)]
 pub struct Worker {
     shared: Arc<Shared>,
@@ -132,7 +132,7 @@ impl Worker {
         }
     }
 
-    /// Checks pooled transactions again at the pool's head and posts the results to the
+    /// Rechecks pooled transactions at the pool's head and posts the results to the
     /// actor, without waiting for it.
     pub fn recheck(&self, txs: Vec<Arc<PooledTx>>, stale: usize) {
         let head = *self.shared.head.lock();
@@ -155,7 +155,7 @@ impl Worker {
                 Err(error) => {
                     debug!(error = %error, head = %head.id().hash, "state unavailable for checks");
                     for (index, _) in core::mem::take(&mut pending) {
-                        verdicts[index] = Some(Verdict::NotNow(Later::State));
+                        verdicts[index] = Some(Verdict::NotNow(NotNowReason::State));
                     }
                     break;
                 }
@@ -177,7 +177,7 @@ impl Worker {
             }
             let Some(admissions) = self.shared.mailbox.admit(checked, received) else {
                 for (index, _) in sent {
-                    verdicts[index] = Some(Verdict::NotNow(Later::Stopping));
+                    verdicts[index] = Some(Verdict::NotNow(NotNowReason::Stopping));
                 }
                 break;
             };
@@ -192,7 +192,7 @@ impl Worker {
             }
         }
         for (index, _) in pending {
-            verdicts[index] = Some(Verdict::NotNow(Later::HeadMoving));
+            verdicts[index] = Some(Verdict::NotNow(NotNowReason::HeadMoving));
         }
         verdicts
             .into_iter()
@@ -202,11 +202,11 @@ impl Worker {
 
     fn refusal(error: CheckError) -> Verdict {
         match error {
-            CheckError::Invalid(invalid) => Verdict::Final(Refused::Invalid(invalid)),
-            CheckError::Retryable(retryable) => Verdict::NotNow(Later::Head(retryable)),
+            CheckError::Final(why) => Verdict::Final(FinalReason::Check(why)),
+            CheckError::NotNow(why) => Verdict::NotNow(NotNowReason::Check(why)),
             CheckError::State(error) => {
                 debug!(error = %error, "state read failed during a check");
-                Verdict::NotNow(Later::State)
+                Verdict::NotNow(NotNowReason::State)
             }
         }
     }

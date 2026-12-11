@@ -39,9 +39,7 @@ impl Method {
 /// Why a submission was not held, as the user is told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// The stateless check refused it; no copy saw it.
-    Invalid(String),
-    /// The leader refused it for good.
+    /// Refused for good: by the stateless check, before any copy saw it, or by the leader.
     Final(String),
     /// The leader refused it for now; the same bytes may be accepted later.
     NotNow {
@@ -51,26 +49,25 @@ pub enum Refusal {
         /// admitted it when the leader refused it, if a tip can help.
         min_priority_fee_per_gas: Option<U128>,
     },
-    /// No copy answered as the leader: none leads at the moment, or none that may lead could
-    /// take it.
-    NoLeader,
+    /// The answer is unknown: no copy answered as the leader, since none leads at the moment
+    /// or none that may lead could take it.
+    Unknown,
 }
 
 impl Refusal {
-    /// The rejection code: the transaction is refused.
-    pub const REJECTED: i32 = -32003;
-    /// The code for a refusal that may change: retry later.
-    pub const LATER: i32 = -32005;
+    /// The code for a final refusal.
+    pub const FINAL: i32 = -32003;
+    /// The code for a refusal for now: retry later.
+    pub const NOT_NOW: i32 = -32005;
     /// The code for an answer the ingress does not have.
     pub const UNKNOWN: i32 = -32002;
 
     /// Its label in `verdicts_total`.
     pub const fn label(&self) -> &'static str {
         match self {
-            Self::Invalid(_) => "invalid",
             Self::Final(_) => "final",
             Self::NotNow { .. } => "not_now",
-            Self::NoLeader => "no_leader",
+            Self::Unknown => "no_leader",
         }
     }
 }
@@ -79,7 +76,7 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let held = "the transaction may be held; resubmitting the same bytes is safe";
         match self {
-            Self::Invalid(reason) | Self::Final(reason) => {
+            Self::Final(reason) => {
                 write!(f, "transaction rejected: {reason}")
             }
             Self::NotNow { reason, min_priority_fee_per_gas: None } => {
@@ -88,7 +85,7 @@ impl fmt::Display for Refusal {
             Self::NotNow { reason, min_priority_fee_per_gas: Some(fee) } => {
                 write!(f, "{reason}; retry later with a priority fee per gas of at least {fee} wei")
             }
-            Self::NoLeader => write!(f, "no copy answered as the leader: {held}"),
+            Self::Unknown => write!(f, "no copy answered as the leader: {held}"),
         }
     }
 }
@@ -97,17 +94,17 @@ impl From<Refusal> for ErrorObjectOwned {
     fn from(refusal: Refusal) -> Self {
         let message = refusal.to_string();
         let (code, data) = match refusal {
-            Refusal::Invalid(reason) | Refusal::Final(reason) => {
-                (Refusal::REJECTED, json!({ "status": "final", "reason": reason }))
+            Refusal::Final(reason) => {
+                (Refusal::FINAL, json!({ "status": "final", "reason": reason }))
             }
             Refusal::NotNow { reason, min_priority_fee_per_gas: None } => {
-                (Refusal::LATER, json!({ "status": "notNow", "reason": reason }))
+                (Refusal::NOT_NOW, json!({ "status": "notNow", "reason": reason }))
             }
             Refusal::NotNow { reason, min_priority_fee_per_gas: Some(fee) } => (
-                Refusal::LATER,
+                Refusal::NOT_NOW,
                 json!({ "status": "notNow", "reason": reason, "minPriorityFeePerGas": fee }),
             ),
-            Refusal::NoLeader => {
+            Refusal::Unknown => {
                 (Refusal::UNKNOWN, json!({ "status": "unknown", "reason": refusal.label() }))
             }
         };
@@ -143,11 +140,11 @@ impl Ingress {
         if method == Method::Validity && validity.validity.is_empty() {
             // As a node refuses it: without predicates it would be a plain transaction sent
             // through the wrong method.
-            return Err(Refusal::Invalid(ValidityPredicateError::Empty.to_string()));
+            return Err(Refusal::Final(ValidityPredicateError::Empty.to_string()));
         }
         let submission = Submission { raw, sender: None, validity: (&validity).into() };
         let shaped =
-            self.check.shape(&submission).map_err(|why| Refusal::Invalid(why.to_string()))?;
+            self.check.shape(&submission).map_err(|why| Refusal::Final(why.to_string()))?;
         let hash = *shaped.tx.hash();
         IngressEvents::received(hash, method, &validity.validity);
 
@@ -165,7 +162,7 @@ impl Ingress {
                 Err(Refusal::NotNow { reason, min_priority_fee_per_gas })
             }
             Some(WireVerdict::Final { reason }) => Err(Refusal::Final(reason)),
-            None => Err(Refusal::NoLeader),
+            None => Err(Refusal::Unknown),
         }
     }
 }

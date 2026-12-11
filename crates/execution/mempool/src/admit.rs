@@ -91,13 +91,13 @@ impl<T> Pool<T> {
         (admission, fx)
     }
 
-    /// Removes a pooled transaction the builder refused: the EVM refused it, or its resource
+    /// Removes a pooled transaction the builder rejected: the EVM rejected it, or its resource
     /// limits exclude it for good. Otherwise every build would try it again, and it would stay
     /// Ready, holding a place among the transactions a build is offered.
-    pub fn refuse(&mut self, hash: TxHash) -> Effects<T> {
+    pub fn reject(&mut self, hash: TxHash) -> Effects<T> {
         let mut fx = Effects::default();
         if let Some(&id) = self.by_hash.get(&hash) {
-            self.remove(id, Removal::Refused, &mut fx);
+            self.remove(id, Removal::Rejected, &mut fx);
         }
         self.settle(&mut fx);
         fx
